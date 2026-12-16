@@ -350,6 +350,9 @@ class ChunkedStream(ABC):
         self._input_text = input_text
         self._tts = tts
         self._conn_options = conn_options
+        # created inside a FallbackAdapter recovery check: never retried, whatever the
+        # options a TTS built this stream with
+        self._in_recovery_check = _in_recovery_probe.get()
         # the full text is submitted to the provider at creation time
         self._started_time: float = time.perf_counter()
         self._event_ch = aio.Chan[SynthesizedAudio]()
@@ -458,7 +461,8 @@ class ChunkedStream(ABC):
             current_span, operation=None, provider=self._tts.provider, model=self._tts.model
         )
 
-        for i in range(self._conn_options.max_retry + 1):
+        max_retry = 0 if self._in_recovery_check else self._conn_options.max_retry
+        for i in range(max_retry + 1):
             output_emitter = AudioEmitter(label=self._tts.label, dst_ch=self._event_ch)
             try:
                 with _attempt_span(self._tts_attempt_span_name, self._tts) as attempt_span:
@@ -484,11 +488,7 @@ class ChunkedStream(ABC):
                 # request_id, signaling downstream that any partial audio is stale
                 await output_emitter.aclose()
 
-                should_retry = (
-                    e.retryable
-                    and self._conn_options.max_retry > 0
-                    and i < self._conn_options.max_retry
-                )
+                should_retry = e.retryable and max_retry > 0 and i < max_retry
 
                 if not should_retry:
                     self._emit_error(e, recoverable=False)
@@ -617,6 +617,9 @@ class SynthesizeStream(ABC):
         super().__init__()
         self._tts = tts
         self._conn_options = conn_options
+        # created inside a FallbackAdapter recovery check: never retried, whatever the
+        # options a TTS built this stream with
+        self._in_recovery_check = _in_recovery_probe.get()
         self._input_ch = aio.Chan[str | SynthesizeStream._FlushSentinel]()
         self._event_ch = aio.Chan[SynthesizedAudio]()
         self._tee = aio.itertools.tee(self._event_ch, 2)
@@ -668,7 +671,8 @@ class SynthesizeStream(ABC):
             current_span, operation=None, provider=self._tts.provider, model=self._tts.model
         )
 
-        for i in range(self._conn_options.max_retry + 1):
+        max_retry = 0 if self._in_recovery_check else self._conn_options.max_retry
+        for i in range(max_retry + 1):
             output_emitter = AudioEmitter(label=self._tts.label, dst_ch=self._event_ch)
             try:
                 with _attempt_span(self._tts_attempt_span_name, self._tts) as attempt_span:
@@ -698,10 +702,7 @@ class SynthesizeStream(ABC):
 
                 pushed_duration = output_emitter.pushed_duration()
                 should_retry = (
-                    e.retryable
-                    and pushed_duration == 0.0
-                    and self._conn_options.max_retry > 0
-                    and i < self._conn_options.max_retry
+                    e.retryable and pushed_duration == 0.0 and max_retry > 0 and i < max_retry
                 )
 
                 if not should_retry:

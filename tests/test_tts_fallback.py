@@ -2783,3 +2783,62 @@ async def test_mixed_traffic_keeps_checking_the_operation_that_failed() -> None:
         assert await _speak(adapter, False, primary, fallback) == "primary"
     finally:
         await adapter.aclose()
+
+
+class _RetryingTTS(FakeTTS):
+    """Builds its streams with its own connection options (three retries), ignoring the ones
+    it is given, and fails every attempt; counts attempts made inside recovery checks."""
+
+    def __init__(self) -> None:
+        super().__init__(fake_exception=APIConnectionError("down"))
+        self.attempts: list[bool] = []  # per attempt: whether inside a recovery check
+
+    _OWN_OPTIONS = APIConnectOptions(max_retry=3, retry_interval=0.1)
+
+    def synthesize(
+        self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+    ) -> FakeChunkedStream:
+        tts_impl = self
+
+        class _Counting(FakeChunkedStream):
+            async def _run(self, output_emitter: AudioEmitter) -> None:
+                from livekit.agents.tts.tts import _in_recovery_probe
+
+                tts_impl.attempts.append(_in_recovery_probe.get())
+                await super()._run(output_emitter)
+
+        return _Counting(tts=self, input_text=text, conn_options=self._OWN_OPTIONS)
+
+    def stream(
+        self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+    ) -> FakeSynthesizeStream:
+        tts_impl = self
+
+        class _Counting(FakeSynthesizeStream):
+            async def _run(self, output_emitter: AudioEmitter) -> None:
+                from livekit.agents.tts.tts import _in_recovery_probe
+
+                tts_impl.attempts.append(_in_recovery_probe.get())
+                await super()._run(output_emitter)
+
+        return _Counting(tts=self, conn_options=self._OWN_OPTIONS)
+
+
+@_streamed
+async def test_recovery_check_makes_one_attempt_whatever_options_a_tts_uses(
+    streamed: bool,
+) -> None:
+    primary = _RetryingTTS()
+    fallback = _ScriptedTTS("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0)
+    try:
+        async with _request(adapter, streamed) as stream:
+            assert [ev async for ev in stream]
+        await _wait_for_recovery(adapter)
+
+        real = [a for a in primary.attempts if not a]
+        checks = [a for a in primary.attempts if a]
+        assert len(real) == 4  # the real request still retries as the TTS chose
+        assert len(checks) == 1  # the recovery check makes one attempt
+    finally:
+        await adapter.aclose()
