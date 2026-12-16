@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import weakref
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -25,7 +24,7 @@ from aiobotocore.config import AioConfig  # type: ignore
 from aiobotocore.session import AioSession  # type: ignore
 from botocore.exceptions import ClientError  # type: ignore
 
-from livekit.agents import APIConnectionError, APIStatusError, llm
+from livekit.agents import APIConnectionError, APIStatusError, get_job_context, llm
 from livekit.agents.llm import ChatContext, FunctionToolCall, ToolChoice
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
@@ -125,8 +124,8 @@ class LLM(llm.LLM):
 
         See https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/bedrock-runtime/client/converse_stream.html for more details on the AWS Bedrock Runtime API.
 
-        The runtime client opens lazily and is reused across turns on the same event loop.
-        Call ``aclose()`` when finished to cancel outstanding chat streams and close the client.
+        The runtime client opens on the first turn and is reused across turns. Inside a job it
+        closes at job shutdown; outside one, call ``aclose()`` when finished.
 
         Args:
             model (str, optional): model or inference profile arn to use(https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html).
@@ -166,9 +165,6 @@ class LLM(llm.LLM):
         self._client: Any = None
         self._client_context: AbstractAsyncContextManager[Any] | None = None
         self._client_lock = asyncio.Lock()
-        self._client_loop: asyncio.AbstractEventLoop | None = None
-        self._closed = False
-        self._streams: weakref.WeakSet[LLMStream] = weakref.WeakSet()
         if session is None:
             if is_given(api_key) and api_key and is_given(api_secret) and api_secret:
                 self._session.set_credentials(api_key, api_secret)
@@ -208,41 +204,27 @@ class LLM(llm.LLM):
         return "AWS Bedrock"
 
     async def _get_client(self) -> Any:
-        """Lazily open one client on the event loop that owns this instance."""
-        loop = asyncio.get_running_loop()
-        if self._client_loop is not None and self._client_loop is not loop:
-            raise RuntimeError("AWS Bedrock LLM must be used on the same event loop")
         async with self._client_lock:
-            if self._closed:
-                raise RuntimeError("AWS Bedrock LLM is closed")
             if self._client is None:
                 config = AioConfig(
                     user_agent_extra="x-client-framework:livekit-plugins-aws",
+                    # aiobotocore drops idle connections after 12 s by default, shorter than
+                    # a typical pause between turns
                     connector_args={"keepalive_timeout": 120},
                 )
                 context = self._session.create_client("bedrock-runtime", config=config)
-                client = await context.__aenter__()
-                # Publish only after successful entry so failed/cancelled initialization can retry.
+                self._client = await context.__aenter__()
                 self._client_context = context
-                self._client = client
-                self._client_loop = loop
+                if job_ctx := get_job_context(required=False):
+                    job_ctx.add_shutdown_callback(self.aclose)
             return self._client
 
     async def aclose(self) -> None:
-        """Close the shared client after closing this instance's chat streams.
-
-        Call on the event loop that used the instance. Repeated calls are safe.
-        """
-        if self._client_loop is not None and self._client_loop is not asyncio.get_running_loop():
-            raise RuntimeError("AWS Bedrock LLM must be closed on the same event loop")
-        self._closed = True
         await super().aclose()
-        await asyncio.gather(*(stream.aclose() for stream in self._streams))
         async with self._client_lock:
             if self._client_context is not None:
-                await self._client_context.__aexit__(None, None, None)
-                self._client_context = None
-                self._client = None
+                context, self._client_context, self._client = self._client_context, None, None
+                await context.__aexit__(None, None, None)
 
     def chat(
         self,
@@ -255,11 +237,6 @@ class LLM(llm.LLM):
         temperature: NotGivenOr[float] = NOT_GIVEN,
         extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
     ) -> LLMStream:
-        if self._closed:
-            raise RuntimeError("AWS Bedrock LLM is closed")
-        if self._client_loop is not None and self._client_loop is not asyncio.get_running_loop():
-            raise RuntimeError("AWS Bedrock LLM must be used on the same event loop")
-        self._client_loop = asyncio.get_running_loop()
         opts: dict[str, Any] = {}
         extra_kwargs = extra_kwargs if is_given(extra_kwargs) else {}
 
@@ -357,15 +334,13 @@ class LLM(llm.LLM):
         if is_given(self._opts.additional_request_fields):
             opts["additionalModelRequestFields"] = self._opts.additional_request_fields
 
-        stream = LLMStream(
+        return LLMStream(
             self,
             chat_ctx=chat_ctx,
             tools=tools or [],
             conn_options=conn_options,
             extra_kwargs=opts,
         )
-        self._streams.add(stream)
-        return stream
 
 
 class LLMStream(llm.LLMStream):
