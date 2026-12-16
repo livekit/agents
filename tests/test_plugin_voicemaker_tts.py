@@ -51,7 +51,8 @@ class FakeVoicemaker:
             )
         resp = web.StreamResponse(headers={"Content-Type": self.audio_type})
         await resp.prepare(request)
-        audio = _wav()
+        # Raw PCM has no header: 100 ms of 16-bit mono samples at 24 kHz.
+        audio = bytes(4800) if self.audio_type.startswith("audio/pcm") else _wav()
         for i in range(0, len(audio), 1024):
             await resp.write(audio[i : i + 1024])
         return resp
@@ -94,7 +95,9 @@ async def _empty_voices(request: web.Request) -> web.Response:
 
 
 @contextlib.asynccontextmanager
-async def serve(fake: FakeVoicemaker, **kwargs: object) -> AsyncIterator[voicemaker.TTS]:
+async def serve(
+    fake: FakeVoicemaker, encoding: str = "wav", **kwargs: object
+) -> AsyncIterator[voicemaker.TTS]:
     app = web.Application()
     app.router.add_post("/api/v1/voice/convert", fake.convert)
     app.router.add_post("/api/v1/voice/list", fake.voices)
@@ -109,7 +112,7 @@ async def serve(fake: FakeVoicemaker, **kwargs: object) -> AsyncIterator[voicema
             api_key="key",
             base_url=f"http://127.0.0.1:{port}",
             http_session=session,
-            encoding="wav",
+            encoding=encoding,  # type: ignore[arg-type]
             **kwargs,  # type: ignore[arg-type]
         )
         try:
@@ -233,6 +236,21 @@ def test_missing_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("VOICEMAKER_API_KEY", raising=False)
     with pytest.raises(ValueError):
         voicemaker.TTS()
+
+
+async def test_pcm_is_passed_on_without_decoding() -> None:
+    fake = FakeVoicemaker(audio_type="audio/pcm;rate=24000;channels=1")
+    async with serve(fake, encoding="pcm") as tts:
+        frames = [ev.frame async for ev in tts.synthesize("Hello there.", conn_options=NO_RETRY)]
+
+    # 100 ms of audio, plus the 10 ms end-of-segment marker LiveKit may add.
+    assert 2400 <= sum(f.samples_per_channel for f in frames) <= 2640
+    assert all(f.sample_rate == 24000 and f.num_channels == 1 for f in frames)
+    assert fake.received[0]["OutputFormat"] == "pcm"
+
+
+def test_pcm_is_the_default() -> None:
+    assert voicemaker.TTS(api_key="key")._opts.encoding == "pcm"
 
 
 def test_bad_encoding() -> None:

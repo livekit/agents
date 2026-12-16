@@ -55,7 +55,7 @@ NUM_CHANNELS = 1
 # at a time, so this only matters for direct calls to ``synthesize()``.
 STREAMING_TEXT_LIMIT = 3000
 
-_MIME_TYPES: dict[str, str] = {"mp3": "audio/mpeg", "wav": "audio/wav"}
+_MIME_TYPES: dict[str, str] = {"pcm": "audio/pcm", "mp3": "audio/mpeg", "wav": "audio/wav"}
 
 
 @dataclass
@@ -100,7 +100,7 @@ class TTS(tts.TTS):
         voice_id: str = DEFAULT_VOICE_ID,
         language: str = DEFAULT_LANGUAGE,
         engine: TTSEngines | str = DEFAULT_ENGINE,
-        encoding: TTSEncoding = "mp3",
+        encoding: TTSEncoding = "pcm",
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         effect: str = "default",
         master_settings: TTSMasterSettings | str = "advanced_v1",
@@ -124,11 +124,12 @@ class TTS(tts.TTS):
         so audio is played as soon as the first bytes arrive. The agent pipeline
         wraps this TTS in a ``StreamAdapter`` and sends one sentence per request.
 
-        Audio streams with the lowest latency on Pro (``pro1-*``), ProPlus
-        (``proplus-*``) and AI3 (``ai3-*``) voices, with ``encoding="mp3"`` and with
-        ``speed``, ``volume`` and ``pitch`` left at ``0`` and ``master_settings``
-        left at ``advanced_v1``. Other settings still work, but the audio is
-        returned only after the whole sentence is synthesized.
+        Audio streams with the lowest latency on AI3 (``ai3-*``), Pro (``pro1-*``,
+        ``pro2-*``), ProPlus (``proplus-*``) and FlashX (``flashx-*``) voices, with
+        ``volume`` and ``pitch`` left at ``0`` (and ``speed`` too, except on ProPlus).
+        The default ``encoding="pcm"`` returns raw 16-bit mono audio at
+        ``sample_rate``, which needs no decoding. Other settings still work, but the
+        audio is returned only after the whole sentence is synthesized.
 
         Args:
             voice_id: Voicemaker voice id, e.g. ``ai3-Jony`` or ``proplus-Sarah``.
@@ -136,7 +137,8 @@ class TTS(tts.TTS):
             language: Language code of the voice, e.g. ``en-US``. Use
                 ``multi-lang`` for Pro multilingual voices.
             engine: ``neural`` or ``standard``.
-            encoding: Audio format requested from the API, ``mp3`` or ``wav``.
+            encoding: Audio format requested from the API: ``pcm`` (raw 16-bit mono,
+                the default), ``mp3`` or ``wav``.
             sample_rate: Output sample rate in Hz.
             effect: Voice effect, e.g. ``default``. Availability depends on the voice.
             master_settings: ``advanced_v1`` or ``advanced_v2``.
@@ -157,7 +159,7 @@ class TTS(tts.TTS):
             http_session: An existing ``aiohttp.ClientSession`` to use.
         """
         if encoding not in _MIME_TYPES:
-            raise ValueError(f"unsupported encoding {encoding!r}, use 'mp3' or 'wav'")
+            raise ValueError(f"unsupported encoding {encoding!r}, use 'pcm', 'mp3' or 'wav'")
 
         super().__init__(
             capabilities=tts.TTSCapabilities(streaming=False),

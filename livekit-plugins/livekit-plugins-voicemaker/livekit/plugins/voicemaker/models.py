@@ -18,6 +18,6 @@ TTSEngines = Literal["neural", "standard"]
 
 TTSProEngines = Literal["turbo", "highres", "expressive", "expressive-v2"]
 
-TTSEncoding = Literal["mp3", "wav"]
+TTSEncoding = Literal["pcm", "mp3", "wav"]
 
 TTSMasterSettings = Literal["advanced_v1", "advanced_v2"]
