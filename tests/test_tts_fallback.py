@@ -2328,3 +2328,18 @@ async def test_recovery_probe_metrics_carry_no_speech_id(direct: str, streamed: 
         assert own and not own[0].recovery
     finally:
         await adapter.aclose()
+
+
+def test_sticky_older_success_does_not_replace_newer_selection() -> None:
+    primary, fallback = FakeTTS(), FakeTTS()
+    adapter = FallbackAdapter([primary, fallback], sticky=True)
+    primary_status, fallback_status = adapter._status
+    older = adapter._begin_attempt(fallback_status)  # an older request selects the fallback
+    adapter._begin_attempt(primary_status)  # then another selects the primary
+    newer = adapter._begin_attempt(fallback_status)  # then a newer one the fallback again
+
+    adapter._on_attempt_succeeded(fallback, fallback_status, newer)
+    adapter._on_attempt_succeeded(fallback, fallback_status, older)  # lands last
+
+    # the fallback keeps its newest selection, which outranks the primary's
+    assert adapter._tts_order()[0] == 1
