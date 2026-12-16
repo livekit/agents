@@ -41,6 +41,8 @@ from .version import __version__
 DEFAULT_BASE_URL = "https://developer.voicemaker.in"
 CONVERT_PATH = "/api/v1/voice/convert"
 VOICE_LIST_PATH = "/api/v1/voice/list"
+VOICE_CLONES_PATH = "/api/v1/voice-clones"
+VOICE_CLONES_PAGE_SIZE = 50
 
 DEFAULT_VOICE_ID = "ai3-Jony"
 DEFAULT_LANGUAGE = "en-US"
@@ -226,14 +228,20 @@ class TTS(tts.TTS):
         speed: NotGivenOr[int] = NOT_GIVEN,
         volume: NotGivenOr[int] = NOT_GIVEN,
         pitch: NotGivenOr[int] = NOT_GIVEN,
-        accent_code: NotGivenOr[str] = NOT_GIVEN,
-        pro_engine: NotGivenOr[TTSProEngines | str] = NOT_GIVEN,
-        stability: NotGivenOr[int] = NOT_GIVEN,
-        similarity: NotGivenOr[int] = NOT_GIVEN,
-        style: NotGivenOr[int] = NOT_GIVEN,
-        speaker_boost: NotGivenOr[bool] = NOT_GIVEN,
-        normalization: NotGivenOr[bool] = NOT_GIVEN,
+        accent_code: NotGivenOr[str | None] = NOT_GIVEN,
+        pro_engine: NotGivenOr[TTSProEngines | str | None] = NOT_GIVEN,
+        stability: NotGivenOr[int | None] = NOT_GIVEN,
+        similarity: NotGivenOr[int | None] = NOT_GIVEN,
+        style: NotGivenOr[int | None] = NOT_GIVEN,
+        speaker_boost: NotGivenOr[bool | None] = NOT_GIVEN,
+        normalization: NotGivenOr[bool | None] = NOT_GIVEN,
     ) -> None:
+        """Update the synthesis options. Options left out keep their current value.
+
+        Pass ``None`` for ``accent_code``, ``pro_engine``, ``stability``,
+        ``similarity``, ``style``, ``speaker_boost`` or ``normalization`` to stop
+        sending it, for example after switching from a ProPlus voice to another voice.
+        """
         updates: dict[str, Any] = {
             "voice_id": voice_id,
             "language": language,
@@ -253,16 +261,45 @@ class TTS(tts.TTS):
         }
         for name, value in updates.items():
             if is_given(value):
-                setattr(self._opts, name, value)
+                setattr(self._opts, name, NOT_GIVEN if value is None else value)
+
+    async def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        params: dict[str, str] | None = None,
+    ) -> tuple[int, Any]:
+        try:
+            async with self._ensure_session().request(
+                method,
+                self._base_url + path,
+                headers=self._headers(),
+                json=json_body,
+                params=params,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                return resp.status, await resp.json(content_type=None)
+        except asyncio.TimeoutError as e:
+            raise APITimeoutError() from e
+        except aiohttp.ClientError as e:
+            raise APIConnectionError() from e
+        except ValueError as e:
+            raise APIStatusError(
+                message="Voicemaker API returned an invalid response", status_code=-1
+            ) from e
 
     async def list_voices(
         self, *, language: str | None = None, custom_only: bool = False
     ) -> list[Voice]:
         """List the voices available to this API key.
 
+        Voice clones are not included: use ``list_voice_clones()`` for them.
+
         Args:
             language: Only list voices for this language code, e.g. ``en-US``.
-            custom_only: Only list this account's custom and cloned voices.
+            custom_only: Only list the custom voices assigned to this account.
         """
         body: dict[str, Any] = {}
         if custom_only:
@@ -270,31 +307,33 @@ class TTS(tts.TTS):
         if language:
             body["language"] = language
 
-        try:
-            async with self._ensure_session().post(
-                self._base_url + VOICE_LIST_PATH,
-                headers=self._headers(),
-                json=body,
-                timeout=aiohttp.ClientTimeout(total=30),
-            ) as resp:
-                data = await resp.json(content_type=None)
-        except asyncio.TimeoutError as e:
-            raise APITimeoutError() from e
-        except aiohttp.ClientError as e:
-            raise APIConnectionError() from e
-
+        status, data = await self._request_json("POST", VOICE_LIST_PATH, json_body=body)
         if not isinstance(data, dict) or not data.get("success"):
-            message = data.get("message") if isinstance(data, dict) else None
             # The API answers an empty result with a bare {"success": false}.
             if data == {"success": False}:
                 return []
-            raise APIStatusError(
-                message=message or "Voicemaker voice list request failed",
-                status_code=resp.status,
-                body=data,
-            )
+            raise _api_error(status, data, "Voicemaker voice list request failed")
 
         return [_voice_from_api(v) for v in data.get("data", {}).get("voices_list", [])]
+
+    async def list_voice_clones(self) -> list[Voice]:
+        """List this account's voice clones that are ready to use."""
+        voices: list[Voice] = []
+        page = 1
+        while True:
+            status, data = await self._request_json(
+                "GET",
+                VOICE_CLONES_PATH,
+                params={"page": str(page), "limit": str(VOICE_CLONES_PAGE_SIZE)},
+            )
+            if not isinstance(data, dict) or not data.get("success"):
+                raise _api_error(status, data, "Voicemaker voice clone list request failed")
+
+            items = data.get("data") or []
+            voices.extend(_voice_from_clone(v) for v in items)
+            if len(items) < VOICE_CLONES_PAGE_SIZE or len(voices) >= int(data.get("count") or 0):
+                return voices
+            page += 1
 
     def synthesize(
         self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
@@ -314,6 +353,29 @@ def _voice_from_api(v: dict[str, Any]) -> Voice:
         effects=list(v.get("VoiceEffects") or []),
         supported_languages=list(v.get("SupportedLanguages") or []),
         custom=bool(v.get("custom", False)),
+    )
+
+
+def _voice_from_clone(v: dict[str, Any]) -> Voice:
+    return Voice(
+        voice_id=v.get("VoiceId", ""),
+        engine=v.get("Engine") or "",
+        gender=None,
+        name=v.get("name"),
+        language=None,
+        language_name=None,
+        country=None,
+        effects=[],
+        supported_languages=[],
+        custom=True,
+    )
+
+
+def _api_error(status: int, data: Any, fallback: str) -> APIStatusError:
+    message = data.get("message") if isinstance(data, dict) else None
+    # Some errors come back as JSON with a 200 status.
+    return APIStatusError(
+        message=message or fallback, status_code=status if status != 200 else 400, body=data
     )
 
 

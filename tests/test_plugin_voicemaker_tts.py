@@ -39,6 +39,8 @@ class FakeVoicemaker:
         self.audio_type = audio_type
         self.received: list[dict] = []
         self.auth: list[str | None] = []
+        self.clones = 0  # number of ready voice clones on the account
+        self.clone_pages: list[str] = []
 
     async def convert(self, request: web.Request) -> web.StreamResponse:
         self.received.append(await request.json())
@@ -53,6 +55,13 @@ class FakeVoicemaker:
         for i in range(0, len(audio), 1024):
             await resp.write(audio[i : i + 1024])
         return resp
+
+    async def voice_clones(self, request: web.Request) -> web.Response:
+        page, limit = int(request.query["page"]), int(request.query["limit"])
+        self.clone_pages.append(request.query["page"])
+        ids = range((page - 1) * limit, min(page * limit, self.clones))
+        clones = [{"VoiceId": f"clone-{i}", "name": f"Clone {i}", "Engine": "pro"} for i in ids]
+        return web.json_response({"success": True, "data": clones, "count": self.clones})
 
     async def voices(self, request: web.Request) -> web.Response:
         self.received.append(await request.json())
@@ -89,6 +98,7 @@ async def serve(fake: FakeVoicemaker, **kwargs: object) -> AsyncIterator[voicema
     app = web.Application()
     app.router.add_post("/api/v1/voice/convert", fake.convert)
     app.router.add_post("/api/v1/voice/list", fake.voices)
+    app.router.add_get("/api/v1/voice-clones", fake.voice_clones)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -145,6 +155,20 @@ async def test_options_are_sent() -> None:
     assert body["MasterSpeed"] == "10"
 
 
+async def test_cleared_options_are_not_sent() -> None:
+    fake = FakeVoicemaker()
+    async with serve(fake, voice_id="proplus-Sarah", pro_engine="turbo", stability=60) as tts:
+        tts.update_options(voice_id="ai3-Jony", pro_engine=None, stability=None)
+        assert tts.model == "neural"
+        async for _ in tts.synthesize("Hi.", conn_options=NO_RETRY):
+            pass
+
+    body = fake.received[0]
+    assert body["VoiceId"] == "ai3-Jony"
+    assert "ProEngine" not in body
+    assert "Stability" not in body
+
+
 async def test_error_status_is_raised() -> None:
     fake = FakeVoicemaker(error="Authorization failed.", error_status=401)
     async with serve(fake) as tts:
@@ -184,6 +208,25 @@ async def test_list_voices_empty() -> None:
     async with serve(fake) as tts:
         assert await tts.list_voices(custom_only=True) == []
     assert fake.received == []
+
+
+async def test_list_voice_clones_pages() -> None:
+    fake = FakeVoicemaker()
+    fake.clones = 60
+    async with serve(fake) as tts:
+        clones = await tts.list_voice_clones()
+
+    assert [c.voice_id for c in clones] == [f"clone-{i}" for i in range(60)]
+    assert clones[0].name == "Clone 0"
+    assert all(c.custom for c in clones)
+    assert fake.clone_pages == ["1", "2"]
+
+
+async def test_list_voice_clones_empty() -> None:
+    fake = FakeVoicemaker()
+    async with serve(fake) as tts:
+        assert await tts.list_voice_clones() == []
+    assert fake.clone_pages == ["1"]
 
 
 def test_missing_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
