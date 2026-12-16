@@ -1170,9 +1170,7 @@ class AvatarSession(
                         await self._end_session()
                         previous_ended = self._ended
                     await _pause(self._stop_start, pause)
-                    if self._closed:
-                        return
-                    continue
+                    continue  # a close meanwhile is seen once the token is minted
             break
         info = request.result()
         self.session_info, self.session_id, self._ended = info, info.session_id, False

@@ -1189,6 +1189,21 @@ async def test_a_replacement_waits_a_while_for_a_free_renderer(
     await s.avatar.aclose()
 
 
+async def test_close_ends_the_wait_for_a_free_renderer(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(atmee_avatar, "_NO_CAPACITY_RETRY_BOUNDS", (30.0, 30.0))
+    s = await _started_avatar(fake)
+    fake.script("POST", START, 503, {"error": "no_capacity"})
+    s.room.emit("participant_disconnected", renderer("PA_1"))
+    await _until(lambda: len(fake.calls("POST", START)) == 2)
+    await asyncio.sleep(0.02)  # now waiting to ask again
+    await asyncio.wait_for(s.avatar.aclose(), timeout=0.2)
+    await asyncio.sleep(0.02)
+    assert len(fake.calls("POST", START)) == 2 and not s.events["avatar_lost"]
+    assert s.avatar._replace_task is not None and s.avatar._replace_task.done()
+
+
 @pytest.fixture
 def removals(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Run in a job whose room is connected: the avatar participants it removes."""
