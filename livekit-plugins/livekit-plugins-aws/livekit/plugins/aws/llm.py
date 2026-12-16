@@ -205,7 +205,7 @@ class LLM(llm.LLM):
     def provider(self) -> str:
         return "AWS Bedrock"
 
-    async def _get_client(self) -> Any:
+    async def _get_client(self, connect_timeout: float) -> Any:
         loop = asyncio.get_running_loop()
         async with self._client_locks.setdefault(loop, asyncio.Lock()):
             if loop not in self._clients:
@@ -214,6 +214,10 @@ class LLM(llm.LLM):
                     # aiobotocore drops idle connections after 12 s by default, shorter than
                     # a typical pause between turns
                     connector_args={"keepalive_timeout": 120},
+                    # the stream retries through `conn_options`, so boto's own retries would
+                    # multiply them; connect within the caller's timeout, as the Polly TTS does
+                    connect_timeout=connect_timeout,
+                    retries={"mode": "standard", "total_max_attempts": 1},
                 )
                 context = self._session.create_client("bedrock-runtime", config=config)
                 self._clients[loop] = (context, await context.__aenter__())
@@ -369,7 +373,7 @@ class LLMStream(llm.LLMStream):
     async def _run(self) -> None:
         retryable = True
         try:
-            client = await self._llm._get_client()
+            client = await self._llm._get_client(self._conn_options.timeout)
             try:
                 response = await client.converse_stream(**self._opts)
             except ClientError as e:
