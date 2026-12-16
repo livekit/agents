@@ -948,6 +948,195 @@ async def test_opt_in_preflight_follows_probability_and_transcript_changes() -> 
         await stream.aclose()
 
 
+def _turn_prediction_stt(**kwargs: Any) -> elevenlabs_stt.STT:
+    return elevenlabs_stt.STT(
+        api_key="test-key", model="scribe_v3_live", commit_strategy="turn_prediction", **kwargs
+    )
+
+
+def _attached_stream(instance: elevenlabs_stt.STT) -> elevenlabs_stt.SpeechStream:
+    stream = _new_stream()
+    stream._opts = instance._opts
+    stream._stt = instance
+    instance._streams.add(stream)
+    return stream
+
+
+async def test_connect_ws_sends_turn_thresholds() -> None:
+    instance = _turn_prediction_stt(end_of_turn_threshold=0.8, eager_end_of_turn_threshold=0.5)
+    query = URL(await _connect_ws_url(_attached_stream(instance))).query
+
+    assert query["end_of_turn_threshold"] == "0.8"
+    assert query["eager_end_of_turn_threshold"] == "0.5"
+
+
+async def test_connect_ws_omits_turn_thresholds_by_default() -> None:
+    url = await _connect_ws_url(_attached_stream(_turn_prediction_stt()))
+
+    assert "end_of_turn_threshold" not in url
+
+
+@pytest.mark.parametrize("option", ["end_of_turn_threshold", "eager_end_of_turn_threshold"])
+@pytest.mark.parametrize("strategy", [NOT_GIVEN, "manual", "vad"])
+def test_turn_thresholds_require_turn_prediction(option: str, strategy: Any) -> None:
+    with pytest.raises(ValueError, match=f"{option} requires commit_strategy"):
+        elevenlabs_stt.STT(
+            api_key="test-key", model="scribe_v3_live", commit_strategy=strategy, **{option: 0.8}
+        )
+
+
+@pytest.mark.parametrize(
+    "thresholds",
+    [
+        {"eager_end_of_turn_threshold": 0.95},  # above the server's default of 0.9
+        {"eager_end_of_turn_threshold": 0.8, "end_of_turn_threshold": 0.7},
+        {"eager_end_of_turn_threshold": float("nan")},
+    ],
+)
+def test_eager_threshold_cannot_exceed_end_of_turn_threshold(thresholds: dict) -> None:
+    with pytest.raises(ValueError, match="must be less than or equal to end_of_turn_threshold"):
+        _turn_prediction_stt(**thresholds)
+
+
+def test_eager_threshold_may_equal_end_of_turn_threshold() -> None:
+    instance = _turn_prediction_stt(end_of_turn_threshold=0.8, eager_end_of_turn_threshold=0.8)
+
+    assert instance._opts.eager_end_of_turn_threshold == 0.8
+
+
+def test_eager_threshold_cannot_be_combined_with_preflight_threshold() -> None:
+    with pytest.raises(ValueError, match="set only one of them"):
+        _turn_prediction_stt(eager_end_of_turn_threshold=0.5, preflight_threshold=0.7)
+
+
+def test_preflight_threshold_is_bounded_by_end_of_turn_threshold() -> None:
+    assert _turn_prediction_stt(end_of_turn_threshold=0.95, preflight_threshold=0.92)
+    with pytest.raises(ValueError, match="less than 0.7"):
+        _turn_prediction_stt(end_of_turn_threshold=0.7, preflight_threshold=0.8)
+
+
+async def test_update_options_sets_turn_thresholds_and_reconnects_active_stream() -> None:
+    instance = _turn_prediction_stt()
+    stream = _attached_stream(instance)
+
+    instance.update_options(end_of_turn_threshold=0.8, eager_end_of_turn_threshold=0.5)
+    assert stream._reconnect_event.is_set()
+    query = URL(await _connect_ws_url(stream)).query
+    assert query["end_of_turn_threshold"] == "0.8"
+    assert query["eager_end_of_turn_threshold"] == "0.5"
+
+    # streams share the STT's options, so a change on one stream goes through the STT
+    stream._reconnect_event.clear()
+    stream.update_options(eager_end_of_turn_threshold=0.6)
+    assert stream._reconnect_event.is_set()
+    assert instance._opts.eager_end_of_turn_threshold == 0.6
+
+
+def test_update_options_validates_turn_thresholds_before_changing_options() -> None:
+    instance = _turn_prediction_stt(end_of_turn_threshold=0.8, eager_end_of_turn_threshold=0.5)
+    stream = _attached_stream(instance)
+
+    with pytest.raises(ValueError, match="must be less than or equal to end_of_turn_threshold"):
+        # the stored eager threshold is checked against the new end of turn threshold
+        instance.update_options(end_of_turn_threshold=0.4, no_verbatim=True)
+    with pytest.raises(ValueError, match="requires commit_strategy"):
+        instance.update_options(commit_strategy="vad", eager_end_of_turn_threshold=0.6)
+
+    assert instance._opts.end_of_turn_threshold == 0.8
+    assert instance._opts.eager_end_of_turn_threshold == 0.5
+    assert instance._opts.no_verbatim is False
+    assert instance._opts.resolved_commit_strategy == "turn_prediction"
+    assert not stream._reconnect_event.is_set()
+
+
+async def test_turn_thresholds_are_not_sent_after_leaving_turn_prediction() -> None:
+    # the server rejects the session when they come with another commit strategy
+    instance = _turn_prediction_stt(end_of_turn_threshold=0.8, eager_end_of_turn_threshold=0.5)
+    stream = _attached_stream(instance)
+
+    instance.update_options(commit_strategy="vad")
+
+    assert "end_of_turn_threshold" not in await _connect_ws_url(stream)
+
+
+@pytest.mark.virtual_time
+async def test_eager_end_of_turn_and_turn_resumed_drive_preflight() -> None:
+    ws = _FakeWS()
+    stream = _live_stream(
+        ws,
+        model="scribe_v3_live",
+        commit_strategy="turn_prediction",
+        eager_end_of_turn_threshold=0.5,
+    )
+    try:
+        for message in (
+            # nothing to reply to before the turn has started
+            {"message_type": "eager_end_of_turn", "text": "move it", "turn_probability": 0.6},
+            {**_partial_transcript("move it to Wednesday"), "turn_probability": 0.3},
+            {
+                "message_type": "eager_end_of_turn",
+                "text": "move it to Wednesday",
+                "turn_probability": 0.55,
+            },
+            {"message_type": "turn_resumed", "text": "move it to Wednesday instead"},
+            {**_partial_transcript("move it to Wednesday instead of"), "turn_probability": 0.2},
+            {
+                "message_type": "eager_end_of_turn",
+                "text": "move it to Wednesday instead of Thursday",
+                "turn_probability": 0.7,
+            },
+            _committed_transcript("move it to Wednesday instead of Thursday"),
+            _committed_transcript("move it to Wednesday instead of Thursday", with_timestamps=True),
+        ):
+            ws.received.put_nowait(message)
+
+        events = [await asyncio.wait_for(anext(stream), timeout=1) for _ in range(8)]
+        event_type = stt.SpeechEventType
+        assert [
+            (event.type, event.alternatives[0].text if event.alternatives else "")
+            for event in events
+        ] == [
+            (event_type.START_OF_SPEECH, ""),
+            (event_type.INTERIM_TRANSCRIPT, "move it to Wednesday"),
+            (event_type.PREFLIGHT_TRANSCRIPT, "move it to Wednesday"),
+            (event_type.INTERIM_TRANSCRIPT, "move it to Wednesday instead"),
+            (event_type.INTERIM_TRANSCRIPT, "move it to Wednesday instead of"),
+            (event_type.PREFLIGHT_TRANSCRIPT, "move it to Wednesday instead of Thursday"),
+            (event_type.FINAL_TRANSCRIPT, "move it to Wednesday instead of Thursday"),
+            (event_type.END_OF_SPEECH, "move it to Wednesday instead of Thursday"),
+        ]
+    finally:
+        await stream.aclose()
+
+
+def test_eager_end_of_turn_waits_for_the_previous_segment_final() -> None:
+    # the preflight is appended to the finals the session already has, so one sent between
+    # the two copies of a commit would be missing that segment
+    stream = _new_stream(commit_strategy="turn_prediction", include_timestamps=True)
+    stream._opts.model_id = "scribe_v3_live"
+    eager = {"message_type": "eager_end_of_turn", "text": "and then", "turn_probability": 0.6}
+
+    stream._process_stream_event(_partial_transcript("first segment"))
+    stream._process_stream_event(_committed_transcript("first segment"))
+    stream._process_stream_event(eager)
+    assert stt.SpeechEventType.PREFLIGHT_TRANSCRIPT not in [e.type for e in stream._event_ch.events]
+
+
+def test_forced_commit_guard_follows_end_of_turn_threshold() -> None:
+    opts = _turn_prediction_stt(end_of_turn_threshold=0.7)._opts
+    detection = TurnDetection(opts=opts, vad=None, on_end_of_speech=lambda: None)
+    detection._vad_speaking = True
+
+    def _is_forced_commit(probability: float) -> bool:
+        detection._audio_duration_since_commit = 36.0
+        detection._last_turn_probability = probability
+        return detection._classify_commit(has_text=True)[0]
+
+    assert _is_forced_commit(0.6) is True
+    # at or above the configured threshold the server committed because the turn ended
+    assert _is_forced_commit(0.75) is False
+
+
 # Scribe rejects a commit with less audio than this since the previous one
 _MIN_COMMIT_MS = 300
 
