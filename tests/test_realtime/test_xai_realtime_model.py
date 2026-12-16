@@ -666,3 +666,29 @@ def test_pending_say_ids_are_consumed_fifo() -> None:
 
     assert tagged == ["say_first", "say_second"]
     assert list(session._pending_say_event_ids) == []
+
+
+async def test_xai_session_does_not_shorten_36_char_item_ids() -> None:
+    model = RealtimeModel(api_key="test-key")
+    session = model.session()
+    try:
+        server_id = "123e4567-e89b-12d3-a456-426614174000"
+
+        truncate = {"type": "conversation.item.truncate", "item_id": server_id, "audio_end_ms": 250}
+        delete = {"type": "conversation.item.delete", "item_id": server_id}
+        create = {
+            "type": "conversation.item.create",
+            "previous_item_id": server_id,
+            "item": {"id": server_id, "type": "message"},
+        }
+
+        for event in (truncate, delete, create):
+            session._item_ids.shorten(event)
+
+        assert truncate["item_id"] == server_id
+        assert delete["item_id"] == server_id
+        assert create["previous_item_id"] == server_id
+        assert create["item"]["id"] == server_id
+    finally:
+        await session.aclose()
+        await model.aclose()
