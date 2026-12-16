@@ -1,0 +1,417 @@
+# Copyright 2026 LiveKit, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from dataclasses import dataclass, replace
+from typing import Any
+
+import aiohttp
+
+from livekit.agents import (
+    APIConnectionError,
+    APIConnectOptions,
+    APIError,
+    APIStatusError,
+    APITimeoutError,
+    tts,
+    utils,
+)
+from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
+from livekit.agents.utils import is_given
+
+from .log import logger
+from .models import TTSEncoding, TTSEngines, TTSMasterSettings, TTSProEngines
+from .version import __version__
+
+DEFAULT_BASE_URL = "https://developer.voicemaker.in"
+CONVERT_PATH = "/api/v1/voice/convert"
+VOICE_LIST_PATH = "/api/v1/voice/list"
+
+DEFAULT_VOICE_ID = "ai3-Jony"
+DEFAULT_LANGUAGE = "en-US"
+DEFAULT_ENGINE: TTSEngines = "neural"
+DEFAULT_SAMPLE_RATE = 24000
+NUM_CHANNELS = 1
+
+# Text longer than this is not streamed by the Voicemaker API: it is synthesized
+# in full before the first byte is returned. The agent pipeline sends one sentence
+# at a time, so this only matters for direct calls to ``synthesize()``.
+STREAMING_TEXT_LIMIT = 3000
+
+_MIME_TYPES: dict[str, str] = {"mp3": "audio/mpeg", "wav": "audio/wav"}
+
+
+@dataclass
+class Voice:
+    voice_id: str
+    engine: str
+    gender: str | None
+    name: str | None
+    language: str | None
+    language_name: str | None
+    country: str | None
+    effects: list[str]
+    supported_languages: list[str]
+    custom: bool
+
+
+@dataclass
+class _TTSOptions:
+    voice_id: str
+    language: str
+    engine: TTSEngines | str
+    encoding: TTSEncoding
+    sample_rate: int
+    effect: str
+    master_settings: TTSMasterSettings | str
+    speed: int
+    volume: int
+    pitch: int
+    accent_code: NotGivenOr[str]
+    pro_engine: NotGivenOr[TTSProEngines | str]
+    stability: NotGivenOr[int]
+    similarity: NotGivenOr[int]
+    style: NotGivenOr[int]
+    speaker_boost: NotGivenOr[bool]
+    normalization: NotGivenOr[bool]
+
+
+class TTS(tts.TTS):
+    def __init__(
+        self,
+        *,
+        voice_id: str = DEFAULT_VOICE_ID,
+        language: str = DEFAULT_LANGUAGE,
+        engine: TTSEngines | str = DEFAULT_ENGINE,
+        encoding: TTSEncoding = "mp3",
+        sample_rate: int = DEFAULT_SAMPLE_RATE,
+        effect: str = "default",
+        master_settings: TTSMasterSettings | str = "advanced_v1",
+        speed: int = 0,
+        volume: int = 0,
+        pitch: int = 0,
+        accent_code: NotGivenOr[str] = NOT_GIVEN,
+        pro_engine: NotGivenOr[TTSProEngines | str] = NOT_GIVEN,
+        stability: NotGivenOr[int] = NOT_GIVEN,
+        similarity: NotGivenOr[int] = NOT_GIVEN,
+        style: NotGivenOr[int] = NOT_GIVEN,
+        speaker_boost: NotGivenOr[bool] = NOT_GIVEN,
+        normalization: NotGivenOr[bool] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        base_url: str = DEFAULT_BASE_URL,
+        http_session: aiohttp.ClientSession | None = None,
+    ) -> None:
+        """Create a new instance of Voicemaker TTS.
+
+        Uses the ``/api/v1/voice/convert`` endpoint with ``ResponseType: stream``,
+        so audio is played as soon as the first bytes arrive. The agent pipeline
+        wraps this TTS in a ``StreamAdapter`` and sends one sentence per request.
+
+        Audio streams with the lowest latency on Pro (``pro1-*``), ProPlus
+        (``proplus-*``) and AI3 (``ai3-*``) voices, with ``encoding="mp3"`` and with
+        ``speed``, ``volume`` and ``pitch`` left at ``0`` and ``master_settings``
+        left at ``advanced_v1``. Other settings still work, but the audio is
+        returned only after the whole sentence is synthesized.
+
+        Args:
+            voice_id: Voicemaker voice id, e.g. ``ai3-Jony`` or ``proplus-Sarah``.
+                See ``list_voices()`` or https://developer.voicemaker.in/apidocs.
+            language: Language code of the voice, e.g. ``en-US``. Use
+                ``multi-lang`` for Pro multilingual voices.
+            engine: ``neural`` or ``standard``.
+            encoding: Audio format requested from the API, ``mp3`` or ``wav``.
+            sample_rate: Output sample rate in Hz.
+            effect: Voice effect, e.g. ``default``. Availability depends on the voice.
+            master_settings: ``advanced_v1`` or ``advanced_v2``.
+            speed: Speaking speed, ``-100`` to ``100``.
+            volume: Volume, ``-20`` to ``20``.
+            pitch: Pitch, ``-100`` to ``100``.
+            accent_code: Accent or language override, e.g. ``fr-FR`` or ``auto``.
+            pro_engine: ProPlus engine: ``turbo``, ``highres``, ``expressive`` or
+                ``expressive-v2``.
+            stability: ProPlus and custom Pro voices, ``0`` to ``100``.
+            similarity: ProPlus and custom Pro voices, ``0`` to ``100``.
+            style: ProPlus voices.
+            speaker_boost: ProPlus voices.
+            normalization: Normalize text (numbers, dates) before synthesis.
+            api_key: Voicemaker API key. Falls back to the ``VOICEMAKER_API_KEY``
+                environment variable.
+            base_url: Override the Voicemaker API base URL.
+            http_session: An existing ``aiohttp.ClientSession`` to use.
+        """
+        if encoding not in _MIME_TYPES:
+            raise ValueError(f"unsupported encoding {encoding!r}, use 'mp3' or 'wav'")
+
+        super().__init__(
+            capabilities=tts.TTSCapabilities(streaming=False),
+            sample_rate=sample_rate,
+            num_channels=NUM_CHANNELS,
+        )
+
+        resolved_key = api_key if is_given(api_key) else os.environ.get("VOICEMAKER_API_KEY")
+        if not resolved_key:
+            raise ValueError(
+                "Voicemaker API key is required, either as the api_key argument "
+                "or via the VOICEMAKER_API_KEY environment variable"
+            )
+
+        self._api_key = resolved_key
+        self._base_url = base_url.rstrip("/")
+        self._session = http_session
+        self._opts = _TTSOptions(
+            voice_id=voice_id,
+            language=language,
+            engine=engine,
+            encoding=encoding,
+            sample_rate=sample_rate,
+            effect=effect,
+            master_settings=master_settings,
+            speed=speed,
+            volume=volume,
+            pitch=pitch,
+            accent_code=accent_code,
+            pro_engine=pro_engine,
+            stability=stability,
+            similarity=similarity,
+            style=style,
+            speaker_boost=speaker_boost,
+            normalization=normalization,
+        )
+
+    @property
+    def model(self) -> str:
+        if is_given(self._opts.pro_engine):
+            return str(self._opts.pro_engine)
+        return str(self._opts.engine)
+
+    @property
+    def provider(self) -> str:
+        return "Voicemaker"
+
+    def _ensure_session(self) -> aiohttp.ClientSession:
+        if not self._session:
+            self._session = utils.http_context.http_session()
+        return self._session
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": f"livekit-plugins-voicemaker/{__version__}",
+        }
+
+    def update_options(
+        self,
+        *,
+        voice_id: NotGivenOr[str] = NOT_GIVEN,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        engine: NotGivenOr[TTSEngines | str] = NOT_GIVEN,
+        effect: NotGivenOr[str] = NOT_GIVEN,
+        master_settings: NotGivenOr[TTSMasterSettings | str] = NOT_GIVEN,
+        speed: NotGivenOr[int] = NOT_GIVEN,
+        volume: NotGivenOr[int] = NOT_GIVEN,
+        pitch: NotGivenOr[int] = NOT_GIVEN,
+        accent_code: NotGivenOr[str] = NOT_GIVEN,
+        pro_engine: NotGivenOr[TTSProEngines | str] = NOT_GIVEN,
+        stability: NotGivenOr[int] = NOT_GIVEN,
+        similarity: NotGivenOr[int] = NOT_GIVEN,
+        style: NotGivenOr[int] = NOT_GIVEN,
+        speaker_boost: NotGivenOr[bool] = NOT_GIVEN,
+        normalization: NotGivenOr[bool] = NOT_GIVEN,
+    ) -> None:
+        updates: dict[str, Any] = {
+            "voice_id": voice_id,
+            "language": language,
+            "engine": engine,
+            "effect": effect,
+            "master_settings": master_settings,
+            "speed": speed,
+            "volume": volume,
+            "pitch": pitch,
+            "accent_code": accent_code,
+            "pro_engine": pro_engine,
+            "stability": stability,
+            "similarity": similarity,
+            "style": style,
+            "speaker_boost": speaker_boost,
+            "normalization": normalization,
+        }
+        for name, value in updates.items():
+            if is_given(value):
+                setattr(self._opts, name, value)
+
+    async def list_voices(
+        self, *, language: str | None = None, custom_only: bool = False
+    ) -> list[Voice]:
+        """List the voices available to this API key.
+
+        Args:
+            language: Only list voices for this language code, e.g. ``en-US``.
+            custom_only: Only list this account's custom and cloned voices.
+        """
+        body: dict[str, Any] = {}
+        if custom_only:
+            body["custom"] = True
+        if language:
+            body["language"] = language
+
+        try:
+            async with self._ensure_session().post(
+                self._base_url + VOICE_LIST_PATH,
+                headers=self._headers(),
+                json=body,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                data = await resp.json(content_type=None)
+        except asyncio.TimeoutError as e:
+            raise APITimeoutError() from e
+        except aiohttp.ClientError as e:
+            raise APIConnectionError() from e
+
+        if not isinstance(data, dict) or not data.get("success"):
+            message = data.get("message") if isinstance(data, dict) else None
+            # The API answers an empty result with a bare {"success": false}.
+            if data == {"success": False}:
+                return []
+            raise APIStatusError(
+                message=message or "Voicemaker voice list request failed",
+                status_code=resp.status,
+                body=data,
+            )
+
+        return [_voice_from_api(v) for v in data.get("data", {}).get("voices_list", [])]
+
+    def synthesize(
+        self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+    ) -> ChunkedStream:
+        return ChunkedStream(tts=self, input_text=text, conn_options=conn_options)
+
+
+def _voice_from_api(v: dict[str, Any]) -> Voice:
+    return Voice(
+        voice_id=v.get("VoiceId", ""),
+        engine=v.get("Engine", ""),
+        gender=v.get("VoiceGender"),
+        name=v.get("VoiceWebname"),
+        language=v.get("Language"),
+        language_name=v.get("LanguageName"),
+        country=v.get("Country"),
+        effects=list(v.get("VoiceEffects") or []),
+        supported_languages=list(v.get("SupportedLanguages") or []),
+        custom=bool(v.get("custom", False)),
+    )
+
+
+def _build_payload(text: str, opts: _TTSOptions) -> dict[str, Any]:
+    # The API expects these numeric settings as strings.
+    payload: dict[str, Any] = {
+        "Engine": opts.engine,
+        "VoiceId": opts.voice_id,
+        "LanguageCode": opts.language,
+        "Text": text,
+        "OutputFormat": opts.encoding,
+        "SampleRate": str(opts.sample_rate),
+        "Effect": opts.effect,
+        "MasterSettings": opts.master_settings,
+        "MasterSpeed": str(opts.speed),
+        "MasterVolume": str(opts.volume),
+        "MasterPitch": str(opts.pitch),
+        "ResponseType": "stream",
+    }
+    optional: dict[str, Any] = {
+        "AccentCode": opts.accent_code,
+        "ProEngine": opts.pro_engine,
+        "Stability": opts.stability,
+        "Similarity": opts.similarity,
+        "Style": opts.style,
+        "SpeakerBoost": opts.speaker_boost,
+        "Normalization": opts.normalization,
+    }
+    for key, value in optional.items():
+        if is_given(value):
+            payload[key] = value
+    return payload
+
+
+def _error_message(body: bytes) -> tuple[str, Any]:
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return body.decode("utf-8", errors="replace")[:500] or "Voicemaker API error", None
+    if isinstance(data, dict):
+        return str(data.get("message") or "Voicemaker API error"), data
+    return "Voicemaker API error", data
+
+
+class ChunkedStream(tts.ChunkedStream):
+    def __init__(self, *, tts: TTS, input_text: str, conn_options: APIConnectOptions) -> None:
+        super().__init__(tts=tts, input_text=input_text, conn_options=conn_options)
+        self._tts: TTS = tts
+        self._opts = replace(tts._opts)
+
+    async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        if len(self._input_text) > STREAMING_TEXT_LIMIT:
+            logger.warning(
+                "text is longer than the Voicemaker streaming limit, audio will start "
+                "only after the whole text is synthesized",
+                extra={"length": len(self._input_text), "limit": STREAMING_TEXT_LIMIT},
+            )
+
+        request_id = utils.shortuuid()
+        try:
+            async with self._tts._ensure_session().post(
+                self._tts._base_url + CONVERT_PATH,
+                headers=self._tts._headers(),
+                json=_build_payload(self._input_text, self._opts),
+                timeout=aiohttp.ClientTimeout(
+                    total=None,
+                    sock_connect=self._conn_options.timeout,
+                    sock_read=self._conn_options.timeout,
+                ),
+            ) as resp:
+                content_type = resp.headers.get("Content-Type", "").lower()
+                # Errors come back as JSON, sometimes with a 200 status.
+                if resp.status != 200 or content_type.startswith("application/json"):
+                    message, body = _error_message(await resp.read())
+                    raise APIStatusError(
+                        message=message,
+                        status_code=resp.status if resp.status != 200 else 400,
+                        request_id=request_id,
+                        body=body,
+                    )
+
+                output_emitter.initialize(
+                    request_id=request_id,
+                    sample_rate=self._opts.sample_rate,
+                    num_channels=NUM_CHANNELS,
+                    mime_type=_MIME_TYPES[self._opts.encoding],
+                )
+                async for data, _ in resp.content.iter_chunks():
+                    if data:
+                        output_emitter.push(data)
+                output_emitter.flush()
+        except asyncio.TimeoutError as e:
+            raise APITimeoutError() from e
+        except APIError:
+            raise
+        except aiohttp.ClientResponseError as e:
+            raise APIStatusError(
+                message=e.message, status_code=e.status, request_id=request_id, body=None
+            ) from e
+        except aiohttp.ClientError as e:
+            raise APIConnectionError() from e

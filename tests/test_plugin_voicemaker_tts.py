@@ -1,0 +1,197 @@
+from __future__ import annotations
+
+import contextlib
+import io
+import wave
+from collections.abc import AsyncIterator
+
+import aiohttp
+import pytest
+from aiohttp import web
+
+from livekit.agents import APIConnectOptions, APIStatusError
+from livekit.plugins import voicemaker
+
+pytestmark = pytest.mark.unit
+
+NO_RETRY = APIConnectOptions(max_retry=0, timeout=2.0)
+
+
+def _wav(sample_rate: int = 24000, ms: int = 100) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sample_rate)
+        w.writeframes(b"\x01\x00" * (sample_rate * ms // 1000))
+    return buf.getvalue()
+
+
+class FakeVoicemaker:
+    """A minimal Voicemaker API: /api/v1/voice/convert streams a WAV file, or replies
+    with a JSON error the way the real API does (sometimes with a 200 status)."""
+
+    def __init__(
+        self, *, error: str | None = None, error_status: int = 400, audio_type: str = "audio/wav"
+    ) -> None:
+        self.error = error
+        self.error_status = error_status
+        self.audio_type = audio_type
+        self.received: list[dict] = []
+        self.auth: list[str | None] = []
+
+    async def convert(self, request: web.Request) -> web.StreamResponse:
+        self.received.append(await request.json())
+        self.auth.append(request.headers.get("Authorization"))
+        if self.error:
+            return web.json_response(
+                {"success": False, "message": self.error}, status=self.error_status
+            )
+        resp = web.StreamResponse(headers={"Content-Type": self.audio_type})
+        await resp.prepare(request)
+        audio = _wav()
+        for i in range(0, len(audio), 1024):
+            await resp.write(audio[i : i + 1024])
+        return resp
+
+    async def voices(self, request: web.Request) -> web.Response:
+        self.received.append(await request.json())
+        return web.json_response(
+            {
+                "success": True,
+                "data": {
+                    "voices_list": [
+                        {
+                            "Engine": "neural",
+                            "VoiceId": "ai3-Jony",
+                            "VoiceGender": "Male",
+                            "VoiceWebname": "Jony",
+                            "Country": "US",
+                            "Language": "en-US",
+                            "LanguageName": "English, US",
+                            "VoiceEffects": ["default"],
+                            "SupportedLanguages": [],
+                        }
+                    ],
+                    "count": 1,
+                },
+            }
+        )
+
+
+async def _empty_voices(request: web.Request) -> web.Response:
+    # The real API answers "no voices found" with a bare 400 {"success": false}.
+    return web.json_response({"success": False}, status=400)
+
+
+@contextlib.asynccontextmanager
+async def serve(fake: FakeVoicemaker, **kwargs: object) -> AsyncIterator[voicemaker.TTS]:
+    app = web.Application()
+    app.router.add_post("/api/v1/voice/convert", fake.convert)
+    app.router.add_post("/api/v1/voice/list", fake.voices)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    async with aiohttp.ClientSession() as session:
+        tts = voicemaker.TTS(
+            api_key="key",
+            base_url=f"http://127.0.0.1:{port}",
+            http_session=session,
+            encoding="wav",
+            **kwargs,  # type: ignore[arg-type]
+        )
+        try:
+            yield tts
+        finally:
+            await tts.aclose()
+            await runner.cleanup()
+
+
+async def test_synthesize_streams_audio() -> None:
+    fake = FakeVoicemaker()
+    async with serve(fake) as tts:
+        frames = [ev.frame async for ev in tts.synthesize("Hello there.", conn_options=NO_RETRY)]
+
+    assert frames
+    assert sum(f.samples_per_channel for f in frames) == pytest.approx(2400, abs=480)
+    assert fake.auth == ["Bearer key"]
+    body = fake.received[0]
+    assert body["Text"] == "Hello there."
+    assert body["VoiceId"] == voicemaker.DEFAULT_VOICE_ID
+    assert body["LanguageCode"] == "en-US"
+    assert body["ResponseType"] == "stream"
+    assert body["OutputFormat"] == "wav"
+    assert body["SampleRate"] == "24000"
+    assert body["MasterSpeed"] == "0"
+    assert "ProEngine" not in body
+
+
+async def test_options_are_sent() -> None:
+    fake = FakeVoicemaker()
+    async with serve(fake, voice_id="proplus-Sarah", language="multi-lang") as tts:
+        tts.update_options(pro_engine="turbo", stability=60, speed=10)
+        assert tts.model == "turbo"
+        assert tts.provider == "Voicemaker"
+        async for _ in tts.synthesize("Hi.", conn_options=NO_RETRY):
+            pass
+
+    body = fake.received[0]
+    assert body["VoiceId"] == "proplus-Sarah"
+    assert body["LanguageCode"] == "multi-lang"
+    assert body["ProEngine"] == "turbo"
+    assert body["Stability"] == 60
+    assert body["MasterSpeed"] == "10"
+
+
+async def test_error_status_is_raised() -> None:
+    fake = FakeVoicemaker(error="Authorization failed.", error_status=401)
+    async with serve(fake) as tts:
+        with pytest.raises(APIStatusError) as exc:
+            async for _ in tts.synthesize("Hi.", conn_options=NO_RETRY):
+                pass
+
+    assert exc.value.status_code == 401
+    assert exc.value.retryable is False
+    assert "Authorization failed." in exc.value.message
+
+
+async def test_json_error_with_200_status_is_raised() -> None:
+    fake = FakeVoicemaker(error="Error 012", error_status=200)
+    async with serve(fake) as tts:
+        with pytest.raises(APIStatusError) as exc:
+            async for _ in tts.synthesize("Hi.", conn_options=NO_RETRY):
+                pass
+
+    assert exc.value.status_code == 400
+    assert exc.value.retryable is False
+
+
+async def test_list_voices() -> None:
+    fake = FakeVoicemaker()
+    async with serve(fake) as tts:
+        voices = await tts.list_voices(language="en-US")
+
+    assert [v.voice_id for v in voices] == ["ai3-Jony"]
+    assert voices[0].gender == "Male"
+    assert fake.received[0] == {"language": "en-US"}
+
+
+async def test_list_voices_empty() -> None:
+    fake = FakeVoicemaker()
+    fake.voices = _empty_voices  # type: ignore[method-assign]
+    async with serve(fake) as tts:
+        assert await tts.list_voices(custom_only=True) == []
+    assert fake.received == []
+
+
+def test_missing_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("VOICEMAKER_API_KEY", raising=False)
+    with pytest.raises(ValueError):
+        voicemaker.TTS()
+
+
+def test_bad_encoding() -> None:
+    with pytest.raises(ValueError):
+        voicemaker.TTS(api_key="key", encoding="ogg")  # type: ignore[arg-type]
