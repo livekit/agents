@@ -61,17 +61,11 @@ class TTSCapabilities:
 
 # set inside a FallbackAdapter's recovery probes. The streams a probe opens, and the tasks
 # they start, inherit it: a probe's failure stays on the probe stream instead of becoming an
-# `error` event on the instance, which a session using that instance directly would count
+# `error` event on the instance, which a session using that instance directly would count.
+# TTS.emit clears it while listeners run, so a request a listener starts is a real one.
 _in_recovery_probe: ContextVar[bool] = ContextVar("tts_fallback_in_recovery_probe", default=False)
-
-
-def _emit_outside_probe(emitter: rtc.EventEmitter[Any], event: str, *args: Any) -> None:
-    """Emit with the probe flag cleared, so a task a listener starts is not taken for a probe."""
-    token = _in_recovery_probe.set(False)
-    try:
-        emitter.emit(event, *args)
-    finally:
-        _in_recovery_probe.reset(token)
+# while TTS.emit runs listeners: whether the event was emitted from a recovery probe
+_event_from_probe: ContextVar[bool] = ContextVar("tts_event_from_recovery_probe", default=False)
 
 
 @dataclass
@@ -178,6 +172,17 @@ class TTS(
         # read this to batch into larger chunks (continuous prosody); False (the
         # default) means per-sentence chunking. See `_set_expressive`.
         self._expressive: bool = False
+
+    def emit(self, event: Literal["metrics_collected", "error"] | TEvent, *args: Any) -> None:
+        # listeners never run as part of a recovery probe (see `_in_recovery_probe`); they can
+        # still tell a probe's events apart through `_event_from_probe`
+        probe_token = _in_recovery_probe.set(False)
+        origin_token = _event_from_probe.set(probe_token.old_value is True)
+        try:
+            super().emit(event, *args)
+        finally:
+            _event_from_probe.reset(origin_token)
+            _in_recovery_probe.reset(probe_token)
 
     @property
     def markup(self) -> Markup:
@@ -397,7 +402,7 @@ class ChunkedStream(ABC):
             self._tts_request_span.set_attribute(
                 trace_types.ATTR_TTS_METRICS, metrics.model_dump_json()
             )
-        _emit_outside_probe(self._tts, "metrics_collected", metrics)
+        self._tts.emit("metrics_collected", metrics)
 
     async def collect(self) -> rtc.AudioFrame:
         """Utility method to collect every frame in a single call"""
@@ -772,7 +777,7 @@ class SynthesizeStream(ABC):
                 self._tts_request_span.set_attribute(
                     trace_types.ATTR_TTS_METRICS, metrics.model_dump_json()
                 )
-            _emit_outside_probe(self._tts, "metrics_collected", metrics)
+            self._tts.emit("metrics_collected", metrics)
 
             audio_duration = 0.0
             ttfb = -1.0

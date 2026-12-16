@@ -25,7 +25,7 @@ from .tts import (
     SynthesizedAudio,
     SynthesizeStream,
     TTSCapabilities,
-    _emit_outside_probe,
+    _event_from_probe,
     _in_recovery_probe,
 )
 
@@ -226,16 +226,14 @@ class FallbackAdapter(
         status.selection_id = max(status.selection_id, attempt_id)
         if self._sticky and not status.available:
             status.available = True
-            _emit_outside_probe(
-                self, "tts_availability_changed", AvailabilityChangedEvent(tts=tts, available=True)
-            )
+            self.emit("tts_availability_changed", AvailabilityChangedEvent(tts=tts, available=True))
 
     def _on_metrics_collected(self, *args: Any, **kwargs: Any) -> None:
         self.emit("metrics_collected", *args, **kwargs)
 
     def _fallback_forwarder(self, status: _TTSStatus) -> Callable[..., None]:
         def forward(*args: Any, **kwargs: Any) -> None:
-            if status.serving and not _in_recovery_probe.get():
+            if status.serving and not _event_from_probe.get():
                 self.emit("fallback_activated", *args, **kwargs)
 
         return forward
@@ -362,8 +360,7 @@ class FallbackChunkedStream(ChunkedStream):
                     if not tts_status.available:
                         tts_status.available = True
                         logger.info("TTS recovered", extra={"tts": tts.label})
-                        _emit_outside_probe(
-                            self._tts,
+                        self._tts.emit(
                             "tts_availability_changed",
                             AvailabilityChangedEvent(tts=tts, available=True),
                         )
@@ -440,8 +437,7 @@ class FallbackChunkedStream(ChunkedStream):
                         tts_status.selection_id = 0
                         if tts_status.available:
                             tts_status.available = False
-                            _emit_outside_probe(
-                                self._tts,
+                            self._tts.emit(
                                 "tts_availability_changed",
                                 AvailabilityChangedEvent(tts=tts, available=False),
                             )
@@ -674,8 +670,7 @@ class FallbackSynthesizeStream(SynthesizeStream):
                         tts_status.selection_id = 0
                         if tts_status.available:
                             tts_status.available = False
-                            _emit_outside_probe(
-                                self._tts,
+                            self._tts.emit(
                                 "tts_availability_changed",
                                 AvailabilityChangedEvent(tts=tts, available=False),
                             )
@@ -748,8 +743,7 @@ class FallbackSynthesizeStream(SynthesizeStream):
                     if not tts_status.available:
                         tts_status.available = True
                         logger.info("TTS recovered", extra={"tts": tts.label})
-                        _emit_outside_probe(
-                            self._tts,
+                        self._tts.emit(
                             "tts_availability_changed",
                             AvailabilityChangedEvent(tts=tts, available=True),
                         )

@@ -1769,3 +1769,43 @@ async def test_request_started_from_probe_event_still_emits_errors(event: str) -
         assert [e.recoverable for e in other_errors] == [False]
     finally:
         await adapter.aclose()
+
+
+class _NotifyingScriptedTTS(_ScriptedTTS):
+    """Emits a provider notice per request, from inside the request, as inference TTS does."""
+
+    def synthesize(
+        self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+    ) -> FakeChunkedStream:
+        self.emit("fallback_activated", text)
+        return super().synthesize(text, conn_options=conn_options)
+
+
+async def test_request_started_from_probe_provider_notice_still_emits_errors() -> None:
+    primary = _NotifyingScriptedTTS("primary", [APIConnectionError("down"), "ok"])
+    fallback = _ScriptedTTS("fallback", [])
+    other = _ScriptedTTS("last", [APIConnectionError("down")] * 5)
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0)
+    other_errors = _record_errors(other)
+    started: list[asyncio.Task[None]] = []
+
+    async def _real_request() -> None:
+        with pytest.raises(APIConnectionError):
+            async with other.synthesize(
+                "hello", conn_options=APIConnectOptions(max_retry=0)
+            ) as stream:
+                async for _ in stream:
+                    pass
+
+    # a listener attached directly to the instance starts a real request on each notice: one
+    # from the user attempt, one from the recovery probe
+    primary.on("fallback_activated", lambda _: started.append(asyncio.create_task(_real_request())))
+    try:
+        assert await _speak(adapter, False, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 2
+        assert len(started) == 2
+        await asyncio.wait_for(asyncio.gather(*started), timeout=5)
+        assert [e.recoverable for e in other_errors] == [False, False]
+    finally:
+        await adapter.aclose()
