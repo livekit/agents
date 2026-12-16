@@ -265,3 +265,17 @@ async def test_concurrent_first_turns_open_one_client(monkeypatch: pytest.Monkey
     await asyncio.gather(*(instance.chat(chat_ctx=ChatContext()).collect() for _ in range(3)))
     await instance.aclose()
     assert (bedrock.opened, bedrock.closed) == (1, 1)
+
+
+def test_each_event_loop_gets_its_own_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    # threaded jobs share a model but each run their own event loop
+    bedrock = _Bedrock()
+    instance = BedrockLLM()
+    monkeypatch.setattr(instance._session, "create_client", bedrock)
+
+    async def turn() -> None:
+        await instance.chat(chat_ctx=ChatContext()).collect()
+
+    asyncio.run(turn())
+    asyncio.run(turn())
+    assert bedrock.opened == 2

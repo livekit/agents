@@ -124,8 +124,8 @@ class LLM(llm.LLM):
 
         See https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/bedrock-runtime/client/converse_stream.html for more details on the AWS Bedrock Runtime API.
 
-        The runtime client opens on the first turn and is reused across turns. Inside a job it
-        closes at job shutdown; outside one, call ``aclose()`` when finished.
+        The runtime client opens on the first turn and is reused across turns, one per event
+        loop. Inside a job it closes at job shutdown; outside one, call ``aclose()`` when finished.
 
         Args:
             model (str, optional): model or inference profile arn to use(https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html).
@@ -162,9 +162,11 @@ class LLM(llm.LLM):
         self._sampling_params_warned = False
         self._forced_tool_choice_warned = False
         self._session = _resolve_session(session)
-        self._client: Any = None
-        self._client_context: AbstractAsyncContextManager[Any] | None = None
-        self._client_lock = asyncio.Lock()
+        # aiobotocore clients belong to one event loop, and threaded jobs each run their own
+        self._clients: dict[
+            asyncio.AbstractEventLoop, tuple[AbstractAsyncContextManager[Any], Any]
+        ] = {}
+        self._client_locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
         if session is None:
             if is_given(api_key) and api_key and is_given(api_secret) and api_secret:
                 self._session.set_credentials(api_key, api_secret)
@@ -204,8 +206,9 @@ class LLM(llm.LLM):
         return "AWS Bedrock"
 
     async def _get_client(self) -> Any:
-        async with self._client_lock:
-            if self._client is None:
+        loop = asyncio.get_running_loop()
+        async with self._client_locks.setdefault(loop, asyncio.Lock()):
+            if loop not in self._clients:
                 config = AioConfig(
                     user_agent_extra="x-client-framework:livekit-plugins-aws",
                     # aiobotocore drops idle connections after 12 s by default, shorter than
@@ -213,18 +216,20 @@ class LLM(llm.LLM):
                     connector_args={"keepalive_timeout": 120},
                 )
                 context = self._session.create_client("bedrock-runtime", config=config)
-                self._client = await context.__aenter__()
-                self._client_context = context
+                self._clients[loop] = (context, await context.__aenter__())
                 if job_ctx := get_job_context(required=False):
                     job_ctx.add_shutdown_callback(self.aclose)
-            return self._client
+            return self._clients[loop][1]
 
     async def aclose(self) -> None:
+        """Close the client of the running event loop; other loops keep theirs."""
         await super().aclose()
-        async with self._client_lock:
-            if self._client_context is not None:
-                context, self._client_context, self._client = self._client_context, None, None
-                await context.__aexit__(None, None, None)
+        loop = asyncio.get_running_loop()
+        async with self._client_locks.setdefault(loop, asyncio.Lock()):
+            entry = self._clients.pop(loop, None)
+        self._client_locks.pop(loop, None)
+        if entry is not None:
+            await entry[0].__aexit__(None, None, None)
 
     def chat(
         self,
