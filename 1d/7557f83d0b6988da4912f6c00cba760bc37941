@@ -1,0 +1,21 @@
+rust/crates/lk-agents-py/src/py_bindings_tests.py
+  s_cdcffe50829f79::t_cb1bededa7aa84 863,865-866
+rust/crates/lk-agents-runtime/src/voice/amd.rs
+  s_cdcffe50829f79::t_90902ec64cc038 14,44,61,72-73,225-230,239-240
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1d7557f83d0b6988da4912f6c00cba760bc37941",
+  "prompts": {},
+  "sessions": {
+    "s_cdcffe50829f79": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a280db-d234-75c0-a3ab-aa86d112f54b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
