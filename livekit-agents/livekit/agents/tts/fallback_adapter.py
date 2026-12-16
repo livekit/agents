@@ -78,12 +78,12 @@ class FallbackAdapter(
     and discarding the audio. A check uses ``stream()`` if the instance streams, else
     ``synthesize()``; it is not retried and fails after 10 seconds. At most one check per
     instance runs at a time. The first check after a failure starts at once; after a failed
-    check, the next one waits for a backoff window of ``recovery_delay`` times the Fibonacci
-    sequence (1, 1, 2, 3, 5, ...), capped at ``max_recovery_delay`` and randomized to between
-    half and all of it, and is started by the first request that finds the instance unavailable
-    after that. The window resets once the instance recovers. Providers may bill these
-    requests. With ``sticky=True``, the unavailable instances a request does not reach are
-    checked too.
+    check, the next one waits for a backoff window that starts at ``recovery_delay`` and doubles
+    after each further failed check (1, 2, 4, 8, ... times it), capped at
+    ``max_recovery_delay`` and randomized to between half and all of it, and is started by the
+    first request that finds the instance unavailable after that. The window resets once the
+    instance recovers. Providers may bill these requests. With ``sticky=True``, the unavailable
+    instances a request does not reach are checked too.
     """
 
     def __init__(
@@ -108,8 +108,8 @@ class FallbackAdapter(
                 given order. Defaults to False.
             recovery_delay (float, optional): Base backoff in seconds between recovery checks
                 of an unavailable instance: after the n-th consecutive failed check, the next
-                waits ``recovery_delay`` times the n-th Fibonacci number (randomized to between
-                half and all of it). Defaults to 1.0.
+                waits ``recovery_delay`` times 2^(n-1) (randomized to between half and all of
+                it). Defaults to 1.0.
             max_recovery_delay (float, optional): Upper bound in seconds on that wait.
                 Defaults to 30.0.
 
@@ -247,13 +247,14 @@ class FallbackAdapter(
 
     def _recovery_window(self, failed_checks: int) -> float:
         """How long to wait after the ``failed_checks``-th consecutive failed check: the base
-        delay times that Fibonacci number, capped, with equal jitter (half to all of it)."""
-        fib, next_fib = 1, 1
+        delay doubled for each earlier one, capped, with equal jitter (half to all of it)."""
+        window = self._recovery_delay
         for _ in range(failed_checks - 1):
-            if self._recovery_delay * fib >= self._max_recovery_delay:
+            # stop at the cap rather than exponentiate: the count only grows
+            if window >= self._max_recovery_delay:
                 break
-            fib, next_fib = next_fib, fib + next_fib
-        window = min(self._recovery_delay * fib, self._max_recovery_delay)
+            window *= 2
+        window = min(window, self._max_recovery_delay)
         return window * (0.5 + self._random() / 2)
 
     @staticmethod

@@ -2169,7 +2169,7 @@ async def test_recovery_probe_through_mixed_nested_adapter(streamed: bool) -> No
 
 
 # recovery check cadence: started only by a request that finds an instance unavailable, at
-# once after a failure, then after a Fibonacci backoff window with equal jitter
+# once after a failure, then after a doubling backoff window with equal jitter
 
 
 def _loop_time() -> float:
@@ -2179,28 +2179,30 @@ def _loop_time() -> float:
 @pytest.mark.parametrize(
     ("delay", "max_delay", "windows"),
     [
-        (1.0, 30.0, [1, 1, 2, 3, 5, 8, 13, 21, 30, 30]),
-        (0.5, 4.0, [0.5, 0.5, 1, 1.5, 2.5, 4, 4]),
+        (1.0, 30.0, [1, 2, 4, 8, 16, 30, 30]),
+        (0.5, 4.0, [0.5, 1, 2, 4, 4]),
     ],
 )
-def test_recovery_backoff_windows_follow_fibonacci_with_cap(
+def test_recovery_backoff_windows_double_with_cap(
     delay: float, max_delay: float, windows: list[float]
 ) -> None:
     adapter = FallbackAdapter([FakeTTS()], recovery_delay=delay, max_recovery_delay=max_delay)
     adapter._random = lambda: 1.0  # the top of the jitter range: the full window
     assert [adapter._recovery_window(n) for n in range(1, len(windows) + 1)] == windows
+    # a long outage does not overflow
+    assert adapter._recovery_window(100_000) == max_delay
 
 
 def test_recovery_backoff_jitter_is_half_to_all_of_the_window() -> None:
     adapter = FallbackAdapter([FakeTTS()], recovery_delay=1.0, max_recovery_delay=30.0)
     adapter._random = lambda: 0.0
-    assert adapter._recovery_window(5) == 2.5
+    assert adapter._recovery_window(5) == 8.0
     adapter._random = lambda: 0.5
-    assert adapter._recovery_window(5) == 3.75
+    assert adapter._recovery_window(5) == 12.0
 
     adapter._random = random.random
     samples = [adapter._recovery_window(4) for _ in range(1000)]
-    assert all(1.5 <= window < 3.0 for window in samples)
+    assert all(4.0 <= window < 8.0 for window in samples)
 
 
 @_streamed
@@ -2225,21 +2227,27 @@ async def test_recovery_check_backoff_between_requests(streamed: bool) -> None:
         await _wait_for_recovery(adapter)
         assert primary.requests == 2
 
-        # after the window, the next request starts a check; the window after a second
-        # failure is still 1 (Fibonacci 1, 1, 2, ...)
+        # after the window, the next request starts a check; the window doubles after each
+        # further failure (1, 2, 4, ...)
         await asyncio.sleep(0.6)
         assert await _speak(adapter, streamed, primary, fallback) == "fallback"
         await _wait_for_recovery(adapter)
         assert primary.requests == 3
         assert status.failed_checks == 2
-        assert status.next_check_at == pytest.approx(_loop_time() + 1.0, abs=0.01)
+        assert status.next_check_at == pytest.approx(_loop_time() + 2.0, abs=0.01)
 
+        # still inside the doubled window
         await asyncio.sleep(1.1)
+        assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 3
+
+        await asyncio.sleep(1.0)
         assert await _speak(adapter, streamed, primary, fallback) == "fallback"
         await _wait_for_recovery(adapter)
         assert primary.requests == 4
         assert status.failed_checks == 3
-        assert status.next_check_at == pytest.approx(_loop_time() + 2.0, abs=0.01)
+        assert status.next_check_at == pytest.approx(_loop_time() + 4.0, abs=0.01)
 
         # no request, no check: time passing alone starts nothing
         await asyncio.sleep(10)
@@ -2266,7 +2274,7 @@ async def test_recovery_backoff_resets_once_the_instance_recovers(streamed: bool
         await _wait_for_recovery(adapter)
         assert status.failed_checks == 2
 
-        await asyncio.sleep(1.1)
+        await asyncio.sleep(2.1)
         assert await _speak(adapter, streamed, primary, fallback) == "fallback"
         await _wait_for_recovery(adapter)
         assert status.available
