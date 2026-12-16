@@ -96,6 +96,7 @@ GoogleModels = Literal[
 OpenAIModels = Literal["openai/gpt-live-transcribe",]
 MetaModels = Literal["meta/muse-voice-transcribe-1.0",]
 MicrosoftModels = Literal["microsoft/mai-transcribe-2-streaming",]
+FishAudioModels = Literal["fishaudio/transcribe-stream-2",]
 
 
 class CartesiaOptions(TypedDict, total=False):
@@ -249,6 +250,30 @@ class MetaOptions(TypedDict, total=False):
     diarize: bool
 
 
+class FishAudioOptions(TypedDict, total=False):
+    """Options for ``fishaudio/transcribe-stream-2``, passed as ``extra_kwargs``.
+
+    The gateway rejects any key not listed here.
+
+    Attributes:
+        turn_detection_mode: How Fish ends a turn. ``"auto"`` (default) uses Fish's
+            end-of-turn model; ``"vad"`` ends on silence.
+        eager_eot: Send a preflight transcript when the turn has probably ended. ``"auto"``
+            mode only. Defaults to True.
+        silence_timeout_ms: Silence that ends a turn: 3000-60000 in ``"auto"`` mode,
+            300-60000 in ``"vad"`` mode.
+        tag_audio_events: Keep sound tags such as ``[laughter]`` in transcripts.
+            Defaults to False.
+        keyterms: Terms that bias recognition. Up to 100 terms, each 1 to 32 characters.
+    """
+
+    turn_detection_mode: Literal["auto", "vad"]
+    eager_eot: bool
+    silence_timeout_ms: int
+    tag_audio_events: bool
+    keyterms: list[str]
+
+
 # Diarization is requested via different extra_kwargs keys across
 # providers. Keep this list in one place so adding a new provider is a
 # single-line change and there's no divergence between __init__ and
@@ -290,25 +315,19 @@ def _keyterms_key_for_model(model: NotGivenOr[str]) -> str | None:
         return "custom_vocabulary"
     if _is_openai_model(model) or model.startswith("meta/"):
         return "keywords"
+    if model.startswith("fishaudio/"):
+        return "keyterms"
     return None
 
 
-# (max terms, max characters per term) by model prefix. The gateway refuses a session
-# whose keyterms break either limit (GoogleOptions, MetaOptions, XaiOptions).
-_KEYTERM_LIMITS: dict[str, tuple[int, int]] = {
-    "google/": (1000, 200),
-    "meta/": (1000, 200),
-    "xai/": (100, 50),
+# (max terms, min chars, max chars) the gateway enforces per provider; a session whose
+# keyterms break them is refused.
+_BOUNDED_KEYTERM_LIMITS: dict[str, tuple[int, int, int]] = {
+    "google": (1000, 1, 200),
+    "meta": (1000, 0, 200),
+    "fishaudio": (100, 1, 32),
+    "xai": (100, 0, 50),
 }
-
-
-def _keyterm_limits_for_model(model: NotGivenOr[str]) -> tuple[int, int] | None:
-    if not isinstance(model, str):
-        return None
-    for prefix, limits in _KEYTERM_LIMITS.items():
-        if model.startswith(prefix):
-            return limits
-    return None
 
 
 def _keyterms_extra_for_model(
@@ -344,10 +363,10 @@ def _keyterms_extra_for_model(
         existing = [existing]
     if key == "custom_vocabulary" and existing is None:
         existing = []
-    if (limits := _keyterm_limits_for_model(model)) is not None:
-        max_terms, max_chars = limits
-        # Configured terms take precedence. Google also requires each added term to be nonempty.
-        min_chars = 1 if key == "custom_vocabulary" else 0
+    limits = _BOUNDED_KEYTERM_LIMITS.get(_provider_for_model(model) or "")
+    if limits is not None:
+        # configured terms take precedence; session terms fill what room is left
+        max_terms, min_chars, max_chars = limits
         keywords = list(dict.fromkeys(existing))
         for term in session_keyterms:
             if len(keywords) >= max_terms:
@@ -447,6 +466,7 @@ _WORD_ALIGNED_MODELS = frozenset(
         "xai/stt-2",
         "speechmatics/enhanced",
         "speechmatics/standard",
+        "fishaudio/transcribe-stream-2",
     }
 )
 
@@ -592,6 +612,7 @@ STTModels = (
     | OpenAIModels
     | MetaModels
     | MicrosoftModels
+    | FishAudioModels
     | Literal["auto"]  # automatically select a provider based on the language
 )
 STTEncoding = Literal["pcm_s16le"]
@@ -813,6 +834,24 @@ class STT(stt.STT):
     @overload
     def __init__(
         self,
+        model: FishAudioModels,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        encoding: NotGivenOr[STTEncoding] = NOT_GIVEN,
+        sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        api_secret: NotGivenOr[str] = NOT_GIVEN,
+        http_session: aiohttp.ClientSession | None = None,
+        extra_kwargs: NotGivenOr[FishAudioOptions] = NOT_GIVEN,
+        fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+        vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
         model: str,
         *,
         language: NotGivenOr[str] = NOT_GIVEN,
@@ -852,6 +891,7 @@ class STT(stt.STT):
             | GoogleOptions
             | OpenAIOptions
             | MetaOptions
+            | FishAudioOptions
         ] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,

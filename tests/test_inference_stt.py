@@ -32,6 +32,7 @@ from livekit.agents.inference._utils import HEADER_CLIENT_FEATURE, HEADER_SESSIO
 from livekit.agents.inference.stt import (
     STT,
     FallbackModel,
+    FishAudioOptions,
     MetaOptions,
     OpenAIOptions,
     SpeechStream,
@@ -471,6 +472,30 @@ def test_google_session_keyterms_fit_the_custom_vocabulary_limits() -> None:
         session_keyterms=["product-0", "", "x" * 201, max_length_term, "Overflow"],
     )
     assert merged == {"custom_vocabulary": [*configured, max_length_term]}
+
+
+def test_fishaudio_keyterms_map_to_keyterms() -> None:
+    opts: FishAudioOptions = {"keyterms": ["LiveKit"], "turn_detection_mode": "vad"}
+    stt = _make_stt("fishaudio/transcribe-stream-2", extra_kwargs=opts)
+    assert stt._opts.extra_kwargs == opts
+    assert stt.capabilities.keyterms is True
+    assert stt.capabilities.aligned_transcript == "word"
+    assert _keyterms_extra_for_model(
+        "fishaudio/transcribe-stream-2",
+        extra_kwargs={"keyterms": "LiveKit"},
+        session_keyterms=["LiveKit", "Aura"],
+    ) == {"keyterms": ["LiveKit", "Aura"]}
+
+
+def test_fishaudio_session_keyterms_fit_the_keyterm_limits() -> None:
+    configured = [f"product-{i}" for i in range(99)]
+    max_length_term = "x" * 32
+    merged = _keyterms_extra_for_model(
+        "fishaudio/transcribe-stream-2",
+        extra_kwargs={"keyterms": configured},
+        session_keyterms=["product-0", "", "x" * 33, max_length_term, "Overflow"],
+    )
+    assert merged == {"keyterms": [*configured, max_length_term]}
 
 
 def test_meta_dropped_session_keyterms_warn_with_counts_only(
