@@ -1012,11 +1012,12 @@ def _portable_parameters(schema: dict[str, Any], name: Any, warn: bool) -> dict[
         portable = _portable_schema(schema)
     except Exception as e:
         if warn:
+            error_type = type(e)
             reason = (
                 "too large to inline"
-                if isinstance(e, _TooLarge)
+                if issubclass(error_type, _TooLarge)
                 else "nested too deep to inline"
-                if isinstance(e, _TooDeep)
+                if issubclass(error_type, _TooDeep)
                 else "not inlinable"
             )
             logger.warning(
