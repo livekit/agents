@@ -348,12 +348,25 @@ class RealtimeSession(llm.RealtimeSession[Literal["vlmrun_server_event_received"
     async def update_instructions(self, instructions: str) -> None:
         self._instructions = instructions
 
+    async def _update_session(
+        self,
+        *,
+        instructions: NotGivenOr[str] = NOT_GIVEN,
+        chat_ctx: NotGivenOr[llm.ChatContext] = NOT_GIVEN,
+        tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN,
+    ) -> None:
+        # an agent starting on this session (AgentActivity, or a fallback adapter swap) sends
+        # its context here, so all of it is history, even messages made in the session's clock
+        # tick (15.6 ms on Windows before Python 3.13)
+        if is_given(chat_ctx):
+            self._chat_ctx = chat_ctx.copy()
+        await super()._update_session(instructions=instructions, chat_ctx=chat_ctx, tools=tools)
+
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
         # the model reads frames with the session's transcript, not earlier turns; a user
         # message added here is typed input (room chat, generate_reply(user_input=...)), and the
         # newest one goes with the next reply's frame. A message older than the session is
-        # history: AgentActivity sends the agent's whole chat_ctx to each new session (at start,
-        # after a handoff, and through the fallback adapter, which uses update_chat_ctx)
+        # history: the fallback adapter seeds its first session through here, not _update_session
         known = {item.id for item in self._chat_ctx.items}
         for item in chat_ctx.items:
             if (

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -923,13 +924,37 @@ async def test_realtime_first_typed_question_in_a_standalone_session_goes_with_t
     sess.push_video(_frame())
     try:
         ctx = sess.chat_ctx
-        ctx.add_message(role="user", content="What color is the plate?")
+        # a coarse clock (15.6 ms on Windows before Python 3.13) gives it the session's time
+        ctx.add_message(
+            role="user", content="What color is the plate?", created_at=sess._created_at
+        )
         await sess.update_chat_ctx(ctx)
         await sess.generate_reply()
         assert ws.sent[1] == {
             "type": "session.update",
             "prompt": "Answer about the camera.\nUser: What color is the plate?",
         }, "the question in the session's first update is typed input"
+    finally:
+        await sess.aclose()
+
+
+async def test_realtime_history_seeded_in_the_session_s_clock_tick_is_not_typed_input() -> None:
+    ws = _FakeWS(_CREATED)
+    sess, _ = _realtime(ws)
+    history = llm.ChatContext.empty()
+    history.add_message(
+        role="user", content="What color was the plate?", created_at=sess._created_at
+    )
+    history.add_message(role="assistant", content="Blue.", created_at=sess._created_at)
+    sess.push_video(_frame())
+    try:
+        await sess._update_session(instructions="Answer about the camera.", chat_ctx=history)
+        await sess.generate_reply(instructions="Greet the user.")
+        assert ws.sent[1] == {
+            "type": "session.update",
+            "prompt": "Answer about the camera.\nGreet the user.",
+        }, "the agent's context is history, whatever its timestamps"
+        assert sess.chat_ctx.items[-1].text_content == "Blue.", "the history is recorded"
     finally:
         await sess.aclose()
 
@@ -963,19 +988,27 @@ async def test_realtime_history_older_than_the_session_is_not_typed_input() -> N
         await sess.aclose()
 
 
-@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize(
+    ("fallback", "same_tick"),
+    # with the fallback adapter, the first session is seeded through the public
+    # update_chat_ctx, so only the clock tells its history apart
+    [(False, False), (True, False), (False, True)],
+)
 async def test_realtime_agent_history_is_not_typed_input_at_start_or_after_a_handoff(
-    fallback: bool,
+    fallback: bool, same_tick: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     history = llm.ChatContext.empty()
     history.add_message(role="user", content="What color was the plate?")
     history.add_message(role="assistant", content="Blue.")
+    if same_tick:
+        tick = history.items[0].created_at
+        clock = SimpleNamespace(time=lambda: tick, perf_counter=time.perf_counter)
+        monkeypatch.setattr(vlmrun.realtime.realtime_model, "time", clock)
     ws1, ws2 = _FakeWS(_CREATED), _FakeWS(_CREATED)
     http_session = MagicMock(spec=aiohttp.ClientSession)
     http_session.ws_connect = AsyncMock(side_effect=[ws1, ws2])
 
     def wrap(model: vlmrun.RealtimeModel) -> llm.RealtimeModel:
-        # the fallback adapter seeds its sessions through update_chat_ctx, not _update_session
         return llm.RealtimeModelFallbackAdapter([model]) if fallback else model
 
     model = vlmrun.RealtimeModel(api_key="vlm-test", http_session=http_session)
