@@ -24,8 +24,14 @@ XAIRealtimeModels = Literal[
 
 RimeRealtimeModels = Literal["rime/prism"]
 
+FishAudioRealtimeModels = Literal["fishaudio/realtime-1-mini"]
+
 RealtimeModels = (
-    OpenAIRealtimeModels | GoogleRealtimeModels | XAIRealtimeModels | RimeRealtimeModels
+    OpenAIRealtimeModels
+    | GoogleRealtimeModels
+    | XAIRealtimeModels
+    | RimeRealtimeModels
+    | FishAudioRealtimeModels
 )
 
 OpenAIDuplexModels = Literal["openai/gpt-live-1"]

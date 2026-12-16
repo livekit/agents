@@ -2,6 +2,7 @@ from typing import TYPE_CHECKING, Any
 
 from ._realtime_models import (
     DuplexModels,
+    FishAudioRealtimeModels,
     OpenAIRealtimeModels,
     RealtimeModels,
     RimeRealtimeModels,
@@ -108,6 +109,7 @@ __all__ = [
     "OpenAIRealtimeModels",
     "XAIRealtimeModels",
     "RimeRealtimeModels",
+    "FishAudioRealtimeModels",
     "DuplexModels",
     "TranslationModels",
     "is_realtime_model",

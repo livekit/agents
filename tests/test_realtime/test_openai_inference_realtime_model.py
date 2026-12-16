@@ -268,6 +268,69 @@ async def test_initial_session_update_omits_gateway_model_field(
     await session.aclose()
 
 
+def test_fishaudio_model_has_fish_capabilities() -> None:
+    model = RealtimeModel("fishaudio/realtime-1-mini", api_key="key", api_secret="secret")
+
+    assert model.capabilities.auto_tool_reply_generation is True
+    assert model.capabilities.per_response_tool_choice is False
+    assert model.capabilities.can_disable_turn_detection is True
+
+
+async def test_fishaudio_session_speaks_the_fish_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+    paused_realtime_main: None,
+) -> None:
+    monkeypatch.setattr(
+        inference_realtime, "create_access_token", lambda key, secret: f"token:{key}:{secret}"
+    )
+    http_session = _FakeHTTPSession()
+    model = RealtimeModel(
+        "fishaudio/realtime-1-mini",
+        base_url="https://inference.example/v1",
+        api_key="key",
+        api_secret="secret",
+        http_session=http_session,  # type: ignore[arg-type]
+    )
+    session = model.session()
+
+    event = session._msg_ch.recv_nowait()
+    # the gateway forwards frames untouched: Fish gets its own session.update shape
+    assert event == {
+        "type": "session.update",
+        "event_id": event["event_id"],
+        "session": {
+            "type": "realtime",
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcm", "rate": 24000},
+                    "turn_detection": {"type": "semantic_vad"},
+                    "transcription": {},
+                },
+                "output": {"format": {"type": "audio/pcm", "rate": 24000}},
+            },
+            "fish": {"clock": "wall"},
+        },
+    }
+
+    await session._create_ws_conn()
+    url, headers, _ = http_session.connections[0]
+    assert parse_qs(urlparse(url).query) == {"model": ["fishaudio/realtime-1-mini"]}
+    assert headers["Authorization"] == "Bearer token:key:secret"
+    await session.aclose()
+
+
+async def test_fishaudio_session_is_not_quiet_while_a_tool_call_is_pending(
+    paused_realtime_main: None,
+) -> None:
+    model = RealtimeModel("fishaudio/realtime-1-mini", api_key="key", api_secret="secret")
+    session = model.session()
+    assert session._handoff_quiet() is True
+
+    session._pending_call_ids.add("call_1")  # type: ignore[attr-defined]
+    assert session._handoff_quiet() is False
+    await session.aclose()
+
+
 @pytest.mark.parametrize(
     "code",
     [
