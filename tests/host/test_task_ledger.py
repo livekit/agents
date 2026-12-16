@@ -889,3 +889,32 @@ async def test_a_repeat_of_a_pending_request_that_starts_new_work_is_recorded(
         await toolset.aclose()
     results = sorted(row.result or "" for row in await ledger.read())
     assert results == ["Order 4412 ships Monday.", "Order 4412 ships Tuesday."]
+
+
+async def test_a_question_after_the_delegate_claimed_the_pending_row_is_recorded(
+    open_store: OpenStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    from livekit.agents.beta.task_ledger import _CallWatcher
+
+    store = await open_store("default")
+    front, back = TaskLedger(store), TaskLedger(store)
+    pending = entry(
+        "submitted",
+        task_id="pending:call-1",
+        agent="https://backend.example/back_office/v1",
+        request="Move my appointment to Tuesday",
+        original="Move my appointment to Tuesday",
+    )
+    await front.write(pending)
+    # the delegate claims the frontend's pending row under the peer's task id
+    await back._claim("task-1", agent="", message="Move my appointment to Tuesday")
+    watcher = _CallWatcher(front, pending)
+    caplog.set_level(logging.WARNING)
+
+    await watcher.note(TaskAsked("Please confirm: Tuesday at nine. Yes or no?"))
+
+    assert watcher.entry.task_id == "task-1"
+    row = await front.get("task-1")
+    assert row is not None and row.state == "input-required"
+    assert row.question == "Please confirm: Tuesday at nine. Yes or no?"
+    assert not [r for r in caplog.records if "refused" in r.getMessage()]

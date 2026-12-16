@@ -807,6 +807,20 @@ class TaskLedger:
             await self._note(task_id, TaskAnswered(message))
         await self.apply(task_id, TaskStarted(), default=default)
 
+    async def _claimed_row(self, pending: TaskEntry) -> TaskEntry | None:
+        """The row a delegate moved ``pending`` to when it claimed it: the newest open row of the
+        same agent with the same original request, no longer under a pending id."""
+        wanted = _normalized(pending.request_line)
+        rows = [
+            row
+            for row in await self.read()
+            if not row.pending_id
+            and row.open
+            and row.agent == pending.agent
+            and _normalized(row.request_line) == wanted
+        ]
+        return max(rows, key=lambda row: row.created_at) if rows else None
+
     async def _note(self, task_id: str, event: TaskEvent) -> None:
         """Apply an event the flow must survive: a refused or failed write is logged."""
         try:
@@ -1245,7 +1259,16 @@ class _CallWatcher:
 
     async def note(self, event: TaskEvent) -> None:
         try:
-            self.entry = await self._ledger.apply(self.entry.task_id, event)
+            try:
+                self.entry = await self._ledger.apply(self.entry.task_id, event)
+            except KeyError:
+                # the delegate may have claimed the pending row under the peer's task id
+                moved = (
+                    await self._ledger._claimed_row(self.entry) if self.entry.pending_id else None
+                )
+                if moved is None:
+                    raise
+                self.entry = await self._ledger.apply(moved.task_id, event)
         except (TaskLedgerError, KeyError):
             logger.warning(
                 "task ledger refused an event",
