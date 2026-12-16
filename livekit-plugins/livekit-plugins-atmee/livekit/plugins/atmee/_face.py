@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Emotions and gestures for Atmee avatars.
+"""Atmee speech sessions, shared by both modes.
 
-Atmee turns emotion and gesture events into prompts that only the avatar's renderer can
-read; the plugin relays them to it, in order, over RPC.
+The WebSocket client of a speech session: atmee.TTS voices replies over one in text mode,
+and AvatarSession sends the face's emotions and gestures over one in render mode. Also the
+acknowledgments of the playbacks a speech session sends, and the relay to the renderer, over
+RPC and in order, of the avatar prompts Atmee makes of emotions and gestures.
 """
 
 from __future__ import annotations
@@ -421,8 +423,8 @@ class FaceConnection:
     """Connection to an Atmee speech session in ``render`` or ``text`` mode.
 
     Each speech session is linked to the avatar session ``link`` returns. After a drop
-    or expiry a new one is reserved, within :func:`check_close` limits, and the messages
-    ``on_connected`` returns are sent first. Messages sent while disconnected are queued.
+    or expiry a new one is reserved, within :func:`check_close` limits, and ``on_connected``
+    is called before anything else is sent. Messages sent while disconnected are queued.
     """
 
     def __init__(
@@ -435,7 +437,7 @@ class FaceConnection:
         relay: PromptRelay | None,
         conn_options: APIConnectOptions,
         on_message: Callable[[dict[str, Any]], None] | None = None,
-        on_connected: Callable[[bool], list[dict[str, Any]]] | None = None,
+        on_connected: Callable[[bool], None] | None = None,
         on_stopped: Callable[[Exception], None] | None = None,
         language: str | None = None,
         transient_closes: list[float] | None = None,
@@ -496,13 +498,12 @@ class FaceConnection:
         self._wake.set()
         self.start()
 
-    def send_now(self, message: dict[str, Any]) -> bool:
-        """Send ``message`` on the current connection only; return False if there is none."""
+    def send_now(self, message: dict[str, Any]) -> None:
+        """Send ``message`` on the current connection only, if there is one."""
         if not self.connected:
-            return False
+            return
         self._outbox.append(message)
         self._wake.set()
-        return True
 
     def drop_queued(self, which: Callable[[dict[str, Any]], bool]) -> None:
         """Drop the queued messages for which ``which`` returns True."""
@@ -560,7 +561,7 @@ class FaceConnection:
         except Exception as e:
             error = e
             if self._mode == "text":
-                self._log_drop("the atmee text session stopped; its replies in progress fail", e)
+                self._log_drop("the atmee speech session stopped; its replies in progress fail", e)
             else:
                 self._log_drop(
                     "the atmee speech session for emotions and gestures stopped; later ones are "
@@ -638,11 +639,11 @@ class FaceConnection:
             if kind == "session.started":
                 self.generation += 1
                 reconnect = self.generation > 1
-                first = self._on_connected(reconnect) if self._on_connected is not None else []
+                if self._on_connected is not None:
+                    self._on_connected(reconnect)
                 if reconnect and self.emotion is not None:
                     # a new session starts neutral
-                    first = [emotion_event(self.emotion), *first]
-                self._outbox.extendleft(reversed(first))
+                    self._outbox.appendleft(emotion_event(self.emotion))
                 self._started = True
                 self._wake.set()
             elif kind == "session.closed":

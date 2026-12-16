@@ -83,7 +83,8 @@ _GOING_AWAY_ATTRIBUTE = "atmanity.going_away"
 _NO_CAPACITY_WAIT = 120.0
 _NO_CAPACITY_RETRY = 5.0
 _NO_CAPACITY_RETRY_BOUNDS = (1.0, 30.0)
-# a hard-killed renderer can stay in the room for tens of seconds
+# a renderer silent this long is lost (a hard-killed one can stay in the room for tens of
+# seconds)
 _HEARTBEAT_TIMEOUT = 5.0
 # each replacement is billed as its own render
 _MAX_REPLACEMENTS = 3
@@ -580,13 +581,12 @@ class AvatarSession(
         face.start()
         return face
 
-    def _face_connected(self, reconnect: bool) -> list[dict[str, Any]]:
+    def _face_connected(self, reconnect: bool) -> None:
         if self._playbacks is not None:
             self._playbacks.reset()
         if reconnect and self._face is not None:
             # playback acks for the previous session mean nothing to the new one
             self._face.drop_queued(lambda m: m.get("type") == PLAYBACK_ACK)
-        return []
 
     def _find_voice(self, agent_session: AgentSession[Any]) -> None:
         """Attach to the agent's atmee TTS, if it speaks with one of this avatar."""
@@ -651,7 +651,8 @@ class AvatarSession(
         if self._agent_session_for_events:
             self._find_voice(self._agent_session_for_events)
 
-    # Playback events are reported to the render-only speech session as numbered deliveries.
+    # Playback events go to the agent's atmee TTS when it voices the replies, otherwise to the
+    # render-only speech session, as numbered deliveries.
 
     def _observe_output(self, output: _AvatarAudioOutput | None) -> None:
         previous = self._observed_output
@@ -762,7 +763,6 @@ class AvatarSession(
         livekit_api_key: NotGivenOr[str],
         livekit_api_secret: NotGivenOr[str],
     ) -> None:
-
         livekit_url = livekit_url or (os.getenv("LIVEKIT_URL") or NOT_GIVEN)
         livekit_api_key = livekit_api_key or (os.getenv("LIVEKIT_API_KEY") or NOT_GIVEN)
         livekit_api_secret = livekit_api_secret or (os.getenv("LIVEKIT_API_SECRET") or NOT_GIVEN)
@@ -1252,8 +1252,11 @@ class AvatarSession(
             self._end_task = asyncio.create_task(self._end_session())
 
     async def _settle_closed_start(self, request: asyncio.Future[AvatarSessionInfo]) -> bool:
-        """Close everything once a start closed mid-request has its answer:
-        end the session it opened, if any. Returns whether one was opened."""
+        """End the session a start closed mid-request opened, once its answer is in.
+
+        Returns:
+            Whether the request opened a session.
+        """
         await asyncio.wait({request})
         info = None
         if not request.cancelled() and request.exception() is None:
@@ -1276,7 +1279,7 @@ class AvatarSession(
                 return
             try:
                 await self._api.end_avatar_session(self.session_id)
-            except Exception as e:  # never let a billing hint break teardown
+            except Exception as e:  # never let a failed end break teardown
                 if isinstance(e, AtmeeStatusError) and not e.retryable:
                     # unknown or already settled; a retry would not help
                     self._ended = True

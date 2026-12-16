@@ -11,7 +11,7 @@ the room as its own participant and speaks with lips in sync, in one of two ways
 Any Atmee avatar renders by its id, v1 (a talking head generated from a single portrait) or v2
 (moves as a whole). Create avatars in the [Atmee studio](https://www.atmee.ai/docs/studio/create-an-avatar),
 with the [Atmee API](https://www.atmee.ai/docs/api/create-avatar) or with
-`atmee.AtmeeAPI().create_avatar()`. The
+`atmee.AtmeeAPI.create_avatar()`. The
 [avatar example](https://github.com/livekit/agents/tree/main/examples/avatar) includes both Atmee modes.
 
 See the [Atmee integration docs](https://docs.livekit.io/agents/models/avatar/plugins/atmee/) for more information.
@@ -73,7 +73,8 @@ When the machine rendering the avatar retires or is lost, the plugin starts a re
 same identity and moves the agent's audio to it, then emits `avatar_replaced` with the new
 `AvatarSessionInfo`. Each replacement is billed as its own render within what is left of
 `max_duration_seconds`. If none can be started, it emits `avatar_lost` (with the error, if any) and
-gives the agent back its previous audio output, if it had one, where `atmee.TTS` keeps speaking:
+gives the agent back its previous audio output, if it had one. An `atmee.TTS` then goes on
+voicing the replies there, without the face:
 
 ```python
 @avatar.on("avatar_lost")
@@ -130,9 +131,11 @@ Atmee sends those sentences as parts of one reply. With `use_tts_aligned_transcr
 captions use the word timings returned by Atmee.
 
 Atmee streams the audio back over one speech session for the conversation. It is billed for
-the speech it voices and ends with the job.
+the speech it voices and ends with the job. An agent session never closes its agents' TTS:
+call `aclose()` on one you stop using before the job ends, as the example does when its agent
+hands off.
 
-## Parameters
+## AvatarSession parameters
 
 | Parameter | Default | Description |
 | --- | --- | --- |
@@ -145,7 +148,7 @@ the speech it voices and ends with the job.
 | `wait_for` | `"initializing"` | `"avatar_joined"` makes `start()` block until the avatar is in the room; connect the agent to the room first (`await ctx.connect()`): the avatar starts publishing only once the agent is there. |
 | `metadata` | `None` | Free-form JSON stored with the session on the Atmee side. |
 
-API failures raise `atmee.AtmeeException`, a LiveKit `APIError`, with `status_code`, `code` and
+`AvatarSession` and `AtmeeAPI` failures raise `atmee.AtmeeException`, a LiveKit `APIError`, with `status_code`, `code` and
 `message`: `atmee.AtmeeStatusError` when the API answered with an error, `atmee.AtmeeConnectionError`
 when it could not be reached and `atmee.AtmeeTimeoutError` when it did not answer in time.
 `atmee.AtmeeNoCapacityError` (check `retry_after`), `atmee.AtmeeAvatarNotReadyError` and

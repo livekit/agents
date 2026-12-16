@@ -40,7 +40,7 @@ AnyAvatar = lemonslice.AvatarSession | tavus.AvatarSession | atmee.AvatarSession
 class State:
     persona: Persona
     avatar: AnyAvatar
-    # lemonslice session id, used by the motion actions; tavus returns none
+    # lemonslice session id, used by the motion actions; None for the other providers
     session_id: str | None
 
 
@@ -184,7 +184,7 @@ async def entrypoint(ctx: JobContext) -> None:
             chat_ctx=agents_llm.ChatContext.empty(),
         )
 
-    # an Atmee avatar publishes its video once the agent is in the room
+    # connect first: an Atmee avatar publishes its video only once the agent is in the room
     await ctx.connect()
     avatar = make_avatar(initial)
     session_id = await avatar.start(session, room=ctx.room)

@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Atmee text-to-speech in an avatar's voice, over a speech session in text mode."""
+"""Atmee text-to-speech in an avatar's voice, over a speech session in text mode.
+
+Causeur, Atmee's speech engine, voices the text and times its words.
+"""
 
 from __future__ import annotations
 
@@ -61,10 +64,10 @@ from .log import logger
 if TYPE_CHECKING:
     from .avatar import AvatarSession
 
-DELTA_EVENT = "causeur.text.delta"
-DONE_EVENT = "causeur.text.done"
-CANCEL_EVENT = "playback.cancel"
-WORDS_EVENT = "causeur.text.words"
+_DELTA_EVENT = "causeur.text.delta"
+_DONE_EVENT = "causeur.text.done"
+_CANCEL_EVENT = "playback.cancel"
+_WORDS_EVENT = "causeur.text.words"
 # Server limits per delta and per reply.
 _MAX_DELTA_CHARS = 4000
 _MAX_REPLY_CHARS = 32000
@@ -88,19 +91,20 @@ _EXPR_ATTR = re.compile(r'([\w-]+)\s*=\s*"([^"]*)"')
 _EXPR_UNCLOSED = re.compile(
     r'(<expr\b(?=[^>]*type="(?:expression|gesture|break|sound)")[^>]*[^/>\s])\s*>'
 )
-# the longest tag value Causeur reads
-_MAX_GESTURE_CHARS = 120
+# the longest gesture tag value Causeur reads, shorter than AvatarSession.gesture() allows
+_MAX_GESTURE_TAG_CHARS = 120
 
 
 def _lower_expr(match: re.Match[str]) -> str:
-    # Causeur voices a [label] direction, and shows an emotion it names on the face. A
-    # <gesture:WHAT> tag is performed as the words around it are spoken. It has no
-    # pauses, sounds or spans: those markers go, the words they wrap stay.
+    # Lower an <expr> marker to Causeur's tags: an expression becomes a [label] voice
+    # direction (an emotion label also sets the face), a gesture <gesture:WHAT>, performed
+    # with the words around it. Causeur has no pauses, sounds or spans: those markers
+    # are dropped, the words they wrap kept.
     attrs = dict(_EXPR_ATTR.findall(match.group("attrs") or ""))
     label = " ".join(attrs.get("label", "").split())
     kind = attrs.get("type")
     if kind == "gesture" and label:
-        gesture = label.replace("<", "").replace(">", "")[:_MAX_GESTURE_CHARS].strip()
+        gesture = label.replace("<", "").replace(">", "")[:_MAX_GESTURE_TAG_CHARS].strip()
         return f"<gesture:{gesture}> " if gesture else ""
     if kind != "expression" or not label or len(label) > _MAX_DIRECTION_CHARS:
         return ""
@@ -147,11 +151,6 @@ class TTS(tts.StreamAdapter):
     class Markup(tts.StreamAdapter.Markup):
         def _provider_key(self) -> str:
             return "atmee"
-
-        @property
-        def info(self) -> tts.MarkupInfo:
-            # emotions only: nonverbal sounds depend on the avatar's voice
-            return tts.MarkupInfo()
 
         def llm_instructions(self, *, speech_steering: SpeechSteeringOptions | None = None) -> str:
             return (
@@ -204,7 +203,7 @@ class TTS(tts.StreamAdapter):
             api_key=api_key, api_url=api_url, conn_options=conn_options, session=http_session
         )
         self._text: _TextSession | None = None
-        # shared by its text sessions, so a new one does not reset the count
+        # shared by its speech sessions, so a new one does not reset the count
         self._transient_closes: list[float] = []
         self._avatar: AvatarSession | None = None
         self._closing: set[asyncio.Task[None]] = set()
@@ -233,27 +232,16 @@ class TTS(tts.StreamAdapter):
             self._session().ensure_started()
         except APIError as e:
             logger.debug(
-                "atmee text session not prewarmed",
+                "atmee speech session not prewarmed",
                 extra={"lk.pii.error": str(e), ATTR_ERROR_TYPE: type(e).__name__},
             )
 
     def _session(self) -> _TextSession:
         if self._closed:
             # a session reserved now would bill until the job ends, with nothing to end it
-            raise APIConnectionError("the atmee TTS is closed", retryable=False)
+            raise APIConnectionError("the Atmee TTS is closed", retryable=False)
         text = self._text
-        link = self._avatar.session_id if self._avatar is not None else None
-        # one that ended for good, or failed too often lately, stays, so the next
-        # replies fail at once: a new session would be reserved only to fail the same way.
-        # Unless it was linked to a render the voice has left, which may have refused it.
-        if (
-            text is not None
-            and text.stopped
-            and (
-                text.linked_to != link
-                or (not text.ended and record_transient(self._transient_closes))
-            )
-        ):
+        if text is not None and self._should_renew(text):
             self._text = None
             task = asyncio.create_task(text.aclose())
             self._closing.add(task)
@@ -269,6 +257,17 @@ class TTS(tts.StreamAdapter):
                 self._shutdown_job = job.job.id
                 job.add_shutdown_callback(self._end_session)
         return self._text
+
+    def _should_renew(self, text: _TextSession) -> bool:
+        """Whether to reserve a new speech session in place of ``text``."""
+        if not text.stopped:
+            return False
+        if text.linked_to != (self._avatar.session_id if self._avatar is not None else None):
+            return True  # linked to a render this voice has left, which may have refused it
+        if text.ended:
+            return False  # refused for good: replies fail at once rather than reserve again
+        # one that dropped too often lately stays too
+        return record_transient(self._transient_closes)
 
     async def _end_session(self) -> None:
         text, self._text = self._text, None
@@ -309,7 +308,7 @@ class TTS(tts.StreamAdapter):
         text = self._text if self._text is not None else self._session()
         if text.stopped:
             # only a reply reserves a new session in place of a stopped one
-            logger.debug("atmee text session stopped; emotion or gesture dropped")
+            logger.debug("atmee speech session stopped; emotion or gesture dropped")
             return
         text.send_event(event)
 
@@ -438,7 +437,7 @@ class _TextSession:
         if before >= _MAX_REPLY_CHARS:
             return  # already truncated
         if before + len(text) > _MAX_REPLY_CHARS:
-            logger.warning("an atmee text reply is longer than a text session takes; cut")
+            logger.warning("an atmee reply is longer than a speech session takes; cut")
             # keep only what is sent
             text = text[: _MAX_REPLY_CHARS - before]
         reply.text += text
@@ -456,7 +455,7 @@ class _TextSession:
     def finish(self, reply: _Reply) -> None:
         if not reply.text_done and reply.reply_id in self._replies:
             reply.text_done = True
-            self._connection.send({"type": DONE_EVENT, "reply_id": reply.reply_id})
+            self._connection.send({"type": _DONE_EVENT, "reply_id": reply.reply_id})
 
     def cancel(self, reply: _Reply) -> None:
         if reply.reply_id in self._replies:
@@ -465,10 +464,10 @@ class _TextSession:
             self._connection.drop_queued(
                 lambda m: (
                     m.get("reply_id") == reply.reply_id
-                    and m.get("type") in (DELTA_EVENT, DONE_EVENT)
+                    and m.get("type") in (_DELTA_EVENT, _DONE_EVENT)
                 )
             )
-            self._connection.send({"type": CANCEL_EVENT, "reply_id": reply.reply_id})
+            self._connection.send({"type": _CANCEL_EVENT, "reply_id": reply.reply_id})
         self.close(reply)
 
     def close(self, reply: _Reply) -> None:
@@ -485,9 +484,9 @@ class _TextSession:
 
     def _cancel_delivery(self, delivery: Delivery) -> None:
         if delivery.reply_id is not None:
-            self._connection.send_now({"type": CANCEL_EVENT, "reply_id": delivery.reply_id})
+            self._connection.send_now({"type": _CANCEL_EVENT, "reply_id": delivery.reply_id})
 
-    def _on_connected(self, reconnect: bool) -> list[dict[str, Any]]:
+    def _on_connected(self, reconnect: bool) -> None:
         self.deliveries.reset()
         if reconnect:
             # A new speech session cannot go on with a reply of the previous one, so those
@@ -503,13 +502,12 @@ class _TextSession:
             )
             for reply_id in stale:
                 self._replies.pop(reply_id).queue.put_nowait(("error", error))
-        return []
 
     def _on_stopped(self, error: Exception) -> None:
         if not isinstance(error, APIError):
             # unexpected: a new attempt would most likely fail the same way
             wrapped = APIConnectionError(
-                f"the Atmee text session stopped: {error}", retryable=False
+                f"the Atmee speech session stopped: {error}", retryable=False
             )
             wrapped.__cause__ = error
             error = wrapped
@@ -540,7 +538,7 @@ class _TextSession:
                 reply.queue.put_nowait(("end", None))
         elif kind == "causeur.playback.clear":
             self.deliveries.clear(event)
-        elif kind == WORDS_EVENT:
+        elif kind == _WORDS_EVENT:
             if (reply := self._find_reply(event)) is not None:
                 reply.queue.put_nowait(("words", event.get("words")))
         elif kind == "causeur.playback.transcript_end":
@@ -552,7 +550,7 @@ class _TextSession:
             # A closed connection reports no stop, so end the replies still waiting on it.
             # 499 ends their streams quietly, without a retry on a new session.
             self._error = APIStatusError(
-                "the Atmee text session was closed", status_code=499, retryable=False
+                "the Atmee speech session was closed", status_code=499, retryable=False
             )
             for reply in list(self._replies.values()):
                 reply.queue.put_nowait(("error", self._error))
@@ -562,7 +560,7 @@ class _TextSession:
 def _deltas(reply_id: str, text: str) -> list[dict[str, Any]]:
     """Split ``text`` into delta events within the per-delta size limit."""
     return [
-        {"type": DELTA_EVENT, "reply_id": reply_id, "delta": text[at : at + _MAX_DELTA_CHARS]}
+        {"type": _DELTA_EVENT, "reply_id": reply_id, "delta": text[at : at + _MAX_DELTA_CHARS]}
         for at in range(0, len(text), _MAX_DELTA_CHARS)
     ]
 
