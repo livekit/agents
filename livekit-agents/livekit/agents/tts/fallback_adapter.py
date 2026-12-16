@@ -55,8 +55,9 @@ class _TTSStatus:
     next_check_at: float = 0.0
     # counts restorations; a check started in an earlier unavailable episode has no say
     recovery_generation: int = 0
-    # whether the request that started the running check was a stream() request
-    check_streamed: bool = False
+    # whether a synthesize() request failed on it since it last became unavailable: checks
+    # then use synthesize(), which can fail while stream() works (separate APIs)
+    synthesize_failed: bool = False
     # user attempts in flight; only their notices are forwarded (a probe's audio is discarded)
     serving: int = 0
     # the latest user attempt that selected this instance and has not failed (sticky routing);
@@ -81,18 +82,18 @@ class FallbackAdapter(
     whether that instance has recovered by synthesizing a short fixed phrase on it
     ("Hello world, this is a recovery test.", in SSML for an instance that only accepts SSML)
     and discarding the audio. Such a request is usually a real one, but can also be one that
-    an outer FallbackAdapter's recovery check makes through this adapter. A check uses the
-    same operation as that request, ``stream()`` or ``synthesize()``, since the two can fail
-    independently; an instance that cannot ``synthesize()`` is always checked with
-    ``stream()``. A check is not retried and fails after 10 seconds. At most one check per
-    instance runs at a time, and none starts for an instance that is available again. The
-    first check after a failure starts at once; after a failed check, the next one waits for a
-    backoff window that starts at ``recovery_delay`` and doubles after each further failed
-    check (1, 2, 4, 8, ... times it), capped at ``max_recovery_delay`` and randomized to
-    between half and all of it, and is started by the first request that finds the instance
-    unavailable after that. The window resets once the instance recovers. Providers may bill
-    these requests. With ``sticky=True``, the unavailable instances a request does not reach
-    are checked too.
+    an outer FallbackAdapter's recovery check makes through this adapter. Since
+    ``synthesize()`` and ``stream()`` can fail independently, a check uses ``synthesize()`` if
+    a ``synthesize()`` request has failed on the instance since it became unavailable (unless
+    it cannot ``synthesize()`` at all), and otherwise ``stream()`` if the instance streams. A
+    check is not retried and fails after 10 seconds. At most one check per instance runs at a
+    time, and none starts for an instance that is available again. The first check after a
+    failure starts at once; after a failed check, the next one waits for a backoff window that
+    starts at ``recovery_delay`` and doubles after each further failed check (1, 2, 4, 8, ...
+    times it), capped at ``max_recovery_delay`` and randomized to between half and all of it,
+    and is started by the first request that finds the instance unavailable after that. The
+    window resets once the instance recovers. Providers may bill these requests. With
+    ``sticky=True``, the unavailable instances a request does not reach are checked too.
     """
 
     def __init__(
@@ -283,11 +284,12 @@ class FallbackAdapter(
         status.failed_checks = 0
         status.next_check_at = 0.0
         status.recovery_generation += 1
+        status.synthesize_failed = False
 
-    def _try_recovery(self, tts: TTS, *, streamed: bool) -> None:
-        """Start a background recovery check of ``tts``, which a ``stream()`` (``streamed``)
-        or ``synthesize()`` request found unavailable, unless it is available again, a check is
-        running, or its backoff window has not passed."""
+    def _try_recovery(self, tts: TTS) -> None:
+        """Start a background recovery check of ``tts``, which a request found unavailable,
+        unless it is available again, a check is running, or its backoff window has not
+        passed."""
         if self._closed:
             # nothing would cancel a check started now
             return
@@ -301,7 +303,6 @@ class FallbackAdapter(
         if asyncio.get_running_loop().time() < status.next_check_at:
             return
 
-        status.check_streamed = streamed
         status.recovering_task = asyncio.create_task(self._recover(tts, status))
 
     async def _recover(self, tts: TTS, status: _TTSStatus) -> None:
@@ -309,7 +310,11 @@ class FallbackAdapter(
         generation = status.recovery_generation
         try:
             await asyncio.wait_for(
-                self._run_recovery_check(tts, streamed=status.check_streamed),
+                self._run_recovery_check(
+                    tts,
+                    # check what failed: synthesize() if it did, unless it cannot work at all
+                    streamed=not (status.synthesize_failed and tts._supports_synthesize),
+                ),
                 _RECOVERY_CHECK_TIMEOUT,
             )
         except Exception as e:
@@ -339,10 +344,9 @@ class FallbackAdapter(
         conn_options = APIConnectOptions(max_retry=0, timeout=_RECOVERY_CHECK_TIMEOUT)
         text = tts._recovery_text()
         stream: ChunkedStream | SynthesizeStream
-        # check the operation that failed: synthesize() and stream() can fail independently
-        # (an HTTP and a WebSocket API, say). A stream() request on an instance that does not
-        # stream used synthesize() (through a StreamAdapter); a streaming-only instance can
-        # only be checked with stream()
+        # synthesize() and stream() can fail independently (an HTTP and a WebSocket API, say).
+        # An instance that does not stream serves stream() requests with synthesize() (through
+        # a StreamAdapter); a streaming-only instance can only be checked with stream()
         if tts.capabilities.streaming and (streamed or not tts._supports_synthesize):
             stream = tts.stream(conn_options=conn_options)
             stream.push_text(text)
@@ -527,6 +531,7 @@ class FallbackChunkedStream(ChunkedStream):
                         raise
                     except Exception:  # exceptions already logged inside _try_synthesize
                         tts_status.selection_id = 0
+                        tts_status.synthesize_failed = True
                         if tts_status.available:
                             tts_status.available = False
                             self._tts.emit(
@@ -544,12 +549,12 @@ class FallbackChunkedStream(ChunkedStream):
                                 tts, i, self._tts_request_span, self._caller_span
                             )
                             # it still failed: check it, as for any failure
-                            self._tts._try_recovery(tts, streamed=False)
+                            self._tts._try_recovery(tts)
                             return
                     finally:
                         tts_status.serving -= 1
 
-                self._tts._try_recovery(tts, streamed=False)
+                self._tts._try_recovery(tts)
 
             raise APIConnectionError(
                 f"all TTSs failed ({[tts.label for tts in self._tts._tts_instances]}) after {time.time() - start_time} seconds"  # noqa: E501
@@ -557,7 +562,7 @@ class FallbackChunkedStream(ChunkedStream):
         finally:
             # a request that is served, or closed early, never reaches the instances after it
             for untried in self._tts._untried_unavailable(order, pos):
-                self._tts._try_recovery(untried, streamed=False)
+                self._tts._try_recovery(untried)
 
 
 class FallbackSynthesizeStream(SynthesizeStream):
@@ -789,4 +794,4 @@ class FallbackSynthesizeStream(SynthesizeStream):
             # a request that is served, or closed early, never reaches the instances after it
             pending_recovery += self._fallback_adapter._untried_unavailable(order, pos)
             for tts in pending_recovery:
-                self._fallback_adapter._try_recovery(tts, streamed=True)
+                self._fallback_adapter._try_recovery(tts)

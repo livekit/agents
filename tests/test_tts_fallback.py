@@ -752,8 +752,10 @@ async def test_timeout():
     assert fake1.stream_ch.recv_nowait()
     assert fake2.stream_ch.recv_nowait()
 
-    assert await asyncio.wait_for(fake1.stream_ch.recv(), 1.0)
-    assert await asyncio.wait_for(fake2.stream_ch.recv(), 1.0)
+    # both are still in the outage that began with the synthesize() failures, so their checks
+    # keep testing synthesize()
+    assert await asyncio.wait_for(fake1.synthesize_ch.recv(), 1.0)
+    assert await asyncio.wait_for(fake2.synthesize_ch.recv(), 1.0)
 
     await fallback_adapter.aclose()
 
@@ -2489,7 +2491,7 @@ async def test_stale_recovery_check_failure_imposes_no_backoff(streamed: bool) -
         assert (status.failed_checks, status.next_check_at) == (0, 0.0)
 
         # so the next request that finds the fallback unavailable can check it at once
-        adapter._try_recovery(fallback, streamed=streamed)
+        adapter._try_recovery(fallback)
         assert status.recovering_task is not stale_check
         await _wait_for_recovery(adapter)
         assert status.available
@@ -2748,3 +2750,36 @@ def test_zero_recovery_delay_means_no_backoff() -> None:
     adapter = FallbackAdapter([FakeTTS()], recovery_delay=0, max_recovery_delay=0)
     assert adapter._recovery_window(1) == 0.0
     assert adapter._recovery_window(10**9) == 0.0
+
+
+async def test_mixed_traffic_keeps_checking_the_operation_that_failed() -> None:
+    # synthesize() (HTTP, say) is down while stream() (WebSocket) works. A synthesize()
+    # request fails on the primary; later a stream() request finds it unavailable and starts a
+    # check. That check must still test synthesize(): a stream() check would pass and send the
+    # next synthesize() back to the broken endpoint
+    down = APIConnectionError("down")
+    primary = _SplitTTS("primary", synthesize=[down] * 3, stream=[])
+    fallback = _ScriptedTTS("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, recovery_delay=1.0)
+    adapter._random = lambda: 1.0
+    status = adapter._status[0]
+    try:
+        assert await _speak(adapter, False, primary, fallback) == "fallback"  # fails, check 1
+        await _wait_for_recovery(adapter)
+        assert not status.available
+
+        await asyncio.sleep(1.1)
+        assert await _speak(adapter, True, primary, fallback) == "fallback"  # skips, check 2
+        await _wait_for_recovery(adapter)
+        assert not status.available
+        assert primary.check_ops == ["synthesize", "synthesize"]
+
+        # synthesize() works again: the next check passes and the primary recovers
+        await asyncio.sleep(2.1)
+        assert await _speak(adapter, True, primary, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+        assert primary.check_ops == ["synthesize", "synthesize", "synthesize"]
+        assert status.available
+        assert await _speak(adapter, False, primary, fallback) == "primary"
+    finally:
+        await adapter.aclose()
