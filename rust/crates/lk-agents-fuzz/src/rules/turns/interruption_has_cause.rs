@@ -95,7 +95,8 @@ impl Rule for InterruptionHasCause {
                             speech: owner, ..
                         }) if owner.0 == speech)
                 }),
-                InterruptCause::Superseded
+                InterruptCause::Detector
+                | InterruptCause::Superseded
                 | InterruptCause::ScheduleRejected => true,
             };
             check.expect(
