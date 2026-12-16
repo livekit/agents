@@ -33,6 +33,7 @@ from livekit.agents.types import (
     NotGivenOr,
 )
 from livekit.agents.utils import images, is_given, resolve_env_int
+from livekit.agents.utils.aio.websocket import WebSocketCloseError
 
 INPUT_SAMPLE_RATE = 16000
 OUTPUT_SAMPLE_RATE = 24000
@@ -530,11 +531,23 @@ class GeminiLiveDuplexSession(
             ws_conn, liveness_timeout=self._opts.conn_options.liveness_timeout
         )
 
+        def _closed_error(code: int | None, extra: object) -> APIConnectionError:
+            reason = f": {extra}" if isinstance(extra, str) and extra else ""
+            return APIConnectionError(
+                f"Gemini Live Duplex connection closed unexpectedly (code {code}){reason}",
+                retryable=code != _WS_CLOSE_POLICY_VIOLATION
+                and not (code == _WS_CLOSE_INVALID_ARGUMENT and not self._created_fut.done()),
+            )
+
         async def _recv_task() -> None:
             while True:
                 try:
                     # raises APIConnectionError once the peer stops answering pings
                     msg = await monitor.receive()
+                except WebSocketCloseError as e:
+                    if closing:
+                        return
+                    raise _closed_error(e.close_code, e.body) from None
                 except (aiohttp.ClientError, ConnectionError, asyncio.TimeoutError):
                     raise APIConnectionError("Gemini Live Duplex receive failed") from None
                 if msg.type in (
@@ -544,15 +557,7 @@ class GeminiLiveDuplexSession(
                 ):
                     if closing:
                         return
-                    code = ws_conn.close_code
-                    reason = f": {msg.extra}" if isinstance(msg.extra, str) and msg.extra else ""
-                    raise APIConnectionError(
-                        f"Gemini Live Duplex connection closed unexpectedly (code {code}){reason}",
-                        retryable=code != _WS_CLOSE_POLICY_VIOLATION
-                        and not (
-                            code == _WS_CLOSE_INVALID_ARGUMENT and not self._created_fut.done()
-                        ),
-                    )
+                    raise _closed_error(ws_conn.close_code, msg.extra)
                 if msg.type not in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
                     continue
 
@@ -846,7 +851,7 @@ class GeminiLiveDuplexSession(
         if now - self._last_video_at < _MIN_VIDEO_INTERVAL:
             return
         self._last_video_at = now
-        encoded = images.encode(frame, self._opts.image_encode_options)
+        encoded = images.encode(frame, replace(self._opts.image_encode_options, format="JPEG"))
         self.send_event(
             {
                 "event_type": "input.video.append",

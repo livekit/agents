@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -12,9 +13,11 @@ import pytest
 from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
+from livekit import rtc
 from livekit.agents import inference, llm
 from livekit.agents._exceptions import APIStatusError
 from livekit.agents.inference.realtime import gemini_live_duplex as inference_gemini
+from livekit.agents.utils import images
 from livekit.plugins.google import tools as google_tools
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
@@ -210,6 +213,54 @@ async def test_a_refused_handshake_keeps_the_gateway_status() -> None:
     assert exc_info.value.status_code == 429
     assert "out of connected minutes" in exc_info.value.message
     assert exc_info.value.retryable is False
+    await session.aclose()
+
+
+class _ClosedAfterCreationWS(_FakeWS):
+    """Creates the interaction, then the first connection closes with 1007."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.connections = 0
+
+    async def receive(self) -> aiohttp.WSMessage:  # type: ignore[override]
+        if self.connections > 1:
+            await asyncio.Event().wait()
+        await asyncio.sleep(0.05)
+        return aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1007, "Internal invalid argument.")
+
+
+async def test_an_invalid_argument_close_after_creation_is_retried() -> None:
+    http = _FakeHTTPSession()
+    http.ws = fake = _ClosedAfterCreationWS()
+    real_connect = http.ws_connect
+
+    async def _connect(url: str, *, headers: dict[str, str], autoping: bool) -> _FakeWS:
+        fake.connections += 1
+        return await real_connect(url, headers=headers, autoping=autoping)
+
+    http.ws_connect = _connect  # type: ignore[method-assign]
+    session = await _start(_model(http), http)
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    await asyncio.sleep(5)
+    assert fake.connections == 2
+    assert len(fake.of_type("interaction.create")) == 2
+    assert all(e.recoverable for e in errors)
+    await session.aclose()
+
+
+async def test_video_frames_are_sent_as_jpeg_whatever_the_encode_format() -> None:
+    http = _FakeHTTPSession()
+    session = await _start(
+        _model(http, image_encode_options=images.EncodeOptions(format="PNG")), http
+    )
+    await asyncio.sleep(1.0)
+    session.push_video(rtc.VideoFrame(16, 16, rtc.VideoBufferType.RGBA, bytes(16 * 16 * 4)))
+    await asyncio.sleep(0.01)
+    video = http.ws.of_type("input.video.append")
+    assert len(video) == 1 and video[0]["mime_type"] == "image/jpeg"
+    assert base64.b64decode(video[0]["data"]).startswith(b"\xff\xd8")
     await session.aclose()
 
 
