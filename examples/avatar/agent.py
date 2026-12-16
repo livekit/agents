@@ -115,10 +115,10 @@ class AtmeeTextAgent(Agent):
     ``atmee.AtmeeStatusError`` (``code="avatar_has_no_voice"``).
     """
 
-    def __init__(self, persona: Persona, avatar_id: str) -> None:
+    def __init__(self, persona: Persona, voice: atmee.TTS) -> None:
         super().__init__(
             instructions=compose_instructions(persona),
-            tts=atmee.TTS(avatar_id=avatar_id),
+            tts=voice,
             expressive=True,
             use_tts_aligned_transcript=True,
             chat_ctx=agents_llm.ChatContext.empty(),
@@ -164,11 +164,21 @@ async def entrypoint(ctx: JobContext) -> None:
     actions = ActionController()
     ctx.add_shutdown_callback(actions.shutdown)
 
+    # One Atmee voice per avatar for the whole call: an agent session never closes its
+    # TTS, so a new one on every switch would keep another speech session open.
+    atmee_voices: dict[str, atmee.TTS] = {}
+
+    def atmee_voice(p: Persona) -> atmee.TTS:
+        avatar_id = atmee_avatar_id(p)
+        if avatar_id not in atmee_voices:
+            atmee_voices[avatar_id] = atmee.TTS(avatar_id=avatar_id)
+        return atmee_voices[avatar_id]
+
     def make_agent(p: Persona, avatar: AnyAvatar) -> Agent:
         if isinstance(avatar, tavus.AvatarSession):
             return EmotionAgent(p, avatar)
         if isinstance(avatar, atmee.AvatarSession):
-            return AtmeeTextAgent(p, atmee_avatar_id(p)) if p.text_mode else AtmeeAgent(p, avatar)
+            return AtmeeTextAgent(p, atmee_voice(p)) if p.text_mode else AtmeeAgent(p, avatar)
         if supports_actions(p.id):
             return MotionAgent(p, actions)
         return Agent(

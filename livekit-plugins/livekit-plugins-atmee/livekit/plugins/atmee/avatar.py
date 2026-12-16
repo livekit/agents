@@ -461,6 +461,8 @@ class AvatarSession(
         self._emotion: Emotion | None = None
         self._observed_output: _AvatarAudioOutput | None = None
         self._voice: TTS | None = None
+        # the agent's voice while it is one warned about, so a handoff keeping it is quiet
+        self._warned_voice: object | None = None
         self._face_stop_logged = False
         # lost with no replacement
         self._avatar_lost = False
@@ -525,9 +527,14 @@ class AvatarSession(
             self._voice._send_event(event)
             return
         # App events target this renderer even when the voice belongs to another avatar.
+        opened = self._face is None
         face = self._ensure_face()
-        if face is not None:
-            face.send(event)
+        if face is None:
+            return
+        if opened and self._emotion is not None and "emotion" not in event:
+            # a new session starts neutral: keep the emotion set earlier
+            face.send(emotion_event(self._emotion))
+        face.send(event)
 
     def _ensure_face(self) -> FaceConnection | None:
         """Return the render-only speech session, opening it once the render has started."""
@@ -572,8 +579,12 @@ class AvatarSession(
             agent = None
         # the agent session's own rule: the agent's TTS, if it has one, else the session's
         voice = agent.tts if agent is not None and utils.is_given(agent.tts) else agent_session.tts
+        if voice is not None and voice is self._warned_voice:
+            return  # still the voice already warned about: warn once, not on every handoff
+        self._warned_voice = None
         if voice is not None and not isinstance(voice, TTS):
             if voice.provider == "atmee":
+                self._warned_voice = voice
                 logger.warning(
                     "the agent's atmee TTS is wrapped (by a FallbackAdapter, for example); the "
                     "avatar only lip-syncs it and won't receive its expressions"
@@ -587,6 +598,7 @@ class AvatarSession(
         if voice is None:
             return
         if voice.avatar_id != self._avatar_id:
+            self._warned_voice = voice
             logger.warning(
                 "the agent speaks with the atmee voice of another avatar; this avatar only "
                 "lip-syncs it and won't receive its expressions",
@@ -938,7 +950,8 @@ class AvatarSession(
             return  # also ignores a replaced renderer still in the room
         try:
             event = json.loads(packet.data).get("event")
-        except (TypeError, ValueError, AttributeError):
+        except (TypeError, ValueError, AttributeError) as e:
+            logger.debug("ignoring a malformed atmee renderer status message", exc_info=e)
             return
         if event == "avatar_worker_heartbeat":
             self._last_beat = asyncio.get_running_loop().time()
@@ -1150,7 +1163,7 @@ class AvatarSession(
             if isinstance(e, api.TwirpError) and e.code == "not_found":
                 return
             logger.warning(
-                "failed to remove the atmee avatar participant",
+                "failed to remove the atmee avatar participant; it leaves once its render ends",
                 extra={"lk.pii.error": str(e), ATTR_ERROR_TYPE: type(e).__name__},
             )
 

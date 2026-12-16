@@ -31,6 +31,7 @@ from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
     APIError,
+    APIStatusError,
     LanguageCode,
     NotGivenOr,
     SpeechSteeringOptions,
@@ -50,6 +51,7 @@ from ._face import (
     Delivery,
     FaceConnection,
     PromptRelay,
+    emotion_event,
     is_final,
     record_transient,
 )
@@ -69,7 +71,13 @@ _MAX_REPLY_CHARS = 32000
 # 10 ms of silence for replies with only tags, since the framework expects some audio.
 _SILENCE = bytes(2 * PLAYBACK_RATE // 100)
 
-_TAG = re.compile(r"<[ \t]*[a-z_]+[ \t]*(?::[^<>\n]{1,200})?>|\[[^\[\]]{0,40}\]")
+# Tags that are not spoken: cues, voice directions, and tags the markup conversion
+# keeps in XML form, such as <break time="1s"/>.
+_TAG = re.compile(
+    r"<[ \t]*[a-z_]+[ \t]*(?::[^<>\n]{1,200})?>"
+    r'|<[a-z_]+(?:\s+[a-z_-]+\s*=\s*"[^"<>]*")*\s*/>'
+    r"|\[[^\[\]]{0,40}\]"
+)
 _MAX_DIRECTION_CHARS = 40
 _DIRECTION = re.compile(rf"\[([^\[\]]{{1,{_MAX_DIRECTION_CHARS}}})\]")
 _WORD = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
@@ -211,6 +219,9 @@ class TTS(tts.StreamAdapter):
             task.add_done_callback(self._closing.discard)
         if self._text is None:
             self._text = _TextSession(self)
+            if text is not None and text.emotion is not None:
+                # a new session starts neutral: keep the face's emotion
+                self._text.send_event(emotion_event(text.emotion))
             # AgentSession never closes its TTS, so end the speech session with the job
             job = get_job_context(required=False)
             if job is not None and job.job.id != self._shutdown_job:
@@ -349,6 +360,11 @@ class _TextSession:
         return self._error is not None
 
     @property
+    def emotion(self) -> str | None:
+        """The face's latest emotion, from app events or the reply's directions."""
+        return self._connection.emotion
+
+    @property
     def ended(self) -> bool:
         """Whether the session closed or was refused for good: a new one would fare the same."""
         return self._error is not None and is_final(self._error)
@@ -476,6 +492,14 @@ class _TextSession:
                 reply.queue.put_nowait(("end", None))
 
     async def aclose(self) -> None:
+        if self._error is None:
+            # A closed connection reports no stop, so end the replies still waiting on it.
+            # 499 ends their streams quietly, without a retry on a new session.
+            self._error = APIStatusError(
+                "the Atmee text session was closed", status_code=499, retryable=False
+            )
+            for reply in list(self._replies.values()):
+                reply.queue.put_nowait(("error", self._error))
         await self._connection.aclose()
 
 

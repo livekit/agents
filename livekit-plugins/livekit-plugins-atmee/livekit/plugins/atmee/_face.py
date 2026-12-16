@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
 import json
 import math
 import time
@@ -370,11 +369,16 @@ class PromptRelay:
         """Wait for the room connection and the renderer's video track."""
         while True:
             await self._wait_for_room()
-            with contextlib.suppress(RuntimeError):  # it left; wait for the next one
+            try:
                 await utils.wait_for_track_publication(
                     self._room, identity=self._identity, kind=rtc.TrackKind.KIND_VIDEO
                 )
                 return
+            except RuntimeError as e:
+                logger.debug(
+                    "the atmee avatar renderer left before its video; waiting for the next one",
+                    exc_info=e,
+                )
 
     async def _relay(self, blob: dict[str, Any]) -> None:
         try:
@@ -393,13 +397,15 @@ class PromptRelay:
             return
         try:
             result = json.loads(answer)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as e:
+            logger.debug("ignoring a malformed answer from the atmee avatar renderer", exc_info=e)
             return
         if isinstance(result, dict) and result.get("accepted") is False:
             reason = result.get("reason")
             if reason == "invalid":
                 logger.warning(
-                    "the atmee avatar renderer refused a prompt as invalid",
+                    "the atmee avatar renderer refused a prompt as invalid; the avatar does not "
+                    "show that emotion or gesture",
                     extra={"mode": blob["mode"], "session": blob["session"], "seq": blob["seq"]},
                 )
 
@@ -548,7 +554,14 @@ class FaceConnection:
             raise
         except Exception as e:
             error = e
-            self._log_drop("the atmee speech session stopped", e)
+            if self._mode == "text":
+                self._log_drop("the atmee text session stopped; its replies in progress fail", e)
+            else:
+                self._log_drop(
+                    "the atmee speech session for emotions and gestures stopped; later ones are "
+                    "dropped",
+                    e,
+                )
         finally:
             self.stopped = True
             self._outbox.clear()
@@ -611,7 +624,8 @@ class FaceConnection:
                 continue
             try:
                 event = json.loads(msg.data)
-            except ValueError:
+            except ValueError as e:
+                logger.debug("ignoring a malformed atmee speech session message", exc_info=e)
                 continue
             if not isinstance(event, dict):
                 continue
@@ -639,7 +653,7 @@ class FaceConnection:
                 raw = event.get("error")
                 error: dict[str, Any] = raw if isinstance(raw, dict) else {}
                 logger.warning(
-                    "the atmee speech session reported an error",
+                    "the atmee speech session reported an error; the session stays open",
                     extra={
                         "mode": self._mode,
                         "code": error.get("code"),
@@ -762,11 +776,14 @@ class Deliveries:
         delivery_id, playback_id = event.get("delivery_id"), event.get("playback_id")
         start = event.get("start_sample", 0)
         if type(delivery_id) is not int or delivery_id <= 0 or type(start) is not int:
-            logger.warning("ignoring an invalid atmee playback start")
+            logger.warning("ignoring an invalid atmee playback start; its audio is dropped")
             return None
         rate = event.get("sample_rate", PLAYBACK_RATE)
         if rate != PLAYBACK_RATE:
-            logger.warning("ignoring an atmee playback at an unexpected rate", extra={"rate": rate})
+            logger.warning(
+                "ignoring an atmee playback at an unexpected rate; its audio is dropped",
+                extra={"rate": rate, "expected_rate": PLAYBACK_RATE},
+            )
             return None
         reply_id = event.get("reply_id")
         if self._current is not None:
@@ -785,7 +802,8 @@ class Deliveries:
             return None
         try:
             data = base64.b64decode(event.get("delta") or "", validate=True)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as e:
+            logger.debug("ignoring undecodable atmee playback audio", exc_info=e)
             return None
         if not data or len(data) % 2:
             return None
@@ -823,7 +841,10 @@ class Deliveries:
         if delivery is None or delivery.ended:
             return delivery
         delivery.ended = True
-        if not self._receipts_for(delivery):
+        if not delivery.emitted and delivery.received == 0 and not delivery.clearing:
+            # no audio reaches the renderer, so no receipt would ever settle it
+            self._finish(delivery, 0, interrupted=False)
+        elif not self._receipts_for(delivery):
             self._played_out(delivery)
         elif delivery.pending_finish is not None and not delivery.pending_finish[1]:
             self._finish(delivery, delivery.received, interrupted=False)
