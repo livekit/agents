@@ -3811,6 +3811,39 @@ async def end_call() -> str:
     return "ended"
 
 
+async def test_gemini_live_1_startup_setup_keeps_the_resumption_handle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with _make_session(
+        monkeypatch,
+        **_live_1_high(session_resumption=types.SessionResumptionConfig(handle="saved")),
+    ) as session:
+        await session.update_instructions("be brief")
+        await session.update_tools([end_call])
+
+        assert session._fresh_session_needed is False
+        assert session._session_resumption_handle == "saved"
+
+
+@llm.function_tool
+async def lookup_order(filters: dict[str, Any]) -> str:
+    """Look up an order."""
+    return "shipped"
+
+
+@pytest.mark.parametrize("json_schema", [True, False])
+async def test_gemini_live_1_tool_fingerprint_follows_the_schema_setting(
+    monkeypatch: pytest.MonkeyPatch, json_schema: bool
+) -> None:
+    async with _make_session(
+        monkeypatch, **_live_1_high(use_parameters_json_schema=json_schema)
+    ) as session:
+        await session.update_tools([lookup_order])
+
+        declared = session._allowed_tools["lookup_order"].full
+        assert ("parameters_json_schema" in declared) is json_schema
+
+
 async def test_gemini_live_1_narrowed_tools_refuse_calls_until_restored(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5893,7 +5926,9 @@ async def test_gemini_live_1_unchanged_tool_objects_reuse_their_declaration(
         built: list[llm.Tool] = []
         real = realtime_api._declaration
         monkeypatch.setattr(
-            realtime_api, "_declaration", lambda tool: (built.append(tool), real(tool))[1]
+            realtime_api,
+            "_declaration",
+            lambda tool, **kw: (built.append(tool), real(tool, **kw))[1],
         )
         await session.update_tools([end_call, _restart_tool])
         await session.update_tools([end_call])

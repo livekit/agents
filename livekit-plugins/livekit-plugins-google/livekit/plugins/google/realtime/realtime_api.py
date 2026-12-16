@@ -277,8 +277,10 @@ class _Declaration:
     """The name and parameters, what a call's arguments follow; the description left out"""
 
 
-def _declaration(tool: llm.Tool) -> _Declaration:
-    config, _ = create_tools_config(llm.ToolContext([tool]), use_parameters_json_schema=False)
+def _declaration(tool: llm.Tool, *, use_parameters_json_schema: bool) -> _Declaration:
+    config, _ = create_tools_config(
+        llm.ToolContext([tool]), use_parameters_json_schema=use_parameters_json_schema
+    )
     dumped = [t.model_dump(mode="json", exclude_none=True) for t in config]
     return _Declaration(
         tool=tool,
@@ -948,7 +950,9 @@ class RealtimeSession(llm.RealtimeSession):
                 finally:
                     self._active_session = None
 
-    def _mark_restart_needed(self, on_error: bool = False) -> None:
+    def _mark_restart_needed(
+        self, on_error: bool = False, *, keep_resumption: bool = False
+    ) -> None:
         if not self._session_should_close.is_set():
             self._session_should_close.set()
             # reset the msg_ch, do not send messages from previous session
@@ -969,7 +973,7 @@ class RealtimeSession(llm.RealtimeSession):
 
             self._msg_ch = utils.aio.Chan[ClientEvents]()
 
-        if not on_error:
+        if not on_error and not keep_resumption:
             # a resumed session keeps its old instructions and tools
             self._fresh_session_needed = True
 
@@ -1070,7 +1074,7 @@ class RealtimeSession(llm.RealtimeSession):
 
                 if not self._active_session:
                     # No active session yet — restart will pick up new instructions via _build_connect_config
-                    self._mark_restart_needed()
+                    self._mark_restart_needed(keep_resumption=self._live1)
                     return
 
                 if _supports_context_update(self._opts.model, self._opts.vertexai):
@@ -1337,14 +1341,15 @@ class RealtimeSession(llm.RealtimeSession):
             )
         self._tools = tool_ctx
         self._allowed_tools = {
-            tool.id: self._known_declaration(tool) or _declaration(tool)
+            tool.id: self._known_declaration(tool)
+            or _declaration(tool, use_parameters_json_schema=self._opts.use_parameters_json_schema)
             for tool in tool_ctx.flatten()
         }
         if not self._has_connected:
             before = {tool_id: d.full for tool_id, d in self._server_tools.items()}
             self._declare_allowed_tools(keep_function_tools=True)
             if {tool_id: d.full for tool_id, d in self._server_tools.items()} != before:
-                self._mark_restart_needed()
+                self._mark_restart_needed(keep_resumption=True)
             return
 
         undeclared = [
