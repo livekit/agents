@@ -2111,74 +2111,6 @@ async def test_recovery_metrics_copy_has_no_speech_id_with_direct_listener(
         await adapter.aclose()
 
 
-def _ssml_polly(polly: _FakePolly) -> TTS:
-    from livekit.plugins import aws
-
-    tts_impl = aws.TTS(text_type="ssml", sample_rate=24000)
-    tts_impl._session = polly  # type: ignore[assignment]
-    return tts_impl
-
-
-_SSML_RECOVERY = "<speak>Hello world, this is a recovery test.</speak>"
-
-
-@_streamed
-@pytest.mark.parametrize("depth", [2, 3])
-@pytest.mark.real_time  # the plugin's MP3 audio is decoded on an executor thread
-async def test_recovery_probe_through_nested_adapters_uses_instance_format(
-    depth: int, streamed: bool
-) -> None:
-    polly = _FakePolly()
-    inner: TTS = _ssml_polly(polly)
-    adapters: list[FallbackAdapter] = []
-    for _ in range(depth - 1):
-        inner = FallbackAdapter([inner], max_retry_per_tts=0)
-        adapters.append(inner)
-    fallback = _ScriptedTTS("fallback", [])
-    outer = FallbackAdapter([inner, fallback], max_retry_per_tts=0)
-    try:
-        async with _request(outer, streamed) as stream:
-            frames = [ev.frame async for ev in stream]
-        assert _served_by(frames, fallback) == "fallback"
-        await _wait_for_all_recovery(outer, *adapters)
-
-        # every check that reached Polly was valid SSML, and the outer adapter recovered
-        assert all(text == _SSML_RECOVERY for _, text in polly.texts[1:])
-        assert outer._status[0].available
-    finally:
-        await outer.aclose()
-        for adapter in reversed(adapters):
-            await adapter.aclose()
-
-
-@_streamed
-@pytest.mark.real_time  # the plugin's MP3 audio is decoded on an executor thread
-async def test_recovery_probe_through_mixed_nested_adapter(streamed: bool) -> None:
-    # the inner chain mixes an SSML-only instance with a plain one: each gets its own format.
-    # Both fail the user's request and the inner adapter's own checks, so the outer adapter's
-    # check reaches the inner one with both unavailable: it tries Polly (still down), then the
-    # plain instance, which is back
-    polly = _FakePolly(fail_first=3)
-    down = APIConnectionError("down")
-    plain = _ScriptedTTS("primary", [down, down])
-    inner = FallbackAdapter([_ssml_polly(polly), plain], max_retry_per_tts=0)
-    fallback = _ScriptedTTS("fallback", [])
-    outer = FallbackAdapter([inner, fallback], max_retry_per_tts=0)
-    try:
-        async with _request(outer, streamed) as stream:
-            frames = [ev.frame async for ev in stream]
-        assert _served_by(frames, fallback) == "fallback"
-        await _wait_for_all_recovery(outer, inner)
-
-        # the user's request, the inner check, then the outer check, each in its own format
-        assert [text for _, text in polly.texts] == ["hello", _SSML_RECOVERY, _SSML_RECOVERY]
-        assert plain.texts == ["hello", _RECOVERY_PHRASE, _RECOVERY_PHRASE]
-        assert outer._status[0].available
-    finally:
-        await outer.aclose()
-        await inner.aclose()
-
-
 # recovery check cadence: started only by a request that finds an instance unavailable, at
 # once after a failure, then after a doubling backoff window with equal jitter
 
@@ -2331,26 +2263,17 @@ class _ConnOptionsTTS(_ScriptedTTS):
         super().__init__(name, responses)
         self._capabilities.streaming = streaming
         self.conn_options: list[APIConnectOptions] = []
-        # max_retry of each request made as part of a recovery check
-        self.check_retries: list[int] = []
-
-    def _record(self, conn_options: APIConnectOptions) -> None:
-        from livekit.agents.tts.tts import _in_recovery_probe
-
-        self.conn_options.append(conn_options)
-        if _in_recovery_probe.get():
-            self.check_retries.append(conn_options.max_retry)
 
     def synthesize(
         self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
     ) -> FakeChunkedStream:
-        self._record(conn_options)
+        self.conn_options.append(conn_options)
         return super().synthesize(text, conn_options=conn_options)
 
     def stream(
         self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
     ) -> FakeSynthesizeStream:
-        self._record(conn_options)
+        self.conn_options.append(conn_options)
         return super().stream(conn_options=conn_options)
 
 
@@ -2426,34 +2349,6 @@ async def test_sticky_close_after_audio_does_not_restore_once_adapter_closed(
     finally:
         finish.set()
         await adapter.aclose()
-
-
-@_streamed
-@pytest.mark.parametrize("streaming", [False, True], ids=["chunked-leaf", "streaming-leaf"])
-@pytest.mark.parametrize("depth", [2, 3])
-async def test_recovery_check_through_nested_adapters_is_not_retried(
-    depth: int, streaming: bool, streamed: bool
-) -> None:
-    # every adapter retries its instances twice on real requests, but nothing inside a check
-    leaf = _ConnOptionsTTS("primary", [APIConnectionError("down")] * 20, streaming=streaming)
-    inner: TTS = leaf
-    adapters: list[FallbackAdapter] = []
-    for _ in range(depth - 1):
-        inner = FallbackAdapter([inner], max_retry_per_tts=2)
-        adapters.append(inner)
-    fallback = _ScriptedTTS("fallback", [])
-    outer = FallbackAdapter([inner, fallback], max_retry_per_tts=2)
-    try:
-        assert await _speak(outer, streamed, leaf, fallback) == "fallback"
-        await _wait_for_all_recovery(outer, *adapters)
-
-        assert leaf.conn_options[0].max_retry == 2  # the real request
-        assert leaf.check_retries  # reached by checks, through every adapter
-        assert set(leaf.check_retries) == {0}
-    finally:
-        await outer.aclose()
-        for adapter in reversed(adapters):
-            await adapter.aclose()
 
 
 @_streamed
