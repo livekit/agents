@@ -35,6 +35,7 @@ from livekit.agents import (
     APIConnectOptions,
     ConversationItemAddedEvent,
     NotGivenOr,
+    SpeechCreatedEvent,
     get_job_context,
     utils,
 )
@@ -627,6 +628,11 @@ class AvatarSession(
         if ev.item.type == "agent_handoff" and self._agent_session_for_events:
             self._find_voice(self._agent_session_for_events)
 
+    def _on_speech_created(self, _: SpeechCreatedEvent) -> None:
+        # update_options() can swap the agent's TTS without a handoff
+        if self._agent_session_for_events:
+            self._find_voice(self._agent_session_for_events)
+
     # Playback events are reported to the render-only speech session as numbered deliveries.
 
     def _observe_output(self, output: _AvatarAudioOutput | None) -> None:
@@ -843,6 +849,7 @@ class AvatarSession(
             self._previous_audio, self._previous_audio_tail = previous, _last_sink(previous)
         self._route_audio_to_avatar(agent_session, room)
         agent_session.on("conversation_item_added", self._on_conversation_item)
+        agent_session.on("speech_created", self._on_speech_created)
         self._find_voice(agent_session)
         if self._emotion is not None and self._voice is None:
             # set before start()
@@ -1269,6 +1276,7 @@ class AvatarSession(
             self._agent_session_for_events.off(
                 "conversation_item_added", self._on_conversation_item
             )
+            self._agent_session_for_events.off("speech_created", self._on_speech_created)
             self._agent_session_for_events = None
         if self._voice is not None:
             self._voice._detach(self)

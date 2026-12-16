@@ -464,45 +464,53 @@ class AtmeeAPI:
         self, info: AvatarSessionInfo, *, deadline: float, stop: asyncio.Event | None
     ) -> None:
         """Poll until the avatar joins; on any other outcome, end the session and raise."""
+        try:
+            error = await self._poll_until_joined(info, deadline=deadline, stop=stop)
+        except asyncio.CancelledError:
+            # the caller gave up: the render would bill on, with no id to end it by
+            await asyncio.shield(self._end_quietly(info.session_id))
+            raise
+        if error is None:
+            return
+        await self._end_quietly(info.session_id)
+        raise error
+
+    async def _poll_until_joined(
+        self, info: AvatarSessionInfo, *, deadline: float, stop: asyncio.Event | None
+    ) -> AtmeeException | None:
+        """Read the session until its avatar joins (None) or it cannot (the error)."""
         loop = asyncio.get_running_loop()
-        error: AtmeeException | None = None
         while True:
             try:
                 status = await self.get_avatar_session(info.session_id)
             except AtmeeException as e:
                 # A transient outage can outlast the retries of an individual GET.
-                if not (e.retryable and (e.status_code == 0 or 500 <= e.status_code < 600)):
-                    error = e
-                    break
+                if not _is_transient(e):
+                    return e
                 status = {}
             if status.get("avatarJoinedAt"):
                 info.status = "avatar_joined"
-                return
+                return None
             state = status.get("status")
             if state in ("completed", "failed"):
                 code = status.get("failureCode") or status.get("endReason") or str(state)
-                error = AtmeeException(
+                return AtmeeException(
                     f"the avatar session ended before the avatar joined ({code})",
                     code=str(code),
                 )
-                break
             if stop is not None and stop.is_set():
-                error = AtmeeException(
+                return AtmeeException(
                     "the avatar session start was stopped before the avatar joined",
                     code="closed",
                 )
-                break
             remaining = deadline - loop.time()
             if remaining <= 0:
-                error = AtmeeException(
+                return AtmeeException(
                     "the avatar did not join the room in time; it joins once your agent is "
                     "in the room",
                     code="avatar_join_timeout",
                 )
-                break
             await _pause(stop, min(_JOIN_POLL_INTERVAL, remaining))
-        await self._end_quietly(info.session_id)
-        raise error
 
     async def _end_quietly(self, session_id: str) -> None:
         try:
@@ -775,18 +783,25 @@ class AtmeeAPI:
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
+        status = ""
         while True:
-            info = await self.get_avatar(avatar_id)
-            if info.ready:
-                return info
-            if info.status in _STUCK_STATUSES:
-                raise AtmeeException(
-                    f"the avatar is {info.status} and will not get ready by waiting",
-                    code=info.status,
-                )
+            try:
+                info = await self.get_avatar(avatar_id)
+            except AtmeeException as e:
+                # the build goes on through an outage longer than one read's retries
+                if not _is_transient(e):
+                    raise
+            else:
+                if info.ready:
+                    return info
+                status = info.status
+                if status in _STUCK_STATUSES:
+                    raise AtmeeException(
+                        f"the avatar is {status} and will not get ready by waiting", code=status
+                    )
             if loop.time() + poll_interval > deadline:
                 raise AtmeeTimeoutError(
-                    f"the avatar was still {info.status or 'building'} after {timeout:.0f} s"
+                    f"the avatar was still {status or 'building'} after {timeout:.0f} s"
                 )
             await asyncio.sleep(poll_interval)
 
@@ -968,6 +983,11 @@ async def _error_from_response(response: aiohttp.ClientResponse) -> AtmeeExcepti
             message, live_session_id=live if isinstance(live, str) and live else None, body=body
         )
     return AtmeeStatusError(message, status_code=response.status, code=code, body=body)
+
+
+def _is_transient(error: AtmeeException) -> bool:
+    """Whether a failed read may succeed if asked again later: no answer, or a retryable 5xx."""
+    return error.retryable and (error.status_code == 0 or 500 <= error.status_code < 600)
 
 
 def _is_url(asset: str | Path | bytes) -> bool:

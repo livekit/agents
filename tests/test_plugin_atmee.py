@@ -333,6 +333,21 @@ async def test_join_poll_ends_the_render_on_a_permanent_error(
     assert len(fake.calls("POST", END)) == 1
 
 
+async def test_a_caller_giving_up_on_the_join_wait_ends_the_render(
+    fake: FakeAtmee, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the caller never gets the session's id, so the render is ended for it
+    monkeypatch.setattr(atmee_api, "_JOIN_POLL_INTERVAL", 0.01)
+    fake.script("POST", START, 202, STARTED)
+    fake.script("GET", SESSION, 200, {"status": "pending"}, times=100)
+    starting = asyncio.create_task(_start(fake.api(), wait_for="avatar_joined"))
+    await _until(lambda: fake.calls("GET", SESSION))
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    assert len(fake.calls("POST", END)) == 1
+
+
 @pytest.mark.parametrize(
     ("reads", "code"),
     [
@@ -534,6 +549,11 @@ async def test_wait_until_ready(fake: FakeAtmee) -> None:
     fake.script("GET", path, 200, {"id": AVATAR_ID, "status": "building"}, times=3)
     with pytest.raises(AtmeeTimeoutError, match="still building"):
         await api.wait_until_ready(AVATAR_ID, timeout=0.02, poll_interval=0.01)
+
+    # an outage longer than one read's retries does not end the wait: the build goes on
+    fake.script("GET", path, 502, {"error": "bad_gateway"}, times=2)
+    fake.script("GET", path, 200, {"id": AVATAR_ID, "status": "ready", "readyToChat": True})
+    assert (await api.wait_until_ready(AVATAR_ID, poll_interval=0.01)).ready
 
 
 # --- AvatarSession --------------------------------------------------------------
@@ -1811,6 +1831,19 @@ async def test_the_face_follows_the_agents_voice_across_handoffs(
     agent_session.tts = None
     agent_session.hand_off(NOT_GIVEN)
     assert avatar._voice is None and mine._avatar is None
+
+
+async def test_a_voice_swapped_in_without_a_handoff_is_found_by_the_next_speech(
+    fake: FakeAtmee,
+) -> None:
+    # Agent.update_options(tts=...) swaps the voice with no handoff event
+    mine = fake.voice()
+    s = await _started_avatar(fake)
+    assert s.avatar._voice is None
+    fake.reserve("spch_t", mode="text", avatarSessionId=SESSION_ID)
+    s.agent_session.agent = SimpleNamespace(tts=mine)
+    s.agent_session.emit("speech_created", None)
+    assert s.avatar._voice is mine and mine._avatar is s.avatar
 
 
 async def test_a_voice_of_another_avatar_is_warned_about_once(
