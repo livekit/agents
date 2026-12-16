@@ -8,6 +8,7 @@ import re
 import time
 import unicodedata
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Any
 
 from huggingface_hub import errors
@@ -31,14 +32,15 @@ def _download_from_hf_hub(repo_id: str, filename: str, **kwargs: Any) -> str:
 
     try:
         local_path: str = hf_hub_download(repo_id=repo_id, filename=filename, **kwargs)
-    except (errors.LocalEntryNotFoundError, OSError):
-        logger.error(
-            "turn detection model file is missing; run `python -m livekit.agents download-files`"
+    except (errors.LocalEntryNotFoundError, OSError) as exc:
+        logger.exception(
+            "failed to load %s; run `python -m livekit.agents download-files` to refresh the cache",
+            filename,
         )
         raise RuntimeError(
             "livekit-plugins-turn-detector initialization failed. "
-            f'Could not find file "{filename}".'
-        ) from None
+            f'Could not load file "{filename}".'
+        ) from exc
     return local_path
 
 
@@ -92,7 +94,7 @@ class _EUORunnerBase(_InferenceRunner):
         return text
 
     def initialize(self) -> None:
-        logger = logging.getLogger("transformers")
+        transformers_logger = logging.getLogger("transformers")
 
         class _SuppressSpecific(logging.Filter):
             def filter(self, record: logging.LogRecord) -> bool:
@@ -106,13 +108,12 @@ class _EUORunnerBase(_InferenceRunner):
 
         filt = _SuppressSpecific()
         # filter this log since it conflicts with the console CLI (since it directly prints to stdout)
-        logger.addFilter(filt)
+        transformers_logger.addFilter(filt)
         try:
             import onnxruntime as ort  # type: ignore
-            from huggingface_hub import errors
             from transformers import AutoTokenizer
         finally:
-            logger.removeFilter(filt)
+            transformers_logger.removeFilter(filt)
 
         revision = self.__class__.model_revision()
         try:
@@ -132,22 +133,24 @@ class _EUORunnerBase(_InferenceRunner):
             self._session = ort.InferenceSession(
                 local_path_onnx, providers=["CPUExecutionProvider"], sess_options=sess_options
             )
+            # Transformers 4.57 can query the Hub for model IDs even with local_files_only.
+            # The cached ONNX file is under <snapshot>/onnx/.
             self._tokenizer = AutoTokenizer.from_pretrained(
-                HG_MODEL,
-                revision=revision,
+                str(Path(local_path_onnx).parent.parent),
                 local_files_only=True,
                 truncation_side="left",
             )
 
-        except (errors.LocalEntryNotFoundError, OSError):
-            logger.error(
-                "turn detection model is missing; run `python -m livekit.agents download-files`",
+        except (errors.LocalEntryNotFoundError, OSError) as exc:
+            logger.exception(
+                "failed to load turn detection model; "
+                "run `python -m livekit.agents download-files` to refresh the cache",
                 extra={"model": HG_MODEL, "revision": revision},
             )
             raise RuntimeError(
                 "livekit-plugins-turn-detector initialization failed. "
-                f"Could not find model {HG_MODEL} with revision {revision}."
-            ) from None
+                f"Could not load model {HG_MODEL} with revision {revision}."
+            ) from exc
 
     def run(self, data: bytes) -> bytes | None:
         data_json = json.loads(data)
