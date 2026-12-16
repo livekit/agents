@@ -5,7 +5,6 @@ import contextlib
 import random
 import time
 from collections import deque
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -1682,7 +1681,9 @@ class _FakePolly:
     def __init__(self, *, fail_first: int = 1) -> None:
         self.texts: list[tuple[str, str]] = []
         self._fail_first = fail_first
-        self._audio = (Path(__file__).parent / "long.mp3").read_bytes()[:32_000]
+        # silent MP3 (MPEG-1 Layer III, 128 kbps, 44.1 kHz, mono): 40 417-byte frames, ~1 s.
+        # Built here rather than read from tests/*.mp3, which CI checks out as LFS pointers
+        self._audio = (bytes([0xFF, 0xFB, 0x90, 0xC0]) + bytes(413)) * 40
 
     def create_client(self, service: str, **_: Any) -> Any:
         assert service == "polly"
