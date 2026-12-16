@@ -1,48 +1,99 @@
 from collections.abc import Iterator
+from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from livekit.plugins.turn_detector.models import HG_MODEL
-from livekit.plugins.turn_detector.multilingual import _EUORunnerMultilingual
+from livekit import plugins
+from livekit.agents import Plugin
+from livekit.agents.inference_runner import _InferenceRunner
 
 pytestmark = pytest.mark.unit
 
 
-@pytest.fixture
-def load_tokenizer() -> Iterator[MagicMock]:
-    transformers = MagicMock()
+@pytest.fixture(scope="module")
+def detector() -> ModuleType:
+    # Importing the plugin registers runners that would start in unrelated worker tests.
     with (
-        patch.dict("sys.modules", transformers=transformers, onnxruntime=MagicMock()),
-        patch("huggingface_hub.hf_hub_download", return_value="/snapshot/onnx/model_q8.onnx"),
+        patch.dict("sys.modules"),
+        patch.dict(vars(plugins)),
+        patch.object(Plugin, "register_plugin"),
+        patch.object(_InferenceRunner, "register_runner"),
     ):
-        yield transformers.AutoTokenizer.from_pretrained
+        from livekit.plugins.turn_detector import multilingual
+
+    return multilingual
 
 
-def test_initialize_loads_tokenizer_from_cached_snapshot(load_tokenizer: MagicMock) -> None:
-    _EUORunnerMultilingual().initialize()
+@pytest.fixture
+def download() -> Iterator[MagicMock]:
+    with patch("huggingface_hub.hf_hub_download", return_value="/hub/onnx/model_q8.onnx") as mock:
+        yield mock
 
-    load_tokenizer.assert_called_once_with(
-        "/snapshot", local_files_only=True, truncation_side="left"
+
+@pytest.fixture
+def transformers(download: MagicMock) -> Iterator[MagicMock]:
+    module = MagicMock()
+    with (
+        patch.dict(
+            "sys.modules",
+            {
+                "transformers": module,
+                "transformers.utils.hub": module.utils.hub,
+                "onnxruntime": MagicMock(),
+            },
+        ),
+    ):
+        yield module
+
+
+@pytest.mark.parametrize("cache", ["/hub", "/transformers"])
+def test_initialize_uses_tokenizer_cache(
+    detector: ModuleType, transformers: MagicMock, cache: str
+) -> None:
+    runner = detector._EUORunnerMultilingual()
+    cached_file = transformers.utils.hub.cached_file
+    cached_file.return_value = f"{cache}/tokenizer_config.json"
+    runner.initialize()
+
+    cached_file.assert_called_once_with(
+        "livekit/turn-detector",
+        "tokenizer_config.json",
+        revision=runner.model_revision(),
+        local_files_only=True,
+    )
+    transformers.AutoTokenizer.from_pretrained.assert_called_once_with(
+        cache, local_files_only=True, truncation_side="left"
     )
 
 
-def test_download_files_fetches_tokenizer_from_hub(load_tokenizer: MagicMock) -> None:
-    _EUORunnerMultilingual._download_files()
+def test_download_files_fetches_tokenizer_from_hub(
+    detector: ModuleType, transformers: MagicMock
+) -> None:
+    runner = detector._EUORunnerMultilingual
+    runner._download_files()
 
-    load_tokenizer.assert_called_once_with(
-        HG_MODEL, revision=_EUORunnerMultilingual.model_revision()
+    transformers.AutoTokenizer.from_pretrained.assert_called_once_with(
+        "livekit/turn-detector", revision=runner.model_revision()
     )
 
 
-def test_initialize_preserves_tokenizer_error(
-    load_tokenizer: MagicMock, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("source", ["onnx", "tokenizer"])
+def test_initialize_chains_errors_without_logging_twice(
+    detector: ModuleType,
+    transformers: MagicMock,
+    download: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+    source: str,
 ) -> None:
     error = ConnectionError("connection refused")
-    load_tokenizer.side_effect = error
-    with pytest.raises(RuntimeError) as exc:
-        _EUORunnerMultilingual().initialize()
+    transformers.utils.hub.cached_file.return_value = "/cache/tokenizer_config.json"
+    if source == "onnx":
+        download.side_effect = error
+    else:
+        transformers.AutoTokenizer.from_pretrained.side_effect = error
+    with pytest.raises(RuntimeError, match="download-files") as exc:
+        detector._EUORunnerMultilingual().initialize()
 
     assert exc.value.__cause__ is error
-    assert "connection refused" in caplog.text
-    assert "model is missing" not in caplog.text
+    assert not caplog.records

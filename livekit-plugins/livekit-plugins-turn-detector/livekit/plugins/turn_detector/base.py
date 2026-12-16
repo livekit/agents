@@ -33,13 +33,10 @@ def _download_from_hf_hub(repo_id: str, filename: str, **kwargs: Any) -> str:
     try:
         local_path: str = hf_hub_download(repo_id=repo_id, filename=filename, **kwargs)
     except (errors.LocalEntryNotFoundError, OSError) as exc:
-        logger.exception(
-            "failed to load %s; run `python -m livekit.agents download-files` to refresh the cache",
-            filename,
-        )
         raise RuntimeError(
             "livekit-plugins-turn-detector initialization failed. "
-            f'Could not load file "{filename}".'
+            f'Could not load file "{filename}". '
+            "Run `python -m livekit.agents download-files` to refresh the cache."
         ) from exc
     return local_path
 
@@ -112,6 +109,7 @@ class _EUORunnerBase(_InferenceRunner):
         try:
             import onnxruntime as ort  # type: ignore
             from transformers import AutoTokenizer
+            from transformers.utils.hub import cached_file
         finally:
             transformers_logger.removeFilter(filt)
 
@@ -134,22 +132,24 @@ class _EUORunnerBase(_InferenceRunner):
                 local_path_onnx, providers=["CPUExecutionProvider"], sess_options=sess_options
             )
             # Transformers 4.57 can query the Hub for model IDs even with local_files_only.
-            # The cached ONNX file is under <snapshot>/onnx/.
+            # Transformers can cache the tokenizer separately from the ONNX file.
+            tokenizer_config = cached_file(
+                HG_MODEL, "tokenizer_config.json", revision=revision, local_files_only=True
+            )
+            if tokenizer_config is None:
+                raise FileNotFoundError("tokenizer_config.json")
+
             self._tokenizer = AutoTokenizer.from_pretrained(
-                str(Path(local_path_onnx).parent.parent),
+                str(Path(tokenizer_config).parent),
                 local_files_only=True,
                 truncation_side="left",
             )
 
         except (errors.LocalEntryNotFoundError, OSError) as exc:
-            logger.exception(
-                "failed to load turn detection model; "
-                "run `python -m livekit.agents download-files` to refresh the cache",
-                extra={"model": HG_MODEL, "revision": revision},
-            )
             raise RuntimeError(
                 "livekit-plugins-turn-detector initialization failed. "
-                f"Could not load model {HG_MODEL} with revision {revision}."
+                f"Could not load model {HG_MODEL} with revision {revision}. "
+                "Run `python -m livekit.agents download-files` to refresh the cache."
             ) from exc
 
     def run(self, data: bytes) -> bytes | None:
