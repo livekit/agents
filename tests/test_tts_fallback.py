@@ -2034,3 +2034,56 @@ async def test_recovery_probe_metrics_carry_no_speech_id(streamed: bool) -> None
         assert primary_own and not primary_own[0].recovery
     finally:
         await adapter.aclose()
+
+
+@pytest.mark.parametrize("direct_first", [False, True], ids=["adapter-first", "direct-first"])
+async def test_recovery_metrics_copy_has_no_speech_id_with_direct_listener(
+    direct_first: bool,
+) -> None:
+    # one session uses the instance directly and stamps its own (unmarked) metrics event;
+    # the adapter's recovery copy must not carry that stamp, whichever listener runs first
+    from types import SimpleNamespace
+
+    from livekit.agents.metrics import AgentSessionUsage, TTSMetrics
+    from livekit.agents.voice.agent_activity import AgentActivity, _SpeechHandleContextVar
+    from livekit.agents.voice.speech_handle import SpeechHandle
+
+    def _session_listener(collected: list[TTSMetrics]) -> Any:
+        session = SimpleNamespace(
+            _usage_collector=SimpleNamespace(collect=collected.append),
+            emit=lambda *_: None,
+            usage=AgentSessionUsage(model_usage=[]),
+        )
+        activity = SimpleNamespace(_session=session, _realtime_spans=None)
+        return lambda ev: AgentActivity._on_metrics_collected(activity, ev)  # type: ignore[arg-type]
+
+    primary = _ScriptedTTS("primary", [APIConnectionError("down"), "ok"])
+    fallback = _ScriptedTTS("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0)
+    via_adapter: list[TTSMetrics] = []
+    direct: list[TTSMetrics] = []
+    adapter.on("metrics_collected", _session_listener(via_adapter))
+
+    # listeners run in the order they were added
+    if direct_first:
+        primary.off("metrics_collected", adapter._on_metrics_collected)
+    primary.on("metrics_collected", _session_listener(direct))
+    if direct_first:
+        primary.on("metrics_collected", adapter._on_metrics_collected)
+
+    speech = SpeechHandle.create()
+
+    async def _speech_turn() -> None:
+        _SpeechHandleContextVar.set(speech)
+        assert await _speak(adapter, False, primary, fallback) == "fallback"
+
+    try:
+        await asyncio.create_task(_speech_turn())
+        await _wait_for_recovery(adapter)
+
+        probe = [m for m in via_adapter if m.metadata and m.metadata.model_name == "primary"]
+        assert len(probe) == 1 and direct
+        assert probe[0].recovery
+        assert probe[0].speech_id is None
+    finally:
+        await adapter.aclose()

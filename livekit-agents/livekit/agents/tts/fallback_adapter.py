@@ -232,9 +232,10 @@ class FallbackAdapter(
 
     def _on_metrics_collected(self, *args: Any, **kwargs: Any) -> None:
         # a recovery probe's metrics are forwarded as a marked copy: the probe runs in the
-        # context of the speech whose request started it, but produced none of its audio
+        # context of the speech whose request started it, but produced none of its audio. A
+        # listener on the instance itself may already have stamped that speech on the original
         if args and isinstance(args[0], TTSMetrics) and _event_from_probe():
-            args = (args[0].model_copy(update={"recovery": True}), *args[1:])
+            args = (args[0].model_copy(update={"recovery": True, "speech_id": None}), *args[1:])
         self.emit("metrics_collected", *args, **kwargs)
 
     def _fallback_forwarder(self, status: _TTSStatus) -> Callable[..., None]:
