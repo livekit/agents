@@ -200,6 +200,12 @@ class TTS(
             _probe_dispatch.from_probe = outer_from_probe
             _in_recovery_probe.reset(probe_token)
 
+    @property
+    def _supports_synthesize(self) -> bool:
+        """Whether ``synthesize()`` works. A streaming-only TTS returns False, and a
+        FallbackAdapter then checks its recovery with ``stream()``."""
+        return True
+
     def _recovery_text(self) -> str:
         """The text a FallbackAdapter synthesizes to check whether this TTS has recovered.
 

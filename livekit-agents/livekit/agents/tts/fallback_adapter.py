@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import math
 import random
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, Callable
@@ -54,6 +55,8 @@ class _TTSStatus:
     next_check_at: float = 0.0
     # counts restorations; a check started in an earlier unavailable episode has no say
     recovery_generation: int = 0
+    # whether the request that started the running check was a stream() request
+    check_streamed: bool = False
     # user attempts in flight; only their notices are forwarded (a probe's audio is discarded)
     serving: int = 0
     # the latest user attempt that selected this instance and has not failed (sticky routing);
@@ -78,15 +81,18 @@ class FallbackAdapter(
     whether that instance has recovered by synthesizing a short fixed phrase on it
     ("Hello world, this is a recovery test.", in SSML for an instance that only accepts SSML)
     and discarding the audio. Such a request is usually a real one, but can also be one that
-    an outer FallbackAdapter's recovery check makes through this adapter. A check uses
-    ``stream()`` if the instance streams, else ``synthesize()``; it is not retried and fails
-    after 10 seconds. At most one check per instance runs at a time. The first check after a
-    failure starts at once; after a failed check, the next one waits for a backoff window that
-    starts at ``recovery_delay`` and doubles after each further failed check (1, 2, 4, 8, ...
-    times it), capped at ``max_recovery_delay`` and randomized to between half and all of it,
-    and is started by the first request that finds the instance unavailable after that. The
-    window resets once the instance recovers. Providers may bill these requests. With
-    ``sticky=True``, the unavailable instances a request does not reach are checked too.
+    an outer FallbackAdapter's recovery check makes through this adapter. A check uses the
+    same operation as that request, ``stream()`` or ``synthesize()``, since the two can fail
+    independently; an instance that cannot ``synthesize()`` is always checked with
+    ``stream()``. A check is not retried and fails after 10 seconds. At most one check per
+    instance runs at a time, and none starts for an instance that is available again. The
+    first check after a failure starts at once; after a failed check, the next one waits for a
+    backoff window that starts at ``recovery_delay`` and doubles after each further failed
+    check (1, 2, 4, 8, ... times it), capped at ``max_recovery_delay`` and randomized to
+    between half and all of it, and is started by the first request that finds the instance
+    unavailable after that. The window resets once the instance recovers. Providers may bill
+    these requests. With ``sticky=True``, the unavailable instances a request does not reach
+    are checked too.
     """
 
     def __init__(
@@ -112,13 +118,15 @@ class FallbackAdapter(
             recovery_delay (float, optional): Base backoff in seconds between recovery checks
                 of an unavailable instance: after the n-th consecutive failed check, the next
                 waits ``recovery_delay`` times 2^(n-1) (randomized to between half and all of
-                it). Defaults to 1.0.
-            max_recovery_delay (float, optional): Upper bound in seconds on that wait.
-                Defaults to 30.0.
+                it). A finite number of 0 or more; 0 means no backoff. Defaults to 1.0.
+            max_recovery_delay (float, optional): Upper bound in seconds on that wait. A
+                finite number of 0 or more. Defaults to 30.0.
 
         Raises:
             ValueError: If less than one TTS instance is provided.
             ValueError: If TTS instances have different numbers of channels.
+            ValueError: If ``recovery_delay`` or ``max_recovery_delay`` is negative or not
+                finite.
         """  # noqa: E501
 
         if len(tts) < 1:
@@ -126,6 +134,13 @@ class FallbackAdapter(
 
         if len({t.num_channels for t in tts}) != 1:
             raise ValueError("all TTS must have the same number of channels")
+
+        for name, value in (
+            ("recovery_delay", recovery_delay),
+            ("max_recovery_delay", max_recovery_delay),
+        ):
+            if not (math.isfinite(value) and value >= 0):
+                raise ValueError(f"{name} must be a finite number of 0 or more, got {value}")
 
         if sample_rate is None:
             sample_rate = max(t.sample_rate for t in tts)
@@ -252,6 +267,8 @@ class FallbackAdapter(
     def _recovery_window(self, failed_checks: int) -> float:
         """How long to wait after the ``failed_checks``-th consecutive failed check: the base
         delay doubled for each earlier one, capped, with equal jitter (half to all of it)."""
+        if self._recovery_delay == 0:
+            return 0.0
         window = self._recovery_delay
         for _ in range(failed_checks - 1):
             # stop at the cap rather than exponentiate: the count only grows
@@ -267,26 +284,34 @@ class FallbackAdapter(
         status.next_check_at = 0.0
         status.recovery_generation += 1
 
-    def _try_recovery(self, tts: TTS) -> None:
-        """Start a background recovery check of ``tts``, which a request found unavailable,
-        unless one is running or its backoff window has not passed."""
+    def _try_recovery(self, tts: TTS, *, streamed: bool) -> None:
+        """Start a background recovery check of ``tts``, which a ``stream()`` (``streamed``)
+        or ``synthesize()`` request found unavailable, unless it is available again, a check is
+        running, or its backoff window has not passed."""
         if self._closed:
             # nothing would cancel a check started now
             return
 
         status = self._status[self._tts_instances.index(tts)]
+        if status.available:
+            # recovered since the request found it unavailable
+            return
         if status.recovering_task is not None and not status.recovering_task.done():
             return
         if asyncio.get_running_loop().time() < status.next_check_at:
             return
 
+        status.check_streamed = streamed
         status.recovering_task = asyncio.create_task(self._recover(tts, status))
 
     async def _recover(self, tts: TTS, status: _TTSStatus) -> None:
         _in_recovery_probe.set(True)
         generation = status.recovery_generation
         try:
-            await asyncio.wait_for(self._run_recovery_check(tts), _RECOVERY_CHECK_TIMEOUT)
+            await asyncio.wait_for(
+                self._run_recovery_check(tts, streamed=status.check_streamed),
+                _RECOVERY_CHECK_TIMEOUT,
+            )
         except Exception as e:
             if status.available or status.recovery_generation != generation:
                 # a sticky request restored it while this check ran; if it has failed again
@@ -310,12 +335,15 @@ class FallbackAdapter(
             self.emit("tts_availability_changed", AvailabilityChangedEvent(tts=tts, available=True))
 
     @staticmethod
-    async def _run_recovery_check(tts: TTS) -> None:
+    async def _run_recovery_check(tts: TTS, *, streamed: bool) -> None:
         conn_options = APIConnectOptions(max_retry=0, timeout=_RECOVERY_CHECK_TIMEOUT)
         text = tts._recovery_text()
         stream: ChunkedStream | SynthesizeStream
-        # check the way a streaming instance serves: some don't implement synthesize()
-        if tts.capabilities.streaming:
+        # check the operation that failed: synthesize() and stream() can fail independently
+        # (an HTTP and a WebSocket API, say). A stream() request on an instance that does not
+        # stream used synthesize() (through a StreamAdapter); a streaming-only instance can
+        # only be checked with stream()
+        if tts.capabilities.streaming and (streamed or not tts._supports_synthesize):
             stream = tts.stream(conn_options=conn_options)
             stream.push_text(text)
             stream.end_input()
@@ -516,12 +544,12 @@ class FallbackChunkedStream(ChunkedStream):
                                 tts, i, self._tts_request_span, self._caller_span
                             )
                             # it still failed: check it, as for any failure
-                            self._tts._try_recovery(tts)
+                            self._tts._try_recovery(tts, streamed=False)
                             return
                     finally:
                         tts_status.serving -= 1
 
-                self._tts._try_recovery(tts)
+                self._tts._try_recovery(tts, streamed=False)
 
             raise APIConnectionError(
                 f"all TTSs failed ({[tts.label for tts in self._tts._tts_instances]}) after {time.time() - start_time} seconds"  # noqa: E501
@@ -529,7 +557,7 @@ class FallbackChunkedStream(ChunkedStream):
         finally:
             # a request that is served, or closed early, never reaches the instances after it
             for untried in self._tts._untried_unavailable(order, pos):
-                self._tts._try_recovery(untried)
+                self._tts._try_recovery(untried, streamed=False)
 
 
 class FallbackSynthesizeStream(SynthesizeStream):
@@ -761,4 +789,4 @@ class FallbackSynthesizeStream(SynthesizeStream):
             # a request that is served, or closed early, never reaches the instances after it
             pending_recovery += self._fallback_adapter._untried_unavailable(order, pos)
             for tts in pending_recovery:
-                self._fallback_adapter._try_recovery(tts)
+                self._fallback_adapter._try_recovery(tts, streamed=True)
