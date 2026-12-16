@@ -1,12 +1,14 @@
 """One agent process of a delegation, built from `E2E_DELEGATION`: the frontend, with a voice
 and a text entry point and the backends it hosts, or a backend, whose one tool takes its steps from
 the director. Every model in it is a `ScriptedLLM`: the director answers each request with real
-latency."""
+latency. This module alone knows the framework's tools and routing prompts: it turns the
+director's intents and routing verdicts into them."""
 
 import asyncio
 import json
 import os
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +22,7 @@ from livekit.agents import (
     SessionState,
     TextSession,
     VoiceSession,
+    llm,
     persisted,
 )
 from livekit.agents.a2a import A2AEndpoint, A2ASessionContext, RemoteAgent
@@ -28,7 +31,11 @@ from livekit.agents.storage import DEFAULT_PARTITION_KEY, AgentDBStorage
 
 from ..framework.media import ToneSTT, ToneTTS
 from ..framework.scripted import ScriptedLLM, ScriptedPhrases, ask, follow_clock
-from .policy import HAND_OVER, PROPOSE
+
+# what a backend's tool returns to have its model hand a request to a nested backend
+HAND_OVER = "Hand this request to the {} backend: "
+# what a backend's tool returns to have its model run an action behind the approval gate
+PROPOSE = "Run this action once the person approves it: "
 
 DELEGATION: dict[str, Any] = json.loads(os.environ["E2E_DELEGATION"])
 NAME: str = DELEGATION["name"]
@@ -46,6 +53,82 @@ def remote_tools(backends: dict[str, A2AEndpoint | str]) -> list[Any]:
         RemoteAgent(target, id=name, name=name, description=f"The {name} backend.").as_tool()
         for name, target in backends.items()
     ]
+
+
+class Model(ScriptedLLM):
+    """An agent's model: the director's intents to start work on a backend, send the person's
+    words to a task, or cancel a task become calls of the framework's remote tools."""
+
+    def scripted(
+        self, chat_ctx: llm.ChatContext, tools: list[str]
+    ) -> tuple[llm.ChatContext, list[str], Callable[[dict[str, Any]], dict[str, Any]]]:
+        def called(intent: dict[str, Any]) -> dict[str, Any]:
+            if "start" in intent:
+                return {"call": intent["start"], "arguments": {"request": intent["request"]}}
+            if "send" in intent:
+                task = {"task_id": intent["task"]} if intent.get("task") else {}
+                return {"call": intent["send"], "arguments": {"request": intent["request"], **task}}
+            if "cancel" in intent:
+                return {
+                    "call": f"cancel_{intent['cancel']}",
+                    "arguments": {"task_id": intent["task"]},
+                }
+            return intent
+
+        return chat_ctx, tools, called
+
+
+class Router(ScriptedLLM):
+    """An agent's routing model: the director is shown the person's words with the questions they
+    could answer, or with the tasks a call could reach, and its verdict becomes the framework's
+    routing call."""
+
+    def scripted(
+        self, chat_ctx: llm.ChatContext, tools: list[str]
+    ) -> tuple[llm.ChatContext, list[str], Callable[[dict[str, Any]], dict[str, Any]]]:
+        prompt = json.loads(chat_ctx.items[-1].text_content or "")  # type: ignore[union-attr]
+        candidates = prompt["candidates"]
+        if "route_input_response" in tools:
+            shown: dict[str, Any] = {
+                "words": prompt["latest_message"],
+                "questions": [candidate["question"] for candidate in candidates],
+            }
+
+            def called(verdict: dict[str, Any]) -> dict[str, Any]:
+                if "call" in verdict:
+                    return verdict
+                picked = [c["index"] for c in candidates if c["question"] in verdict["answers"]]
+                arguments = {"candidates": picked, "unclear": verdict["unclear"]}
+                return {"call": "route_input_response", "arguments": arguments}
+
+        else:
+            selected = prompt["selected_task"]
+            shown = {
+                "words": prompt["proposed_call"].get("request", ""),
+                "selected": None if selected is None else candidates[selected]["task_id"],
+                "tasks": {
+                    c["task_id"]: [r["held_response"] for r in c["responses"]] for c in candidates
+                },
+            }
+
+            def called(verdict: dict[str, Any]) -> dict[str, Any]:
+                if "call" in verdict:
+                    return verdict
+                to = next((c for c in candidates if c["task_id"] == verdict.get("task")), None)
+                held = [] if to is None or verdict["route"] != "respond" else to["responses"]
+                response = next(
+                    (r["index"] for r in held if r["held_response"] == shown["words"]), None
+                )
+                arguments = {
+                    "action": verdict["route"],
+                    "candidate": None if to is None else to["index"],
+                    "response": response,
+                }
+                return {"call": "route_remote_call", "arguments": arguments}
+
+        asked = llm.ChatContext.empty()
+        asked.add_message(role="user", content=json.dumps(shown))
+        return asked, ["route"], called
 
 
 @dataclass
@@ -84,7 +167,7 @@ def serve_backend(
             name=name,
             context_type=Backend,
             instructions="Hand each request to work and report what it returns.",
-            llm=ScriptedLLM(name, "backend"),
+            llm=Model(name, "backend"),
             tools=remote_tools(backend["calls"]),
         )
 
@@ -136,7 +219,7 @@ def serve_backend(
             return await steps(run)
 
         result = await TextSession(
-            agent=agent, delegation=DelegationOptions(routing_model=ScriptedLLM(name, "router"))
+            agent=agent, delegation=DelegationOptions(routing_model=Router(name, "router"))
         ).run(ctx.message, context=ctx.store.bind(app))
         await ctx.store.save_context(app)
         # a failed business step fails the backend's task, whatever its model replied
@@ -153,7 +236,7 @@ if DELEGATION["role"] == "frontend":
     frontend = Agent(
         name=NAME,
         instructions="Help the person; delegate their requests to the backends.",
-        llm=ScriptedLLM(NAME, "frontend"),
+        llm=Model(NAME, "frontend"),
         tools=remote_tools({**DELEGATION["calls"], **hosted}),
     )
 
@@ -167,7 +250,7 @@ if DELEGATION["role"] == "frontend":
             vad=None,
             turn_handling={"turn_detection": "stt"},
             aec_warmup_duration=0,
-            delegation=DelegationOptions(routing_model=ScriptedLLM(NAME, "router")),
+            delegation=DelegationOptions(routing_model=Router(NAME, "router")),
             context=ctx.store.bind(),
         )
         await session.start(agent=frontend, room=ctx.room)
@@ -176,7 +259,7 @@ if DELEGATION["role"] == "frontend":
     async def text(ctx: A2ASessionContext) -> object:
         return await TextSession(
             agent=frontend,
-            delegation=DelegationOptions(routing_model=ScriptedLLM(NAME, "router")),
+            delegation=DelegationOptions(routing_model=Router(NAME, "router")),
         ).run(ctx.message, context=ctx.store.bind())
 
 else:

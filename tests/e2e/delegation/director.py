@@ -5,6 +5,7 @@ handles."""
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -98,6 +99,7 @@ class Task:
         """The tool hands `request` to its backend's model for the nested `backend`; the task that
         backend receives for it is this one's child."""
         self.director.delegated[backend.name, request] = self
+        self.director.handed.append((backend.name, request))
         await self._give(
             Step("delegate", {"backend": backend.name, "request": request}),
             f"{self} delegated {request!r} to {backend.name}",
@@ -106,6 +108,7 @@ class Task:
     async def propose(self, action: str) -> None:
         """The tool hands its backend's model `action`, which the backend's protected tool runs only
         once the person approved its read-back."""
+        self.director.proposed.append(action)
         await self._give(Step("propose", action), f"{self} proposed {action!r}")
 
     async def finish(self, result: str) -> None:
@@ -182,6 +185,8 @@ class Task:
             await storage.aclose()
 
     async def _give(self, step: Step, what: str) -> None:
+        if step.kind in ("update", "say", "ask", "result", "fail"):
+            self.director.produced[str(step.value), step.kind] += 1
         self._steps.put_nowait(step)
         await self.director.timeline.bounded(asyncio.shield(step.done), what)
 
@@ -301,6 +306,11 @@ class Director(Script):
         self.utterances: dict[str, list[Utterance]] = {}
         # a nested backend and the request a task's tool handed it, until that backend receives it
         self.delegated: dict[tuple[str, str], Task] = {}
+        # the text tools produced, by its kind (update, say, ask, result, fail), with its count
+        self.produced: Counter[tuple[str, str]] = Counter()
+        # every request a tool handed to a nested backend, and every action a tool proposed
+        self.handed: list[tuple[str, str]] = []
+        self.proposed: list[str] = []
 
     def say(self, utterance: Utterance, *, typed: bool = False) -> Utterance:
         """Record what the person means by their words; spoken words get a tone of their own,
@@ -316,14 +326,10 @@ class Director(Script):
         self.timeline.add("person", f"{'types' if typed else 'says'} {utterance}")
         return utterance
 
-    def meant(self, text: str, occurrence: int) -> Utterance:
-        """What the person meant the `occurrence`th time (from 1) they said `text`."""
+    def meant(self, text: str, occurrence: int) -> Utterance | None:
+        """What the person meant the `occurrence`th time (from 1) they said `text`, if they did."""
         said = self.utterances.get(text, [])
-        if not said:
-            raise PolicyFailure(f"the person never said {text!r}")
-        if occurrence > len(said):
-            raise PolicyFailure(f"the person said {text!r} {len(said)} times, not {occurrence}")
-        return said[occurrence - 1]
+        return said[occurrence - 1] if 0 < occurrence <= len(said) else None
 
     def key(self, agent: str, role: str) -> tuple[str, object]:
         """An agent has two models: its own and its router."""
@@ -369,6 +375,7 @@ class Director(Script):
         body = await request.json()
         task = self.backends[body["backend"]].tasks[body["task_id"]]
         task.asked.append(body["question"])
+        self.produced[body["question"], "ask"] += 1
         self.timeline.add(f"{task.backend.name} tool", f"{task} read back {body['question']!r}")
         return web.json_response({})
 

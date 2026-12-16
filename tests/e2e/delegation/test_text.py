@@ -1,13 +1,12 @@
 """Delegation in text, and a call and text on one conversation: the person writes to the frontend's
-text door, or calls it, on one thread; the frontend delegates to backends in their own
-processes. Models and backend tools take real time and act only on what the framework shows
-them (`__init__.py`, `policy.py`). Case IDs are those
-of the delegation contract. The frontend's text door is on its default inbox (`queue`) unless a
-scenario names one."""
+text door, or calls it, on one thread; the frontend delegates to backends in their own processes.
+Models and backend tools take real time. The models answer by the default rules in `policy.py`
+unless the scenario overrides a reply. Case IDs are those of the delegation contract. The frontend's
+text door is on its default inbox (`queue`) unless a scenario names one."""
 
 import pytest
 
-from . import Chat, Delegation
+from . import FRONTEND, Chat, Delegation
 from .director import Backend, Task
 
 BOOK_FLIGHT = "Book a flight to Lisbon"
@@ -195,7 +194,7 @@ async def test_q6_a_typed_cancel_stops_a_task_waiting_for_an_answer(delegation: 
 
         await chat.send("Forget the flight", cancels=flight)
         await flight.reached("canceled")
-        assert await chat.read() == CANCELLED
+        await delegation.told(FRONTEND, CANCELLED)
 
 
 async def test_s2_a_typed_cancel_stops_the_running_task(delegation: Delegation) -> None:

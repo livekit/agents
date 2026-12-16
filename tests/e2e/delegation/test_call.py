@@ -1,13 +1,12 @@
-"""Delegation on a call: the person talks to the frontend, which delegates to backends in their
-own processes. Models and backend tools take real time and act only on what the framework shows
-them (`__init__.py`, `policy.py`). Case IDs are those
-of the delegation contract."""
+"""Delegation on a call: the person talks to the frontend, which delegates to backends in their own
+processes. Models and backend tools take real time. The models answer by the default rules in
+`policy.py` unless the scenario overrides a reply. Case IDs are those of the delegation contract."""
 
 import asyncio
 
 import pytest
 
-from . import Call, Delegation
+from . import FRONTEND, Call, Delegation
 from .director import Backend, Task
 
 FRIDAY = "How many people for Friday?"
@@ -322,8 +321,8 @@ async def test_q6_canceling_a_task_with_an_open_question_stops_it(delegation: De
         assert await call.hear() == "Which day would you like to fly out?"
 
         await call.say("Forget the flight", cancels=flight)
-        assert await call.hear() == CANCELLED
         await flight.reached("canceled")
+        await delegation.told(FRONTEND, CANCELLED)
         await call.hears_nothing(3.0)
 
 
@@ -337,11 +336,12 @@ async def test_q6_an_answer_to_a_canceled_tasks_question_is_explained(
         await flight.ask("Which day would you like to fly out?")
         assert await call.hear() == "Which day would you like to fly out?"
         await call.say("Forget the flight", cancels=flight)
-        assert await call.hear() == CANCELLED
+        await flight.reached("canceled")
+        await delegation.told(FRONTEND, CANCELLED)
 
         await call.say("Tuesday", answers=flight)
-        # the wording is the model's; a replay of the confirmation is not an explanation
-        assert await call.hear() != CANCELLED
+        # what the frontend's model has to explain from
+        await delegation.told(FRONTEND, "the task has ended")
         assert await flight.received(now=True) == ["Book a flight to Lisbon"]
         assert list(flights.tasks.values()) == [flight]
 
@@ -473,8 +473,8 @@ async def test_c1_a_change_refused_by_a_queue_backend_leaves_the_running_task_he
         assert await call.hear() == "Looking for a table on Friday."
 
         await call.say("Make it Saturday", changes=table)
-        # the wording is the model's; the backend's reason is what it has to work from
-        assert "the task is running" in await call.hear()
+        # the backend's reason is what the frontend's model has to work from
+        await delegation.told(FRONTEND, "the task is running")
         assert await table.received(now=True) == ["Find a table on Friday for six"]
         await table.finish("Your table for six on Friday is booked.")
         assert await call.hear() == "Your table for six on Friday is booked."
@@ -663,8 +663,8 @@ async def test_s2_canceling_one_task_leaves_the_other_running(delegation: Delega
         saturday = await restaurant.task()
 
         await call.say("Forget Saturday", cancels=saturday)
-        assert await call.hear() == CANCELLED
         await saturday.reached("canceled")
+        await delegation.told(FRONTEND, CANCELLED)
         # the canceled task's business step returns; its turn then ends and frees the backend
         await saturday.finish("Saturday's table is booked.")
         await call.say("Six", answers=friday)
@@ -684,5 +684,5 @@ async def test_s2_a_result_after_a_confirmed_cancel_is_not_presented(
         await call.say("Forget the flight", cancels=flight)
         await flight.reached("canceled")
         await flight.finish("Your flight to Lisbon is booked.")
-        assert await call.hear() == CANCELLED
+        await delegation.told(FRONTEND, CANCELLED)
         await call.hears_nothing(3.0)

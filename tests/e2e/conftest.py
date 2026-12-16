@@ -90,7 +90,8 @@ async def delegation(request: pytest.FixtureRequest, e2e: E2E) -> AsyncIterator[
         unused = [
             f"{agent} {'router' if router else 'model'}"
             for (agent, router), replies in director.overrides.items()
-            for _ in replies
+            for shown, _ in replies
+            if shown is None
         ]
         if unused:
             raise AssertionError(f"an override was never asked for: {', '.join(unused)}")

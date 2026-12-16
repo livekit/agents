@@ -1,8 +1,7 @@
 """Delegation with several backends: two backends side by side, two backends that both call a shared
 nested backend, each backend in its own process, and a backend in the frontend's process. Models and
-backend tools take real time and act only on what the framework shows them
-(`__init__.py`, `policy.py`). Case IDs are those of
-the delegation contract."""
+backend tools take real time. The models answer by the default rules in `policy.py` unless the
+scenario overrides a reply. Case IDs are those of the delegation contract."""
 
 import pytest
 
@@ -237,8 +236,8 @@ async def test_s2_canceling_one_backends_task_leaves_the_other_backend_working(
         await hotel.work(0.5)
 
         await call.say("Forget the flight", cancels=flight)
-        assert await call.hear() == CANCELLED
         await flight.reached("canceled")
+        await delegation.told(FRONTEND, CANCELLED)
         await hotel.finish(HOTEL_BOOKED)
         assert await call.hear() == HOTEL_BOOKED
         assert await hotel.received() == [TRIP]
@@ -310,7 +309,7 @@ async def test_canceling_the_top_task_cancels_its_nested_backends_task(
         await call.say("Forget the flight", cancels=flight)
         await flight.reached("canceled")
         await charge.reached("canceled")
-        assert await call.hear() == CANCELLED
+        await delegation.told(FRONTEND, CANCELLED)
 
 
 # TODO: needs a livekit-server with livekit/livekit#5160; red on a released server

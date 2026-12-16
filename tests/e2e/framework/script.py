@@ -38,9 +38,10 @@ class Request:
 
 
 class Script:
-    """Answers every model request of a test's apps: with a one-turn override, else a repeated
-    one, else the policy (`reply`); a scripted model that cannot act fails the test with the
-    reason on the test's timeline. A feature subclasses it for its own routes, policy and labels."""
+    """Answers every model request of a test's apps: with a one-turn override that fits it, else a
+    repeated one, else the policy (`reply`); a scripted model that cannot act fails the test with
+    the reason on the test's timeline. A feature subclasses it for its own routes, policy and
+    labels."""
 
     def __init__(
         self, timeline: Timeline, first_token: Mapping[str, float], seconds_per_token: float
@@ -53,7 +54,8 @@ class Script:
         # the reply the test gave to each of the person's words, which the default policy says
         self.replies: dict[str, str] = {}
         # a model's next replies, by `key`
-        self.overrides: dict[tuple[str, object], list[Any]] = {}
+        # each with the text a request must show for it to fit (None: any request)
+        self.overrides: dict[tuple[str, object], list[tuple[str | None, list[Any]]]] = {}
         # a model's reply to every request after its one-turn overrides, by `key`
         self.repeated: dict[tuple[str, object], list[Any]] = {}
         # each agent's model requests, oldest first
@@ -135,14 +137,20 @@ class Script:
                     f"a real model would refuse this request: two assistant messages share "
                     f"the tool-call group {shared[0]!r}"
                 )
-            overridden = self.overrides.get(self.key(agent, role))
-            parts = overridden.pop(0) if overridden else self.repeated.get(self.key(agent, role))
+            overrides = self.overrides.get(self.key(agent, role), [])
+            text = "\n".join(shown)
+            fits = next((o for o in overrides if o[0] is None or o[0] in text), None)
+            if fits is not None:
+                overrides.remove(fits)
+            parts = fits[1] if fits is not None else self.repeated.get(self.key(agent, role))
+            scripted = parts is not None
             if parts is None:
                 parts = self.reply(agent, role, chat_ctx, body["tools"])
         except ActorFailure as failure:
             self.timeline.fail("script", f"{actor}: {failure}")
             return web.json_response({"error": str(failure)})
-        self.timeline.add(actor, "replies " + json.dumps(parts))
+        unfit = "" if parts or scripted else " (no rule fits)"
+        self.timeline.add(actor, "replies " + json.dumps(parts) + unfit)
         await asyncio.sleep(max(0.0, received + self.first_token[role] - time.monotonic()))
         return web.json_response({"parts": parts, "seconds_per_token": self.seconds_per_token})
 

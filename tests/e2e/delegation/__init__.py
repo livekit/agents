@@ -46,6 +46,12 @@ class Meaning(TypedDict, total=False):
 
 
 def _utterance(text: str, meaning: Meaning) -> Utterance:
+    if not meaning:
+        raise ValueError(
+            f"give {text!r} a meaning (starts, answers, approves, changes, cancels, reply or "
+            "unclear): the models act on what the person means"
+        )
+
     def tasks(given: Task | Sequence[Task]) -> tuple[Task, ...]:
         return (given,) if isinstance(given, Task) else tuple(given)
 
@@ -161,20 +167,37 @@ class Delegation:
         return backend
 
     def override(
-        self, agent: str, *parts: object, router: bool = False, repeat: bool = False
+        self,
+        agent: str,
+        *parts: object,
+        shown: str | None = None,
+        router: bool = False,
+        repeat: bool = False,
     ) -> None:
-        """`agent`'s next model reply, or with `router` its router's, is `parts` instead of the
-        policy's: a model that misbehaves for one turn; with `repeat`, every later reply until
-        the test ends, which is never reported unused."""
+        """`agent`'s model, or with `router` its router, replies `parts` instead of the default
+        rules: to its next request, which the test fails if it never comes; with `shown`, to its
+        next request that shows that text, no error if none does; with `repeat`, to every later
+        request."""
         if repeat:
             self.director.repeated[(agent, router)] = list(parts)
         else:
-            self.director.overrides.setdefault((agent, router), []).append(list(parts))
+            self.director.overrides.setdefault((agent, router), []).append((shown, list(parts)))
 
     def requests(self, agent: Backend | str) -> list[Request]:
         """Every model request `agent` made so far, oldest first, as its model was shown it; its
         router's are left out."""
         return [r for r in self.director.requests.get(_named(agent), []) if r.role != "router"]
+
+    async def told(self, agent: Backend | str, text: str) -> None:
+        """Returns once a request of `agent`'s model showed `text`, such as an outcome the
+        framework reports in its own words."""
+
+        async def shown() -> None:
+            while not any(text in line for r in self.requests(agent) for line in r.shown):
+                await asyncio.sleep(0.1)
+
+        await self.director.timeline.bounded(shown(), f"{_named(agent)} was never told {text!r}")
+        self.director.timeline.add("test", f"{_named(agent)} was told {text!r}")
 
     async def skip(self, seconds: float) -> None:
         """Move the host clock of every agent process forward, for a framework timer of several

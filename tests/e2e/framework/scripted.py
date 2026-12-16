@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import urllib.request
+from collections.abc import Callable
 from typing import Any
 
 import aiohttp
@@ -48,6 +49,13 @@ class ScriptedLLM(llm.LLM):
     def model(self) -> str:
         return f"scripted:{self.agent}:{self.role}"
 
+    def scripted(
+        self, chat_ctx: llm.ChatContext, tools: list[str]
+    ) -> tuple[llm.ChatContext, list[str], Callable[[dict[str, Any]], dict[str, Any]]]:
+        """What the script service is shown of a request, and how a call it replies becomes this
+        model's tool call; an app adapts both to its own tools."""
+        return chat_ctx, tools, lambda call: call
+
     def chat(
         self,
         *,
@@ -73,6 +81,7 @@ class _ScriptedStream(llm.LLMStream):
             str(getattr(tool, "name", None) or getattr(getattr(tool, "info", None), "name", None))
             for tool in self._tools
         ]
+        chat_ctx, tools, called = self._llm.scripted(self._chat_ctx, tools)
         reply = await ask(
             "/model",
             {
@@ -80,13 +89,14 @@ class _ScriptedStream(llm.LLMStream):
                 "role": self._llm.role,
                 "tools": tools,
                 "tool_choice": self.tool_choice,
-                "chat_ctx": self._chat_ctx.to_dict(),
+                "chat_ctx": chat_ctx.to_dict(),
             },
         )
         if "error" in reply:
             raise RuntimeError(reply["error"])
         for part in reply["parts"]:
             if isinstance(part, dict):
+                part = called(part)
                 call = llm.FunctionToolCall(
                     name=part["call"],
                     arguments=json.dumps(part["arguments"]),

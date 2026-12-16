@@ -57,7 +57,9 @@ The shared `framework/media.py` also supplies the v1 compatibility speech fixtur
 `framework/script.py` is the script service an app's scripted models, tones and host clock ask
 in the test process, and `framework/scripted.py` is its app side (`ScriptedLLM`,
 `ScriptedPhrases`, `follow_clock`), which reads the service's URL from `E2E_SCRIPT`. A suite
-subclasses `Script` for its own policy and routes, as `delegation/director.py` does.
+subclasses `Script` for its own policy and routes, as `delegation/director.py` does, and an app
+overrides `ScriptedLLM.scripted()` to turn what the service is shown and replies into its own
+tools, as `delegation/agent.py` does.
 See the [framework design](../../docs/proposals/e2e.md) for provider and acceptance policies.
 
 `start_app(module, project=True)` runs the app against the configured project (`LIVEKIT_URL`,
