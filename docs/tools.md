@@ -418,7 +418,13 @@ the read-back it consumed. Independent matched read-backs keep separate grants, 
 when they use the same tool or validated arguments. The conversation owner admits a response to that exact read-back;
 history alone cannot provide that admission. The model receives a private framework
 observation with the person's response and how to proceed; answer correlation does
-not itself approve or invoke the operation. A raw-schema tool cannot require approval.
+not itself approve or invoke the operation.
+
+A raw-schema tool takes `needs_approval=` too:
+`function_tool(fn, raw_schema=schema, needs_approval=True)`. Its call is identified by its
+arguments as sent, since there is no signature to validate them against: a repeat that spells
+a value differently asks again. A read-back function takes the tool's own parameters,
+`raw_arguments` included.
 
 `needs_approval=` also takes a read-back function. It takes the tool's
 own parameters, the context and a method's `self` included, and returns the
@@ -435,6 +441,41 @@ async def read_back(ctx: RunContext[PatientContext], slot_id: str, email: str | 
 @backend.tool(needs_approval=read_back)
 async def schedule_appointment(ctx: RunContext[PatientContext], slot_id: str, email: str | None = None) -> str: ...
 ```
+
+### Checking the answer
+
+The gate grants the repeat of an answered read-back; the model decides to repeat it from the
+person's words. `needs_approval=ApprovalCheck(...)` adds a check before the body runs: a model
+reads the read-back, the person's reply to it, the end of the conversation and the call's
+exact validated arguments, and answers
+`{"agreed": bool, "values_match": bool, "mismatch": str}`. The body runs only when both are
+true:
+
+```python
+from livekit.agents import ApprovalCheck, inference
+
+@clinic.tool(needs_approval=ApprovalCheck(llm=inference.LLM("openai/gpt-4.1-mini"), timeout=10))
+async def cancel_appointment(ctx: RunContext[PatientContext], date: str) -> str: ...
+```
+
+A call the check holds does not run and settles as a tool error that tells the model why: the
+person did not agree, which value differs from what was read back and agreed, or that the
+answer could not be checked (an error, a timeout, or an answer that is not the JSON asked
+for). Its answer is spent, so calling the tool again asks the person again. The granted call
+records the result in `FunctionCall.extra` as `lk.approval_check`: `agreed`, `not_agreed`,
+`values_differ` or `failed`. `ApprovalCheck(read_back=...)` takes a read-back function,
+`instructions=` replaces the checking model's instructions and `turns=` sets how many of the
+conversation's last messages it reads. Without a check, the gate is unchanged.
+
+### Approval behind an A2A endpoint
+
+A tool with approval can run in a backend agent reached over A2A. Its read-back is the
+endpoint's input request, which the frontend presents like any other question. The answer
+grants the repeat only when the endpoint's handler runs a bound conversation with response
+routing, `agent.run(ctx.message, context=ctx.store.bind(), delegation=...)`, so that the
+conversation owner admits the next message in the context as the answer to that read-back.
+A handler that runs `agent.run(ctx.message, message_history=ctx.message_history)` has no
+owner to admit the answer: history alone grants nothing, and each repeat asks again.
 
 ## Toolsets
 

@@ -515,7 +515,6 @@ class Agent(Generic[Context_T, Output_T]):
                 self._config.check_tool_options(ToolOptions(**options))
                 tool = func
             else:
-                # `function_tool` refuses what a raw schema cannot take (`needs_approval`)
                 tool = function_tool(func, **options)
             token = self._config.register(CallbackKind.TOOL).token
             self._tools[token] = tool

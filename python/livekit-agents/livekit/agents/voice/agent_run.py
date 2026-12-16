@@ -87,6 +87,7 @@ from ..llm.utils import (
 from ..log import logger
 from ..types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 from . import _BindingContextVar, _VoiceBinding
+from .approval_check import checked_approval
 from .events import Context_T, RunContext
 from .io import SpeechHandle
 from .run_result import RunResult, _tool_body
@@ -306,7 +307,7 @@ def tool_infos(tools: ToolContext) -> list[FunctionToolInfo]:
     infos = []
     for name, tool in tools.function_tools.items():
         approval: ReadBack | None = None
-        if isinstance(tool, FunctionTool) and tool.info.needs_approval:
+        if isinstance(tool, (FunctionTool, RawFunctionTool)) and tool.info.needs_approval:
             approval = "function" if tool.info.read_back is not None else "default"
         infos.append(
             FunctionToolInfo(
@@ -333,6 +334,8 @@ class _Prepared:
     ctx: RunContext[Any]
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
+    # the validated arguments as JSON, which approval binds to; `None` for a fingerprint
+    arguments: object = None
 
 
 def prepare_arguments(
@@ -368,11 +371,15 @@ def prepare_arguments(
     except PydanticSerializationError:
         # a fresh fingerprint matches no earlier read-back, so the call is never approved by mistake
         identity = ArgumentIdentityFingerprint(value=uuid.uuid4().hex)
-    return PreparedArguments(prepared=_Prepared(tool, ctx, args, kwargs), identity=identity)
+    approved = identity.value if isinstance(identity, ArgumentIdentityJson) else None
+    return PreparedArguments(
+        prepared=_Prepared(tool, ctx, args, kwargs, approved), identity=identity
+    )
 
 
 async def render_read_back(prepared: _Prepared) -> ReadBackAnswer:
-    assert isinstance(prepared.tool, FunctionTool) and prepared.tool.info.read_back
+    assert isinstance(prepared.tool, (FunctionTool, RawFunctionTool))
+    assert prepared.tool.info.read_back is not None
     try:
         question = prepared.tool.info.read_back(*prepared.args, **prepared.kwargs)
         if inspect.isawaitable(question):
@@ -447,6 +454,11 @@ class AgentCallbacks:
         async with self._operation(invocation) as binding:
             prepared.ctx._function_call = _function_call(invocation)
             prepared.ctx._invocation = invocation
+            held = await checked_approval(
+                invocation, prepared.tool, prepared.ctx.function_call, prepared.arguments
+            )
+            if held is not None:
+                return _completion(prepared.ctx, held)
             key = _operation_key(invocation)
             self._bodies[key] = prepared.ctx
             try:

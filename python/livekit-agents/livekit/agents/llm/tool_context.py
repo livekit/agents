@@ -34,6 +34,7 @@ from .._generated.tool_context import (
 
 if TYPE_CHECKING:
     from .._generated.agent_authoring import ToolOptionsKwargs
+    from .._generated.llm import LLM
     from ..voice.events import RunContext
 
 
@@ -136,6 +137,65 @@ own parameters, ``self`` and the context included, and is called with the call's
 An ``InputRequired`` instead asks for what is missing before there is anything to approve."""
 
 
+APPROVAL_CHECK_INSTRUCTIONS = (
+    "You check one change before it is made. You get the end of a conversation between a person "
+    "and an agent, the agent's read-back with the person's reply to it, and the change about to "
+    "be made: a tool name and its exact arguments. Answer with one JSON object and nothing else: "
+    '{"agreed": true or false, "values_match": true or false, "mismatch": "..."}. '
+    "agreed: true only when the reply clearly accepts this change; a sound of listening, a "
+    "question, a correction, a different request, or a condition the change does not meet is not "
+    "agreement; the conversation can be in any language. values_match: true only when every "
+    "concrete value in the arguments matches what was read back and what the person agreed to, "
+    "with no value extra, missing or different; differences of spelling, case or format alone "
+    "are not mismatches. mismatch: when values_match is false, one sentence naming each value "
+    "that differs, otherwise an empty string."
+)
+"""The default ``ApprovalCheck.instructions``."""
+
+
+@dataclass(frozen=True)
+class ApprovalCheck:
+    """``needs_approval=ApprovalCheck(...)``: approval with a model check of the person's answer.
+
+    The tool asks for approval as with ``needs_approval=True`` (or ``read_back=``). When the model
+    repeats the call after the person answered, ``llm`` reads the read-back, the person's reply,
+    the end of the conversation and the call's exact validated arguments, and the body runs only
+    when it finds that the person agreed and that every value matches. Otherwise the call does
+    not run, its answer is spent, and the model is told why: the person did not agree, which
+    value differs, or that the answer could not be checked (an error, a timeout, or an answer
+    that is not the JSON asked for).
+    """
+
+    llm: LLM
+    """The model that checks the answer."""
+    timeout: float = 10.0
+    """Seconds the check may take; a check that takes longer holds the call."""
+    read_back: ReadBack | None = None
+    """The read-back function, as ``needs_approval=`` takes one; the default read-back when
+    ``None``."""
+    instructions: str = APPROVAL_CHECK_INSTRUCTIONS
+    """The checking model's instructions; its answer must be the JSON object they ask for."""
+    turns: int = 8
+    """How many of the conversation's last messages the check reads."""
+
+    def __post_init__(self) -> None:
+        if not self.timeout > 0:
+            raise ValueError(f"timeout must be positive, got {self.timeout!r}")
+        if self.turns < 0:
+            raise ValueError(f"turns must be non-negative, got {self.turns!r}")
+
+
+def _approval(
+    needs_approval: bool | ReadBack | ApprovalCheck,
+) -> tuple[bool, ReadBack | None, ApprovalCheck | None]:
+    """``needs_approval=`` as the tool info's fields: required, read-back function, check."""
+    if isinstance(needs_approval, ApprovalCheck):
+        return True, needs_approval.read_back, needs_approval
+    if callable(needs_approval):
+        return True, needs_approval, None
+    return bool(needs_approval), None, None
+
+
 _InfoT = TypeVar("_InfoT", FunctionToolInfo, RawFunctionToolInfo)
 
 
@@ -213,6 +273,7 @@ def function_tool(
     flags: ToolFlag = ToolFlag.NONE,
     on_duplicate: DuplicateMode = "allow",
     duplicate_scope: DuplicateScope = "name",
+    needs_approval: bool | ReadBack | ApprovalCheck = False,
     retries: int | None = None,
 ) -> RawFunctionTool[_P, _R]: ...
 
@@ -225,6 +286,7 @@ def function_tool(
     flags: ToolFlag = ToolFlag.NONE,
     on_duplicate: DuplicateMode = "allow",
     duplicate_scope: DuplicateScope = "name",
+    needs_approval: bool | ReadBack | ApprovalCheck = False,
     retries: int | None = None,
 ) -> _RawToolDecorator: ...
 
@@ -238,7 +300,7 @@ def function_tool(
     flags: ToolFlag = ToolFlag.NONE,
     on_duplicate: DuplicateMode = "allow",
     duplicate_scope: DuplicateScope = "name",
-    needs_approval: bool | ReadBack = False,
+    needs_approval: bool | ReadBack | ApprovalCheck = False,
     retries: int | None = None,
 ) -> FunctionTool[_P, _R]: ...
 
@@ -252,7 +314,7 @@ def function_tool(
     flags: ToolFlag = ToolFlag.NONE,
     on_duplicate: DuplicateMode = "allow",
     duplicate_scope: DuplicateScope = "name",
-    needs_approval: bool | ReadBack = False,
+    needs_approval: bool | ReadBack | ApprovalCheck = False,
     retries: int | None = None,
 ) -> _FunctionToolDecorator: ...
 
@@ -272,7 +334,7 @@ def function_tool(
     flags: ToolFlag = ToolFlag.NONE,
     on_duplicate: DuplicateMode = "allow",
     duplicate_scope: DuplicateScope = "name",
-    needs_approval: bool | ReadBack = False,
+    needs_approval: bool | ReadBack | ApprovalCheck = False,
     retries: int | None = None,
 ) -> (
     FunctionTool[..., object]
@@ -285,8 +347,9 @@ def function_tool(
     Args:
         needs_approval: Ask the person to confirm each call with a read-back; the body runs
             only on a repeat of the same validated call after the answer. ``True`` reads back
-            the description and the arguments; a ``ReadBack`` function writes it. Typed tools
-            only.
+            the description and the arguments; a ``ReadBack`` function writes it; an
+            ``ApprovalCheck`` also has a model check the answer before the body runs. A raw
+            tool's call is identified by its arguments as sent.
         retries: Consecutive retries the model gets for this tool (invalid arguments,
             ``ModelRetry``) before the run fails; the agent's ``retries['tools']`` when ``None``.
     """
@@ -299,8 +362,6 @@ def function_tool(
     ) -> RawFunctionTool[_DecoratedP, _DecoratedR]:
         assert raw_schema is not None
 
-        if needs_approval:
-            raise ValueError("needs_approval needs a typed tool, not a raw_schema")
         name = raw_schema.get("name")
         if not name or not isinstance(name, str):
             raise ValueError("raw function name must be a non-empty string")
@@ -312,12 +373,16 @@ def function_tool(
         if on_duplicate == "confirm":
             schema["parameters"] = _core.inject_confirm_duplicate(schema["parameters"])
 
+        required, read_back, check = _approval(needs_approval)
         info = RawFunctionToolInfo(
             name=name,
             raw_schema=schema,
             flags=flags,
             on_duplicate=on_duplicate,
             duplicate_scope=duplicate_scope,
+            needs_approval=required,
+            read_back=read_back,
+            approval_check=check,
             retries=retries,
         )
         return RawFunctionTool(func, info)
@@ -332,14 +397,16 @@ def function_tool(
             wrapped = _wrap_with_confirm_duplicate(func)
 
         docstring = parse_from_object(func)
+        required, read_back, check = _approval(needs_approval)
         info = FunctionToolInfo(
             name=name or func.__name__,
             description=description or docstring.description,
             flags=flags,
             on_duplicate=on_duplicate,
             duplicate_scope=duplicate_scope,
-            needs_approval=bool(needs_approval),
-            read_back=needs_approval if callable(needs_approval) else None,
+            needs_approval=required,
+            read_back=read_back,
+            approval_check=check,
             retries=retries,
         )
         return FunctionTool(wrapped, info)

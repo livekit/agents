@@ -17,9 +17,6 @@ pub fn validate(agent: &AgentDefinition) -> Result<(), AgentError> {
     let mut seen = std::collections::BTreeSet::new();
     for tool in &agent.tools {
         let name = &tool.spec.name;
-        if tool.raw_schema && tool.needs_approval.is_some() {
-            return Err(AgentError::ApprovalOnRawSchema { tool: name.clone() });
-        }
         if !seen.insert(name.as_str()) {
             return Err(AgentError::DuplicateTool { tool: name.clone() });
         }

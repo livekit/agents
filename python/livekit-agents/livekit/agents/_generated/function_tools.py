@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from typing import Any
 
-    from ..llm.tool_context import ReadBack
+    from ..llm.tool_context import ApprovalCheck, ReadBack
     from .tool_context import DuplicateMode, DuplicateScope
     from .tool_flags import ToolFlag
 
@@ -43,6 +43,10 @@ class FunctionToolInfo:
     needs_approval: bool = False
     read_back: ReadBack | None = None
     """``needs_approval=`` as a function: the read-back the person approves."""
+    approval_check: ApprovalCheck | None = None
+    """``needs_approval=ApprovalCheck(...)``: the model check of the person's answer before a
+    granted call runs.
+    """
     retries: int | None = None
     """``retries=``: this tool's retry budget in place of the agent's ``retries['tools']``."""
 
@@ -54,6 +58,13 @@ class RawFunctionToolInfo:
     flags: ToolFlag
     on_duplicate: DuplicateMode = "allow"
     duplicate_scope: DuplicateScope = "name"
+    needs_approval: bool = False
+    read_back: ReadBack | None = None
+    """``needs_approval=`` as a function: the read-back the person approves."""
+    approval_check: ApprovalCheck | None = None
+    """``needs_approval=ApprovalCheck(...)``: the model check of the person's answer before a
+    granted call runs.
+    """
     retries: int | None = None
 
 

@@ -29,13 +29,6 @@ if TYPE_CHECKING:
 
 
 @dataclass(kw_only=True, slots=True)
-class AgentErrorApprovalOnRawSchema:
-    """A raw-schema tool has no signature to bind validated arguments to."""
-
-    tool: str
-
-
-@dataclass(kw_only=True, slots=True)
 class AgentErrorDuplicateTool:
     tool: str
 
@@ -47,9 +40,7 @@ class AgentErrorReservedToolName:
     tool: str
 
 
-AgentError: TypeAlias = (
-    AgentErrorApprovalOnRawSchema | AgentErrorDuplicateTool | AgentErrorReservedToolName
-)
+AgentError: TypeAlias = AgentErrorDuplicateTool | AgentErrorReservedToolName
 """A definition no invocation can run."""
 
 

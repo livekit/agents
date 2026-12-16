@@ -43,6 +43,7 @@ from .llm.chat_context import (
     FunctionCallOutput,
 )
 from .llm.tool_context import (
+    ApprovalCheck,
     AsyncToolOptions,
     AsyncToolset,
     Completed,
@@ -161,6 +162,7 @@ __all__ = [
     "function_tool",
     "Toolset",
     "AsyncToolset",
+    "ApprovalCheck",
     "AsyncToolOptions",
     "ToolHandlingOptions",
     "UpdatePromptArgs",

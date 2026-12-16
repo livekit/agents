@@ -48,8 +48,9 @@ pub struct ToolOptions {
     pub on_duplicate: Maybe<DuplicateMode>,
     pub duplicate_scope: Maybe<DuplicateScope>,
     /// Hold each call for the person's approval of a read-back (tools.md "Approval"): `True`
-    /// reads back the description and the arguments, a `ReadBack` function writes it.
-    #[host(annotation = "bool | ..llm.tool_context.ReadBack")]
+    /// reads back the description and the arguments, a `ReadBack` function writes it, and an
+    /// `ApprovalCheck` also has a model check the person's answer before the call runs.
+    #[host(annotation = "bool | ..llm.tool_context.ReadBack | ..llm.tool_context.ApprovalCheck")]
     pub needs_approval: Maybe<HostRef>,
     /// Consecutive retries the model gets for this tool; the agent's `retries['tools']` when
     /// `None`.

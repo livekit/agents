@@ -29,10 +29,6 @@ pub struct ToolCompletion {
 #[crate::host(record(module = "agent_run", emit))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentError {
-    /// A raw-schema tool has no signature to bind validated arguments to.
-    ApprovalOnRawSchema {
-        tool: String,
-    },
     DuplicateTool {
         tool: String,
     },
@@ -45,9 +41,6 @@ pub enum AgentError {
 impl std::fmt::Display for AgentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ApprovalOnRawSchema { tool } => {
-                write!(f, "tool `{tool}` has a raw schema and cannot require approval")
-            }
             Self::DuplicateTool { tool } => write!(f, "tool `{tool}` is registered twice"),
             Self::ReservedToolName { tool } => {
                 write!(f, "tool `{tool}` uses the name reserved for the structured output")
