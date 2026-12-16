@@ -327,7 +327,9 @@ class FallbackAdapter(
             await asyncio.wait_for(
                 self._run_recovery_check(
                     tts,
-                    # check what failed: synthesize() if it did, unless it cannot work at all
+                    # synthesize() and stream() can fail independently (an HTTP and a
+                    # WebSocket API, say): check synthesize() if it failed, unless the instance
+                    # cannot synthesize() at all
                     streamed=not (status.synthesize_failed and tts._supports_synthesize),
                 ),
                 _RECOVERY_CHECK_TIMEOUT,
@@ -359,10 +361,9 @@ class FallbackAdapter(
         conn_options = APIConnectOptions(max_retry=0, timeout=_RECOVERY_CHECK_TIMEOUT)
         text = tts._recovery_text()
         stream: ChunkedStream | SynthesizeStream
-        # synthesize() and stream() can fail independently (an HTTP and a WebSocket API, say).
-        # An instance that does not stream serves stream() requests with synthesize() (through
-        # a StreamAdapter); a streaming-only instance can only be checked with stream()
-        if tts.capabilities.streaming and (streamed or not tts._supports_synthesize):
+        # an instance that does not stream serves stream() requests with synthesize() (through
+        # a StreamAdapter), so it is checked with synthesize() either way
+        if tts.capabilities.streaming and streamed:
             stream = tts.stream(conn_options=conn_options)
             stream.push_text(text)
             stream.end_input()
