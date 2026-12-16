@@ -1549,6 +1549,19 @@ async def test_text_mode_converts_split_markers_only_for_speech(fake: FakeAtmee)
         assert fake.calls("POST", SPEECH)[0].json["language"] == "en"
 
 
+async def test_an_unclosed_marker_does_not_hold_back_its_sentence(fake: FakeAtmee) -> None:
+    server, voice = FakeSpeechServer(fake), fake.voice()
+    server.hold = True
+    fake.reserve("spch_t", mode="text")
+    voice._set_expressive(True)
+    async with voice.stream() as stream:
+        stream.push_text('<expr type="expression" label="warm">This is the first sentence. ')
+        stream.push_text("Here comes the second")
+        await _until(lambda: server.texts)
+        assert list(server.texts.values()) == ["[warm] This is the first sentence."]
+    await voice.aclose()
+
+
 async def test_discarded_markup_alone_finishes_without_a_speech_request(fake: FakeAtmee) -> None:
     server, voice = FakeSpeechServer(fake), fake.voice()
     fake.reserve("spch_t", mode="text")

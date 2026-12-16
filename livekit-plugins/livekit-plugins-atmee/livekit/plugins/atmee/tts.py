@@ -82,6 +82,8 @@ _WORD = re.compile(rf"[{_UNSPACED}]|[^\W_{_UNSPACED}]+(?:['’][^\W_{_UNSPACED}]
 # or the two ends of a wrapping marker.
 _EXPR = re.compile(r"<expr\b(?P<attrs>[^<>]*?)/?\s*>[ \t]*|</expr\s*>")
 _EXPR_ATTR = re.compile(r'([\w-]+)\s*=\s*"([^"]*)"')
+# A self-closing marker the LLM left open, which would hold back the sentence it opens.
+_EXPR_UNCLOSED = re.compile(r'(<expr\b(?=[^>]*type="(?:expression|break|sound)")[^>]*[^/>\s])\s*>')
 
 
 def _lower_expr(match: re.Match[str]) -> str:
@@ -146,6 +148,9 @@ class TTS(tts.StreamAdapter):
                 f"Replace EMOTION with one of {', '.join(EMOTIONS)}. "
                 'For example, <expr type="expression" label="warm"/> Welcome back!'
             )
+
+        def normalize(self, text: str) -> str:
+            return _EXPR_UNCLOSED.sub(r"\1/>", text)
 
         def convert(self, text: str) -> str:
             return _EXPR.sub(_lower_expr, text)
