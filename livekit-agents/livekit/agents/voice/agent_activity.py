@@ -512,7 +512,7 @@ class AgentActivity(RecognitionHooks):
         )
         self._turn_detection = self._validate_turn_detection(turn_detection)
 
-        self._interruption_detector: inference.AdaptiveInterruptionDetector | None = (
+        self._interruption_detector: inference.InterruptionDetector | None = (
             self._resolve_interruption_detection()
         )
         self._interruption_detection_enabled: bool = self._interruption_detector is not None
@@ -1315,7 +1315,7 @@ class AgentActivity(RecognitionHooks):
         if isinstance(self.vad, vad.VAD):
             self.vad.on("metrics_collected", self._on_metrics_collected)
 
-        if isinstance(self._interruption_detector, inference.AdaptiveInterruptionDetector):
+        if isinstance(self._interruption_detector, inference.InterruptionDetector):
             self._interruption_detector.on("metrics_collected", self._on_metrics_collected)
             self._interruption_detector.on("error", self._on_error)
 
@@ -1690,10 +1690,6 @@ class AgentActivity(RecognitionHooks):
             rt_session.off("generation_created", self._on_generation_created)
             rt_session.off("input_speech_started", self._on_input_speech_started)
             rt_session.off("input_speech_stopped", self._on_input_speech_stopped)
-            rt_session.off(
-                "input_audio_transcription_completed",
-                self._on_input_audio_transcription_completed,
-            )
             rt_session.off("remote_item_added", self._on_remote_item_added)
             rt_session.off("error", self._on_error)
             rt_session.off("delegation_created", self._on_delegation_created)
@@ -1719,7 +1715,7 @@ class AgentActivity(RecognitionHooks):
         if isinstance(self.vad, vad.VAD):
             self.vad.off("metrics_collected", self._on_metrics_collected)
 
-        if isinstance(self._interruption_detector, inference.AdaptiveInterruptionDetector):
+        if isinstance(self._interruption_detector, inference.InterruptionDetector):
             self._interruption_detector.off("metrics_collected", self._on_metrics_collected)
             self._interruption_detector.off("error", self._on_error)
 
@@ -1739,6 +1735,10 @@ class AgentActivity(RecognitionHooks):
                 # after the close, so the final usage reported while closing is still counted
                 rt_session.off("metrics_collected", self._on_metrics_collected)
                 rt_session.off("_delegated_response", self._on_delegated_response)
+                rt_session.off(
+                    "input_audio_transcription_completed",
+                    self._on_input_audio_transcription_completed,
+                )
                 # the session closed under a delegation still in flight
                 for span in self._delegation_spans.values():
                     gen_ai_telemetry.set_error_type(span, "session_closed")
@@ -2575,8 +2575,7 @@ class AgentActivity(RecognitionHooks):
             error_event = ErrorEvent(error=error, source=self.tts)
             self._session.emit("error", error_event)
         elif isinstance(error, inference.InterruptionDetectionError):
-            if not error.recoverable:
-                self._fallback_to_vad_interruption(error)
+            self.on_interruption_error(error)
             return
 
         self._session._on_error(error)
@@ -3052,6 +3051,10 @@ class AgentActivity(RecognitionHooks):
         ):
             self._rt_session.clear_audio()
 
+    def on_interruption_error(self, error: inference.InterruptionDetectionError) -> None:
+        if not error.recoverable:
+            self._fallback_to_vad_interruption(error)
+
     def on_overlap_speech(self, ev: inference.OverlappingSpeechEvent) -> None:
         if ev.is_interruption:
             self._interruption_detected = True
@@ -3370,7 +3373,9 @@ class AgentActivity(RecognitionHooks):
             guardrail._take_turn() if (guardrail := self._session._guardrail) is not None else {}
         )
         self._user_turn_completed_atask = self._create_speech_task(
-            self._user_turn_completed_task(old_task, info, turn_hooks, eager_evaluations),
+            self._user_turn_completed_task(
+                old_task, info, turn_hooks, eager_evaluations, self._preemptive_generation
+            ),
             name="AgentActivity._user_turn_completed_task",
         )
         if turn_hooks is not None:
@@ -3388,11 +3393,14 @@ class AgentActivity(RecognitionHooks):
         info: _EndOfTurnInfo,
         turn_hooks: TurnHooks | None = None,
         eager_evaluations: dict[int, _EagerEvaluation] | None = None,
+        turn_preemptive: _PreemptiveGeneration | None = None,
     ) -> None:
         if eager_evaluations is None:
             eager_evaluations = {}
         try:
-            await self._user_turn_completed_impl(old_task, info, turn_hooks, eager_evaluations)
+            await self._user_turn_completed_impl(
+                old_task, info, turn_hooks, eager_evaluations, turn_preemptive
+            )
         finally:
             # eager evaluations the checks didn't reuse, or the turn returned before them
             for eager in eager_evaluations.values():
@@ -3416,6 +3424,7 @@ class AgentActivity(RecognitionHooks):
         info: _EndOfTurnInfo,
         turn_hooks: TurnHooks | None = None,
         eager_evaluations: dict[int, _EagerEvaluation] | None = None,
+        turn_preemptive: _PreemptiveGeneration | None = None,
     ) -> None:
         if old_task is not None:
             # Let user hooks finish without cancellation. The tradeoff is a delayed realtime
@@ -3520,7 +3529,11 @@ class AgentActivity(RecognitionHooks):
                 )
             except StopResponse:
                 hook_span.add_event("stop_response")
-                return  # ignore this turn
+                if turn_preemptive is not None and self._preemptive_generation is turn_preemptive:
+                    # A newer turn may already have a retry in _refused_preemptive_info.
+                    self._preemptive_generation = None
+                    turn_preemptive.speech_handle._cancel()
+                return
             except Exception as e:
                 # the message may quote the transcript: honour the session's redaction too
                 trace_utils.record_exception(
@@ -6359,7 +6372,7 @@ class AgentActivity(RecognitionHooks):
         self._interruption_detection_enabled = False
         self.interruption_by_audio_activity_enabled = True
 
-        if isinstance(self._interruption_detector, inference.AdaptiveInterruptionDetector):
+        if isinstance(self._interruption_detector, inference.InterruptionDetector):
             self._interruption_detector.off("metrics_collected", self._on_metrics_collected)
             self._interruption_detector.off("error", self._on_error)
 
@@ -6412,7 +6425,7 @@ class AgentActivity(RecognitionHooks):
             return False
         return self._session._using_default_vad
 
-    def _resolve_interruption_detection(self) -> inference.AdaptiveInterruptionDetector | None:
+    def _resolve_interruption_detection(self) -> inference.InterruptionDetector | None:
         # text simulations carry no audio to detect interruptions in
         if self._text_only:
             return None
@@ -6429,12 +6442,13 @@ class AgentActivity(RecognitionHooks):
             or self.vad is None
             or self._turn_detection in ("manual", "realtime_llm")
         ):
-            if (
-                is_given(self._agent.interruption_detection)
-                and self._agent.interruption_detection == "adaptive"
-            ) or (
-                is_given(self._session.interruption_detection)
-                and self._session.interruption_detection == "adaptive"
+            if any(
+                is_given(mode)
+                and (mode == "adaptive" or isinstance(mode, inference.InterruptionDetector))
+                for mode in (
+                    self._agent.interruption_detection,
+                    self._session.interruption_detection,
+                )
             ):
                 logger.warning(
                     "interruption_detection is provided, but it's not compatible with the current configuration and will be disabled"
@@ -6443,6 +6457,13 @@ class AgentActivity(RecognitionHooks):
 
         if not self.allow_interruptions:
             return None
+
+        # a detector instance wins only if it is the first explicit setting (agent, then session)
+        for mode in (self._agent.interruption_detection, self._session.interruption_detection):
+            if is_given(mode):
+                if isinstance(mode, inference.InterruptionDetector):
+                    return mode
+                break
 
         if (
             is_given(self._agent.interruption_detection)
