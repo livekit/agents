@@ -312,6 +312,25 @@ async def test_track_records_a_backend_turn(open_store: OpenStore) -> None:
     assert second.update.__func__ is FakeTurn.update  # type: ignore[attr-defined]
 
 
+async def test_track_leaves_out_calls_that_approval_held(open_store: OpenStore) -> None:
+    store = await open_store("back")
+    ledger = TaskLedger(store)
+    asked = FunctionCall(call_id="a", arguments="{}", name="cancel_order")
+    asked.extra["lk.approval"] = "asked"
+    held = FunctionCall(call_id="b", arguments="{}", name="cancel_order")
+    held.extra.update({"lk.approval": "granted", "lk.approval_check": "not_agreed"})
+    ran = FunctionCall(call_id="c", arguments="{}", name="refund_order")
+    ran.extra.update({"lk.approval": "granted", "lk.approval_check": "agreed"})
+    async with ledger.track(FakeTurn("task-3", "Cancel order 4412", store)) as turn:
+        turn.report(
+            SimpleNamespace(
+                status="completed", output="ok", new_messages=lambda: [asked, held, ran]
+            )
+        )
+    (done,) = await ledger.read()
+    assert [e.tool for e in done.effects] == ["refund_order"]
+
+
 async def test_track_fails_the_task_on_an_exception(open_store: OpenStore) -> None:
     store = await open_store("back")
     ledger = TaskLedger(store)
