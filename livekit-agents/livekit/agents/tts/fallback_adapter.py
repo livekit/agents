@@ -65,6 +65,14 @@ class FallbackAdapter(
 ):
     """Agent Fallback Adapter for TTS. Manages multiple TTS instances with automatic fallback
     when the primary provider fails.
+
+    Recovery checks send extra requests. When a request finds an instance unavailable (it
+    fails, or it is skipped because it failed before), the adapter checks in the background
+    whether that instance has recovered by synthesizing the same request's text on it again and
+    discarding the audio. At most one check per instance runs at a time for ``synthesize()``
+    and one for ``stream()``; a ``synthesize()`` check may be retried up to
+    ``max_retry_per_tts`` times. Providers may bill these requests. With ``sticky=True``, the
+    instances a request does not reach are checked too, if they are unavailable.
     """
 
     def __init__(
