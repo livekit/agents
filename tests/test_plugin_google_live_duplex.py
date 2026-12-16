@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from livekit import rtc
 from livekit.agents import APIConnectionError, APIConnectOptions, APIError, llm
+from livekit.agents.utils import images
 from livekit.plugins.google import tools as google_tools
 from livekit.plugins.google.realtime import (
     GeminiLiveDuplexModel,
@@ -507,6 +508,56 @@ async def test_a_refused_configuration_is_not_retried(monkeypatch: pytest.Monkey
     assert fake.connections == 1
     assert len(errors) == 1 and not errors[0].recoverable
     assert "invalid argument" in str(errors[0].error)
+    await session.aclose()
+
+
+class _ClosedAfterCreationWS(_FakeWS):
+    """Creates the interaction, then the first connection closes with 1007."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.connections = 0
+
+    async def receive(self) -> aiohttp.WSMessage:
+        if self.connections > 1:
+            await asyncio.Event().wait()
+        await asyncio.sleep(0.05)
+        return aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1007, "Internal invalid argument.")
+
+
+async def test_an_invalid_argument_close_after_creation_is_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _ClosedAfterCreationWS()
+
+    async def _create_ws_conn(self: GeminiLiveDuplexSession) -> _ClosedAfterCreationWS:
+        fake.session = self
+        fake.connections += 1
+        return fake
+
+    monkeypatch.setattr(GeminiLiveDuplexSession, "_create_ws_conn", _create_ws_conn)
+    session = await _start(GeminiLiveDuplexModel(api_key="key"))
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    await asyncio.sleep(5)
+    assert fake.connections == 2
+    assert len(fake.of_type("interaction.create")) == 2
+    assert all(e.recoverable for e in errors)
+    await session.aclose()
+
+
+async def test_video_frames_are_sent_as_jpeg_whatever_the_encode_format(ws: _FakeWS) -> None:
+    model = GeminiLiveDuplexModel(
+        api_key="key", image_encode_options=images.EncodeOptions(format="PNG")
+    )
+    session = await _start(model)
+    frame = rtc.VideoFrame(16, 16, rtc.VideoBufferType.RGBA, bytes(16 * 16 * 4))
+    await asyncio.sleep(live_duplex._MIN_VIDEO_INTERVAL)
+    session.push_video(frame)
+    await asyncio.sleep(0.01)
+    video = ws.of_type("input.video.append")
+    assert len(video) == 1 and video[0]["mime_type"] == "image/jpeg"
+    assert base64.b64decode(video[0]["data"]).startswith(b"\xff\xd8")
     await session.aclose()
 
 
