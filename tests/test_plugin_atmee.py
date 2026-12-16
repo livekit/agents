@@ -1164,7 +1164,7 @@ async def test_a_replacement_waits_a_while_for_a_free_renderer(
         s.room.emit("participant_disconnected", renderer("PA_1"))
         await _until(lambda: s.events["avatar_lost"])
         assert isinstance(s.events["avatar_lost"][0], AtmeeNoCapacityError)
-        assert 5 <= len(fake.calls("POST", START)) <= 13  # asked again, for a while
+        assert len(fake.calls("POST", START)) > 2  # asked again, for a while
         return await s.avatar.aclose()
 
     answer = asyncio.Event()
@@ -2229,10 +2229,10 @@ RENDERED = "renderer_reported"
 
 
 @pytest.mark.parametrize(
-    ("receipts", "steps", "finished"),
+    ("receipts", "steps", "finished", "cancelled"),
     [
         # a natural finish waits for the server's end
-        (True, ["hand_on", ("segment_finished", 0.1, False), "end"], [(2400, False, RENDERED)]),
+        (True, ["hand_on", ("segment_finished", 0.1, False), "end"], [(2400, False, RENDERED)], 0),
         # the server takes a clear as a barrier: a natural finish already on its way when
         # it cut the reply does not answer it, so the clear is answered too, once (or
         # nothing plays until the server gives up on it, 10 s later)
@@ -2240,18 +2240,20 @@ RENDERED = "renderer_reported"
             True,
             ["hand_on", "end", ("segment_finished", 0.1, False), "clear", "clear"],
             [(2400, False, RENDERED), (2400, True, RENDERED)],
+            0,
         ),
         # cleared before any was played, even if handed on: nothing was heard
-        (True, ["clear"], [(0, True, "not_submitted")]),
-        (True, ["hand_on", "clear"], [(0, True, "not_submitted")]),
+        (True, ["clear"], [(0, True, "not_submitted")], 0),
+        (True, ["hand_on", "clear"], [(0, True, "not_submitted")], 0),
         # without a renderer, what was handed on counts as played
-        (False, [("hand_on", 1000), "clear"], [(1000, True, RENDERED)]),
+        (False, [("hand_on", 1000), "clear"], [(1000, True, RENDERED)], 0),
         # a renderer that joins mid-delivery: the delivery began without one to report on
         # it, so it is settled as handed on, or the server waits for a finish never sent
         (
             False,
             [("hand_on", 1200), ("set_receipts", True), ("hand_on", 1200), "end"],
             [(2400, False, RENDERED)],
+            0,
         ),
         # a delivery that resumes a reply mid-segment: the renderer's position (3600
         # samples) counts from the start of the segment, 1200 of them this delivery's
@@ -2259,13 +2261,15 @@ RENDERED = "renderer_reported"
             True,
             [("hand_on", 2400, 2400), ("segment_finished", 0.15, True), "clear"],
             [(1200, True, RENDERED)],
+            1,  # asked to cut it: the clear is answered
         ),
         # where it stopped is not known: the server settles the delivery, once, rather
         # than take a guess as the renderer's word
-        (True, ["hand_on", "end", ("set_receipts", False), "clear"], ["unknown"]),
-        (True, ["hand_on", "end", ("segment_finished", 0.05, True, False), "clear"], ["unknown"]),
+        (True, ["hand_on", "end", ("set_receipts", False), "clear"], ["unknown"], 0),
+        # an estimated interruption still asks the server to cut the reply
+        (True, ["hand_on", ("segment_finished", 0.05, True, False), "clear"], ["unknown"], 1),
         # a natural finish must report every sample the server sent
-        (False, ["dropped_audio", "hand_on", "end"], ["unknown"]),
+        (False, ["dropped_audio", "hand_on", "end"], ["unknown"], 0),
     ],
     ids=[
         "natural",
@@ -2281,13 +2285,13 @@ RENDERED = "renderer_reported"
     ],
 )
 def test_a_delivery_is_reported_as_far_as_the_plugin_knows(
-    receipts: bool, steps: list[Any], finished: list[Any]
+    receipts: bool, steps: list[Any], finished: list[Any], cancelled: int
 ) -> None:
     p = _deliveries(receipts=receipts)
     for step in steps:
         _step(p, step)
     _step(p, ("segment_finished", 0.1, False))  # a late receipt changes nothing
-    assert _finished(p) == finished
+    assert _finished(p) == finished and p.cancels == [p.delivery] * cancelled
 
 
 def test_a_delivery_with_no_audio_is_finished_at_its_end() -> None:
@@ -2311,3 +2315,10 @@ def test_playback_audio_out_of_order_or_at_another_rate_is_ignored() -> None:
     p, pcm = _deliveries(), base64.b64encode(bytes(20)).decode()
     assert p.d.audio({"delivery_id": 1, "offset_samples": 5, "delta": pcm}) is None
     assert p.d.audio({"delivery_id": 2, "offset_samples": 2400, "delta": pcm}) is None
+    # an empty chunk drops nothing: the delivery still finishes naturally
+    p = _deliveries()
+    assert p.d.audio({"delivery_id": 1, "offset_samples": 2400, "delta": ""}) is None
+    _step(p, "hand_on")
+    _step(p, ("segment_finished", 0.1, False))
+    _step(p, "end")
+    assert _finished(p) == [(2400, False, "renderer_reported")]

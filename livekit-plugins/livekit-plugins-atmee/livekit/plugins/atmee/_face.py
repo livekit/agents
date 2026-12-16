@@ -804,8 +804,9 @@ class Deliveries:
             logger.debug("ignoring undecodable atmee playback audio", exc_info=e)
             delivery.incomplete = True
             return None
-        if not data or len(data) % 2:
+        if len(data) % 2:
             delivery.incomplete = True
+        if not data or len(data) % 2:
             return None
         delivery.received += len(data) // 2
         return delivery, data
@@ -903,6 +904,8 @@ class Deliveries:
             return
         delivery.on_renderer = False
         if not reported:
+            if interrupted and not delivery.clearing and self._cancel is not None:
+                self._cancel(delivery)  # the server cuts the reply, and settles where
             self._unknown(delivery)
             return
         if not delivery.started:  # no start was reported (cleared before it played)
