@@ -1573,7 +1573,7 @@ async def test_expressive_mode_supplies_and_removes_the_atmee_prompt(fake: FakeA
     agent = Agent(instructions="test", tts=voice, llm=model, expressive=True)
     assert not voice.markup.info.nonverbals
     guide = voice.markup.llm_instructions()
-    assert guide and '<expr type="expression"' in guide
+    assert guide and '<expr type="expression"' in guide and '<expr type="gesture"' in guide
     async with AgentSession(turn_handling={"turn_detection": None}) as session:
         await session.start(agent)
         with patch.object(model, "chat", wraps=model.chat) as chat:
@@ -1595,7 +1595,8 @@ async def test_text_mode_converts_split_markers_only_for_speech(fake: FakeAtmee)
     chunks = (
         "Hello <",
         'expr type="expression" label="am',
-        'used"/> there. Wait <expr type="break" label="1s"/> for ',
+        'used"/> there. <expr type="gesture" label="waves',
+        ' hello"/>Wait <expr type="break" label="1s"/> for ',
         '<expr type="sound" label="laugh"/><expr type="prosody" label="whisper">it</expr>.',
     )
 
@@ -1606,8 +1607,10 @@ async def test_text_mode_converts_split_markers_only_for_speech(fake: FakeAtmee)
     async with AgentSession(turn_handling={"turn_detection": None}) as session:
         await session.start(agent)
         frames = [f async for f in Agent.default.tts_node(agent, text(), ModelSettings())]
-        # Causeur takes [label] directions only: pauses, sounds and spans are dropped
-        assert frames and list(server.texts.values()) == ["Hello [amused] there. Wait for it."]
+        # Causeur takes [label] directions and gesture tags: pauses, sounds and spans go
+        assert frames and list(server.texts.values()) == [
+            "Hello [amused] there. <gesture:waves hello> Wait for it."
+        ]
         captions = TranscriptMarkupStripper()
         captioned = "".join(captions.push(c) for c in chunks) + captions.flush()
         assert " ".join(captioned.split()) == "Hello there. Wait for it."

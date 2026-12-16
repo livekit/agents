@@ -102,7 +102,8 @@ v1 avatar, each reply raises `atmee.AtmeeStatusError` with `code="avatar_has_no_
 Enable [expressive mode](https://docs.livekit.io/agents/models/tts/expressive/) on the
 agent or session to let the LLM steer the voice and face together. LiveKit adds the
 expression instructions, converts the markers before synthesis and keeps them out of
-captions. Use `avatar.gesture()` for gestures.
+captions. The LLM can also ask for one gesture per reply, such as "waves hello", where it
+should happen in the words; `avatar.gesture()` makes one from code.
 
 ```python
 session = AgentSession(

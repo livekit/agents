@@ -83,15 +83,24 @@ _WORD = re.compile(rf"[{_UNSPACED}]|[^\W_{_UNSPACED}]+(?:['’][^\W_{_UNSPACED}]
 _EXPR = re.compile(r"<expr\b(?P<attrs>[^<>]*?)/?\s*>[ \t]*|</expr\s*>")
 _EXPR_ATTR = re.compile(r'([\w-]+)\s*=\s*"([^"]*)"')
 # A self-closing marker the LLM left open, which would hold back the sentence it opens.
-_EXPR_UNCLOSED = re.compile(r'(<expr\b(?=[^>]*type="(?:expression|break|sound)")[^>]*[^/>\s])\s*>')
+_EXPR_UNCLOSED = re.compile(
+    r'(<expr\b(?=[^>]*type="(?:expression|gesture|break|sound)")[^>]*[^/>\s])\s*>'
+)
+# the longest tag value Causeur reads
+_MAX_GESTURE_CHARS = 120
 
 
 def _lower_expr(match: re.Match[str]) -> str:
-    # Causeur voices a [label] direction, and shows an emotion it names on the face.
-    # It has no pauses, sounds or spans: those markers go, the words they wrap stay.
+    # Causeur voices a [label] direction, and shows an emotion it names on the face. A
+    # <gesture:WHAT> tag is performed as the words around it are spoken. It has no
+    # pauses, sounds or spans: those markers go, the words they wrap stay.
     attrs = dict(_EXPR_ATTR.findall(match.group("attrs") or ""))
-    label = attrs.get("label", "").strip()
-    if attrs.get("type") != "expression" or not label or len(label) > _MAX_DIRECTION_CHARS:
+    label = " ".join(attrs.get("label", "").split())
+    kind = attrs.get("type")
+    if kind == "gesture" and label:
+        gesture = label.replace("<", "").replace(">", "")[:_MAX_GESTURE_CHARS].strip()
+        return f"<gesture:{gesture}> " if gesture else ""
+    if kind != "expression" or not label or len(label) > _MAX_DIRECTION_CHARS:
         return ""
     return f"[{label.replace('[', '').replace(']', '')}] "
 
@@ -126,7 +135,8 @@ class TTS(tts.StreamAdapter):
 
     Enable ``expressive=True`` on the agent or session to let the LLM direct the
     voice and a matching :class:`AvatarSession` in sync with the words.
-    Use :meth:`AvatarSession.gesture` for gestures.
+    The LLM can also ask for one gesture per reply; :meth:`AvatarSession.gesture`
+    makes one from code.
 
     One LiveKit stream is one Atmee reply, including all its sentences. The speech
     session lasts for the conversation and is billed for the speech it voices.
@@ -146,7 +156,10 @@ class TTS(tts.StreamAdapter):
                 'Place <expr type="expression" label="EMOTION"/> before each sentence '
                 "to set the tone of your voice and your facial expression. "
                 f"Replace EMOTION with one of {', '.join(EMOTIONS)}. "
-                'For example, <expr type="expression" label="warm"/> Welcome back!'
+                'For example, <expr type="expression" label="warm"/> Welcome back! '
+                'To make a gesture, place <expr type="gesture" label="WHAT"/> where it should '
+                'happen, with WHAT a few words such as "waves hello" or "nods slowly". '
+                "Use at most one gesture per reply."
             )
 
         def normalize(self, text: str) -> str:
