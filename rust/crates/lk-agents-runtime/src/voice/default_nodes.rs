@@ -6,8 +6,8 @@ use lk_agents_abi::errors::ProviderError;
 use lk_agents_abi::types::connect::ApiConnectOptionsError;
 use lk_agents_abi::voice::nodes::{NodeFrame, ProviderCalls};
 use lk_agents_abi::{
-    ApiConnectOptions, AudioFrame, ChatContext, ChatItem, ChatRequest, Clock,
-    HOST_TEARDOWN_TIMEOUT, HostRef, Llm, LlmChunk, SpeechEvent, StreamOutput, Stt,
+    ApiConnectOptions, AudioFrame, ChatContext, ChatItem, ChatMessage, ChatRequest, Clock,
+    HOST_TEARDOWN_TIMEOUT, HostRef, Llm, LlmChunk, Role, SpeechEvent, StreamOutput, Stt,
     SynthesizedAudio, ToolChoice, ToolSpec, Tts, Vad,
 };
 use lk_agents_core::metrics::provider::TtsMetricState;
@@ -120,6 +120,17 @@ impl lk_agents_abi::voice::nodes::SttNodeEvents for NodeOutput<SpeechEvent> {
     }
 }
 
+/// `items`, then each note as a system message, in order. A note is stamped with the last item's
+/// time, so it never sorts before what it follows.
+fn with_notes(mut items: Vec<ChatItem>, notes: Vec<String>) -> Vec<ChatItem> {
+    let created_at = items.last().map_or(std::time::UNIX_EPOCH, ChatItem::created_at);
+    for (index, note) in notes.into_iter().enumerate() {
+        let id = format!("request_note_{index}");
+        items.push(ChatMessage::text(id, Role::System, note, created_at).into());
+    }
+    items
+}
+
 fn node_calls(calls: Option<Arc<dyn ProviderCalls>>) -> Option<Arc<NodeCalls>> {
     calls.and_then(|calls| (calls as Arc<dyn Any + Send + Sync>).downcast::<NodeCalls>().ok())
 }
@@ -161,16 +172,23 @@ impl lk_agents_abi::voice::nodes::DefaultNodes for DefaultNodes {
         tool_choice: Option<ToolChoice>,
         conn_options: Option<ApiConnectOptions>,
         calls: Option<Arc<dyn ProviderCalls>>,
+        reasoning_effort: Option<String>,
+        notes: Option<Vec<String>>,
         cx: telemetry::Cx,
     ) -> Result<NodeOutput<LlmChunk>, ApiConnectOptionsError> {
         let conn_options = policy(conn_options, None)?;
+        let notes = notes.unwrap_or_default();
+        // The notes are this request's items only: the host's context does not hold them, so a
+        // host LLM rebuilds its context from the items.
+        let chat_ctx_host = notes.is_empty().then_some(chat_ctx_host);
         let req = ChatRequest {
-            chat_ctx: ChatContext { items: chat_ctx },
-            chat_ctx_host: Some(chat_ctx_host),
+            chat_ctx: ChatContext { items: with_notes(chat_ctx, notes) },
+            chat_ctx_host,
             tools,
             tools_host,
             tool_choice,
             conn_options,
+            reasoning_effort,
             ..ChatRequest::default()
         };
         let calls = node_calls(calls);

@@ -205,9 +205,7 @@ impl VoiceDriver {
                             format!("{PRESENT_PROGRESS_TOGETHER}{}", json!(updates))
                         }
                     };
-                    if let Some(speech) =
-                        self.reply_with_instructions(now, instructions, None, outside)
-                    {
+                    if let Some(speech) = self.present_delegation(now, instructions, outside) {
                         self.session.experts.announcing(speech, updates);
                     }
                 }
@@ -220,7 +218,7 @@ impl VoiceDriver {
                         [q] if q.verbatim => self.say_tool_text(now, q.question.clone(), outside),
                         [q] => {
                             let instructions = format!("{ASK_IN_OWN_WORDS}{}", q.question);
-                            self.reply_with_instructions(now, instructions, None, outside)
+                            self.present_delegation(now, instructions, outside)
                         }
                         _ => {
                             let asked: Vec<_> = questions
@@ -244,7 +242,7 @@ impl VoiceDriver {
                                 "{ASK_TOGETHER}{IDS_ARE_NOT_SPOKEN}{JSON_IS_DATA}{}",
                                 json!(asked)
                             );
-                            self.reply_with_instructions(now, instructions, None, outside)
+                            self.present_delegation(now, instructions, outside)
                         }
                     };
                     let requests: Vec<_> = questions
@@ -305,7 +303,7 @@ impl VoiceDriver {
             [result] => format!("{PRESENT_OUTCOME}{result}"),
             _ => format!("{PRESENT_OUTCOMES_TOGETHER}{}", json!(results)),
         };
-        self.reply_with_instructions(now, instructions, None, VoiceRunParticipation::Outside);
+        self.present_delegation(now, instructions, VoiceRunParticipation::Outside);
     }
 
     /// The outcome replaces the originating call's pending output and ends that call.

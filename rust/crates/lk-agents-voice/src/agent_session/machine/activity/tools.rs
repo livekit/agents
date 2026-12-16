@@ -682,6 +682,27 @@ impl VoiceDriver {
         chat_ctx: Option<lk_agents_abi::ChatContext>,
         voice_run: VoiceRunParticipation,
     ) -> Option<SpeechId> {
+        self.instructed_reply(now, text, chat_ctx, voice_run, false)
+    }
+
+    /// [`Self::reply_with_instructions`] presenting a delegation's progress, question or outcome.
+    pub(crate) fn present_delegation(
+        &mut self,
+        now: Ts,
+        text: String,
+        voice_run: VoiceRunParticipation,
+    ) -> Option<SpeechId> {
+        self.instructed_reply(now, text, None, voice_run, true)
+    }
+
+    fn instructed_reply(
+        &mut self,
+        now: Ts,
+        text: String,
+        chat_ctx: Option<lk_agents_abi::ChatContext>,
+        voice_run: VoiceRunParticipation,
+        presents_delegation: bool,
+    ) -> Option<SpeechId> {
         if self.activity.realtime().is_some() {
             let tool_choice = Some(lk_agents_abi::ToolChoice::Forbidden);
             let role = match voice_run {
@@ -697,6 +718,7 @@ impl VoiceDriver {
                 turn_instructions: Some(text),
                 tool_choice: Some(lk_agents_abi::ToolChoice::Forbidden),
                 chat_ctx,
+                presents_delegation,
                 ..SpeechSpec::new(
                     SpeechKind::GenerateReply,
                     ReplySource::Llm,

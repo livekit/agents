@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from inspect import get_annotations
 from typing import TYPE_CHECKING, TypeAlias
 
 from livekit.agents.voice.io import SpeechHandle
@@ -128,6 +129,20 @@ class UpdateAgentArgs:
     transcription_node: AgentNodes | None = None
 
 
+@dataclass(frozen=True, kw_only=True, slots=True)
+class ReasoningOptions:
+    """The reasoning effort of the session's model requests, chosen per request before any
+    `llm_node` runs and handed to it as `ModelSettings.reasoning_effort`.
+    """
+
+    default: str | None = None
+    """The effort of a request not covered below; `None` keeps the model's own."""
+    after_delegation: str | None = None
+    """The effort of a request whose last history item is the output of a delegation tool (a
+    `RemoteAgent`'s or an agent's `as_tool()`); `None` uses `default`.
+    """
+
+
 @dataclass(kw_only=True, slots=True)
 class VoiceSessionArgs:
     """What `_core.VoiceSession` is assembled from: the session's legs, hooks, nodes and options as
@@ -144,6 +159,8 @@ class VoiceSessionArgs:
     """The bound conversation view; execution resources never enter its snapshot."""
     delegation: DelegationOptions | None = None
     """Conversation-wide policy, independent of the current agent's model and tools."""
+    reasoning: ReasoningOptions | None = None
+    """The reasoning effort of each model request."""
     stt: STT | None = None
     vad: VAD | None = None
     llm: LLM | None = None
@@ -221,3 +238,7 @@ FillerSource: TypeAlias = str | Callable[[int], SpeechHandle | str | None] | Non
 
 
 VoiceTaskValue: TypeAlias = object | str
+
+
+ReasoningOptions.__annotations__ = get_annotations(ReasoningOptions, eval_str=True)
+ReasoningOptions.__module__ = "livekit.agents"

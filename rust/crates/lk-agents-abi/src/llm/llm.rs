@@ -79,6 +79,9 @@ pub struct ChatRequest {
     pub extra: Option<Extra>,
     /// LiveKit Inference's per-call priority class (`X-LiveKit-Inference-Priority`); `None` otherwise.
     pub inference_class: Option<String>,
+    /// This request's reasoning effort, over the model's own `extra_kwargs`; `None` keeps the
+    /// model's. Sent by models with a `reasoning_effort` parameter (`inference.LLM`).
+    pub reasoning_effort: Option<String>,
 }
 
 impl ToolChoice {
@@ -160,6 +163,9 @@ pub trait ChatRequestView: Send + Sync + Sized + 'static {
     fn extra(&self) -> Option<Extra>;
     #[host(getter)]
     fn inference_class(&self) -> Option<String>;
+    /// This request's reasoning effort; `None` keeps the model's.
+    #[host(getter)]
+    fn reasoning_effort(&self) -> Option<String>;
 }
 
 impl ChatRequestView for ChatRequest {
@@ -209,6 +215,10 @@ impl ChatRequestView for ChatRequest {
 
     fn inference_class(&self) -> Option<String> {
         self.inference_class.clone()
+    }
+
+    fn reasoning_effort(&self) -> Option<String> {
+        self.reasoning_effort.clone()
     }
 }
 

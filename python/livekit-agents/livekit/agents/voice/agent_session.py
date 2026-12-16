@@ -33,7 +33,7 @@ from .._generated.session_wire import (
     SessionErrorWire,
 )
 from .._generated.vad import VAD
-from .._generated.voice_session import UpdateAgentArgs
+from .._generated.voice_session import ReasoningOptions, UpdateAgentArgs
 from ..llm import (
     ChatContext,
     ChatItem,
@@ -103,6 +103,7 @@ _delivered: contextvars.ContextVar[tuple[VoiceSession[Any], _SessionState]] = (
 class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[Context_T]):
     _context: Context_T
     _delegation: DelegationOptions | None
+    _reasoning: ReasoningOptions | None
     _thread: Thread | None
     _execution_id: str
     _conn_options: SessionConnectOptions
@@ -143,6 +144,7 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         context: Context_T | BoundContext[Context_T] | None = None,
         thread: Thread | None = None,
         delegation: DelegationOptions | None = None,
+        reasoning: ReasoningOptions | None = None,
         video_sampler: NotGivenOr[VoiceActivityVideoSampler | None] = NOT_GIVEN,
         conn_options: NotGivenOr[SessionConnectOptions] = NOT_GIVEN,
         stt_context_options: NotGivenOr[STTContextOptions | None] = NOT_GIVEN,
@@ -164,6 +166,9 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
                 ``StorageError``.
             delegation: Conversation-wide delegation policy. Configure a separate routing
                 model to recognize responses to remote questions before forwarding them.
+            reasoning: The reasoning effort of each model request: ``after_delegation`` on a
+                request whose last history item is a delegation tool's output, ``default``
+                otherwise. ``llm_node`` receives it as ``model_settings.reasoning_effort``.
             video_sampler: How often camera frames reach the model; ``None`` sends every frame.
             conn_options: Each leg's connection policy.
             stt_context_options: The keyterms and context the STT is biased toward.
@@ -174,6 +179,7 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         """
         super().__init__()
         self._delegation = delegation
+        self._reasoning = reasoning
         self._adapter = SessionAdapter(self)
         initialize(
             self,

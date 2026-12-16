@@ -17,6 +17,7 @@ from .usage import (
     TokenUsage as TokenUsage,
     Usage as Usage,
 )
+from .voice_session import ReasoningOptions as ReasoningOptions
 from .worker_options import (
     ListenerAddress as ListenerAddress,
     Listeners as Listeners,
@@ -33,6 +34,7 @@ __all__: list[str] = [
     "InterruptionUsage",
     "ModelUsage",
     "Usage",
+    "ReasoningOptions",
     "JobExecutorType",
     "Listeners",
     "ListenerAddress",

@@ -546,6 +546,9 @@ class ChatRequest:
     def extra(self) -> dict[str, object] | None: ...
     @property
     def inference_class(self) -> str | None: ...
+    @property
+    def reasoning_effort(self) -> str | None:
+        """This request's reasoning effort; `None` keeps the model's."""
 
 def check_tool_names(names: Sequence[str]) -> None:
     """`names`, one per tool (the same tool listed twice is one tool): refuses the first name

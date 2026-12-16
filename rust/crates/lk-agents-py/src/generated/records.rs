@@ -1640,6 +1640,34 @@ pub mod agent_authoring {
                     .map(::lk_agents_abi::Maybe::Given)
                 }
             })?,
+            reasoning_effort: crate::py_values::attr_with(
+                obj,
+                "ModelSettings",
+                "reasoning_effort",
+                |v| {
+                    if v.is_none() {
+                        Ok(None)
+                    } else {
+                        (v.extract::<::std::string::String>()).map(Some)
+                    }
+                },
+            )?,
+            notes: crate::py_values::attr_with(obj, "ModelSettings", "notes", |v| {
+                if v.is_instance_of::<::pyo3::types::PyList>()
+                    || v.is_instance_of::<::pyo3::types::PyTuple>()
+                {
+                    v.try_iter()?
+                        .map(|item| {
+                            let item = &item?;
+                            item.extract::<::std::string::String>()
+                        })
+                        .collect::<PyResult<Vec<_>>>()
+                } else {
+                    Err(::pyo3::exceptions::PyTypeError::new_err(
+                        "ModelSettings.notes: expected a list or tuple",
+                    ))
+                }
+            })?,
         })
     }
 
@@ -29205,6 +29233,44 @@ pub mod voice_session {
     }
 
     // Declared in rust/crates/lk-agents-abi/src/voice/session.rs.
+    static REASONING_OPTIONS: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn reasoning_options_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::voice::session::ReasoningOptions> {
+        let py = obj.py();
+        if !obj.is_instance(REASONING_OPTIONS.import(
+            py,
+            "livekit.agents._generated.voice_session",
+            "ReasoningOptions",
+        )?)? {
+            return Err(super::not_a(obj, "ReasoningOptions"));
+        }
+        Ok(::lk_agents_abi::voice::session::ReasoningOptions {
+            default: crate::py_values::attr_with(obj, "ReasoningOptions", "default", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (v.extract::<::std::string::String>()).map(Some)
+                }
+            })?,
+            after_delegation: crate::py_values::attr_with(
+                obj,
+                "ReasoningOptions",
+                "after_delegation",
+                |v| {
+                    if v.is_none() {
+                        Ok(None)
+                    } else {
+                        (v.extract::<::std::string::String>()).map(Some)
+                    }
+                },
+            )?,
+        })
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/voice/session.rs.
     static VOICE_SESSION_ARGS: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
         ::pyo3::sync::PyOnceLock::new();
 
@@ -29311,6 +29377,14 @@ pub mod voice_session {
                     Ok(None)
                 } else {
                     (crate::generated::records::delegation::delegation_options_from_py(v)).map(Some)
+                }
+            })?,
+            reasoning: crate::py_values::attr_with(obj, "VoiceSessionArgs", "reasoning", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (crate::generated::records::voice_session::reasoning_options_from_py(v))
+                        .map(Some)
                 }
             })?,
             stt: crate::py_values::attr_with(obj, "VoiceSessionArgs", "stt", |v| {

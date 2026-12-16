@@ -99,9 +99,16 @@ async fn chat_request(
         let rendered = dynamic.render(&ctx.turn_cx(shared), handle.object()).await;
         lk_agents_voice::generation::append_instructions(&mut chat_ctx, rendered)?;
     }
+    let toolset = ctx.plan.toolset.as_ref().unwrap_or(&ctx.resources.toolset);
+    let reasoning_effort = lk_agents_voice::generation::reasoning_effort(
+        &shared.reasoning,
+        &ctx.plan.request,
+        toolset,
+    );
     Ok(ChatRequest {
         chat_ctx,
         tool_choice: ctx.plan.tool_choice.clone(),
+        reasoning_effort,
         tools_host: ctx
             .plan
             .toolset

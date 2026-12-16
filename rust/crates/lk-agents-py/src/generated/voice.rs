@@ -1528,8 +1528,10 @@ type DefaultNodesImpl =
 /// A completion of `chat_ctx` (its items, and the host's `llm.ChatContext` a host LLM is
 /// handed) offering `tools` (their specs, and the host's `list[Tool]`). `conn_options`: the
 /// session's, else the defaults. `calls`: the running agent node's, when it runs this one.
+/// `reasoning_effort`: this request's, over the model's own. `notes`: system messages sent
+/// after `chat_ctx`'s items, in order, for this request only (`ModelSettings.notes`).
 #[pyfunction]
-#[pyo3(signature = (llm, chat_ctx, chat_ctx_host, *, tools, tools_host = None, tool_choice = None, conn_options = None, calls = None))]
+#[pyo3(signature = (llm, chat_ctx, chat_ctx_host, *, tools, tools_host = None, tool_choice = None, conn_options = None, calls = None, reasoning_effort = None, notes = None))]
 pub fn llm_node(
     py: Python<'_>,
     llm: Bound<'_, PyAny>,
@@ -1540,6 +1542,8 @@ pub fn llm_node(
     tool_choice: Option<Bound<'_, PyAny>>,
     conn_options: Option<Bound<'_, PyAny>>,
     calls: Option<Bound<'_, PyAny>>,
+    reasoning_effort: ::std::option::Option<::std::string::String>,
+    notes: ::std::option::Option<::std::vec::Vec<::std::string::String>>,
 ) -> PyResult<super::voice::LlmNodeChunks> {
     crate::py_calls::check_pid()?;
     let env = crate::process::env();
@@ -1602,6 +1606,8 @@ pub fn llm_node(
                 tool_choice,
                 conn_options,
                 calls,
+                reasoning_effort,
+                notes,
                 cx,
             )
         })

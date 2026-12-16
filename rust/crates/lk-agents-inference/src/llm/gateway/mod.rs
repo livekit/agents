@@ -227,6 +227,7 @@ impl lk_agents_abi::llm::inference::InferenceLlm for GatewayLlm {
             tool_choice,
             response_format: response_format.map(|f| f.param).filter(|f| !f.is_null()),
             inference_class,
+            reasoning_effort: None,
         };
         let specs = tools.map(|t| t.specs).unwrap_or_default();
         let policy = Policy::from_options(&conn_options);
@@ -299,6 +300,7 @@ impl Llm for GatewayLlm {
                 tool_choice: req.tool_choice.clone(),
                 response_format: None,
                 inference_class: req.inference_class.clone(),
+                reasoning_effort: req.reasoning_effort.clone(),
             };
             Ok(Box::new(GatewayLlm::chat(self, &cx, &req.chat_ctx, &req.tools, args, policy)?)
                 as LlmStream)

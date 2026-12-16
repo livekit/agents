@@ -59,6 +59,8 @@ pub(crate) struct SpeechSpec {
     pub(crate) end_of_turn: Option<EndOfTurnInfo>,
     /// The id a host's `say()` / `generate_reply()` answered with: the speech is created under it.
     pub(crate) host_speech: Option<SpeechId>,
+    /// The reply presents a delegation's progress, question or outcome.
+    pub(crate) presents_delegation: bool,
 }
 
 impl SpeechSpec {
@@ -81,6 +83,7 @@ impl SpeechSpec {
             host_asked: false,
             end_of_turn: None,
             host_speech: None,
+            presents_delegation: false,
         }
     }
 }
@@ -434,6 +437,7 @@ impl VoiceDriver {
             on_enter: spec.on_enter,
             running_tool_calls: self.activity.tools.running_tool_calls(),
             expressive,
+            presents_delegation: spec.presents_delegation,
         };
 
         // A reply created while a speech is being cut waits for that speech's item. One created
@@ -476,6 +480,8 @@ impl VoiceDriver {
                 tools: plan.tools.clone(),
                 instructions_hash: crate::generation::stable_hash(&instructions),
                 expressive: None,
+                answered_by: None,
+                presents_delegation: spec.presents_delegation,
             },
         };
 

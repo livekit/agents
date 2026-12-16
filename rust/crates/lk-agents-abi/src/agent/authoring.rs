@@ -30,6 +30,16 @@ pub struct AgentRetries {
 #[derive(Clone)]
 pub struct ModelSettings {
     pub tool_choice: Maybe<ToolChoice>,
+    /// This request's reasoning effort (`"low"`, `"medium"`, ...), sent in place of the model's
+    /// own for this request only; `None` keeps the model's. A voice session sets it from its
+    /// `reasoning` option; an `llm_node` may change it.
+    #[host(default = None)]
+    pub reasoning_effort: Option<String>,
+    /// Text for this request only: the default `llm_node` sends each as a system message after
+    /// the request's items, in the order added. Notes are never saved to the history and are not
+    /// items of the chat context another `llm_node` receives.
+    #[host(default_factory = "list")]
+    pub notes: Vec<String>,
 }
 
 /// `Agent.tool()`'s options; an option left out keeps its default.
