@@ -1,0 +1,57 @@
+docs/internals/telemetry-reference.md
+  s_2507d6264f5058::t_2345cff1d653c2 172,343-345
+docs/internals/telemetry.md
+  s_2507d6264f5058::t_dcfbd25edb277d 304-306,335
+docs/telemetry.md
+  s_2507d6264f5058::t_46984ad7e1ffaf 52-60,337
+python/livekit-agents/livekit/agents/_generated/_core_telemetry.pyi
+  s_2507d6264f5058::t_5e221bd0590efb 33-36
+python/livekit-agents/livekit/agents/_generated/semconv.py
+  s_2507d6264f5058::t_1f88350d613882 165
+python/livekit-agents/livekit/agents/ipc/child.py
+  s_2507d6264f5058::t_a45d6b69ac0b84 137-144,149
+python/livekit-agents/livekit/agents/telemetry.py
+  s_2507d6264f5058::t_dbc67d15022d5e 17-18,131-134
+rust/crates/lk-agents-abi/src/telemetry/host.rs
+  s_2507d6264f5058::t_ac1103b6b1131b 29-33
+rust/crates/lk-agents-abi/src/telemetry/mod.rs
+  s_2507d6264f5058::t_d2cd1dc75648ac 164-166,171-176,185-191,200,291-296
+rust/crates/lk-agents-abi/src/telemetry/spans/common.rs
+  s_2507d6264f5058::t_1682dff558405f 42-45,53-54,62-80,237
+rust/crates/lk-agents-net/src/export/host.rs
+  s_2507d6264f5058::t_61734f635e74cc 52-61,166-171
+rust/crates/lk-agents-net/src/export/otlp/config.rs
+  s_2507d6264f5058::t_88b65d193fc998 43-44
+rust/crates/lk-agents-net/src/export/otlp/encode.rs
+  s_2507d6264f5058::t_5ce86d39295eba 24,27-31,33-34,58-62
+rust/crates/lk-agents-net/src/export/otlp/otlp_tests.rs
+  s_2507d6264f5058::t_c15dc8b28cc738 150,571-641
+rust/crates/lk-agents-net/src/export/session_report/session_report_tests.rs
+  s_2507d6264f5058::t_dab51c69457511 319
+rust/crates/lk-agents-py/src/generated/telemetry.rs
+  s_2507d6264f5058::t_ef0780159815be 66-79
+rust/crates/lk-agents-worker/src/ipc/telemetry.rs
+  s_2507d6264f5058::t_c8444b3db20896 96,104,116,140,210-239
+rust/otel/registry/attributes.yaml
+  s_2507d6264f5058::t_9e7811cd335de7 185
+rust/otel/schema.json
+  s_2507d6264f5058::t_e624a557d5d1da 6442-6446
+tests/host/test_job_regressions.py
+  s_2507d6264f5058::t_6a18b1f9abda32 36,41,44-51,55,57-62,81,84,87-110
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "320b2ea9b5c1c4324b2b0e98bfea12bb6e7af548",
+  "prompts": {},
+  "sessions": {
+    "s_2507d6264f5058": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "4d77290a-8f1a-42f5-b5a4-febc063aef6c",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
