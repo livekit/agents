@@ -515,6 +515,8 @@ class FallbackChunkedStream(ChunkedStream):
                             _record_fallback_served(
                                 tts, i, self._tts_request_span, self._caller_span
                             )
+                            # it still failed: check it, as for any failure
+                            self._tts._try_recovery(tts)
                             return
                     finally:
                         tts_status.serving -= 1
@@ -742,6 +744,8 @@ class FallbackSynthesizeStream(SynthesizeStream):
                             _record_fallback_served(
                                 tts, i, self._tts_request_span, self._caller_span
                             )
+                            # it still failed: check it, as for any failure
+                            pending_recovery.append(tts)
                             return
                     finally:
                         tts_status.serving -= 1

@@ -2559,3 +2559,51 @@ async def test_stale_recovery_check_result_is_ignored_and_a_request_starts_a_fre
     finally:
         hold.set()
         await adapter.aclose()
+
+
+@_streamed
+async def test_partial_audio_failure_starts_a_recovery_check(streamed: bool) -> None:
+    primary = _ScriptedTTS("primary", ["partial", "ok"])
+    fallback = _ScriptedTTS("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0)
+    try:
+        # the caller already heard the primary, so the request ends with its partial audio;
+        # the primary is unavailable, and its check starts at once
+        assert await _speak(adapter, streamed, primary, fallback) == "primary"
+        status = adapter._status[0]
+        assert status.recovering_task is not None
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 2
+        assert status.available
+    finally:
+        await adapter.aclose()
+
+
+@_streamed
+async def test_partial_audio_failure_check_respects_backoff(streamed: bool) -> None:
+    down = APIConnectionError("down")
+    # a single instance: once it is unavailable, every request still tries it
+    primary = _ScriptedTTS("primary", [down, down, "partial", "partial", "ok"])
+    adapter = FallbackAdapter([primary], max_retry_per_tts=0, recovery_delay=1.0)
+    adapter._random = lambda: 1.0
+    status = adapter._status[0]
+    try:
+        with pytest.raises(APIConnectionError):
+            await _speak(adapter, streamed, primary)
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 2  # the request and its failed check
+        assert status.failed_checks == 1
+
+        # inside the 1 s window: a partial-audio failure starts no check
+        assert await _speak(adapter, streamed, primary) == "primary"
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 3
+
+        # after it: the partial-audio failure starts one, which succeeds
+        await asyncio.sleep(1.1)
+        assert await _speak(adapter, streamed, primary) == "primary"
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 5
+        assert status.available
+    finally:
+        await adapter.aclose()
