@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import time
 from collections import deque
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -1916,3 +1917,69 @@ async def test_probe_mark_follows_sync_re_emits_not_listener_tasks() -> None:
     await asyncio.gather(*tasks)
     assert seen == {"source": [True], "wrapper": [True], "task": [False]}
     assert not _event_from_probe()
+
+
+class _FakePolly:
+    """A Polly client double: the first request fails (the outage); after that SSML requests
+    must be valid SSML with a <speak> root, as the real service requires."""
+
+    def __init__(self) -> None:
+        self.texts: list[tuple[str, str]] = []
+        self._audio = (Path(__file__).parent / "long.mp3").read_bytes()[:32_000]
+
+    def create_client(self, service: str, **_: Any) -> Any:
+        assert service == "polly"
+        return self
+
+    async def __aenter__(self) -> _FakePolly:
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        pass
+
+    async def synthesize_speech(self, **kwargs: Any) -> dict[str, Any]:
+        import xml.etree.ElementTree as ET
+
+        text, text_type = kwargs["Text"], kwargs["TextType"]
+        self.texts.append((text_type, text))
+        if len(self.texts) == 1:
+            raise RuntimeError("service unavailable")
+        if text_type == "ssml" and ET.fromstring(text).tag != "speak":
+            raise RuntimeError("InvalidSsmlException")
+
+        audio = self._audio
+
+        class _Body:
+            async def __aenter__(self) -> _Body:
+                return self
+
+            async def __aexit__(self, *_: Any) -> None:
+                pass
+
+            async def iter_chunks(self) -> Any:
+                yield audio
+
+        return {"AudioStream": _Body(), "ResponseMetadata": {"RequestId": "fake"}}
+
+
+@_streamed
+@pytest.mark.real_time  # the plugin's MP3 audio is decoded on an executor thread
+async def test_recovery_probe_uses_ssml_for_aws_polly_in_ssml_mode(streamed: bool) -> None:
+    from livekit.plugins import aws
+
+    polly = _FakePolly()
+    primary = aws.TTS(text_type="ssml", sample_rate=24000)
+    primary._session = polly  # type: ignore[assignment]
+    fallback = _ScriptedTTS("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0)
+    try:
+        async with _request(adapter, streamed) as stream:
+            frames = [ev.frame async for ev in stream]
+        assert _served_by(frames, fallback) == "fallback"
+        await _wait_for_recovery(adapter)
+
+        # the probe is valid SSML, so Polly accepts it and the instance recovers
+        assert polly.texts[1] == ("ssml", "<speak>Hello world, this is a recovery test.</speak>")
+        assert adapter._status[0].available
+    finally:
+        await adapter.aclose()

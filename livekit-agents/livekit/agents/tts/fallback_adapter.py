@@ -38,10 +38,6 @@ DEFAULT_FALLBACK_API_CONNECT_OPTIONS = APIConnectOptions(
 )
 
 
-# what a recovery probe synthesizes: short, so checking an instance costs little
-_RECOVERY_TEXT = "Hello world, this is a recovery test."
-
-
 @dataclass
 class _TTSStatus:
     available: bool
@@ -73,11 +69,11 @@ class FallbackAdapter(
     Recovery checks send extra requests. When a request finds an instance unavailable (it
     fails, or it is skipped because it failed before), the adapter checks in the background
     whether that instance has recovered by synthesizing a short fixed phrase on it
-    ("Hello world, this is a recovery test.") and discarding the audio. At most one check per
-    instance runs at a time for ``synthesize()`` and one for ``stream()``; a ``synthesize()``
-    check may be retried up to ``max_retry_per_tts`` times. Providers may bill these requests.
-    With ``sticky=True``, the instances a request does not reach are checked too, if they are
-    unavailable.
+    ("Hello world, this is a recovery test.", in SSML for an instance that only accepts SSML)
+    and discarding the audio. At most one check per instance runs at a time for
+    ``synthesize()`` and one for ``stream()``; a ``synthesize()`` check may be retried up to
+    ``max_retry_per_tts`` times. Providers may bill these requests. With ``sticky=True``, the
+    instances a request does not reach are checked too, if they are unavailable.
     """
 
     def __init__(
@@ -310,7 +306,7 @@ class FallbackChunkedStream(ChunkedStream):
     ) -> AsyncGenerator[SynthesizedAudio, None]:
         try:
             async with tts.synthesize(
-                _RECOVERY_TEXT if recovering else self._input_text,
+                tts._recovery_text() if recovering else self._input_text,
                 conn_options=dataclasses.replace(
                     self._conn_options,
                     max_retry=self._fallback_adapter._max_retry_per_tts,
@@ -719,7 +715,7 @@ class FallbackSynthesizeStream(SynthesizeStream):
                 _in_recovery_probe.set(True)
                 try:
                     input_ch = aio.Chan[str | SynthesizeStream._FlushSentinel]()
-                    input_ch.send_nowait(_RECOVERY_TEXT)
+                    input_ch.send_nowait(tts._recovery_text())
                     input_ch.close()
 
                     async for _ in self._try_synthesize(

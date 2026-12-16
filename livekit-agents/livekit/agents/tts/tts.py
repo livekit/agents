@@ -200,6 +200,14 @@ class TTS(
             _probe_dispatch.from_probe = outer_from_probe
             _in_recovery_probe.reset(probe_token)
 
+    def _recovery_text(self) -> str:
+        """The text a FallbackAdapter synthesizes to check whether this TTS has recovered.
+
+        A short fixed phrase. A TTS that only accepts input in a specific format (such as
+        SSML) overrides this to return the phrase in that format.
+        """
+        return "Hello world, this is a recovery test."
+
     @property
     def markup(self) -> Markup:
         """Access TTS markup capabilities (instructions for LLM, text stripping)."""
