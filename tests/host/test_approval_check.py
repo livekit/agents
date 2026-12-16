@@ -269,3 +269,118 @@ async def test_a_checked_approval_crosses_an_a2a_door_with_a_bound_session(
     assert "booking='B7', day='friday'" in task["status"]["message"]["parts"][0]["text"]
     assert answered["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
     assert moved == [MOVE]
+
+
+POLICY = "A booking can be moved only when its status is open. Moved bookings keep their price."
+
+
+def policy_verdict(policy_ok: bool, reason: str = "") -> str:
+    return json.dumps(
+        {
+            "agreed": True,
+            "values_match": True,
+            "mismatch": "",
+            "policy_ok": policy_ok,
+            "policy_reason": reason,
+        }
+    )
+
+
+def looked_up_then_moved(
+    judge: FakeLLM, moved: list[dict[str, Any]], policy: str | None
+) -> Agent[Any, Any]:
+    """Looks the booking up, then asks to move it, then repeats the call after the answer."""
+
+    async def look_up(ctx: RunContext, booking: str) -> str:
+        return f"booking {booking}: status closed, day monday"
+
+    async def move(ctx: RunContext, raw_arguments: dict[str, Any]) -> str:
+        moved.append(raw_arguments)
+        return "moved"
+
+    model = FakeLLM(
+        [
+            tool_call("look_up", booking="B7"),
+            tool_call("move_booking", **MOVE),
+            tool_call("move_booking", **MOVE),
+            "Done.",
+        ]
+    )
+    tools = [
+        function_tool(look_up, name="look_up", description="Look a booking up."),
+        function_tool(
+            move,
+            raw_schema=MOVE_SCHEMA,
+            needs_approval=ApprovalCheck(llm=judge, timeout=1.0, policy=policy),
+        ),
+    ]
+    return Agent(instructions="Help.", llm=model, tools=tools)
+
+
+async def test_a_change_the_policy_does_not_allow_is_not_run_with_the_rule() -> None:
+    moved: list[dict[str, Any]] = []
+    judge = FakeLLM([policy_verdict(False, "Only an open booking can be moved.")])
+    agent = looked_up_then_moved(judge, moved, POLICY)
+
+    _, answered = await converse(agent, "move B7 to friday", "yes")
+
+    assert moved == []
+    held = outputs(answered)[-1]
+    assert "not run" in held and "because of the policy" in held
+    assert "Only an open booking can be moved." in held
+    calls = [i for i in answered.new_messages() if i.type == "function_call"]
+    assert calls[-1].extra["lk.approval_check"] == "policy_not_met"
+
+
+async def test_the_policy_check_reads_the_policy_and_the_records_looked_up() -> None:
+    moved: list[dict[str, Any]] = []
+    judge = FakeLLM([policy_verdict(True)])
+    agent = looked_up_then_moved(judge, moved, POLICY)
+
+    _, answered = await converse(agent, "move B7 to friday", "yes")
+
+    assert moved == [MOVE] and outputs(answered)[-1] == "moved"
+    [request] = judge.requests
+    system = request.items[0].text_content or ""
+    prompt = request.items[-1].text_content or ""
+    assert "policy_ok" in system and "policy_reason" in system
+    assert POLICY in prompt
+    assert "look_up: booking B7: status closed, day monday" in prompt
+    assert "waiting for the person's answer" not in prompt
+
+
+async def test_an_answer_without_the_policy_fields_is_unreadable_with_a_policy() -> None:
+    moved: list[dict[str, Any]] = []
+    judge = FakeLLM([verdict(True, True)])
+    agent = looked_up_then_moved(judge, moved, POLICY)
+
+    _, answered = await converse(agent, "move B7 to friday", "yes")
+
+    assert moved == [] and "could not be checked" in outputs(answered)[-1]
+
+
+async def test_without_a_policy_the_check_reads_no_policy_or_records() -> None:
+    moved: list[dict[str, Any]] = []
+    judge = FakeLLM([verdict(True, True)])
+    agent = looked_up_then_moved(judge, moved, None)
+
+    _, answered = await converse(agent, "move B7 to friday", "yes")
+
+    assert moved == [MOVE]
+    [request] = judge.requests
+    assert "policy" not in (request.items[0].text_content or "")
+    prompt = request.items[-1].text_content or ""
+    assert "status closed" not in prompt and "The policy" not in prompt
+
+
+def test_the_records_read_by_the_policy_check_are_most_recent_first_within_the_budget() -> None:
+    from livekit.agents.llm import FunctionCall, FunctionCallOutput
+    from livekit.agents.voice.approval_check import _tool_results
+
+    history: list[Any] = []
+    for n, text in enumerate(["a" * 50, "b" * 50, "c" * 50]):
+        history.append(FunctionCall(call_id=f"c{n}", name=f"read{n}", arguments="{}"))
+        history.append(FunctionCallOutput(call_id=f"c{n}", output=text, is_error=False))
+
+    assert _tool_results(history, 80) == [("read2", "c" * 50), ("read1", "b" * 30)]
+    assert _tool_results(history, 0) == []

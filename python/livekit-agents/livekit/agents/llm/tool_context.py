@@ -152,6 +152,16 @@ APPROVAL_CHECK_INSTRUCTIONS = (
 )
 """The default ``ApprovalCheck.instructions``."""
 
+APPROVAL_POLICY_INSTRUCTIONS = (
+    "You also get a policy and the results of the records looked up earlier, most recent "
+    "first. Add two fields to the JSON object: "
+    '"policy_ok": true or false, "policy_reason": "...". '
+    "policy_ok: true only when the policy allows this change for this person now, given the "
+    "records looked up; when it does not, policy_reason names the rule in one sentence, "
+    "otherwise it is an empty string."
+)
+"""Added to the checking model's instructions when ``ApprovalCheck.policy`` is set."""
+
 
 @dataclass(frozen=True)
 class ApprovalCheck:
@@ -164,6 +174,10 @@ class ApprovalCheck:
     not run, its answer is spent, and the model is told why: the person did not agree, which
     value differs, or that the answer could not be checked (an error, a timeout, or an answer
     that is not the JSON asked for).
+
+    With ``policy`` set, the model also reads the policy and the results of the run's earlier
+    tool calls, and the body runs only when it also finds that the policy allows the change; a
+    change the policy does not allow does not run, and the model is told the rule.
     """
 
     llm: LLM
@@ -177,12 +191,21 @@ class ApprovalCheck:
     """The checking model's instructions; its answer must be the JSON object they ask for."""
     turns: int = 8
     """How many of the conversation's last messages the check reads."""
+    policy: str | None = None
+    """The policy the change must follow; ``None`` checks the answer alone."""
+    tool_results_chars: int = 6000
+    """With ``policy``, how many characters of earlier tool results the check reads, most
+    recent first."""
 
     def __post_init__(self) -> None:
         if not self.timeout > 0:
             raise ValueError(f"timeout must be positive, got {self.timeout!r}")
         if self.turns < 0:
             raise ValueError(f"turns must be non-negative, got {self.turns!r}")
+        if self.tool_results_chars < 0:
+            raise ValueError(
+                f"tool_results_chars must be non-negative, got {self.tool_results_chars!r}"
+            )
 
 
 def _approval(

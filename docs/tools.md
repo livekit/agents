@@ -467,6 +467,20 @@ records the result in `FunctionCall.extra` as `lk.approval_check`: `agreed`, `no
 `instructions=` replaces the checking model's instructions and `turns=` sets how many of the
 conversation's last messages it reads. Without a check, the gate is unchanged.
 
+`ApprovalCheck(policy=...)` also checks the change against a policy at the moment it is about
+to run. The checking model then reads the policy text and the outputs of the run's earlier tool
+calls, most recent first, up to `tool_results_chars` characters (6000 by default; read-backs
+waiting for an answer and tool errors are left out), and adds
+`{"policy_ok": bool, "policy_reason": str}` to its answer. The body runs only when `agreed`,
+`values_match` and `policy_ok` are all true. A change the policy does not allow settles as a
+tool error saying it was not run because of the policy, with the rule the model named, and
+records `lk.approval_check` as `policy_not_met`. An answer without `policy_ok` cannot be
+checked. Without `policy`, the check reads neither and answers as before:
+
+```python
+check = ApprovalCheck(llm=inference.LLM("openai/gpt-4.1-mini"), timeout=15, policy=POLICY_TEXT)
+```
+
 ### Approval behind an A2A endpoint
 
 A tool with approval can run in a backend agent reached over A2A. Its read-back is the

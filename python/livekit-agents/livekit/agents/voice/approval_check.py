@@ -4,7 +4,8 @@ The core grants a repeat of an answered read-back without reading the answer; th
 decided to repeat the call. With a check configured, the host asks the checking model, before
 the body starts, whether the answer accepted this call and whether every value matches. A call
 the check holds settles as a tool error with the reason, and its answer stays spent, so a
-repeat asks the person again.
+repeat asks the person again. With a policy, the check also reads the policy and the run's
+earlier tool results, and holds a change the policy does not allow.
 """
 
 from __future__ import annotations
@@ -17,7 +18,12 @@ from typing import TYPE_CHECKING, Any
 
 from .._generated.tool_report import ToolOutcomeToolError, ToolReport
 from ..llm import ChatContext, ChatMessage, FunctionCall, FunctionCallOutput
-from ..llm.tool_context import ApprovalCheck, FunctionTool, RawFunctionTool
+from ..llm.tool_context import (
+    APPROVAL_POLICY_INSTRUCTIONS,
+    ApprovalCheck,
+    FunctionTool,
+    RawFunctionTool,
+)
 from ..log import logger
 from ..types import APIConnectOptions
 
@@ -32,7 +38,7 @@ _WAITING_PREFIX = "waiting for the person's answer to: "
 
 APPROVAL_CHECK_KEY = "lk.approval_check"
 """``FunctionCall.extra`` key on a granted call that had a check: ``agreed``, ``not_agreed``,
-``values_differ`` or ``failed``."""
+``values_differ``, ``policy_not_met`` or ``failed``."""
 
 
 @dataclass(frozen=True)
@@ -40,6 +46,8 @@ class _Verdict:
     agreed: bool
     values_match: bool
     mismatch: str
+    policy_ok: bool = True
+    policy_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -47,6 +55,7 @@ class _Exchange:
     read_back: str
     reply: str
     conversation: list[tuple[str, str]]
+    tool_results: list[tuple[str, str]]
 
 
 async def checked_approval(
@@ -58,7 +67,12 @@ async def checked_approval(
     )
     if check is None or invocation.approval != "granted":
         return None
-    exchange = _exchange(invocation.history, call.extra.get(_APPROVAL_SOURCE_KEY), check.turns)
+    exchange = _exchange(
+        invocation.history,
+        call.extra.get(_APPROVAL_SOURCE_KEY),
+        check.turns,
+        check.tool_results_chars if check.policy is not None else 0,
+    )
     verdict = None if exchange is None else await _verdict(check, exchange, call.name, arguments)
     if verdict is None:
         outcome = "failed"
@@ -79,6 +93,13 @@ async def checked_approval(
             f"and agreed: {verdict.mismatch or 'a value differs.'} Call it with the agreed "
             "values, which asks the person again."
         )
+    elif not verdict.policy_ok:
+        outcome = "policy_not_met"
+        message = (
+            f"not run: this call of {call.name} was not run because of the policy: "
+            f"{verdict.policy_reason or 'the policy does not allow this change now.'} "
+            "Tell the person; do not call it again unless what the policy needs changes."
+        )
     else:
         call.extra[APPROVAL_CHECK_KEY] = "agreed"
         return None
@@ -90,8 +111,11 @@ async def checked_approval(
     return ToolReport(outcome=ToolOutcomeToolError(message=message))
 
 
-def _exchange(history: list[ChatItem], source: object, turns: int) -> _Exchange | None:
-    """The read-back the grant consumed, the person's reply to it and the conversation's end."""
+def _exchange(
+    history: list[ChatItem], source: object, turns: int, results_chars: int = 0
+) -> _Exchange | None:
+    """The read-back the grant consumed, the person's reply to it, the conversation's end and,
+    within ``results_chars``, the earlier tool results, most recent first."""
     asked = next(
         (i for i in history if isinstance(i, FunctionCall) and i.id == source),
         None,
@@ -127,11 +151,39 @@ def _exchange(history: list[ChatItem], source: object, turns: int) -> _Exchange 
         read_back=output.output.removeprefix(_WAITING_PREFIX),
         reply=reply,
         conversation=spoken[-turns:] if turns else [],
+        tool_results=_tool_results(history, results_chars),
     )
 
 
-def _prompt(exchange: _Exchange, name: str, arguments: object) -> str:
+def _tool_results(history: list[ChatItem], budget: int) -> list[tuple[str, str]]:
+    """Earlier tool calls' outputs, most recent first, within ``budget`` characters; read-backs
+    waiting for an answer and errors are left out. The last result that does not fit whole is
+    cut to the budget."""
+    if budget <= 0:
+        return []
+    names = {i.call_id: i.name for i in history if isinstance(i, FunctionCall)}
+    results: list[tuple[str, str]] = []
+    left = budget
+    for item in reversed(history):
+        if not isinstance(item, FunctionCallOutput) or item.is_error:
+            continue
+        if item.output.startswith(_WAITING_PREFIX):
+            continue
+        text = item.output[:left]
+        results.append((item.name or names.get(item.call_id, ""), text))
+        left -= len(text)
+        if left <= 0:
+            break
+    return results
+
+
+def _prompt(exchange: _Exchange, name: str, arguments: object, policy: str | None = None) -> str:
     lines = []
+    if policy is not None:
+        lines += ["The policy:", policy, ""]
+        lines.append("The records looked up, most recent first:")
+        lines += [f"{tool or 'tool'}: {text}" for tool, text in exchange.tool_results] or ["(none)"]
+        lines.append("")
     if exchange.conversation:
         lines.append("The end of the conversation:")
         lines += [
@@ -157,8 +209,11 @@ async def _verdict(
     if not exchange.reply.strip():
         return _Verdict(agreed=False, values_match=True, mismatch="")
     chat = ChatContext()
-    chat.add_message(role="system", content=check.instructions)
-    chat.add_message(role="user", content=_prompt(exchange, name, arguments))
+    instructions = check.instructions
+    if check.policy is not None:
+        instructions = f"{instructions} {APPROVAL_POLICY_INSTRUCTIONS}"
+    chat.add_message(role="system", content=instructions)
+    chat.add_message(role="user", content=_prompt(exchange, name, arguments, check.policy))
     options = APIConnectOptions(max_retry=0, read_timeout=check.timeout)
 
     async def complete() -> str:
@@ -176,7 +231,7 @@ async def _verdict(
             "approval check failed", extra={"function": name, "error": f"{type(e).__name__}: {e}"}
         )
         return None
-    verdict = _parsed(text)
+    verdict = _parsed(text, check.policy is not None)
     if verdict is None:
         logger.warning(
             "approval check answer is not the JSON asked for",
@@ -188,7 +243,7 @@ async def _verdict(
 _JSON_OBJECT = re.compile(r"\{.*\}", re.S)
 
 
-def _parsed(text: str) -> _Verdict | None:
+def _parsed(text: str, with_policy: bool = False) -> _Verdict | None:
     match = _JSON_OBJECT.search(text)
     if match is None:
         return None
@@ -201,4 +256,11 @@ def _parsed(text: str) -> _Verdict | None:
     agreed, values_match = data.get("agreed"), data.get("values_match")
     if not isinstance(agreed, bool) or not isinstance(values_match, bool):
         return None
-    return _Verdict(agreed, values_match, str(data.get("mismatch") or "").strip())
+    mismatch = str(data.get("mismatch") or "").strip()
+    if not with_policy:
+        return _Verdict(agreed, values_match, mismatch)
+    policy_ok = data.get("policy_ok")
+    if not isinstance(policy_ok, bool):
+        return None
+    reason = str(data.get("policy_reason") or "").strip()
+    return _Verdict(agreed, values_match, mismatch, policy_ok, reason)
