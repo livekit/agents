@@ -21,11 +21,17 @@ use super::config::{CloudRecording, ProcessIdentity, SessionIdentity};
 
 /// A record's conversation fields take precedence over the job fallback. Other job fields
 /// are authoritative. Application metadata and host attributes cannot set conversation keys.
+/// The job's requested thread is omitted where it is the record's own thread.
 pub(crate) fn stamp(attributes: &mut KeyValues, stamp: &KeyValues) {
     for (key, value) in stamp {
-        match attributes.iter_mut().find(|(k, _)| k == key) {
+        let is_own_thread = |attributes: &KeyValues| {
+            key.as_ref() == common::log_keys::REQUESTED_THREAD_ID
+                && attributes.iter().any(|(k, v)| k == common::log_keys::THREAD_ID && v == value)
+        };
+        match attributes.iter().position(|(k, _)| k == key) {
             Some(_) if common::ConversationAttributes::is_key(key.as_ref()) => {}
-            Some(slot) => slot.1 = value.clone(),
+            Some(at) => attributes[at].1 = value.clone(),
+            None if is_own_thread(attributes) => {}
             None => attributes.push((key.clone(), value.clone())),
         }
     }
@@ -49,8 +55,11 @@ fn identity(process: &ProcessIdentity, job: &SessionIdentity) -> common::Session
 pub(crate) fn job_stamp(process: &ProcessIdentity, job: &SessionIdentity) -> KeyValues {
     let mut out = KeyValues::new();
     identity(process, job).write(&mut out);
-    common::ConversationAttributes::new(job.thread.as_deref(), job.channel.as_deref())
-        .write(&mut out);
+    let mut conversation =
+        common::ConversationAttributes::new(job.thread.as_deref(), job.channel.as_deref());
+    // A record can carry its own thread: `stamp` compares the request with that one.
+    conversation.lk_requested_thread_id.clone_from(&job.requested_thread);
+    conversation.write(&mut out);
     out
 }
 

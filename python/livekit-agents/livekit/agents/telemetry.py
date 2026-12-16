@@ -14,6 +14,8 @@ from opentelemetry import context as otel_context, trace
 from opentelemetry.trace import NonRecordingSpan, SpanContext, SpanKind, Status
 from opentelemetry.util._decorator import _agnosticcontextmanager
 
+from livekit.protocol import agent
+
 from . import _core
 from ._generated import facades_telemetry as _facades, public_telemetry as _public, semconv
 from ._generated.public_telemetry import *  # noqa: F403
@@ -125,6 +127,10 @@ class _TelemetryContext:
 
     def with_thread(self, thread: str) -> _TelemetryContext:
         return _TelemetryContext(self.native.with_thread(thread))
+
+    def with_call_thread(self, job: agent.Job, thread: str | None) -> _TelemetryContext:
+        """The call's thread lookup finished; ``thread`` is what storage resolved."""
+        return _TelemetryContext(self.native.with_call_thread(job, thread))
 
 
 _process: _TelemetryContext = _TelemetryContext(_core._core_Attribution())

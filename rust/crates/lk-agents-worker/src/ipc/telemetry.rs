@@ -93,7 +93,7 @@ fn gap(start: Option<f64>, end: Option<f64>) -> Option<Seconds> {
 }
 
 /// Opens the job's root span, its conversation the call's resolved `thread`, and registers the
-/// job with the process exporter.
+/// job with the process exporter. The call's thread lookup has finished.
 pub(crate) fn start_job(
     tracer: &Tracer,
     cloud: Option<&CloudEndpoint>,
@@ -101,6 +101,7 @@ pub(crate) fn start_job(
     thread: Option<&str>,
 ) -> JobTrace {
     let job = &start.info.job;
+    let requested = lk_agents_abi::worker::job::job_thread(job);
     let room = job.room.clone().unwrap_or_default();
     let key = JobKey(job.id.clone());
     if let Some(exporter) = exporter() {
@@ -112,6 +113,7 @@ pub(crate) fn start_job(
             SessionIdentity {
                 channel: Some(VOICE_CHANNEL.into()),
                 thread: thread.filter(|id| !id.is_empty()).map(str::to_owned),
+                requested_thread: requested.map(str::to_owned),
                 room_id: known(&room.sid),
                 job_id: known(&job.id),
                 room_name: known(&room.name),
@@ -135,6 +137,7 @@ pub(crate) fn start_job(
         .continuing(parent)
         .with_job(Some(key.clone()))
         .with_thread(thread)
+        .with_requested_thread(requested)
         .with_channel(Some(VOICE_CHANNEL));
     let started = tracer.now_nanos() as f64 / 1e9;
     let f = &start.info;
@@ -202,6 +205,36 @@ mod tests {
         let traced = start_job(&tracer, None, &start, None);
         assert_eq!(traced.span.cx().thread(), None);
         assert_eq!(traced.span.cx().conversation(), None);
+    }
+
+    // Catches: the root span missing the dispatch's request after a refused lookup, or
+    // repeating it next to the thread it resolved to.
+    #[test]
+    fn the_root_span_reports_a_request_other_than_its_thread() {
+        let tracer = Tracer::disabled(std::sync::Arc::new(lk_agents_abi::VirtualClock::new()));
+        let mut start = StartJob {
+            info: lk_agents_abi::worker::job::RunningJobInfo {
+                accept_arguments: Default::default(),
+                job: livekit_protocol::Job::default(),
+                url: String::new(),
+                token: String::new(),
+                worker_id: String::new(),
+                fake_job: true,
+                received_at: None,
+                accepted_at: None,
+                assigned_at: None,
+                launched_at: 0.0,
+            },
+            traceparent: None,
+        };
+        let requested = |start: &StartJob, thread| {
+            let traced = start_job(&tracer, None, start, thread);
+            traced.span.cx().conversation_attributes().lk_requested_thread_id
+        };
+        assert_eq!(requested(&start, None), None, "no request");
+        start.info.job.thread_id = "AT_requested".into();
+        assert_eq!(requested(&start, None).as_deref(), Some("AT_requested"));
+        assert_eq!(requested(&start, Some("AT_requested")), None);
     }
 
     // Catches: a text simulation's requests at normal priority (they compete with live calls), or

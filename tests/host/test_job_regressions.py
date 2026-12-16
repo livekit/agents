@@ -33,22 +33,33 @@ from .conftest import RunJob
 KEY, SECRET = "server-key", "server-secret-at-least-32-bytes-long"
 
 
-@pytest.mark.parametrize("resolved", [True, False])
+@pytest.mark.parametrize("requested", ["resolved", "missing", "none"])
 async def test_job_logs_carry_only_the_resolved_thread(
     run_job: RunJob,
     thread_storage: Storage,
     caplog: pytest.LogCaptureFixture,
-    resolved: bool,
+    requested: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    thread_id = (
-        (await thread_storage.threads.create_thread()).thread_id if resolved else "AT_missing"
-    )
+    resolved = requested == "resolved"
+    thread_id = {
+        "resolved": (await thread_storage.threads.create_thread()).thread_id,
+        "missing": "AT_missing",
+        "none": "",
+    }[requested]
+    # The request is reported only when it is not the resolved thread.
+    expected_request = "AT_missing" if requested == "missing" else None
 
     async def entrypoint(ctx: JobContext) -> None:
         ctx.log_context_fields["lk.thread_id"] = "AT_stale"
+        ctx.log_context_fields["lk.requested_thread_id"] = "AT_stale"
         logging.getLogger("app").warning(
-            "inside job", extra={"lk.thread_id": "AT_requested", "lk.channel": "stale"}
+            "inside job",
+            extra={
+                "lk.thread_id": "AT_requested",
+                "lk.requested_thread_id": "AT_forged",
+                "lk.channel": "stale",
+            },
         )
         ctx.shutdown("done")
 
@@ -67,10 +78,36 @@ async def test_job_logs_carry_only_the_resolved_thread(
     assert logged["lk.channel"] == "voice"
     assert "thread_id" not in logged
     assert logged.get("lk.thread_id") == (thread_id if resolved else None)
+    assert logged.get("lk.requested_thread_id") == expected_request
     inside, outside = [r for r in caplog.records if r.name == "app"]
     assert getattr(inside, "lk.thread_id", None) == (thread_id if resolved else None)
+    assert getattr(inside, "lk.requested_thread_id", None) == expected_request
     assert not hasattr(outside, "lk.thread_id")
     assert "AT_stale" not in output.getvalue()
+    assert "AT_forged" not in output.getvalue()
+
+
+def test_the_requested_thread_follows_the_call_thread_lookup() -> None:
+    job = agent.Job(id="AJ_request", thread_id="AT_requested")
+    pending = _core._core_Attribution().for_job(job, "v")
+    assert "lk.requested_thread_id" not in pending.log_fields
+
+    refused = pending.with_call_thread(job, None)
+    assert "lk.thread_id" not in refused.log_fields
+    assert refused.log_fields["lk.requested_thread_id"] == "AT_requested"
+
+    matched = pending.with_call_thread(job, "AT_requested")
+    assert matched.log_fields["lk.thread_id"] == "AT_requested"
+    assert "lk.requested_thread_id" not in matched.log_fields
+
+    # A session on another thread is compared with its own thread, not the job's.
+    session = matched.with_thread("AT_session")
+    assert session.log_fields["lk.thread_id"] == "AT_session"
+    assert session.log_fields["lk.requested_thread_id"] == "AT_requested"
+
+    unrequested = agent.Job(id="AJ_request")
+    plain = _core._core_Attribution().for_job(unrequested, "v")
+    assert "lk.requested_thread_id" not in plain.with_call_thread(unrequested, None).log_fields
 
 
 def test_reused_job_id_does_not_reuse_dispatch_fields() -> None:

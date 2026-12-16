@@ -147,6 +147,7 @@ pub(crate) fn identity(job: &str) -> SessionIdentity {
     SessionIdentity {
         channel: Some("voice".into()),
         thread: (job == "AJ_1").then(|| "AT_1".into()),
+        requested_thread: None,
         room_id: Some(format!("RM_{job}")),
         job_id: Some(job.to_owned()),
         room_name: Some("private-room".into()),
@@ -564,6 +565,77 @@ async fn cloud_metrics_use_only_the_recording_channel() {
         let labels = &points[0].1;
         assert_eq!(attr(labels, "lk.channel").cloned(), channel.and_then(string));
         assert_eq!(attr(labels, "lk.thread_id").cloned(), string("AT_1"));
+    }
+}
+
+// Catches: a dispatch's request repeated next to the thread it resolved to, missing after a
+// refused lookup, or compared with the job's thread on a record with its own thread.
+#[tokio::test]
+async fn the_requested_thread_is_reported_only_where_it_differs() {
+    use crate::export::session_report::{self, ReportOutputs};
+    use lk_agents_abi::telemetry::report::{RecordingOptions, SessionReport};
+
+    // (job thread, record thread, expected record thread, expected request)
+    for (job_thread, own, thread, request) in [
+        (Some("AT_req"), None, Some("AT_req"), None),
+        (None, None, None, Some("AT_req")),
+        (Some("AT_other"), None, Some("AT_other"), Some("AT_req")),
+        (Some("AT_req"), Some("AT_session"), Some("AT_session"), Some("AT_req")),
+        (None, Some("AT_req"), Some("AT_req"), None),
+    ] {
+        let (url, mut rx) = endpoint(ok).await;
+        let exporter = exporter(Limits::default());
+        exporter.configure_cloud(cloud(&url));
+        let job = key("AJ_1");
+        let mut session = identity("AJ_1");
+        session.thread = job_thread.map(str::to_owned);
+        session.requested_thread = Some("AT_req".into());
+        exporter.open_job(job.clone(), session);
+        exporter.register_job(&job, recording());
+        let attributes = own.map(|id| vec![("lk.thread_id".into(), id.into())]);
+        exporter.record(span("agent_run", Some("AJ_1"), attributes.unwrap_or_default()));
+        exporter.record(counter(Some("AJ_1"), 1));
+        assert!(exporter.flush(None, LIMIT).await);
+        let report = SessionReport { job_id: "AJ_1".into(), ..Default::default() };
+        let clock = crate::clock::RealClock::new();
+        let outputs =
+            ReportOutputs { thread: own, exporter: Some(&exporter), cloud: None, clock: &clock };
+        session_report::export(outputs, &job, &report, &RecordingOptions::default(), false, LIMIT)
+            .await
+            .unwrap();
+
+        let case = format!("{job_thread:?} {own:?}");
+        let mut paths = Vec::new();
+        for sent in received(&mut rx) {
+            let attributes = match sent.path.as_str() {
+                "/observability/traces/otlp/v0" => only_span(&sent).attributes,
+                "/observability/logs/otlp/v0" => {
+                    let logs: ExportLogsServiceRequest = sent.decode();
+                    logs.resource_logs[0].scope_logs[0].log_records[0].attributes.clone()
+                }
+                // Cloud metrics carry the job's own thread.
+                "/observability/metrics/otlp/v0" if own.is_none() => sums(&sent).1[0].1.clone(),
+                _ => continue,
+            };
+            paths.push(sent.path.clone());
+            let path = &sent.path;
+            assert_eq!(
+                attr(&attributes, "lk.thread_id").cloned(),
+                thread.and_then(string),
+                "{case} {path}"
+            );
+            assert_eq!(
+                attr(&attributes, "lk.requested_thread_id").cloned(),
+                request.and_then(string),
+                "{case} {path}"
+            );
+        }
+        paths.sort();
+        let mut expected = vec!["/observability/logs/otlp/v0", "/observability/traces/otlp/v0"];
+        if own.is_none() {
+            expected.insert(1, "/observability/metrics/otlp/v0");
+        }
+        assert_eq!(paths, expected, "{case}");
     }
 }
 

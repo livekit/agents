@@ -169,6 +169,7 @@ set.
 | --- | --- | --- |
 | `lk.channel` | string | `voice` for calls or the resolved A2A message channel. `text` for standalone text runs. |
 | `lk.thread_id` | string | The conversation thread ID on spans, structured logs and exported logs. Omitted before storage resolves a thread and when no thread exists. |
+| `lk.requested_thread_id` | string | The dispatch's `thread_id`, after the job's thread lookup finishes, when it differs from `lk.thread_id`. Present also when storage refused the request or no thread resolved. |
 | `gen_ai.conversation.id` | string | start: the conversation's thread id (`AT_...`) on every span of a call or text run, the job's startup spans included; the room session id (`RM_...`) for a call without a thread |
 | job identity (Destinations, internals) | string, bool | start, stamped by the destination |
 | `error.type`, `exception.type`, `exception.message`, `exception.stacktrace`; event `exception` | string | on a recorded failure ([Errors](telemetry.md#errors)) |
@@ -339,8 +340,9 @@ step's start, `preemptive_generation_discarded` (`lk.speech_id`).
 ### Metrics
 
 Cloud call measurements carry the job identity and `lk.channel=voice`. Once storage resolves a thread, Cloud
-adds `lk.thread_id` to each data point. Application OTLP metrics
-and Prometheus omit both labels.
+adds `lk.thread_id` to each data point. When the dispatch requested a different thread, or one
+that did not resolve, Cloud adds `lk.requested_thread_id`. Application OTLP metrics
+and Prometheus omit these labels.
 
 The `M` labels are `model_provider`
 and `model_name`, the `G` labels `gen_ai.operation.name`, `gen_ai.provider.name`,
