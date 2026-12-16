@@ -1,0 +1,24 @@
+tests/host/test_session_regressions.py
+  s_5673bb8129e452::t_86edf4f60a3133 282-286,290-353
+  s_5673bb8129e452::t_d781febf5af611 23,287-289
+  s_5673bb8129e452::t_cce9a749e6460b 25
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/scheduling.rs
+  s_5673bb8129e452::t_cce9a749e6460b 388-389
+  s_5673bb8129e452::t_4e17362621042a 359-361,366,944-946,948-951
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7955ca3b6eedfac08f59295d6f5c250a0163513e",
+  "prompts": {},
+  "sessions": {
+    "s_5673bb8129e452": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7b3a9c12-218c-4606-9376-71378a6e1e40",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
