@@ -230,4 +230,4 @@ GeminiTTSModels = Literal[
 ]
 
 # Decisions API (POST /v1beta/decisions)
-DecisionModels = Literal["gemini-decision-1"]
+DecisionModels = Literal["gemini-decision-1", "gemini-decisions-2"]
