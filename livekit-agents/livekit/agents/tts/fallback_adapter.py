@@ -77,15 +77,16 @@ class FallbackAdapter(
     fails, or it is skipped because it failed before), the adapter checks in the background
     whether that instance has recovered by synthesizing a short fixed phrase on it
     ("Hello world, this is a recovery test.", in SSML for an instance that only accepts SSML)
-    and discarding the audio. A check uses ``stream()`` if the instance streams, else
-    ``synthesize()``; it is not retried and fails after 10 seconds. At most one check per
-    instance runs at a time. The first check after a failure starts at once; after a failed
-    check, the next one waits for a backoff window that starts at ``recovery_delay`` and doubles
-    after each further failed check (1, 2, 4, 8, ... times it), capped at
-    ``max_recovery_delay`` and randomized to between half and all of it, and is started by the
-    first request that finds the instance unavailable after that. The window resets once the
-    instance recovers. Providers may bill these requests. With ``sticky=True``, the unavailable
-    instances a request does not reach are checked too.
+    and discarding the audio. Such a request is usually a real one, but can also be one that
+    an outer FallbackAdapter's recovery check makes through this adapter. A check uses
+    ``stream()`` if the instance streams, else ``synthesize()``; it is not retried and fails
+    after 10 seconds. At most one check per instance runs at a time. The first check after a
+    failure starts at once; after a failed check, the next one waits for a backoff window that
+    starts at ``recovery_delay`` and doubles after each further failed check (1, 2, 4, 8, ...
+    times it), capped at ``max_recovery_delay`` and randomized to between half and all of it,
+    and is started by the first request that finds the instance unavailable after that. The
+    window resets once the instance recovers. Providers may bill these requests. With
+    ``sticky=True``, the unavailable instances a request does not reach are checked too.
     """
 
     def __init__(

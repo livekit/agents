@@ -2492,3 +2492,70 @@ async def test_stale_recovery_check_failure_imposes_no_backoff(streamed: bool) -
     finally:
         hold.set()
         await adapter.aclose()
+
+
+@_streamed
+@pytest.mark.parametrize("restorations", [1, 2])
+@pytest.mark.parametrize("stale_result", ["failure", "success"])
+async def test_stale_recovery_check_result_is_ignored_and_a_request_starts_a_fresh_one(
+    stale_result: str, restorations: int, streamed: bool
+) -> None:
+    # a check starts; sticky requests restore the instance (once or twice) and it fails a
+    # request again each time; then the old check ends. Its result, failure or success, is
+    # ignored, and the next real request that finds the instance unavailable starts a fresh
+    # check, which decides
+    down = APIConnectionError("down")
+    primary = _ScriptedTTS("primary", [down] * 40)
+    fallback = _ScriptedTTS(
+        "fallback",
+        [down, "held-failure" if stale_result == "failure" else "ok"]
+        + ["ok", down] * restorations  # restored by a sticky request, then fails one
+        + [down, "ok"],  # the next request's attempt fails; its fresh check succeeds
+    )
+    adapter = FallbackAdapter(
+        [primary, fallback], max_retry_per_tts=0, recovery_delay=1.0, sticky=True
+    )
+    events = _record_availability(adapter)
+    status = adapter._status[1]
+    hold = asyncio.Event()
+
+    def _fallback_events() -> list[bool]:
+        return [available for name, available in events if name == "fallback"]
+
+    try:
+        fallback.finish = hold
+        with pytest.raises(APIConnectionError):
+            await _speak(adapter, streamed, primary, fallback)
+        fallback.finish = None
+        stale_check = status.recovering_task
+        assert stale_check is not None and not stale_check.done()
+
+        for _ in range(restorations):
+            # the all-down retry: the fallback serves, and sticky routing restores it
+            assert await _speak(adapter, streamed, primary, fallback) == "fallback"
+            assert status.available
+            # it fails a request again
+            with pytest.raises(APIConnectionError):
+                await _speak(adapter, streamed, primary, fallback)
+            assert not status.available
+        assert status.recovering_task is stale_check  # still the one check
+
+        hold.set()
+        await asyncio.wait_for(stale_check, timeout=5)
+        # ignored: no restoration from a stale success, no backoff from a stale failure
+        assert not status.available
+        assert (status.failed_checks, status.next_check_at) == (0, 0.0)
+        assert _fallback_events() == [False] + [True, False] * restorations
+
+        # a real request finds the fallback unavailable (the all-down retry fails on it) and
+        # starts a fresh check, which succeeds
+        with pytest.raises(APIConnectionError):
+            await _speak(adapter, streamed, primary, fallback)
+        fresh_check = status.recovering_task
+        assert fresh_check is not None and fresh_check is not stale_check
+        await asyncio.wait_for(fresh_check, timeout=5)
+        assert status.available
+        assert _fallback_events() == [False] + [True, False] * restorations + [True]
+    finally:
+        hold.set()
+        await adapter.aclose()
