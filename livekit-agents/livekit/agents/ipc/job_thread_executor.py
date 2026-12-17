@@ -127,12 +127,6 @@ class ThreadJobExecutor:
         await asyncio.shield(self._start())
 
     async def _start(self) -> None:
-        # the job thread cannot register a plugin on its first import; do it here, on the
-        # worker's main thread
-        from ..inference import _preload_plugins
-
-        _preload_plugins()
-
         async with self._lock:
             # to simplify the runners implementation, we also use a duplex in the threaded executor
             # (ThreadedRunners), so we can use the same protocol

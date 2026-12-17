@@ -806,6 +806,13 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             # must run before job processes spawn so they inherit the SSL_CERT_FILE fallback
             http_context._set_default_cert_env()
 
+            if self._job_executor_type == JobExecutorType.THREAD:
+                # a job thread cannot register a plugin on its first import, so the plugins
+                # inference loads on first use are imported once here, on the main thread
+                from .inference import _preload_plugins
+
+                _preload_plugins()
+
             logger.info(
                 "starting worker",
                 extra={"version": __version__, "rtc-version": rtc.__version__},

@@ -2,106 +2,114 @@
 
 from __future__ import annotations
 
-import ast
-import subprocess
+import asyncio
+import builtins
 import sys
-import textwrap
 import threading
+from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from livekit.agents import AgentServer, JobContext, JobExecutorType, inference
+
 pytestmark = pytest.mark.unit
 
-# a fresh interpreter: in this one, other tests have imported the google plugin already
-_JOB_ON_A_THREAD = textwrap.dedent(
-    """
-    import asyncio
-    import multiprocessing as mp
-    import sys
-    import threading
-    import uuid
-
-    from livekit.agents import JobContext, inference, ipc, job
-    from livekit.protocol import agent
-
-    assert "livekit.plugins.google" not in sys.modules
-    result = {}
+_PLUGIN = "_lazy_plugin_under_test"
 
 
-    async def _entrypoint(ctx: JobContext) -> None:
-        try:
-            result["class"] = inference.GeminiRealtime.__name__
-        except Exception as e:
-            result["error"] = repr(e)
-        ctx.shutdown("done")
+@pytest.fixture
+def lazy_plugin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """An installed plugin, not imported yet, in place of the google plugin."""
+    module = tmp_path / f"{_PLUGIN}.py"
+    module.write_text("import threading\n\nIMPORTED_ON = threading.current_thread()\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(inference, "_LAZY_PLUGINS", (_PLUGIN,))
+    sys.modules.pop(_PLUGIN, None)
+    yield module
+    sys.modules.pop(_PLUGIN, None)
 
 
-    async def main() -> None:
-        pool = ipc.proc_pool.ProcPool(
-            initialize_process_fnc=lambda proc: None,
-            job_entrypoint_fnc=_entrypoint,
-            session_end_fnc=None,
-            simulation_end_fnc=None,
-            num_idle_processes=1,
-            job_executor_type=job.JobExecutorType.THREAD,
-            initialize_timeout=20.0,
-            close_timeout=20.0,
-            session_end_timeout=300.0,
-            inference_executor=None,
-            memory_warn_mb=0,
-            memory_limit_mb=0,
-            http_proxy=None,
-            http_proxy_from_env=False,
-            mp_ctx=mp.get_context("spawn"),
-            loop=asyncio.get_running_loop(),
-        )
-        info = job.RunningJobInfo(
-            job=agent.Job(id=f"fake_job_{uuid.uuid4().hex}", type=agent.JobType.JT_ROOM),
-            url="fake_url",
-            token="fake_token",
-            accept_arguments=job.JobAcceptArguments(name="", identity="", metadata=""),
-            worker_id="fake_id",
-            fake_job=True,
-        )
-        try:
-            await pool.start()
-            await pool.launch_job(info).wait_for_launch()
-            for _ in range(400):
-                if result:
-                    break
-                await asyncio.sleep(0.05)
-        finally:
-            await pool.aclose()
-        print(repr(result))
+def test_preload_imports_an_installed_plugin_on_the_main_thread(lazy_plugin: Path) -> None:
+    inference._preload_plugins()
+    assert sys.modules[_PLUGIN].IMPORTED_ON is threading.main_thread()
 
 
-    if sys.argv[1] == "main":
-        asyncio.run(main())
-    else:
-        # the console's server loop runs on a thread of its own, after preloading on this one
-        inference._preload_plugins()
-        loop_thread = threading.Thread(target=lambda: asyncio.run(main()))
-        loop_thread.start()
-        loop_thread.join()
-    """
-)
+def test_preload_does_nothing_off_the_main_thread(lazy_plugin: Path) -> None:
+    thread = threading.Thread(target=inference._preload_plugins)
+    thread.start()
+    thread.join()
+    assert _PLUGIN not in sys.modules
 
 
-@pytest.mark.parametrize("server_loop", ["main", "own_thread"])
-def test_gemini_realtime_on_the_thread_executor(tmp_path: Path, server_loop: str) -> None:
-    script = tmp_path / "job_on_a_thread.py"
-    script.write_text(_JOB_ON_A_THREAD)
-    proc = subprocess.run(
-        [sys.executable, str(script), server_loop], capture_output=True, text=True, timeout=120
+def test_preload_skips_a_plugin_that_is_not_installed(
+    lazy_plugin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(inference, "_LAZY_PLUGINS", ("_lazy_plugin_not_installed",))
+    inference._preload_plugins()
+    assert "_lazy_plugin_not_installed" not in sys.modules
+
+
+def test_preload_leaves_a_failing_plugin_to_its_first_use(lazy_plugin: Path) -> None:
+    lazy_plugin.write_text("raise RuntimeError('broken plugin')\n")
+    inference._preload_plugins()
+    assert _PLUGIN not in sys.modules
+
+
+def test_gemini_realtime_first_used_off_the_main_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_import = builtins.__import__
+
+    def _import(name: str, *args: object, **kwargs: object) -> object:
+        if name == "livekit.plugins.google.realtime":
+            raise RuntimeError("Plugins must be registered on the main thread")
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "__import__", _import)
+    with pytest.raises(RuntimeError, match="import livekit.plugins.google on the main thread"):
+        inference.GeminiRealtime  # noqa: B018
+
+
+async def _noop_entrypoint(ctx: JobContext) -> None:
+    pass
+
+
+@pytest.mark.parametrize("executor", [JobExecutorType.THREAD, JobExecutorType.PROCESS])
+async def test_the_server_preloads_once_for_the_thread_executor(
+    monkeypatch: pytest.MonkeyPatch, executor: JobExecutorType
+) -> None:
+    calls: list[bool] = []
+    monkeypatch.setattr(
+        inference,
+        "_preload_plugins",
+        lambda: calls.append(threading.current_thread() is threading.main_thread()),
     )
-    assert proc.returncode == 0, proc.stderr[-2000:]
-    result = ast.literal_eval(proc.stdout.strip().splitlines()[-1])
-    assert result == {"class": "GeminiRealtime"}, result
+    server = AgentServer(
+        ws_url="ws://127.0.0.1:1",  # connection refused, so run() ends after startup
+        api_key="devkey",
+        api_secret="devsecret",
+        max_retry=0,
+        num_idle_processes=0,
+        job_executor_type=executor,
+    )
+    server.rtc_session()(_noop_entrypoint)
+    server._simulation = True  # skip binding the health HTTP server
+
+    fake_pool = MagicMock()
+    fake_pool.start = AsyncMock()
+    fake_pool.aclose = AsyncMock()
+    fake_pool.processes = []
+
+    with patch("livekit.agents.ipc.proc_pool.ProcPool", return_value=fake_pool):
+        try:
+            with pytest.raises(RuntimeError, match="failed to connect"):
+                await asyncio.wait_for(server.run(devmode=True), timeout=10)
+        finally:
+            await server.aclose()
+    assert calls == ([True] if executor == JobExecutorType.THREAD else [])
 
 
 def test_the_console_preloads_before_its_server_thread(monkeypatch: pytest.MonkeyPatch) -> None:
-    from livekit.agents import inference
     from livekit.agents.cli import _legacy
 
     calls: list[tuple[str, bool]] = []
