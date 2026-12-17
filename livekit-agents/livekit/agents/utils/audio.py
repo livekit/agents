@@ -328,14 +328,14 @@ class AudioArrayBuffer:
             self._resampler = rtc.AudioResampler(
                 input_rate=frame.sample_rate,
                 output_rate=self._sample_rate,
-                num_channels=frame.num_channels,
+                num_channels=1,
                 quality=rtc.AudioResamplerQuality.QUICK,
             )
 
         if self._resampler:
             if frame.sample_rate != self._resampler._input_rate:
                 raise ValueError("frame sample rates are inconsistent")
-            frames.extend(self._resampler.push(frame))
+            frames.extend(self._resampler.push(downmix_to_mono(frame)))
         else:
             frames.append(frame)
 
