@@ -108,6 +108,8 @@ lk_google_debug = resolve_env_int("LK_GOOGLE_DEBUG")
 class _Transcript:
     source: Literal["user", "model"]
     message_id: str
+    # the turn's place in the history, filled in when it ends
+    item: llm.ChatMessage
     text: str = ""
     started_at: float = field(default_factory=time.time)
 
@@ -141,9 +143,9 @@ class GeminiLiveDuplexModel(llm.DuplexModel):
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
         """
-        Instructions, voice and tools are fixed once the session starts: the API has no
-        mid-session update, no context seeding, and no text input, so the model greets the caller
-        only if its instructions tell it to.
+        Instructions, voice and tools are fixed once the session starts. The model takes no text
+        mid-session: the conversation so far is seeded when an interaction is created, and the
+        model greets the caller only if its instructions say to.
 
         Args:
             model: Model name, sent as ``models/<model>``.
@@ -268,6 +270,10 @@ class GeminiLiveDuplexSession(
         self._tools_warned = False
         # the tools interaction.create carried, as compared by _update_tools
         self._sent_tools: set[str] = set()
+        # the conversation so far, seeded into every interaction this session creates
+        self._history = llm.ChatContext.empty()
+        # the server announced it will close the connection; that close is no failure
+        self._draining = False
         self._reconnecting = False
         # the main task is connecting or backing off, so closing need not wait for it
         self._between_interactions = True
@@ -297,6 +303,10 @@ class GeminiLiveDuplexSession(
         ):
             event["tools"] = tools
         self._tools_warned = True
+        # a new interaction knows nothing of the conversation unless it is told at creation
+        if steps := _input_steps(self._history):
+            event["input"] = steps
+            event["input_mode"] = "silent"
         self._sent_tools = _tool_set(tools)
 
         generation_config: dict[str, Any] = {}
@@ -341,15 +351,24 @@ class GeminiLiveDuplexSession(
                 except APIError as e:
                     self._between_interactions = True
                     created_at, self._created_at = self._created_at, None
+                    draining, self._draining = self._draining, False
+                    if self._closing:
+                        # the framework is done with the session; there is nothing to retry for
+                        return
+                    if draining and created_at is not None:
+                        # the server retired the connection; a new interaction picks up the
+                        # conversation at once, with no retry spent
+                        logger.info("Gemini Live Duplex moving to a new interaction")
+                        self._reconnecting = True
+                        self._drop_interaction(lost=True)
+                        self._created_fut = asyncio.Future()
+                        continue
                     if (
                         created_at is not None
                         and time.perf_counter() - created_at >= _STABLE_INTERACTION
                     ):
                         self._num_retries = 0
                     retries_left = 0 < max_retries and self._num_retries < max_retries
-                    if self._closing:
-                        # the framework is done with the session; there is nothing to retry for
-                        return
                     if not (e.retryable and retries_left):
                         self._emit_error(e, recoverable=False)
                         if e.retryable and max_retries > 0:
@@ -415,10 +434,11 @@ class GeminiLiveDuplexSession(
         )
 
     def _reset_for_reconnect(self) -> None:
-        # there is no session resumption: a new connection is a new interaction, starting over
+        # a new connection is a new interaction, seeded with the conversation's text; what it
+        # heard and the calls it had open are gone
         logger.warning(
-            "Gemini Live Duplex reconnected as a new interaction; the model does not remember "
-            "the conversation so far",
+            "Gemini Live Duplex reconnected as a new interaction; it knows the conversation so "
+            "far, but not calls still running",
             extra={"interaction_id": self._interaction_id},
         )
         self._bstream.clear()
@@ -648,6 +668,10 @@ class GeminiLiveDuplexSession(
             self._handle_function_call(event)
         elif etype == "error":
             self._handle_error(event)
+        elif etype == "interaction.requires_reconnection":
+            # a clean close follows; the next interaction is seeded with the conversation
+            logger.debug("Gemini Live Duplex connection is draining")
+            self._draining = True
         elif etype in ("output.audio.start", "interaction.status_update"):
             logger.debug(
                 "Gemini Live Duplex event", extra={"type": etype, "status": event.get("status")}
@@ -684,7 +708,12 @@ class GeminiLiveDuplexSession(
         elif (previous := self._transcripts.pop(transcript_id, None)) is not None:
             self._end_transcript(previous)
         transcript = self._transcripts[transcript_id] = _Transcript(
-            source=source, message_id=utils.shortuuid("speech_")
+            source=source,
+            message_id=utils.shortuuid("speech_"),
+            # placed when it starts, so overlapping turns keep the order they were spoken in
+            item=self._history.add_message(
+                role="user" if source == "user" else "assistant", content=[]
+            ),
         )
         if transcript.source == "user":
             self.emit("input_speech_started", llm.InputSpeechStartedEvent())
@@ -713,6 +742,8 @@ class GeminiLiveDuplexSession(
             self.emit("transcript_delta", llm.DuplexOutputTranscriptDelta(text=text))
 
     def _end_transcript(self, transcript: _Transcript) -> None:
+        if text := transcript.text.strip():
+            transcript.item.content = [text]
         if transcript.source != "user":
             return
         if transcript.text:
@@ -742,14 +773,13 @@ class GeminiLiveDuplexSession(
         lk_call_id = utils.shortuuid("call_")
         self._calls[lk_call_id] = (call_id, self._epoch)
         arguments = event.get("arguments")
-        self.emit(
-            "function_call",
-            llm.FunctionCall(
-                call_id=lk_call_id,
-                name=name,
-                arguments=arguments if isinstance(arguments, str) else json.dumps(arguments or {}),
-            ),
+        fnc_call = llm.FunctionCall(
+            call_id=lk_call_id,
+            name=name,
+            arguments=arguments if isinstance(arguments, str) else json.dumps(arguments or {}),
         )
+        self._history.items.append(fnc_call)
+        self.emit("function_call", fnc_call)
 
     def _handle_error(self, event: dict[str, Any]) -> None:
         error = event.get("error", event)
@@ -908,9 +938,16 @@ class GeminiLiveDuplexSession(
         self._tools = new_tools
 
     async def _append_items(self, items: list[llm.ChatItem]) -> None:
-        # tool results answer the model's calls; there is no other way to add to its context
+        # tool results answer the model's calls; before the interaction exists, the conversation
+        # seeds it, and after that there is no other way to add to its context
         dropped: list[str] = []
         for item in items:
+            if not self._create_sent and (
+                isinstance(item, (llm.FunctionCall, llm.FunctionCallOutput))
+                or (isinstance(item, llm.ChatMessage) and item.role in ("user", "assistant"))
+            ):
+                self._history.items.append(item)
+                continue
             if isinstance(item, llm.FunctionCallOutput) and (self._closing or self._msg_ch.closed):
                 call = self._calls.pop(item.call_id, None)
                 _log_dropped_result(item.name, item.call_id, call[0] if call else None, lost=False)
@@ -920,6 +957,7 @@ class GeminiLiveDuplexSession(
                     _log_dropped_result(item.name, item.call_id, call_id, lost=True)
                     continue
                 self._result_lk_ids[call_id] = item.call_id
+                self._history.items.append(item)
                 if not item.reply_required:
                     logger.warning(
                         "a tool result wants no reply, but Gemini Live Duplex may speak about it "
@@ -1005,6 +1043,38 @@ def _log_dropped_result(
         logger.debug(
             "Gemini Live Duplex discarding a tool result: the session is closed", extra=extra
         )
+
+
+def _input_steps(chat_ctx: llm.ChatContext) -> list[dict[str, Any]]:
+    """The conversation as the ``input`` steps that seed a new interaction."""
+    outputs = {
+        item.call_id: item for item in chat_ctx.items if isinstance(item, llm.FunctionCallOutput)
+    }
+    steps: list[dict[str, Any]] = []
+    for item in chat_ctx.items:
+        if isinstance(item, llm.ChatMessage) and (text := (item.text_content or "").strip()):
+            kind = "user_input" if item.role == "user" else "model_output"
+            steps.append({"type": kind, "content": [{"type": "text", "text": text}]})
+        elif isinstance(item, llm.FunctionCall) and (output := outputs.get(item.call_id)):
+            # a call goes in only with its result, as the new interaction never ran it
+            steps.append(
+                {
+                    "type": "function_call",
+                    "id": item.call_id,
+                    "name": item.name,
+                    "arguments": _to_result(item.arguments or "{}"),
+                }
+            )
+            steps.append(
+                {
+                    "type": "function_result",
+                    "call_id": item.call_id,
+                    "name": item.name,
+                    "is_error": output.is_error,
+                    "result": _to_result(output.output),
+                }
+            )
+    return steps
 
 
 def _tool_set(tools: list[dict[str, Any]]) -> set[str]:
