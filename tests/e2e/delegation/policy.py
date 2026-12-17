@@ -70,11 +70,9 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
             if task is not None and task.id in shown:
                 calls.append({"cancel": task.backend.name, "task": task.id})
         # 1c. words that start work on a backend call it with the words as the request
-        calls += [
-            {"start": backend.name, "request": text}
-            for backend in utterance.starts
-            if backend.name in tools
-        ]
+        for backend in utterance.starts:
+            if backend.name in tools:
+                calls.append({"start": backend.name, "request": text})
         # 1d. else the reply the test gave
         return calls or ([] if utterance.reply is None else [utterance.reply])
     # 2. text the tools produced that it was shown and has not said is said, in shown order

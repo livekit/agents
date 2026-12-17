@@ -20,9 +20,10 @@ GROUPED = pytest.mark.choice(
 )
 
 
-async def dinners(call: Call, restaurant: Backend) -> Task:
-    """Friday's and Saturday's dinners on one queue backend. The backend takes one turn at a time: a
-    message for one task reaches it once the other task's tool returned (asked or finished)."""
+async def two_dinner_requests(call: Call, restaurant: Backend) -> Task:
+    """Ask one queue backend for dinner on Friday, then on Saturday, and return Friday's task. The
+    backend takes one turn at a time: a message for one task reaches it once the other task's tool
+    returned (asked or finished)."""
     await call.say("Book dinner on Friday", starts=restaurant)
     friday = await restaurant.task()
     await call.say("Book dinner on Saturday", starts=restaurant)
@@ -215,7 +216,7 @@ async def test_a_question_presented_with_no_words_is_not_offered_again_without_l
 async def test_q1_two_tasks_questions_are_asked_together(delegation: Delegation) -> None:
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
-        friday = await dinners(call, restaurant)
+        friday = await two_dinner_requests(call, restaurant)
         async with call.speaking("Is there parking?", reply="Yes, there is parking."):
             await friday.ask(FRIDAY)
             saturday = await restaurant.task()
@@ -239,7 +240,7 @@ async def test_q1_an_answer_for_one_of_two_questions_leaves_the_other_pending(
 ) -> None:
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
-        friday = await dinners(call, restaurant)
+        friday = await two_dinner_requests(call, restaurant)
         async with call.speaking("Is there parking?", reply="Yes, there is parking."):
             await friday.ask(FRIDAY)
             saturday = await restaurant.task()
@@ -262,7 +263,7 @@ async def test_q1_at_most_two_questions_are_asked_before_the_person_speaks(
 ) -> None:
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
-        friday = await dinners(call, restaurant)
+        friday = await two_dinner_requests(call, restaurant)
         await call.say("Book dinner on Sunday", starts=restaurant)
         async with call.speaking("Is there parking?", reply="Yes, there is parking."):
             await friday.ask(FRIDAY)
@@ -281,7 +282,7 @@ async def test_q1_at_most_two_questions_are_asked_before_the_person_speaks(
 async def test_six_for_both_answers_both_questions(delegation: Delegation) -> None:
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
-        friday = await dinners(call, restaurant)
+        friday = await two_dinner_requests(call, restaurant)
         async with call.speaking("Is there parking?", reply="Yes, there is parking."):
             await friday.ask(FRIDAY)
             saturday = await restaurant.task()
@@ -315,7 +316,7 @@ async def test_q2_a_side_question_does_not_close_a_pending_question(delegation: 
 async def test_q3_a_bare_six_with_two_open_questions_is_clarified(delegation: Delegation) -> None:
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
-        friday = await dinners(call, restaurant)
+        friday = await two_dinner_requests(call, restaurant)
         async with call.speaking("Is there parking?", reply="Yes, there is parking."):
             await friday.ask(FRIDAY)
             saturday = await restaurant.task()
@@ -334,7 +335,7 @@ async def test_q3_a_bare_six_with_two_open_questions_is_clarified(delegation: De
 async def test_q3_a_bare_yes_confirms_only_the_heard_read_back(delegation: Delegation) -> None:
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
-        friday = await dinners(call, restaurant)
+        friday = await two_dinner_requests(call, restaurant)
         await friday.ask("A table for six on Friday at seven, is that right?")
         assert await call.hear() == "A table for six on Friday at seven, is that right?"
         saturday = await restaurant.task()
@@ -355,7 +356,7 @@ async def test_q5_another_tasks_question_is_not_held_for_the_answered_tasks_foll
 ) -> None:
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
-        friday = await dinners(call, restaurant)
+        friday = await two_dinner_requests(call, restaurant)
         await friday.ask(FRIDAY)
         assert await call.hear() == FRIDAY
         saturday = await restaurant.task()
@@ -423,7 +424,7 @@ async def test_q7_a_cut_off_pair_asks_again_only_the_unheard_question(
 ) -> None:
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
-        friday = await dinners(call, restaurant)
+        friday = await two_dinner_requests(call, restaurant)
         async with call.speaking("Is there parking?", reply="Yes, there is parking."):
             await friday.ask(FRIDAY)
             saturday = await restaurant.task()
@@ -459,7 +460,7 @@ async def test_an_answer_reaches_the_asked_task_while_another_tasks_question_wai
 ) -> None:
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
-        friday = await dinners(call, restaurant)
+        friday = await two_dinner_requests(call, restaurant)
         await friday.ask(FRIDAY)
         speech = await call.hearing()
         saturday = await restaurant.task()
@@ -575,7 +576,7 @@ async def test_c3_a_correction_after_the_answer_was_sent_reaches_its_task(
 async def test_c4_a_change_for_one_task_reaches_only_that_task(delegation: Delegation) -> None:
     restaurant = delegation.backend("restaurant", inbox="live")
     async with delegation.call() as call:
-        friday = await dinners(call, restaurant)
+        friday = await two_dinner_requests(call, restaurant)
         await friday.update("Looking for a table on Friday.")
         assert await call.hear() == "Looking for a table on Friday."
         saturday = await restaurant.task()
@@ -593,7 +594,7 @@ async def test_c4_a_change_for_one_task_reaches_only_that_task(delegation: Deleg
 async def test_c4_a_change_for_both_tasks_reaches_each(delegation: Delegation) -> None:
     restaurant = delegation.backend("restaurant", inbox="live")
     async with delegation.call() as call:
-        friday = await dinners(call, restaurant)
+        friday = await two_dinner_requests(call, restaurant)
         await friday.update("Looking for a table on Friday.")
         assert await call.hear() == "Looking for a table on Friday."
         saturday = await restaurant.task()
@@ -622,7 +623,7 @@ async def test_r1_a_result_waits_for_the_person_to_finish_speaking(delegation: D
 async def test_r2_two_results_ready_together_are_presented_together(delegation: Delegation) -> None:
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
-        friday = await dinners(call, restaurant)
+        friday = await two_dinner_requests(call, restaurant)
         async with call.speaking("Is there parking?", reply="Yes, there is parking."):
             await friday.finish("Friday's table is booked.")
             saturday = await restaurant.task()
@@ -637,7 +638,7 @@ async def test_r2_a_result_arriving_while_another_plays_is_presented_next(
 ) -> None:
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
-        friday = await dinners(call, restaurant)
+        friday = await two_dinner_requests(call, restaurant)
         await friday.finish("Your table for Friday evening is booked.")
         speech = await call.hearing()
         saturday = await restaurant.task()
@@ -678,7 +679,7 @@ async def test_a_result_arriving_while_a_question_plays_is_heard_after_it(
 ) -> None:
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
-        friday = await dinners(call, restaurant)
+        friday = await two_dinner_requests(call, restaurant)
         await friday.ask("How many people for dinner on Friday evening?")
         speech = await call.hearing()
         saturday = await restaurant.task()
@@ -712,7 +713,7 @@ async def test_s1_cutting_off_a_progress_note_leaves_the_work_running(
 async def test_s2_canceling_one_task_leaves_the_other_running(delegation: Delegation) -> None:
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
-        friday = await dinners(call, restaurant)
+        friday = await two_dinner_requests(call, restaurant)
         await friday.ask(FRIDAY)
         assert await call.hear() == FRIDAY
         saturday = await restaurant.task()

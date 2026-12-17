@@ -289,7 +289,8 @@ class Backend:
         finishes_when_cancelled: bool,
         worker: str | None,
     ) -> None:
-        self.director, self.name, self.inbox, self.calls = director, name, inbox, calls
+        self.director, self.name, self.calls = director, name, calls
+        self.inbox: Inbox = inbox
         self.finishes_when_cancelled = finishes_when_cancelled
         self.worker = worker
         self.storage: Callable[[], Storage] | None = None  # opens its process's store, once started
