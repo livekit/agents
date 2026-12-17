@@ -4,6 +4,7 @@ import asyncio
 import functools
 import inspect
 import itertools
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -585,6 +586,10 @@ class _FilteredToolset(AsyncToolset):
         self._inner = inner
         self._predicate = predicate
         self._views: dict[int, tuple[Toolset, _FilteredToolset]] = {}
+        # a view keeps its inner toolset alive, so an id is not reused while its entry exists
+        self._run_views: weakref.WeakValueDictionary[int, _FilteredToolset] = (
+            weakref.WeakValueDictionary()
+        )
 
     @property
     def tools(self) -> Sequence[Tool | Toolset]:
@@ -606,10 +611,9 @@ class _FilteredToolset(AsyncToolset):
         inner = self._inner.for_run(ctx)
         if inner is self._inner:
             return self
-        cached = self._views.get(id(inner))
-        if cached is None or cached[0] is not inner:
-            cached = self._views[id(inner)] = (inner, _FilteredToolset(inner, self._predicate))
-        return cached[1]
+        if (view := self._run_views.get(id(inner))) is None:
+            view = self._run_views[id(inner)] = _FilteredToolset(inner, self._predicate)
+        return view
 
 
 def tools_for_run(tools: Sequence[Tool | Toolset], ctx: RunContext[Any]) -> list[Tool | Toolset]:

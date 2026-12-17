@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import inspect
 import json
+import weakref
 from collections.abc import Awaitable, Callable
-from typing import Any, Protocol, Self, cast
+from typing import TYPE_CHECKING, Any, Protocol, Self, cast
 
 from .. import _core
 from .._generated import public_beta as _public
@@ -31,6 +32,9 @@ from ..voice.agent_run import ToolArgumentError, _Prepared, prepare_arguments
 from ..voice.events import CloseEvent, RunContext
 from . import workflows
 from .workflows import DtmfEvent
+
+if TYPE_CHECKING:
+    from ..voice.agent_session import VoiceSession
 
 __all__ = [
     "workflows",
@@ -140,7 +144,7 @@ class ToolSearchToolset(Toolset):
     """Exposes a single ``tool_search`` tool; the tools it finds are loaded into the context.
 
     Each tool is indexed as its own ``SearchItem``. A matched tool that belongs to a Toolset
-    loads the whole Toolset.
+    loads the whole Toolset. Each run, and each call for its whole length, loads its own tools.
     """
 
     def __init__(
@@ -159,6 +163,9 @@ class ToolSearchToolset(Toolset):
         self._loaded_tools: list[Tool | Toolset] = []
 
         self._search_items: list[SearchItem] = []
+        self._by_call: weakref.WeakKeyDictionary[VoiceSession[Any], _LoadedTools] = (
+            weakref.WeakKeyDictionary()
+        )
 
         self._search_tool = function_tool(
             self._handle_search,
@@ -171,6 +178,16 @@ class ToolSearchToolset(Toolset):
     @property
     def tools(self) -> list[Tool | Toolset]:
         return [self._search_tool, *self._loaded_tools]
+
+    def for_run(self, ctx: RunContext[Any]) -> Toolset:
+        """A view with its own loaded tools over this toolset's index, kept by a call for its
+        whole length."""
+        call = ctx.live_session
+        if call is None:
+            return _LoadedTools(self)
+        if (kept := self._by_call.get(call)) is None:
+            kept = self._by_call[call] = _LoadedTools(self)
+        return kept
 
     def _toolset_dependencies(self) -> list[Toolset]:
         return [tool for tool in self._tools if isinstance(tool, Toolset)]
@@ -236,6 +253,36 @@ class ToolSearchToolset(Toolset):
         result = self._strategy.cleanup()
         if inspect.isawaitable(result):
             await result
+
+
+class _LoadedTools(Toolset):
+    """What one run or call loaded from a shared ``ToolSearchToolset``."""
+
+    def __init__(self, source: ToolSearchToolset) -> None:
+        super().__init__(id=source.id)
+        self._source = source
+        self._loaded_tools: list[Tool | Toolset] = []
+        self._search_tool = function_tool(
+            self._handle_search, raw_schema=source._search_tool.info.raw_schema
+        )
+
+    @property
+    def tools(self) -> list[Tool | Toolset]:
+        return [self._search_tool, *self._loaded_tools]
+
+    def _toolset_dependencies(self) -> list[Toolset]:
+        return [self._source]
+
+    async def _handle_search(self, raw_arguments: dict[str, object]) -> str:
+        query = str(raw_arguments.get("query", ""))
+        tools = await self._source._search_tools(query)
+        loaded: str = _core.tool_search_loaded(query, len(tools))
+        self._loaded_tools = tools
+        return loaded
+
+    async def aclose(self) -> None:
+        await super().aclose()
+        self._loaded_tools = []
 
 
 class KeywordSearchStrategy:
@@ -315,6 +362,10 @@ class ToolProxyToolset(ToolSearchToolset):
     @property
     def tools(self) -> list[Tool | Toolset]:
         return [self._search_tool, self._call_tool]
+
+    def for_run(self, ctx: RunContext[Any]) -> Toolset:
+        """This toolset: its tools are fixed, so runs and calls share it."""
+        return self
 
     async def setup(self) -> Self:
         await super().setup()

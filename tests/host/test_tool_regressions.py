@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import json
 import logging
@@ -24,10 +25,11 @@ from livekit.agents import (
     function_tool,
     llm,
 )
-from livekit.agents.llm import ChatContext, Tool, ToolContext
+from livekit.agents.beta import ToolSearchToolset
+from livekit.agents.llm import ChatContext, Tool, ToolContext, Toolset
 from livekit.agents.llm.utils import to_openai_response_format
 from livekit.agents.types import FlushSentinel
-from tests.fakes import FakeLLM, last_input, tool_call
+from tests.fakes import FakeLLM, Reply, last_input, tool_call
 
 P = ParamSpec("P")
 
@@ -579,3 +581,82 @@ async def test_a_verbatim_question_reaches_the_person_as_written(on_call: bool) 
             if i.type == "message" and i.role == "assistant"
         ]
         assert said == [QUESTION]
+
+
+def _offered(model: FakeLLM) -> list[set[str]]:
+    return [{tool.id for tool in tools} for tools in model.tools]
+
+
+def _search_desk(*, filtered: bool = False) -> Agent:
+    @function_tool
+    async def refund_order() -> str:
+        """Refund an order."""
+        return "refunded"
+
+    @function_tool
+    async def book_table() -> str:
+        """Book a table."""
+        return "booked"
+
+    search: Toolset = ToolSearchToolset(id="search", tools=[refund_order, book_table])
+    if filtered:
+        search = search.filtered(lambda tool: True)
+    return Agent(instructions="Help.", tools=[search])
+
+
+# Catches: loaded tools kept on the shared toolset, so a call that started after another call's
+# search was offered the other call's tools.
+@pytest.mark.parametrize("filtered", [False, True], ids=["plain", "filtered"])
+async def test_a_tool_search_loads_tools_for_its_own_call_only(filtered: bool) -> None:
+    desk = _search_desk(filtered=filtered)
+    first = FakeLLM([tool_call("tool_search", query="refund"), "found"])
+    second = FakeLLM(["hello"])
+    async with VoiceSession(llm=first) as a, VoiceSession(llm=second) as b:
+        await a.start(desk)
+        await a.generate_reply(user_input="refund me")
+        await b.start(desk)
+        await b.generate_reply(user_input="hi")
+
+    assert _offered(second) == [{"tool_search"}]
+
+
+# Catches: the same leak between concurrent text runs of one agent.
+async def test_a_tool_search_loads_tools_for_its_own_run_only() -> None:
+    searched, release = asyncio.Event(), asyncio.Event()
+
+    @function_tool
+    async def refund_order() -> str:
+        """Refund an order."""
+        searched.set()
+        await release.wait()
+        return "refunded"
+
+    def reply(ctx: ChatContext) -> Reply:
+        user = next(i.text_content for i in ctx.items if i.type == "message" and i.role == "user")
+        last = ctx.items[-1]
+        if user == "hi" or (last.type == "function_call_output" and last.name == "refund_order"):
+            return "done"
+        if last.type == "function_call_output":
+            return tool_call("refund_order")
+        return tool_call("tool_search", query="refund")
+
+    model = FakeLLM(reply)
+    desk = Agent(
+        instructions="Help.",
+        llm=model,
+        tools=[ToolSearchToolset(id="search", tools=[refund_order])],
+    )
+    async with asyncio.timeout(5):
+        running = asyncio.create_task(desk.run("refund me"))
+        await searched.wait()
+        await desk.run("hi")
+        release.set()
+        result = await running
+
+    assert result.status == "completed" and result.output == "done"
+    assert _offered(model) == [
+        {"tool_search"},
+        {"tool_search", "refund_order"},
+        {"tool_search"},
+        {"tool_search", "refund_order"},
+    ]
