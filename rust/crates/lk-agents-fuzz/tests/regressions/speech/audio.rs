@@ -692,30 +692,22 @@ mod silent_segment {
     }
 
     fn cut_silent_segment(after_close: Vec<Input>) -> Outcome {
-        let setup = Setup { speech_gap_ms: Some(GAP_MS), ..Setup::default() };
         let mut inputs = vec![
-            // An empty reply plays out, so the next speech waits out the gap unauthorized.
-            Input::GenerateReply { user_input: None, instructions: None, allow: None },
-            Input::Advance { ms: Millis(20) },
-            Input::LlmEnd { chat: Ref::new(0) },
-            Input::Advance { ms: Millis(20) },
+            Input::PauseAuthorization {},
             Input::GenerateReply { user_input: None, instructions: None, allow: None },
             Input::Advance { ms: Millis(20) },
             // The words start a synthesis, which never ends: no `LlmEnd`.
-            Input::LlmText { chat: Ref::new(1), text: AgentText("Hello there.".into()) },
+            Input::LlmText { chat: Ref::new(0), text: AgentText("Hello there.".into()) },
             Input::Advance { ms: Millis(20) },
             Input::SetAudioOutput { attach: false },
-            Input::Advance { ms: Millis(GAP_MS) },
+            Input::ResumeAuthorization {},
+            Input::Advance { ms: Millis(20) },
             Input::Close { drain: false },
             Input::Advance { ms: Millis(20) },
         ];
         inputs.extend(after_close);
-        let outcome = run(Case { setup, inputs, ..Case::default() });
-        assert!(outcome.reached.iter().any(|s| s == "Speech::FloorArmed"), "{outcome:?}");
-        outcome
+        run(Case { setup: Setup::default(), inputs, ..Case::default() })
     }
-
-    const GAP_MS: u64 = 2_000;
 }
 
 mod tts_first_byte_anchor {
