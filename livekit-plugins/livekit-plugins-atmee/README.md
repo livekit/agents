@@ -135,6 +135,11 @@ the speech it voices and ends with the job. An agent session never closes its ag
 call `aclose()` on one you stop using before the job ends, as the example does when its agent
 hands off.
 
+A speech session opened while the `AvatarSession` of the same avatar renders is linked to that
+render and shares its slot among your plan's concurrent sessions. One opened for another avatar,
+or before the avatar has started, takes a slot of its own for as long as it lasts: starting the
+agent session first opens it then, so start the avatar first, as above, to use one slot.
+
 ## AvatarSession parameters
 
 | Parameter | Default | Description |
