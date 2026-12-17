@@ -1,11 +1,22 @@
 import asyncio
+import copy
 import enum
 import json
 from typing import Annotated, Any, Literal
 from unittest.mock import MagicMock
 
+import jsonschema
 import pytest
-from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, PositiveInt, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    Field,
+    PositiveInt,
+    TypeAdapter,
+    ValidationError,
+)
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from livekit.agents import Agent
 from livekit.agents.llm import (
@@ -18,7 +29,11 @@ from livekit.agents.llm import (
     Toolset,
     function_tool,
 )
-from livekit.agents.llm._strict import to_strict_json_schema
+from livekit.agents.llm._strict import (
+    _ensure_strict_json_schema,
+    resolve_ref,
+    to_strict_json_schema,
+)
 from livekit.agents.llm.utils import (
     _json_schema_allows_null,
     build_legacy_openai_schema,
@@ -879,8 +894,521 @@ class TestStrictJsonSchema:
     def test_non_nullable_enum_excludes_null(self):
         schema = to_strict_json_schema(_NonNullableEnumModel)
         status = schema["properties"]["status"]
-        assert None not in status["enum"], f"enum should not contain None: {status}"
+        assert None not in status["enum"], f"enum should contain None: {status}"
         assert "null" not in status.get("type", []), f"type should not contain 'null': {status}"
+
+
+class _RecursiveStep(BaseModel):
+    name: str
+    next: Annotated["_RecursiveStep", Field(description="next step")] | None = None
+
+
+class _RecursiveItem(BaseModel):
+    name: str
+    children: list[Annotated["_RecursiveItem", Field(description="child item")]]
+
+
+class _RequiredRecursiveNode(BaseModel):
+    name: str
+    child: Annotated["_RequiredRecursiveNode", Field(description="required child")]
+
+
+class _MutualNodeA(BaseModel):
+    name: str
+    b: Annotated["_MutualNodeB", Field(description="node b")] | None = None
+
+
+class _MutualNodeB(BaseModel):
+    name: str
+    a: Annotated[_MutualNodeA, Field(description="node a")] | None = None
+
+
+_MutualNodeA.model_rebuild()
+
+
+class _MutualListA(BaseModel):
+    label: str
+    bs: list[Annotated["_MutualListB", Field(description="list of b")]]
+
+
+class _MutualListB(BaseModel):
+    label: str
+    as_: list[Annotated[_MutualListA, Field(description="list of a")]]
+
+
+_MutualListA.model_rebuild()
+
+
+class _CycleA(BaseModel):
+    b: Annotated["_CycleB", Field(description="to b")] | None = None
+
+
+class _CycleB(BaseModel):
+    c: Annotated["_CycleC", Field(description="to c")] | None = None
+
+
+class _CycleC(BaseModel):
+    a: Annotated[_CycleA, Field(description="back to a")] | None = None
+
+
+_CycleA.model_rebuild()
+_CycleB.model_rebuild()
+
+
+class _MultiBranchRecursive(BaseModel):
+    name: str
+    nxt: Annotated["_MultiBranchRecursive", Field(description="next branch")] | int | None = None
+
+
+class _BothDescsRecursive(BaseModel):
+    name: str
+    nxt: Annotated["_BothDescsRecursive", Field(description="inner desc")] | None = Field(
+        default=None, description="outer desc"
+    )
+
+
+class _MultiSiblingRecursive(BaseModel):
+    name: str
+    nxt: (
+        Annotated[
+            "_MultiSiblingRecursive",
+            Field(
+                description="multi sibling",
+                title="CustomTitle",
+                examples=[{"name": "leaf", "nxt": None}],
+            ),
+        ]
+        | None
+    ) = None
+
+
+class _ReversedNullableRecursive(BaseModel):
+    name: str
+    nxt: None | Annotated["_ReversedNullableRecursive", Field(description="reversed next")] = None
+
+
+class _KeywordNamedFieldsA(BaseModel):
+    default: Annotated["_KeywordNamedFieldsB", Field(description="default field")] | None = None
+
+
+class _KeywordNamedFieldsB(BaseModel):
+    enum: Annotated[_KeywordNamedFieldsA, Field(description="enum field")] | None = None
+
+
+_KeywordNamedFieldsA.model_rebuild()
+
+
+class _NonRecursiveLeaf(BaseModel):
+    value: int
+
+
+class _DiamondNonRecursive(BaseModel):
+    first: Annotated[_NonRecursiveLeaf, Field(description="first leaf")]
+    second: Annotated[_NonRecursiveLeaf, Field(description="second leaf")]
+
+
+class _MiddleHoldingRecursive(BaseModel):
+    items: list[Annotated[_RecursiveItem, Field(description="middle item")]]
+
+
+class _OuterHoldingMiddle(BaseModel):
+    middle: Annotated[_MiddleHoldingRecursive, Field(description="outer middle")]
+
+
+@pydantic_dataclass
+class _RecursiveDataclassNode:
+    val: int
+    next: Annotated["_RecursiveDataclassNode", Field(description="next dc node")] | None = None
+
+
+def _assert_valid_strict_schema(schema: dict[str, Any]) -> None:
+    """Assert OpenAI strict JSON Schema invariants and JSON serializability."""
+    # Must serialize with zero Python reference cycles.
+    json.dumps(schema)
+    # Must be a valid Draft 2020-12 JSON Schema.
+    jsonschema.Draft202012Validator.check_schema(schema)
+
+    assert schema.get("type") == "object", f"root must be object: {schema}"
+    assert "$ref" not in schema, f"root must not have $ref: {schema}"
+    assert "anyOf" not in schema, f"root must not have anyOf: {schema}"
+
+    def _walk(node: object, path: str = "$") -> None:
+        if isinstance(node, dict):
+            if "$ref" in node:
+                assert len(node) == 1, f"$ref has disallowed siblings at {path}: {sorted(node)}"
+                ref = node["$ref"]
+                assert isinstance(ref, str)
+                target = resolve_ref(root=schema, ref=ref)
+                assert isinstance(target, dict), f"$ref target missing at {path}: {ref}"
+            assert "oneOf" not in node, f"oneOf not allowed at {path}: {node}"
+            assert "default" not in node, f"default not allowed at {path}: {node}"
+            assert "title" not in node, f"title not allowed at {path}: {node}"
+            assert "discriminator" not in node, f"discriminator not allowed at {path}: {node}"
+            assert node != {}, f"empty schema not allowed at {path}"
+
+            typ = node.get("type")
+            is_obj = typ == "object" or (isinstance(typ, list) and "object" in typ)
+            if is_obj:
+                assert node.get("additionalProperties") is False, (
+                    f"object missing additionalProperties=false at {path}: {node}"
+                )
+                props = node.get("properties")
+                if isinstance(props, dict) and props:
+                    assert node.get("required") == list(props.keys()), (
+                        f"required must match properties at {path}: {node}"
+                    )
+
+            for k, v in node.items():
+                if k in ("examples", "enum", "const"):
+                    continue
+                if k in ("properties", "$defs", "definitions") and isinstance(v, dict):
+                    for child_name, child_schema in v.items():
+                        _walk(child_schema, f"{path}.{k}.{child_name}")
+                else:
+                    _walk(v, f"{path}.{k}")
+        elif isinstance(node, list):
+            for i, item in enumerate(node):
+                _walk(item, f"{path}[{i}]")
+
+    _walk(schema)
+
+
+class TestRecursiveStrictJsonSchema:
+    @pytest.mark.parametrize("null_sentinel", [False, True])
+    def test_nullable_recursive_field_with_description(self, null_sentinel: bool):
+        schema = to_strict_json_schema(_RecursiveStep, null_sentinel_for_defaults=null_sentinel)
+        _assert_valid_strict_schema(schema)
+
+        next_prop = schema["properties"]["next"]
+        assert next_prop == {
+            "anyOf": [{"$ref": "#/$defs/_RecursiveStep"}, {"type": "null"}],
+            "description": "next step",
+        }
+        assert schema["$defs"]["_RecursiveStep"]["properties"]["next"] == next_prop
+        assert _json_schema_allows_null(next_prop, root=schema)
+
+        validator = jsonschema.Draft202012Validator(schema)
+        validator.validate({"name": "a", "next": None})
+        validator.validate({"name": "a", "next": {"name": "b", "next": None}})
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate({"name": "a", "next": {"name": "b", "extra": 1, "next": None}})
+
+    @pytest.mark.parametrize("null_sentinel", [False, True])
+    def test_list_recursive_field_with_description(self, null_sentinel: bool):
+        schema = to_strict_json_schema(_RecursiveItem, null_sentinel_for_defaults=null_sentinel)
+        _assert_valid_strict_schema(schema)
+
+        items_schema = schema["properties"]["children"]["items"]
+        assert items_schema == {
+            "anyOf": [{"$ref": "#/$defs/_RecursiveItem"}],
+            "description": "child item",
+        }
+        assert schema["$defs"]["_RecursiveItem"]["properties"]["children"]["items"] == items_schema
+
+        validator = jsonschema.Draft202012Validator(schema)
+        validator.validate({"name": "root", "children": []})
+        validator.validate(
+            {
+                "name": "root",
+                "children": [{"name": "c1", "children": [{"name": "c2", "children": []}]}],
+            }
+        )
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate({"name": "root", "children": [{"name": "missing_children"}]})
+
+    def test_required_recursive_field_with_description(self):
+        schema = to_strict_json_schema(_RequiredRecursiveNode)
+        _assert_valid_strict_schema(schema)
+
+        child_prop = schema["properties"]["child"]
+        assert child_prop == {
+            "anyOf": [{"$ref": "#/$defs/_RequiredRecursiveNode"}],
+            "description": "required child",
+        }
+
+    def test_mutual_recursion_nullable_with_descriptions(self):
+        schema = to_strict_json_schema(_MutualNodeA)
+        _assert_valid_strict_schema(schema)
+
+        assert schema["properties"]["b"] == {
+            "anyOf": [{"$ref": "#/$defs/_MutualNodeB"}, {"type": "null"}],
+            "description": "node b",
+        }
+        assert schema["$defs"]["_MutualNodeA"]["properties"]["b"] == {
+            "anyOf": [{"$ref": "#/$defs/_MutualNodeB"}, {"type": "null"}],
+            "description": "node b",
+        }
+        assert schema["$defs"]["_MutualNodeB"]["properties"]["a"] == {
+            "anyOf": [{"$ref": "#/$defs/_MutualNodeA"}, {"type": "null"}],
+            "description": "node a",
+        }
+
+        validator = jsonschema.Draft202012Validator(schema)
+        validator.validate({"name": "a1", "b": {"name": "b1", "a": {"name": "a2", "b": None}}})
+
+    def test_mutual_recursion_list_with_descriptions(self):
+        schema = to_strict_json_schema(_MutualListA)
+        _assert_valid_strict_schema(schema)
+
+        assert schema["$defs"]["_MutualListA"]["properties"]["bs"]["items"] == {
+            "anyOf": [{"$ref": "#/$defs/_MutualListB"}],
+            "description": "list of b",
+        }
+        assert schema["$defs"]["_MutualListB"]["properties"]["as_"]["items"] == {
+            "anyOf": [{"$ref": "#/$defs/_MutualListA"}],
+            "description": "list of a",
+        }
+
+    def test_three_way_mutual_recursion_with_descriptions(self):
+        schema = to_strict_json_schema(_CycleA)
+        _assert_valid_strict_schema(schema)
+
+        assert schema["$defs"]["_CycleA"]["properties"]["b"]["description"] == "to b"
+        assert schema["$defs"]["_CycleB"]["properties"]["c"]["description"] == "to c"
+        assert schema["$defs"]["_CycleC"]["properties"]["a"]["description"] == "back to a"
+
+    def test_multi_branch_union_preserves_branch_description(self):
+        schema = to_strict_json_schema(_MultiBranchRecursive)
+        _assert_valid_strict_schema(schema)
+
+        nxt = schema["properties"]["nxt"]
+        assert "description" not in nxt
+        assert nxt["anyOf"] == [
+            {"anyOf": [{"$ref": "#/$defs/_MultiBranchRecursive"}], "description": "next branch"},
+            {"type": "integer"},
+            {"type": "null"},
+        ]
+
+        validator = jsonschema.Draft202012Validator(schema)
+        validator.validate({"name": "a", "nxt": 42})
+        validator.validate({"name": "a", "nxt": None})
+        validator.validate({"name": "a", "nxt": {"name": "b", "nxt": None}})
+
+    def test_colliding_outer_and_inner_descriptions_both_preserved(self):
+        schema = to_strict_json_schema(_BothDescsRecursive)
+        _assert_valid_strict_schema(schema)
+
+        nxt = schema["properties"]["nxt"]
+        assert nxt == {
+            "description": "outer desc",
+            "anyOf": [
+                {"anyOf": [{"$ref": "#/$defs/_BothDescsRecursive"}], "description": "inner desc"},
+                {"type": "null"},
+            ],
+        }
+
+    def test_multiple_siblings_and_reversed_nullable_union(self):
+        schema = to_strict_json_schema(_MultiSiblingRecursive)
+        _assert_valid_strict_schema(schema)
+
+        nxt = schema["properties"]["nxt"]
+        assert nxt == {
+            "anyOf": [{"$ref": "#/$defs/_MultiSiblingRecursive"}, {"type": "null"}],
+            "description": "multi sibling",
+            "examples": [{"name": "leaf", "nxt": None}],
+        }
+
+        rev_schema = to_strict_json_schema(_ReversedNullableRecursive)
+        _assert_valid_strict_schema(rev_schema)
+        assert rev_schema["properties"]["nxt"] == {
+            "anyOf": [{"$ref": "#/$defs/_ReversedNullableRecursive"}, {"type": "null"}],
+            "description": "reversed next",
+        }
+
+        # Raw schema with {"type": "null"} placed first preserves variant order.
+        raw_null_first: dict[str, Any] = {
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "properties": {
+                        "nxt": {
+                            "anyOf": [
+                                {"type": "null"},
+                                {"$ref": "#/$defs/Node", "description": "null-first next"},
+                            ]
+                        }
+                    },
+                }
+            },
+            "$ref": "#/$defs/Node",
+        }
+        strict_null_first = _ensure_strict_json_schema(
+            raw_null_first, path=(), root=raw_null_first, null_sentinel_for_defaults=False
+        )
+        _assert_valid_strict_schema(strict_null_first)
+        assert strict_null_first["properties"]["nxt"] == {
+            "anyOf": [{"type": "null"}, {"$ref": "#/$defs/Node"}],
+            "description": "null-first next",
+        }
+
+    def test_mutual_recursion_with_schema_keyword_property_names(self):
+        # Property names matching JSON Schema keywords ("default", "enum") must still be
+        # traversed when detecting mutual recursion cycles.
+        schema = to_strict_json_schema(_KeywordNamedFieldsA)
+        _assert_valid_strict_schema(schema)
+        assert schema["$defs"]["_KeywordNamedFieldsA"]["properties"]["default"] == {
+            "anyOf": [{"$ref": "#/$defs/_KeywordNamedFieldsB"}, {"type": "null"}],
+            "description": "default field",
+        }
+        assert schema["$defs"]["_KeywordNamedFieldsB"]["properties"]["enum"] == {
+            "anyOf": [{"$ref": "#/$defs/_KeywordNamedFieldsA"}, {"type": "null"}],
+            "description": "enum field",
+        }
+
+    def test_non_recursive_ref_with_description_inlines_without_aliasing(self):
+        schema = to_strict_json_schema(_DiamondNonRecursive)
+        _assert_valid_strict_schema(schema)
+
+        first = schema["properties"]["first"]
+        second = schema["properties"]["second"]
+        assert first["type"] == "object"
+        assert first["description"] == "first leaf"
+        assert second["type"] == "object"
+        assert second["description"] == "second leaf"
+        assert first["properties"] is not second["properties"]
+        assert first["properties"] is not schema["$defs"]["_NonRecursiveLeaf"]["properties"]
+        assert first["properties"]["value"] is not second["properties"]["value"]
+        assert (
+            first["properties"]["value"]
+            is not schema["$defs"]["_NonRecursiveLeaf"]["properties"]["value"]
+        )
+
+    def test_non_recursive_wrapper_chain_around_recursive_model(self):
+        schema = to_strict_json_schema(_OuterHoldingMiddle)
+        _assert_valid_strict_schema(schema)
+
+        middle = schema["properties"]["middle"]
+        assert middle["type"] == "object"
+        assert middle["description"] == "outer middle"
+        # Inside the inlined _RecursiveItem, the recursive children.items must stay a ref wrapper
+        # rather than being unwrapped and re-inlined on the outer pass.
+        item_schema = middle["properties"]["items"]["items"]
+        assert item_schema["type"] == "object"
+        assert item_schema["description"] == "middle item"
+        assert item_schema["properties"]["children"]["items"] == {
+            "anyOf": [{"$ref": "#/$defs/_RecursiveItem"}],
+            "description": "child item",
+        }
+
+    def test_recursive_type_adapter_dataclass(self):
+        schema = to_strict_json_schema(TypeAdapter(_RecursiveDataclassNode))
+        _assert_valid_strict_schema(schema)
+        assert schema["properties"]["next"] == {
+            "anyOf": [{"$ref": "#/$defs/_RecursiveDataclassNode"}, {"type": "null"}],
+            "description": "next dc node",
+        }
+
+    def test_function_tool_with_recursive_described_models(self):
+        @function_tool
+        async def run_workflow(step: _RecursiveStep, item: _RecursiveItem) -> str:
+            """Run a recursive workflow.
+
+            Args:
+                step: The starting step.
+                item: The root item.
+            """
+            return f"{step.name}:{item.name}"
+
+        tool_schema = build_strict_openai_schema(run_workflow)
+        params = tool_schema["function"]["parameters"]
+        _assert_valid_strict_schema(params)
+
+        assert params["properties"]["step"]["description"] == "The starting step."
+        assert params["properties"]["step"]["properties"]["next"] == {
+            "anyOf": [{"$ref": "#/$defs/_RecursiveStep"}, {"type": "null"}],
+            "description": "next step",
+        }
+        assert params["properties"]["item"]["description"] == "The root item."
+        assert params["properties"]["item"]["properties"]["children"]["items"] == {
+            "anyOf": [{"$ref": "#/$defs/_RecursiveItem"}],
+            "description": "child item",
+        }
+
+        args, _ = prepare_function_arguments(
+            fnc=run_workflow,
+            json_arguments=json.dumps(
+                {
+                    "step": {"name": "s1", "next": {"name": "s2", "next": None}},
+                    "item": {"name": "i1", "children": [{"name": "i2", "children": []}]},
+                }
+            ),
+        )
+        assert isinstance(args[0], _RecursiveStep)
+        assert args[0].next is not None and args[0].next.name == "s2"
+        assert isinstance(args[1], _RecursiveItem)
+        assert args[1].children[0].name == "i2"
+
+    def test_raw_allof_and_open_anyof_recursive_refs_and_idempotency(self):
+        # allOf single-element wrapper around recursive $ref + description
+        allof_raw: dict[str, Any] = {
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "properties": {
+                        "next": {
+                            "allOf": [{"$ref": "#/$defs/Node"}],
+                            "description": "via allOf",
+                        },
+                        "open_next": {
+                            "anyOf": [{"$ref": "#/$defs/Node"}, {}],
+                            "description": "via open anyOf",
+                        },
+                    },
+                }
+            },
+            "$ref": "#/$defs/Node",
+        }
+        strict = _ensure_strict_json_schema(
+            allof_raw, path=(), root=allof_raw, null_sentinel_for_defaults=False
+        )
+        _assert_valid_strict_schema(strict)
+        assert strict["properties"]["next"] == {
+            "anyOf": [{"$ref": "#/$defs/Node"}],
+            "description": "via allOf",
+        }
+        assert strict["properties"]["open_next"] == {
+            "anyOf": [{"$ref": "#/$defs/Node"}],
+            "description": "via open anyOf",
+        }
+
+        # Re-running _ensure_strict_json_schema must be idempotent.
+        again_input = copy.deepcopy(strict)
+        again = _ensure_strict_json_schema(
+            again_input, path=(), root=again_input, null_sentinel_for_defaults=False
+        )
+        assert again == strict
+
+    def test_constraining_sibling_not_hoisted_onto_nullable_union(self):
+        # If a single-ref anyOf branch carries a constraining keyword (not pure annotation),
+        # flattening it onto the enclosing nullable union would break nullability.
+        raw: dict[str, Any] = {
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "next": {
+                            "anyOf": [
+                                {
+                                    "anyOf": [{"$ref": "#/$defs/Node"}],
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                },
+                                {"type": "null"},
+                            ]
+                        },
+                    },
+                }
+            },
+            "$ref": "#/$defs/Node",
+        }
+        strict = _ensure_strict_json_schema(
+            raw, path=(), root=raw, null_sentinel_for_defaults=False
+        )
+        _assert_valid_strict_schema(strict)
+        assert _json_schema_allows_null(strict["properties"]["next"], root=strict)
+        validator = jsonschema.Draft202012Validator(strict)
+        validator.validate({"name": "a", "next": None})
 
 
 class _SentinelChildModel(BaseModel):
