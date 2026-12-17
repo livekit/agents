@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,6 +34,7 @@ from livekit.agents.llm import (
     ToolError,
 )
 from livekit.agents.storage import ContextStore, Storage, Thread
+from livekit.agents.types import NOT_GIVEN
 from livekit.agents.voice import ModelSettings
 from tests.fakes import FakeLLM, tool_call
 
@@ -671,3 +673,136 @@ async def test_a_plan_written_in_one_thread_is_not_visible_in_another(
     finally:
         first._close()
         second._close()
+
+
+# --- a required plan: write_plan forced while it is missing -----------------------------------
+
+
+class ChoiceLLM(FakeLLM):
+    """A fake model that keeps each request's tool choice."""
+
+    def __init__(self, replies: Any) -> None:
+        super().__init__(replies)
+        self.choices: list[object] = []
+
+    def chat(self, *, chat_ctx: ChatContext, tool_choice: object = NOT_GIVEN, **kwargs: Any) -> Any:
+        self.choices.append(tool_choice)
+        return super().chat(chat_ctx=chat_ctx, **kwargs)
+
+
+FORCED = {"type": "function", "function": {"name": "write_plan"}}
+
+
+def planner(ledger: TaskLedger, model: FakeLLM) -> Agent[Any, Any]:
+    async def get_line(ctx: RunContext) -> str:
+        """Look up the line."""
+        return '{"data_used_gb": 1}'
+
+    async def line_test(ctx: RunContext) -> str:
+        """Run a line test."""
+        return "ok"
+
+    return Agent(
+        instructions="Help.",
+        llm=ledger.plan_llm(model),
+        tools=[
+            function_tool(get_line, name="get_line"),
+            function_tool(line_test, name="line_test"),
+            ledger.plan_tool(["get_line", "line_test"]),
+        ],
+    )
+
+
+PLAN_ARGS = {
+    "situation": "slow internet",
+    "steps": [
+        {"name": "look up line", "tool": "get_line", "by": "agent"},
+        {"name": "restart router", "tool": "", "by": "person"},
+    ],
+}
+
+
+async def test_a_required_plan_forces_write_plan_on_the_first_request(
+    open_store: OpenStore,
+) -> None:
+    ledger = TaskLedger(await open_store("back"), plans="required")
+    await ledger.require_plan("Slow connection")
+    model = ChoiceLLM([tool_call("write_plan", **PLAN_ARGS), tool_call("get_line"), "Done."])
+
+    await planner(ledger, model).run("my internet is slow")
+
+    assert model.choices[0] == FORCED
+    assert all(choice is NOT_GIVEN for choice in model.choices[1:])
+    assert ledger.plan_progress is not None
+    tracker = await ledger.plan_progress.load()
+    # the plan is kept under the situation the run was given
+    procedure = tracker.procedure("Slow connection")
+    assert procedure is not None
+    assert [s.name for s in procedure.steps] == ["look up line", "restart router"]
+
+
+async def test_a_situation_with_a_plan_is_not_forced(open_store: OpenStore) -> None:
+    ledger = TaskLedger(await open_store("back"), plans="required")
+    await ledger.require_plan("Slow connection")
+    await planner(ledger, ChoiceLLM([tool_call("write_plan", **PLAN_ARGS), "Planned."])).run("slow")
+
+    await ledger.require_plan("Slow connection")
+    model = ChoiceLLM([tool_call("get_line"), "Done."])
+    await planner(ledger, model).run("still slow")
+
+    assert model.choices == [NOT_GIVEN, NOT_GIVEN]
+
+
+async def test_a_new_situation_is_forced_again(open_store: OpenStore) -> None:
+    ledger = TaskLedger(await open_store("back"), plans="required")
+    await ledger.require_plan("Slow connection")
+    await planner(ledger, ChoiceLLM([tool_call("write_plan", **PLAN_ARGS), "Planned."])).run("slow")
+
+    await ledger.require_plan("Billing")
+    model = ChoiceLLM([tool_call("write_plan", **PLAN_ARGS), "Planned."])
+    await planner(ledger, model).run("and my bill")
+
+    assert model.choices[0] == FORCED
+    assert ledger.plan_progress is not None
+    tracker = await ledger.plan_progress.load()
+    assert (
+        tracker.procedure("Billing") is not None
+        and tracker.procedure("Slow connection") is not None
+    )
+
+
+async def test_at_most_two_requests_are_forced_per_situation(
+    open_store: OpenStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    ledger = TaskLedger(await open_store("back"), plans="required")
+    await ledger.require_plan("Slow connection")
+    bad = {"situation": "x", "steps": [{"name": "wipe", "tool": "wipe_line", "by": "agent"}]}
+    model = ChoiceLLM(
+        [
+            tool_call("write_plan", **bad),
+            tool_call("write_plan", **bad),
+            tool_call("get_line"),
+            "Done.",
+        ]
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = await planner(ledger, model).run("slow")
+
+    assert model.choices[:2] == [FORCED, FORCED]
+    assert all(choice is NOT_GIVEN for choice in model.choices[2:])
+    errors = [i.output for i in result.new_messages() if i.type == "function_call_output"][:2]
+    assert all("wipe_line is not one of your tools" in e for e in errors)
+    assert any(
+        "no plan written after the forced requests" in r.getMessage() for r in caplog.records
+    )
+
+
+async def test_an_advisory_plan_is_never_forced(open_store: OpenStore) -> None:
+    ledger = TaskLedger(await open_store("back"), plans=True)
+    await ledger.require_plan("Slow connection")
+    model = ChoiceLLM([tool_call("get_line"), "Done."])
+
+    await planner(ledger, model).run("slow")
+
+    assert model.choices == [NOT_GIVEN, NOT_GIVEN]

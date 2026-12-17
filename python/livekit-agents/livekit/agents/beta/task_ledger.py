@@ -67,7 +67,7 @@ from .._generated.tool_report import (
     ToolReport,
 )
 from ..a2a import _ExpertTool
-from ..llm import ChatChunk, ChatContext
+from ..llm import LLM, ChatChunk, ChatContext
 from ..llm.tool_context import (
     Completed,
     Failed,
@@ -569,14 +569,16 @@ class TaskLedger:
         self,
         store: LedgerStore,
         *,
-        plans: bool = False,
+        plans: bool | Literal["required"] = False,
         plan: PolicyPlan | Callable[[], PolicyPlan | None] | None = None,
     ) -> None:
         """Args:
         store: The thread's store, ``ctx.store`` or a session's ``ContextStore``.
         plans: Track the procedure being followed (``policy_plan``) beside the tasks: the plans
             the delegate writes with ``plan_tool``, the tools that succeeded and the steps the
-            person did. Its events live in this thread's store only.
+            person did. Its events live in this thread's store only. ``"required"`` makes the
+            delegate write a plan: after ``require_plan(situation)``, the delegate's model from
+            ``plan_llm`` forces ``write_plan`` until the situation has a plan.
         plan: A prepared ``PolicyPlan``, or a function returning the latest one; implies
             ``plans``. A plan the delegate writes for a situation replaces the prepared one.
         """
@@ -586,7 +588,9 @@ class TaskLedger:
         # the delegation calls running in this process, each with the entry it is on
         self._live: set[_CallWatcher] = set()
         self.plan_progress: PlanProgress | None = (
-            PlanProgress(store, plan) if plans or plan is not None else None
+            PlanProgress(store, plan, required=plans == "required")
+            if plans or plan is not None
+            else None
         )
         self._person_tool = False
 
@@ -739,6 +743,18 @@ class TaskLedger:
         """The ``write_plan`` tool for the delegate: ``Agent(tools=[*tools, ledger.plan_tool(names)])``.
         ``tools`` names the delegate's tools a step may name."""
         return self._progress().plan_tool(tools)
+
+    async def require_plan(self, situation: str) -> None:
+        """Name the situation of the delegate's next run. With ``plans="required"`` and no plan
+        for it in the thread, that run's requests force ``write_plan`` (``plan_llm``), and the plan
+        is recorded under ``situation``; with ``plans=True`` it only names it."""
+        await self._progress().require(situation)
+
+    def plan_llm(self, llm: LLM) -> LLM:
+        """The delegate's model: ``Agent(llm=ledger.plan_llm(model), ...)``. With
+        ``plans="required"`` it forces ``write_plan`` while the required plan is missing, at most
+        twice per situation; otherwise it is ``llm``."""
+        return self._progress().forcing_llm(llm)
 
     def person_step_tool(self) -> Tool:
         """The ``record_step`` tool for the frontend, which hears the person report a step they

@@ -36,10 +36,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeAlias
 
-from ..llm import ToolError
-from ..llm.tool_context import Tool, function_tool
+from ..llm import LLM, ChatContext, LLMStream, ToolError
+from ..llm.tool_context import Tool, ToolChoice, function_tool
 from ..log import logger
 from ..storage.context import Row
+from ..types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, APIConnectOptions, NotGivenOr
 
 __all__ = [
     "PLAN_TABLE",
@@ -731,7 +732,8 @@ class PlanProgress:
     transaction, so an event outlives the turn that recorded it. ``load`` reads every event;
     ``record`` appends one and applies it to ``tracker``. ``plan`` is the prepared plan, or a
     function returning the latest one; ``on_change`` sees each recorded event with the tracker
-    after it.
+    after it. With ``required``, a run whose situation (``require``) has no plan is made to
+    write one: ``forcing_llm`` forces ``write_plan`` on its requests until it does.
     """
 
     def __init__(
@@ -740,12 +742,70 @@ class PlanProgress:
         plan: PolicyPlan | Callable[[], PolicyPlan | None] | None = None,
         *,
         on_change: OnPlanChange | None = None,
+        required: bool = False,
     ) -> None:
         self._store = store
+        self.plan_required = required
         self._plan = plan
         self._on_change = on_change
         self._table_ready = False
         self.tracker = PlanTracker(self._current_plan())
+        # `require`: the situation the current run must have a plan for, and the requests this
+        # object forced per situation
+        self._required: str | None = None
+        self._forced: dict[str, int] = {}
+        self._forced_at: float | None = None
+
+    async def require(self, situation: str) -> None:
+        """Require a plan for ``situation`` in the runs that follow: while the thread has none,
+        a model request through ``forcing_llm`` must call ``write_plan``, and the plan it writes
+        is recorded under ``situation``. An empty situation requires nothing."""
+        await self.load()
+        self._required = situation.strip() or None
+
+    @property
+    def required(self) -> str | None:
+        return self._required
+
+    def needs_plan(self) -> bool:
+        """Whether the required situation has no plan yet, written or prepared."""
+        required = self._required
+        return required is not None and self.tracker.procedure(required) is None
+
+    def forced_request_ms(self) -> float | None:
+        """Milliseconds since the last forced request was sent; ``None`` when none was."""
+        if self._forced_at is None:
+            return None
+        return (time.monotonic() - self._forced_at) * 1000
+
+    def _force(self, tools: Sequence[Tool] | None, max_forced: int) -> bool:
+        if not self.needs_plan() or not any(t.id == WRITE_PLAN_TOOL for t in tools or ()):
+            return False
+        situation = self._required
+        assert situation is not None
+        sent = self._forced.get(situation, 0)
+        if sent >= max_forced:
+            if sent == max_forced:
+                logger.warning(
+                    "no plan written after the forced requests; going on without one",
+                    extra={"situation": situation, "forced": sent},
+                )
+                self._forced[situation] = sent + 1
+            return False
+        self._forced[situation] = sent + 1
+        self._forced_at = time.monotonic()
+        return True
+
+    def forcing_llm(self, llm: LLM, *, max_forced: int = 2) -> LLM:
+        """``llm`` for the agent that writes the plan: while ``require`` names a situation with no
+        plan, each request that offers ``write_plan`` is sent with ``tool_choice`` forcing it, at
+        most ``max_forced`` times per situation (a plan ``write_plan`` refused leaves none, so the
+        next request is forced again); after that, requests go as they are and a warning is
+        logged. Every other request is sent unchanged. Without ``required`` (an advisory plan),
+        ``llm`` itself."""
+        if not self.plan_required:
+            return llm
+        return _PlanForcingLLM(llm, self, max_forced)
 
     def _current_plan(self) -> PolicyPlan | None:
         plan = self._plan
@@ -838,7 +898,15 @@ class PlanProgress:
 
         async def write_plan(raw_arguments: dict[str, object]) -> str:
             procedure = _written(raw_arguments, names)
+            if self._required is not None and self.needs_plan():
+                # the plan for the required situation, under the name the run gave it
+                procedure = Procedure(
+                    situation=self._required,
+                    steps=procedure.steps,
+                    transfer_when=procedure.transfer_when,
+                )
             await self.record(PlanWritten(procedure))
+            self._forced_at = None
             remaining = self.tracker.remaining(procedure.situation)
             listed = "\n".join(_step_line(step) for step in remaining) or "(none)"
             return f"Plan recorded for {procedure.situation}. Remaining, in order:\n{listed}"
@@ -921,3 +989,61 @@ def _written(raw_arguments: Mapping[str, object], tools: Sequence[str]) -> Proce
         if str(c).strip()
     )
     return Procedure(situation=situation, steps=tuple(steps), transfer_when=transfer_when)
+
+
+_FORCE_WRITE_PLAN: ToolChoice = {"type": "function", "function": {"name": WRITE_PLAN_TOOL}}
+
+
+class _PlanForcingLLM(LLM):
+    """The delegate's model with ``write_plan`` forced while its required plan is missing.
+
+    An agent run has no per-request hook of its own (a voice session's ``llm_node`` is one); the
+    run calls its model's ``chat`` for each request, so the model is the place to choose that
+    request's ``tool_choice``.
+    """
+
+    def __init__(self, inner: LLM, progress: PlanProgress, max_forced: int) -> None:
+        super().__init__()
+        self._inner = inner
+        self._progress = progress
+        self._max_forced = max_forced
+
+    @property
+    def model(self) -> str:
+        return self._inner.model
+
+    @property
+    def provider(self) -> str:
+        return self._inner.provider
+
+    def chat(
+        self,
+        *,
+        chat_ctx: ChatContext,
+        tools: list[Tool] | None = None,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
+        extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
+    ) -> LLMStream:
+        if self._progress._force(tools, self._max_forced):
+            tool_choice = _FORCE_WRITE_PLAN
+            logger.info(
+                "plan request forced",
+                extra={"situation": self._progress.required},
+            )
+        return self._inner.chat(
+            chat_ctx=chat_ctx,
+            tools=tools,
+            conn_options=conn_options,
+            parallel_tool_calls=parallel_tool_calls,
+            tool_choice=tool_choice,
+            extra_kwargs=extra_kwargs,
+        )
+
+    def _core_retries_itself(self) -> bool:
+        # the wrapped model's retry policy stays the one layer that retries
+        return self._inner._core_retries_itself()
+
+    def prewarm(self, *, loop: Any = None) -> None:
+        self._inner.prewarm(loop=loop)
