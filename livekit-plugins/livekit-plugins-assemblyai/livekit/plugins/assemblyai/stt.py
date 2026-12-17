@@ -369,8 +369,13 @@ class STT(stt.STT):
 
         if model in _DEPRECATED_MODELS:
             logger.warning(
-                f"'{model}' is deprecated and will be removed after 2027-02-01, "
-                "use 'assemblyai-stt-3-7-realtime-agent' instead"
+                "speech_model is deprecated; AssemblyAI retires it, so switch to the replacement model",
+                extra={
+                    "speech_model": model,
+                    "replacement_model": "assemblyai-stt-3-7-realtime-agent",
+                    "retirement_date": "2027-02-01",
+                    "hint": "use model='assemblyai-stt-3-7-realtime-agent'",
+                },
             )
 
         # These parameters are only supported by the Universal-3 Pro family of models.

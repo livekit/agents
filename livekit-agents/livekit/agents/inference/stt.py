@@ -554,6 +554,7 @@ def _required_sample_rate(model: NotGivenOr[STTModels | str]) -> int | None:
 # AssemblyAI retires these on 2027-02-01 and routes universal-streaming to a model it
 # advises against for voice agents.
 # UPDATE_ALL_INSTANCES(ASSEMBLYAI_RETIRING_STT): livekit-plugins-assemblyai stt.py
+_ASSEMBLYAI_RETIREMENT_DATE = "2027-02-01"
 _DEPRECATED_MODELS: dict[str, str] = {
     "assemblyai/universal-streaming": "assemblyai/assemblyai-stt-3-7-realtime-agent",
     "assemblyai/universal-streaming-multilingual": "assemblyai/assemblyai-stt-3-7-realtime-agent",
@@ -567,9 +568,14 @@ def _warn_if_deprecated(model: NotGivenOr[STTModels | str]) -> None:
     replacement = _DEPRECATED_MODELS.get(model)
     if replacement is not None:
         logger.warning(
-            f"'{model}' is deprecated and will be removed after 2027-02-01, "
-            f"use '{replacement}' instead",
-            extra={"model": model},
+            "STT model is deprecated; after its retirement date LiveKit Inference serves it "
+            "with the replacement model, billed at the replacement's price",
+            extra={
+                "model": model,
+                "replacement_model": replacement,
+                "retirement_date": _ASSEMBLYAI_RETIREMENT_DATE,
+                "hint": f"use model='{replacement}'",
+            },
         )
 
 

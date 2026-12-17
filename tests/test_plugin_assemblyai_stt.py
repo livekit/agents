@@ -253,7 +253,10 @@ async def test_retiring_models_warn_but_keep_working(model):
 
     assert stt._opts.speech_model == model
     mock_logger.warning.assert_called_once()
-    assert "2027-02-01" in mock_logger.warning.call_args.args[0]
+    extra = mock_logger.warning.call_args.kwargs["extra"]
+    assert extra["speech_model"] == model
+    assert extra["retirement_date"] == "2027-02-01"
+    assert extra["replacement_model"] == "assemblyai-stt-3-7-realtime-agent"
 
 
 async def test_default_model_does_not_warn():

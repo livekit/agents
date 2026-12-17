@@ -2352,23 +2352,28 @@ async def test_initial_language_hint_is_judged_on_the_snapshot_sent() -> None:
     ],
 )
 def test_retiring_assemblyai_models_warn(model: str, caplog: pytest.LogCaptureFixture) -> None:
+    def deprecation_records() -> list[logging.LogRecord]:
+        return [r for r in caplog.records if getattr(r, "retirement_date", None) == "2027-02-01"]
+
     with caplog.at_level(logging.WARNING):
         _make_stt(model)
-    assert "assemblyai/assemblyai-stt-3-7-realtime-agent" in caplog.text
+    (record,) = deprecation_records()
+    assert record.model == model
+    assert record.replacement_model == "assemblyai/assemblyai-stt-3-7-realtime-agent"
 
     caplog.clear()
     stt = _make_stt("deepgram/nova-3")
     with caplog.at_level(logging.WARNING):
         stt.update_options(model=model)
-    assert "deprecated" in caplog.text
+    assert len(deprecation_records()) == 1
 
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         _make_stt("deepgram/nova-3", fallback=[model])
-    assert "deprecated" in caplog.text
+    assert len(deprecation_records()) == 1
 
 
 def test_the_voice_agent_assemblyai_model_does_not_warn(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING):
         _make_stt("assemblyai/assemblyai-stt-3-7-realtime-agent")
-    assert "deprecated" not in caplog.text
+    assert not [r for r in caplog.records if hasattr(r, "retirement_date")]
