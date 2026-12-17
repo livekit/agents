@@ -1733,8 +1733,11 @@ async def test_stream_sends_text_before_the_reply_is_complete(fake: FakeAtmee) -
         # a mark set apart by a space starts the server's next piece
         ("Et l'été ?", "Et l'été ", "?"),
         ("Et l'été ? Oui !", "Et l'été ", "? Oui !"),
+        # ...which, once timed, is not added again
+        ("Et l'été ?", "Et l'été ?", ""),
+        ("Et l'été ? Oui !", "Et l'été ? ", "Oui !"),
     ],
-    ids=["words", "spaced-mark", "spaced-mark-and-words"],
+    ids=["words", "spaced-mark", "spaced-mark-and-words", "timed-mark", "timed-mark-and-words"],
 )
 async def test_words_timed_after_the_audio_ended_end_with_it(
     fake: FakeAtmee, text: str, timed: str, rest: str
@@ -1748,8 +1751,9 @@ async def test_words_timed_after_the_audio_ended_end_with_it(
     for message in delivery(1, reply_id=reply_id, words=voiced):
         await fake.sockets[0].send_json(message)
     _, words = await _heard(stream)
-    assert [str(w) for w in words] == [timed, rest]
-    assert (words[1].start_time, words[1].end_time) == (0.05, 0.1)
+    assert [str(w) for w in words] == ([timed, rest] if rest else [timed])
+    if rest:
+        assert (words[1].start_time, words[1].end_time) == (0.05, 0.1)
     await stream.aclose()
 
 

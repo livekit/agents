@@ -572,9 +572,12 @@ def _spoken_text(text: str) -> str:
 
 def _text_after(text: str, voiced: str) -> str:
     """Return the part of ``text`` after the words in ``voiced``, which has no tags."""
-    count = len(_WORD.findall(voiced))
+    words = list(_WORD.finditer(voiced))
+    count = len(words)
     if count == 0:
         return text
+    # punctuation timed after the last word, a spaced mark being a piece of its own
+    marks = len("".join(voiced[words[-1].end() :].split()))
     seen = 0
     at = 0
     while at < len(text):
@@ -584,9 +587,13 @@ def _text_after(text: str, voiced: str) -> str:
             seen += 1
             at = word.end()
             if seen == count:
-                # and, as the server's piece ends, the punctuation on it and the spaces after
-                after = _AFTER_WORD.match(text, at)  # always matches
-                return text[after.end() if after else at :]
+                # and, as the server's piece ends, the punctuation on it and the spaces after,
+                # then any spaced marks it timed
+                while (after := _AFTER_WORD.match(text, at)) is not None and after.end() > at:
+                    at, marks = after.end(), marks - len("".join(after.group().split()))
+                    if marks <= 0:
+                        break
+                return text[at:]
         else:
             at += 1
     return ""
