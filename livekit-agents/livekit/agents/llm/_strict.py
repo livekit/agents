@@ -208,6 +208,7 @@ def _ensure_strict_json_schema(
     json_schema.pop("discriminator", None)
 
     # strict mode doesn't support default
+    deferred_null_sentinel = False
     if "default" in json_schema:
         json_schema.pop("default", None)
 
@@ -216,7 +217,15 @@ def _ensure_strict_json_schema(
         # preparation (_prepare_function_arguments) swaps a returned null back for the
         # field's default. Response formats stay faithful: the model must produce a value.
         if null_sentinel_for_defaults:
-            _add_null_sentinel(json_schema)
+            # If `$ref` carries constraining siblings (e.g. `anyOf` / `allOf`), resolve
+            # the `$ref` intersection first so the null sentinel wraps the entire
+            # constrained schema rather than breaking nullability or dropping siblings.
+            if "$ref" in json_schema and not (
+                (json_schema.keys() - {"$ref"}) <= _ANNOTATION_KEYWORDS
+            ):
+                deferred_null_sentinel = True
+            else:
+                _add_null_sentinel(json_schema)
 
     # we can't use `$ref`s if there are also other properties defined, e.g.
     # `{"$ref": "...", "description": "my description"}`
@@ -235,10 +244,22 @@ def _ensure_strict_json_schema(
 
         if _ref_reaches_any(root=root, ref=ref, targets=resolving_refs):
             # Inlining a recursive `$ref` would recurse infinitely or create a Python
-            # reference cycle. Strict mode forbids siblings on `$ref` itself but allows
-            # them on `anyOf`, so keep the siblings on the wrapper and the `$ref` bare.
+            # reference cycle. Strict mode forbids siblings on `$ref` itself; when no
+            # `anyOf` sibling is present, wrap the bare `$ref` in `anyOf`. When an
+            # `anyOf` sibling already exists, preserve the intersection in `allOf` so
+            # none of the original union constraints are dropped.
             json_schema.pop("$ref")
-            json_schema["anyOf"] = [{"$ref": ref}]
+            existing_any_of = json_schema.pop("anyOf", None)
+            if is_list(existing_any_of) and existing_any_of != [{"$ref": ref}]:
+                existing_all_of = json_schema.get("allOf")
+                intersection: list[object] = (
+                    list(existing_all_of) if is_list(existing_all_of) else []
+                )
+                intersection.append({"$ref": ref})
+                intersection.append({"anyOf": existing_any_of})
+                json_schema["allOf"] = intersection
+            else:
+                json_schema["anyOf"] = [{"$ref": ref}]
         else:
             # Pop `$ref` before merging so a chained `$ref` inside `resolved` survives,
             # and deep-copy `resolved` so inlining never mutates or aliases `$defs`.
@@ -247,13 +268,19 @@ def _ensure_strict_json_schema(
             json_schema.update({**copy.deepcopy(resolved), **json_schema})
             # Since the schema expanded from `$ref` might not have `additionalProperties: false` applied,  # noqa: E501
             # we call `_ensure_strict_json_schema` again to fix the inlined schema and ensure it's valid.  # noqa: E501
-            return _ensure_strict_json_schema(
+            inlined = _ensure_strict_json_schema(
                 json_schema,
                 path=path,
                 root=root,
                 null_sentinel_for_defaults=null_sentinel_for_defaults,
                 resolving_refs=resolving_refs | {ref},
             )
+            if deferred_null_sentinel:
+                _add_null_sentinel(inlined)
+            return inlined
+
+    if deferred_null_sentinel:
+        _add_null_sentinel(json_schema)
 
     # simplify nullable unions (“anyOf” or “oneOf”)
     for union_key in ("anyOf", "oneOf"):
@@ -327,12 +354,13 @@ def _add_null_sentinel(json_schema: dict[str, Any]) -> None:
     if "const" in json_schema:
         return
 
-    for union_key in ("anyOf", "oneOf"):
-        variants = json_schema.get(union_key)
-        if is_list(variants):
-            if not any(variant == {"type": "null"} for variant in variants):
-                variants.append({"type": "null"})
-            return
+    if "$ref" not in json_schema and "allOf" not in json_schema:
+        for union_key in ("anyOf", "oneOf"):
+            variants = json_schema.get(union_key)
+            if is_list(variants):
+                if not any(variant == {"type": "null"} for variant in variants):
+                    variants.append({"type": "null"})
+                return
 
     has_enum = "enum" in json_schema
     if isinstance(typ, str) and not has_enum:
@@ -348,9 +376,9 @@ def _add_null_sentinel(json_schema: dict[str, Any]) -> None:
     if not inner:
         return
     json_schema.clear()
-    if "$ref" in inner and len(inner) > 1:
+    if "$ref" in inner and len(inner) > 1 and (inner.keys() - {"$ref"}) <= _ANNOTATION_KEYWORDS:
         # strict mode forbids siblings on $ref (but allows them on anyOf), so keep
-        # the siblings (e.g. description) on the wrapper and the ref alone inside
+        # annotation-only siblings (e.g. description) on the wrapper and the ref alone inside
         json_schema.update(inner)
         json_schema["anyOf"] = [{"$ref": json_schema.pop("$ref")}, {"type": "null"}]
     else:

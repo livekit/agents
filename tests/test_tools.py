@@ -1410,6 +1410,165 @@ class TestRecursiveStrictJsonSchema:
         validator = jsonschema.Draft202012Validator(strict)
         validator.validate({"name": "a", "next": None})
 
+    @pytest.mark.parametrize("union_key", ["anyOf", "oneOf"])
+    def test_recursive_ref_with_union_sibling_preserves_constraints(self, union_key: str):
+        # A recursive `$ref` paired with an `anyOf`/`oneOf` sibling requires values to
+        # satisfy BOTH the referenced definition and one of the union alternatives.
+        raw: dict[str, Any] = {
+            "$defs": {
+                "Tree": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string"},
+                        "children": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/$defs/Tree",
+                                "description": "allowed child node",
+                                union_key: [
+                                    {"properties": {"label": {"const": "leaf_a"}}},
+                                    {"properties": {"label": {"const": "leaf_b"}}},
+                                ],
+                            },
+                        },
+                    },
+                    "required": ["label", "children"],
+                }
+            },
+            "$ref": "#/$defs/Tree",
+        }
+        strict = _ensure_strict_json_schema(
+            raw, path=(), root=raw, null_sentinel_for_defaults=False
+        )
+        _assert_valid_strict_schema(strict)
+        items = strict["properties"]["children"]["items"]
+        assert items["description"] == "allowed child node"
+        assert "allOf" in items
+
+        validator = jsonschema.Draft202012Validator(strict)
+        # Valid child satisfying both Tree and one of the union alternatives
+        validator.validate(
+            {
+                "label": "root",
+                "children": [
+                    {"label": "leaf_a", "children": []},
+                    {"label": "leaf_b", "children": []},
+                ],
+            }
+        )
+        # Matches Tree, but rejected by all original union alternatives
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate(
+                {
+                    "label": "root",
+                    "children": [{"label": "forbidden", "children": []}],
+                }
+            )
+        # Matches union alternative, but fails Tree (missing required `children`)
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate(
+                {
+                    "label": "root",
+                    "children": [{"label": "leaf_a"}],
+                }
+            )
+
+        # Idempotent under re-normalization
+        again_input = copy.deepcopy(strict)
+        again = _ensure_strict_json_schema(
+            again_input, path=(), root=again_input, null_sentinel_for_defaults=False
+        )
+        assert again == strict
+
+    def test_recursive_ref_with_anyof_and_existing_allof_preserves_all_constraints(self):
+        raw: dict[str, Any] = {
+            "$defs": {
+                "Tree": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string"},
+                        "tag": {"type": "string"},
+                        "children": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/$defs/Tree",
+                                "anyOf": [
+                                    {"properties": {"label": {"const": "a"}}},
+                                    {"properties": {"label": {"const": "b"}}},
+                                ],
+                                "allOf": [
+                                    {"properties": {"tag": {"const": "ok"}}},
+                                    {"required": ["tag"]},
+                                ],
+                            },
+                        },
+                    },
+                    "required": ["label", "tag", "children"],
+                }
+            },
+            "$ref": "#/$defs/Tree",
+        }
+        strict = _ensure_strict_json_schema(
+            raw, path=(), root=raw, null_sentinel_for_defaults=False
+        )
+        _assert_valid_strict_schema(strict)
+        validator = jsonschema.Draft202012Validator(strict)
+        # Valid child satisfies Tree, anyOf, and existing allOf
+        validator.validate(
+            {
+                "label": "root",
+                "tag": "ok",
+                "children": [{"label": "a", "tag": "ok", "children": []}],
+            }
+        )
+        # Fails when `label` violates anyOf
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate(
+                {
+                    "label": "root",
+                    "tag": "ok",
+                    "children": [{"label": "bad", "tag": "ok", "children": []}],
+                }
+            )
+        # Fails when `tag` violates existing allOf
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate(
+                {
+                    "label": "root",
+                    "tag": "ok",
+                    "children": [{"label": "a", "tag": "bad", "children": []}],
+                }
+            )
+
+    def test_recursive_ref_with_anyof_and_default_null_sentinel(self):
+        raw: dict[str, Any] = {
+            "$defs": {
+                "Tree": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string"},
+                        "child": {
+                            "$ref": "#/$defs/Tree",
+                            "default": None,
+                            "anyOf": [
+                                {"properties": {"label": {"const": "a"}}},
+                                {"properties": {"label": {"const": "b"}}},
+                            ],
+                        },
+                    },
+                    "required": ["label"],
+                }
+            },
+            "$ref": "#/$defs/Tree",
+        }
+        strict = _ensure_strict_json_schema(raw, path=(), root=raw, null_sentinel_for_defaults=True)
+        _assert_valid_strict_schema(strict)
+        validator = jsonschema.Draft202012Validator(strict)
+        validator.validate({"label": "root", "child": None})
+        validator.validate({"label": "root", "child": {"label": "a", "child": None}})
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate({"label": "root", "child": {"label": "bad", "child": None}})
+
 
 class _SentinelChildModel(BaseModel):
     x: int = 1
