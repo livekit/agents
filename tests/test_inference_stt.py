@@ -2341,3 +2341,34 @@ async def test_initial_language_hint_is_judged_on_the_snapshot_sent() -> None:
     created = gateway.messages("session.create")[0]["settings"]
     assert created["language"] == "multi"
     assert created["extra"]["language_hint"] == ["en", "es"]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "assemblyai/universal-streaming",
+        "assemblyai/universal-streaming-multilingual",
+        "assemblyai/universal-3-5-pro",
+    ],
+)
+def test_retiring_assemblyai_models_warn(model: str, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING):
+        _make_stt(model)
+    assert "assemblyai/assemblyai-stt-3-7-realtime-agent" in caplog.text
+
+    caplog.clear()
+    stt = _make_stt("deepgram/nova-3")
+    with caplog.at_level(logging.WARNING):
+        stt.update_options(model=model)
+    assert "deprecated" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        _make_stt("deepgram/nova-3", fallback=[model])
+    assert "deprecated" in caplog.text
+
+
+def test_the_voice_agent_assemblyai_model_does_not_warn(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING):
+        _make_stt("assemblyai/assemblyai-stt-3-7-realtime-agent")
+    assert "deprecated" not in caplog.text
