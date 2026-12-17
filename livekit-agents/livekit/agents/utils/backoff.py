@@ -15,6 +15,7 @@ the computed delay.
 
 from __future__ import annotations
 
+import math
 import random
 import time
 from collections.abc import Callable
@@ -50,6 +51,19 @@ class RecoveryBackoff:
             raise ValueError("max_delay must be >= base_delay")
         if not 0.0 <= self.jitter < 1.0:
             raise ValueError("jitter must be in [0, 1)")
+
+
+def _safe_exponent(n: int, cfg: RecoveryBackoff) -> int:
+    """Cap the exponent so ``factor ** n`` can't overflow a float.
+
+    Once ``base_delay * factor**k`` would exceed ``max_delay``, the cap applies anyway,
+    so clamping the exponent at that point changes nothing. ``factor >= 1`` is enforced
+    by ``RecoveryBackoff``; ``factor == 1`` degenerates to ``base_delay`` forever.
+    """
+    if cfg.factor == 1.0 or cfg.base_delay == 0.0 or cfg.max_delay <= 0.0:
+        return 0
+    limit = math.ceil(math.log(cfg.max_delay / cfg.base_delay, cfg.factor))
+    return min(max(n, 0), max(limit, 0))
 
 
 class RecoveryTracker:
@@ -94,7 +108,8 @@ class RecoveryTracker:
             # honor the provider's hint, clamped so a broken hint can't pin the provider forever
             delay = min(cfg.max_delay, retry_after)
         else:
-            delay = min(cfg.max_delay, cfg.base_delay * (cfg.factor ** (failures - 1)))
+            exponent = _safe_exponent(failures - 1, cfg)
+            delay = min(cfg.max_delay, cfg.base_delay * (cfg.factor**exponent))
             if cfg.jitter:
                 delay *= 1.0 + random.uniform(-cfg.jitter, cfg.jitter)
                 delay = max(delay, 0.0)
@@ -140,7 +155,24 @@ def retry_after_from_exception(exc: BaseException) -> float | None:
 
     Accepts anything with a ``response.headers`` mapping (e.g. ``openai.APIStatusError``).
     Returns ``None`` when the exception carries no usable hint.
+
+    Providers' 429s are often wrapped by the SDK before they reach the fallback adapter
+    (e.g. an exhausted attempt surfaces as ``APIConnectionError(...) from APIStatusError``),
+    so the cause chain is walked: the innermost ``Retry-After`` wins.
     """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        hint = _retry_after_of(current)
+        if hint is not None:
+            return hint
+        cause = current.__cause__
+        current = cause if cause is not None else current.__context__
+    return None
+
+
+def _retry_after_of(exc: BaseException) -> float | None:
     retry_after = getattr(exc, "retry_after", None)
     if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool):
         return float(retry_after) if retry_after >= 0 else None

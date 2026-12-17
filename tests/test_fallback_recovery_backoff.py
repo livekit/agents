@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import email.utils
 import time
+from collections.abc import Callable
 
 import pytest
 
@@ -95,6 +96,20 @@ def test_backoff_retry_after_overrides_delay_and_is_capped() -> None:
     assert tracker.ready(0)
 
 
+def test_record_failure_survives_many_failures() -> None:
+    # the exponent must saturate instead of overflowing: without saturation
+    # `factor ** n` raises OverflowError after ~1024 consecutive failures and the
+    # failure is silently swallowed by the recovery task (and then no cooldown applies)
+    backoff = RecoveryBackoff(base_delay=1.0, factor=2.0, max_delay=60.0, jitter=0.0)
+    now = [1000.0]
+    tracker = RecoveryTracker(backoff, clock=lambda: now[0])
+    for _ in range(2000):
+        tracker.record_failure(0)
+    assert not tracker.ready(0)
+    now[0] += 60.0
+    assert tracker.ready(0)
+
+
 def test_backoff_success_resets() -> None:
     now = [1000.0]
     backoff = RecoveryBackoff(base_delay=100.0, factor=2.0, max_delay=1000.0, jitter=0.0)
@@ -148,6 +163,20 @@ def test_retry_after_from_exception() -> None:
     assert retry_after_from_exception(_StatusError()) is None
 
 
+def test_retry_after_from_exception_chain() -> None:
+    # the SDK wraps an exhausted 429 in APIConnectionError("...") from APIStatusError,
+    # so the hint only shows up in the cause chain
+    inner = APIStatusError("rate limited", status_code=429, retry_after=30.0)
+    wrapped = APIConnectionError("failed to generate LLM completion after 3 attempts")
+    wrapped.__cause__ = inner
+    assert retry_after_from_exception(wrapped) == 30.0
+
+    # implicit chaining (context, not cause) must surface the hint too
+    implicit = APIConnectionError("wrapped")
+    implicit.__context__ = APIStatusError("rate limited", status_code=429, retry_after=23.0)
+    assert retry_after_from_exception(implicit) == 23.0
+
+
 # ---------------------------------------------------------------------------
 # LLM adapter
 # ---------------------------------------------------------------------------
@@ -158,13 +187,14 @@ class _DownLLMStream(LLMStream):
         super().__init__(llm, chat_ctx=chat_ctx, tools=tools, conn_options=conn_options)
 
     async def _run(self) -> None:
-        raise APIConnectionError("provider is down")
+        raise self._llm.error_factory()
 
 
 class _DownLLM(FakeLLM):
-    def __init__(self) -> None:
+    def __init__(self, error_factory: Callable[[], Exception] | None = None) -> None:
         super().__init__()
         self.attempts = 0
+        self.error_factory = error_factory or (lambda: APIConnectionError("provider is down"))
 
     def chat(self, *, chat_ctx, tools=None, conn_options=DEFAULT_API_CONNECT_OPTIONS, **kwargs):  # type: ignore[no-untyped-def]
         self.attempts += 1
@@ -303,3 +333,45 @@ async def test_tts_recovery_probe_backoff(
         return count
 
     assert _drain_tts(primary) == expected_calls
+
+
+async def test_probe_honors_retry_after_from_error_chain() -> None:
+    # the wrapping APIConnectionError carries no hint itself; the hint lives on the
+    # chained APIStatusError. With a zero computed delay, only the hint can suppress probes.
+    def _rate_limited() -> Exception:
+        # mirrors the SDK wrapping an exhausted 429 in APIConnectionError from APIStatusError
+        cause = APIStatusError("rate limited", status_code=429, retry_after=3600.0)
+        exc = APIConnectionError("failed to generate LLM completion after 3 attempts")
+        exc.__cause__ = cause
+        return exc
+
+    primary = _DownLLM(error_factory=_rate_limited)
+    secondary = FakeLLM(
+        fake_responses=[FakeLLMResponse(input="hi", content="hello", ttft=0, duration=0)]
+    )
+    adapter = LLMFallbackAdapter(
+        [primary, secondary],
+        recovery_backoff=RecoveryBackoff(base_delay=0.0, factor=1.0, max_delay=10.0, jitter=0.0),
+    )
+
+    await _run_turns(adapter, 3)
+
+    # one turn + one probe; later probes suppressed by the provider's Retry-After
+    assert primary.attempts == 2
+
+
+async def test_probe_without_hint_probes_every_turn() -> None:
+    # with no Retry-After anywhere, a zero computed delay lets every probe through
+    primary = _DownLLM()
+    secondary = FakeLLM(
+        fake_responses=[FakeLLMResponse(input="hi", content="hello", ttft=0, duration=0)]
+    )
+    adapter = LLMFallbackAdapter(
+        [primary, secondary],
+        recovery_backoff=RecoveryBackoff(base_delay=0.0, factor=1.0, max_delay=10.0, jitter=0.0),
+    )
+
+    await _run_turns(adapter, 3)
+
+    # one turn + one probe per turn
+    assert primary.attempts == 4
