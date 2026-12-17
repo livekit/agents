@@ -1,16 +1,16 @@
 # VLM Run plugin for LiveKit Agents
 
 VLM Run's realtime vision models on the [VLM Run gateway](https://docs.vlm.run/gateway/introduction)
-WebSocket API, as a `RealtimeModel` for LiveKit agents. `google/gemma4-e2b-it:realtime` sees the
-room's camera, and each reply answers the agent's instructions about the latest camera frame.
-With `audio_input=True` it also hears the room: it transcribes the user, and reads each frame
-with the recent transcript.
+WebSocket API. `vlmrun.LLM` answers the user about a camera frame in a voice pipeline (STT, LLM,
+TTS): each reply reads the user's words with the frame their turn carries.
+`vlmrun.RealtimeModel` sends the room's camera to the model as a `RealtimeModel`; with
+`audio_input=True` the model also hears the room.
 
 `vlmrun.DecisionModel` answers typed questions (probability, choice, score) through the gateway's
 [System One](https://docs.vlm.run/gateway/system-one) API.
 
 For the gateway's OpenAI-compatible chat completions, use `openai.LLM.with_vlmrun()` from
-`livekit-plugins-openai`. `vlmrun.LLM` still works but is deprecated.
+`livekit-plugins-openai`.
 
 ## Installation
 
@@ -21,9 +21,83 @@ pip install livekit-plugins-vlmrun
 ## Pre-requisites
 
 Set `VLMRUN_API_KEY` (from [app.vlm.run](https://app.vlm.run)); the realtime models need a key
-from a signed-in organization. `vlmrun.RealtimeModel` and `vlmrun.DecisionModel` read
+from a signed-in organization. `vlmrun.LLM`, `vlmrun.RealtimeModel` and `vlmrun.DecisionModel` read
 `VLMRUN_GATEWAY_BASE_URL` (or `VLMRUN_GATEWAY_URL`) to use another gateway;
 `openai.LLM.with_vlmrun()` takes `base_url` instead.
+
+## Vision LLM
+
+`vlmrun.LLM` sends the frame in the user's message, with the agent's instructions and the
+user's words, and returns the model's answer. Add the camera's latest frame to the user's message
+in `on_user_turn_completed`, as in LiveKit's
+[video guide](https://docs.livekit.io/agents/multimodality/vision/video/):
+
+```python
+import asyncio
+
+from livekit import rtc
+from livekit.agents import Agent, AgentSession, get_job_context
+from livekit.agents.llm import ImageContent
+from livekit.plugins import deepgram, silero, vlmrun
+
+
+class VisionAgent(Agent):
+    def __init__(self) -> None:
+        super().__init__(instructions="Answer the user about what the camera shows, briefly.")
+        self._latest_frame: rtc.VideoFrame | None = None
+
+    async def on_enter(self) -> None:
+        room = get_job_context().room
+
+        @room.on("track_subscribed")
+        def on_track(track: rtc.Track, *_: object) -> None:
+            if track.kind == rtc.TrackKind.KIND_VIDEO:
+                self._stream = asyncio.create_task(self._read(rtc.VideoStream(track)))
+
+    async def _read(self, stream: rtc.VideoStream) -> None:
+        async for event in stream:
+            self._latest_frame = event.frame
+
+    async def on_user_turn_completed(self, turn_ctx, new_message) -> None:
+        if self._latest_frame is not None:
+            new_message.content.append(ImageContent(image=self._latest_frame))
+            self._latest_frame = None
+
+
+session = AgentSession(
+    stt=deepgram.STT(),
+    llm=vlmrun.LLM(),  # google/gemma4-e2b-it:realtime
+    tts=...,
+    vad=silero.VAD.load(),
+    # a preemptive generation runs before on_user_turn_completed adds the frame
+    turn_handling={"preemptive_generation": {"enabled": False}},
+)
+await session.start(agent=VisionAgent(), room=ctx.room)
+```
+
+- Turn off preemptive generation. It calls the LLM with the transcript before
+  `on_user_turn_completed` adds the frame, and the framework keeps that reply when the words
+  match, so the turn gets no answer.
+- A reply needs an image in the user's latest message: a `VideoFrame` or a `data:` URL (an
+  image that is not JPEG is re-encoded as JPEG). Without one, or with an `http(s)` URL, the
+  call fails with a non-retryable `APIError` that says so. A frame from an earlier turn is
+  never sent.
+- The reply arrives whole, as one chunk: the model does not stream tokens.
+- The prompt is the agent's instructions and the user's latest message. The model does not
+  take earlier turns or tools; tools are ignored with a warning.
+- Each `vlmrun.LLM` keeps one gateway session open and sends one frame at a time. A changed
+  prompt goes out as `session.update`. When the gateway ends the session (after 30 s with
+  nothing sent, or after 10 minutes), the next reply opens a new one. A model that reads frames
+  only, such as `geopavlakos/hamer`, keeps the prompt it opened with.
+
+### Breaking change from 1.9
+
+In 1.9.x, `vlmrun.LLM` sent chat completions over HTTP. That class is now
+`openai.LLM.with_vlmrun()`:
+
+```python
+llm = openai.LLM.with_vlmrun(model="qwen/qwen3.8-27b")  # was: vlmrun.LLM()
+```
 
 ## Realtime
 

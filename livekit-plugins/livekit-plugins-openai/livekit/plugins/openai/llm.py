@@ -1065,7 +1065,7 @@ class LLM(llm.LLM):
         ``VLMRunChatModels`` takes tools except ``qwen/qwen3.5-0.8b``. A ``temperature`` or ``top_p`` the model does
         not take raises ``ValueError``.
 
-        For VLM Run's realtime WebSocket models, see ``livekit.plugins.vlmrun.RealtimeModel``.
+        For VLM Run's realtime WebSocket models, see ``livekit.plugins.vlmrun.LLM``.
         """
 
         return _VLMRunLLM(

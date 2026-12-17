@@ -14,8 +14,11 @@
 
 """VLM Run plugin for LiveKit Agents
 
-VLM Run's realtime models on the gateway's WebSocket API, and typed decisions through its
-System One API. For the gateway's chat completions, use ``openai.LLM.with_vlmrun()``.
+VLM Run's realtime vision models on the gateway's WebSocket API, as an LLM (``vlmrun.LLM``)
+and as a realtime model, and typed decisions through its System One API.
+
+``vlmrun.LLM`` replaced the 1.9.x HTTP chat-completions class, which is now
+``openai.LLM.with_vlmrun()`` from ``livekit-plugins-openai``.
 """
 
 from . import realtime

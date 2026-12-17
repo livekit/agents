@@ -10,7 +10,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
-import httpx2 as httpx
 import pytest
 import yarl
 from multidict import CIMultiDict, CIMultiDictProxy
@@ -23,114 +22,7 @@ from livekit.plugins import vlmrun
 
 pytestmark = pytest.mark.unit
 
-_STREAM_RESPONSE = b"""data: {"id":"c1","choices":[{"delta":{"content":"ok","role":"assistant"},"finish_reason":null,"index":0}],"created":0,"model":"qwen/qwen3.5-0.8b","object":"chat.completion.chunk"}
-
-data: {"id":"c1","choices":[{"delta":{},"finish_reason":"stop","index":0}],"created":0,"model":"qwen/qwen3.5-0.8b","object":"chat.completion.chunk"}
-
-data: [DONE]
-
-"""
-
 _PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
-
-
-class _Transport(httpx.AsyncBaseTransport):
-    def __init__(self) -> None:
-        self.requests: list[httpx.Request] = []
-
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        await request.aread()
-        self.requests.append(request)
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content=_STREAM_RESPONSE,
-            request=request,
-        )
-
-
-@pytest.fixture
-def transport(monkeypatch: pytest.MonkeyPatch) -> _Transport:
-    from livekit.plugins.openai import llm as openai_llm
-
-    t = _Transport()
-
-    class _Client(httpx.AsyncClient):
-        def __init__(self, **kwargs: Any) -> None:
-            kwargs.pop("limits", None)
-            super().__init__(transport=t, **kwargs)
-
-    monkeypatch.setattr(openai_llm.httpx, "AsyncClient", _Client)
-    monkeypatch.setenv("VLMRUN_API_KEY", "vlm-default")
-    monkeypatch.delenv("VLMRUN_GATEWAY_BASE_URL", raising=False)
-    monkeypatch.delenv("VLMRUN_GATEWAY_URL", raising=False)
-    return t
-
-
-async def _run(model: vlmrun.LLM) -> None:
-    chat_ctx = llm.ChatContext()
-    chat_ctx.add_message(role="user", content=["hi"])
-    try:
-        async with model.chat(chat_ctx=chat_ctx) as stream:
-            async for _ in stream:
-                pass
-    finally:
-        await model.aclose()
-
-
-# The deprecated vlmrun.LLM is openai.LLM.with_vlmrun() with its old defaults;
-# test_plugin_openai.py covers the shared request shaping, timeout and sampling checks.
-async def test_deprecated_llm_is_with_vlmrun_with_its_old_defaults(
-    transport: _Transport, caplog: pytest.LogCaptureFixture
-) -> None:
-    from livekit.plugins.openai.llm import _VLMRunLLM
-
-    model = vlmrun.LLM(max_retries=3)
-    assert isinstance(model, _VLMRunLLM)
-    assert model._client.max_retries == 3
-    assert "openai.LLM.with_vlmrun()" in caplog.text
-    await _run(model)
-    req = transport.requests[0]
-    assert req.headers["authorization"] == "Bearer vlm-default"
-    assert req.headers["x-vlmrun-client"].startswith("livekit-agents/")
-    assert str(req.url) == "https://gateway.vlm.run/openai/chat/completions"
-    assert json.loads(req.content)["model"] == "qwen/qwen3.8-27b", "its default is unchanged"
-
-
-def test_deprecated_llm_missing_api_key_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("VLMRUN_API_KEY", raising=False)
-    with pytest.raises(ValueError, match="VLMRUN_API_KEY"):
-        vlmrun.LLM()
-
-
-@pytest.mark.parametrize(
-    ("env", "base_url", "expected"),
-    [
-        ({"VLMRUN_GATEWAY_BASE_URL": "https://gw.example.com/"}, None, "https://gw.example.com"),
-        ({"VLMRUN_GATEWAY_URL": "https://sdk.example.com/v1"}, None, "https://sdk.example.com"),
-        (
-            {
-                "VLMRUN_GATEWAY_URL": "https://sdk.example.com/v1",
-                "VLMRUN_GATEWAY_BASE_URL": "https://base.example.com",
-            },
-            None,
-            "https://base.example.com",
-        ),
-        ({}, "https://gateway.vlm.run/openai", "https://gateway.vlm.run"),
-        ({}, "https://gw.internal/v1", "https://gw.internal"),
-    ],
-)
-async def test_deprecated_llm_base_url(
-    transport: _Transport,
-    monkeypatch: pytest.MonkeyPatch,
-    env: dict[str, str],
-    base_url: str | None,
-    expected: str,
-) -> None:
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    await _run(vlmrun.LLM(base_url=base_url) if base_url else vlmrun.LLM())
-    assert str(transport.requests[0].url) == f"{expected}/openai/chat/completions"
 
 
 URL = "https://gateway.vlm.run/typesafe/v1/systemone"
@@ -1756,3 +1648,602 @@ async def test_realtime_audio_pushed_during_a_retry_backoff_is_not_sent_later() 
         assert _appended(opened) == [b"\x01\x00" * 1600], "only audio pushed while it opened"
     finally:
         await sess.aclose()
+
+
+class _AnsweringWS(_FakeWS):
+    """Answers each frame it is sent with the next of ``answers``."""
+
+    def __init__(self, *events: dict[str, Any], answers: tuple[str, ...] = ("a cup",)) -> None:
+        super().__init__(*events)
+        self.answers = list(answers)
+
+    async def send_bytes(self, data: bytes) -> None:
+        await super().send_bytes(data)
+        if self.answers:
+            self.push(_reply_delta(len(_frames(self)) - 1, self.answers.pop(0)))
+
+
+def _vision_llm(*sockets: _FakeWS, **kwargs: Any) -> tuple[vlmrun.LLM, MagicMock]:
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    http_session.ws_connect = AsyncMock(side_effect=list(sockets))
+    kwargs.setdefault("api_key", "vlm-test")
+    return vlmrun.LLM(http_session=http_session, **kwargs), http_session
+
+
+def _vision_ctx(*questions: str, image: Any = None) -> ChatContext:
+    ctx = ChatContext()
+    ctx.add_message(role="system", content="Describe the camera.")
+    for question in questions:
+        ctx.add_message(role="user", content=[question, llm.ImageContent(image=image or _frame())])
+    return ctx
+
+
+async def _ask(
+    model: vlmrun.LLM, ctx: ChatContext, *, max_retry: int = 0, **kwargs: Any
+) -> list[str]:
+    conn_options = APIConnectOptions(max_retry=max_retry, retry_interval=0.0, **kwargs)
+    async with model.chat(chat_ctx=ctx, conn_options=conn_options) as stream:
+        return [
+            chunk.delta.content async for chunk in stream if chunk.delta and chunk.delta.content
+        ]
+
+
+def _creates(ws: _FakeWS) -> list[dict[str, Any]]:
+    return [m for m in ws.sent if isinstance(m, dict) and m.get("type") == "session.create"]
+
+
+def _updates(ws: _FakeWS) -> list[str]:
+    return [m["prompt"] for m in ws.sent if isinstance(m, dict) and m["type"] == "session.update"]
+
+
+async def test_llm_sends_the_turn_s_frame_with_the_prompt_and_returns_one_chunk() -> None:
+    ws = _AnsweringWS(_CREATED)
+    model, http = _vision_llm(ws)
+    try:
+        assert await _ask(model, _vision_ctx("what is this?")) == ["a cup"]
+        url, kwargs = http.ws_connect.call_args.args[0], http.ws_connect.call_args.kwargs
+        assert url == "wss://gateway.vlm.run/v1/ws"
+        assert kwargs["headers"]["Authorization"] == "Bearer vlm-test"
+        assert _creates(ws) == [
+            {
+                "type": "session.create",
+                "version": "v1alpha",
+                "model": "google/gemma4-e2b-it:realtime",
+                "prompt": "Describe the camera.\nUser: what is this?",
+            }
+        ], "audio is never sent: the gateway refuses session.update with `audio: false`"
+        frames = _frames(ws)
+        assert len(frames) == 1 and frames[0][:2] == b"\xff\xd8", "one JPEG frame"
+    finally:
+        await model.aclose()
+
+
+async def test_llm_reuses_its_socket_and_changes_the_prompt_with_session_update() -> None:
+    ws = _AnsweringWS(_CREATED, answers=("a cup", "red", "still red"))
+    model, http = _vision_llm(ws)
+    try:
+        await _ask(model, _vision_ctx("what is this?"))
+        ctx = _vision_ctx("what is this?")
+        ctx.add_message(role="assistant", content="a cup")
+        ctx.add_message(role="user", content=["what color?", llm.ImageContent(image=_frame())])
+        assert await _ask(model, ctx) == ["red"]
+        ctx.add_message(role="assistant", content="red")
+        ctx.add_message(role="user", content=[llm.ImageContent(image=_frame())])
+        assert await _ask(model, ctx) == ["still red"]
+        assert http.ws_connect.call_count == 1 and len(_creates(ws)) == 1
+        assert _updates(ws) == [
+            "Describe the camera.\nUser: what color?",
+            "Describe the camera.",
+        ], "an answered question is not asked again"
+        assert len(_frames(ws)) == 3
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.parametrize("reason", ["idle", "expired"])
+async def test_llm_reopens_after_the_gateway_ends_the_session(reason: str) -> None:
+    first, second = _AnsweringWS(_CREATED), _AnsweringWS(_CREATED, answers=("a mug",))
+    model, http = _vision_llm(first, second)
+    try:
+        await _ask(model, _vision_ctx("what is this?"))
+        first.push_close(1000, reason)
+        await _until(lambda: model._session is not None and not model._session.alive)
+        assert await _ask(model, _vision_ctx("and now?")) == ["a mug"]
+        assert http.ws_connect.call_count == 2
+        assert _creates(second)[0]["prompt"] == "Describe the camera.\nUser: and now?"
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_llm_session_ended_before_the_reply_is_retried_on_a_new_session() -> None:
+    first, second = _FakeWS(_CREATED), _AnsweringWS(_CREATED)
+    model, http = _vision_llm(first, second)
+    original = first.send_bytes
+
+    async def send_then_close(data: bytes) -> None:
+        await original(data)
+        first.push_close(1000, "expired")
+
+    first.send_bytes = send_then_close  # type: ignore[method-assign]
+    try:
+        assert await _ask(model, _vision_ctx("what is this?"), max_retry=1) == ["a cup"]
+        assert http.ws_connect.call_count == 2
+    finally:
+        await model.aclose()
+
+
+async def test_llm_without_an_image_fails_at_once_and_names_the_fix() -> None:
+    model, http = _vision_llm()
+    ctx = ChatContext()
+    ctx.add_message(role="user", content="what is this?")
+    with pytest.raises(APIError, match="on_user_turn_completed") as exc:
+        await _ask(model, ctx, max_retry=3)
+    assert not exc.value.retryable
+    http.ws_connect.assert_not_called()
+
+
+@pytest.mark.parametrize("answered", [True, False])
+async def test_llm_never_answers_with_an_earlier_turn_s_frame(answered: bool) -> None:
+    model, http = _vision_llm()
+    ctx = _vision_ctx("what is this?")
+    ctx.add_message(role="assistant", content="a cup")
+    if not answered:
+        # what a preemptive generation sends: the new words, before the hook adds the frame
+        ctx.add_message(role="user", content="and now?")
+    with pytest.raises(APIError, match="preemptive generation"):
+        await _ask(model, ctx)
+    http.ws_connect.assert_not_called()
+
+
+async def test_llm_refuses_an_image_url_it_would_have_to_fetch() -> None:
+    model, http = _vision_llm()
+    with pytest.raises(APIError, match="data: URL") as exc:
+        await _ask(model, _vision_ctx("what is this?", image="https://example.com/a.jpg"))
+    assert not exc.value.retryable
+    http.ws_connect.assert_not_called()
+
+
+async def test_llm_sends_a_data_url_image_as_jpeg() -> None:
+    jpeg = utils.images.encode(_frame(), utils.images.EncodeOptions(format="JPEG"))
+    jpeg_url = f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode()}"
+    ws = _AnsweringWS(_CREATED, answers=("a pixel", "a frame"))
+    model, _ = _vision_llm(ws)
+    try:
+        await _ask(model, _vision_ctx("what is this?", image=_PIXEL))
+        await _ask(model, _vision_ctx("and this?", image=jpeg_url))
+        png_frame, jpeg_frame = _frames(ws)
+        assert png_frame[:2] == b"\xff\xd8", "a PNG is re-encoded as JPEG"
+        assert jpeg_frame == jpeg, "a JPEG is sent as it is"
+    finally:
+        await model.aclose()
+
+
+async def test_llm_tools_are_ignored_with_one_warning(caplog: pytest.LogCaptureFixture) -> None:
+    @llm.function_tool
+    async def lookup() -> str:
+        """Look something up."""
+        return ""
+
+    ws = _AnsweringWS(_CREATED, answers=("a cup", "a cup"))
+    model, _ = _vision_llm(ws)
+    try:
+        for _ in range(2):
+            async with model.chat(chat_ctx=_vision_ctx("what is this?"), tools=[lookup]) as s:
+                assert [c.delta.content async for c in s if c.delta] == ["a cup"]
+        assert caplog.text.count("do not take tools") == 1
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.parametrize(
+    "open_",
+    [
+        _refused_by_error(error_type="authentication_error", message="needs a key"),
+        _refused_by_error(
+            error_type="rate_limit_error", message="daily sessions spent", retry_after=36000
+        ),
+        _refused_upgrade(401),
+    ],
+    ids=["auth-error", "daily-cap-1008", "upgrade-401"],
+)
+async def test_llm_refusal_at_open_is_not_retried(open_: Any) -> None:
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    http_session.ws_connect = AsyncMock(side_effect=lambda *a, **k: open_())
+    model = vlmrun.LLM(api_key="vlm-test", http_session=http_session)
+    with pytest.raises(APIError) as exc:
+        await _ask(model, _vision_ctx("what is this?"), max_retry=3)
+    assert not exc.value.retryable
+    assert http_session.ws_connect.call_count == 1
+
+
+@pytest.mark.virtual_time
+async def test_llm_try_later_at_open_is_retried() -> None:
+    full = _FakeWS()
+    full.push_error(1013, error_type="rate_limit_error", message="sessions are all open")
+    model, http = _vision_llm(full, _AnsweringWS(_CREATED))
+    try:
+        assert await _ask(model, _vision_ctx("what is this?"), max_retry=1) == ["a cup"]
+        assert http.ws_connect.call_count == 2
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.parametrize(
+    ("event", "match"),
+    [
+        ({"type": "frame.dropped", "frame": 1, "reason": "rate"}, "frame dropped: rate"),
+        ({"type": "error", "frame": 1, "message": "model failed"}, "model failed"),
+    ],
+)
+async def test_llm_frame_errors_fail_the_reply(event: dict[str, Any], match: str) -> None:
+    ws = _AnsweringWS(_CREATED, answers=())
+    original = ws.send_bytes
+
+    async def send_then_fail(data: bytes) -> None:
+        await original(data)
+        ws.push(event)
+
+    ws.send_bytes = send_then_fail  # type: ignore[method-assign]
+    model, _ = _vision_llm(ws)
+    try:
+        with pytest.raises(APIError, match=match):
+            await _ask(model, _vision_ctx("what is this?"))
+        assert model._session is not None and model._session.alive, "the session stays open"
+    finally:
+        await model.aclose()
+
+
+async def test_llm_refused_close_mid_reply_is_not_retried() -> None:
+    ws = _FakeWS(_CREATED)
+    original = ws.send_bytes
+
+    async def send_then_close(data: bytes) -> None:
+        await original(data)
+        ws.push_close(1000, "spent")
+
+    ws.send_bytes = send_then_close  # type: ignore[method-assign]
+    model, http = _vision_llm(ws)
+    try:
+        with pytest.raises(APIError, match="spent") as exc:
+            await _ask(model, _vision_ctx("what is this?"), max_retry=3)
+        assert not exc.value.retryable
+        assert http.ws_connect.call_count == 1
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_llm_reply_times_out_and_the_next_turn_waits_for_the_read_slot() -> None:
+    ws = _FakeWS(_CREATED)
+    model, _ = _vision_llm(ws)
+    try:
+        with pytest.raises(APIError, match="did not reply within 2 s"):
+            await _ask(model, _vision_ctx("what is this?"), timeout=2.0)
+        second = asyncio.create_task(_ask(model, _vision_ctx("and now?"), timeout=2.0))
+        await asyncio.sleep(1)
+        assert len(_frames(ws)) == 1, "the unanswered frame still holds the read slot"
+        ws.push(_reply_delta(0, "late"))
+        await _until(lambda: len(_frames(ws)) == 2)
+        ws.push(_reply_delta(1, "now"))
+        assert await second == ["now"], "the late answer is dropped"
+    finally:
+        await model.aclose()
+
+
+async def test_llm_frames_only_model_keeps_its_first_prompt_and_warns_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ws = _AnsweringWS({**_CREATED, "audio": None}, answers=("a", "b", "c"))
+    model, _ = _vision_llm(ws, model="geopavlakos/hamer")
+    try:
+        for question in ("one", "two", "three"):
+            await _ask(model, _vision_ctx(question))
+        assert _updates(ws) == []
+        assert caplog.text.count("takes its prompt only when a session opens") == 1
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.parametrize(
+    ("env", "base_url", "expected"),
+    [
+        ({"VLMRUN_GATEWAY_BASE_URL": "https://gw.example.com/"}, None, "wss://gw.example.com"),
+        ({"VLMRUN_GATEWAY_URL": "https://sdk.example.com/v1"}, None, "wss://sdk.example.com"),
+        ({}, "http://localhost:8080/openai", "ws://localhost:8080"),
+    ],
+)
+async def test_llm_gateway_url(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], base_url: str | None, expected: str
+) -> None:
+    monkeypatch.delenv("VLMRUN_GATEWAY_BASE_URL", raising=False)
+    monkeypatch.delenv("VLMRUN_GATEWAY_URL", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    model, http = _vision_llm(_AnsweringWS(_CREATED), base_url=base_url)
+    try:
+        await _ask(model, _vision_ctx("what is this?"))
+        assert http.ws_connect.call_args.args[0] == f"{expected}/v1/ws"
+    finally:
+        await model.aclose()
+
+
+def test_llm_missing_api_key_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("VLMRUN_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="VLMRUN_API_KEY"):
+        vlmrun.LLM()
+
+
+async def test_llm_redirect_opens_the_edge_with_its_secret() -> None:
+    first, edge = _redirect(), _AnsweringWS(_CREATED)
+    model, http = _vision_llm(first, edge)
+    try:
+        assert await _ask(model, _vision_ctx("what is this?")) == ["a cup"]
+        assert _opened(http) == [
+            ("wss://gateway.vlm.run/v1/ws", "Bearer vlm-test"),
+            ("wss://edge.example/v1/ws", "Bearer edge-secret"),
+        ]
+        assert _creates(edge) == _creates(first), "the same session.create"
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_llm_failed_edge_is_retried_on_the_fallback_with_the_api_key() -> None:
+    edge = _FakeWS()
+    edge.push_close(1013)
+    model, http = _vision_llm(_redirect(), edge, _AnsweringWS(_CREATED))
+    try:
+        assert await _ask(model, _vision_ctx("what is this?"), max_retry=1) == ["a cup"]
+        assert _opened(http)[2] == ("wss://gateway.vlm.run/v1/ws?edge=none", "Bearer vlm-test")
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_llm_fallback_named_by_an_edge_is_not_given_the_api_key() -> None:
+    edge = _FakeWS(
+        {
+            "type": "session.redirect",
+            "url": "wss://edge2.example/v1/ws",
+            "client_secret": "edge-secret-2",
+            "fallback": "wss://elsewhere.example/v1/ws",
+        }
+    )
+    edge2 = _FakeWS()
+    edge2.push_close(1013)
+    model, http = _vision_llm(_redirect(), edge, edge2, _AnsweringWS(_CREATED))
+    try:
+        await _ask(model, _vision_ctx("what is this?"), max_retry=1)
+        assert _opened(http)[3] == ("wss://gateway.vlm.run/v1/ws?edge=none", "Bearer vlm-test"), (
+            "the retry uses the gateway's own fallback, not the one the edge named"
+        )
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize(
+    ("status", "on_edge"), [(429, False), (502, False), (503, False), (401, True)]
+)
+async def test_llm_failed_upgrade_keeps_the_key_out_of_logs_and_errors(
+    status: int, on_edge: bool
+) -> None:
+    # aiohttp's handshake error keeps the request headers, Authorization included, in its repr
+    async def connect(url: str, *, headers: dict[str, str], **kwargs: Any) -> Any:
+        if on_edge and url == "wss://gateway.vlm.run/v1/ws":
+            return _redirect()
+        raise _handshake_error(url, headers, status)
+
+    records: list[logging.LogRecord] = []
+    handler = _Records(records)
+    loggers = [logging.getLogger("livekit.plugins.vlmrun"), logging.getLogger("livekit.agents")]
+    for logger in loggers:
+        logger.addHandler(handler)
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    http_session.ws_connect = AsyncMock(side_effect=connect)
+    model = vlmrun.LLM(api_key=_SENTINEL_KEY, http_session=http_session)
+    errors: list[llm.LLMError] = []
+    model.on("error", errors.append)
+    try:
+        with pytest.raises(APIError) as exc:
+            await _ask(model, _vision_ctx("what is this?"), max_retry=1)
+    finally:
+        await model.aclose()
+        for logger in loggers:
+            logger.removeHandler(handler)
+    formatter = logging.Formatter()
+    logged = [formatter.format(r) + repr(vars(r)) for r in records]
+    shown = [f"{e.error!s} {e.error!r} {vars(e.error)!r}" for e in errors]
+    # the chain a traceback prints, as logging and error reporters show it
+    chain: list[BaseException] = []
+    cause: BaseException | None = exc.value
+    while cause is not None:
+        chain.append(cause)
+        cause = cause.__cause__ or (None if cause.__suppress_context__ else cause.__context__)
+    shown += [f"{e!s} {e!r} {vars(e)!r}" for e in chain]
+    for secret in (_SENTINEL_KEY, "edge-secret"):
+        assert not [t for t in logged if secret in t], "the key reached a log record"
+        assert not [t for t in shown if secret in t], "the key reached an error"
+    first = errors[0].error
+    assert isinstance(first, APIStatusError) and first.status_code == status
+    assert [e.recoverable for e in errors] == [True, False]
+    assert records, "the retry was logged"
+
+
+@pytest.mark.virtual_time
+async def test_llm_handshake_that_hangs_times_out_after_conn_options_timeout() -> None:
+    async def hang(*args: Any, **kwargs: Any) -> Any:
+        await asyncio.Event().wait()
+
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    http_session.ws_connect = AsyncMock(side_effect=hang)
+    model = vlmrun.LLM(api_key="vlm-test", http_session=http_session)
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    with pytest.raises(APIError, match="connection failed"):
+        await _ask(model, _vision_ctx("what is this?"), timeout=5.0)
+    assert 5.0 <= loop.time() - start < 5.5
+
+
+async def test_llm_aclose_during_a_turn_opens_no_new_session() -> None:
+    first = _FakeWS(_CREATED)
+    model, http = _vision_llm(first, _AnsweringWS(_CREATED))
+    turn = asyncio.create_task(_ask(model, _vision_ctx("what is this?"), max_retry=1))
+    await _until(lambda: _frames(first))
+    await model.aclose()
+    with pytest.raises(APIError, match="closed"):
+        await asyncio.wait_for(turn, 1)
+    assert http.ws_connect.call_count == 1 and model._session is None
+
+
+async def test_llm_failed_send_leaves_no_unretrieved_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import gc
+
+    ws = _FakeWS(_CREATED)
+
+    async def send_and_fail(data: bytes) -> None:
+        ws.sent.append(data)
+        raise ConnectionResetError("closing transport")
+
+    ws.send_bytes = send_and_fail  # type: ignore[method-assign]
+    model, _ = _vision_llm(ws)
+    with pytest.raises(APIError, match="failed to send"):
+        await _ask(model, _vision_ctx("what is this?"))
+    ws.push_drop()
+    await _until(lambda: model._session is not None and not model._session.alive)
+    await model.aclose()
+    gc.collect()
+    await asyncio.sleep(0)
+    assert "exception was never retrieved" not in caplog.text
+
+
+@pytest.mark.virtual_time
+async def test_llm_session_that_ends_while_a_turn_keeps_to_max_fps_is_reopened() -> None:
+    first = _AnsweringWS({**_CREATED, "max_fps": 1.0})
+    model, http = _vision_llm(first, _AnsweringWS(_CREATED, answers=("a mug",)))
+    try:
+        await _ask(model, _vision_ctx("what is this?"))
+        second = asyncio.create_task(_ask(model, _vision_ctx("and now?"), max_retry=1))
+        await asyncio.sleep(0.5)
+        first.push_close(1000, "idle")
+        assert await asyncio.wait_for(second, 3) == ["a mug"]
+        assert len(_frames(first)) == 1, "no frame went to the ended session"
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.parametrize(
+    ("image", "match"),
+    [
+        ("data:image/png;base64,not-base64!", "could not read the image"),
+        (f"data:image/png;base64,{base64.b64encode(b'not an image').decode()}", "could not"),
+    ],
+)
+async def test_llm_unreadable_image_fails_without_a_retry(image: str, match: str) -> None:
+    model, http = _vision_llm()
+    with pytest.raises(APIError, match=match) as exc:
+        await _ask(model, _vision_ctx("what is this?", image=image), max_retry=3)
+    assert not exc.value.retryable
+    http.ws_connect.assert_not_called()
+
+
+async def test_llm_malformed_gateway_message_is_an_api_error() -> None:
+    ws = _FakeWS({"type": "session.redirect", "fallback": "wss://x"})
+    model, _ = _vision_llm(ws)
+    with pytest.raises(APIError, match="session failed"):
+        await _ask(model, _vision_ctx("what is this?"))
+
+
+async def test_llm_turn_retried_after_aclose_opens_no_new_session() -> None:
+    first = _FakeWS(_CREATED)
+    model, http = _vision_llm(first, _AnsweringWS(_CREATED))
+    turn = asyncio.create_task(_ask(model, _vision_ctx("what is this?"), max_retry=1))
+    await _until(lambda: _frames(first))
+    await asyncio.sleep(0)  # the reader starts, so its end fails the turn as retryable
+    await model.aclose()
+    with pytest.raises(APIError, match="vlmrun.LLM is closed"):
+        await asyncio.wait_for(turn, 1)
+    assert http.ws_connect.call_count == 1 and model._session is None
+
+
+async def test_llm_session_opened_after_aclose_is_closed() -> None:
+    release = asyncio.Event()
+    ws = _AnsweringWS(_CREATED)
+
+    async def slow_connect(*args: Any, **kwargs: Any) -> Any:
+        await release.wait()
+        return ws
+
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    http_session.ws_connect = AsyncMock(side_effect=slow_connect)
+    model = vlmrun.LLM(api_key="vlm-test", http_session=http_session)
+    turn = asyncio.create_task(_ask(model, _vision_ctx("what is this?"), max_retry=1))
+    await _until(lambda: http_session.ws_connect.called)
+    await model.aclose()
+    release.set()
+    with pytest.raises(APIError, match="vlmrun.LLM is closed"):
+        await asyncio.wait_for(turn, 1)
+    assert ws.closed and model._session is None and http_session.ws_connect.call_count == 1
+
+
+async def test_llm_bad_gateway_url_is_not_retried() -> None:
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    http_session.ws_connect = AsyncMock(side_effect=lambda *a, **k: _refused_upgrade(404)())
+    model = vlmrun.LLM(api_key="vlm-test", http_session=http_session)
+    with pytest.raises(APIStatusError) as exc:
+        await _ask(model, _vision_ctx("what is this?"), max_retry=3)
+    assert exc.value.status_code == 404 and not exc.value.retryable
+    assert http_session.ws_connect.call_count == 1
+
+
+async def test_llm_reads_a_data_url_with_line_breaks() -> None:
+    png = _PIXEL.partition(",")[2]
+    wrapped = "data:image/png;base64," + "\n".join(png[i : i + 20] for i in range(0, len(png), 20))
+    ws = _AnsweringWS(_CREATED)
+    model, _ = _vision_llm(ws)
+    try:
+        assert await _ask(model, _vision_ctx("what is this?", image=wrapped)) == ["a cup"]
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.virtual_time
+@pytest.mark.no_concurrent
+async def test_llm_in_an_agent_session_reads_the_stt_transcript_with_the_frame() -> None:
+    from .fake_session import FakeActions, create_session, run_session
+
+    class Vision(Agent):
+        async def on_user_turn_completed(
+            self, turn_ctx: llm.ChatContext, new_message: llm.ChatMessage
+        ) -> None:
+            new_message.content.append(llm.ImageContent(image=_frame()))
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "what am I holding?")
+    actions.add_llm("A red cup.")
+    actions.add_tts(1.0)
+    # a preemptive generation would run before on_user_turn_completed adds the frame
+    session = create_session(actions, turn_handling={"preemptive_generation": {"enabled": False}})
+    ws = _AnsweringWS(_CREATED, answers=("A red cup.",))
+    model, _ = _vision_llm(ws)
+    replies: list[str] = []
+    session.on(
+        "conversation_item_added",
+        lambda ev: (
+            ev.item.type == "message"
+            and ev.item.role == "assistant"
+            and replies.append(ev.item.text_content or "")
+        ),
+    )
+    await asyncio.wait_for(
+        run_session(session, Vision(instructions="Answer about the camera.", llm=model)), 60
+    )
+    await model.aclose()
+    assert _creates(ws)[0]["prompt"] == "Answer about the camera.\nUser: what am I holding?", (
+        "the STT transcript reaches the model with the frame"
+    )
+    assert len(_frames(ws)) == 1
+    assert replies == ["A red cup."]

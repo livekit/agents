@@ -20,9 +20,8 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
 ]
 dependencies = [
+    # models.py takes ChatModels from livekit-plugins-openai
     "livekit-agents[images,openai]>=1.9.3",
-    # llm.py imports openai for the client type it takes
-    "openai>=3.28,<4",
 ]
 
 [project.urls]
