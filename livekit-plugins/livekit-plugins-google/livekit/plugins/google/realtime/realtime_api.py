@@ -1172,7 +1172,6 @@ class RealtimeSession(llm.RealtimeSession):
         self._history_seeded = False
         self._history_drop_warned = False
         self._model_turns_drop_warned = False
-        self._tools_warned = False
         self._has_connected = False
         # chat ctx items and reply requests sent since the last resumption handle, which a
         # resume sends again
@@ -1586,12 +1585,6 @@ class RealtimeSession(llm.RealtimeSession):
         conversation. Function tools seen before the first connect are all declared, and
         `_tools` is the set allowed now: calls to the others are refused. A tool the server
         doesn't have as currently defined is declared on the next new session."""
-        if tool_ctx.flatten() and not self._above_minimal_thinking() and not self._tools_warned:
-            self._tools_warned = True
-            logger.warning(
-                f"Model '{self._opts.model}' calls tools only with thinking_level LOW, MEDIUM "
-                "or HIGH; at MINIMAL (or unset) it answers without them."
-            )
         self._tools = tool_ctx
         self._allowed_tools = {
             tool.id: self._known_declaration(tool)

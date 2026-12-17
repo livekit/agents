@@ -3647,13 +3647,15 @@ async def test_gemini_live_1_reply_goes_out_as_realtime_text(
         ]
 
 
-async def test_gemini_live_1_warns_about_tools_without_thinking(
+async def test_gemini_live_1_tools_need_no_thinking_level(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """The model calls tools at MINIMAL thinking and with none set."""
     async with _make_session(monkeypatch, model="gemini-live-1") as session:
         with caplog.at_level(logging.WARNING):
             await session.update_tools([_restart_tool])
-        assert any("thinking_level LOW" in r.message for r in caplog.records)
+        assert not caplog.records
+        assert "_restart_tool" in session._allowed_tools
 
 
 def test_gemini_live_1_drops_unsupported_dialog_options(
