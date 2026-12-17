@@ -352,11 +352,15 @@ class FakeSocket:
         self.sent: list[Any] = []
         self.out: list[bytes] = []
         self.closed = False
+        self.fail_send = False
+        self.lose_answers = False
 
     def _send(self, **fields: Any) -> None:
         self.out.append(AgentDB.Wire.ServerMessage(**fields).SerializeToString())
 
     async def send(self, data: bytes) -> None:
+        if self.fail_send or self.closed:
+            raise ConnectionResetError("Cannot write to closing transport")
         wire = AgentDB.Wire
         message = wire.ClientMessage.FromString(data)
         self.sent.append(message)
@@ -410,6 +414,8 @@ class FakeSocket:
             self._send(request_id=rid, done=wire.Done(tip=1, total_rows=len(rows)))
 
     async def recv(self) -> bytes:
+        if self.lose_answers and len(self.sent) > 1:
+            raise ConnectionResetError("connection lost")
         return self.out.pop(0)
 
     async def close(self) -> None:
@@ -452,3 +458,159 @@ async def test_the_project_database_says_hello_then_runs_statements() -> None:
 def test_only_a_project_database_id_opens() -> None:
     with pytest.raises(ProjectDatabaseError):
         ProjectDatabase("AT_thread")
+
+
+CREDENTIALS = {
+    "url": "wss://demo.livekit.cloud",
+    "api_key": "key",
+    "api_secret": "a-test-secret-of-thirty-two-bytes-or-more",
+}
+
+
+async def test_a_socket_closed_while_idle_is_dialed_again_once() -> None:
+    db_file = sqlite3.connect(":memory:")
+    sockets: list[FakeSocket] = []
+
+    async def connect(url: str, headers: dict[str, str]) -> FakeSocket:
+        sockets.append(FakeSocket(db_file))
+        return sockets[-1]
+
+    async with ProjectDatabase("DB_abc", connect=connect, **CREDENTIALS) as db:
+        await db.execute("CREATE TABLE t (a INTEGER)")
+        sockets[0].closed = True  # the server closed it while the caller was busy elsewhere
+        await db.execute("INSERT INTO t VALUES (1)")
+        sockets[1].fail_send = True  # it went away again, unnoticed: the send itself fails
+        assert await db.fetch("SELECT a FROM t") == [[1]]
+
+    assert len(sockets) == 3
+    # each dial says hello with its own fresh token
+    hellos = [s.sent[0].hello for s in sockets]
+    assert all(h.database_id == "DB_abc" and h.token for h in hellos)
+
+
+async def test_a_request_whose_answer_is_lost_is_not_sent_again() -> None:
+    db_file = sqlite3.connect(":memory:")
+    sockets: list[FakeSocket] = []
+
+    async def connect(url: str, headers: dict[str, str]) -> FakeSocket:
+        sockets.append(FakeSocket(db_file))
+        return sockets[-1]
+
+    db = ProjectDatabase("DB_abc", connect=connect, **CREDENTIALS)
+    await db.execute("CREATE TABLE t (a INTEGER)")
+    sockets[0].lose_answers = True
+    with pytest.raises(ConnectionResetError):
+        await db.execute("INSERT INTO t VALUES (1)")
+    assert db_file.execute("SELECT count(*) FROM t").fetchone() == (1,)  # applied once
+    # the next request dials again
+    assert await db.fetch("SELECT a FROM t") == [[1]]
+    assert len(sockets) == 2
+    await db.aclose()
+
+
+class ClosingDatabase(SqliteDatabase):
+    """A database stand-in that records when it is closed and can refuse writes."""
+
+    def __init__(self, events: list[str], refuse_writes: bool = False) -> None:
+        super().__init__()
+        self.events = events
+        self.refuse_writes = refuse_writes
+
+    async def execute(self, sql: str, params: Sequence[Any] | None = None) -> int:
+        if self.refuse_writes and sql.startswith("INSERT"):
+            raise ProjectDatabaseError("Cannot write to closing transport")
+        return await super().execute(sql, params)
+
+    async def aclose(self) -> None:
+        self.events.append("closed")
+
+
+async def test_a_failed_store_keeps_the_build_and_from_stores_it_without_a_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "policy.md").write_text(POLICY)
+    (tmp_path / "tools.json").write_text(json.dumps(TOOLS))
+    events: list[str] = []
+    failing = ClosingDatabase(events, refuse_writes=True)
+    models: list[FakeLLM] = []
+
+    def make(model: str, reasoning: str | None) -> FakeLLM:
+        events.append("build")
+        models.append(compiler())
+        return models[-1]
+
+    monkeypatch.setattr(kg, "_cli_llm", make)
+    monkeypatch.setattr(
+        kg, "_open_store", lambda database_id: KnowledgeGraphStore(database_id, database=failing)
+    )
+    out = tmp_path / "graph.json"
+    args = [
+        "deploy",
+        "--policy",
+        str(tmp_path / "policy.md"),
+        "--tools",
+        str(tmp_path / "tools.json"),
+        "--model",
+        "test/compiler",
+        "--database",
+        "DB_kept",
+        "--out",
+        str(out),
+    ]
+
+    with pytest.raises(ProjectDatabaseError):
+        await kg._cli_main(args)
+
+    # the lookup's connection was closed before the build, and the build was written before the store
+    assert events[:2] == ["closed", "build"]
+    row = json.loads(out.read_text())
+    assert row["policy"] == POLICY and row["graph"]["procedures"]
+    assert "wrote the graph to" in capsys.readouterr().out
+
+    working = ClosingDatabase(events)
+    monkeypatch.setattr(
+        kg, "_open_store", lambda database_id: KnowledgeGraphStore(database_id, database=working)
+    )
+    assert await kg._cli_main(["deploy", "--database", "DB_kept", "--from", str(out)]) == 0
+    assert len(models) == 1  # nothing built again
+    found = await KnowledgeGraphStore("DB_kept", database=working).get_for("Hi.\n" + POLICY)
+    assert found is not None and found.model == "test/compiler"
+    assert "stored" in capsys.readouterr().out
+
+
+async def test_from_takes_a_bare_map_with_its_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "policy.md").write_text(POLICY)
+    bare = dict(graph_of(POLICY).graph)
+    bare["procedures"] = [{**SLOW["procedure"], "situation": "Slow connection"}]
+    bare["tool_names"] = ["get_line", "line_test"]
+    (tmp_path / "map.json").write_text(json.dumps(bare))
+    db = ClosingDatabase([])
+    monkeypatch.setattr(
+        kg, "_open_store", lambda database_id: KnowledgeGraphStore(database_id, database=db)
+    )
+
+    assert (
+        await kg._cli_main(
+            [
+                "deploy",
+                "--database",
+                "DB_m",
+                "--from",
+                str(tmp_path / "map.json"),
+                "--policy",
+                str(tmp_path / "policy.md"),
+            ]
+        )
+        == 0
+    )
+
+    found = await KnowledgeGraphStore("DB_m", database=db).get_for(POLICY)
+    assert found is not None
+    [procedure] = found.graph["procedures"]
+    assert [s["name"] for s in procedure["steps"]] == [
+        "look up line",
+        "restart router",
+        "line test",
+    ]

@@ -693,10 +693,14 @@ async def _cli_main(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(prog="python -m livekit.agents.beta.knowledge_graph")
     commands = parser.add_subparsers(dest="command", required=True)
     deploy = commands.add_parser("deploy", help="build a policy's knowledge graph and store it")
-    deploy.add_argument("--policy", required=True, help="the policy text file")
-    deploy.add_argument("--tools", required=True, help="a JSON list of the agent's tool schemas")
+    deploy.add_argument("--policy", help="the policy text file")
+    deploy.add_argument("--tools", help="a JSON list of the agent's tool schemas")
+    deploy.add_argument("--model", help="the compiling model, e.g. google/gemini-2.5-pro")
     deploy.add_argument(
-        "--model", required=True, help="the compiling model, e.g. google/gemini-2.5-pro"
+        "--from",
+        dest="source",
+        default=None,
+        help="store a graph already built (a row --out wrote) instead of building one",
     )
     deploy.add_argument("--reasoning", default=None, help="its reasoning effort, e.g. low")
     deploy.add_argument(
@@ -705,45 +709,113 @@ async def _cli_main(argv: Sequence[str]) -> int:
     deploy.add_argument(
         "--rebuild", action="store_true", help="build even when the policy has a graph"
     )
-    deploy.add_argument("--out", default=None, help="also write the stored row to this JSON file")
+    deploy.add_argument(
+        "--out", default=None, help="also write the graph row to this JSON file, before storing it"
+    )
     args = parser.parse_args(list(argv))
+
+    if args.source is None and not (args.policy and args.tools and args.model):
+        print("deploy needs --policy, --tools and --model, or --from FILE", file=sys.stderr)
+        return 2
+    database_id = args.database
+    if not database_id:
+        database_id = await _create_database()
+        print(f"created database {database_id}")
+
+    if args.source is not None:
+        known = Path(args.policy).read_text() if args.policy else None
+        graph = _graph_from_file(Path(args.source), known)
+        if graph is None:
+            print(f"{args.source} holds no graph row (policy and graph)", file=sys.stderr)
+            return 2
+        await _store(database_id, graph)
+        _summary(database_id, graph, "stored")
+        print(database_id)
+        return 0
 
     policy = Path(args.policy).read_text()
     tools = json.loads(Path(args.tools).read_text())
     if not isinstance(tools, list):
         print("--tools must hold a JSON list of tool schemas", file=sys.stderr)
         return 2
-    database_id = args.database
-    if not database_id:
-        database_id = await _create_database()
-        print(f"created database {database_id}")
+    # the lookup's connection is closed before the build, which takes minutes
     store = _open_store(database_id)
     try:
-        if not args.rebuild and await store.has(policy):
-            print(f"{database_id}: a graph of this policy is stored; skipped (--rebuild to build)")
-            return 0
-        llm = _cli_llm(args.model, args.reasoning)
-        started = time.monotonic()
-        graph = await build_knowledge_graph(policy, tools, llm)
-        await store.put(graph)
-        if args.out:
-            row = {
-                "policy": graph.policy,
-                "graph": dict(graph.graph),
-                "model": graph.model,
-                "compiler_version": graph.compiler_version,
-                "built_at": graph.built_at,
-            }
-            Path(args.out).write_text(json.dumps(row, indent=2) + "\n")
-        procedures = len(graph.graph.get("procedures") or [])
-        print(
-            f"{database_id}: stored the graph of policy {graph.policy_sha256[:12]} "
-            f"({procedures} procedures, {time.monotonic() - started:.0f} s)"
-        )
+        stored = await store.has(policy)
     finally:
         await store.aclose()
+    if stored and not args.rebuild:
+        print(f"{database_id}: a graph of this policy is stored; skipped (--rebuild to build)")
+        return 0
+    llm = _cli_llm(args.model, args.reasoning)
+    started = time.monotonic()
+    graph = await build_knowledge_graph(policy, tools, llm)
+    # written before the store, so a failed store never loses the build (deploy --from FILE)
+    if args.out:
+        Path(args.out).write_text(json.dumps(_row(graph), indent=2) + "\n")
+        print(f"wrote the graph to {args.out}")
+    _summary(database_id, graph, f"built in {time.monotonic() - started:.0f} s")
+    await _store(database_id, graph)
+    _summary(database_id, graph, "stored")
     print(database_id)
     return 0
+
+
+def _row(graph: KnowledgeGraph) -> dict[str, Any]:
+    return {
+        "policy": graph.policy,
+        "graph": dict(graph.graph),
+        "tool_names": list(graph.tool_names),
+        "model": graph.model,
+        "compiler_version": graph.compiler_version,
+        "built_at": graph.built_at,
+    }
+
+
+def _graph_from_file(path: Path, policy_text: str | None = None) -> KnowledgeGraph | None:
+    """A graph row as ``--out`` writes it, or a bare map with ``policy_text`` (``--policy``); the
+    graph is validated against its policy again."""
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        return None
+    policy, graph = data.get("policy"), data.get("graph")
+    if graph is None and "procedures" in data:
+        policy, graph = policy if isinstance(policy, str) else policy_text, data
+    if not isinstance(policy, str) or not isinstance(graph, dict):
+        return None
+    names = [str(n) for n in data.get("tool_names") or graph.get("tool_names") or []]
+    clean, dropped = validate_graph(graph, policy, names)
+    for item in dropped:
+        logger.warning(f"knowledge graph: dropped {item}")
+    model = str(data.get("model") or graph.get("model") or "")
+    clean["model"] = model
+    built_at = data.get("built_at")
+    return KnowledgeGraph(
+        graph=clean,
+        policy=policy,
+        tool_names=tuple(sorted(names)),
+        model=model,
+        compiler_version=str(data.get("compiler_version") or COMPILER_VERSION),
+        built_at=float(built_at) if isinstance(built_at, int | float) else time.time(),
+    )
+
+
+async def _store(database_id: str, graph: KnowledgeGraph) -> None:
+    store = _open_store(database_id)
+    try:
+        await store.put(graph)
+    finally:
+        await store.aclose()
+
+
+def _summary(database_id: str, graph: KnowledgeGraph, what: str) -> None:
+    procedures = [p for p in graph.graph.get("procedures") or [] if isinstance(p, dict)]
+    steps = sum(len(p.get("steps") or []) for p in procedures)
+    print(
+        f"{database_id}: graph of policy {graph.policy_sha256[:12]} {what}: "
+        f"{len(procedures)} procedures, {steps} steps, "
+        f"{len(graph.graph.get('followups') or [])} follow-ups, model {graph.model}"
+    )
 
 
 def main() -> None:

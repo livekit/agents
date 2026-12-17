@@ -23,7 +23,9 @@ python -m livekit.agents.beta.knowledge_graph deploy \
   the OpenAI `{"type": "function", "function": {...}}` form).
 - Without `--database`, the command creates a project database and prints its id (`DB_...`); pass
   it as `--database` next time. A policy that already has a graph is skipped unless `--rebuild`.
-- `--out FILE` also writes the stored row as JSON, for tests and local runs.
+- `--out FILE` writes the graph row as JSON before it is stored, so a failed store keeps the build.
+- `--from FILE` stores a graph already built (an `--out` row, or a map with `--policy`) without
+  building it again.
 
 The build's only inputs are the policy text and the tool schemas. It runs an outline pass, then in
 parallel one pass per situation, one for follow-ups and one for limits and tables. Before anything

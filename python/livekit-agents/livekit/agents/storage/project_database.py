@@ -129,7 +129,10 @@ async def create_project_database(
 
 
 class WireSocket(Protocol):
-    """One WebSocket carrying binary frames."""
+    """One WebSocket carrying binary frames; ``closed`` once either side closed it."""
+
+    @property
+    def closed(self) -> bool: ...
 
     async def send(self, data: bytes) -> None: ...
 
@@ -146,6 +149,10 @@ class _AiohttpSocket:
     def __init__(self, session: Any, socket: Any) -> None:
         self._session = session
         self._socket = socket
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._socket.closed)
 
     async def send(self, data: bytes) -> None:
         await self._socket.send_bytes(data)
@@ -216,10 +223,9 @@ class ProjectDatabase:
 
         wire = AgentDB.Wire
         async with self._lock:
-            socket = await self._socket_ready()
             request_id = self._request_id()
             message = wire.ClientMessage(request_id=request_id, exec=_statement(sql, params))
-            await socket.send(message.SerializeToString())
+            socket = await self._sent(message.SerializeToString())
             while True:
                 answer = await self._answer(socket, request_id)
                 kind = answer.WhichOneof("message")
@@ -235,10 +241,9 @@ class ProjectDatabase:
         wire = AgentDB.Wire
         rows: list[DbRow] = []
         async with self._lock:
-            socket = await self._socket_ready()
             request_id = self._request_id()
             message = wire.ClientMessage(request_id=request_id, query=_statement(sql, params))
-            await socket.send(message.SerializeToString())
+            socket = await self._sent(message.SerializeToString())
             while True:
                 answer = await self._answer(socket, request_id)
                 kind = answer.WhichOneof("message")
@@ -250,6 +255,37 @@ class ProjectDatabase:
                     await socket.send(credit.SerializeToString())
                 elif kind == "done":
                     return rows
+
+    async def _sent(self, data: bytes) -> WireSocket:
+        """Send a request's first frame; returns the socket its answers come on.
+
+        A socket the server closed while it sat idle (between a deploy's lookup and its write,
+        say) is dropped and dialed again, with a fresh token, once. Only a frame that was never
+        sent is sent again: a request whose answer is lost on the way is not repeated."""
+        for attempt in range(2):
+            socket = await self._socket_ready()
+            if socket.closed:
+                await self._drop()
+                continue
+            try:
+                await socket.send(data)
+                return socket
+            except Exception as e:  # the frame did not leave: safe to send on a new socket
+                await self._drop()
+                if attempt:
+                    raise ProjectDatabaseError(f"the database connection failed: {e}") from e
+                logger.debug(
+                    "project database socket closed; dialing again", extra={"error": str(e)}
+                )
+        raise ProjectDatabaseError("the database closed the connection as it opened")
+
+    async def _drop(self) -> None:
+        socket, self._socket = self._socket, None
+        if socket is not None:
+            try:
+                await socket.close()
+            except Exception:  # closing a socket that is already gone
+                pass
 
     def _request_id(self) -> int:
         self._next_id += 1
@@ -293,7 +329,13 @@ class ProjectDatabase:
         from livekit.protocol.agentdb import AgentDB
 
         while True:
-            data = await asyncio.wait_for(socket.recv(), self._timeout)
+            try:
+                data = await asyncio.wait_for(socket.recv(), self._timeout)
+            except Exception:
+                # the next request dials again; this one's answer is lost, so it is not repeated
+                if socket is self._socket:
+                    await self._drop()
+                raise
             answer = AgentDB.Wire.ServerMessage.FromString(data)
             kind = answer.WhichOneof("message")
             if kind == "pong" or (answer.request_id != request_id and kind != "error"):
