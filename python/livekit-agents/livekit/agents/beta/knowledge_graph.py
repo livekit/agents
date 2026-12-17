@@ -1,0 +1,754 @@
+"""Knowledge graphs: a policy compiled once, at deploy time, into procedures an agent follows.
+
+A policy read whole on every request loses a small model in a long procedure. A knowledge graph is
+the policy prepared ahead of time: its situations, each procedure's ordered steps with the tools
+that perform them (or the person, for steps on their side), the conditions for a transfer, the
+follow-ups a tool's result calls for, and its limits and tables. It is the map format
+``PolicyPlan.from_map_json`` reads, so a call tracks it with ``PlanTracker`` like a written plan.
+
+- ``build_knowledge_graph(policy, tools, llm)`` compiles it with a reasoning model in focused
+  passes: an outline, one pass per situation, one per tool with follow-ups, and one for limits and
+  tables. Its only inputs are the policy text and the tool schemas. Before anything is kept,
+  every quoted sentence must appear word for word in the policy and every tool must exist; what
+  fails is dropped and logged.
+- ``KnowledgeGraphStore(database_id)`` keeps graphs in a project database (``DB_...``):
+  ``put`` at deploy time, ``get_for(prompt)`` at a call's start, read only. A graph serves a call
+  when the policy it was built from appears, word for word, in the call's prompt.
+- ``python -m livekit.agents.beta.knowledge_graph deploy ...`` builds, validates and stores one.
+
+Nothing here runs during a call except ``get_for``, which reads.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import re
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from ..llm import LLM, ChatContext
+from ..log import logger
+from ..types import APIConnectOptions
+from .policy_plan import PolicyPlan, PolicyPlanError
+
+__all__ = [
+    "COMPILER_VERSION",
+    "GRAPH_TABLE",
+    "KnowledgeGraph",
+    "KnowledgeGraphStore",
+    "LocalKnowledgeGraphs",
+    "build_knowledge_graph",
+    "validate_graph",
+]
+
+COMPILER_VERSION = "1"
+"""Changes when the passes or their prompts change; stored with each graph."""
+
+GRAPH_TABLE = "knowledge_graphs"
+
+DIGEST_MAX_RULES = 8
+
+OUTLINE_SYSTEM = (
+    "You prepare a customer-service agent's policy for use during calls. You see the full policy, "
+    "its section headings, and each tool's name and description. Answer with JSON only, with four "
+    "keys.\n"
+    '"tools": {"<tool>": ["<heading>", ...]}: for each tool, the headings of at most two sections '
+    "whose rules the agent must follow when it calls that tool or acts on its result, most specific "
+    "first; an empty list when no section states such rules.\n"
+    '"situations": [{"heading": "<heading>", "phrases": ["...", ...]}]: the sections that tell the '
+    "agent what to do when a caller describes a particular problem or request, with three to six "
+    "short ways a caller might describe it in their own words. Name the section that covers the "
+    "whole problem (for example the section that holds all the checks for one kind of fault), not "
+    "each of its subsections.\n"
+    '"handoff": ["..."]: every sentence of the policy that says when the agent may or must transfer '
+    "or escalate to a human, copied word for word.\n"
+    f'"digest": ["..."]: the policy\'s most important rules as at most {DIGEST_MAX_RULES} short '
+    "imperative sentences, in the policy's own terms."
+)
+
+PROCEDURE_SYSTEM = (
+    "You prepare one situation of a customer-service agent's policy for use during calls. You see "
+    "the full policy, the situation's heading, the other situations' headings and the tool list. "
+    'Answer with JSON only: {"procedure": null} when the policy gives no checks or fixes to work '
+    'through for this situation, else {"procedure": {"steps": [{"name": "...", "quote": "...", '
+    '"agent_tools": ["<tool>"], "words": ["..."]}], "ask_first": ["..."], "escalate": [{"quote": '
+    '"...", "words": ["..."]}], "requires": ["<heading>"]}}.\n'
+    "steps: every check or fix in the order the policy gives, including the steps in sections this "
+    "situation refers to. name is short; quote is the policy sentence that states the step, copied "
+    "word for word; agent_tools are the listed tools the agent itself calls for it (empty when the "
+    "customer does it on their own device); words are two or three short lowercase words the agent "
+    "would say when raising this step and no other.\n"
+    "ask_first: sentences, word for word, naming facts about the customer that decide which steps "
+    "apply.\n"
+    "escalate: sentences, word for word, naming conditions under which the policy says to transfer "
+    "instead of continuing, each with one or two lowercase words that show the condition in a tool "
+    "result or the customer's words.\n"
+    "requires: headings, from the list given, of other situations whose steps the policy says must "
+    "work first."
+)
+
+FOLLOWUP_SYSTEM = (
+    "You prepare a customer-service agent's policy for use during calls. You see the full policy and "
+    'the tool list. Answer with JSON only: {"followups": [{"tool": "<tool>", "quote": "...", "if": '
+    '{"field": "...", "at_least": ["...", ...]} or {"field": "...", "equals": "<value>"} or null, '
+    '"then": "...", "who": "agent" or "caller"}]}: every rule of the form "when this tool\'s result '
+    'shows X, do Y" or "after this tool succeeds, Y must also happen", with the policy sentence '
+    "copied word for word as quote. This includes a state that a lookup reveals and that the policy "
+    "says to resolve, even when it offers the customer options (then names the listed tool for the "
+    "first option the agent can carry out), and a step the customer must take on their device after "
+    "an agent tool succeeds. if compares numeric fields of the tool's JSON result, named exactly as "
+    "the tool results list them (field at least the sum of the at_least fields, or field equal to a "
+    "value the policy names) and is null when the rule applies to every successful result. then "
+    "names a listed tool when who is agent, or the action the customer takes on their own device "
+    "when who is caller. An empty list when the policy has no such rule."
+)
+
+LIMITS_SYSTEM = (
+    "You prepare a customer-service agent's policy for use during calls. You see the full policy, "
+    'the tool list and the fields of tool results. Answer with JSON only: {"limits": [{"tools": '
+    '["<tool>", ...], "key": "<argument>", "quote": "..."}], "effects": [...], "requirements": '
+    '[...], "tables": [{"name": "...", "row_field": "<result field>", "quote": "...", "rows": '
+    '{"<value>": {"<column>": <number>, ...}}}]}.\n'
+    "limits: rules that let a group of listed tools act only once on one target (for example once "
+    "per account), with the argument that names the target and the policy sentence copied word for "
+    "word as quote.\n"
+    "tables: small tables of numbers the policy states per value of something a tool result carries "
+    "(for example an allowance per customer tier and plan): row_field is that result field, rows "
+    "map each value as the result would show it, in lowercase, to its numbers per column, and quote "
+    "is one sentence of the table, word for word.\n"
+    'effects: [{"tool": "<tool>", "key": "<argument>", "field": "<result field>", "becomes": '
+    '"<value>", "quote": "..."}]: what a write sets a field of its target to (for example a '
+    "status), with the value and the sentence word for word.\n"
+    'requirements: [{"tool": "<tool>", "key": "<argument>", "field": "<result field>", "equals": '
+    '"<value>", "quote": "..."}]: the value a field must have for a write to be allowed on its '
+    "target, with the sentence word for word.\n"
+    "Empty lists when the policy has none."
+)
+
+
+class _Complete(Protocol):
+    async def __call__(self, system: str, user: str) -> str: ...
+
+
+# --- the data ---------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class KnowledgeGraph:
+    """A compiled policy and what it was built from."""
+
+    graph: Mapping[str, Any]
+    """The validated graph in the map format."""
+    policy: str
+    """The policy text it was built from, exactly."""
+    tool_names: tuple[str, ...]
+    model: str
+    compiler_version: str = COMPILER_VERSION
+    built_at: float = 0.0
+
+    @property
+    def policy_sha256(self) -> str:
+        return hashlib.sha256(self.policy.encode()).hexdigest()
+
+    @property
+    def plan(self) -> PolicyPlan:
+        return PolicyPlan.from_map_json(self.graph, policy=self.policy)
+
+    def matches(self, prompt: str) -> bool:
+        """Whether the policy appears word for word in ``prompt``, outer whitespace aside."""
+        text = self.policy.strip()
+        return bool(text) and text in prompt
+
+
+# --- building ---------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Section:
+    title: str
+    level: int
+    body: str
+
+
+def _sections(text: str) -> list[_Section]:
+    """Markdown sections; each runs to the next heading of the same or a higher level."""
+    lines = text.splitlines()
+    heads = []
+    for at, line in enumerate(lines):
+        found = re.match(r"^(#{1,6})\s+(.*\S)", line)
+        if found:
+            heads.append((at, len(found.group(1)), found.group(2).strip()))
+    out = []
+    for k, (at, level, title) in enumerate(heads):
+        end = next((j for j, lvl, _ in heads[k + 1 :] if lvl <= level), len(lines))
+        out.append(_Section(title, level, "\n".join(lines[at:end]).strip()))
+    return out
+
+
+def _tool_pairs(tools: Sequence[Mapping[str, Any]]) -> list[tuple[str, str]]:
+    """``(name, description)`` of each tool schema: ``{"name", "description", ...}`` or the
+    OpenAI form ``{"type": "function", "function": {...}}``."""
+    pairs = []
+    for schema in tools:
+        inner = schema.get("function") if isinstance(schema.get("function"), Mapping) else schema
+        assert isinstance(inner, Mapping)
+        name = str(inner.get("name") or "")
+        if name:
+            pairs.append((name, str(inner.get("description") or "")))
+    return pairs
+
+
+def _request(sections: list[_Section], tools: list[tuple[str, str]], policy: str) -> str:
+    lines = ["# Policy", policy, "", "# Section headings"]
+    lines += [f"- [{'#' * s.level}] {s.title}" for s in sections]
+    lines.append("\n# Tools")
+    lines += [f"- {name}: {description[:240]}" for name, description in tools]
+    return "\n".join(lines)
+
+
+def _json_object(raw: str) -> dict[str, Any]:
+    data = json.loads(raw[raw.find("{") : raw.rfind("}") + 1])
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    return data
+
+
+def _strings(value: object) -> list[str]:
+    return [str(v).strip() for v in value if str(v).strip()] if isinstance(value, list) else []
+
+
+def _dicts(value: object) -> list[dict[str, Any]]:
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+
+def _parse(raw: Mapping[str, Any], sections: list[_Section], names: set[str]) -> dict[str, Any]:
+    """The passes' answers in the map format: known headings and tools only."""
+    titles = {s.title for s in sections}
+    tool_map = raw.get("tools")
+    mapping = {
+        name: [t for t in heads if t in titles][:2]
+        for name, heads in (tool_map.items() if isinstance(tool_map, dict) else [])
+        if name in names and isinstance(heads, list)
+    }
+    situations = [
+        {"heading": item["heading"], "phrases": _strings(item.get("phrases"))}
+        for item in _dicts(raw.get("situations"))
+        if item.get("heading") in titles
+    ]
+    situation_titles = {s["heading"] for s in situations} or titles
+    procedures = []
+    for item in _dicts(raw.get("procedures")):
+        if item.get("situation") not in situation_titles:
+            continue
+        steps = [
+            {
+                "name": str(step.get("name") or "").strip(),
+                "quote": str(step.get("quote") or "").strip(),
+                "agent_tools": [t for t in step.get("agent_tools") or [] if t in names],
+                "words": [w.lower() for w in _strings(step.get("words"))],
+            }
+            for step in _dicts(item.get("steps"))
+            if step.get("name") and step.get("quote")
+        ]
+        escalate = [
+            {
+                "quote": str(e["quote"]).strip(),
+                "words": [w.lower() for w in _strings(e.get("words"))],
+            }
+            for e in _dicts(item.get("escalate"))
+            if e.get("quote")
+        ]
+        requires = [
+            r for r in _strings(item.get("requires")) if r in titles and r != item["situation"]
+        ]
+        procedures.append(
+            {
+                "situation": item["situation"],
+                "ask_first": _strings(item.get("ask_first")),
+                "steps": steps,
+                "escalate": escalate,
+                "requires": requires,
+            }
+        )
+    followups = []
+    for item in _dicts(raw.get("followups")):
+        if item.get("tool") not in names or not item.get("quote") or not item.get("then"):
+            continue
+        who = "caller" if item.get("who") == "caller" else "agent"
+        if who == "agent" and item["then"] not in names:
+            continue
+        cond = item.get("if")
+        if cond is not None and not (
+            isinstance(cond, dict)
+            and cond.get("field")
+            and (isinstance(cond.get("at_least"), list) or isinstance(cond.get("equals"), str))
+        ):
+            continue
+        followups.append(
+            {
+                "tool": item["tool"],
+                "quote": str(item["quote"]).strip(),
+                "if": cond,
+                "then": str(item["then"]),
+                "who": who,
+            }
+        )
+    return {
+        "tools": {k: v for k, v in mapping.items() if v},
+        "situations": [s for s in situations if s["phrases"]],
+        "handoff": _strings(raw.get("handoff")),
+        "digest": _strings(raw.get("digest"))[:DIGEST_MAX_RULES],
+        "procedures": procedures,
+        "followups": followups,
+        "limits": _dicts(raw.get("limits")),
+        "tables": _dicts(raw.get("tables")),
+        "effects": _dicts(raw.get("effects")),
+        "requirements": _dicts(raw.get("requirements")),
+        "tool_names": sorted(names),
+    }
+
+
+def _normalised(text: str) -> str:
+    return " ".join(re.sub(r"[*_`]", "", text).split())
+
+
+def validate_graph(
+    graph: Mapping[str, Any], policy: str, tool_names: Sequence[str]
+) -> tuple[dict[str, Any], list[str]]:
+    """The graph with only what the policy and the tools back, and what was dropped.
+
+    Every step, question, transfer condition, follow-up, limit, effect, requirement and table
+    quote must appear word for word in the policy (markdown emphasis and whitespace aside); every
+    tool a step, follow-up, limit, effect or requirement names must be one of ``tool_names``; a
+    procedure left without steps is dropped.
+    """
+    flat = _normalised(policy)
+    names = set(tool_names)
+    dropped: list[str] = []
+
+    def said(quote: object, what: str) -> bool:
+        ok = isinstance(quote, str) and bool(quote.strip()) and _normalised(quote) in flat
+        if not ok:
+            dropped.append(f"{what}: quote not in the policy: {str(quote)[:80]!r}")
+        return ok
+
+    def known(tool: object, what: str) -> bool:
+        ok = isinstance(tool, str) and tool in names
+        if not ok:
+            dropped.append(f"{what}: unknown tool {tool!r}")
+        return ok
+
+    procedures = []
+    for item in _dicts(graph.get("procedures")):
+        situation = str(item.get("situation") or "")
+        steps = []
+        for step in _dicts(item.get("steps")):
+            label = f"step {step.get('name')!r} of {situation!r}"
+            tools = [t for t in step.get("agent_tools") or [] if known(t, label)]
+            if said(step.get("quote"), label):
+                steps.append({**step, "agent_tools": tools})
+        if not steps:
+            dropped.append(f"procedure {situation!r}: no step left")
+            continue
+        procedures.append(
+            {
+                **item,
+                "steps": steps,
+                "ask_first": [
+                    q
+                    for q in _strings(item.get("ask_first"))
+                    if said(q, f"question of {situation!r}")
+                ],
+                "escalate": [
+                    e
+                    for e in _dicts(item.get("escalate"))
+                    if said(e.get("quote"), f"transfer condition of {situation!r}")
+                ],
+            }
+        )
+    followups = [
+        f
+        for f in _dicts(graph.get("followups"))
+        if known(f.get("tool"), "follow-up")
+        and (f.get("who") == "caller" or known(f.get("then"), "follow-up"))
+        and said(f.get("quote"), f"follow-up of {f.get('tool')}")
+    ]
+    limits = [
+        x
+        for x in _dicts(graph.get("limits"))
+        if all(known(t, "limit") for t in x.get("tools") or []) and said(x.get("quote"), "limit")
+    ]
+    effects = [
+        x
+        for x in _dicts(graph.get("effects"))
+        if known(x.get("tool"), "effect") and said(x.get("quote"), "effect")
+    ]
+    requirements = [
+        x
+        for x in _dicts(graph.get("requirements"))
+        if known(x.get("tool"), "requirement") and said(x.get("quote"), "requirement")
+    ]
+    tables = [x for x in _dicts(graph.get("tables")) if said(x.get("quote"), "table")]
+    handoff = [h for h in _strings(graph.get("handoff")) if said(h, "transfer sentence")]
+    clean = {
+        **graph,
+        "procedures": procedures,
+        "followups": followups,
+        "limits": limits,
+        "effects": effects,
+        "requirements": requirements,
+        "tables": tables,
+        "handoff": handoff,
+        "tool_names": sorted(names),
+        "policy_sha256": hashlib.sha256(policy.encode()).hexdigest(),
+    }
+    return clean, dropped
+
+
+async def _complete_with(llm: LLM, system: str, user: str, timeout: float) -> str:
+    chat = ChatContext()
+    chat.add_message(role="system", content=system)
+    chat.add_message(role="user", content=user)
+
+    async def run() -> str:
+        parts: list[str] = []
+        options = APIConnectOptions(read_timeout=timeout)
+        async with llm.chat(chat_ctx=chat, conn_options=options) as stream:
+            async for chunk in stream:
+                if chunk.delta is not None and chunk.delta.content:
+                    parts.append(chunk.delta.content)
+        return "".join(parts)
+
+    return await asyncio.wait_for(run(), timeout)
+
+
+async def build_knowledge_graph(
+    policy: str, tools: Sequence[Mapping[str, Any]], llm: LLM, *, timeout: float = 300.0
+) -> KnowledgeGraph:
+    """Compile ``policy`` for an agent with ``tools`` (their schemas) with ``llm``.
+
+    The outline pass names the sections each tool's rules live in, the situations with caller
+    phrasings, the transfer sentences and a digest; then, in parallel, one pass per situation
+    reads its procedure, one pass reads the follow-ups and one the limits, effects, requirements
+    and tables. The result is validated (``validate_graph``) and each dropped item logged. Raises
+    ``PolicyPlanError`` when the outline is not the JSON asked for.
+    """
+    pairs = _tool_pairs(tools)
+    names = {name for name, _ in pairs}
+    sections = _sections(policy)
+    request = _request(sections, pairs, policy)
+
+    async def ask(system: str, user: str) -> dict[str, Any]:
+        return _json_object(await _complete_with(llm, system, user, timeout))
+
+    try:
+        outline = await ask(OUTLINE_SYSTEM, request)
+    except ValueError as e:
+        raise PolicyPlanError(f"the outline pass did not answer with JSON: {e}") from e
+    titles = {section.title for section in sections}
+    # a heading the policy does not have is no situation: no pass is spent on it
+    headings = [
+        str(item.get("heading"))
+        for item in _dicts(outline.get("situations"))
+        if item.get("heading") in titles
+    ]
+
+    async def procedure(heading: str) -> dict[str, Any] | None:
+        others = "\n".join(f"- {h}" for h in headings if h != heading)
+        user = f"{request}\n\n# Other situations\n{others}\n\n# Situation\n{heading}"
+        try:
+            found = (await ask(PROCEDURE_SYSTEM, user)).get("procedure")
+        except (TimeoutError, ValueError, TypeError) as e:
+            logger.warning(
+                "knowledge graph: no procedure for a situation",
+                extra={"situation": heading, "error": str(e)},
+            )
+            return None
+        return {**found, "situation": heading} if isinstance(found, dict) else None
+
+    async def optional(system: str) -> dict[str, Any]:
+        try:
+            return await ask(system, request)
+        except (TimeoutError, ValueError, TypeError) as e:
+            logger.warning("knowledge graph: a pass gave nothing", extra={"error": str(e)})
+            return {}
+
+    found = await asyncio.gather(
+        *(procedure(h) for h in headings), optional(FOLLOWUP_SYSTEM), optional(LIMITS_SYSTEM)
+    )
+    procedures = [p for p in found[: len(headings)] if isinstance(p, dict)]
+    followups = found[-2]
+    limits = found[-1]
+    assert isinstance(followups, dict) and isinstance(limits, dict)
+    raw = {
+        **outline,
+        "procedures": procedures,
+        "followups": followups.get("followups") or [],
+        **{k: limits.get(k) or [] for k in ("limits", "tables", "effects", "requirements")},
+    }
+    parsed = _parse(raw, sections, names)
+    clean, dropped = validate_graph(parsed, policy, sorted(names))
+    for item in dropped:
+        logger.warning(f"knowledge graph: dropped {item}")
+    clean["model"] = llm.model
+    return KnowledgeGraph(
+        graph=clean,
+        policy=policy,
+        tool_names=tuple(sorted(names)),
+        model=llm.model,
+        built_at=time.time(),
+    )
+
+
+# --- storing --------------------------------------------------------------------------------
+
+
+class GraphDatabase(Protocol):
+    """What the store needs of a project database (``ProjectDatabase``)."""
+
+    async def execute(self, sql: str, params: Sequence[Any] | None = None) -> int: ...
+
+    async def fetch(self, sql: str, params: Sequence[Any] | None = None) -> list[list[Any]]: ...
+
+
+_CREATE = (
+    f"CREATE TABLE IF NOT EXISTS {GRAPH_TABLE} (policy_sha256 TEXT PRIMARY KEY, policy TEXT NOT "
+    "NULL, graph TEXT NOT NULL, tool_names TEXT NOT NULL, model TEXT NOT NULL, compiler_version "
+    "TEXT NOT NULL, built_at REAL NOT NULL)"
+)
+_COLUMNS = "policy_sha256, policy, graph, tool_names, model, compiler_version, built_at"
+
+# graphs read per database, in this process: they change only at deploy time
+_CACHE: dict[str, list[KnowledgeGraph]] = {}
+
+
+def _row_graph(row: Sequence[Any]) -> KnowledgeGraph | None:
+    try:
+        graph = json.loads(str(row[2]))
+        names = json.loads(str(row[3]))
+    except ValueError:
+        return None
+    if not isinstance(graph, dict) or not isinstance(names, list):
+        return None
+    return KnowledgeGraph(
+        graph=graph,
+        policy=str(row[1]),
+        tool_names=tuple(str(n) for n in names),
+        model=str(row[4]),
+        compiler_version=str(row[5]),
+        built_at=float(row[6]) if isinstance(row[6], int | float) else 0.0,
+    )
+
+
+def _best(graphs: Sequence[KnowledgeGraph], prompt: str) -> KnowledgeGraph | None:
+    """The graph whose policy appears in ``prompt``; the longest such policy when several do."""
+    found = [g for g in graphs if g.matches(prompt)]
+    return max(found, key=lambda g: len(g.policy.strip())) if found else None
+
+
+class KnowledgeGraphStore:
+    """Knowledge graphs in one project database, one row per policy (by its sha256)."""
+
+    def __init__(self, database_id: str, *, database: GraphDatabase | None = None) -> None:
+        self.database_id = database_id
+        self._database = database
+
+    def _db(self) -> GraphDatabase:
+        if self._database is None:
+            from ..storage.project_database import ProjectDatabase
+
+            self._database = ProjectDatabase(self.database_id)
+        return self._database
+
+    async def aclose(self) -> None:
+        close = getattr(self._database, "aclose", None)
+        if close is not None:
+            await close()
+
+    async def has(self, policy: str) -> bool:
+        db = self._db()
+        await db.execute(_CREATE)
+        sha = hashlib.sha256(policy.encode()).hexdigest()
+        rows = await db.fetch(f"SELECT 1 FROM {GRAPH_TABLE} WHERE policy_sha256 = ?", [sha])
+        return bool(rows)
+
+    async def put(self, graph: KnowledgeGraph) -> None:
+        """Store ``graph``, replacing the graph of the same policy."""
+        db = self._db()
+        await db.execute(_CREATE)
+        await db.execute(
+            f"INSERT OR REPLACE INTO {GRAPH_TABLE} ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                graph.policy_sha256,
+                graph.policy,
+                json.dumps(dict(graph.graph)),
+                json.dumps(list(graph.tool_names)),
+                graph.model,
+                graph.compiler_version,
+                graph.built_at,
+            ],
+        )
+        _CACHE.pop(self.database_id, None)
+
+    async def all(self, *, refresh: bool = False) -> list[KnowledgeGraph]:
+        """Every stored graph, read once per process unless ``refresh``."""
+        cached = _CACHE.get(self.database_id)
+        if cached is not None and not refresh:
+            return cached
+        db = self._db()
+        await db.execute(_CREATE)
+        rows = await db.fetch(f"SELECT {_COLUMNS} FROM {GRAPH_TABLE}")
+        graphs = [g for g in map(_row_graph, rows) if g is not None]
+        _CACHE[self.database_id] = graphs
+        return graphs
+
+    async def get_for(self, prompt: str) -> KnowledgeGraph | None:
+        """The graph whose policy appears word for word in ``prompt``; ``None`` when none does."""
+        return _best(await self.all(), prompt)
+
+
+class LocalKnowledgeGraphs:
+    """Graphs in a folder of JSON files, matched against a prompt like the store's: a stored row
+    (``{"policy": ..., "graph": {...}}``, as ``deploy --out`` writes it), or a bare map that
+    carries its ``policy`` text or has it beside it (``<name>.policy.md``). A bare map without its
+    policy text matches only when the policy whose digest it records is the prompt's end from the
+    start of a line."""
+
+    def __init__(self, folder: str | Path) -> None:
+        self.folder = Path(folder)
+
+    def get_for(self, prompt: str) -> KnowledgeGraph | None:
+        graphs: list[KnowledgeGraph] = []
+        for path in sorted(self.folder.glob("*.json")):
+            try:
+                data = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            inner = data.get("graph")
+            graph: dict[str, Any] = inner if isinstance(inner, dict) else data
+            policy = data.get("policy") if isinstance(data.get("policy"), str) else None
+            beside = path.with_suffix(".policy.md")
+            if policy is None and beside.exists():
+                policy = beside.read_text()
+            if policy is None:
+                try:
+                    plan = PolicyPlan.from_map_json(graph, policy=prompt)
+                except PolicyPlanError:
+                    continue
+                policy = _matched_policy(prompt, plan.policy_sha256)
+                if policy is None:
+                    continue
+            graphs.append(
+                KnowledgeGraph(
+                    graph=graph,
+                    policy=policy,
+                    tool_names=tuple(str(n) for n in graph.get("tool_names") or []),
+                    model=str(data.get("model") or graph.get("model") or ""),
+                )
+            )
+        return _best(graphs, prompt)
+
+
+def _matched_policy(prompt: str, sha: str) -> str | None:
+    starts = [0] + [i + 1 for i, ch in enumerate(prompt) if ch == "\n"]
+    for start in starts:
+        tail = prompt[start:]
+        for candidate in (tail, tail + "\n"):
+            if hashlib.sha256(candidate.encode()).hexdigest() == sha:
+                return candidate
+    return None
+
+
+# --- the deploy command ----------------------------------------------------------------------
+
+
+def _cli_llm(model: str, reasoning: str | None) -> LLM:
+    from ..inference import LLM as InferenceLLM
+
+    if reasoning:
+        return InferenceLLM(model, extra_kwargs={"reasoning_effort": reasoning})
+    return InferenceLLM(model)
+
+
+async def _create_database() -> str:
+    from ..storage.project_database import create_project_database
+
+    return await create_project_database()
+
+
+def _open_store(database_id: str) -> KnowledgeGraphStore:
+    return KnowledgeGraphStore(database_id)
+
+
+async def _cli_main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="python -m livekit.agents.beta.knowledge_graph")
+    commands = parser.add_subparsers(dest="command", required=True)
+    deploy = commands.add_parser("deploy", help="build a policy's knowledge graph and store it")
+    deploy.add_argument("--policy", required=True, help="the policy text file")
+    deploy.add_argument("--tools", required=True, help="a JSON list of the agent's tool schemas")
+    deploy.add_argument(
+        "--model", required=True, help="the compiling model, e.g. google/gemini-2.5-pro"
+    )
+    deploy.add_argument("--reasoning", default=None, help="its reasoning effort, e.g. low")
+    deploy.add_argument(
+        "--database", default=None, help="the project database (DB_...); created when absent"
+    )
+    deploy.add_argument(
+        "--rebuild", action="store_true", help="build even when the policy has a graph"
+    )
+    deploy.add_argument("--out", default=None, help="also write the stored row to this JSON file")
+    args = parser.parse_args(list(argv))
+
+    policy = Path(args.policy).read_text()
+    tools = json.loads(Path(args.tools).read_text())
+    if not isinstance(tools, list):
+        print("--tools must hold a JSON list of tool schemas", file=sys.stderr)
+        return 2
+    database_id = args.database
+    if not database_id:
+        database_id = await _create_database()
+        print(f"created database {database_id}")
+    store = _open_store(database_id)
+    try:
+        if not args.rebuild and await store.has(policy):
+            print(f"{database_id}: a graph of this policy is stored; skipped (--rebuild to build)")
+            return 0
+        llm = _cli_llm(args.model, args.reasoning)
+        started = time.monotonic()
+        graph = await build_knowledge_graph(policy, tools, llm)
+        await store.put(graph)
+        if args.out:
+            row = {
+                "policy": graph.policy,
+                "graph": dict(graph.graph),
+                "model": graph.model,
+                "compiler_version": graph.compiler_version,
+                "built_at": graph.built_at,
+            }
+            Path(args.out).write_text(json.dumps(row, indent=2) + "\n")
+        procedures = len(graph.graph.get("procedures") or [])
+        print(
+            f"{database_id}: stored the graph of policy {graph.policy_sha256[:12]} "
+            f"({procedures} procedures, {time.monotonic() - started:.0f} s)"
+        )
+    finally:
+        await store.aclose()
+    print(database_id)
+    return 0
+
+
+def main() -> None:
+    sys.exit(asyncio.run(_cli_main(sys.argv[1:])))
+
+
+if __name__ == "__main__":
+    main()
