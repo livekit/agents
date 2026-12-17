@@ -31,9 +31,9 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 import aiohttp
 
@@ -57,9 +57,6 @@ API_KEY_ENV = "POLY_API_KEY"
 BASE_URL_ENV = "DIALOG_REALTIME_URL"
 
 ToolSpeech = Literal["none", "required"]
-ResponseDoneCallback = Callable[[dict[str, Any]], Any]
-
-_callback_tasks: set[asyncio.Future[Any]] = set()
 
 
 @dataclass
@@ -105,7 +102,6 @@ class RealtimeModel(_openai.RealtimeModel):
         first_message: str | None = None,
         tool_speech: Mapping[str, ToolSpeech] | None = None,
         spoken_arguments: Mapping[str, str] | None = None,
-        on_response_done: ResponseDoneCallback | None = None,
         http_session: aiohttp.ClientSession | None = None,
         max_session_duration: NotGivenOr[float | None] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
@@ -136,8 +132,6 @@ class RealtimeModel(_openai.RealtimeModel):
                 spoken line on every call.
             spoken_arguments: Per tool name, one string argument the model says to the caller
                 while the tool runs, such as a hold line.
-            on_response_done: Called with the raw ``response`` of every ``response.done``, which
-                can carry ``poly_cited_topics`` and ``poly_out_of_domain``.
             http_session: Optional shared HTTP session.
             max_session_duration: Seconds before the connection is recycled.
             conn_options: Retry and connection settings.
@@ -206,7 +200,6 @@ class RealtimeModel(_openai.RealtimeModel):
             self._poly_session["poly_first_assistant_message"] = first_message
         self._tool_speech = dict(tool_speech or {})
         self._spoken_arguments = dict(spoken_arguments or {})
-        self._on_response_done = on_response_done
 
     @property
     def provider(self) -> str:
@@ -226,22 +219,13 @@ class RealtimeSession(_openai.RealtimeSession):
     _polyai_first_message_sent: bool = False
     _polyai_tools_hidden: bool = False
 
-    def __init__(
-        self, realtime_model: RealtimeModel, *, turn_detection_disabled: bool = False
-    ) -> None:
-        super().__init__(realtime_model, turn_detection_disabled=turn_detection_disabled)
-        self.on("openai_server_event_received", self._on_polyai_server_event)
-
-    @property
-    def _polyai_model(self) -> RealtimeModel:
-        # The base class sends the first session.update from inside its __init__, before this
-        # class could set an attribute of its own, so read the model it stored.
-        return cast(RealtimeModel, self._realtime_model)
+    # Set by the base class's __init__, which also sends the first session.update.
+    _realtime_model: RealtimeModel
 
     def _create_session_update_event(self) -> dict[str, Any]:
         event = _as_dict(super()._create_session_update_event())
         session = event.setdefault("session", {})
-        if self._polyai_model._poly_voice is None:
+        if self._realtime_model._poly_voice is None:
             # Leave the voice unset so the deployment's default voice speaks.
             output = session.get("audio", {}).get("output")
             if isinstance(output, dict):
@@ -249,7 +233,7 @@ class RealtimeSession(_openai.RealtimeSession):
         if session.get("tool_choice") not in (None, "auto"):
             # Only "auto" is accepted; anything else drops the whole update.
             session.pop("tool_choice")
-        extensions = dict(self._polyai_model._poly_session)
+        extensions = dict(self._realtime_model._poly_session)
         if self._polyai_first_message_sent:
             # The server says the first message on every update that carries it, so a
             # reconnect (the connection is recycled every 20 minutes by default) must not
@@ -289,7 +273,7 @@ class RealtimeSession(_openai.RealtimeSession):
 
     def _create_tools_update_event(self, tools: list[llm.Tool]) -> dict[str, Any]:
         event = super()._create_tools_update_event(tools)
-        model = self._polyai_model
+        model = self._realtime_model
         for tool in event.get("session", {}).get("tools") or []:
             name = tool.get("name")
             speech = model._tool_speech.get(name)
@@ -321,20 +305,6 @@ class RealtimeSession(_openai.RealtimeSession):
                 "Dialog-RSN-1 doesn't take tools or tool_choice per reply; using the session's"
             )
         return super().generate_reply(instructions=instructions)
-
-    def _on_polyai_server_event(self, event: dict[str, Any]) -> None:
-        callback = self._polyai_model._on_response_done
-        if callback is None or event.get("type") != "response.done":
-            return
-        try:
-            result = callback(event.get("response") or {})
-            if asyncio.iscoroutine(result):
-                # Keep a reference until the callback finishes, so it isn't collected mid-run.
-                task = asyncio.ensure_future(result)
-                _callback_tasks.add(task)
-                task.add_done_callback(_callback_tasks.discard)
-        except Exception:
-            logger.exception("on_response_done callback failed")
 
 
 def _as_dict(event: Any) -> dict[str, Any]:

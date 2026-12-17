@@ -6,7 +6,8 @@ turn is over, calls your tools and writes the reply. PolyAI's realtime API speak
 streams it as text for a TTS plugin.
 
 See the [Dialog-RSN-1 docs](https://docs.poly.ai/dialog-rsn-1/overview) for the model and the
-[reference](https://docs.poly.ai/dialog-rsn-1/reference) for the realtime API.
+[reference](https://docs.poly.ai/dialog-rsn-1/reference) for the realtime API, and the
+[LiveKit docs](https://docs.livekit.io/agents/models/realtime/polyai/) for using it in an agent.
 
 ## Installation
 
@@ -52,7 +53,21 @@ To speak the reply with your own TTS plugin, pass `modalities=["text"]` and a `t
 | `first_message` | What the assistant says first, word for word. |
 | `spoken_arguments` | Per tool name, one string argument the model says while the tool runs, such as a hold line. |
 | `tool_speech` | Per tool name, `"none"` to keep the tool silent or `"required"` for a line on every call. |
-| `on_response_done` | Called with each `response.done`, which can carry `poly_cited_topics` (the knowledge topics the reply used) and `poly_out_of_domain`. |
+
+### Cited topics
+
+Each `response.done` from the API can carry `poly_cited_topics` (the knowledge topics the reply
+used) and `poly_out_of_domain`. Read them from the session's raw server events:
+
+```python
+class Ivy(Agent):
+    async def on_enter(self) -> None:
+        self.realtime_llm_session.on("openai_server_event_received", self._on_server_event)
+
+    def _on_server_event(self, event: dict) -> None:
+        if event["type"] == "response.done":
+            print(event["response"].get("poly_cited_topics"))
+```
 
 ### Limits
 

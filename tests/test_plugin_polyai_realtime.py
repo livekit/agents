@@ -159,19 +159,6 @@ async def test_generate_reply_drops_per_reply_tools() -> None:
     assert "tools" not in response
 
 
-def test_response_done_reaches_the_callback() -> None:
-    seen: list[dict[str, Any]] = []
-    session = _make_session(RealtimeModel(api_key=KEY, on_response_done=seen.append))
-    session._on_polyai_server_event({"type": "response.created", "response": {}})
-    session._on_polyai_server_event(
-        {
-            "type": "response.done",
-            "response": {"status": "completed", "poly_cited_topics": ["Hours"]},
-        }
-    )
-    assert seen == [{"status": "completed", "poly_cited_topics": ["Hours"]}]
-
-
 # ------------------------------------------------------------- review fixes
 
 
