@@ -49,6 +49,7 @@ from livekit.agents.types import (
 )
 from livekit.agents.utils.misc import is_given
 
+from ...llm._realtime import fishaudio as _fish
 from ...llm._realtime.openai import (
     DEFAULT_VOICE,
     RealtimeModel as _RealtimeModel,
@@ -85,6 +86,7 @@ class _InferenceOptions:
     api_key: str
     api_secret: str
     is_xai: bool = False
+    is_fish: bool = False
 
 
 class RealtimeModel(_RealtimeModel):
@@ -149,7 +151,14 @@ class RealtimeModel(_RealtimeModel):
 
         is_xai = model.startswith("xai/")
         is_google = model.startswith("google/")
-        resolved_voice = voice if is_given(voice) else "eve" if is_xai else DEFAULT_VOICE
+        is_fish = model.startswith("fishaudio/")
+        resolved_voice = voice if is_given(voice) else DEFAULT_VOICE
+        if not is_given(voice) and is_xai:
+            resolved_voice = "eve"
+        elif not is_given(voice) and is_fish:
+            resolved_voice = _fish.FISH_DEFAULT_VOICE
+        resolved_modalities = modalities
+        resolved_max_session_duration = max_session_duration
         resolved_transcription = input_audio_transcription
         resolved_turn_detection = turn_detection
         # Preserve whether xAI's server VAD is a default the framework may disable.
@@ -159,11 +168,21 @@ class RealtimeModel(_RealtimeModel):
                 resolved_transcription = _XAI_DEFAULT_INPUT_AUDIO_TRANSCRIPTION
             if not is_given(resolved_turn_detection):
                 resolved_turn_detection = _XAI_DEFAULT_TURN_DETECTION
+        if is_fish:
+            if not is_given(resolved_modalities):
+                resolved_modalities = ["audio", "text"]
+            if not is_given(resolved_transcription):
+                resolved_transcription = _fish.fish_input_transcription(True)
+            if not is_given(resolved_turn_detection):
+                resolved_turn_detection = _fish.fish_default_turn_detection()
+            # the recycle default is for OpenAI's session cap; Fish sessions have none
+            if not is_given(resolved_max_session_duration):
+                resolved_max_session_duration = None
 
         super().__init__(
             model=model,
             voice=resolved_voice,
-            modalities=modalities,
+            modalities=resolved_modalities,
             input_audio_transcription=resolved_transcription,
             input_audio_noise_reduction=input_audio_noise_reduction,
             turn_detection=resolved_turn_detection,
@@ -175,7 +194,7 @@ class RealtimeModel(_RealtimeModel):
             api_key="livekit-inference",
             base_url=base_url or get_default_inference_url(),
             http_session=http_session,
-            max_session_duration=max_session_duration,
+            max_session_duration=resolved_max_session_duration,
             conn_options=conn_options,
         )
         # LiveKit Inference always uses the OpenAI-compatible protocol; ambient Azure
@@ -188,11 +207,14 @@ class RealtimeModel(_RealtimeModel):
             # Gemini Live takes manual turns as activity markers, not commits, so it
             # keeps its own turn detection, as the google plugin does.
             self._capabilities.can_disable_turn_detection = False
+        if is_fish:
+            _fish.apply_fish_capabilities(self, turn_detection_given=is_given(turn_detection))
         self._inference_opts = _InferenceOptions(
             provider=_resolve_provider(provider=provider),
             api_key=resolved_api_key,
             api_secret=resolved_api_secret,
             is_xai=is_xai,
+            is_fish=is_fish,
         )
         self._provider_label = "LiveKit Inference Realtime"
 
@@ -206,7 +228,11 @@ class RealtimeModel(_RealtimeModel):
         return "livekit"
 
     def session(self, *, turn_detection_disabled: bool = False) -> RealtimeSession:
-        sess = RealtimeSession(self, turn_detection_disabled=turn_detection_disabled)
+        sess: RealtimeSession
+        if self._inference_opts.is_fish:
+            sess = _FishRealtimeSession(self, turn_detection_disabled=turn_detection_disabled)
+        else:
+            sess = RealtimeSession(self, turn_detection_disabled=turn_detection_disabled)
         self._sessions.add(sess)
         return sess
 
@@ -499,3 +525,16 @@ class RealtimeSession(_RealtimeSession):
             or (isinstance(type_, str) and type_ in fatal)
             or super()._is_fatal_error(error)
         )
+
+
+class _FishRealtimeSession(_fish.FishRealtimeSession, RealtimeSession):
+    """A Fish Audio Realtime session through LiveKit Inference: Fish's protocol differences
+    on top of the gateway's auth and drain handoff."""
+
+    def __init__(self, realtime_model: RealtimeModel, *, turn_detection_disabled: bool = False):
+        super().__init__(realtime_model, turn_detection_disabled=turn_detection_disabled)
+
+    def _handoff_quiet(self) -> bool:
+        if self.awaiting_tool_continuation:
+            return False
+        return super()._handoff_quiet()
