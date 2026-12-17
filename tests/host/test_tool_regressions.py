@@ -628,3 +628,13 @@ async def test_a_tool_search_listed_twice_is_offered_once() -> None:
     tools = [search, search, search.filtered(lambda tool: True)]
     await Agent(instructions="Help.", llm=model, tools=tools).run("refund me")
     assert _offered(model) == [["tool_search"], ["tool_search", "refund_order"]]
+
+
+# Catches: a search that finds nothing unloading the tools an earlier one found.
+async def test_a_tool_search_without_matches_keeps_the_loaded_tools() -> None:
+    found, nothing = (tool_call("tool_search", query=query) for query in ("refund", "weather"))
+    model = FakeLLM([found, nothing, "ok"])
+    search = ToolSearchToolset(id="s", tools=[refund_order])
+    await Agent(instructions="Help.", llm=model, tools=[search]).run("refund me")
+    loaded = ["tool_search", "refund_order"]
+    assert _offered(model) == [["tool_search"], loaded, loaded]

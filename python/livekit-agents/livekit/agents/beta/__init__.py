@@ -269,8 +269,9 @@ class _RunToolSearch(Toolset):
 
     async def _handle_search(self, raw_arguments: dict[str, object]) -> str:
         query = str(raw_arguments.get("query", ""))
-        self._loaded_tools = await self._shared._search_tools(query)
-        loaded: str = _core.tool_search_loaded(query, len(self._loaded_tools))
+        tools = await self._shared._search_tools(query)
+        loaded: str = _core.tool_search_loaded(query, len(tools))
+        self._loaded_tools = tools
         return loaded
 
     async def aclose(self) -> None:
