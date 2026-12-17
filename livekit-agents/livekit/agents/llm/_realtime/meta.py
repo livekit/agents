@@ -504,9 +504,12 @@ class RealtimeSession(llm.RealtimeSession):
         self._last_user_text = ""
         # the newest user turn (from speech_started) while its final transcript hasn't arrived
         self._turn_item: str | None = None
-        # CLIENT delegations waiting for that transcript, and the wait's deadline
-        self._delegations_awaiting_text: list[str] = []
+        # CLIENT delegations waiting for their turn's final transcript (delegation id, turn
+        # item id), and the wait's deadline
+        self._delegations_awaiting_text: list[tuple[str, str]] = []
         self._delegation_text_timer: asyncio.TimerHandle | None = None
+        # a note on tool results the user didn't hear, until a reply has said it
+        self._unheard_note: str | None = None
         # what the user heard of an interrupted reply, by response id, for a reply still open
         self._heard_text: dict[str, str] = {}
         # RESPONSES: call_id -> delegation_id, and each open delegation's step
@@ -662,9 +665,10 @@ class RealtimeSession(llm.RealtimeSession):
             self._client_delegations.discard(call_id)
             self._check_item_length("delegate result", item.output)
             self._send(proto.build_delegation_output(call_id, item.output))
-            # the server keeps a response.create sent right after a delegation result, even
-            # mid-reply
-            self._send(proto.build_response_create())
+            if item.reply_required:
+                # the server keeps a response.create sent right after a delegation result, even
+                # mid-reply
+                self._send(proto.build_response_create())
             return
         delegation_id = self._call_delegation.pop(call_id, None)
         delegation = self._delegations.get(delegation_id) if delegation_id else None
@@ -795,6 +799,13 @@ class RealtimeSession(llm.RealtimeSession):
             ):
                 history.append((item.role, text))
         return history
+
+    async def _send_unheard_results_note(self, chat_ctx: llm.ChatContext, note: str) -> None:
+        # the server takes no system item; a developer instruction tells the voice model what
+        # the user didn't hear, for its next reply. Kept until a reply completes
+        chat_ctx.add_message(role="system", content=[note])
+        self._unheard_note = note
+        self._send(proto.build_developer_instruction(note))
 
     def _maybe_reconfigure(self) -> None:
         if self._connected_signature is None or self._reconfigure.is_set():
@@ -1271,6 +1282,9 @@ class RealtimeSession(llm.RealtimeSession):
             if not request.discarded and not request.fut.done():
                 self._reply_queue.appendleft(request)
         self._drop_queued_events()
+        if self._unheard_note is not None:
+            # not said yet: the next session gets it too
+            self._send(proto.build_developer_instruction(self._unheard_note))
 
     def _drop_queued_events(self) -> None:
         # events queued for an ended (or never opened) session refer to its responses, items
@@ -1348,9 +1362,10 @@ class RealtimeSession(llm.RealtimeSession):
             self._on_input_transcript(evt)
         elif isinstance(evt, proto.InputTranscriptFailed):
             self._transcripts.pop(evt.item_id, None)
+            if evt.item_id is not None:
+                self._release_delegations(evt.item_id, "")
             if evt.item_id is not None and evt.item_id == self._turn_item:
                 self._turn_item = None
-                self._release_delegations()
             self._on_commit_settled()
         elif isinstance(evt, proto.ItemAdded):
             self._on_item_added(evt)
@@ -1427,9 +1442,10 @@ class RealtimeSession(llm.RealtimeSession):
                     created_at=started_at if started_at is not None else NOT_GIVEN,
                 )
         if evt.final:
+            if evt.item_id is not None:
+                self._release_delegations(evt.item_id, text)
             if evt.item_id is not None and evt.item_id == self._turn_item:
                 self._turn_item = None
-                self._release_delegations()
             self._on_commit_settled()
 
     def _on_item_added(self, evt: proto.ItemAdded) -> None:
@@ -1555,36 +1571,65 @@ class RealtimeSession(llm.RealtimeSession):
             self._send(proto.build_response_create())
             return
         self._client_delegations.add(delegation_id)
-        if self._turn_item is not None and not self._transcripts.get(self._turn_item):
-            # nothing of the turn being delegated is transcribed yet, so the newest text is
-            # the turn before: wait for this turn's transcript, which is the request
-            self._delegations_awaiting_text.append(delegation_id)
+        if self._turn_item is not None:
+            # the turn being delegated isn't fully transcribed yet: its final transcript is the
+            # request, not a partial one, nor the turn before's
+            self._delegations_awaiting_text.append((delegation_id, self._turn_item))
             if self._delegation_text_timer is None:
                 self._delegation_text_timer = asyncio.get_running_loop().call_later(
                     _DELEGATION_TRANSCRIPT_WAIT, self._release_delegations
                 )
             return
-        self._surface_delegate_call(delegation_id)
+        self._surface_delegate_call(delegation_id, self._last_user_text)
 
-    def _surface_delegate_call(self, delegation_id: str) -> None:
+    def _surface_delegate_call(self, delegation_id: str, request: str) -> None:
         self._surface_call(
             llm.FunctionCall(
                 call_id=delegation_id,
                 name=proto.CLIENT_DELEGATE_TOOL,
-                arguments=json.dumps({"request": self._last_user_text}),
+                arguments=json.dumps({"request": request}),
             )
         )
 
-    def _release_delegations(self) -> None:
-        """Surface the CLIENT delegations that were waiting for their turn's transcript."""
-        if self._delegation_text_timer is not None:
+    def _refuse_unheard_delegation(self, delegation_id: str) -> None:
+        # nothing of the turn was transcribed: the tool would act on no request, or on
+        # another turn's, so the delegation is answered without it
+        logger.warning(
+            "Muse Realtime Voice delegated a turn with no transcript; not calling `delegate`"
+        )
+        self._client_delegations.discard(delegation_id)
+        self._send(
+            proto.build_delegation_output(
+                delegation_id,
+                "The request wasn't heard clearly, so it wasn't handled. Ask the user to "
+                "repeat it.",
+            )
+        )
+        self._send(proto.build_response_create())
+
+    def _release_delegations(
+        self, item_id: str | None = None, final_text: str | None = None
+    ) -> None:
+        """Surface the CLIENT delegations waiting for a transcript: those of ``item_id`` with its
+        final transcript, or every one, with its turn's partial transcript, at the deadline."""
+        waiting, self._delegations_awaiting_text = self._delegations_awaiting_text, []
+        for delegation_id, turn_item in waiting:
+            if item_id is not None and turn_item != item_id:
+                self._delegations_awaiting_text.append((delegation_id, turn_item))
+                continue
+            if delegation_id not in self._client_delegations:
+                continue
+            if final_text is not None and turn_item == item_id:
+                request = final_text
+            else:
+                request = self._transcripts.get(turn_item, "").strip()
+            if request:
+                self._surface_delegate_call(delegation_id, request)
+            else:
+                self._refuse_unheard_delegation(delegation_id)
+        if not self._delegations_awaiting_text and self._delegation_text_timer is not None:
             self._delegation_text_timer.cancel()
             self._delegation_text_timer = None
-        waiting = self._delegations_awaiting_text
-        self._delegations_awaiting_text = []
-        for delegation_id in waiting:
-            if delegation_id in self._client_delegations:
-                self._surface_delegate_call(delegation_id)
 
     def _on_error(self, evt: proto.ErrorEvent) -> None:
         message = evt.message or evt.type
@@ -1687,6 +1732,8 @@ class RealtimeSession(llm.RealtimeSession):
             return
         gen.done = True
         text = self._heard_text.pop(gen.response_id, gen.text)
+        if status == "completed" and text:
+            self._unheard_note = None  # a reply was heard in full after the note
         if text and self._chat_ctx.get_by_id(gen.response_id) is None:
             # placed by when the reply started, as user turns are by when they started: a turn
             # that interrupted it, transcribed later, goes after it

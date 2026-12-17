@@ -1913,21 +1913,47 @@ async def test_client_delegation_surfaces_as_the_delegate_tool() -> None:
 
 
 async def test_client_delegation_request_uses_the_turn_in_progress() -> None:
-    # the final transcript comes after response.created, so it can trail the delegation
+    # the final transcript comes after response.created, so it can trail the delegation: the
+    # request is the turn's final transcript, not the part transcribed when Muse delegated
     server = FakeMuse()
     session, rec = await start(server, tools=[delegate])
     ws = server.ws
     user_turn(ws, "item_u1", "where is my order")
     reply(ws, "resp_1", "It ships today.")
     ws.emit("input_audio_buffer.speech_started", item_id="item_u2", audio_start_ms=0)
-    for delta in (" And my ", "refund?"):
+    for delta in (" Cancel order ", "42"):
         ws.emit("conversation.item.input_audio_transcription.delta", item_id="item_u2", delta=delta)
     reply(ws, "resp_2", "Let me check.", done=False)
     ws.emit("conversation.delegation.created", delegation_id="dlg_1")
     ws.emit("response.done", response={"id": "resp_2", "status": "completed"})
     await settle()
+    count = len(rec.generations)
+    ws.emit(
+        "conversation.item.input_audio_transcription.completed",
+        item_id="item_u2",
+        content_index=0,
+        transcript=" Cancel order 42, actually order 24. ",
+    )
+    await settle()
+    assert len(rec.generations) == count + 1
     _, _, calls = await drain(rec.generations[-1])
-    assert [json.loads(c.arguments) for c in calls] == [{"request": "And my refund?"}]
+    assert [json.loads(c.arguments) for c in calls] == [
+        {"request": "Cancel order 42, actually order 24."}
+    ]
+
+    # with no final transcript by the deadline, the turn's own partial one is the request
+    ws.emit("input_audio_buffer.speech_started", item_id="item_u3", audio_start_ms=0)
+    for delta in (" And my ", "refund?"):
+        ws.emit("conversation.item.input_audio_transcription.delta", item_id="item_u3", delta=delta)
+    ws.emit("conversation.delegation.created", delegation_id="dlg_2")
+    await settle()
+    count = len(rec.generations)
+    await asyncio.sleep(realtime_model._DELEGATION_TRANSCRIPT_WAIT + 0.1)
+    assert len(rec.generations) == count + 1
+    _, _, calls = await drain(rec.generations[-1])
+    assert [(c.call_id, json.loads(c.arguments)) for c in calls] == [
+        ("dlg_2", {"request": "And my refund?"})
+    ]
     await session.aclose()
 
 
@@ -1952,6 +1978,80 @@ async def test_long_text_items_are_cut_with_a_warning(caplog: pytest.LogCaptureF
     warnings = [r.getMessage() for r in caplog.records]
     assert len(warnings) == 2 and all("xxx" not in w and "zzz" not in w for w in warnings)
     fut.cancel()
+    await session.aclose()
+
+
+async def test_a_silent_client_delegation_result_asks_for_no_reply() -> None:
+    server = FakeMuse()
+    session, _ = await start(server, tools=[delegate])
+    ws = server.ws
+    for delegation_id, reply_required in (("dlg_1", False), ("dlg_2", True)):
+        ws.emit("conversation.delegation.created", delegation_id=delegation_id)
+        await settle()
+        ctx = session.chat_ctx
+        ctx.items.append(
+            llm.FunctionCallOutput(
+                call_id=delegation_id,
+                name="delegate",
+                output="done",
+                is_error=False,
+                reply_required=reply_required,
+            )
+        )
+        await session.update_chat_ctx(ctx)
+        await settle()
+    outputs = [
+        m["item"]["delegation_id"]
+        for m in ws.of_type("conversation.item.create")
+        if "delegation_id" in m["item"]
+    ]
+    assert outputs == ["dlg_1", "dlg_2"]
+    assert len(ws.of_type("response.create")) == 1
+    await session.aclose()
+
+
+async def test_unheard_results_note_reaches_muse_until_a_reply_says_it() -> None:
+    server = FakeMuse()
+    model = make_model(server)
+    session = model.session()
+    await session._update_session(instructions="", chat_ctx=llm.ChatContext.empty(), tools=[])
+    await settle()
+    ws = server.ws
+    agent_ctx = llm.ChatContext.empty()
+    await session._send_unheard_results_note(agent_ctx, "the user didn't hear: booking ABC123")
+    await settle()
+    note = [
+        m["item"]
+        for m in ws.of_type("conversation.item.create")
+        if m["item"].get("role") == "developer"
+    ]
+    assert [i["content"][0]["text"] for i in note] == ["the user didn't hear: booking ABC123"]
+    assert [i.text_content for i in agent_ctx.messages() if i.role == "system"] == [
+        "the user didn't hear: booking ABC123"
+    ]
+
+    # a reconnection before any reply sends it again
+    model.update_options(language="es")
+    await settle()
+    assert len(server.sockets) == 2
+    ws = server.ws
+    assert [
+        m["item"]["content"][0]["text"]
+        for m in ws.of_type("conversation.item.create")
+        if m["item"].get("role") == "developer"
+    ] == ["the user didn't hear: booking ABC123"]
+
+    # once a reply has been heard, the next session doesn't get it
+    reply(ws, "resp_1", "Your booking is ABC123.")
+    await settle()
+    model.update_options(language="fr")
+    await settle()
+    assert len(server.sockets) == 3
+    assert [
+        m
+        for m in server.ws.of_type("conversation.item.create")
+        if m["item"].get("role") == "developer"
+    ] == []
     await session.aclose()
 
 
@@ -3391,15 +3491,39 @@ async def test_client_delegation_waits_for_its_turns_transcript() -> None:
     _, _, calls = await drain(rec.generations[-1])
     assert [json.loads(c.arguments) for c in calls] == [{"request": "and my refund?"}]
 
-    # with no transcript at all, the call goes out after a short wait with what there is
+    # with no transcript at all by the deadline, the tool isn't called with the turn before's
+    # request: the delegation is answered that the request wasn't heard
     ws.emit("input_audio_buffer.speech_started", item_id="item_u3", audio_start_ms=0)
     ws.emit("conversation.delegation.created", delegation_id="dlg_2")
     await settle()
     count = len(rec.generations)
+    creates = len(ws.of_type("response.create"))
     await asyncio.sleep(realtime_model._DELEGATION_TRANSCRIPT_WAIT + 0.1)
-    assert len(rec.generations) == count + 1
-    _, _, calls = await drain(rec.generations[-1])
-    assert [c.call_id for c in calls] == ["dlg_2"]
+    assert len(rec.generations) == count
+    [output] = [
+        m["item"] for m in ws.of_type("conversation.item.create") if "delegation_id" in m["item"]
+    ]
+    assert output["delegation_id"] == "dlg_2" and "heard" in output["content"][0]["text"]
+    assert len(ws.of_type("response.create")) == creates + 1
+
+    # nor when transcription fails, which ends the wait at once
+    ws.emit("input_audio_buffer.speech_started", item_id="item_u4", audio_start_ms=0)
+    ws.emit("conversation.delegation.created", delegation_id="dlg_3")
+    await settle()
+    ws.emit(
+        "conversation.item.input_audio_transcription.failed",
+        item_id="item_u4",
+        content_index=0,
+        error={"message": "transcription failed"},
+    )
+    await settle()
+    assert len(rec.generations) == count
+    outputs = [
+        m["item"]["delegation_id"]
+        for m in ws.of_type("conversation.item.create")
+        if "delegation_id" in m["item"]
+    ]
+    assert outputs == ["dlg_2", "dlg_3"]
     await session.aclose()
 
 
