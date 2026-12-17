@@ -1,5 +1,5 @@
 use super::Retries;
-use crate::llm::provider_format::tools::{DuplicateMode, DuplicateScope, ToolFlag};
+use crate::llm::provider_format::tools::{DuplicateMode, DuplicateScope, ToolFlag, ToolRole};
 use crate::{HostRef, Maybe, ToolChoice};
 use serde_json::Value;
 
@@ -54,6 +54,8 @@ pub struct ToolOptions {
     /// Consecutive retries the model gets for this tool; the agent's `retries['tools']` when
     /// `None`.
     pub retries: Maybe<Option<i64>>,
+    /// What the tool does for the conversation (tools.md "Tool roles").
+    pub role: Maybe<Option<ToolRole>>,
 }
 
 impl ToolOptions {
@@ -68,6 +70,7 @@ impl ToolOptions {
             ("duplicate_scope", self.duplicate_scope.is_given()),
             ("needs_approval", self.needs_approval.is_given()),
             ("retries", self.retries.is_given()),
+            ("role", self.role.is_given()),
         ]
         .into_iter()
         .filter(|(_, given)| *given)
