@@ -7,6 +7,8 @@ from a2a.types import a2a_pb2 as pb
 from livekit.agents.a2a import TextPart
 
 from .framework.app import E2E
+from .framework.script import Script, serving
+from .framework.scripted import ToolCall
 
 
 async def test_a_bound_conversation_survives_an_application_restart(e2e: E2E) -> None:
@@ -33,6 +35,18 @@ async def test_a_bound_conversation_survives_an_application_restart(e2e: E2E) ->
         )
         == "I am Alice"
     )
+
+
+async def test_a_scripted_model_says_the_reply_the_test_gave(e2e: E2E) -> None:
+    script: Script[ToolCall] = Script(e2e.timeline, {"model": 0.1}, 0.02)
+    script.replies["what time is it"] = "it is noon"
+    async with serving(script):
+        app = await e2e.start_app(
+            "tests.e2e.apps.scripted_conversation", env={"E2E_SCRIPT": script.url}
+        )
+        async with e2e.chat_client(app) as person:
+            await person.send("what time is it")
+            assert await person.read() == "it is noon"
 
 
 async def test_the_voice_client_observes_both_the_reply_and_received_audio(e2e: E2E) -> None:

@@ -56,10 +56,11 @@ an ordinary RemoteAgent tool and resumes its input-required task after frontend 
 The shared `framework/media.py` also supplies the v1 compatibility speech fixtures.
 `framework/script.py` is the script service an app's scripted models, tones and host clock ask
 in the test process, and `framework/scripted.py` is its app side (`ScriptedLLM`,
-`ScriptedPhrases`, `follow_clock`), which reads the service's URL from `E2E_SCRIPT`. A suite
-subclasses `Script` for its own policy and routes, as `delegation/director.py` does, and an app
-overrides `ScriptedLLM.scripted()` to turn what the service is shown and replies into its own
-tools, as `delegation/agent.py` does.
+`ScriptedPhrases`, `follow_clock`), which reads the service's URL from `E2E_SCRIPT`. A plain
+`Script` says the reply the test gave to the person's words (`script.replies`), as
+`apps/scripted_conversation.py` runs it. A suite subclasses `Script` for its own policy and
+routes, as `delegation/director.py` does, and an app overrides `ScriptedLLM.scripted()` to turn
+what the service is shown and replies into its own tools, as `delegation/agent.py` does.
 See the [framework design](../../docs/proposals/e2e.md) for provider and acceptance policies.
 
 `start_app(module, project=True)` runs the app against the configured project (`LIVEKIT_URL`,
@@ -128,7 +129,7 @@ These are model-quality evaluations, not required correctness CI.
 
 | File | Journey | Live or scripted |
 | --- | --- | --- |
-| `test_framework.py` | Conversation restart, received speech and interruption during actual audio playback | Scripted models and tone speech; real app processes, SQLite and isolated SFU |
+| `test_framework.py` | Conversation restart, a model the test scripts, received speech and interruption during actual audio playback | Scripted models and tone speech; real app processes, SQLite and isolated SFU |
 | `test_tool_delivery.py` | Unawaited exact output crosses two A2A hops into received voice audio once; silent Working status and one original business effect/result | Scripted LLM/routing with explicit tone TTS; real app processes, SQLite, HTTP/SSE and isolated SFU |
 | `delegation/test_call.py` | Delegation scenarios on a call, one linear test body each: what the person says, what each backend's tool does step by step, what the person hears and what each backend received; a failure prints the merged timeline (`delegation/`) | Real frontend and backend processes, SQLite, A2A and isolated SFU audio; every model and backend tool step answered by the test's director with real latency, acting only on what each request shows |
 | `delegation/test_text.py` | The same delegation scenarios over the frontend's text door, and a call and text on one thread: what the person reads from each streamed reply, what each backend received | As `delegation/test_call.py`; the person writes through the public `AgentClient` with a thread grant |
