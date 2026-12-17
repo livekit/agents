@@ -3,14 +3,14 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "livekit-plugins-browser"
+name = "livekit-plugins-plivo"
 dynamic = ["version"]
-description = "Browser plugin for LiveKit Agents"
+description = "LiveKit Agents Plugin for Plivo"
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.12.0"
+requires-python = ">=3.10.0"
 authors = [{ name = "LiveKit", email = "hello@livekit.io" }]
-keywords = ["webrtc", "realtime", "audio", "video", "livekit", "browser", "cef"]
+keywords = ["voice", "ai", "realtime", "audio", "video", "livekit", "plivo", "koyal"]
 classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
@@ -18,14 +18,10 @@ classifiers = [
     "Topic :: Multimedia :: Video",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3 :: Only",
 ]
-dependencies = [
-    "livekit-agents>=1.9.2",
-    "livekit-browser>=0.1.4",
-]
+dependencies = ["livekit-agents>=1.9.4"]
 
 [project.urls]
 Documentation = "https://docs.livekit.io"
@@ -33,7 +29,7 @@ Website = "https://livekit.io/"
 Source = "https://github.com/livekit/agents"
 
 [tool.hatch.version]
-path = "livekit/plugins/browser/version.py"
+path = "livekit/plugins/plivo/version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["livekit"]
@@ -43,4 +39,4 @@ include = ["/livekit"]
 
 [tool.uv]
 exclude-newer = "7 days"
-exclude-newer-package = { livekit-agents = "0 days", livekit-browser = "0 days" }
+exclude-newer-package = { livekit-agents = "0 days" }

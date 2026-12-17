@@ -96,6 +96,7 @@ GoogleModels = Literal[
 OpenAIModels = Literal["openai/gpt-live-transcribe",]
 MetaModels = Literal["meta/muse-voice-transcribe-1.0",]
 MicrosoftModels = Literal["microsoft/mai-transcribe-2-streaming",]
+FishAudioModels = Literal["fishaudio/transcribe-stream-2",]
 
 
 class CartesiaOptions(TypedDict, total=False):
@@ -217,7 +218,7 @@ class GoogleOptions(TypedDict, total=False):
     # empty list, to let the model detect the language itself.
     # https://ai.google.dev/gemini-api/docs/live-api/live-transcribe
     language_codes: list[str]  # BCP-47 codes, e.g. ["en-US", "es-ES"]
-    custom_vocabulary: list[str]  # up to 1000 terms that bias recognition
+    custom_vocabulary: list[str]  # up to 1000 terms, each 1 to 200 characters
 
 
 class OpenAIOptions(TypedDict, total=False):
@@ -246,6 +247,30 @@ class MetaOptions(TypedDict, total=False):
     keywords: list[str]
     language_bias: list[str]
     diarize: bool
+
+
+class FishAudioOptions(TypedDict, total=False):
+    """Options for ``fishaudio/transcribe-stream-2``, passed as ``extra_kwargs``.
+
+    The gateway rejects any key not listed here.
+
+    Attributes:
+        turn_detection_mode: How Fish ends a turn. ``"auto"`` (default) uses Fish's
+            end-of-turn model; ``"vad"`` ends on silence.
+        eager_eot: Send a preflight transcript when the turn has probably ended. ``"auto"``
+            mode only. Defaults to True.
+        silence_timeout_ms: Silence that ends a turn: 3000-60000 in ``"auto"`` mode,
+            300-60000 in ``"vad"`` mode.
+        tag_audio_events: Keep sound tags such as ``[laughter]`` in transcripts.
+            Defaults to False.
+        keyterms: Terms that bias recognition. Up to 100 terms, each 1 to 32 characters.
+    """
+
+    turn_detection_mode: Literal["auto", "vad"]
+    eager_eot: bool
+    silence_timeout_ms: int
+    tag_audio_events: bool
+    keyterms: list[str]
 
 
 # Diarization is requested via different extra_kwargs keys across
@@ -285,14 +310,22 @@ def _keyterms_key_for_model(model: NotGivenOr[str]) -> str | None:
         return "keyterm"
     if model.startswith("assemblyai/"):
         return "keyterms_prompt"
+    if model.startswith("google/"):
+        return "custom_vocabulary"
     if _is_openai_model(model) or model.startswith("meta/"):
         return "keywords"
+    if model.startswith("fishaudio/"):
+        return "keyterms"
     return None
 
 
-# The gateway refuses a Muse session whose keywords break either limit (MetaOptions).
-_META_MAX_KEYWORDS = 1000
-_META_MAX_KEYWORD_CHARS = 200
+# (max terms, min chars, max chars) the gateway enforces per provider; a session whose
+# keyterms break them is refused.
+_BOUNDED_KEYTERM_LIMITS: dict[str, tuple[int, int, int]] = {
+    "google": (1000, 1, 200),
+    "meta": (1000, 0, 200),
+    "fishaudio": (100, 1, 32),
+}
 
 
 def _keyterms_extra_for_model(
@@ -326,13 +359,17 @@ def _keyterms_extra_for_model(
     existing = extra_kwargs.get(key, [])
     if isinstance(existing, str):
         existing = [existing]
-    if isinstance(model, str) and model.startswith("meta/"):
-        # configured keywords pass through as given; session terms fill what room is left
+    if key == "custom_vocabulary" and existing is None:
+        existing = []
+    limits = _BOUNDED_KEYTERM_LIMITS.get(_provider_for_model(model) or "")
+    if limits is not None:
+        # configured terms take precedence; session terms fill what room is left
+        max_terms, min_chars, max_chars = limits
         keywords = list(dict.fromkeys(existing))
         for term in session_keyterms:
-            if len(keywords) >= _META_MAX_KEYWORDS:
+            if len(keywords) >= max_terms:
                 break
-            if term not in keywords and len(term) <= _META_MAX_KEYWORD_CHARS:
+            if term not in keywords and min_chars <= len(term) <= max_chars:
                 keywords.append(term)
         if warn and (dropped := [t for t in dict.fromkeys(session_keyterms) if t not in keywords]):
             # counts only: session keyterms come from transcripts
@@ -341,8 +378,8 @@ def _keyterms_extra_for_model(
                 extra={
                     "dropped_count": len(dropped),
                     "session_keyterm_count": len(session_keyterms),
-                    "max_keywords": _META_MAX_KEYWORDS,
-                    "max_keyword_chars": _META_MAX_KEYWORD_CHARS,
+                    "max_keywords": max_terms,
+                    "max_keyword_chars": max_chars,
                 },
             )
         return {key: keywords}
@@ -427,6 +464,7 @@ _WORD_ALIGNED_MODELS = frozenset(
         "xai/stt-2",
         "speechmatics/enhanced",
         "speechmatics/standard",
+        "fishaudio/transcribe-stream-2",
     }
 )
 
@@ -572,6 +610,7 @@ STTModels = (
     | OpenAIModels
     | MetaModels
     | MicrosoftModels
+    | FishAudioModels
     | Literal["auto"]  # automatically select a provider based on the language
 )
 STTEncoding = Literal["pcm_s16le"]
@@ -793,6 +832,24 @@ class STT(stt.STT):
     @overload
     def __init__(
         self,
+        model: FishAudioModels,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        encoding: NotGivenOr[STTEncoding] = NOT_GIVEN,
+        sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        api_secret: NotGivenOr[str] = NOT_GIVEN,
+        http_session: aiohttp.ClientSession | None = None,
+        extra_kwargs: NotGivenOr[FishAudioOptions] = NOT_GIVEN,
+        fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+        vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
         model: str,
         *,
         language: NotGivenOr[str] = NOT_GIVEN,
@@ -832,6 +889,7 @@ class STT(stt.STT):
             | GoogleOptions
             | OpenAIOptions
             | MetaOptions
+            | FishAudioOptions
         ] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,

@@ -1,7 +1,8 @@
 """Unit tests for resolving a ``llm=`` model string to an inference model.
 
 Realtime (speech-to-speech) model strings resolve to ``inference.RealtimeModel``,
-duplex model strings to ``inference.DuplexModel``, everything else to ``inference.LLM``.
+duplex model strings to ``inference.DuplexModel`` (Gemini Live Duplex ones to
+``inference.GeminiLiveDuplexModel``), everything else to ``inference.LLM``.
 Translation model strings are refused: a translator holds no conversation.
 """
 
@@ -33,10 +34,12 @@ def inference_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
         "google/gemini-3.8-live-extended-thinking",
         "google/gemini-4-live",
         "google/gemini-live",
+        "google/gemini-live-1",
         "xai/grok-voice",
         "xai/grok-voice-latest",
         "xai/grok-voice-3.0",
         "rime/prism",
+        "fishaudio/realtime-1-mini",
         # retired ids stay realtime rather than falling through to a text LLM
         "openai/gpt-realtime-2",
         "openai/gpt-realtime-1.5",
@@ -77,6 +80,16 @@ def test_duplex_model_string() -> None:
     resolved = inference.llm_from_model_string("openai/gpt-live-1")
     assert isinstance(resolved, inference.DuplexModel)
     assert resolved.model == "openai/gpt-live-1"
+
+
+def test_gemini_duplex_model_string() -> None:
+    assert inference.is_duplex_model("google/gemini-live-duplex-1")
+    assert not inference.is_realtime_model("google/gemini-live-duplex-1")
+
+    resolved = inference.llm_from_model_string("google/gemini-live-duplex-1")
+    assert isinstance(resolved, inference.GeminiLiveDuplexModel)
+    assert not isinstance(resolved, inference.DuplexModel)
+    assert resolved.model == "google/gemini-live-duplex-1"
 
 
 def test_translation_model_string_is_refused() -> None:

@@ -2,6 +2,8 @@ from typing import TYPE_CHECKING, Any
 
 from ._realtime_models import (
     DuplexModels,
+    FishAudioRealtimeModels,
+    GoogleDuplexModels,
     OpenAIRealtimeModels,
     RealtimeModels,
     RimeRealtimeModels,
@@ -16,9 +18,15 @@ from .decision_model import DecisionModel, DecisionModels
 from .eot import TurnDetector, TurnDetectorModels, TurnDetectorVersions
 from .interruption import (
     AdaptiveInterruptionDetector,
+    AgentSpeechEndedEvent,
+    AgentSpeechStartedEvent,
     InterruptionDataFrameType,
     InterruptionDetectionError,
+    InterruptionDetector,
+    InterruptionStream,
     OverlappingSpeechEvent,
+    OverlapSpeechEndedEvent,
+    OverlapSpeechStartedEvent,
 )
 from .llm import LLM, LLMModels, LLMStream, llm_from_model_string
 
@@ -32,6 +40,8 @@ if TYPE_CHECKING:
     from .realtime import (
         DuplexModel,
         DuplexSession,
+        GeminiLiveDuplexModel,
+        GeminiLiveDuplexSession,
         RealtimeModel,
         RealtimeSession,
         TranslationModel,
@@ -54,6 +64,8 @@ def __getattr__(name: str) -> Any:
         "RealtimeSession",
         "DuplexModel",
         "DuplexSession",
+        "GeminiLiveDuplexModel",
+        "GeminiLiveDuplexSession",
         "TranslationModel",
         "TranslationModelSession",
     ):
@@ -80,9 +92,15 @@ __all__ = [
     "InferenceClass",
     "VADModels",
     "AdaptiveInterruptionDetector",
+    "InterruptionDetector",
+    "InterruptionStream",
     "InterruptionDetectionError",
     "OverlappingSpeechEvent",
     "InterruptionDataFrameType",
+    "AgentSpeechStartedEvent",
+    "AgentSpeechEndedEvent",
+    "OverlapSpeechStartedEvent",
+    "OverlapSpeechEndedEvent",
     "TurnDetector",
     "TurnDetectorModels",
     "TurnDetectorVersions",
@@ -90,13 +108,17 @@ __all__ = [
     "RealtimeSession",
     "DuplexModel",
     "DuplexSession",
+    "GeminiLiveDuplexModel",
+    "GeminiLiveDuplexSession",
     "TranslationModel",
     "TranslationModelSession",
     "RealtimeModels",
     "OpenAIRealtimeModels",
     "XAIRealtimeModels",
     "RimeRealtimeModels",
+    "FishAudioRealtimeModels",
     "DuplexModels",
+    "GoogleDuplexModels",
     "TranslationModels",
     "is_realtime_model",
     "is_duplex_model",
