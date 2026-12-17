@@ -837,19 +837,63 @@ class PlanTracker:
         return event
 
     def person_done(self, step: str, situation: str | None = None) -> PersonStepDone | None:
-        """Record a step the person did: a remaining step without a tool, by name, of
-        ``situation`` or of the most recent active situation that has it. ``None`` when no such
-        step remains."""
+        """Record a step the person did: the remaining step without a tool whose name matches
+        ``step``, of ``situation`` or of the active situations, most recent first. The name
+        matches exactly, else closely: the one remaining step sharing the most of its words with
+        ``step`` (at least half of the shorter name's words). ``None`` when no step matches."""
+        candidates: list[tuple[str, PlanStep]] = []
         for name in [situation] if situation else self.active:
             for procedure in self.chain(name):
                 marked = self._done(procedure)
                 for at, planned in enumerate(procedure.steps):
-                    if at in marked or not planned.by_person or _fold(planned.name) != _fold(step):
-                        continue
-                    event = PersonStepDone(procedure.situation, planned.name)
-                    self.apply(event)
-                    return event
-        return None
+                    if at not in marked and planned.by_person:
+                        candidates.append((procedure.situation, planned))
+        exact = next((c for c in candidates if _fold(c[1].name) == _fold(step)), None)
+        chosen = exact or _closest(step, candidates)
+        if chosen is None:
+            return None
+        event = PersonStepDone(chosen[0], chosen[1].name)
+        self.apply(event)
+        return event
+
+    def person_steps(self) -> list[PlanStep]:
+        """The current procedure's remaining steps the person does themselves, in order."""
+        name = self.current
+        return [s for s in self.remaining(name) if s.by_person] if name else []
+
+    def confirmed(self, turns: Sequence[tuple[str, str]]) -> list[PersonStepDone]:
+        """The person's steps their own turns confirm, from a conversation in order (``(role,
+        text)``, role ``user`` for the person, ``assistant`` for the agent). A step counts only
+        when an agent turn asked for it (named its words) and a later turn of the person, before
+        the agent moves on to ask for another step, names the step's object (shares one of its
+        words) and reports rather than asks (``_reports``). The agent's own words never count.
+        Returns the events to record; it records nothing itself."""
+        name = self.current
+        if name is None:
+            return []
+        open_steps = [
+            (procedure.situation, step)
+            for procedure in self.chain(name)
+            for at, step in enumerate(procedure.steps)
+            if step.by_person and at not in self._done(procedure)
+        ]
+        found: dict[tuple[str, str], PersonStepDone] = {}
+        asked: list[tuple[str, PlanStep]] = []
+        for role, text in turns:
+            words = _stems(text)
+            if role != "user":
+                named = [
+                    (sit, st) for sit, st in open_steps if _step_words(st) and _asks_for(st, words)
+                ]
+                if named:
+                    asked = named
+                continue
+            if not asked or not _reports(text):
+                continue
+            for situation, step in asked:
+                if _step_words(step) & words:
+                    found.setdefault((situation, step.name), PersonStepDone(situation, step.name))
+        return list(found.values())
 
     def transfer_conditions(self) -> list[str]:
         """The transfer conditions of the active procedures, then the policy's sentences about
@@ -912,11 +956,56 @@ class PlanTracker:
             lines += [f"- {c}" for c in conditions]
         lines.append(PLAN_NOTE_INSTRUCTIONS)
         if person_tool:
+            own = self.person_steps()
+            if own:
+                lines.append(
+                    "Steps the caller does themselves: " + "; ".join(s.name for s in own) + "."
+                )
             lines.append(
-                f"When the person tells you the result of a step they do, call {person_tool} "
-                "with its name."
+                f"When the caller tells you they did one of these, call {person_tool} with its "
+                "name before you reply."
             )
         return "\n".join(lines)
+
+
+def _stems(text: str) -> set[str]:
+    """Word stems of ``text``: lowercase words of three letters or more, cut to five letters."""
+    return {w[:5] for w in re.findall(r"[^\W_]+", text.lower()) if len(w) >= 3}
+
+
+def _step_words(step: PlanStep) -> set[str]:
+    """The stems that name a step: its map words, else its name's words."""
+    return _stems(" ".join(step.words)) if step.words else _stems(step.name)
+
+
+def _asks_for(step: PlanStep, said: set[str]) -> bool:
+    """An agent turn asks for ``step`` when it names at least half of the step's words."""
+    own = _step_words(step)
+    return bool(own) and len(own & said) * 2 >= len(own)
+
+
+def _reports(text: str) -> bool:
+    """Whether a person's turn reports (a result, a state, that something was done) rather than
+    asks. The one language-dependent check of ``PlanTracker.confirmed``: a turn whose last
+    sentence ends in a question mark asks."""
+    stripped = text.strip()
+    return bool(stripped) and not stripped.endswith(("?", "？", "¿"))
+
+
+def _closest(name: str, candidates: Sequence[tuple[str, PlanStep]]) -> tuple[str, PlanStep] | None:
+    """The candidate whose name shares the most stems with ``name``, at least half of the shorter
+    name's; ``None`` when none does or two tie."""
+    wanted = _stems(name)
+    scored = []
+    for situation, step in candidates:
+        own = _stems(step.name)
+        shared = len(own & wanted)
+        if own and wanted and shared * 2 >= min(len(own), len(wanted)):
+            scored.append((shared, situation, step))
+    scored.sort(key=lambda item: -item[0])
+    if not scored or (len(scored) > 1 and scored[0][0] == scored[1][0]):
+        return None
+    return scored[0][1], scored[0][2]
 
 
 def _step_line(step: PlanStep) -> str:

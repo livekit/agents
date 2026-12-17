@@ -1025,3 +1025,54 @@ def test_a_transfer_is_held_while_steps_remain() -> None:
     tracker.apply(ToolSucceeded("line_test"))
     assert tracker.handoff_hold() is None
     assert PlanTracker(chain_plan()).handoff_hold() is None  # nothing current: nothing to hold
+
+
+# --- a caller's step counts when the caller confirms it ---------------------------------------
+
+
+def confirming() -> PlanTracker:
+    return PlanTracker(chain_plan(), [SituationChosen("Slow connection")])
+
+
+def test_the_agent_mentioning_a_step_does_not_mark_it() -> None:
+    tracker = confirming()
+    turns = [
+        ("assistant", "Please restart your router and tell me when it is back."),
+        ("assistant", "Restarting the router usually fixes this."),
+    ]
+    assert tracker.confirmed(turns) == []
+
+
+def test_the_caller_confirming_a_step_marks_it() -> None:
+    tracker = confirming()
+    turns = [
+        ("user", "My internet is slow."),
+        ("assistant", "Please restart your router."),
+        ("user", "Okay, the router restarted and the lights are green."),
+    ]
+    assert tracker.confirmed(turns) == [PersonStepDone("Slow connection", "restart router")]
+
+
+def test_a_caller_turn_that_only_asks_about_a_step_does_not_mark_it() -> None:
+    tracker = confirming()
+    turns = [("assistant", "Please restart your router."), ("user", "How do I restart the router?")]
+    assert tracker.confirmed(turns) == []
+    # nor does the caller naming it before anyone asked for it
+    assert confirming().confirmed([("user", "I restarted the router yesterday.")]) == []
+
+
+def test_record_step_takes_a_close_name() -> None:
+    tracker = confirming()
+    assert tracker.person_done("Restarted the router") == PersonStepDone(
+        "Slow connection", "restart router"
+    )
+    assert confirming().person_done("check the bills") is None
+
+
+def test_the_front_note_lists_the_callers_steps_with_the_rule() -> None:
+    note = confirming().render(person_tool="record_step")
+    assert "Steps the caller does themselves: restart router." in note
+    assert (
+        "When the caller tells you they did one of these, call record_step with its name before you reply."
+        in note
+    )
