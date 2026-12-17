@@ -67,13 +67,17 @@ def _tokens(words: list[str]) -> list[str]:
     return [_stem(w) for w in words if w not in _STOP]
 
 
+_NUMBER = re.compile(r"[-+]?\d+(?:\.\d+)?")
+
+
 def _type_of(value: object) -> str:
     if isinstance(value, bool):
         return "boolean"
     if isinstance(value, int | float):
         return "number"
     if isinstance(value, str):
-        return "string"
+        # many tools write numbers as text ("15.1"); a condition compares them as numbers
+        return "number" if _NUMBER.fullmatch(value.strip()) else "string"
     if value is None:
         return "null"
     return "object"
@@ -285,6 +289,7 @@ async def bind_with_model(
         logger.warning(f"follow-up binding: the model gave no answer: {type(e).__name__}: {e}")
         return None
     if not isinstance(data, dict) or data.get("none") or not isinstance(data.get("field"), str):
+        logger.info(f"follow-up binding: the model found no field for {tool} '{phrase}'")
         return None
     equals = data.get("equals")
     at_least = data.get("at_least")
@@ -295,8 +300,17 @@ async def bind_with_model(
     elif isinstance(equals, int | float | str):
         binding = Binding(data["field"], equals=str(equals), how="model")
     else:
+        logger.info(
+            f"follow-up binding: the model's answer for {tool} '{phrase}' is no binding: {text[:200]!r}"
+        )
         return None
-    return binding if valid_binding(binding, types) else None
+    if not valid_binding(binding, types):
+        logger.info(
+            f"follow-up binding: the model's answer for {tool} '{phrase}' does not fit the result: "
+            f"{binding.text()}"
+        )
+        return None
+    return binding
 
 
 LLMSource = LLM | Callable[[], LLM] | None

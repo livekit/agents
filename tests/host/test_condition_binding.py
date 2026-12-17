@@ -252,3 +252,48 @@ async def test_a_binding_from_the_model_is_kept_and_marked(
     assert any(
         r.getMessage().endswith("-> data_used_gb >= data_limit_gb (model)") for r in caplog.records
     )
+
+
+# --- results that carry numbers as text ----------------------------------------------------
+
+USAGE = {
+    "line_id": "L1002",
+    "data_used_gb": "15.1",
+    "data_limit_gb": "15.0",
+    "data_refueling_gb": "0.0",
+    "cycle_end_date": "2025-02-28",
+}
+
+
+def test_numbers_written_as_text_are_numbers() -> None:
+    found = types(USAGE)
+    assert found["data_used_gb"] == "number" and found["data_limit_gb"] == "number"
+    assert found["cycle_end_date"] == "string" and found["line_id"] == "string"
+
+
+def test_usage_over_the_plans_limit_binds_on_a_result_with_text_numbers() -> None:
+    bound = bind_in_code("the data usage exceeds the plan's data limit", types(USAGE), USAGE)
+    assert bound == Binding("data_used_gb", at_least=("data_limit_gb",))
+    graph_rule = {"field": bound.field, "at_least": list(bound.at_least)}
+    from livekit.agents.beta.policy_plan import Followup, FollowupCondition
+
+    rule = Followup(
+        "get_data_usage",
+        "q",
+        "refuel_data",
+        when=FollowupCondition(graph_rule["field"], tuple(graph_rule["at_least"])),
+    )
+    assert rule.holds(USAGE) is True
+    assert rule.holds({**USAGE, "data_used_gb": "3.2"}) is False
+
+
+async def test_a_model_answer_that_does_not_fit_the_result_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    model = FakeLLM([json.dumps({"field": "data_usage", "at_least": ["data_limit_gb"]})])
+    with caplog.at_level(logging.INFO, logger="livekit.agents"):
+        assert await bind_with_model("x", "get_data_usage", types(USAGE), model) is None
+    assert any(
+        "does not fit the result" in r.getMessage() and "data_usage" in r.getMessage()
+        for r in caplog.records
+    )

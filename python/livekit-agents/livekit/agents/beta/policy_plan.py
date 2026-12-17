@@ -155,6 +155,8 @@ class PlanStep:
     """The step applies only when this holds on a tool's result; ``None``: always."""
     after: tuple[str, ...] = ()
     """Steps, by name, that must be done first."""
+    words: tuple[str, ...] = ()
+    """A few words that name the step when it is said (``PlanTracker.heard``)."""
 
     @property
     def by_person(self) -> bool:
@@ -360,6 +362,7 @@ class PolicyPlan:
                     name=str(step.get("name") or "").strip(),
                     tools=tuple(str(t) for t in step.get("agent_tools") or []),
                     quote=str(step.get("quote") or "").strip(),
+                    words=tuple(str(w) for w in step.get("words") or []),
                     when=_condition(step.get("if")),
                     after=tuple(str(a) for a in step.get("after") or []),
                 )
@@ -458,7 +461,7 @@ def _procedure_json(procedure: Procedure) -> dict[str, Any]:
                 "name": s.name,
                 "quote": s.quote,
                 "agent_tools": list(s.tools),
-                "words": [],
+                "words": list(s.words),
                 **({"by": s.by} if s.by is not None else {}),
                 **({"if": _condition_json(s.when)} if s.when is not None else {}),
                 **({"after": list(s.after)} if s.after else {}),
@@ -678,7 +681,16 @@ class PlanTracker:
         return out
 
     def _done(self, procedure: Procedure) -> set[int]:
-        done: set[int] = set()
+        return self._marks().get(procedure.situation, set())
+
+    def _marks(self) -> dict[str, set[int]]:
+        """The done steps of every procedure, by situation, from the events in order.
+
+        A ``ToolSucceeded`` marks one step: the first step not yet done that lists the tool,
+        across the current procedure's chain in order (the procedures it requires first), so one
+        lookup never marks two steps. Before any procedure is current, it marks one step in each
+        procedure. A ``PersonStepDone`` marks the person's step of that name."""
+        marks: dict[str, set[int]] = {}
         current: str | None = None
         for event in self._events:
             if isinstance(event, SituationChosen | PlanWritten):
@@ -691,17 +703,98 @@ class PlanTracker:
                 if self.procedure(name) is not None:
                     current = name
             elif isinstance(event, ToolSucceeded):
-                if current is not None and procedure not in self.chain(current):
-                    continue
-                for at, step in enumerate(procedure.steps):
-                    if at not in done and event.tool in step.tools:
+                procedures = self.chain(current) if current is not None else self._all_procedures()
+                for procedure in procedures:
+                    done = marks.setdefault(procedure.situation, set())
+                    at = next(
+                        (
+                            n
+                            for n, st in enumerate(procedure.steps)
+                            if n not in done and event.tool in st.tools
+                        ),
+                        None,
+                    )
+                    if at is not None:
                         done.add(at)
-                        break
-            elif isinstance(event, PersonStepDone) and event.situation == procedure.situation:
-                for at, step in enumerate(procedure.steps):
+                        if current is not None:
+                            break
+            elif isinstance(event, PersonStepDone):
+                owner = self.procedure(event.situation)
+                if owner is None:
+                    continue
+                done = marks.setdefault(owner.situation, set())
+                for at, step in enumerate(owner.steps):
                     if step.by_person and _fold(step.name) == _fold(event.step):
                         done.add(at)
-        return done
+        return marks
+
+    def _all_procedures(self) -> list[Procedure]:
+        found: list[Procedure] = []
+        names = [p.situation for p in self.plan.procedures] if self.plan is not None else []
+        names += [e.procedure.situation for e in self._events if isinstance(e, PlanWritten)]
+        for name in dict.fromkeys(names):
+            procedure = self.procedure(name)
+            if procedure is not None:
+                found.append(procedure)
+        return found
+
+    @property
+    def current(self) -> str | None:
+        """The most recent active situation that has a procedure."""
+        return next((name for name in self.active if self.procedure(name) is not None), None)
+
+    def next_steps(self, situation: str | None = None, count: int = 2) -> list[PlanStep]:
+        """The next ``count`` remaining steps of ``situation`` (the current one by default), in
+        order: steps a result ruled out are left out."""
+        name = situation or self.current
+        return self.remaining(name)[:count] if name else []
+
+    def heard(self, text: str) -> list[PersonStepDone]:
+        """The person's steps of the current procedure's chain that ``text`` (what was said in the
+        conversation) shows were done or tried: every word of the step (its ``words``, else its
+        name's words of four letters or more) appears in the text. Returns the events to record;
+        it records nothing itself."""
+        name = self.current
+        if name is None:
+            return []
+        said = {w[:5] for w in re.findall(r"[a-z0-9]+", text.lower())}
+        found: list[PersonStepDone] = []
+        for procedure in self.chain(name):
+            done = self._done(procedure)
+            for at, step in enumerate(procedure.steps):
+                if at in done or not step.by_person:
+                    continue
+                words = [
+                    w
+                    for w in (step.words or tuple(re.findall(r"[a-z0-9]+", step.name.lower())))
+                    if len(w) >= 4
+                ]
+                if words and all(w[:5] in said for w in words):
+                    found.append(PersonStepDone(procedure.situation, step.name))
+        return found
+
+    def handoff_hold(self) -> str | None:
+        """What a transfer is told while the current procedure has steps that certainly remain:
+        the next steps and the transfer conditions; ``None`` when nothing remains."""
+        name = self.current
+        if name is None:
+            return None
+        left = [step for step in self.remaining(name) if self.applies(step) is True]
+        if not left:
+            return None
+        lines = [
+            f"NOT DONE: the procedure for {name} still has steps before a transfer. Do the next "
+            "step now: ask the person to do it when it is theirs, or run its tool."
+        ]
+        lines += [_step_line(step) for step in left[:3]]
+        conditions = self.transfer_conditions()
+        if conditions:
+            lines.append("Transfer now only if one of these holds:")
+            lines += [f"- {c}" for c in conditions]
+        lines.append(
+            "If the person asks for a person again after hearing what remains, call the transfer again."
+        )
+        return "\n".join(lines)
 
     def done(self, situation: str) -> list[PlanStep]:
         out = []
@@ -808,6 +901,7 @@ class PlanTracker:
                 lines.append("Done: " + "; ".join(step.name for step in done))
             remaining = self.remaining(name)
             if remaining:
+                lines.append(f"Next step: {_step_line(remaining[0])[2:]}")
                 lines.append("Remaining, in order:")
                 lines += [f"{n}. {_step_line(step)[2:]}" for n, step in enumerate(remaining, 1)]
             else:

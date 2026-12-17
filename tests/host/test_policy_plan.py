@@ -928,3 +928,100 @@ def test_a_map_condition_on_a_boolean_value_holds() -> None:
     plan = PolicyPlan.from_map_json(data, policy=POLICY)
     assert plan.followups_for("get_line", json.dumps({"roaming_enabled": False}))
     assert not plan.followups_for("get_line", json.dumps({"roaming_enabled": True}))
+
+
+# --- one current procedure's steps: one mark per success, next steps, heard, hand-off hold ------
+
+CHAIN = {
+    "procedures": [
+        {
+            "situation": "Line Suspension",
+            "requires": [],
+            "ask_first": [],
+            "escalate": [],
+            "steps": [
+                {
+                    "name": "look up the line",
+                    "quote": "Look up the member's line to see its data usage.",
+                    "agent_tools": ["get_line"],
+                    "words": ["line"],
+                },
+            ],
+        },
+        {
+            "situation": "Slow connection",
+            "requires": ["Line Suspension"],
+            "ask_first": [],
+            "escalate": [
+                {"quote": "If the line test fails, transfer to a human agent.", "words": ["fails"]}
+            ],
+            "steps": [
+                {
+                    "name": "check the usage",
+                    "quote": "Look up the member's line to see its data usage.",
+                    "agent_tools": ["get_line"],
+                    "words": ["usage"],
+                },
+                {
+                    "name": "restart router",
+                    "quote": "Ask the member to restart the router.",
+                    "agent_tools": [],
+                    "words": ["restart", "router"],
+                },
+                {
+                    "name": "line test",
+                    "quote": "Run a line test on the member's line.",
+                    "agent_tools": ["line_test"],
+                    "words": ["test"],
+                },
+            ],
+        },
+    ],
+    "policy_sha256": hashlib.sha256(POLICY.encode()).hexdigest(),
+}
+
+
+def chain_plan() -> PolicyPlan:
+    return PolicyPlan.from_map_json(CHAIN, policy=POLICY)
+
+
+def test_one_success_marks_one_step_across_the_chain() -> None:
+    tracker = PlanTracker(
+        chain_plan(), [SituationChosen("Slow connection"), ToolSucceeded("get_line")]
+    )
+    # the required procedure's step first; the same lookup does not also mark the later step
+    assert [s.name for s in tracker.done("Slow connection")] == ["look up the line"]
+    assert [s.name for s in tracker.next_steps()] == ["check the usage", "restart router"]
+    tracker.apply(ToolSucceeded("get_line"))
+    assert [s.name for s in tracker.next_steps(count=1)] == ["restart router"]
+
+
+def test_the_note_names_the_next_step() -> None:
+    tracker = PlanTracker(chain_plan(), [SituationChosen("Slow connection")])
+    assert "Next step: look up the line (tool: get_line)" in tracker.render()
+
+
+def test_a_persons_step_counts_when_the_conversation_names_it() -> None:
+    tracker = PlanTracker(chain_plan(), [SituationChosen("Slow connection")])
+    assert tracker.heard("Customer: it is still slow.") == []
+    found = tracker.heard(
+        "Agent: please restart your router. Customer: I restarted the router, no change."
+    )
+    assert found == [PersonStepDone("Slow connection", "restart router")]
+    for event in found:
+        tracker.apply(event)
+    assert "restart router" not in [s.name for s in tracker.remaining("Slow connection")]
+
+
+def test_a_transfer_is_held_while_steps_remain() -> None:
+    tracker = PlanTracker(
+        chain_plan(),
+        [SituationChosen("Slow connection"), ToolSucceeded("get_line"), ToolSucceeded("get_line")],
+    )
+    hold = tracker.handoff_hold()
+    assert hold is not None and hold.startswith("NOT DONE: the procedure for Slow connection")
+    assert "restart router" in hold and "If the line test fails, transfer to a human agent." in hold
+    tracker.apply(PersonStepDone("Slow connection", "restart router"))
+    tracker.apply(ToolSucceeded("line_test"))
+    assert tracker.handoff_hold() is None
+    assert PlanTracker(chain_plan()).handoff_hold() is None  # nothing current: nothing to hold
