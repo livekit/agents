@@ -955,15 +955,23 @@ class LLM(llm.LLM):
         Create an NVIDIA LLM with thinking disabled by default. Set
         ``conversational_mode=True`` for shorter, spoken-style Bolt E4B replies.
         Use ``extra_body`` to set ``chat_template_kwargs.enable_thinking``.
+
+        ``NVIDIA_API_KEY`` is used for NVIDIA's HTTPS endpoint. For a custom endpoint
+        that requires authentication, pass ``api_key`` or a configured ``client``.
         """
 
-        api_key = api_key or os.environ.get("NVIDIA_API_KEY")
-        if api_key is None:
-            if urlparse(base_url).hostname == "integrate.api.nvidia.com":
-                raise ValueError(
-                    "NVIDIA API key is required, either as argument or set NVIDIA_API_KEY environmental variable"  # noqa: E501
-                )
-            api_key = "not-needed"
+        if client is not None:
+            api_key = None
+        elif not api_key:
+            endpoint = urlparse(base_url)
+            if endpoint.scheme == "https" and endpoint.hostname == "integrate.api.nvidia.com":
+                api_key = os.environ.get("NVIDIA_API_KEY")
+                if not api_key:
+                    raise ValueError(
+                        "NVIDIA API key is required. Pass api_key or set NVIDIA_API_KEY."
+                    )
+            else:
+                api_key = "not-needed"
 
         extra_body = dict(extra_body) if is_given(extra_body) else {}
         chat_template_kwargs = dict(extra_body.get("chat_template_kwargs", {}))
@@ -974,7 +982,7 @@ class LLM(llm.LLM):
 
         return LLM(
             model=model,
-            api_key=api_key,
+            api_key=api_key if api_key is not None else NOT_GIVEN,
             base_url=base_url,
             client=client,
             user=user,

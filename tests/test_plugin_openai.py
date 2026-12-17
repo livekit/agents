@@ -165,6 +165,42 @@ async def test_nvidia_chat_wire_conversational_mode(
     assert template_kwargs["conversational_mode"] is raw_mode
 
 
+async def test_nvidia_uses_supplied_client_without_separate_key(monkeypatch) -> None:
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    body = await _chat_wire_body("nvidia/nemotron-3.5-bolt-e4b", make_llm=LLM.with_nvidia)
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+@pytest.mark.parametrize(
+    ("env_key", "api_key", "expected"),
+    [
+        ("", None, "not-needed"),
+        ("cloud-key", None, "not-needed"),
+        ("cloud-key", "nim-key", "nim-key"),
+    ],
+)
+async def test_nvidia_self_hosted_credentials(monkeypatch, env_key, api_key, expected) -> None:
+    monkeypatch.setenv("NVIDIA_API_KEY", env_key)
+    llm = LLM.with_nvidia(base_url="http://localhost:8000/v1", api_key=api_key)
+    try:
+        assert llm._client.api_key == expected
+    finally:
+        await llm.aclose()
+
+
+async def test_nvidia_hosted_credentials(monkeypatch) -> None:
+    monkeypatch.setenv("NVIDIA_API_KEY", "")
+    with pytest.raises(ValueError, match="NVIDIA API key is required"):
+        LLM.with_nvidia()
+
+    monkeypatch.setenv("NVIDIA_API_KEY", "cloud-key")
+    llm = LLM.with_nvidia()
+    try:
+        assert llm._client.api_key == "cloud-key"
+    finally:
+        await llm.aclose()
+
+
 @pytest.mark.parametrize(
     ("kwargs", "enabled"),
     [
