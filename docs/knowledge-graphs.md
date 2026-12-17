@@ -136,3 +136,40 @@ Calls learn fields after a graph was built. Once every tool the graph names has 
 the graph was built with fields for fewer of those tools than are now known, the next `ensure`
 requests a follow-up-only rebuild. It goes to the same builder under the same lease and failure
 rules. The new row keeps the graph's procedures and records `provenance: {version, result_fields}`.
+
+## Conditions bound to result fields
+
+A graph built without result field names states each follow-up's condition as a short phrase in the
+policy's own words, such as `"when": "the line is not roaming enabled"`. A follow-up with a phrase
+and no binding never fires. `FollowupBinder(graph, store=..., llm=...)` binds the phrases of a tool's
+follow-ups the first time that tool returns, then returns the follow-ups that apply:
+
+```python
+from livekit.agents.beta.condition_binding import FollowupBinder
+
+binder = FollowupBinder(graph, store=store, llm=builder_model)
+notes = await binder.followups_for("get_details_by_id", result_json)
+```
+
+- **In code first.** The binder splits the phrase and the field names into words (snake_case,
+  camelCase and dotted paths), stems them lightly and drops stopwords. It then reads the
+  comparison:
+  - A comparison word (exceeds, over, more than, at least, reaches) gives `at_least` against the
+    number fields named after it.
+  - A quoted or capitalised value gives `equals` on the text field the other words name.
+  - A word that is a text field's value in the result, such as a status, gives `equals` with that
+    word.
+  - Otherwise the best-named field is used: a boolean equals false when the phrase negates it and
+    true otherwise, and a negated number equals 0.
+  - Ties and weak matches bind nothing.
+- **Else one model call.** The phrase, the tool, and the result's field names with their value
+  types go to the model, never the values. The answer must name fields the result carries, and
+  `at_least` must compare numbers. A phrase that cannot be bound stays inactive and is logged.
+  Each phrase is asked about at most once per process.
+- **Stored back.** Each binding is stored on the graph's row with the version raised. The
+  provenance records how each rule was bound (`code` or `model`). Later calls read the bound
+  conditions from the row.
+
+`deploy --fields` still produces bound conditions directly. The older path, which rebuilds the
+follow-ups once calls have recorded field names, is off unless
+`KnowledgeGraphStore(..., rebuild_with_fields=True)` turns it on.

@@ -48,6 +48,7 @@ __all__ = [
     "WRITE_PLAN_TOOL",
     "WRITE_PLAN_DESCRIPTION",
     "Followup",
+    "field_values",
     "PersonStepDone",
     "PlanEvent",
     "PlanProgress",
@@ -177,6 +178,29 @@ class FollowupCondition:
     equals: str | None = None
 
 
+def _text(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return ""
+    return str(value).strip().lower()
+
+
+def field_values(record: Mapping[str, Any], path: str) -> list[Any]:
+    """The values at a dotted field path of a record: ``a.b`` reads ``b`` of the object ``a``, or of
+    each object in the list ``a``. Empty when the path is absent."""
+    found: list[Any] = [record]
+    for part in path.split("."):
+        nxt: list[Any] = []
+        for value in found:
+            items = value if isinstance(value, list) else [value]
+            nxt += [item[part] for item in items if isinstance(item, dict) and part in item]
+        found = nxt
+        if not found:
+            return []
+    return found
+
+
 @dataclass(frozen=True)
 class Followup:
     """A next step the policy ties to a tool's result."""
@@ -187,27 +211,41 @@ class Followup:
     """A tool for the agent to call, or what the person does on their side."""
     by: Literal["agent", "person"] = "agent"
     when: FollowupCondition | None = None
-    """``None``: the follow-up applies to every successful result."""
+    """The condition bound to result fields. ``None`` with no ``phrase``: the follow-up applies to
+    every successful result."""
+    phrase: str = ""
+    """The condition in the policy's own words, until it is bound to result fields; a follow-up
+    with a phrase and no binding never fires."""
+
+    @property
+    def bound(self) -> bool:
+        return self.when is not None or not self.phrase
 
     def holds(self, result: object) -> bool | None:
-        """Whether the condition holds on a decoded result; ``None`` when its fields are absent.
-        A list holds when any of its records does."""
+        """Whether the condition holds on a decoded result; ``None`` when its fields are absent
+        or the condition is not bound. A list holds when any of its records does; a field may be a
+        dotted path (``plan.price``), through objects and lists."""
         when = self.when
         if when is None:
-            return True
+            return None if self.phrase else True
         if isinstance(result, list):
             verdicts = [self.holds(item) for item in result]
             known = [v for v in verdicts if v is not None]
             return any(known) if known else None
-        if not isinstance(result, dict) or when.field not in result:
+        if not isinstance(result, dict):
+            return None
+        values = field_values(result, when.field)
+        if not values:
             return None
         if when.equals is not None:
-            return str(result[when.field]).strip().lower() == when.equals.strip().lower()
-        if any(name not in result for name in when.at_least):
+            wanted = when.equals.strip().lower()
+            return any(_text(value) == wanted for value in values)
+        limits = [field_values(result, name) for name in when.at_least]
+        if any(not found for found in limits):
             return None
         try:
-            limit = sum(float(result[name] or 0) for name in when.at_least)
-            return float(result[when.field]) >= limit
+            limit = sum(float(found[0] or 0) for found in limits)
+            return any(float(value) >= limit for value in values if value is not None)
         except (TypeError, ValueError):
             return None
 
@@ -362,6 +400,7 @@ class PolicyPlan:
                         else None
                     ),
                 )
+            phrase = item.get("when")
             followups.append(
                 Followup(
                     tool=str(item["tool"]),
@@ -369,6 +408,7 @@ class PolicyPlan:
                     then=str(item["then"]),
                     by="person" if item.get("who") in ("caller", "person") else "agent",
                     when=when,
+                    phrase=phrase.strip() if isinstance(phrase, str) else "",
                 )
             )
         known = {
@@ -445,6 +485,7 @@ def _followup_json(followup: Followup) -> dict[str, Any]:
         "if": cond,
         "then": followup.then,
         "who": "caller" if followup.by == "person" else "agent",
+        **({"when": followup.phrase} if followup.phrase else {}),
     }
 
 

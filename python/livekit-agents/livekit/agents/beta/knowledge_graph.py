@@ -115,18 +115,21 @@ PROCEDURE_SYSTEM = (
 
 FOLLOWUP_SYSTEM = (
     "You prepare a customer-service agent's policy for use during calls. You see the full policy and "
-    'the tool list. Answer with JSON only: {"followups": [{"tool": "<tool>", "quote": "...", "if": '
-    '{"field": "...", "at_least": ["...", ...]} or {"field": "...", "equals": "<value>"} or null, '
-    '"then": "...", "who": "agent" or "caller"}]}: every rule of the form "when this tool\'s result '
-    'shows X, do Y" or "after this tool succeeds, Y must also happen", with the policy sentence '
-    "copied word for word as quote. This includes a state that a lookup reveals and that the policy "
-    "says to resolve, even when it offers the customer options (then names the listed tool for the "
-    "first option the agent can carry out), and a step the customer must take on their device after "
-    "an agent tool succeeds. if compares numeric fields of the tool's JSON result, named exactly as "
-    "the tool results list them (field at least the sum of the at_least fields, or field equal to a "
-    "value the policy names) and is null when the rule applies to every successful result. then "
-    "names a listed tool when who is agent, or the action the customer takes on their own device "
-    "when who is caller. An empty list when the policy has no such rule."
+    'the tool list. Answer with JSON only: {"followups": [{"tool": "<tool>", "quote": "...", "when": '
+    '"..." or null, "if": {"field": "...", "at_least": ["...", ...]} or {"field": "...", "equals": '
+    '"<value>"} or null, "then": "...", "who": "agent" or "caller"}]}: every rule of the form "when '
+    'this tool\'s result shows X, do Y" or "after this tool succeeds, Y must also happen", with the '
+    "policy sentence copied word for word as quote. This includes a state that a lookup reveals and "
+    "that the policy says to resolve, even when it offers the customer options (then names the "
+    "listed tool for the first option the agent can carry out), and a step the customer must take on "
+    "their device after an agent tool succeeds. when states the condition on the tool's result as a "
+    "short phrase in the policy's own words (for example: the line is not roaming enabled; the data "
+    "used exceeds the data limit), and is null when the rule applies to every successful result. if "
+    "names result fields only when the tool's result fields are listed: field at least the sum of "
+    "the at_least fields, or field equal to a value the policy names, with the fields named exactly "
+    "as listed; otherwise if is null. then names a listed tool when who is agent, or the action the "
+    "customer takes on their own device when who is caller. An empty list when the policy has no "
+    "such rule."
 )
 
 LIMITS_SYSTEM = (
@@ -376,8 +379,11 @@ def _parse(raw: Mapping[str, Any], sections: list[_Section], names: set[str]) ->
             continue
         cond = _condition(item.get("if"))
         if cond is False:
-            _parse_dropped("follow-up", item, "its condition is not a field test")
-            continue
+            if not isinstance(item.get("when"), str) or not item["when"].strip():
+                _parse_dropped("follow-up", item, "its condition is not a field test")
+                continue
+            cond = None  # its phrase is bound to result fields later
+        phrase = item.get("when")
         followups.append(
             {
                 "tool": item["tool"],
@@ -385,6 +391,7 @@ def _parse(raw: Mapping[str, Any], sections: list[_Section], names: set[str]) ->
                 "if": cond or None,
                 "then": str(item["then"]),
                 "who": who,
+                **({"when": phrase.strip()} if isinstance(phrase, str) and phrase.strip() else {}),
             }
         )
     return {
@@ -960,11 +967,21 @@ async def settled_starts() -> None:
 
 class KnowledgeGraphStore:
     """Knowledge graphs in one project database, one row per policy (by its sha256), in one
-    namespace: each namespace has its own tables, so runs that must not share graphs do not."""
+    namespace: each namespace has its own tables, so runs that must not share graphs do not.
+
+    Follow-up conditions in the policy's words are bound to result fields as results arrive
+    (``condition_binding.FollowupBinder``). ``rebuild_with_fields`` turns on the older way:
+    rebuilding a graph's follow-ups once calls have recorded its tools' result fields."""
 
     def __init__(
-        self, database_id: str, *, namespace: str = "", database: GraphDatabase | None = None
+        self,
+        database_id: str,
+        *,
+        namespace: str = "",
+        database: GraphDatabase | None = None,
+        rebuild_with_fields: bool = False,
     ) -> None:
+        self.rebuild_with_fields = rebuild_with_fields
         self.database_id = database_id
         self.namespace = namespace
         self._graphs = _table(GRAPH_TABLE, namespace)
@@ -1166,7 +1183,9 @@ class KnowledgeGraphStore:
         if found is None:
             found = await self.get_for(prompt, refresh=True)
         if found is not None:
-            rebuilding = await self._rebuild_followups(found, prompt, tools, start_build)
+            rebuilding = self.rebuild_with_fields and await self._rebuild_followups(
+                found, prompt, tools, start_build
+            )
             return EnsuredGraph(found, "present", rebuilding=rebuilding)
         token = await self.claim(prompt, tools)
         if token is None:

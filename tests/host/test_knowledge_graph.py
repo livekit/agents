@@ -1207,7 +1207,7 @@ async def test_fields_reach_the_follow_up_pass_and_unknown_fields_are_dropped(
 
 async def test_a_graph_built_without_fields_gets_its_follow_ups_rebuilt_once() -> None:
     db = SqliteDatabase()
-    store = KnowledgeGraphStore("DB_kg", namespace="smoke", database=db)
+    store = KnowledgeGraphStore("DB_kg", namespace="smoke", database=db, rebuild_with_fields=True)
     first = await build_knowledge_graph(PROMPT, TOOLS, compiler())
     await store.put(first)
     builds = Builds()
@@ -1450,3 +1450,44 @@ async def test_a_follow_up_the_parser_drops_is_logged(caplog: pytest.LogCaptureF
         )
     assert graph.graph["followups"] == []
     assert any("enable_roaming_now" in r.getMessage() for r in caplog.records)
+
+
+async def test_no_follow_up_rebuild_by_default() -> None:
+    db = SqliteDatabase()
+    store = KnowledgeGraphStore("DB_kg", namespace="smoke", database=db)
+    await store.put(await build_knowledge_graph(PROMPT, TOOLS, compiler()))
+    await store.record_fields("get_line", LINE_RESULT)
+    await store.record_fields("line_test", json.dumps({"passed": True}))
+    builds = Builds()
+    ensured = await store.ensure(PROMPT, TOOLS, builds)
+    assert ensured.status == "present" and ensured.rebuilding is False and builds.started == []
+
+
+async def test_without_fields_the_follow_up_pass_asks_for_phrases_and_keeps_them() -> None:
+    def answer(chat_ctx: ChatContext) -> str:
+        system = chat_ctx.items[0].text_content or ""
+        if system == kg.FOLLOWUP_SYSTEM:
+            return json.dumps(
+                {
+                    "followups": [
+                        {
+                            "tool": "get_details_by_id",
+                            "when": "the line is not roaming enabled",
+                            "if": None,
+                            "quote": "If it is not, you should enable it at no cost for the user.",
+                            "then": "enable_roaming",
+                            "who": "agent",
+                        }
+                    ]
+                }
+            )
+        if system == kg.OUTLINE_SYSTEM:
+            return json.dumps({"situations": [], "handoff": [], "digest": []})
+        return "{}"
+
+    assert "short phrase in the policy's own words" in kg.FOLLOWUP_SYSTEM
+    graph = await build_knowledge_graph(ROAMING_POLICY, ROAMING_TOOLS, FakeLLM(answer))
+    [rule] = graph.graph["followups"]
+    assert rule["when"] == "the line is not roaming enabled" and rule["if"] is None
+    [followup] = graph.plan.followups
+    assert followup.phrase == "the line is not roaming enabled" and not followup.bound
