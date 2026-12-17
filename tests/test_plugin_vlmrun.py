@@ -815,6 +815,73 @@ async def test_llm_fallback_named_by_an_edge_is_not_given_the_api_key() -> None:
         await model.aclose()
 
 
+def _edge_busy_by_error() -> _FakeWS:
+    edge = _FakeWS()
+    edge.push_error(1013, error_type="rate_limit_error", message="busy", retry_after=60)
+    return edge
+
+
+def _edge_busy_by_upgrade(status: int) -> Any:
+    def make() -> Any:
+        def fail() -> Any:
+            raise aiohttp.WSServerHandshakeError(
+                MagicMock(), (), status=status, headers=CIMultiDict({"Retry-After": "60"})
+            )
+
+        return fail
+
+    return make
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize(
+    "edge",
+    [_edge_busy_by_error, _edge_busy_by_upgrade(503), _edge_busy_by_upgrade(499)],
+    ids=["close-1013", "upgrade-503", "upgrade-499"],
+)
+async def test_llm_edge_s_retry_after_does_not_hold_back_the_fallback(edge: Any) -> None:
+    http, times = _opened_at(_redirect(), edge(), _AnsweringWS(_CREATED))
+    model = vlmrun.LLM(api_key="vlm-test", http_session=http)
+    try:
+        answer = await _ask(model, _vision_ctx("what is this?"), max_retry=1, timeout=10.0)
+        assert answer == ["a cup"], "the fallback answered despite the edge's 60 s retry_after"
+        assert _opened(http)[2] == ("wss://gateway.vlm.run/v1/ws?edge=none", "Bearer vlm-test")
+        assert times[2] - times[1] < 1, "the fallback opened without waiting for the edge"
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_llm_edge_s_retry_after_does_not_hold_back_the_gateway_without_a_fallback() -> None:
+    redirect = _FakeWS(
+        {"type": "session.redirect", "url": "wss://edge.example/v1/ws", "client_secret": "s"}
+    )
+    http, times = _opened_at(redirect, _edge_busy_by_error(), _AnsweringWS(_CREATED))
+    model = vlmrun.LLM(api_key="vlm-test", http_session=http)
+    try:
+        answer = await _ask(model, _vision_ctx("what is this?"), max_retry=1, timeout=10.0)
+        assert answer == ["a cup"], "the gateway answered despite the edge's 60 s retry_after"
+        assert _opened(http)[2] == ("wss://gateway.vlm.run/v1/ws", "Bearer vlm-test")
+        assert times[2] - times[1] < 1, "the gateway opened without waiting for the edge"
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_llm_fallback_s_own_retry_after_is_still_honored() -> None:
+    fallback = _FakeWS()
+    fallback.push_error(1013, error_type="rate_limit_error", message="busy", retry_after=6)
+    http, times = _opened_at(_redirect(), _edge_busy_by_error(), fallback, _AnsweringWS(_CREATED))
+    model = vlmrun.LLM(api_key="vlm-test", http_session=http)
+    try:
+        answer = await _ask(model, _vision_ctx("what is this?"), max_retry=2, timeout=10.0)
+        assert answer == ["a cup"]
+        assert _opened(http)[3] == ("wss://gateway.vlm.run/v1/ws", "Bearer vlm-test")
+        assert times[3] - times[2] >= 6, "the retry opened before the gateway's retry_after"
+    finally:
+        await model.aclose()
+
+
 @pytest.mark.virtual_time
 @pytest.mark.parametrize(
     ("status", "on_edge"), [(429, False), (502, False), (503, False), (401, True)]

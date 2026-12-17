@@ -204,6 +204,8 @@ class Connector:
                     ) from None
                 # the error's repr carries the request headers, so the bearer token: keep only
                 # the status, and drop the chain
+                # an edge's Retry-After is its own: the retry opens the gateway or its fallback
+                delay = None if on_edge else _retry_after(e.headers)
                 if e.status == 499:
                     # LLMStream reads an APIStatusError 499 as the caller's cancel and ends the
                     # turn with no reply, retry, or fallback
@@ -212,7 +214,7 @@ class Connector:
                             "VLM Run failed the realtime connection upgrade (HTTP 499)",
                             retryable=True,
                         ),
-                        _retry_after(e.headers),
+                        delay,
                     ) from None
                 error = APIStatusError(
                     "VLM Run failed the realtime connection upgrade",
@@ -223,7 +225,7 @@ class Connector:
                     # APIStatusError makes a 4xx final, but a failed edge, its secret expired
                     # included, is retried on the gateway's fallback
                     error.retryable = True
-                raise Retry(error, _retry_after(e.headers)) from None
+                raise Retry(error, delay) from None
             try:
                 await ws.send_str(json.dumps(create))
                 created = await _await_created(ws)
@@ -232,7 +234,8 @@ class Connector:
                 if on_edge:
                     if isinstance(e.error, APIError):
                         e.error.retryable = True
-                    raise Retry(e.error, e.retry_after if isinstance(e, Retry) else None) from e
+                    # its retry_after is dropped too, as for a failed edge upgrade above
+                    raise Retry(e.error) from e
                 raise
             except BaseException:
                 await ws.close()
