@@ -1690,6 +1690,17 @@ async def test_an_unclosed_marker_does_not_hold_back_its_sentence(fake: FakeAtme
         assert list(server.texts.values()) == ["[warm] This is the first sentence."]
 
 
+async def test_a_short_sentence_is_not_held_back_for_the_next(fake: FakeAtmee) -> None:
+    # Causeur cuts the speech itself: a short first sentence goes at once, not with the next
+    server, voice = await _text_voice(fake, hold=True)
+    voice._set_expressive(True)
+    async with voice.stream() as stream:
+        stream.push_text("Oh, France! ")
+        stream.push_text("Are you heading to Paris")
+        await _until(lambda: server.texts)
+        assert list(server.texts.values()) == ["Oh, France!"]
+
+
 async def test_discarded_markup_alone_finishes_without_a_speech_request(fake: FakeAtmee) -> None:
     server, voice = await _text_voice(fake)
     voice._set_expressive(True)

@@ -39,6 +39,7 @@ from livekit.agents import (
     NotGivenOr,
     SpeechSteeringOptions,
     get_job_context,
+    tokenize,
     tts,
     utils,
 )
@@ -195,7 +196,14 @@ class TTS(tts.StreamAdapter):
         """
         if not avatar_id:
             raise ValueError("avatar_id is required")
-        super().__init__(tts=_Synthesis(self._session))
+        super().__init__(
+            tts=_Synthesis(self._session),
+            # Expressive replies go by sentence, to keep markers whole. A short one goes at
+            # once: Causeur cuts the speech itself, so waiting for the next only adds delay.
+            sentence_tokenizer=tokenize.blingfire.SentenceTokenizer(
+                retain_format=True, xml_aware=True, min_sentence_len=1
+            ),
+        )
         self._avatar_id = avatar_id
         self._language = LanguageCode(language) if utils.is_given(language) else None
         self._conn_options = conn_options
