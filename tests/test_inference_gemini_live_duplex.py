@@ -189,6 +189,42 @@ async def test_create_names_the_google_model_and_is_not_stored() -> None:
     await session.aclose()
 
 
+async def test_usage_is_reported_as_deltas_of_each_interaction() -> None:
+    http = _FakeHTTPSession()
+    session = await _start(_model(http), http)
+    metrics: list[Any] = []
+    session.on("metrics_collected", metrics.append)
+
+    def _usage(seconds: int, tokens: int) -> None:
+        usage = {
+            "total_audio_seconds": seconds,
+            "total_input_tokens": tokens,
+            "input_tokens_by_modality": [{"modality": "text", "tokens": tokens}],
+            "total_output_tokens": 10,
+            "total_thought_tokens": 5,
+            "total_tokens": tokens + 15,
+        }
+        session._handle_event({"event_type": "interaction.status_update", "usage": usage})
+
+    _usage(15, 100)
+    # the same interaction acknowledged again keeps its totals
+    session._handle_event({"event_type": "interaction.connected", "interaction_id": "int_test"})
+    _usage(30, 100)
+    _usage(30, 100)  # nothing new, nothing reported
+    # a new interaction counts from zero, however it is acknowledged
+    session._handle_event({"event_type": "interaction.connected", "interaction_id": "int_2"})
+    _usage(15, 40)
+
+    assert [(m.session_duration, m.input_tokens, m.output_tokens) for m in metrics] == [
+        (15, 100, 15),
+        (15, 0, 0),
+        (15, 40, 15),
+    ]
+    assert metrics[0].input_token_details.text_tokens == 100
+    assert metrics[0].total_tokens == 115
+    await session.aclose()
+
+
 async def test_hosted_tools_are_refused() -> None:
     http = _FakeHTTPSession()
     session = _model(http).session()
