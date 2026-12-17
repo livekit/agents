@@ -64,6 +64,9 @@ class Ivy(Agent):
     async def on_enter(self) -> None:
         self.realtime_llm_session.on("openai_server_event_received", self._on_server_event)
 
+    async def on_exit(self) -> None:
+        self.realtime_llm_session.off("openai_server_event_received", self._on_server_event)
+
     def _on_server_event(self, event: dict) -> None:
         if event["type"] == "response.done":
             print(event["response"].get("poly_cited_topics"))
@@ -71,10 +74,12 @@ class Ivy(Agent):
 
 ### Limits
 
-Dialog-RSN-1 takes tools and `tool_choice` on the session only: per-reply `tools` and
-`tool_choice` in `generate_reply()` are dropped with a warning, and `generate_reply(instructions=...)`
-works. `tool_choice` takes `"auto"` only: `"none"`, which LiveKit asks for at the tool-call
-limit, hides the session's tools until the choice is back to `"auto"`, and other values are
-ignored. A tool takes `tool_speech` or a spoken argument, not both. Turn timing isn't tunable: only
+Dialog-RSN-1 takes tools and `tool_choice` on the session, not on a single reply.
+`AgentSession.generate_reply(tools=..., tool_choice=...)` still works: LiveKit sets them on the
+session for that reply and puts the session's own back afterwards. `tool_choice` takes `"auto"`
+only. `"none"`, which LiveKit also asks for at the tool-call limit, hides the tools until the
+choice changes, and `"required"` or a named tool is treated as `"auto"`, with a warning. Calling
+`generate_reply()` on the realtime session itself drops `tools` and `tool_choice` with a warning.
+A tool takes `tool_speech` or a spoken argument, not both. Turn timing isn't tunable: only
 `create_response` in `turn_detection` is read, and `interrupt_response=False` is rejected when the
 model is created.

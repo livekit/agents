@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from unittest.mock import patch
 
@@ -69,6 +70,7 @@ def _make_session(model: RealtimeModel) -> RealtimeSession:
     session._instructions = "You are Ivy."
     session._response_created_futures = {}
     session._tools = llm.ToolContext([])
+    session._update_fnc_ctx_lock = asyncio.Lock()
     session._sent: list[Any] = []  # type: ignore[misc]
     return session
 
@@ -253,3 +255,125 @@ async def test_tool_limit_follow_up_restores_tools() -> None:
     assert [t["name"] for t in tool_updates[-1]] == ["look_up_order"]
     reply = next(e for e in session._sent if not isinstance(e, dict))
     assert "tool_choice" not in reply.response.model_dump(exclude_none=True)
+
+
+# ---------------------------------------------------- voice and hidden tools, second pass
+
+
+def _tool(name: str) -> llm.FunctionTool:
+    async def tool(order_number: str) -> str:
+        """Look up an order.
+
+        Args:
+            order_number: The order number.
+        """
+        return "shipped"
+
+    return llm.function_tool(tool, name=name)
+
+
+def _tool_names(events: list[Any]) -> list[list[str]]:
+    return [
+        [t["name"] for t in e["session"]["tools"]]
+        for e in events
+        if isinstance(e, dict) and "tools" in e.get("session", {})
+    ]
+
+
+@pytest.fixture
+def real_session_sent(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Build sessions through the real base __init__, with no socket: every sent event lands here."""
+    sent: list[Any] = []
+
+    async def no_socket(self: Any) -> None:
+        return None
+
+    monkeypatch.setattr(_openai.RealtimeSession, "_main_task", no_socket)
+    monkeypatch.setattr(
+        _openai.RealtimeSession, "send_event", lambda self, event: sent.append(event)
+    )
+    return sent
+
+
+def _session_updates(sent: list[Any]) -> list[dict[str, Any]]:
+    return [
+        e["session"]
+        for e in sent
+        if isinstance(e, dict) and e.get("type") == "session.update" and "tools" not in e["session"]
+    ]
+
+
+async def test_first_update_from_the_real_init_carries_poly_fields(
+    real_session_sent: list[Any],
+) -> None:
+    session = RealtimeModel(api_key=KEY, first_message="Hello, this is Ivy.").session()
+    (first,) = _session_updates(real_session_sent)
+    assert first["poly_first_assistant_message"] == "Hello, this is Ivy."
+    assert "voice" not in first["audio"]["output"]
+    assert (
+        session._create_session_update_event()["session"].get("poly_first_assistant_message")
+        is None
+    )
+
+
+@pytest.mark.usefixtures("capture_send")
+def test_voice_set_on_the_session_is_kept_for_reconnects() -> None:
+    session = _make_session(RealtimeModel(api_key=KEY))
+    session.update_options(voice="cartesia-voice-id")
+    # A reconnect sends the full session update again.
+    body = session._create_session_update_event()["session"]
+    assert body["audio"]["output"]["voice"] == "cartesia-voice-id"
+
+
+async def test_voice_set_on_the_model_reaches_new_sessions(real_session_sent: list[Any]) -> None:
+    model = RealtimeModel(api_key=KEY)
+    model.update_options(voice="cartesia-voice-id")
+    model.session()
+    (first,) = _session_updates(real_session_sent)
+    assert first["audio"]["output"]["voice"] == "cartesia-voice-id"
+
+
+@pytest.mark.usefixtures("capture_send")
+async def test_per_reply_tools_stay_hidden_with_tool_choice_none() -> None:
+    """AgentActivity's sequence for generate_reply(tools=[...], tool_choice="none") with
+    per_response_tool_choice off: update_options("none"), update_tools(reply tools), the reply,
+    then update_options(None) and update_tools(the session's tools) to restore."""
+    session = _make_session(RealtimeModel(api_key=KEY))
+    session._tools = llm.ToolContext([_tool("look_up_order")])
+
+    session.update_options(tool_choice="none")
+    await session.update_tools([_tool("look_up_order"), _tool("cancel_order")])
+    assert [t.id for t in session.tools.flatten()] == ["look_up_order", "cancel_order"]
+    session.update_options(tool_choice=None)
+    await session.update_tools([_tool("look_up_order")])
+
+    assert _tool_names(session._sent) == [
+        [],
+        [],
+        ["look_up_order", "cancel_order"],
+        ["look_up_order"],
+    ]
+
+
+@pytest.mark.usefixtures("capture_send")
+def test_any_other_tool_choice_brings_hidden_tools_back() -> None:
+    session = _make_session(RealtimeModel(api_key=KEY))
+    session._tools = llm.ToolContext([_tool("look_up_order")])
+
+    session.update_options(tool_choice="none")
+    session.update_options(tool_choice="required")
+
+    assert _tool_names(session._sent) == [[], ["look_up_order"]]
+    assert all("tool_choice" not in e["session"] for e in session._sent if isinstance(e, dict))
+
+
+async def test_tools_are_hidden_again_after_a_reconnect(real_session_sent: list[Any]) -> None:
+    session = RealtimeModel(api_key=KEY).session()
+    session._tools = llm.ToolContext([_tool("look_up_order")])
+
+    session.emit("session_reconnected", llm.RealtimeSessionReconnectedEvent())
+    assert _tool_names(real_session_sent) == []  # tools showing: the replay already sent them
+
+    session.update_options(tool_choice="none")
+    session.emit("session_reconnected", llm.RealtimeSessionReconnectedEvent())
+    assert _tool_names(real_session_sent) == [[], []]

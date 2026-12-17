@@ -20,9 +20,12 @@ is a thin layer over ``livekit.plugins.openai.realtime`` that knows the PolyAI-s
 * the endpoint, the ``POLY_API_KEY`` key and the ``dialog-rsn-1`` model;
 * PolyAI's session extensions (``poly_knowledge``, ``poly_response_language``,
   ``poly_first_assistant_message``) and tool extensions (``poly_speech``, ``poly_spoken``);
-* the ``poly_cited_topics`` and ``poly_out_of_domain`` fields on ``response.done``;
-* the options Dialog-RSN-1 rejects (a ``tool_choice`` other than ``"auto"``, per-reply tools,
-  ``interrupt_response=False``), refused here before the server drops the whole session update.
+* the options Dialog-RSN-1 rejects (a ``tool_choice`` other than ``"auto"``, tools on a single
+  ``response.create``, ``interrupt_response=False``), handled here before the server drops the
+  whole session update.
+
+``response.done`` can carry ``poly_cited_topics`` and ``poly_out_of_domain``; they reach the
+session's ``openai_server_event_received`` event unchanged.
 
 Reference: https://docs.poly.ai/dialog-rsn-1/reference
 """
@@ -36,6 +39,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import aiohttp
+from openai.types.realtime import RealtimeClientEvent
 
 from livekit.agents import llm
 from livekit.agents.types import (
@@ -188,7 +192,6 @@ class RealtimeModel(_openai.RealtimeModel):
         self._capabilities.per_response_tool_choice = False
         self._provider_label = "PolyAI Dialog-RSN-1"
 
-        self._poly_voice = voice
         self._poly_session: dict[str, Any] = {}
         if knowledge is not None:
             self._poly_session["poly_knowledge"] = [
@@ -222,11 +225,18 @@ class RealtimeSession(_openai.RealtimeSession):
     # Set by the base class's __init__, which also sends the first session.update.
     _realtime_model: RealtimeModel
 
+    def __init__(
+        self, realtime_model: RealtimeModel, *, turn_detection_disabled: bool = False
+    ) -> None:
+        super().__init__(realtime_model, turn_detection_disabled=turn_detection_disabled)
+        self.on("session_reconnected", self._polyai_on_reconnected)
+
     def _create_session_update_event(self) -> dict[str, Any]:
         event = _as_dict(super()._create_session_update_event())
         session = event.setdefault("session", {})
-        if self._realtime_model._poly_voice is None:
-            # Leave the voice unset so the deployment's default voice speaks.
+        if self._opts.voice == _openai.DEFAULT_VOICE:
+            # No voice was given, at creation or through update_options, so the base filled in
+            # OpenAI's default. Leave it unset so the deployment's default voice speaks.
             output = session.get("audio", {}).get("output")
             if isinstance(output, dict):
                 output.pop("voice", None)
@@ -260,16 +270,36 @@ class RealtimeSession(_openai.RealtimeSession):
             super().update_options(**kwargs)
 
     def _polyai_apply_tool_choice(self, tool_choice: llm.ToolChoice | None) -> None:
-        if tool_choice is None or tool_choice == "auto":
-            if self._polyai_tools_hidden:
-                self._polyai_tools_hidden = False
-                self.send_event(self._create_tools_update_event(self._tools.flatten()))
-        elif tool_choice == "none":
+        if tool_choice == "none":
             if not self._polyai_tools_hidden:
                 self._polyai_tools_hidden = True
                 self.send_event(self._create_tools_update_event([]))
-        else:
-            logger.warning("Dialog-RSN-1 takes tool_choice 'auto' only; ignoring %r", tool_choice)
+            return
+        if tool_choice is not None and tool_choice != "auto":
+            logger.warning(
+                "Dialog-RSN-1 takes tool_choice 'auto' only; using 'auto'",
+                extra={"tool_choice": tool_choice},
+            )
+        if self._polyai_tools_hidden:
+            self._polyai_tools_hidden = False
+            self.send_event(self._create_tools_update_event(self._tools.flatten()))
+
+    def send_event(self, event: RealtimeClientEvent | dict[str, Any]) -> None:
+        if self._polyai_tools_hidden and isinstance(event, dict):
+            session = event.get("session")
+            if event.get("type") == "session.update" and isinstance(session, dict):
+                if session.get("tools"):
+                    # A tools update while the tools are hidden, such as the per-reply tools
+                    # AgentActivity sets for a reply with tool_choice "none". The base keeps the
+                    # list from the event it built; the server sees none until the choice is
+                    # back to "auto".
+                    event = {**event, "session": {**session, "tools": []}}
+        super().send_event(event)
+
+    def _polyai_on_reconnected(self, _: llm.RealtimeSessionReconnectedEvent) -> None:
+        if self._polyai_tools_hidden:
+            # The reconnect replayed the full tool list straight to the socket, past send_event.
+            self.send_event(self._create_tools_update_event([]))
 
     def _create_tools_update_event(self, tools: list[llm.Tool]) -> dict[str, Any]:
         event = super()._create_tools_update_event(tools)
@@ -298,8 +328,9 @@ class RealtimeSession(_openai.RealtimeSession):
         tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN,
         tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN,
     ) -> asyncio.Future[llm.GenerationCreatedEvent]:
-        # A reply may override only its instructions; per-reply tools and tool_choice are
-        # rejected, so they're dropped here.
+        # A response.create may carry only instructions; tools and tool_choice on it are
+        # rejected, so they're dropped here. AgentActivity doesn't pass them (the model reports
+        # per_response_tool_choice=False): it sets them on the session around the reply.
         if is_given(tool_choice) or is_given(tools):
             logger.warning(
                 "Dialog-RSN-1 doesn't take tools or tool_choice per reply; using the session's"
