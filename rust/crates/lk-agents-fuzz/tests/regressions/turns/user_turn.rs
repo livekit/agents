@@ -131,6 +131,43 @@ fn a_cancelled_turn_commits_nothing() {
     assert_eq!(ended_events(&run), [false]);
 }
 
+// Catches: a case left mid-press holding tools that wait for idle until the session closes.
+#[test]
+fn cleanup_cancels_an_unfinished_turn_without_committing_its_words() {
+    simulate(async {
+        let mut run = Run::start(&push_to_talk(), 0, Default::default()).await;
+        let mut inputs = vec![Input::StartUserTurn {}, mic(30)];
+        inputs.extend(said(0, 0, "unfinished"));
+        inputs.extend([wait(100), Input::StartUserTurn {}]); // the second press is refused
+        for input in inputs {
+            run.apply(&input).await;
+        }
+        for input in run.releases() {
+            run.apply(&input).await;
+        }
+        run.apply(&wait(500)).await;
+        assert_eq!(ended_events(&run), [false]);
+        assert!(user_items(&run).is_empty());
+        assert!(run.record.live().of(Kind::Chat).is_empty());
+        assert!(!run.releases().contains(&Input::CancelUserTurn {}));
+    })
+}
+
+#[test]
+fn cleanup_leaves_a_released_turn_and_independent_claims_alone() {
+    for tail in [
+        vec![Input::EndUserTurn { reply: true }],
+        vec![Input::EndUserTurn { reply: false }, wait(100)],
+        vec![Input::CancelUserTurn {}, Input::ClaimUserTurn {}, wait(100)],
+        vec![Input::Close { drain: true }],
+    ] {
+        let mut inputs = vec![Input::StartUserTurn {}, mic(30)];
+        inputs.extend(tail);
+        let run = played(&push_to_talk(), inputs);
+        assert!(!run.releases().contains(&Input::CancelUserTurn {}));
+    }
+}
+
 // Catches: an empty tap replying to an empty user message.
 #[test]
 fn an_empty_tap_adds_nothing_and_replies_nothing() {
@@ -195,6 +232,7 @@ fn the_turn_limit_ends_an_open_turn_as_a_release() {
     inputs.extend([mic(30), Input::SttEnd { utterance: Ref::new(0) }, wait(500)]);
     let run = played(&setup, inputs);
     assert_eq!(user_items(&run), ["one two three four five"]);
+    assert!(!run.releases().contains(&Input::CancelUserTurn {}));
     assert_eq!(ended_events(&run), [true]);
 }
 
@@ -217,6 +255,7 @@ fn turning_push_to_talk_off_ends_the_open_turn() {
     ]);
     let run = played(&push_to_talk(), inputs);
     assert_eq!(user_items(&run), ["hello"]);
+    assert!(!run.releases().contains(&Input::CancelUserTurn {}));
 }
 
 // Every rule holds over a press, a cancel and a press under push-to-talk, closed.
