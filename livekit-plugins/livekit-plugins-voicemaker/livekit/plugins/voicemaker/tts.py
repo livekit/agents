@@ -132,7 +132,7 @@ class TTS(tts.TTS):
         audio is returned only after the whole sentence is synthesized.
 
         Args:
-            voice_id: Voicemaker voice id, e.g. ``ai3-Jony`` or ``proplus-Sarah``.
+            voice_id: Voicemaker voice id, e.g. ``ai3-Jony`` or ``proplus-Richard``.
                 See ``list_voices()`` or https://developer.voicemaker.in/apidocs.
             language: Language code of the voice, e.g. ``en-US``. Use
                 ``multi-lang`` for Pro multilingual voices.

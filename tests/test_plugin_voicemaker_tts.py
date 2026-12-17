@@ -143,7 +143,7 @@ async def test_synthesize_streams_audio() -> None:
 
 async def test_options_are_sent() -> None:
     fake = FakeVoicemaker()
-    async with serve(fake, voice_id="proplus-Sarah", language="multi-lang") as tts:
+    async with serve(fake, voice_id="proplus-Richard", language="multi-lang") as tts:
         tts.update_options(pro_engine="turbo", stability=60, speed=10)
         assert tts.model == "turbo"
         assert tts.provider == "Voicemaker"
@@ -151,7 +151,7 @@ async def test_options_are_sent() -> None:
             pass
 
     body = fake.received[0]
-    assert body["VoiceId"] == "proplus-Sarah"
+    assert body["VoiceId"] == "proplus-Richard"
     assert body["LanguageCode"] == "multi-lang"
     assert body["ProEngine"] == "turbo"
     assert body["Stability"] == 60
@@ -160,7 +160,7 @@ async def test_options_are_sent() -> None:
 
 async def test_cleared_options_are_not_sent() -> None:
     fake = FakeVoicemaker()
-    async with serve(fake, voice_id="proplus-Sarah", pro_engine="turbo", stability=60) as tts:
+    async with serve(fake, voice_id="proplus-Richard", pro_engine="turbo", stability=60) as tts:
         tts.update_options(voice_id="ai3-Jony", pro_engine=None, stability=None)
         assert tts.model == "neural"
         async for _ in tts.synthesize("Hi.", conn_options=NO_RETRY):
