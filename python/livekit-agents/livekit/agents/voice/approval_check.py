@@ -11,6 +11,7 @@ earlier tool results, and holds a change the policy does not allow.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ from .._generated.tool_report import ToolOutcomeToolError, ToolReport
 from ..llm import ChatContext, ChatMessage, FunctionCall, FunctionCallOutput
 from ..llm.tool_context import (
     APPROVAL_POLICY_INSTRUCTIONS,
+    APPROVAL_PROCEDURE_INSTRUCTIONS,
     ApprovalCheck,
     FunctionTool,
     RawFunctionTool,
@@ -67,13 +69,18 @@ async def checked_approval(
     )
     if check is None or invocation.approval != "granted":
         return None
+    with_policy = check.policy is not None or check.policy_context is not None
     exchange = _exchange(
         invocation.history,
         call.extra.get(_APPROVAL_SOURCE_KEY),
         check.turns,
-        check.tool_results_chars if check.policy is not None else 0,
+        check.tool_results_chars if with_policy else 0,
     )
-    verdict = None if exchange is None else await _verdict(check, exchange, call.name, arguments)
+    verdict = None
+    if exchange is not None:
+        context = await _policy_context(check, call.name, arguments)
+        if context is not None:
+            verdict = await _verdict(check, exchange, call.name, arguments, context)
     if verdict is None:
         outcome = "failed"
         message = (
@@ -177,10 +184,39 @@ def _tool_results(history: list[ChatItem], budget: int) -> list[tuple[str, str]]
     return results
 
 
-def _prompt(exchange: _Exchange, name: str, arguments: object, policy: str | None = None) -> str:
+async def _policy_context(check: ApprovalCheck, name: str, arguments: object) -> str | None:
+    """The check's ``policy_context`` text: ``""`` without one, ``None`` when it failed."""
+    if check.policy_context is None:
+        return ""
+    try:
+        text = check.policy_context(name, arguments)
+        if inspect.isawaitable(text):
+            text = await text
+    except Exception as e:  # a context that fails never lets the call through
+        logger.warning(
+            "approval policy context failed",
+            extra={"function": name, "error": f"{type(e).__name__}: {e}"},
+        )
+        return None
+    return str(text)
+
+
+def _prompt(
+    exchange: _Exchange,
+    name: str,
+    arguments: object,
+    policy: str | None = None,
+    context: str = "",
+    with_policy: bool | None = None,
+) -> str:
     lines = []
+    if with_policy is None:
+        with_policy = policy is not None
     if policy is not None:
         lines += ["The policy:", policy, ""]
+    if context:
+        lines += ["The procedure in progress:", context, ""]
+    if with_policy:
         lines.append("The records looked up, most recent first:")
         lines += [f"{tool or 'tool'}: {text}" for tool, text in exchange.tool_results] or ["(none)"]
         lines.append("")
@@ -202,18 +238,22 @@ def _prompt(exchange: _Exchange, name: str, arguments: object, policy: str | Non
 
 
 async def _verdict(
-    check: ApprovalCheck, exchange: _Exchange, name: str, arguments: object
+    check: ApprovalCheck, exchange: _Exchange, name: str, arguments: object, context: str = ""
 ) -> _Verdict | None:
     """The checking model's verdict; ``None`` on an error, a timeout or an unreadable answer.
     A reply with no words is not agreement, without a model call."""
     if not exchange.reply.strip():
         return _Verdict(agreed=False, values_match=True, mismatch="")
     chat = ChatContext()
+    with_policy = check.policy is not None or check.policy_context is not None
     instructions = check.instructions
-    if check.policy is not None:
+    if with_policy:
         instructions = f"{instructions} {APPROVAL_POLICY_INSTRUCTIONS}"
+    if check.policy_context is not None:
+        instructions = f"{instructions} {APPROVAL_PROCEDURE_INSTRUCTIONS}"
     chat.add_message(role="system", content=instructions)
-    chat.add_message(role="user", content=_prompt(exchange, name, arguments, check.policy))
+    prompt = _prompt(exchange, name, arguments, check.policy, context, with_policy)
+    chat.add_message(role="user", content=prompt)
     options = APIConnectOptions(max_retry=0, read_timeout=check.timeout)
 
     async def complete() -> str:
@@ -231,7 +271,7 @@ async def _verdict(
             "approval check failed", extra={"function": name, "error": f"{type(e).__name__}: {e}"}
         )
         return None
-    verdict = _parsed(text, check.policy is not None)
+    verdict = _parsed(text, with_policy)
     if verdict is None:
         logger.warning(
             "approval check answer is not the JSON asked for",

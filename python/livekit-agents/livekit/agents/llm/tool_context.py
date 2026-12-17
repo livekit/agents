@@ -162,6 +162,13 @@ APPROVAL_POLICY_INSTRUCTIONS = (
 )
 """Added to the checking model's instructions when ``ApprovalCheck.policy`` is set."""
 
+APPROVAL_PROCEDURE_INSTRUCTIONS = (
+    "You also get the procedure in progress, as tracked in this conversation: the steps done, the "
+    "steps that remain in order, and the conditions the policy names for a transfer. A step listed "
+    "as remaining has not been done. Judge policy_ok with it."
+)
+"""Added to the checking model's instructions when ``ApprovalCheck.policy_context`` is set."""
+
 
 @dataclass(frozen=True)
 class ApprovalCheck:
@@ -177,7 +184,9 @@ class ApprovalCheck:
 
     With ``policy`` set, the model also reads the policy and the results of the run's earlier
     tool calls, and the body runs only when it also finds that the policy allows the change; a
-    change the policy does not allow does not run, and the model is told the rule.
+    change the policy does not allow does not run, and the model is told the rule. With
+    ``policy_context`` set, the model also reads the text it returns for the call, with the policy
+    fields asked for in the same way.
     """
 
     llm: LLM
@@ -196,6 +205,11 @@ class ApprovalCheck:
     tool_results_chars: int = 6000
     """With ``policy``, how many characters of earlier tool results the check reads, most
     recent first."""
+    policy_context: Callable[[str, object], str | Awaitable[str]] | None = None
+    """Called with the tool's name and its validated arguments when a granted call is checked;
+    its text, such as a tracker's remaining steps and transfer conditions
+    (``PlanTracker.approval_context``), is read beside the policy, and the policy fields are
+    asked for as with ``policy``. A call whose context cannot be built is held."""
 
     def __post_init__(self) -> None:
         if not self.timeout > 0:
