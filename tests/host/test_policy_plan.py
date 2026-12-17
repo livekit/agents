@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from livekit.agents import Agent, DelegationOptions, RunContext, function_tool
+from livekit.agents.beta import policy_plan
 from livekit.agents.beta.policy_plan import (
     PersonStepDone,
     PlanProgress,
@@ -806,3 +807,108 @@ async def test_an_advisory_plan_is_never_forced(open_store: OpenStore) -> None:
     await planner(ledger, model).run("slow")
 
     assert model.choices == [NOT_GIVEN, NOT_GIVEN]
+
+
+# --- one current procedure, conditions and prerequisites ------------------------------------
+
+TWO = {
+    "situation": "Slow connection",
+    "steps": [
+        {"name": "look up line", "tool": "get_line", "by": "agent"},
+        {
+            "name": "add data",
+            "tool": "add_data",
+            "by": "agent",
+            "if": {"tool": "get_line", "field": "data_used_gb", "at_least": ["data_limit_gb"]},
+        },
+        {"name": "restart router", "tool": "", "by": "person", "after": ["look up line"]},
+    ],
+}
+
+
+def test_work_on_one_procedure_does_not_mark_another() -> None:
+    first = PlanWritten(
+        policy_plan._procedure_from_json(
+            {
+                "situation": "Messages",
+                "steps": [{"name": "check line", "agent_tools": ["get_line"]}],
+            }
+        )
+    )
+    second = PlanWritten(
+        policy_plan._procedure_from_json(
+            {"situation": "Service", "steps": [{"name": "check line", "agent_tools": ["get_line"]}]}
+        )
+    )
+    tracker = PlanTracker(None, [first, second, ToolSucceeded("get_line")])
+
+    assert [s.name for s in tracker.done("Service")] == ["check line"]
+    assert [s.name for s in tracker.remaining("Messages")] == ["check line"]
+    # naming a situation that has no procedure leaves the current one current
+    tracker.apply(SituationChosen("Something unplanned"))
+    tracker.apply(SituationChosen("Messages"))
+    tracker.apply(ToolSucceeded("get_line"))
+    assert tracker.remaining("Messages") == []
+
+
+async def test_a_conditional_step_applies_by_the_latest_result(open_store: OpenStore) -> None:
+    ledger = TaskLedger(await open_store("back"), plans=True)
+    await ledger.plan_tool(["get_line", "add_data"])(TWO)
+    assert ledger.plan_progress is not None
+    tracker = ledger.plan_progress.tracker
+    [_, add, restart] = tracker.remaining("Slow connection")
+    assert (
+        tracker.applies(add) is None
+        and "only if get_line shows data_used_gb at least data_limit_gb" in tracker.render()
+    )
+    assert "after look up line" in tracker.render()
+
+    await ledger.plan_progress.tool_result(
+        "get_line", ok=True, result='{"data_used_gb": 2, "data_limit_gb": 10}'
+    )
+    assert [s.name for s in ledger.plan_progress.tracker.remaining("Slow connection")] == [
+        "restart router"
+    ]
+
+    await ledger.plan_progress.tool_result(
+        "get_line", ok=True, result='{"data_used_gb": 12, "data_limit_gb": 10}'
+    )
+    # the result is kept in the thread, so a fresh read sees the same
+    reloaded = await ledger.plan_progress.load()
+    assert [s.name for s in reloaded.remaining("Slow connection")] == ["add data", "restart router"]
+
+
+async def test_a_condition_on_an_unknown_tool_is_refused(open_store: OpenStore) -> None:
+    ledger = TaskLedger(await open_store("back"), plans=True)
+    bad = {
+        "situation": "x",
+        "steps": [
+            {
+                "name": "a",
+                "tool": "get_line",
+                "by": "agent",
+                "if": {"tool": "get_meter", "field": "f", "equals": "1"},
+            }
+        ],
+    }
+    with pytest.raises(ToolError, match="get_meter is not one of your tools"):
+        await ledger.plan_tool(["get_line"])(bad)
+
+
+def test_conditions_and_prerequisites_ride_in_the_map_format() -> None:
+    data = sample_map()
+    data["procedures"][0]["steps"][2]["if"] = {
+        "tool": "get_line",
+        "field": "status",
+        "equals": "Degraded",
+    }
+    data["procedures"][0]["steps"][1]["after"] = ["look up line"]
+
+    plan = PolicyPlan.from_map_json(data, policy=POLICY)
+
+    slow = plan.procedure("Slow connection")
+    assert slow is not None
+    assert slow.steps[2].when is not None and slow.steps[2].when.equals == "Degraded"
+    assert slow.steps[1].after == ("look up line",)
+    again = PolicyPlan.from_map_json(plan.to_map_json(), policy=POLICY)
+    assert again.procedure("Slow connection") == slow

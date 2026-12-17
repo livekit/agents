@@ -1075,9 +1075,9 @@ class TrackedTurn:
             await self._ledger._note(self.task_id, ToolRan(name, write=name in self._write_tools))
         progress = self._ledger.plan_progress
         if progress is not None and self._plan_steps:
-            for name in _succeeded_tools(output):
+            for name, result in _succeeded_tools(output):
                 try:
-                    await progress.record(ToolSucceeded(name))
+                    await progress.record(ToolSucceeded(name, result))
                 except Exception:
                     logger.exception("plan progress write failed", extra={"taskId": self.task_id})
         event = _outcome_event(output)
@@ -1128,8 +1128,8 @@ def _run_tools(output: object) -> list[str]:
     return names
 
 
-def _succeeded_tools(output: object) -> list[str]:
-    """The names of the run's calls that ran and whose output is not an error, in order."""
+def _succeeded_tools(output: object) -> list[tuple[str, str]]:
+    """The run's calls that ran and whose output is not an error, in order: name and output."""
     new_messages = getattr(output, "new_messages", None)
     if not callable(new_messages):
         return []
@@ -1146,18 +1146,18 @@ def _succeeded_tools(output: object) -> list[str]:
         and getattr(item, "is_error", False)
     }
     answered = {
-        getattr(item, "call_id", None)
+        getattr(item, "call_id", None): str(getattr(item, "output", "") or "")
         for item in items
         if getattr(item, "type", None) == "function_call_output"
     }
-    names = []
+    names: list[tuple[str, str]] = []
     for item in items:
         if getattr(item, "type", None) != "function_call" or _held_for_approval(item):
             continue
         call_id = getattr(item, "call_id", None)
         name = getattr(item, "name", None)
         if isinstance(name, str) and call_id in answered and call_id not in failed:
-            names.append(name)
+            names.append((name, answered[call_id]))
     return names
 
 
