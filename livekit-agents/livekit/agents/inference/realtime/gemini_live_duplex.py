@@ -63,9 +63,9 @@ class GeminiLiveDuplexModel(_GeminiLiveDuplexModel):
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
         """
-        Instructions, voice and tools are fixed once the session starts: the API has no
-        mid-session update, no context seeding, and no text input, so the model greets the caller
-        only if its instructions tell it to.
+        Instructions and voice are fixed once the session starts; function tools can change. The
+        API has no context seeding and no text input, so the model greets the caller only if its
+        instructions tell it to.
 
         Args:
             model: Provider-prefixed model, for example ``google/gemini-live-duplex-1``.
