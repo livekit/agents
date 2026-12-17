@@ -6,7 +6,7 @@ from typing import Any
 import httpx
 import pytest
 from google import genai
-from google.auth.credentials import AnonymousCredentials
+from google.auth.credentials import Credentials
 from google.genai import types
 
 from livekit.agents import APIError, APIStatusError
@@ -252,15 +252,39 @@ def test_a_missing_api_key_fails_at_construction(monkeypatch: pytest.MonkeyPatch
         DecisionModel()
 
 
-def test_a_vertex_ai_client_fails_at_construction() -> None:
+class _StaticToken(Credentials):  # type: ignore[misc]
+    def __init__(self) -> None:
+        super().__init__()
+        self.token = "test-token"
+
+    def refresh(self, request: Any) -> None:
+        pass
+
+
+async def test_a_vertex_ai_client_sends_to_its_project_and_location() -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(200, json=response_body())
+
     vertex = genai.Client(
         vertexai=True,
         project="example-project",
         location="us-central1",
-        credentials=AnonymousCredentials(),  # type: ignore[arg-type]
+        credentials=_StaticToken(),
+        http_options=types.HttpOptions(
+            httpx_async_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
     )
-    with pytest.raises(TypeError, match="Gemini Developer API client"):
-        DecisionModel(client=vertex)
+    context = ChatContext.empty()
+    context.add_message(role="user", content="Please book a table.")
+
+    response = await DecisionModel(client=vertex).evaluate(input=context, decisions=QUESTIONS)
+
+    assert paths == ["/v1beta1/projects/example-project/locations/us-central1/decisions"]
+    assert set(response.results) == set(QUESTIONS)
 
 
 @pytest.mark.parametrize("variable", ["GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE"])

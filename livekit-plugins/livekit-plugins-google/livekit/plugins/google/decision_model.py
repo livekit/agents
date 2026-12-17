@@ -50,9 +50,8 @@ class DecisionModel(llm.DecisionModel):
     Args:
         model: Gemini decision model identifier.
         api_key: Gemini API key. Defaults to GOOGLE_API_KEY.
-        client: Optional caller-owned Gemini Developer API client, used instead of
-            ``api_key``. Pass one to configure HTTP options. Gemini Decisions isn't
-            available through Vertex AI, so a Vertex AI client raises ``TypeError``.
+        client: Optional caller-owned client, used instead of ``api_key``. Pass one to
+            configure HTTP options or to use Vertex AI.
     """
 
     def __init__(
@@ -67,8 +66,6 @@ class DecisionModel(llm.DecisionModel):
         )
         self._model = model
         self._owns_client = client is None
-        if client is not None and client.vertexai:
-            raise TypeError("Gemini Decisions requires a Gemini Developer API client")
         if client is None:
             gemini_api_key = api_key if is_given(api_key) else os.environ.get("GOOGLE_API_KEY")
             if not gemini_api_key:
@@ -107,8 +104,9 @@ class DecisionModel(llm.DecisionModel):
                 model=self._model,
                 input=input,
                 questions={name: _encode_question(d) for name, d in decisions.items()},
-                # The SDK defaults to v1, which has no decisions endpoint (a bare 404).
-                api_version="v1beta",
+                # The Gemini Developer API defaults to v1, which has no decisions endpoint.
+                # Vertex AI keeps its default, which carries the project and location.
+                api_version=None if self._client.vertexai else "v1beta",
                 extra_headers=extra_headers,
                 timeout=conn_options.timeout,
             )
