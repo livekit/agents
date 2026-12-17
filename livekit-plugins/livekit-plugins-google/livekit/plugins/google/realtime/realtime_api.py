@@ -491,6 +491,8 @@ class _ResponseGeneration:
     """Whether interrupt() stopped this generation's playout"""
     _consumed: bool = False
     """Whether core started reading the generation's output, so an interrupt() may be for it"""
+    _tail_open: bool = False
+    """Whether generation_complete ended this tool call's generation before its turn ended"""
 
     def messages(self) -> list[tuple[str, str]]:
         """The turn's messages so far, as (message_id, text)."""
@@ -2866,6 +2868,7 @@ class RealtimeSession(llm.RealtimeSession):
             # opens another, in this turn for a blocking call or in the next one
             if self._avatar_decoder and not drained and not server_content.turn_complete:
                 self._avatar_ended_tool_gen = current_gen
+            current_gen._tail_open = not server_content.turn_complete
             self._mark_current_generation_done(drained=drained)
         # gemini delays turn_complete until it thinks client-side playback finished, so end
         # the output streams on generation_complete instead
@@ -2886,6 +2889,7 @@ class RealtimeSession(llm.RealtimeSession):
             self._handle_input_speech_started()
 
         if server_content.turn_complete:
+            current_gen._tail_open = False
             self._mark_current_generation_done(drained=drained)
 
         self._end_avatar_turn(server_content, drained=drained)
@@ -3208,18 +3212,21 @@ class RealtimeSession(llm.RealtimeSession):
         if resp.tool_call:
             return True
 
+        gen = self._current_generation
         if (sc := resp.server_content) and (
             sc.model_turn
             or (
-                sc.output_transcription and sc.output_transcription and sc.output_transcription.text
+                sc.output_transcription
+                and sc.output_transcription.text
+                and not (gen and gen._tail_open)
             )
             or (sc.input_transcription and sc.input_transcription and sc.input_transcription.text)
             # or (sc.generation_complete is not None)
             # or (sc.turn_complete is not None)
         ):
-            # a tool call's generation can be done before its turn ends, and the empty
-            # transcriptions or markers that follow must not open a generation that would
-            # interrupt the tool execution
+            # a tool call's generation can be done before its turn ends, and the markers, empty
+            # transcriptions and transcript tail without speech that follow must not open a
+            # generation that would interrupt the tool execution
             return True
 
         return False

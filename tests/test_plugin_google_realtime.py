@@ -1669,6 +1669,32 @@ async def test_speech_after_a_tool_call_stays_in_its_generation(
         assert call.type == "function_call" and call.call_id == "call-1"
 
 
+async def test_a_transcript_tail_after_a_tool_generation_ends_opens_no_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """generation_complete ends a tool call's generation, and the sentence's transcript can
+    lag behind it until turn_complete."""
+    async with _receiving(monkeypatch, types.Behavior.NON_BLOCKING) as (session, send):
+        await send(
+            _speech(text="Let me"),
+            types.LiveServerMessage(tool_call=_lookup_call()),
+            types.LiveServerMessage(
+                server_content=types.LiveServerContent(generation_complete=True)
+            ),
+        )
+        events = _record(session, "input_speech_started", "generation_created")
+        await send(
+            types.LiveServerMessage(
+                server_content=types.LiveServerContent(
+                    output_transcription=types.Transcription(text=" check.")
+                )
+            ),
+            types.LiveServerMessage(server_content=types.LiveServerContent(turn_complete=True)),
+        )
+
+        assert events == []
+
+
 async def test_a_call_synced_while_its_generation_is_open_is_kept_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
