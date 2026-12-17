@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "livekit-plugins-meta"
 dynamic = ["version"]
-description = "Meta Muse Voice Transcribe plugin for LiveKit Agents"
+description = "Meta Muse Voice Transcribe and Muse Realtime Voice plugin for LiveKit Agents"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10.0"
@@ -19,6 +19,7 @@ keywords = [
     "muse",
     "speech-to-text",
     "stt",
+    "speech-to-speech",
 ]
 classifiers = [
     "Intended Audience :: Developers",
