@@ -188,6 +188,8 @@ class TTS(tts.StreamAdapter):
             api_key: Atmee API key (``sk_atmee_...``). Defaults to ``ATMEE_API_KEY``.
             api_url: Atmee API base URL. Defaults to ``ATMEE_API_URL`` or the Atmee cloud.
             language: BCP 47 language code of the conversation, such as ``en`` or ``fr-FR``.
+                A hint: the voice also infers the language from the text, so a reply in
+                another language is still voiced in it.
             http_session: aiohttp session to reuse. Defaults to the job's session.
             conn_options: Connection timeout and retry policy for API calls.
 

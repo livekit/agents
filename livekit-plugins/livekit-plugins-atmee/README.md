@@ -124,7 +124,7 @@ await session.start(agent=Agent(instructions="You are a helpful assistant."), ro
 | `avatar_id` | required | The Atmee v2 avatar whose voice to use. |
 | `api_key` | `ATMEE_API_KEY` | Your Atmee API key. |
 | `api_url` | `ATMEE_API_URL` or `https://api.atmanity.us` | Atmee API base URL. |
-| `language` | not set | BCP 47 language code of the conversation, such as `en` or `fr-FR`. |
+| `language` | not set | BCP 47 language code of the conversation, such as `en` or `fr-FR`. A hint: the voice also infers the language from the text. |
 
 In expressive mode, LiveKit groups text into sentences to keep expression markers intact.
 Atmee sends those sentences as parts of one reply. With `use_tts_aligned_transcript=True`,
