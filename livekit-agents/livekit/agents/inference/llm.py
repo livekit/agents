@@ -36,6 +36,7 @@ from ..types import (
     NotGivenOr,
 )
 from ..utils import is_given, resolve_env_int
+from ..utils.backoff import retry_after_from_exception
 from ._realtime_models import (
     is_duplex_model,
     is_google_duplex_model,
@@ -783,6 +784,7 @@ class LLMStream(llm.LLMStream):
                 request_id=e.request_id,
                 body=e.body,
                 retryable=retryable,
+                retry_after=retry_after_from_exception(e),
             ) from None
         except Exception as e:
             raise APIConnectionError(retryable=retryable) from e

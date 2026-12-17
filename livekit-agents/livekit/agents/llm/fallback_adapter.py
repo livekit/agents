@@ -14,6 +14,7 @@ from .._exceptions import APIConnectionError, APIError
 from ..log import logger
 from ..telemetry import gen_ai as gen_ai_telemetry, trace_types
 from ..types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, APIConnectOptions, NotGivenOr
+from ..utils.backoff import RecoveryBackoff, RecoveryTracker, retry_after_from_exception
 from .chat_context import ChatContext, MetricsMetadata
 from .llm import LLM, ChatChunk, LLMStream
 from .tool_context import Tool, ToolChoice
@@ -59,6 +60,7 @@ class FallbackAdapter(
         retry_interval: float = 0.5,
         retry_on_chunk_sent: bool = False,
         sticky: bool = False,
+        recovery_backoff: RecoveryBackoff | None = None,
     ) -> None:
         """FallbackAdapter is an LLM that can fallback to a different LLM if the current LLM fails.
 
@@ -77,6 +79,10 @@ class FallbackAdapter(
             sticky (bool, optional): Keep using the current LLM until it fails, even if a
                 higher-priority LLM recovers. On failure, try the remaining LLMs in the given
                 order. Defaults to False.
+            recovery_backoff (RecoveryBackoff | None, optional): Exponential backoff between
+                recovery probes of an unavailable LLM, which are otherwise sent after every
+                failed turn. Pass ``None`` (the default) to keep probing after every failure.
+                A `Retry-After` hint from the provider overrides the computed delay.
 
         Raises:
             ValueError: If no LLM instances are provided.
@@ -93,6 +99,7 @@ class FallbackAdapter(
         self._retry_interval = retry_interval
         self._retry_on_chunk_sent = retry_on_chunk_sent
         self._sticky = sticky
+        self._recovery = RecoveryTracker(recovery_backoff)
         self._attempt_id = 0
 
         self._status = [
@@ -321,29 +328,35 @@ class FallbackLLMStream(LLMStream):
             raise
 
     def _try_recovery(self, llm: LLM) -> None:
-        llm_status = self._fallback_adapter._status[
-            self._fallback_adapter._llm_instances.index(llm)
-        ]
-        if llm_status.recovering_task is None or llm_status.recovering_task.done():
+        idx = self._fallback_adapter._llm_instances.index(llm)
+        llm_status = self._fallback_adapter._status[idx]
+        if llm_status.recovering_task is not None and not llm_status.recovering_task.done():
+            return
+        if not self._fallback_adapter._recovery.ready(idx):
+            return
 
-            async def _recover_llm_task(llm: LLM) -> None:
-                # the probe is never served, so it must not carry the turn's llm_node
-                # attributes; this task runs in its own context copy, so the turn keeps them
-                gen_ai_telemetry._llm_request_attributes.set(None)
-                try:
-                    async for _ in self._try_generate(llm=llm, check_recovery=True):
-                        pass
+        async def _recover_llm_task(llm: LLM) -> None:
+            # the probe is never served, so it must not carry the turn's llm_node
+            # attributes; this task runs in its own context copy, so the turn keeps them
+            gen_ai_telemetry._llm_request_attributes.set(None)
+            try:
+                async for _ in self._try_generate(llm=llm, check_recovery=True):
+                    pass
 
-                    llm_status.available = True
-                    logger.info("LLM recovered", extra={"llm": llm.label})
-                    self._fallback_adapter.emit(
-                        "llm_availability_changed",
-                        AvailabilityChangedEvent(llm=llm, available=True),
-                    )
-                except Exception:
-                    return
+                self._fallback_adapter._recovery.record_success(idx)
+                llm_status.available = True
+                logger.info("LLM recovered", extra={"llm": llm.label})
+                self._fallback_adapter.emit(
+                    "llm_availability_changed",
+                    AvailabilityChangedEvent(llm=llm, available=True),
+                )
+            except Exception as e:
+                self._fallback_adapter._recovery.record_failure(
+                    idx, retry_after=retry_after_from_exception(e)
+                )
+                return
 
-            llm_status.recovering_task = asyncio.create_task(_recover_llm_task(llm))
+        llm_status.recovering_task = asyncio.create_task(_recover_llm_task(llm))
 
     async def _run(self) -> None:
         start_time = time.time()

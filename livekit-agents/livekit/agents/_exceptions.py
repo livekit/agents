@@ -68,6 +68,7 @@ class APIStatusError(APIError):
         request_id: str | None = None,
         body: object | None = None,
         retryable: bool | None = None,
+        retry_after: float | None = None,
     ) -> None:
         if retryable is None:
             retryable = True
@@ -83,6 +84,9 @@ class APIStatusError(APIError):
 
         self.status_code = status_code
         self.request_id = request_id
+        self.retry_after = retry_after
+        """Seconds to wait before the next attempt, from the provider's Retry-After
+        header, if one was sent. None when unknown."""
 
     def __str__(self) -> str:
         parts = [
