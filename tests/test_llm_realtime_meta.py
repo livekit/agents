@@ -1719,7 +1719,7 @@ async def test_livekit_inference_routes_the_session_through_the_gateway(
         assert (parsed.scheme, parsed.netloc, parsed.path) == (
             "wss",
             "agent-gateway.livekit.cloud",
-            "/v1/voice/realtime",
+            "/v1/realtime",
         )
         assert parse_qs(parsed.query) == {"model": ["meta/muse-realtime-voice-1.0"]}
         assert ws.headers["X-LiveKit-Inference-Provider"] == "meta"
@@ -1780,7 +1780,7 @@ def test_livekit_inference_rejects_a_1500_ms_endpointing_delay() -> None:
 def test_livekit_inference_url_from_the_base_url() -> None:
     server = FakeMuse()
     local = _inference_model(server, base_url="http://localhost:8080/v1/")
-    assert local._opts.url == "ws://localhost:8080/v1/voice/realtime"
+    assert local._opts.url == "ws://localhost:8080/v1/realtime"
     with pytest.raises(ValueError):
         _inference_model(server, url="wss://api.meta.ai/v1/voice/realtime")
     with pytest.raises(ValueError):

@@ -93,8 +93,8 @@ from .meta_tools import WebSearch
 DEFAULT_URL = proto.DEFAULT_URL
 DEFAULT_MODEL = proto.DEFAULT_MODEL
 USER_AGENT = "Meta/1.0 (integration=LiveKit)"
-# LiveKit Inference serves Muse's native protocol on Meta's own path, under its model id
-_INFERENCE_PATH = "/voice/realtime"
+# LiveKit Inference serves Muse's native protocol on its realtime route, under its model id
+_INFERENCE_PATH = "/realtime"
 _INFERENCE_MODEL_PREFIX = "meta/"
 # the gateway replaces the handshake's credential with its own
 _INFERENCE_ACCESS_TOKEN = "livekit-inference"
