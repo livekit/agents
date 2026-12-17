@@ -331,7 +331,8 @@ _RETRYABLE_CLOSE_CODES = frozenset({1001, 1006, 1011, 1012, 1013, 1014})
 def _close_code(error: BaseException) -> int | None:
     """The WebSocket close code: websockets carries it in rcvd, google-genai's APIError in code."""
     if hasattr(error, "rcvd"):  # websockets deprecated ConnectionClosed.code
-        code = getattr(error.rcvd, "code", None)
+        # no close frame received is an abnormal closure (RFC 6455 7.1.5)
+        code = 1006 if error.rcvd is None else getattr(error.rcvd, "code", None)
     else:
         code = getattr(error, "code", None)
     return code if isinstance(code, int) else None
@@ -349,6 +350,9 @@ def _inference_retryable(error: BaseException) -> bool:
     for exc in (error, error.__cause__, error.__context__):
         if exc is None:
             continue
+        # websockets raises InvalidMessage from an EOFError when the upgrade response is cut off
+        if isinstance(exc, (EOFError, OSError)):
+            return True
         code = _close_code(exc)
         if code is not None and (code in _RETRYABLE_CLOSE_CODES or 500 <= code < 600):
             return True

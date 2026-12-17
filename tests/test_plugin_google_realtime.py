@@ -23,7 +23,7 @@ from google.auth.credentials import AnonymousCredentials
 from google.genai import errors as genai_errors, types
 from google.genai.live import AsyncLive
 from pydantic import BaseModel, Field
-from websockets.exceptions import ConnectionClosedError
+from websockets.exceptions import ConnectionClosedError, InvalidMessage
 from websockets.frames import Close
 
 from livekit import rtc
@@ -6381,6 +6381,18 @@ class TestGeminiRealtimeOnInference:
         assert [e.recoverable for e in errors] == [False]
         # the Vertex/Gemini API model-name hint does not apply to LiveKit Inference
         assert "Hint" not in str(errors[0].error)
+
+    async def test_a_dropped_connection_before_setup_is_retried(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A drop mid-upgrade, or a setup send closed without a close frame, is transient."""
+        cut_upgrade = InvalidMessage("did not receive a valid HTTP response")
+        cut_upgrade.__cause__ = EOFError("connection closed while reading HTTP status line")
+        attempts, errors = await _run_connects(
+            monkeypatch, [cut_upgrade, ConnectionClosedError(None, None)]
+        )
+        assert attempts == 3
+        assert [e.recoverable for e in errors] == [True, True]
 
     async def test_a_server_error_from_genai_is_retried(
         self, monkeypatch: pytest.MonkeyPatch
