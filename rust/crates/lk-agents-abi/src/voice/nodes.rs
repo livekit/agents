@@ -150,6 +150,8 @@ pub trait DefaultNodes {
     /// A completion of `chat_ctx` (its items, and the host's `llm.ChatContext` a host LLM is
     /// handed) offering `tools` (their specs, and the host's `list[Tool]`). `conn_options`: the
     /// session's, else the defaults. `calls`: the running agent node's, when it runs this one.
+    /// `reasoning_effort`: this request's, over the model's own. `notes`: system messages sent
+    /// after `chat_ctx`'s items, in order, for this request only (`ModelSettings.notes`).
     #[host(function)]
     #[allow(clippy::too_many_arguments, reason = "Preserve the public host operation signature")]
     fn llm_node(
@@ -162,6 +164,8 @@ pub trait DefaultNodes {
         #[host(default = None)] tool_choice: Option<ToolChoice>,
         #[host(default = None)] conn_options: Option<ApiConnectOptions>,
         #[host(default = None)] calls: Option<Arc<dyn ProviderCalls>>,
+        #[host(default = None)] reasoning_effort: Option<String>,
+        #[host(default = None)] notes: Option<Vec<String>>,
         cx: crate::telemetry::Cx,
     ) -> Result<Self::Chunks, ApiConnectOptionsError>;
 

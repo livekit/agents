@@ -174,6 +174,7 @@ impl Judges {
             tool_choice: Some(ToolChoice::Required),
             extra: Some(prompts::request_extra(&llm.model())),
             inference_class: Some(INFERENCE_CLASS.to_owned()),
+            reasoning_effort: None,
         };
         let mut trace = telemetry::LlmTrace::start(cx, llm.as_ref(), &req);
         let attempt = trace.attempt();

@@ -425,6 +425,7 @@ class SessionHost:
             self._owns_io = True
         args = VoiceSessionArgs(
             delegation=session._delegation,
+            reasoning=session._reasoning,
             instructions=frame.instructions,
             dynamic_instructions=frame.dynamic_instructions,
             agent=frame.agent,

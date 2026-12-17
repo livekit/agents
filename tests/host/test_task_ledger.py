@@ -514,6 +514,7 @@ class FakeSession:
         self.node: Any = None
         self.replies = replies
         self.seen: list[ChatContext] = []
+        self.notes: list[list[str]] = []
         self.default = SimpleNamespace(llm_node=self._default)
 
     def llm_node(self, f: Any) -> Any:
@@ -524,6 +525,7 @@ class FakeSession:
         self, ctx: Any, chat_ctx: ChatContext, tools: list[Any], model_settings: ModelSettings
     ) -> AsyncIterator[str]:
         self.seen.append(chat_ctx)
+        self.notes.append(list(model_settings.notes))
         for chunk in self.replies.pop(0):
             yield chunk
 
@@ -534,7 +536,7 @@ class FakeSession:
         return "".join(parts)
 
 
-async def test_install_adds_the_note_as_the_last_system_message(open_store: OpenStore) -> None:
+async def test_install_adds_the_note_to_the_request_notes(open_store: OpenStore) -> None:
     ledger = TaskLedger(await open_store("default"))
     await ledger.apply("task-1", TaskStarted(), default=entry(created_at=0))
     await ledger.apply("task-1", TaskProgressed("Checking order 4412"))
@@ -551,27 +553,21 @@ async def test_install_adds_the_note_as_the_last_system_message(open_store: Open
     )
     assert await session.reply(after_tool) == "Sure."
     (seen,) = session.seen
-    last = seen.items[-1]
-    assert last.type == "message" and last.role == "system"
-    assert 'latest: "Checking order 4412"' in (last.text_content or "")
-    assert [item.type for item in after_tool.items] == [
-        "message",
-        "message",
-        "function_call_output",
-    ]
+    # the chat context the model request is built from is left as it was
+    assert [item.type for item in seen.items] == ["message", "message", "function_call_output"]
+    ((note,),) = session.notes
+    assert 'latest: "Checking order 4412"' in note
 
     # elsewhere the last read serves, and a read runs in the background for the next reply
     await ledger.apply("task-1", TaskCompleted("Order 4412 is cancelled."))
     conversation = ChatContext([ChatMessage(role="user", content=["Is it done?"])])
     await session.reply(conversation)
-    stale = session.seen[1].items[-1]
-    assert stale.type == "message" and "working" in (stale.text_content or "")
+    (stale,) = session.notes[1]
+    assert "working" in stale
     await ledger.flush()
     await session.reply(conversation)
-    fresh = session.seen[2].items[-1]
-    assert fresh.type == "message" and 'result: "Order 4412 is cancelled."' in (
-        fresh.text_content or ""
-    )
+    (fresh,) = session.notes[2]
+    assert 'result: "Order 4412 is cancelled."' in fresh
     await ledger.aclose()
 
 

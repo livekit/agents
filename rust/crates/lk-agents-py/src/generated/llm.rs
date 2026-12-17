@@ -2536,6 +2536,7 @@ type ChatRequestImpl =
 type ChatRequestViewToolNamesOutput = ::std::vec::Vec<::std::string::String>;
 type ChatRequestViewParallelToolCallsOutput = ::std::option::Option<bool>;
 type ChatRequestViewInferenceClassOutput = ::std::option::Option<::std::string::String>;
+type ChatRequestViewReasoningEffortOutput = ::std::option::Option<::std::string::String>;
 
 /// The request as a host `LLM._core_chat` reads it: a `_core.ChatRequest` handle over a clone. The
 /// host objects cross as themselves, and the context as its `ChatContext.to_dict()` form, read only
@@ -2670,6 +2671,18 @@ impl ChatRequest {
         crate::py_calls::check_pid()?;
         let out = py.detach(|| {
             <ChatRequestImpl as ::lk_agents_abi::llm::types::ChatRequestView>::inference_class(
+                &self.0,
+            )
+        });
+        ::pyo3::PyResult::Ok(out)
+    }
+
+    /// This request's reasoning effort; `None` keeps the model's.
+    #[getter]
+    fn reasoning_effort(&self, py: Python<'_>) -> PyResult<ChatRequestViewReasoningEffortOutput> {
+        crate::py_calls::check_pid()?;
+        let out = py.detach(|| {
+            <ChatRequestImpl as ::lk_agents_abi::llm::types::ChatRequestView>::reasoning_effort(
                 &self.0,
             )
         });

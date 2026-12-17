@@ -32,12 +32,12 @@ The frontend wraps its delegation tool and installs the note::
 
 ``wrap`` records each call as a submitted task, continues an open task instead of sending the
 same request again, and returns the task's ledger entry as the tool result. ``install``
-registers an ``llm_node`` that adds one system message, built from the ledger, to every model
-request. With ``evidence_check=True`` a reply sentence whose numbers and ids the ledger and the
-run's own tool outputs do not back is held while a task is open.
+registers an ``llm_node`` that adds one note, built from the ledger, to every model request
+(``model_settings.notes``). With ``evidence_check=True`` a reply sentence whose numbers and ids
+the ledger and the run's own tool outputs do not back is held while a task is open.
 
-Two cautions. The note is added as the last system message of a copied chat context and is never
-saved to history: it changes with the ledger, and a saved copy would freeze a state that is
+Two cautions. The note is a request note, sent as a system message after the request's items and
+never saved to history: it changes with the ledger, and a saved copy would freeze a state that is
 already stale. The tool result carries the ledger entry, not the bare "running" text: the model
 sees the task's state and latest progress as an observation tied to its own call.
 """
@@ -854,8 +854,8 @@ class TaskLedger:
 
         The note is built from the latest ledger read. A read runs in the background after each
         request so it never delays a reply; when the last history item is a tool result the read
-        happens first, since a delegation just answered. The note is the last system message of a
-        copied chat context and is never saved.
+        happens first, since a delegation just answered. The note goes in ``model_settings.notes``:
+        sent after the request's items, never saved.
 
         With ``evidence_check``, while any task is open each reply sentence that is not a question
         and whose numbers or ids are not ``backed_by`` the ledger's results, progress and questions
@@ -889,8 +889,7 @@ class TaskLedger:
             now = time.time()
             note = render_note(entries, now=now)
             if note:
-                chat_ctx = chat_ctx.copy()
-                chat_ctx.add_message(role="system", content=note)
+                model_settings.notes.append(note)
 
             stream = _chunks(session.default.llm_node(ctx, chat_ctx, tools, model_settings))
             if not evidence_check or not any(entry.open for entry in entries):

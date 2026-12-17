@@ -362,10 +362,14 @@ def llm_node(
     tool_choice: ToolChoice | None = None,
     conn_options: APIConnectOptions | None = None,
     calls: _core_NodeCalls | None = None,
+    reasoning_effort: str | None = None,
+    notes: Sequence[str] | None = None,
 ) -> LlmNodeChunks:
     """A completion of `chat_ctx` (its items, and the host's `llm.ChatContext` a host LLM is
     handed) offering `tools` (their specs, and the host's `list[Tool]`). `conn_options`: the
     session's, else the defaults. `calls`: the running agent node's, when it runs this one.
+    `reasoning_effort`: this request's, over the model's own. `notes`: system messages sent
+    after `chat_ctx`'s items, in order, for this request only (`ModelSettings.notes`).
     """
 
 def tts_node(

@@ -154,6 +154,8 @@ pub struct DriverBuilder {
     pub max_unrecoverable_errors: u32,
     /// `conn_options=`: the budgets the engine retries the LLM and the TTS on.
     pub conn: lk_agents_abi::voice::session_options::SessionConnOptions,
+    /// `reasoning=`: the reasoning effort of each model request.
+    pub reasoning: lk_agents_abi::voice::session::ReasoningOptions,
     /// `expressive=`, the session's and the opening agent's.
     pub expressive: lk_agents_voice::generation::ExpressiveLayers,
     /// Where the providers below are registered, and every one handed over later.
@@ -250,6 +252,7 @@ impl DriverBuilder {
             hook_bound: None,
             max_unrecoverable_errors: 3,
             conn: Default::default(),
+            reasoning: Default::default(),
             expressive: Default::default(),
             resources: Default::default(),
             llm: None,
@@ -550,6 +553,7 @@ impl DriverBuilder {
             output: publications.output.cell(),
             recorder: Default::default(),
             conn: self.conn,
+            reasoning: self.reasoning.clone(),
             queue: queue.clone(),
             speeches: Arc::clone(&self.speeches),
             closing,

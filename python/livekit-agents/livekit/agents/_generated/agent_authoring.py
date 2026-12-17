@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum, unique
 from inspect import get_annotations
 from typing import TYPE_CHECKING, Any, Final
@@ -35,6 +35,16 @@ class AgentRetries(TypedDict, total=False):
 @dataclass
 class ModelSettings:
     tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN
+    reasoning_effort: str | None = None
+    """This request's reasoning effort (`"low"`, `"medium"`, ...), sent in place of the model's
+    own for this request only; `None` keeps the model's. A voice session sets it from its
+    `reasoning` option; an `llm_node` may change it.
+    """
+    notes: list[str] = field(default_factory=list)
+    """Text for this request only: the default `llm_node` sends each as a system message after
+    the request's items, in the order added. Notes are never saved to the history and are not
+    items of the chat context another `llm_node` receives.
+    """
 
 
 @dataclass

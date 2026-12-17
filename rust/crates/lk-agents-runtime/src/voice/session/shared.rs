@@ -200,6 +200,8 @@ pub struct SessionShared {
     pub(in crate::voice) view: lk_agents_net::signal::Cell<Arc<SessionView>>,
     /// `conn_options=`: the budgets the engine retries the LLM and the TTS on.
     pub(in crate::voice) conn: lk_agents_abi::voice::session_options::SessionConnOptions,
+    /// `reasoning=`: the reasoning effort of each model request.
+    pub(in crate::voice) reasoning: lk_agents_abi::voice::session::ReasoningOptions,
     /// `session.output` as the core last published it.
     pub(in crate::voice) output: lk_agents_net::signal::Cell<Outputs>,
     /// The recorder, fed what the outputs play and still have to play.

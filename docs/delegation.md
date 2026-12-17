@@ -201,6 +201,28 @@ throughout routing and generation.
 
 **Unspecified:** numerical budgets for these latency measurements.
 
+### Reasoning after a delegation answers
+
+A voice session can give the frontend more reasoning only where a backend just answered, and
+keep the other replies fast:
+
+```python
+session = VoiceSession(
+    llm=frontend_model,
+    reasoning=ReasoningOptions(default=None, after_delegation="low"),
+)
+```
+
+The session chooses the effort for each model request before any `llm_node` runs. The effort is
+`after_delegation` when the request's last history item is the output of a delegation tool (a
+`RemoteAgent.as_tool()` or `Agent.as_tool()` tool). It is also `after_delegation` when the reply
+presents a backend's progress, question or result. Every other request gets `default`.
+`after_delegation=None` uses `default`, and `None` keeps the model's own effort. Request notes
+are not history items, so they never change the choice. An `llm_node` receives the effort as
+`model_settings.reasoning_effort` and can change it for that request
+([notes and reasoning](voice-session.md#notes-and-reasoning-for-one-request)). The model object
+never changes.
+
 ## Responding to questions
 
 Text, pipeline voice and realtime voice share the same delegation admission rules. The

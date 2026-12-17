@@ -193,6 +193,7 @@ impl lk_agents_abi::voice::session::VoiceSession for VoiceSession {
         builder.eot = args.turn_detector.clone();
         builder.llm = llm;
         builder.delegation = args.delegation;
+        builder.reasoning = args.reasoning.unwrap_or_default();
         builder.realtime = args.realtime.map(|leg| realtime_model(leg, anchor, spawner.clone()));
         let realtime = builder.realtime.as_ref().map(|model| model.capabilities());
         builder.realtime_tools = args.realtime_tools;

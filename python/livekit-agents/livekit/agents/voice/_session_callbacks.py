@@ -205,7 +205,10 @@ class _SessionNodes:
     def llm(self, req: _core.ChatRequest, calls: Any) -> AsyncIterator[Any]:
         chat_ctx, tools = chat_request(req)
         choice = req.tool_choice
-        settings = ModelSettings(tool_choice=NOT_GIVEN if choice is None else choice)
+        settings = ModelSettings(
+            tool_choice=NOT_GIVEN if choice is None else choice,
+            reasoning_effort=req.reasoning_effort,
+        )
 
         def node() -> Any:
             _NodeCallsVar.set(calls)
@@ -245,7 +248,8 @@ class DefaultPipeline:
         tools: list[llm.Tool],
         model_settings: ModelSettings,
     ) -> AsyncIterator[llm.ChatChunk | str | FlushSentinel]:
-        """Send a request to the session's LLM."""
+        """Send a request to the session's LLM, with ``model_settings.notes`` after the context's
+        items and ``model_settings.reasoning_effort`` over the model's own."""
         model = self._session.llm
         assert isinstance(model, llm.LLM), "llm_node needs an LLM (not a realtime model)"
         choice = model_settings.tool_choice
@@ -258,6 +262,8 @@ class DefaultPipeline:
             tool_choice=choice if is_given(choice) else None,
             conn_options=self._session.conn_options.llm_conn_options,
             calls=_NodeCallsVar.get(None),
+            reasoning_effort=model_settings.reasoning_effort,
+            notes=list(model_settings.notes),
         )
 
     def stt_node(

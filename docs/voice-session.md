@@ -976,6 +976,32 @@ tool choice. Edits to `turn_ctx` in `on_user_turn_completed` apply to this
 reply's request; the edited `new_message` text is what the history records.
 Registering a step twice, or after `start()`, raises `RuntimeError`.
 
+### Notes and reasoning for one request
+
+`ModelSettings` also carries what applies to this model request only. Pass the same
+`model_settings` on to the next step, so every wrapper adds to one request:
+
+- `notes`: text appended with `model_settings.notes.append(text)`. After every wrapper has run,
+  `session.default.llm_node` sends each note as a system message after the request's items, in
+  the order added. Notes are never saved to the history, and a wrapper called later sees them in
+  `model_settings.notes`, not as items of its `chat_ctx`.
+- `reasoning_effort`: the effort sent with this request in place of the model's own
+  `extra_kwargs`. The model does not change. `None` keeps the model's effort. Its first value
+  is the choice of the session's [`reasoning`](delegation.md#reasoning-after-a-delegation-answers)
+  option. `inference.LLM` sends it. Other models ignore it.
+
+```python
+@session.llm_node
+def with_account_note(
+    ctx: RunContext[AppContext], chat_ctx: llm.ChatContext, tools: list[llm.Tool],
+    model_settings: ModelSettings,
+) -> AsyncIterable[llm.ChatChunk]:
+    model_settings.notes.append(f"Account status: {ctx.userdata.account_status}.")
+    if ctx.userdata.needs_care:
+        model_settings.reasoning_effort = "medium"
+    return session.default.llm_node(ctx, chat_ctx, tools, model_settings)
+```
+
 Transcript chunks carry `text`, optional `start_time`/`end_time`, `confidence`,
 `start_time_offset`, `speaker_id`, `spoken` (whether the voice says it) and `expression` (the
 delivery asked for from it on); see [the transcript](lexer.md#the-transcript). They are generated records, rather than string subclasses;

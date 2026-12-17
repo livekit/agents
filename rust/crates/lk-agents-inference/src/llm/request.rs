@@ -56,6 +56,8 @@ pub struct ChatArgs {
     pub response_format: Option<Value>,
     /// Overrides the instance's.
     pub inference_class: Option<String>,
+    /// The request's `reasoning_effort`, over both the call's and the instance's kwargs.
+    pub reasoning_effort: Option<String>,
 }
 
 /// The `chat.completions.create` body: the fields the framework sets, then the caller's other
@@ -90,10 +92,14 @@ pub struct StreamOptions {
 /// The body keys the framework always sets; a kwarg never overrides them.
 const OWNED_KEYS: &[&str] = &["model", "messages", "tools", "stream", "stream_options"];
 
-/// `LLM.chat()`'s kwargs: the call's `extra_kwargs`, overridden by the instance's.
+/// `LLM.chat()`'s kwargs: the call's `extra_kwargs`, overridden by the instance's, then the
+/// request's own `reasoning_effort` over both.
 pub fn compose_extra(args: &ChatArgs, opts_extra: &Map<String, Value>) -> Map<String, Value> {
     let mut extra = args.extra_kwargs.clone().unwrap_or_default();
     extra.extend(opts_extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+    if let Some(effort) = &args.reasoning_effort {
+        extra.insert("reasoning_effort".into(), Value::String(effort.clone()));
+    }
     extra
 }
 
@@ -166,6 +172,22 @@ mod tests {
 
     fn body(args: &ChatArgs, tools: Vec<Map<String, Value>>, kwargs: Map<String, Value>) -> Value {
         serde_json::to_value(build_body("m", vec![], tools, args, kwargs)).unwrap()
+    }
+
+    // Catches: the model's own `reasoning_effort` overriding the one a request sets.
+    #[test]
+    fn a_requests_reasoning_effort_beats_the_instance_and_call_kwargs() {
+        let args = ChatArgs {
+            extra_kwargs: Some(opts(&[("reasoning_effort", json!("medium"))])),
+            reasoning_effort: Some("low".into()),
+            ..Default::default()
+        };
+        let extra = compose_extra(&args, &opts(&[("reasoning_effort", json!("high"))]));
+        assert_eq!(body(&args, tool(), extra)["reasoning_effort"], json!("low"));
+
+        let extra =
+            compose_extra(&ChatArgs::default(), &opts(&[("reasoning_effort", json!("high"))]));
+        assert_eq!(body(&ChatArgs::default(), tool(), extra)["reasoning_effort"], json!("high"));
     }
 
     // Catches: an instance `tool_choice` overriding the framework's per-call one (forbidding

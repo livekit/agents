@@ -333,6 +333,28 @@ pub struct VoiceActivityVideoSampler {
     pub silent_fps: f64,
 }
 
+/// The reasoning effort of the session's model requests, chosen per request before any
+/// `llm_node` runs and handed to it as `ModelSettings.reasoning_effort`.
+#[crate::host(record(
+    module = "voice_session",
+    path = "livekit.agents",
+    dataclass,
+    frozen,
+    kw_only,
+    slots,
+    extract
+))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReasoningOptions {
+    /// The effort of a request not covered below; `None` keeps the model's own.
+    #[host(default = None)]
+    pub default: Option<String>,
+    /// The effort of a request whose last history item is the output of a delegation tool (a
+    /// `RemoteAgent`'s or an agent's `as_tool()`); `None` uses `default`.
+    #[host(default = None)]
+    pub after_delegation: Option<String>,
+}
+
 /// What `_core.VoiceSession` is assembled from: the session's legs, hooks, nodes and options as
 /// `VoiceSession(...)` and `start()` hand them over.
 #[crate::host(record(module = "voice_session", extract, default))]
@@ -356,6 +378,9 @@ pub struct VoiceSessionArgs {
     /// Conversation-wide policy, independent of the current agent's model and tools.
     #[host(default = None)]
     pub delegation: Option<crate::delegation::DelegationOptions>,
+    /// The reasoning effort of each model request.
+    #[host(default = None)]
+    pub reasoning: Option<ReasoningOptions>,
     #[host(default = None)]
     pub stt: Option<Arc<dyn Stt>>,
     #[host(default = None)]

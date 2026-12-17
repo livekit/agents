@@ -272,6 +272,46 @@ pub struct Request {
     pub instructions_hash: u64,
     /// The expressive layers whose guide fills the request's placeholder; `None` is off.
     pub expressive: Option<Box<ExpressiveLayers>>,
+    /// The tool whose output is the request's last history item, before the planner's own
+    /// messages; `None` when that item is not a tool output.
+    pub answered_by: Option<String>,
+    /// The reply presents a delegation's progress, question or outcome (`PlanSpec`).
+    pub presents_delegation: bool,
+}
+
+/// One request's reasoning effort under the session's `reasoning` option: `after_delegation`
+/// when its last history item is a delegation tool's output (a tool with a remote or a local
+/// agent behind it) or it presents what a delegation sent, else `default`.
+pub fn reasoning_effort(
+    options: &lk_agents_abi::voice::session::ReasoningOptions,
+    request: &Request,
+    toolset: &Toolset,
+) -> Option<String> {
+    let delegation = |name: &str| {
+        let Some(agent) = &toolset.agent else { return false };
+        let tools = &agent.definition().tools;
+        tools.iter().any(|tool| {
+            tool.spec.name == name && (tool.remote.is_some() || tool.local_agent.is_some())
+        })
+    };
+    let answered =
+        request.presents_delegation || request.answered_by.as_deref().is_some_and(delegation);
+    match answered {
+        true => options.after_delegation.clone().or_else(|| options.default.clone()),
+        false => options.default.clone(),
+    }
+}
+
+/// The tool whose output is the last of `items`: the output's own name, else its call's.
+fn answered_by(items: &[ChatItem]) -> Option<String> {
+    let Some(ChatItem::FunctionCallOutput(output)) = items.last() else { return None };
+    if !output.name.is_empty() {
+        return Some(output.name.clone());
+    }
+    items.iter().find_map(|item| match item {
+        ChatItem::FunctionCall(call) if call.call_id == output.call_id => Some(call.name.clone()),
+        _ => None,
+    })
 }
 
 /// Assemble one request: pending and new items by `created_at`, the expressive guide and the
@@ -301,6 +341,7 @@ impl PlanSpec {
         {
             ctx.insert(msg.clone());
         }
+        let answered_by = answered_by(&ctx.items);
         // On, the guide's place replaces last turn's instead of stacking, filled per request by
         // [`render_expressive`] with the dialect the TTS speaks then; off, it goes. History is
         // never rewritten: what the voice recorded is already plain.
@@ -326,6 +367,8 @@ impl PlanSpec {
             tools: planned.tools,
             instructions_hash: stable_hash(instructions),
             expressive: self.expressive.clone(),
+            answered_by,
+            presents_delegation: self.presents_delegation,
         }
     }
 }
@@ -655,6 +698,8 @@ pub struct PlanSpec {
     pub running_tool_calls: Vec<crate::generation::RunningToolCall>,
     /// This turn's expressive layers, its guide rendered per request; `None` is off.
     pub expressive: Option<Box<ExpressiveLayers>>,
+    /// The reply presents a delegation's progress, question or outcome.
+    pub presents_delegation: bool,
 }
 
 /// A reply's first request, planned against the reconciled record and current instructions.
@@ -798,6 +843,7 @@ mod expressive_tests {
             on_enter: false,
             running_tool_calls: vec![],
             expressive: dialect.map(|_| Box::new(layers.clone())),
+            presents_delegation: false,
         }
         .plan(record, "be nice", now);
         render_expressive(
