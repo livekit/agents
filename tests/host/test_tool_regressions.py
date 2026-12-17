@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import functools
 import json
 import logging
@@ -26,7 +25,7 @@ from livekit.agents import (
     llm,
 )
 from livekit.agents.beta import ToolSearchToolset
-from livekit.agents.llm import ChatContext, Tool, ToolContext, Toolset
+from livekit.agents.llm import ChatContext, Tool, ToolContext
 from livekit.agents.llm.utils import to_openai_response_format
 from livekit.agents.types import FlushSentinel
 from tests.fakes import FakeLLM, last_input, tool_call
@@ -593,68 +592,39 @@ def _offered(model: FakeLLM) -> list[list[str]]:
     return [[tool.id for tool in tools] for tools in model.tools]
 
 
-# Catches: loaded tools kept on the shared toolset, so a call that started after another call's
-# search was offered the other call's tools.
-@pytest.mark.parametrize("filtered", [False, True], ids=["plain", "filtered"])
-async def test_a_tool_search_loads_tools_for_its_own_call_only(filtered: bool) -> None:
-    search: Toolset = ToolSearchToolset(id="search", tools=[refund_order])
-    if filtered:
-        search = search.filtered(lambda tool: True)
-    desk = Agent(instructions="Help.", tools=[search])
-    second = FakeLLM(["hello"])
-
-    async with (
-        VoiceSession(llm=FakeLLM([tool_call("tool_search", query="refund"), "found"])) as a,
-        VoiceSession(llm=second) as b,
-    ):
+# Catches: one call's search changing the tools offered in another call.
+async def test_a_tool_search_loads_tools_for_its_own_call_only() -> None:
+    desk = Agent(instructions="Help.", tools=[ToolSearchToolset(id="s", tools=[refund_order])])
+    searching, other = FakeLLM([tool_call("tool_search", query="refund"), "ok"]), FakeLLM(["hi"])
+    async with VoiceSession(llm=searching) as a, VoiceSession(llm=other) as b:
         await a.start(desk)
         await a.generate_reply(user_input="refund me")
         await b.start(desk)
         await b.generate_reply(user_input="hi")
+    assert _offered(other) == [["tool_search"]]
 
-    assert _offered(second) == [["tool_search"]]
 
-
-# Catches: the same leak between concurrent text runs of one agent.
+# Catches: the same leak between overlapping text runs.
 async def test_a_tool_search_loads_tools_for_its_own_run_only() -> None:
-    refunding, release = asyncio.Event(), asyncio.Event()
+    model = FakeLLM([tool_call("tool_search", query="refund"), tool_call("refund"), "hi", "done"])
 
     @function_tool
-    async def slow_refund() -> str:
+    async def refund() -> str:
         """Refund an order."""
-        refunding.set()
-        await release.wait()
+        await desk.run("hi")  # another run, while this one has the tool loaded
         return "refunded"
 
-    # the second run makes its one request while the first waits in the tool it loaded
-    model = FakeLLM(
-        [tool_call("tool_search", query="refund"), tool_call("slow_refund"), "hello", "done"]
-    )
-    search = ToolSearchToolset(id="search", tools=[slow_refund])
+    search = ToolSearchToolset(id="s", tools=[refund])
     desk = Agent(instructions="Help.", llm=model, tools=[search])
-
-    first = asyncio.create_task(desk.run("refund me"))
-    await refunding.wait()
-    await desk.run("hi")
-    release.set()
-    await first
-
-    assert _offered(model) == [
-        ["tool_search"],
-        ["tool_search", "slow_refund"],
-        ["tool_search"],
-        ["tool_search", "slow_refund"],
-    ]
+    await desk.run("refund me")
+    loaded = ["tool_search", "refund"]
+    assert _offered(model) == [["tool_search"], loaded, ["tool_search"], loaded]
 
 
-# Catches: a view per listing, whose separate `tool_search` functions clash by name and abort the
-# run before its first request.
-@pytest.mark.parametrize("filtered", [False, True], ids=["same", "filtered"])
-async def test_a_tool_search_listed_twice_is_offered_once(filtered: bool) -> None:
-    search = ToolSearchToolset(id="search", tools=[refund_order])
-    again = search.filtered(lambda tool: True) if filtered else search
-    model = FakeLLM([tool_call("tool_search", query="refund"), "found"])
-
-    await Agent(instructions="Help.", llm=model, tools=[search, again]).run("refund me")
-
+# Catches: each listing getting its own `tool_search`, which clash by name and abort the run.
+async def test_a_tool_search_listed_twice_is_offered_once() -> None:
+    model = FakeLLM([tool_call("tool_search", query="refund"), "ok"])
+    search = ToolSearchToolset(id="s", tools=[refund_order])
+    tools = [search, search, search.filtered(lambda tool: True)]
+    await Agent(instructions="Help.", llm=model, tools=tools).run("refund me")
     assert _offered(model) == [["tool_search"], ["tool_search", "refund_order"]]

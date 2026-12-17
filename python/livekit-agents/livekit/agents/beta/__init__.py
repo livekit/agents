@@ -3,8 +3,8 @@ from __future__ import annotations
 import inspect
 import json
 import weakref
-from collections.abc import Awaitable, Callable, Sequence
-from typing import TYPE_CHECKING, Any, Protocol, Self, cast
+from collections.abc import Awaitable, Callable
+from typing import Any, Protocol, Self, cast
 
 from .. import _core
 from .._generated import public_beta as _public
@@ -32,10 +32,6 @@ from ..voice.agent_run import ToolArgumentError, _Prepared, prepare_arguments
 from ..voice.events import CloseEvent, RunContext
 from . import workflows
 from .workflows import DtmfEvent
-
-if TYPE_CHECKING:
-    from ..voice.agent_run import _TextRun
-    from ..voice.agent_session import VoiceSession
 
 __all__ = [
     "workflows",
@@ -145,7 +141,7 @@ class ToolSearchToolset(Toolset):
     """Exposes a single ``tool_search`` tool; the tools it finds are loaded into the context.
 
     Each tool is indexed as its own ``SearchItem``. A matched tool that belongs to a Toolset
-    loads the whole Toolset. Each run, and each call for its whole length, loads its own tools.
+    loads the whole Toolset.
     """
 
     def __init__(
@@ -161,28 +157,31 @@ class ToolSearchToolset(Toolset):
         super().__init__(id=id, tools=tools)
         self._strategy = search_strategy or BM25SearchStrategy()
         self._max_results = max_results
-        self._search_items: list[SearchItem] = []
-        self._search_schema = _core.tool_search_schema(
-            search_description or TOOL_SEARCH_DESCRIPTION,
-            query_description or TOOL_SEARCH_QUERY_DESCRIPTION,
-        )
+        self._loaded_tools: list[Tool | Toolset] = []
 
-        self._views: weakref.WeakKeyDictionary[VoiceSession[Any] | _TextRun[Any], _LoadedTools] = (
+        self._search_items: list[SearchItem] = []
+
+        self._search_tool = function_tool(
+            self._handle_search,
+            raw_schema=_core.tool_search_schema(
+                search_description or TOOL_SEARCH_DESCRIPTION,
+                query_description or TOOL_SEARCH_QUERY_DESCRIPTION,
+            ),
+        )
+        self._by_run: weakref.WeakKeyDictionary[object, _RunToolSearch] = (
             weakref.WeakKeyDictionary()
         )
-        # for a toolset nested in another one, which no run or call resolves
-        self._shared_view = _LoadedTools(self)
 
     @property
-    def tools(self) -> Sequence[Tool | Toolset]:
-        return self._shared_view.tools
+    def tools(self) -> list[Tool | Toolset]:
+        return [self._search_tool, *self._loaded_tools]
 
     def for_run(self, ctx: RunContext[Any]) -> Toolset:
-        """The run's or call's own loaded tools, over this toolset's index."""
-        owner = ctx._run if ctx._run is not None else ctx._call()
-        if (view := self._views.get(owner)) is None:
-            view = self._views[owner] = _LoadedTools(self)
-        return view
+        """This toolset's search, with the tools loaded by ``ctx``'s run or call only."""
+        run = ctx._run if ctx._run is not None else ctx._call()
+        if (toolset := self._by_run.get(run)) is None:
+            toolset = self._by_run[run] = _RunToolSearch(self)
+        return toolset
 
     def _toolset_dependencies(self) -> list[Toolset]:
         return [tool for tool in self._tools if isinstance(tool, Toolset)]
@@ -225,6 +224,13 @@ class ToolSearchToolset(Toolset):
             await result
         return self
 
+    async def _handle_search(self, raw_arguments: dict[str, object]) -> str:
+        query = str(raw_arguments.get("query", ""))
+        tools = await self._search_tools(query)
+        loaded: str = _core.tool_search_loaded(query, len(tools))
+        self._loaded_tools = tools
+        return loaded
+
     async def _search_tools(self, query: str) -> list[Tool | Toolset]:
         _core.tool_search_validate(query)
         results = self._strategy.search(query, self._search_items, self._max_results)
@@ -236,42 +242,40 @@ class ToolSearchToolset(Toolset):
     async def aclose(self) -> None:
         await super().aclose()
         self._search_items.clear()
-        self._shared_view.clear()
+        self._loaded_tools.clear()
 
         result = self._strategy.cleanup()
         if inspect.isawaitable(result):
             await result
 
 
-class _LoadedTools(Toolset):
-    """The search tool of a ``ToolSearchToolset`` and the tools its searches loaded."""
+class _RunToolSearch(Toolset):
+    """The tools one run or call loaded from a shared ``ToolSearchToolset``."""
 
-    def __init__(self, source: ToolSearchToolset) -> None:
-        super().__init__(id=source.id)
-        self._source = source
+    def __init__(self, shared: ToolSearchToolset) -> None:
+        super().__init__(id=shared.id)
+        self._shared = shared
         self._loaded_tools: list[Tool | Toolset] = []
-        self._search_tool = function_tool(self._handle_search, raw_schema=source._search_schema)
+        self._search_tool = function_tool(
+            self._handle_search, raw_schema=shared._search_tool.info.raw_schema
+        )
 
     @property
     def tools(self) -> list[Tool | Toolset]:
         return [self._search_tool, *self._loaded_tools]
 
     def _toolset_dependencies(self) -> list[Toolset]:
-        return [self._source]
+        return [self._shared]
 
     async def _handle_search(self, raw_arguments: dict[str, object]) -> str:
         query = str(raw_arguments.get("query", ""))
-        tools = await self._source._search_tools(query)
-        loaded: str = _core.tool_search_loaded(query, len(tools))
-        self._loaded_tools = tools
+        self._loaded_tools = await self._shared._search_tools(query)
+        loaded: str = _core.tool_search_loaded(query, len(self._loaded_tools))
         return loaded
-
-    def clear(self) -> None:
-        self._loaded_tools = []
 
     async def aclose(self) -> None:
         await super().aclose()
-        self.clear()
+        self._loaded_tools = []
 
 
 class KeywordSearchStrategy:
@@ -343,7 +347,6 @@ class ToolProxyToolset(ToolSearchToolset):
         )
         self._tool_ctx: ToolContext | None = None
 
-        self._search_tool = function_tool(self._handle_search, raw_schema=self._search_schema)
         self._call_tool = function_tool(
             self._handle_call,
             raw_schema=_core.call_tool_schema(call_description or CALL_TOOL_DESCRIPTION),
@@ -354,7 +357,6 @@ class ToolProxyToolset(ToolSearchToolset):
         return [self._search_tool, self._call_tool]
 
     def for_run(self, ctx: RunContext[Any]) -> Toolset:
-        """This toolset: its tools are fixed, so runs and calls share it."""
         return self
 
     async def setup(self) -> Self:
