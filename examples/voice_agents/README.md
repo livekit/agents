@@ -28,10 +28,6 @@ session = AgentSession(
 
 - [`decision_guardrail.py`](./decision_guardrail.py) - Check user turns and agent sentences with a decision model, then block or steer the agent's replies
 
-### Realtime Models
-
-- [`meta_realtime_agent.py`](./meta_realtime_agent.py) - A speech-to-speech agent on Meta Muse Realtime Voice, whose tool runs through the server's delegation backend (needs `livekit-agents[meta]`)
-
 ### MCP & External Integrations
 
 - [`mcp/`](./mcp/) - Model Context Protocol (MCP) integration examples
