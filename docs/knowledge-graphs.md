@@ -65,3 +65,29 @@ folder the same way: rows as `deploy --out` writes them, or a map beside its `<n
 `execute` and `fetch`, one statement at a time over the data plane. It mints a token for that
 database alone from the API key and secret. It has no transactions, reconnects or pooling, which a
 deploy step and a read at a call's start do not need.
+
+## Build on a first call
+
+A deployment that cannot run the build step can let its first call start it instead:
+
+```python
+from livekit.agents.beta.knowledge_graph import DetachedBuild, KnowledgeGraphStore
+
+store = KnowledgeGraphStore("DB_...", namespace="staging")
+ensured = await store.ensure(
+    system_prompt, tool_schemas, DetachedBuild("DB_...", "google/gemini-4-neon", reasoning="high",
+                                               namespace="staging"),
+)
+plan = ensured.graph.plan if ensured.graph is not None else None  # never waits for a build
+```
+
+- The whole prompt is the text the graph is built from and matched by, so later calls with the
+  same prompt find it. Validation is unchanged: quotes must appear in that text.
+- Of the calls that find no graph, one claims a build lease for the prompt (its sha256). The lease
+  insert is conditional and its owner is read back, so exactly one call wins. The winner starts
+  `deploy --lease <token>` in its own process session, which outlives the call and releases the
+  lease when it ends, built or failed. The others get `status="building"`.
+- A lease expires after ten minutes (`LEASE_TTL_S`), so a builder that crashed is retried by a
+  later call.
+- A namespace has its own tables. `python -m livekit.agents.beta.knowledge_graph clear --database
+  DB_... --namespace NAME` deletes one namespace's graphs and leases.

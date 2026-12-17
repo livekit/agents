@@ -26,9 +26,12 @@ import asyncio
 import hashlib
 import json
 import re
+import subprocess
 import sys
+import tempfile
 import time
-from collections.abc import Mapping, Sequence
+import uuid
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -41,8 +44,11 @@ from .policy_plan import PolicyPlan, PolicyPlanError
 __all__ = [
     "COMPILER_VERSION",
     "GRAPH_TABLE",
+    "DetachedBuild",
+    "EnsuredGraph",
     "KnowledgeGraph",
     "KnowledgeGraphStore",
+    "LEASE_TABLE",
     "LocalKnowledgeGraphs",
     "build_knowledge_graph",
     "validate_graph",
@@ -518,15 +524,24 @@ class GraphDatabase(Protocol):
     async def fetch(self, sql: str, params: Sequence[Any] | None = None) -> list[list[Any]]: ...
 
 
-_CREATE = (
-    f"CREATE TABLE IF NOT EXISTS {GRAPH_TABLE} (policy_sha256 TEXT PRIMARY KEY, policy TEXT NOT "
-    "NULL, graph TEXT NOT NULL, tool_names TEXT NOT NULL, model TEXT NOT NULL, compiler_version "
-    "TEXT NOT NULL, built_at REAL NOT NULL)"
-)
 _COLUMNS = "policy_sha256, policy, graph, tool_names, model, compiler_version, built_at"
 
-# graphs read per database, in this process: they change only at deploy time
-_CACHE: dict[str, list[KnowledgeGraph]] = {}
+LEASE_TABLE = "knowledge_graph_leases"
+LEASE_TTL_S = 600.0
+"""How long a build lease holds: a builder that crashed is retried by a call after it expires."""
+
+# graphs read per database and namespace, in this process
+_CACHE: dict[tuple[str, str], list[KnowledgeGraph]] = {}
+
+
+def _table(base: str, namespace: str) -> str:
+    """A namespace's table: ``base`` itself for the default namespace, else ``base__<namespace>``
+    (letters, digits and underscores only)."""
+    if not namespace:
+        return base
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,48}", namespace):
+        raise ValueError(f"a namespace is 1-48 letters, digits or underscores, not {namespace!r}")
+    return f"{base}__{namespace}"
 
 
 def _row_graph(row: Sequence[Any]) -> KnowledgeGraph | None:
@@ -553,11 +568,32 @@ def _best(graphs: Sequence[KnowledgeGraph], prompt: str) -> KnowledgeGraph | Non
     return max(found, key=lambda g: len(g.policy.strip())) if found else None
 
 
-class KnowledgeGraphStore:
-    """Knowledge graphs in one project database, one row per policy (by its sha256)."""
+@dataclass(frozen=True)
+class EnsuredGraph:
+    """What ``KnowledgeGraphStore.ensure`` found or did."""
 
-    def __init__(self, database_id: str, *, database: GraphDatabase | None = None) -> None:
+    graph: KnowledgeGraph | None
+    status: str
+    """``"present"``: the graph serves this prompt; ``"started"``: this call won the build lease
+    and started the build; ``"building"``: another call holds the lease."""
+    lease: str = ""
+
+
+StartBuild = Callable[[str, Sequence[Mapping[str, Any]], str], None]
+"""Starts a build that outlives the caller: ``(prompt, tool schemas, lease token)``."""
+
+
+class KnowledgeGraphStore:
+    """Knowledge graphs in one project database, one row per policy (by its sha256), in one
+    namespace: each namespace has its own tables, so runs that must not share graphs do not."""
+
+    def __init__(
+        self, database_id: str, *, namespace: str = "", database: GraphDatabase | None = None
+    ) -> None:
         self.database_id = database_id
+        self.namespace = namespace
+        self._graphs = _table(GRAPH_TABLE, namespace)
+        self._leases = _table(LEASE_TABLE, namespace)
         self._database = database
 
     def _db(self) -> GraphDatabase:
@@ -572,19 +608,26 @@ class KnowledgeGraphStore:
         if close is not None:
             await close()
 
-    async def has(self, policy: str) -> bool:
+    async def _ready(self) -> GraphDatabase:
         db = self._db()
-        await db.execute(_CREATE)
+        await db.execute(
+            f"CREATE TABLE IF NOT EXISTS {self._graphs} (policy_sha256 TEXT PRIMARY KEY, policy "
+            "TEXT NOT NULL, graph TEXT NOT NULL, tool_names TEXT NOT NULL, model TEXT NOT NULL, "
+            "compiler_version TEXT NOT NULL, built_at REAL NOT NULL)"
+        )
+        return db
+
+    async def has(self, policy: str) -> bool:
+        db = await self._ready()
         sha = hashlib.sha256(policy.encode()).hexdigest()
-        rows = await db.fetch(f"SELECT 1 FROM {GRAPH_TABLE} WHERE policy_sha256 = ?", [sha])
+        rows = await db.fetch(f"SELECT 1 FROM {self._graphs} WHERE policy_sha256 = ?", [sha])
         return bool(rows)
 
     async def put(self, graph: KnowledgeGraph) -> None:
         """Store ``graph``, replacing the graph of the same policy."""
-        db = self._db()
-        await db.execute(_CREATE)
+        db = await self._ready()
         await db.execute(
-            f"INSERT OR REPLACE INTO {GRAPH_TABLE} ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            f"INSERT OR REPLACE INTO {self._graphs} ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)",
             [
                 graph.policy_sha256,
                 graph.policy,
@@ -595,23 +638,139 @@ class KnowledgeGraphStore:
                 graph.built_at,
             ],
         )
-        _CACHE.pop(self.database_id, None)
+        _CACHE.pop((self.database_id, self.namespace), None)
 
     async def all(self, *, refresh: bool = False) -> list[KnowledgeGraph]:
         """Every stored graph, read once per process unless ``refresh``."""
-        cached = _CACHE.get(self.database_id)
+        key = (self.database_id, self.namespace)
+        cached = _CACHE.get(key)
         if cached is not None and not refresh:
             return cached
-        db = self._db()
-        await db.execute(_CREATE)
-        rows = await db.fetch(f"SELECT {_COLUMNS} FROM {GRAPH_TABLE}")
+        db = await self._ready()
+        rows = await db.fetch(f"SELECT {_COLUMNS} FROM {self._graphs}")
         graphs = [g for g in map(_row_graph, rows) if g is not None]
-        _CACHE[self.database_id] = graphs
+        _CACHE[key] = graphs
         return graphs
 
-    async def get_for(self, prompt: str) -> KnowledgeGraph | None:
+    async def get_for(self, prompt: str, *, refresh: bool = False) -> KnowledgeGraph | None:
         """The graph whose policy appears word for word in ``prompt``; ``None`` when none does."""
-        return _best(await self.all(), prompt)
+        return _best(await self.all(refresh=refresh), prompt)
+
+    # --- building on a first call ----------------------------------------------------------
+
+    async def _leases_ready(self) -> GraphDatabase:
+        db = self._db()
+        await db.execute(
+            f"CREATE TABLE IF NOT EXISTS {self._leases} (prompt_sha256 TEXT PRIMARY KEY, token "
+            "TEXT NOT NULL, expires_at REAL NOT NULL)"
+        )
+        return db
+
+    async def claim(self, prompt: str, *, ttl: float = LEASE_TTL_S) -> str | None:
+        """Claim the build of ``prompt``'s graph: a lease token when this caller won, ``None``
+        when another holds an unexpired lease. An expired lease is taken over. The insert is
+        conditional and the owner is read back, so of callers racing, exactly one wins."""
+        db = await self._leases_ready()
+        sha = hashlib.sha256(prompt.encode()).hexdigest()
+        now = time.time()
+        token = uuid.uuid4().hex
+        await db.execute(
+            f"DELETE FROM {self._leases} WHERE prompt_sha256 = ? AND expires_at < ?", [sha, now]
+        )
+        await db.execute(
+            f"INSERT INTO {self._leases} (prompt_sha256, token, expires_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(prompt_sha256) DO NOTHING",
+            [sha, token, now + ttl],
+        )
+        rows = await db.fetch(f"SELECT token FROM {self._leases} WHERE prompt_sha256 = ?", [sha])
+        return token if rows and rows[0][0] == token else None
+
+    async def release(self, token: str) -> None:
+        """Give up a build lease, done or failed; a later call can then claim the build."""
+        db = await self._leases_ready()
+        await db.execute(f"DELETE FROM {self._leases} WHERE token = ?", [token])
+
+    async def ensure(
+        self, prompt: str, tools: Sequence[Mapping[str, Any]], start_build: StartBuild
+    ) -> EnsuredGraph:
+        """The graph for ``prompt``, or the start of its build; never waits for a build.
+
+        A stored graph whose policy appears in ``prompt`` serves it. Otherwise the caller claims
+        the build lease for this exact prompt; the winner calls ``start_build(prompt, tools,
+        token)``, which must start a build that outlives the call and releases the lease when it
+        ends (``DetachedBuild``). The prompt itself is the policy the graph is built from and
+        matched by, so later calls with the same prompt find it."""
+        found = await self.get_for(prompt)
+        if found is None:
+            found = await self.get_for(prompt, refresh=True)
+        if found is not None:
+            return EnsuredGraph(found, "present")
+        token = await self.claim(prompt)
+        if token is None:
+            return EnsuredGraph(None, "building")
+        try:
+            start_build(prompt, tools, token)
+        except Exception:
+            await self.release(token)
+            raise
+        return EnsuredGraph(None, "started", token)
+
+    async def clear(self) -> None:
+        """Delete this namespace's graphs and leases."""
+        db = self._db()
+        await db.execute(f"DROP TABLE IF EXISTS {self._graphs}")
+        await db.execute(f"DROP TABLE IF EXISTS {self._leases}")
+        _CACHE.pop((self.database_id, self.namespace), None)
+
+
+@dataclass(frozen=True)
+class DetachedBuild:
+    """Starts ``deploy`` in its own process session, so the build survives the call's process.
+
+    The prompt and the tools go to files in ``workdir``; the build's output goes to
+    ``kg-build-<prompt sha256[:12]>.log`` there; the build releases its lease when it ends."""
+
+    database_id: str
+    model: str
+    reasoning: str | None = None
+    namespace: str = ""
+    workdir: str = ""
+    python: str = sys.executable
+
+    def command(self, prompt_file: str, tools_file: str, token: str) -> list[str]:
+        command = [
+            self.python, "-m", "livekit.agents.beta.knowledge_graph", "deploy",
+            "--policy", prompt_file, "--tools", tools_file, "--model", self.model,
+            "--database", self.database_id, "--lease", token,
+        ]  # fmt: skip
+        if self.reasoning:
+            command += ["--reasoning", self.reasoning]
+        if self.namespace:
+            command += ["--namespace", self.namespace]
+        return command
+
+    def log_path(self, prompt: str, folder: Path) -> Path:
+        return folder / f"kg-build-{hashlib.sha256(prompt.encode()).hexdigest()[:12]}.log"
+
+    def __call__(self, prompt: str, tools: Sequence[Mapping[str, Any]], token: str) -> None:
+        folder = Path(self.workdir or tempfile.mkdtemp(prefix="kg-build-"))
+        folder.mkdir(parents=True, exist_ok=True)
+        prompt_file = folder / f"prompt-{token}.md"
+        tools_file = folder / f"tools-{token}.json"
+        prompt_file.write_text(prompt)
+        tools_file.write_text(json.dumps(list(tools)))
+        log = self.log_path(prompt, folder).open("ab")
+        try:
+            subprocess.Popen(  # noqa: S603 - the command is this module, with file arguments
+                self.command(str(prompt_file), str(tools_file), token),
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+        finally:
+            log.close()
 
 
 class LocalKnowledgeGraphs:
@@ -685,8 +844,8 @@ async def _create_database() -> str:
     return await create_project_database()
 
 
-def _open_store(database_id: str) -> KnowledgeGraphStore:
-    return KnowledgeGraphStore(database_id)
+def _open_store(database_id: str, namespace: str = "") -> KnowledgeGraphStore:
+    return KnowledgeGraphStore(database_id, namespace=namespace)
 
 
 async def _cli_main(argv: Sequence[str]) -> int:
@@ -712,7 +871,42 @@ async def _cli_main(argv: Sequence[str]) -> int:
     deploy.add_argument(
         "--out", default=None, help="also write the graph row to this JSON file, before storing it"
     )
+    deploy.add_argument("--namespace", default="", help="the namespace the graph is stored in")
+    deploy.add_argument(
+        "--lease", default=None, help="the build lease this run holds; released when it ends"
+    )
+    clear = commands.add_parser("clear", help="delete one namespace's graphs and build leases")
+    clear.add_argument("--database", required=True, help="the project database (DB_...)")
+    clear.add_argument("--namespace", required=True, help="the namespace to clear")
     args = parser.parse_args(list(argv))
+
+    if args.command == "clear":
+        if not args.namespace:
+            print("clear needs a non-empty --namespace", file=sys.stderr)
+            return 2
+        store = _open_store(args.database, args.namespace)
+        try:
+            await store.clear()
+        finally:
+            await store.aclose()
+        print(f"{args.database}: cleared namespace {args.namespace}")
+        return 0
+    if args.lease:
+        try:
+            return await _deploy(args)
+        finally:
+            # done or failed, the lease goes, so a later call can build again
+            store = _open_store(args.database or "", args.namespace)
+            try:
+                await store.release(args.lease)
+            except Exception as e:
+                print(f"lease not released: {type(e).__name__}: {e}", file=sys.stderr)
+            finally:
+                await store.aclose()
+    return await _deploy(args)
+
+
+async def _deploy(args: argparse.Namespace) -> int:
 
     if args.source is None and not (args.policy and args.tools and args.model):
         print("deploy needs --policy, --tools and --model, or --from FILE", file=sys.stderr)
@@ -728,7 +922,7 @@ async def _cli_main(argv: Sequence[str]) -> int:
         if graph is None:
             print(f"{args.source} holds no graph row (policy and graph)", file=sys.stderr)
             return 2
-        await _store(database_id, graph)
+        await _store(database_id, graph, args.namespace)
         _summary(database_id, graph, "stored")
         print(database_id)
         return 0
@@ -739,7 +933,7 @@ async def _cli_main(argv: Sequence[str]) -> int:
         print("--tools must hold a JSON list of tool schemas", file=sys.stderr)
         return 2
     # the lookup's connection is closed before the build, which takes minutes
-    store = _open_store(database_id)
+    store = _open_store(database_id, args.namespace)
     try:
         stored = await store.has(policy)
     finally:
@@ -754,8 +948,11 @@ async def _cli_main(argv: Sequence[str]) -> int:
     if args.out:
         Path(args.out).write_text(json.dumps(_row(graph), indent=2) + "\n")
         print(f"wrote the graph to {args.out}")
-    _summary(database_id, graph, f"built in {time.monotonic() - started:.0f} s")
-    await _store(database_id, graph)
+    elapsed = time.monotonic() - started
+    procedures = len(graph.graph.get("procedures") or [])
+    print(f"knowledge graph built: {procedures} procedures in {elapsed:.0f} s")
+    _summary(database_id, graph, f"built in {elapsed:.0f} s")
+    await _store(database_id, graph, args.namespace)
     _summary(database_id, graph, "stored")
     print(database_id)
     return 0
@@ -800,8 +997,8 @@ def _graph_from_file(path: Path, policy_text: str | None = None) -> KnowledgeGra
     )
 
 
-async def _store(database_id: str, graph: KnowledgeGraph) -> None:
-    store = _open_store(database_id)
+async def _store(database_id: str, graph: KnowledgeGraph, namespace: str = "") -> None:
+    store = _open_store(database_id, namespace)
     try:
         await store.put(graph)
     finally:

@@ -314,7 +314,11 @@ async def test_deploy_creates_a_database_builds_and_skips_a_stored_policy(
     monkeypatch.setattr(kg, "_create_database", create)
     monkeypatch.setattr(kg, "_cli_llm", make)
     monkeypatch.setattr(
-        kg, "_open_store", lambda database_id: KnowledgeGraphStore(database_id, database=db)
+        kg,
+        "_open_store",
+        lambda database_id, namespace="": KnowledgeGraphStore(
+            database_id, namespace=namespace, database=db
+        ),
     )
     args = [
         "deploy",
@@ -544,7 +548,11 @@ async def test_a_failed_store_keeps_the_build_and_from_stores_it_without_a_build
 
     monkeypatch.setattr(kg, "_cli_llm", make)
     monkeypatch.setattr(
-        kg, "_open_store", lambda database_id: KnowledgeGraphStore(database_id, database=failing)
+        kg,
+        "_open_store",
+        lambda database_id, namespace="": KnowledgeGraphStore(
+            database_id, namespace=namespace, database=failing
+        ),
     )
     out = tmp_path / "graph.json"
     args = [
@@ -572,7 +580,11 @@ async def test_a_failed_store_keeps_the_build_and_from_stores_it_without_a_build
 
     working = ClosingDatabase(events)
     monkeypatch.setattr(
-        kg, "_open_store", lambda database_id: KnowledgeGraphStore(database_id, database=working)
+        kg,
+        "_open_store",
+        lambda database_id, namespace="": KnowledgeGraphStore(
+            database_id, namespace=namespace, database=working
+        ),
     )
     assert await kg._cli_main(["deploy", "--database", "DB_kept", "--from", str(out)]) == 0
     assert len(models) == 1  # nothing built again
@@ -591,7 +603,11 @@ async def test_from_takes_a_bare_map_with_its_policy(
     (tmp_path / "map.json").write_text(json.dumps(bare))
     db = ClosingDatabase([])
     monkeypatch.setattr(
-        kg, "_open_store", lambda database_id: KnowledgeGraphStore(database_id, database=db)
+        kg,
+        "_open_store",
+        lambda database_id, namespace="": KnowledgeGraphStore(
+            database_id, namespace=namespace, database=db
+        ),
     )
 
     assert (
@@ -671,3 +687,232 @@ async def test_an_error_that_may_have_applied_is_not_sent_again() -> None:
         await db.execute("INSERT INTO t VALUES (1)")
     assert len(sockets) == 1 and sockets[0].refuse == ["commit_unknown_result"]
     await db.aclose()
+
+
+# --- building on a first call -------------------------------------------------------------
+
+PROMPT = "Speak briefly.\n\n" + POLICY + "\nNever read ids aloud."
+
+
+class Builds:
+    """A stand-in for the detached build: records what it was asked to start."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.started: list[tuple[str, str]] = []
+        self.fail = fail
+
+    def __call__(self, prompt: str, tools: Sequence[Any], token: str) -> None:
+        if self.fail:
+            raise OSError("no such executable")
+        self.started.append((prompt, token))
+
+
+async def test_concurrent_first_calls_start_exactly_one_build() -> None:
+    import asyncio
+
+    db = SqliteDatabase()
+    builds = Builds()
+    stores = [KnowledgeGraphStore("DB_kg", namespace="smoke", database=db) for _ in range(5)]
+
+    results = await asyncio.gather(*(s.ensure(PROMPT, TOOLS, builds) for s in stores))
+
+    assert sorted(r.status for r in results) == ["building"] * 4 + ["started"]
+    assert len(builds.started) == 1 and builds.started[0][0] == PROMPT
+    assert all(r.graph is None for r in results)
+
+
+async def test_a_built_graph_serves_later_calls_with_the_same_prompt() -> None:
+    db = SqliteDatabase()
+    store = KnowledgeGraphStore("DB_kg", namespace="smoke", database=db)
+    first = await store.ensure(PROMPT, TOOLS, Builds())
+    assert first.status == "started"
+    # the builder stores the graph of the whole prompt and lets the lease go
+    await KnowledgeGraphStore("DB_kg", namespace="smoke", database=db).put(graph_of(PROMPT))
+    await store.release(first.lease)
+
+    later = await store.ensure(PROMPT, TOOLS, Builds())
+    assert later.status == "present" and later.graph is not None and later.graph.policy == PROMPT
+
+
+async def test_an_expired_lease_is_taken_over() -> None:
+    db = SqliteDatabase()
+    store = KnowledgeGraphStore("DB_kg", namespace="smoke", database=db)
+    assert await store.claim(PROMPT, ttl=-1) is not None  # a builder that crashed long ago
+    builds = Builds()
+
+    again = await store.ensure(PROMPT, TOOLS, builds)
+
+    assert again.status == "started" and len(builds.started) == 1
+
+
+async def test_a_build_that_cannot_start_releases_its_lease() -> None:
+    db = SqliteDatabase()
+    store = KnowledgeGraphStore("DB_kg", namespace="smoke", database=db)
+    with pytest.raises(OSError):
+        await store.ensure(PROMPT, TOOLS, Builds(fail=True))
+    assert (await store.ensure(PROMPT, TOOLS, Builds())).status == "started"
+
+
+async def test_a_failed_build_releases_its_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "prompt.md").write_text(PROMPT)
+    (tmp_path / "tools.json").write_text(json.dumps(TOOLS))
+    db = SqliteDatabase()
+    store = KnowledgeGraphStore("DB_kg", namespace="smoke", database=db)
+    token = await store.claim(PROMPT)
+    assert token is not None
+    monkeypatch.setattr(kg, "_cli_llm", lambda model, reasoning: FakeLLM(["not json"]))
+    monkeypatch.setattr(
+        kg,
+        "_open_store",
+        lambda database_id, namespace="": KnowledgeGraphStore(
+            database_id, namespace=namespace, database=db
+        ),
+    )
+
+    with pytest.raises(PolicyPlanError):
+        await kg._cli_main(
+            [
+                "deploy",
+                "--policy",
+                str(tmp_path / "prompt.md"),
+                "--tools",
+                str(tmp_path / "tools.json"),
+                "--model",
+                "m",
+                "--database",
+                "DB_kg",
+                "--namespace",
+                "smoke",
+                "--lease",
+                token,
+            ]
+        )
+
+    assert await store.claim(PROMPT) is not None  # the lease went with the failure
+
+
+async def test_a_lease_holder_builds_and_stores_in_its_namespace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "prompt.md").write_text(PROMPT)
+    (tmp_path / "tools.json").write_text(json.dumps(TOOLS))
+    db = SqliteDatabase()
+    store = KnowledgeGraphStore("DB_kg", namespace="smoke", database=db)
+    token = await store.claim(PROMPT)
+    assert token is not None
+    monkeypatch.setattr(kg, "_cli_llm", lambda model, reasoning: compiler())
+    monkeypatch.setattr(
+        kg,
+        "_open_store",
+        lambda database_id, namespace="": KnowledgeGraphStore(
+            database_id, namespace=namespace, database=db
+        ),
+    )
+
+    assert (
+        await kg._cli_main(
+            [
+                "deploy",
+                "--policy",
+                str(tmp_path / "prompt.md"),
+                "--tools",
+                str(tmp_path / "tools.json"),
+                "--model",
+                "m",
+                "--database",
+                "DB_kg",
+                "--namespace",
+                "smoke",
+                "--lease",
+                token,
+            ]
+        )
+        == 0
+    )
+
+    assert "knowledge graph built: 1 procedures in" in capsys.readouterr().out
+    found = await KnowledgeGraphStore("DB_kg", namespace="smoke", database=db).get_for(
+        PROMPT, refresh=True
+    )
+    assert found is not None and found.policy == PROMPT
+    # the default namespace and another one do not see it
+    assert await KnowledgeGraphStore("DB_kg", database=db).get_for(PROMPT, refresh=True) is None
+    assert (
+        await KnowledgeGraphStore("DB_kg", namespace="other", database=db).get_for(PROMPT) is None
+    )
+    assert await store.claim(PROMPT) is not None  # released
+
+
+async def test_clear_removes_one_namespace_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    db = SqliteDatabase()
+    await KnowledgeGraphStore("DB_kg", namespace="smoke", database=db).put(graph_of(PROMPT))
+    await KnowledgeGraphStore("DB_kg", namespace="smoke", database=db).claim(PROMPT)
+    await KnowledgeGraphStore("DB_kg", database=db).put(graph_of(POLICY))
+    monkeypatch.setattr(
+        kg,
+        "_open_store",
+        lambda database_id, namespace="": KnowledgeGraphStore(
+            database_id, namespace=namespace, database=db
+        ),
+    )
+
+    assert await kg._cli_main(["clear", "--database", "DB_kg", "--namespace", "smoke"]) == 0
+
+    smoke = KnowledgeGraphStore("DB_kg", namespace="smoke", database=db)
+    assert await smoke.get_for(PROMPT, refresh=True) is None
+    assert await smoke.claim(PROMPT) is not None
+    assert await KnowledgeGraphStore("DB_kg", database=db).get_for(PROMPT, refresh=True) is not None
+
+
+def test_a_namespace_is_a_plain_name() -> None:
+    with pytest.raises(ValueError):
+        KnowledgeGraphStore("DB_kg", namespace="x; DROP TABLE y")
+
+
+def test_the_detached_build_runs_deploy_in_its_own_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[dict[str, Any]] = []
+
+    def popen(command: list[str], **kwargs: Any) -> None:
+        started.append({"command": command, **kwargs})
+
+    monkeypatch.setattr(kg.subprocess, "Popen", popen)
+    build = kg.DetachedBuild(
+        "DB_kg",
+        "google/gemini-4-neon",
+        reasoning="high",
+        namespace="smoke",
+        workdir=str(tmp_path),
+        python="/venv/bin/python",
+    )
+
+    build(PROMPT, TOOLS, "tok123")
+
+    [run] = started
+    assert run["command"] == [
+        "/venv/bin/python",
+        "-m",
+        "livekit.agents.beta.knowledge_graph",
+        "deploy",
+        "--policy",
+        str(tmp_path / "prompt-tok123.md"),
+        "--tools",
+        str(tmp_path / "tools-tok123.json"),
+        "--model",
+        "google/gemini-4-neon",
+        "--database",
+        "DB_kg",
+        "--lease",
+        "tok123",
+        "--reasoning",
+        "high",
+        "--namespace",
+        "smoke",
+    ]
+    assert run["start_new_session"] is True and run["stdin"] is kg.subprocess.DEVNULL
+    assert (tmp_path / "prompt-tok123.md").read_text() == PROMPT
+    assert json.loads((tmp_path / "tools-tok123.json").read_text()) == TOOLS
+    assert list(tmp_path.glob("kg-build-*.log"))
