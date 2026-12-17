@@ -32,12 +32,20 @@ pub fn validate_voice(state: &SessionSnapshot, agent: &str) -> Result<(), Invali
         .get(&state.root_frame_id)
         .ok_or_else(|| Invalid("the conversation has no root agent".into()))?;
     if root.agent_name != agent {
-        return Err(Invalid(format!(
-            "saved voice agent {:?} does not match configured agent {agent:?}",
-            root.agent_name,
-        )));
+        return Err(Invalid(agent_mismatch(&root.agent_name, agent)));
     }
     Ok(())
+}
+
+/// Why a saved conversation refuses another root agent, and what the developer can change:
+/// entry points sharing a partition (such as a chat door and a phone door) resume one root
+/// agent, so their agents need one name.
+pub(crate) fn agent_mismatch(saved: &str, configured: &str) -> String {
+    format!(
+        "the saved conversation belongs to agent {saved:?}, not the configured agent \
+         {configured:?}: entry points that share a partition must give their agents the same \
+         name, or use separate partition keys"
+    )
 }
 
 /// An unknown tool outcome cannot be made safe by changing the conversation's delivery mode.

@@ -186,7 +186,13 @@ impl SessionConfig {
             return Err(RoutingError::MaxDepth { max_depth: self.max_depth });
         }
         let root = state.frames.get(&state.root_frame_id).ok_or_else(|| invalid("missing root"))?;
-        if root.agent_name != self.root_agent || root.parent.is_some() {
+        if root.agent_name != self.root_agent {
+            return Err(invalid(&super::resume::agent_mismatch(
+                &root.agent_name,
+                &self.root_agent,
+            )));
+        }
+        if root.parent.is_some() {
             return Err(invalid("root definition or parent changed"));
         }
         let mut chain = state.ancestors.clone();
