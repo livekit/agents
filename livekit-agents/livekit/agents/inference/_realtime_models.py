@@ -14,6 +14,7 @@ GoogleRealtimeModels = Literal[
     "google/gemini-3.8-live-extended-thinking",
     "google/gemini-4-live",
     "google/gemini-live",
+    "google/gemini-live-extended-thinking",
     "google/gemini-live-1",
 ]
 

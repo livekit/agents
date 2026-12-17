@@ -1487,6 +1487,11 @@ class _ConsoleWorker:
         self._closed = False
 
     def start(self) -> None:
+        # the server loop runs off the main thread, where AgentServer.run cannot import
+        # plugins for thread-executor jobs: do it here
+        from ..inference import _preload_plugins
+
+        _preload_plugins()
         self._thread = threading.Thread(target=self._worker_thread)
         self._thread.start()
 

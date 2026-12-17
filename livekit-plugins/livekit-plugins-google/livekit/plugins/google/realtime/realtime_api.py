@@ -8,7 +8,7 @@ import math
 import os
 import time
 import weakref
-from collections.abc import AsyncIterable, AsyncIterator, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
@@ -19,7 +19,7 @@ from google.auth._default_async import default_async
 from google.genai import Client as GenAIClient, types
 from google.genai.live import AsyncSession
 from livekit import rtc
-from livekit.agents import APIConnectionError, LanguageCode, llm, utils
+from livekit.agents import APIConnectionError, APITimeoutError, LanguageCode, llm, utils
 from livekit.agents.llm._provider_format.utils import _DEFAULT_INLINE_INSTRUCTIONS_TEMPLATE
 from livekit.agents.metrics import RealtimeModelMetrics
 from livekit.agents.metrics.base import Metadata
@@ -43,6 +43,8 @@ from ._avatar_stream import (
 )
 
 if TYPE_CHECKING:
+    from livekit.agents.inference._realtime_models import GoogleRealtimeModels
+
     from .avatar import AvatarSession
 
 INPUT_AUDIO_SAMPLE_RATE = 16000
@@ -126,6 +128,21 @@ _AVATAR_SPEECH_ONSET = 0.1
 # google-genai uses when no version is given, where the handshake fails with a bare 404.
 # Only a fallback: api_version, http_options or GOOGLE_GENAI_API_VERSION still wins.
 DEFAULT_GEMINI_API_VERSION = "v1beta"
+
+# LiveKit Inference serves Gemini's own Live protocol under this path of the inference URL.
+INFERENCE_GEMINI_PATH = "/gemini"
+
+# UPDATE_ALL_INSTANCES(GEMINI_LIVE_INFERENCE_ALIASES): the STS catalog aliases in
+# livekit/cloud-config. The plugin picks per-model defaults by name, so an alias goes in as
+# the model it names.
+INFERENCE_MODEL_ALIASES: dict[str, str] = {
+    "gemini-live": "gemini-3.8-live",
+    "gemini-live-extended-thinking": "gemini-3.8-live-extended-thinking",
+}
+
+# Google closes this model's session with 1007 when the setup sets no thinking level.
+# LOW is what LiveKit Inference's OpenAI-compatible endpoint sends for it.
+MODELS_REQUIRING_THINKING_LEVEL: frozenset[str] = frozenset({"gemini-3.8-live-extended-thinking"})
 
 # Known VertexAI models for the Live API
 # See: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/live-api
@@ -265,6 +282,98 @@ def _warn_scheduling_rejected_by_thinking(model: str) -> None:
         f"tool_response_scheduling will be ignored: '{model}' rejects scheduling on tool "
         "responses when thinking_level is above MINIMAL."
     )
+
+
+def _merge_inference_headers(
+    headers: dict[str, str], inference_headers: dict[str, str]
+) -> dict[str, str]:
+    """`headers` with `inference_headers` over them, matching names case-insensitively.
+
+    The websocket handshake refuses two user agents that differ only in case, so a caller's
+    is folded into the one lower-case `user-agent` that google-genai adds its label to.
+    """
+    merged = dict(headers)
+    for name, value in inference_headers.items():
+        for existing in [k for k in merged if k.lower() == name.lower()]:
+            given = merged.pop(existing)
+            if name.lower() == "user-agent":
+                value = f"{value} {given}"
+        merged[name] = value
+    return merged
+
+
+@contextlib.asynccontextmanager
+async def _bounded_connect(
+    connect: contextlib.AbstractAsyncContextManager[AsyncSession], timeout: float | None
+) -> AsyncIterator[AsyncSession]:
+    """Enter `connect` within `timeout` seconds; the open session itself has no deadline.
+
+    google-genai's own timeouts end at the websocket upgrade, and it then waits for
+    setupComplete with none.
+    """
+    if timeout is None:
+        async with connect as session:
+            yield session
+        return
+    async with contextlib.AsyncExitStack() as stack:
+        try:
+            session = await asyncio.wait_for(stack.enter_async_context(connect), timeout)
+        except asyncio.TimeoutError as e:
+            raise APITimeoutError(f"Gemini Live did not complete setup within {timeout} s") from e
+        yield session
+
+
+# close codes after which the same connect can succeed: going away, abnormal closure, a
+# server error, a restart, try again later, a bad gateway
+_RETRYABLE_CLOSE_CODES = frozenset({1001, 1006, 1011, 1012, 1013, 1014})
+
+
+def _close_code(error: BaseException) -> int | None:
+    """The WebSocket close code: websockets carries it in rcvd, google-genai's APIError in code."""
+    if hasattr(error, "rcvd"):  # websockets deprecated ConnectionClosed.code
+        # no close frame received is an abnormal closure (RFC 6455 7.1.5)
+        code = 1006 if error.rcvd is None else getattr(error.rcvd, "code", None)
+    else:
+        code = getattr(error, "code", None)
+    return code if isinstance(code, int) else None
+
+
+def _inference_retryable(error: BaseException) -> bool:
+    """Whether a failed connect through LiveKit Inference can succeed on a retry.
+
+    Only transient failures qualify: a timeout, a dropped or refused network connection, a
+    retryable close code, or a 5xx. A refusal (close 1008, a 4xx on the upgrade) and a local
+    failure such as a bad tool schema fail the same way every time.
+    """
+    if isinstance(error, (APITimeoutError, asyncio.TimeoutError, OSError)):
+        return True
+    for exc in (error, error.__cause__, error.__context__):
+        if exc is None:
+            continue
+        # websockets raises InvalidMessage from an EOFError when the upgrade response is cut off
+        if isinstance(exc, (EOFError, OSError)):
+            return True
+        code = _close_code(exc)
+        if code is not None and (code in _RETRYABLE_CLOSE_CODES or 500 <= code < 600):
+            return True
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if isinstance(status, int) and 500 <= status < 600:
+            return True
+    return False
+
+
+# reconnect this long before a goAway's deadline, so the new session opens before the cut
+_GO_AWAY_MARGIN = 1.0
+
+
+def _parse_duration(value: str | None) -> float | None:
+    """Seconds in a protobuf JSON duration such as "50s" or "0.5s"; None if it is not one."""
+    if not value or not value.endswith("s"):
+        return None
+    try:
+        return float(value[:-1])
+    except ValueError:
+        return None
 
 
 @dataclass
@@ -449,6 +558,10 @@ class _RealtimeOptions:
     labels: NotGivenOr[dict[str, str]] = NOT_GIVEN
     avatar_config: NotGivenOr[types.AvatarConfig] = NOT_GIVEN
     credentials: google.auth.credentials.Credentials | None = None
+    inference_model: str | None = None
+    """The LiveKit Inference model id, set when the session goes through LiveKit Inference."""
+    inference_headers: Callable[[], dict[str, str]] | None = None
+    """Builds the LiveKit Inference headers, a fresh access token included, for each connect."""
 
 
 @dataclass
@@ -789,10 +902,12 @@ class RealtimeModel(llm.RealtimeModel):
 
     @property
     def model(self) -> str:
-        return self._opts.model
+        return self._opts.inference_model or self._opts.model
 
     @property
     def provider(self) -> str:
+        if self._opts.inference_headers is not None:
+            return "livekit"
         if self._opts.vertexai:
             return "Vertex AI"
         else:
@@ -852,6 +967,104 @@ class RealtimeModel(llm.RealtimeModel):
         pass
 
 
+class GeminiRealtime(RealtimeModel):
+    """Gemini Live through LiveKit Inference, on Gemini's own Live protocol.
+
+    LiveKit Inference relays the session to Google, so it needs LiveKit credentials and no
+    Google API key. This is ``livekit.agents.inference.GeminiRealtime``, and
+    ``llm="google/<model>"`` resolves to it when this plugin is installed.
+    """
+
+    def __init__(
+        self,
+        model: GoogleRealtimeModels | str,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        api_secret: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """
+        Args:
+            model (str): The LiveKit Inference model id, for example ``google/gemini-4-live``.
+            base_url (str, optional): The LiveKit Inference URL, which must be https. Defaults
+                to ``LIVEKIT_INFERENCE_URL``, or LiveKit Cloud.
+            api_key (str, optional): The LiveKit API key. Defaults to ``LIVEKIT_API_KEY``.
+            api_secret (str, optional): The LiveKit API secret. Defaults to
+                ``LIVEKIT_API_SECRET``.
+            **kwargs: Any other :class:`RealtimeModel` argument except ``vertexai``,
+                ``project``, ``location`` and ``credentials``.
+        """
+        # lazily, so the rest of the plugin still imports against an older livekit-agents
+        from livekit.agents.inference._utils import (
+            create_access_token,
+            get_default_inference_url,
+            get_inference_headers,
+            resolve_credentials,
+        )
+
+        if not model.startswith("google/"):
+            raise ValueError(f"GeminiRealtime runs google/ models, got {model!r}")
+        for name in ("vertexai", "project", "location", "credentials"):
+            if kwargs.get(name) not in (None, NOT_GIVEN, False):
+                raise ValueError(f"'{name}' does not apply to LiveKit Inference")
+            kwargs.pop(name, None)
+
+        model_id = model.removeprefix("google/")
+        model_id = INFERENCE_MODEL_ALIASES.get(model_id, model_id)
+        thinking_config = kwargs.get("thinking_config", NOT_GIVEN)
+        # Gemini refuses a config that sets both thinking_budget and thinking_level
+        if model_id in MODELS_REQUIRING_THINKING_LEVEL and (
+            not is_given(thinking_config)
+            or (thinking_config.thinking_level is None and thinking_config.thinking_budget is None)
+        ):
+            kwargs["thinking_config"] = (
+                thinking_config.model_copy(update={"thinking_level": types.ThinkingLevel.LOW})
+                if is_given(thinking_config)
+                else types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
+            )
+
+        inference_url = (base_url or get_default_inference_url()).rstrip("/")
+        if not inference_url.startswith("https://"):
+            # google-genai dials wss:// whatever the scheme, which a plain-HTTP server refuses
+            raise ValueError(
+                f"Gemini Live through LiveKit Inference needs an https:// URL, got {inference_url}"
+            )
+
+        lk_api_key, lk_api_secret = resolve_credentials(api_key, api_secret)
+        http_options = kwargs.pop("http_options", NOT_GIVEN)
+        http_options = http_options.model_copy() if is_given(http_options) else types.HttpOptions()
+        http_options.base_url = inference_url + INFERENCE_GEMINI_PATH
+        if not http_options.api_version and not kwargs.get("api_version"):
+            # LiveKit Inference serves v1beta and v1alpha only: GOOGLE_GENAI_API_VERSION, read
+            # when no version is set, must not move it. Affective dialog still takes v1alpha
+            http_options.api_version = DEFAULT_GEMINI_API_VERSION
+        if http_options.timeout is None:
+            conn_options = kwargs.get("conn_options", DEFAULT_API_CONNECT_OPTIONS)
+            http_options.timeout = int(conn_options.timeout * 1000)
+
+        def inference_headers() -> dict[str, str]:
+            headers = get_inference_headers()
+            headers["Authorization"] = f"Bearer {create_access_token(lk_api_key, lk_api_secret)}"
+            # google-genai adds its own lower-case user-agent, and a second User-Agent fails
+            # the handshake; given under its key, ours is kept and genai's label prepended
+            if user_agent := headers.pop("User-Agent", None):
+                headers["user-agent"] = user_agent
+            return headers
+
+        super().__init__(
+            model=model_id,
+            # google-genai opens no Gemini API socket without a key; LiveKit Inference
+            # authenticates the bearer token and ignores this one
+            api_key="livekit-inference",
+            vertexai=False,
+            http_options=http_options,
+            **kwargs,
+        )
+        self._opts.inference_model = model
+        self._opts.inference_headers = inference_headers
+
+
 class RealtimeSession(llm.RealtimeSession):
     # set in __init__; the default keeps a session built without it on the default path
     _live1 = False
@@ -873,41 +1086,10 @@ class RealtimeSession(llm.RealtimeSession):
             samples_per_channel=INPUT_AUDIO_SAMPLE_RATE // 20,
         )
 
-        api_version = self._opts.api_version
-        if (
-            not api_version
-            and (self._opts.enable_affective_dialog or self._opts.proactivity)
-            and not self._opts.vertexai
-        ):
-            api_version = "v1alpha"
-
-        http_options = (
-            self._opts.http_options.model_copy()
-            if self._opts.http_options
-            else types.HttpOptions(timeout=int(self._opts.conn_options.timeout * 1000))
-        )
-        if api_version:
-            http_options.api_version = api_version
-        elif not self._opts.vertexai and not http_options.api_version:
-            # google-genai reads GOOGLE_GENAI_API_VERSION only when http_options has no
-            # version, and lets any value that isn't None override it, a blank one included.
-            # So a blank version counts as none: leave the variable to the SDK when it is set,
-            # and fall back to v1beta when it isn't.
-            http_options.api_version = (
-                None if os.environ.get("GOOGLE_GENAI_API_VERSION") else DEFAULT_GEMINI_API_VERSION
-            )
-        if not http_options.headers:
-            http_options.headers = {}
-        http_options.headers["x-goog-api-client"] = f"livekit-agents/{__version__}"
-
-        self._client = GenAIClient(
-            api_key=self._opts.api_key,
-            vertexai=self._opts.vertexai,
-            project=self._opts.project,
-            location=self._opts.location,
-            credentials=self._opts.credentials,
-            http_options=http_options,
-        )
+        self._client = self._new_client()
+        self._connect_attempted = False
+        self._reconnect_when_quiet = False
+        self._go_away_timer: asyncio.TimerHandle | None = None
 
         self._main_atask = asyncio.create_task(self._main_task(), name="gemini-realtime-session")
 
@@ -994,7 +1176,6 @@ class RealtimeSession(llm.RealtimeSession):
         self._history_seeded = False
         self._history_drop_warned = False
         self._model_turns_drop_warned = False
-        self._tools_warned = False
         self._has_connected = False
         # chat ctx items and reply requests sent since the last resumption handle, which a
         # resume sends again
@@ -1408,12 +1589,6 @@ class RealtimeSession(llm.RealtimeSession):
         conversation. Function tools seen before the first connect are all declared, and
         `_tools` is the set allowed now: calls to the others are refused. A tool the server
         doesn't have as currently defined is declared on the next new session."""
-        if tool_ctx.flatten() and not self._above_minimal_thinking() and not self._tools_warned:
-            self._tools_warned = True
-            logger.warning(
-                f"Model '{self._opts.model}' calls tools only with thinking_level LOW, MEDIUM "
-                "or HIGH; at MINIMAL (or unset) it answers without them."
-            )
         self._tools = tool_ctx
         self._allowed_tools = {
             tool.id: self._known_declaration(tool)
@@ -1654,6 +1829,8 @@ class RealtimeSession(llm.RealtimeSession):
                     self._signal_interrupt()
                 else:
                     self.interrupt()
+            # a request that never started a reply no longer holds off a goAway's reconnect
+            self._reconnect_if_quiet()
 
         fut.add_done_callback(_on_fut_done)
 
@@ -1743,6 +1920,46 @@ class RealtimeSession(llm.RealtimeSession):
         except Exception:
             logger.warning("failed to close the genai client", exc_info=True)
 
+    def _new_client(self) -> GenAIClient:
+        api_version = self._opts.api_version
+        if (
+            not api_version
+            and (self._opts.enable_affective_dialog or self._opts.proactivity)
+            and not self._opts.vertexai
+        ):
+            api_version = "v1alpha"
+
+        http_options = (
+            self._opts.http_options.model_copy()
+            if self._opts.http_options
+            else types.HttpOptions(timeout=int(self._opts.conn_options.timeout * 1000))
+        )
+        if api_version:
+            http_options.api_version = api_version
+        elif not self._opts.vertexai and not http_options.api_version:
+            # google-genai reads GOOGLE_GENAI_API_VERSION only when http_options has no
+            # version, and lets any value that isn't None override it, a blank one included.
+            # So a blank version counts as none: leave the variable to the SDK when it is set,
+            # and fall back to v1beta when it isn't.
+            http_options.api_version = (
+                None if os.environ.get("GOOGLE_GENAI_API_VERSION") else DEFAULT_GEMINI_API_VERSION
+            )
+        http_options.headers = dict(http_options.headers or {})
+        if self._opts.inference_headers is not None:
+            http_options.headers = _merge_inference_headers(
+                http_options.headers, self._opts.inference_headers()
+            )
+        http_options.headers["x-goog-api-client"] = f"livekit-agents/{__version__}"
+
+        return GenAIClient(
+            api_key=self._opts.api_key,
+            vertexai=self._opts.vertexai,
+            project=self._opts.project,
+            location=self._opts.location,
+            credentials=self._opts.credentials,
+            http_options=http_options,
+        )
+
     @utils.log_exceptions(logger=logger)
     async def _main_task(self) -> None:
         max_retries = self._opts.conn_options.max_retry
@@ -1752,6 +1969,10 @@ class RealtimeSession(llm.RealtimeSession):
             await self._close_active_session()
 
             self._session_should_close.clear()
+            self._reconnect_when_quiet = False
+            if self._go_away_timer is not None:
+                self._go_away_timer.cancel()
+                self._go_away_timer = None
             if self._fresh_session_needed:
                 # cleared only now, after the old receive task can no longer store a handle
                 self._fresh_session_needed = False
@@ -1764,11 +1985,22 @@ class RealtimeSession(llm.RealtimeSession):
                 # new session declares only the tools allowed now
                 self._declare_allowed_tools(keep_function_tools=not self._has_connected)
             try:
+                if self._opts.inference_headers is not None and self._connect_attempted:
+                    # the LiveKit Inference token in the client's headers expires
+                    try:
+                        await self._client.aio.aclose()
+                    except Exception:
+                        logger.warning("failed to close the genai client", exc_info=True)
+                    self._client = self._new_client()
+                self._connect_attempted = True
                 config = self._build_connect_config()
                 logger.debug("connecting to Gemini Realtime API")
                 t0 = time.perf_counter()
-                async with self._client.aio.live.connect(
-                    model=self._opts.model, config=config
+                async with _bounded_connect(
+                    self._client.aio.live.connect(model=self._opts.model, config=config),
+                    self._opts.conn_options.timeout
+                    if self._opts.inference_headers is not None
+                    else None,
                 ) as session:
                     self._report_connection_acquired(time.perf_counter() - t0)
                     self._session_id = session.session_id
@@ -1980,8 +2212,10 @@ class RealtimeSession(llm.RealtimeSession):
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                # Provide a hint for 1008 errors (often model/API mismatch for unknown models)
-                hint = _get_1008_error_hint(str(e))
+                # Provide a hint for 1008 errors (often model/API mismatch for unknown models);
+                # through LiveKit Inference a 1008 is the gateway's refusal, which names its reason
+                inference = self._opts.inference_headers is not None
+                hint = None if inference else _get_1008_error_hint(str(e))
                 logger.error("Gemini Realtime API error", exc_info=e, extra={"hint": hint})
 
                 if not self._msg_ch.closed:
@@ -2002,8 +2236,12 @@ class RealtimeSession(llm.RealtimeSession):
                         ) from e
 
                     # we shouldn't retry when it's not connected, usually this means incorrect
-                    # parameters or setup
-                    if not session or max_retries == 0:
+                    # parameters or setup. LiveKit Inference also fails a connect for transient
+                    # reasons (no provider available, a draining server), so through it those
+                    # are retried and everything else is final
+                    if (
+                        not session and (not inference or not _inference_retryable(e))
+                    ) or max_retries == 0:
                         self._emit_error(e, recoverable=False)
                         error_msg = "Failed to connect to Gemini Live"
                         if hint:
@@ -2946,6 +3184,20 @@ class RealtimeSession(llm.RealtimeSession):
         gen._done = True
         if lk_google_debug:
             logger.debug("generation done", extra={"lk.pii.generation": str(gen)})
+        self._reconnect_if_quiet()
+
+    def _replying(self) -> bool:
+        """Whether a reply is in flight: one being generated, or one requested and not started.
+
+        A reconnect drops both: the request went out on the old socket.
+        """
+        gen = self._current_generation
+        fut = self._pending_generation_fut
+        return (gen is not None and not gen._done) or (fut is not None and not fut.done())
+
+    def _reconnect_if_quiet(self) -> None:
+        if self._reconnect_when_quiet and not self._replying():
+            self._session_should_close.set()
 
     def _close_output_streams(self, gen: _ResponseGeneration) -> None:
         # ends the audio segment and finalizes the output transcript. called on
@@ -3153,7 +3405,16 @@ class RealtimeSession(llm.RealtimeSession):
     def _handle_go_away(self, go_away: types.LiveServerGoAway) -> None:
         logger.warning("Gemini server will disconnect soon", extra={"time_left": go_away.time_left})
         # TODO(dz): this isn't a seamless reconnection just yet
-        self._session_should_close.set()
+        time_left = _parse_duration(go_away.time_left)
+        if not self._replying() or time_left is None:
+            self._session_should_close.set()
+            return
+        # let the reply in flight finish, then reconnect, but before the server cuts the socket
+        self._reconnect_when_quiet = True
+        if self._go_away_timer is None:
+            self._go_away_timer = asyncio.get_running_loop().call_later(
+                max(time_left - _GO_AWAY_MARGIN, 0.0), self._session_should_close.set
+            )
 
     def commit_audio(self) -> None:
         logger.warning("commit_audio is not supported by Gemini Realtime API")
