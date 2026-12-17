@@ -908,8 +908,10 @@ class RealtimeSession(llm.RealtimeSession):
             )
             return fut
         has_instructions = is_given(instructions) and bool(instructions)
-        if has_instructions and (
-            named := {cid for cid in self._absorbed_replies if cid in instructions}
+        if (
+            is_given(instructions)
+            and instructions
+            and (named := {cid for cid in self._absorbed_replies if cid in instructions})
         ):
             # the framework's reply to a held call's result or update: the voice model speaks
             # the result on its own, and has no use for an update
