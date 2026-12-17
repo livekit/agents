@@ -368,22 +368,21 @@ def _parse(raw: Mapping[str, Any], sections: list[_Section], names: set[str]) ->
     followups = []
     for item in _dicts(raw.get("followups")):
         if item.get("tool") not in names or not item.get("quote") or not item.get("then"):
+            _parse_dropped("follow-up", item, "names an unknown tool, or has no quote or next step")
             continue
         who = "caller" if item.get("who") == "caller" else "agent"
         if who == "agent" and item["then"] not in names:
+            _parse_dropped("follow-up", item, f"its next step {item['then']!r} is not a tool")
             continue
-        cond = item.get("if")
-        if cond is not None and not (
-            isinstance(cond, dict)
-            and cond.get("field")
-            and (isinstance(cond.get("at_least"), list) or isinstance(cond.get("equals"), str))
-        ):
+        cond = _condition(item.get("if"))
+        if cond is False:
+            _parse_dropped("follow-up", item, "its condition is not a field test")
             continue
         followups.append(
             {
                 "tool": item["tool"],
                 "quote": str(item["quote"]).strip(),
-                "if": cond,
+                "if": cond or None,
                 "then": str(item["then"]),
                 "who": who,
             }
@@ -401,6 +400,38 @@ def _parse(raw: Mapping[str, Any], sections: list[_Section], names: set[str]) ->
         "requirements": _dicts(raw.get("requirements")),
         "tool_names": sorted(names),
     }
+
+
+def _scalar(value: object) -> str | None:
+    """A condition's value as text: JSON booleans as ``true``/``false``, numbers as written."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int | float):
+        return str(value)
+    if isinstance(value, str):
+        return value
+    return None
+
+
+def _condition(cond: object) -> dict[str, Any] | None | bool:
+    """A follow-up's ``if`` as the map format keeps it: ``{"field", "equals": text}`` or
+    ``{"field", "at_least": [...]}``; ``None`` for no condition; ``False`` when it is not a field
+    test. A model writes ``equals`` as a JSON boolean or number as often as text."""
+    if cond is None:
+        return None
+    if not isinstance(cond, dict) or not cond.get("field"):
+        return False
+    field = str(cond["field"])
+    if isinstance(cond.get("at_least"), list):
+        return {"field": field, "at_least": [str(f) for f in cond["at_least"]]}
+    equals = _scalar(cond.get("equals"))
+    if equals is None:
+        return False
+    return {"field": field, "equals": equals}
+
+
+def _parse_dropped(what: str, item: Mapping[str, Any], why: str) -> None:
+    logger.warning(f"knowledge graph: dropped {what} of {item.get('tool')!r}: {why}")
 
 
 def _normalised(text: str) -> str:
@@ -658,7 +689,7 @@ async def _followup_pass(
     result_fields: Mapping[str, Sequence[str]] | None,
 ) -> list[dict[str, Any]]:
     """The follow-up rules: one pass per tool whose result fields are known, naming that tool's
-    fields, or one pass over all tools; merged, one per tool and next step."""
+    fields, or one pass over all tools; merged, one per tool, next step and condition field."""
     targets: list[str | None] = [n for n in names if (result_fields or {}).get(n)] or [None]
 
     async def one(tool: str | None) -> list[dict[str, Any]]:
@@ -678,10 +709,15 @@ async def _followup_pass(
             return []
 
     merged: list[dict[str, Any]] = []
-    seen: set[tuple[object, object]] = set()
+    seen: set[tuple[object, object, object]] = set()
     for found in await asyncio.gather(*(one(t) for t in targets)):
         for f in found:
-            key = (f.get("tool"), f.get("then"))
+            cond = f.get("if")
+            key = (
+                f.get("tool"),
+                f.get("then"),
+                cond.get("field") if isinstance(cond, dict) else None,
+            )
             if key not in seen:
                 seen.add(key)
                 merged.append(f)

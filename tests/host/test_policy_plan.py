@@ -912,3 +912,19 @@ def test_conditions_and_prerequisites_ride_in_the_map_format() -> None:
     assert slow.steps[1].after == ("look up line",)
     again = PolicyPlan.from_map_json(plan.to_map_json(), policy=POLICY)
     assert again.procedure("Slow connection") == slow
+
+
+def test_a_map_condition_on_a_boolean_value_holds() -> None:
+    data = sample_map()
+    data["followups"] = [
+        {
+            "tool": "get_line",
+            "quote": FOLLOWUPS["followups"][0]["quote"],
+            "if": {"field": "roaming_enabled", "equals": False},
+            "then": "add_data",
+            "who": "agent",
+        }
+    ]
+    plan = PolicyPlan.from_map_json(data, policy=POLICY)
+    assert plan.followups_for("get_line", json.dumps({"roaming_enabled": False}))
+    assert not plan.followups_for("get_line", json.dumps({"roaming_enabled": True}))

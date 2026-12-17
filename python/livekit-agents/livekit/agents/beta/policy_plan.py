@@ -354,7 +354,13 @@ class PolicyPlan:
                 when = FollowupCondition(
                     field=str(cond["field"]),
                     at_least=tuple(str(f) for f in cond.get("at_least") or []),
-                    equals=str(equals) if isinstance(equals, str) else None,
+                    equals=(
+                        ("true" if equals else "false")
+                        if isinstance(equals, bool)
+                        else str(equals)
+                        if isinstance(equals, str | int | float)
+                        else None
+                    ),
                 )
             followups.append(
                 Followup(

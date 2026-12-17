@@ -1376,3 +1376,77 @@ def test_words_spread_over_two_sentences_do_not_count() -> None:
 def test_a_quote_from_another_section_is_accepted() -> None:
     found, dropped = quoted("If the user is travelling, check whether roaming is enabled")
     assert dropped == [] and found == "If the user is travelling, check whether roaming is enabled"
+
+
+# --- follow-up conditions as models write them ------------------------------------------------
+
+ROAMING_POLICY = """# Line policy
+
+## Roaming
+
+If a user is traveling outside their home network, you should check if the line is roaming enabled. If it is not, you should enable it at no cost for the user.
+"""
+
+ROAMING_TOOLS = [
+    {"name": "get_details_by_id", "description": "Details of a line.", "parameters": {}},
+    {"name": "enable_roaming", "description": "Enable roaming.", "parameters": {}},
+]
+
+
+def roaming_compiler(condition: dict[str, Any], then: str = "enable_roaming") -> FakeLLM:
+    rule = {
+        "tool": "get_details_by_id",
+        "quote": "If a user is traveling outside their home network, you should check if the line is "
+        "roaming enabled. If it is not, you should enable it at no cost for the user.",
+        "if": condition,
+        "then": then,
+        "who": "agent",
+    }
+
+    def answer(chat_ctx: ChatContext) -> str:
+        system = chat_ctx.items[0].text_content or ""
+        if system == kg.OUTLINE_SYSTEM:
+            return json.dumps({"situations": [], "handoff": [], "digest": []})
+        if system == kg.FOLLOWUP_SYSTEM:
+            return "```json\n" + json.dumps({"followups": [rule]}) + "\n```"
+        return json.dumps({})
+
+    return FakeLLM(answer)
+
+
+async def test_a_condition_on_a_boolean_or_number_value_is_kept() -> None:
+    fields = {"get_details_by_id": ["roaming_enabled", "data_used_gb"]}
+
+    graph = await build_knowledge_graph(
+        ROAMING_POLICY,
+        ROAMING_TOOLS,
+        roaming_compiler({"field": "roaming_enabled", "equals": False}),
+        result_fields=fields,
+    )
+
+    [rule] = graph.graph["followups"]
+    assert rule["if"] == {"field": "roaming_enabled", "equals": "false"}
+    assert rule["then"] == "enable_roaming"
+    assert graph.plan.followups_for("get_details_by_id", json.dumps({"roaming_enabled": False}))
+    assert not graph.plan.followups_for("get_details_by_id", json.dumps({"roaming_enabled": True}))
+
+    numbered = await build_knowledge_graph(
+        ROAMING_POLICY,
+        ROAMING_TOOLS,
+        roaming_compiler({"field": "data_used_gb", "equals": 0}),
+        result_fields=fields,
+    )
+    assert numbered.graph["followups"][0]["if"] == {"field": "data_used_gb", "equals": "0"}
+
+
+async def test_a_follow_up_the_parser_drops_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="livekit.agents"):
+        graph = await build_knowledge_graph(
+            ROAMING_POLICY,
+            ROAMING_TOOLS,
+            roaming_compiler(
+                {"field": "roaming_enabled", "equals": False}, then="enable_roaming_now"
+            ),
+        )
+    assert graph.graph["followups"] == []
+    assert any("enable_roaming_now" in r.getMessage() for r in caplog.records)
