@@ -1126,6 +1126,31 @@ async def test_video_read_request_and_chained_follow_up() -> None:
     assert follow_up["input"] == [{"role": "user", "content": "What shape is shown?"}]
 
 
+async def test_video_follow_up_chains_when_only_the_answer_text_was_saved() -> None:
+    ws = _ScriptedResponsesWS(
+        [
+            [*_hosted_video_read_items(), _output_message("It says HELLO.")],
+            [_output_message("A red square.")],
+        ]
+    )
+    llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
+    llm_model._ws = ws  # type: ignore[assignment]
+    chat_ctx = agents_llm.ChatContext.empty()
+    video = agents_llm.VideoContent(video="file-abc123")
+    chat_ctx.add_message(role="user", content=[video, "What does it say?"])
+
+    await _video_turn(llm_model, chat_ctx)
+    # saved without the replay metadata in `extra`
+    chat_ctx.add_message(role="assistant", content="It says HELLO.")
+    chat_ctx.add_message(role="user", content="What shape is shown?")
+    await _video_turn(llm_model, chat_ctx)
+    await llm_model.aclose()
+
+    follow_up = ws.payloads[1]
+    assert follow_up["previous_response_id"] == "resp_1"
+    assert follow_up["input"] == [{"role": "user", "content": "What shape is shown?"}]
+
+
 @pytest.mark.parametrize("resend", ["store_false", "interrupted"])
 async def test_resent_history_replays_the_video_reads(resend: str) -> None:
     ws = _ScriptedResponsesWS(
@@ -1197,8 +1222,19 @@ def _read_without_execution(items: list[dict]) -> None:
     del items[2]["execution"]  # optional on the output item, required on the input
 
 
+def _frame_without_url(items: list[dict]) -> None:
+    del items[3]["output"]["frames"][0]["image_url"]  # optional on output, required on input
+
+
 @pytest.mark.parametrize(
-    "broken", [_unfinished_read, _orphan_read, _read_without_interval, _read_without_execution]
+    "broken",
+    [
+        _unfinished_read,
+        _orphan_read,
+        _read_without_interval,
+        _read_without_execution,
+        _frame_without_url,
+    ],
 )
 async def test_video_reads_that_cant_be_replayed_are_not_stored(broken) -> None:  # noqa: ANN001
     items = _hosted_video_read_items()
@@ -1216,6 +1252,44 @@ async def test_video_reads_that_cant_be_replayed_are_not_stored(broken) -> None:
 
     stored = extra["openai"]["video_items"]
     assert [it["type"] for it in stored] == ["video_metadata_call", "video_metadata_call_output"]
+
+
+async def test_video_reads_are_not_replayed_without_their_reference() -> None:
+    ws = _ScriptedResponsesWS(
+        [
+            [*_hosted_video_read_items(), _output_message("It says HELLO.")],
+            [_output_message("ok")],
+        ]
+    )
+    llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key", store=False)
+    llm_model._ws = ws  # type: ignore[assignment]
+    chat_ctx = agents_llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-abc123")])
+    extra = await _video_turn(llm_model, chat_ctx)
+    chat_ctx.add_message(role="assistant", content="It says HELLO.", extra=extra)
+    chat_ctx.add_message(role="user", content="And then?")
+    # e.g. a truncation cut the user turn that referenced the video
+    chat_ctx.items.pop(0)
+    await _video_turn(llm_model, chat_ctx)
+    await llm_model.aclose()
+
+    assert ws.payloads[1]["input"] == [
+        {"role": "assistant", "content": "It says HELLO."},
+        {"role": "user", "content": "And then?"},
+    ]
+
+
+async def test_video_read_requests_wait_longer_between_events() -> None:
+    llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
+    chat_ctx = agents_llm.ChatContext.empty()
+    stream = llm_model.chat(chat_ctx=chat_ctx, tools=[openai_tools.VideoRead()])
+    try:
+        assert stream._idle_timeout() == stream._conn_options.timeout
+        stream._reads_video = True
+        assert stream._idle_timeout() == responses_engine._VIDEO_READ_IDLE_TIMEOUT
+    finally:
+        await stream.aclose()
+        await llm_model.aclose()
 
 
 async def test_video_is_dropped_from_a_request_without_video_read() -> None:

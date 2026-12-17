@@ -78,6 +78,9 @@ class VideoRead(OpenAITool):
     Follow-up turns reuse the read through ``previous_response_id``. When the history is resent
     in full instead (after an interrupted reply, or with ``store=False``), the completed reads
     stored on the assistant message are replayed ahead of it.
+
+    A read's frames arrive as messages of many megabytes, so a request carrying it waits at
+    least two minutes between Responses events unless ``stream_idle_timeout`` is set.
     """
 
     def __post_init__(self) -> None:

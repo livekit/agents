@@ -56,6 +56,10 @@ def _reads_audio_and_video(model: str) -> bool:
     return model.rsplit("/", 1)[-1] in _AUDIO_VIDEO_INPUT_MODELS
 
 
+# the least silence a request with VideoRead waits for between Responses events, when
+# stream_idle_timeout isn't set
+_VIDEO_READ_IDLE_TIMEOUT = 120.0
+
 # models already warned that they were sent a request without VideoRead
 _warned_video_read: set[str] = set()
 
@@ -101,6 +105,30 @@ _VIDEO_REPLAY_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 }
 
 
+def _held_prefix_len(items: list[dict[str, Any]], held: list[dict[str, Any]]) -> int | None:
+    """How many of ``items`` the server already holds as ``held``, or None if they differ.
+
+    Video reads are left out of the comparison: the server holds them either way, and a
+    caller that saved only the answer text (not the replay metadata in its ``extra``)
+    would otherwise never chain a follow-up.
+    """
+
+    def _is_video(it: dict[str, Any]) -> bool:
+        return it.get("type") in _VIDEO_REPLAY_FIELDS
+
+    want = [it for it in held if not _is_video(it)]
+    seen = 0
+    for i, it in enumerate(items):
+        if seen == len(want):
+            return i
+        if _is_video(it):
+            continue
+        if it != want[seen]:
+            return None
+        seen += 1
+    return len(items) if seen == len(want) else None
+
+
 def _replayable_video_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The video calls of a response that can be replayed as input items, with their results.
 
@@ -108,12 +136,26 @@ def _replayable_video_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]
     them ahead of the answer they produced. Only a completed call with its completed
     result can be replayed; one without the other is rejected.
     """
+
+    def _media_complete(it: dict[str, Any]) -> bool:
+        # output media may leave out a url or timestamp that replayed input requires
+        if it["type"] != "video_read_call_output":
+            return True
+        media = it.get("output")
+        if not isinstance(media, dict):
+            return False
+        audio = media.get("audio")
+        return all(
+            "image_url" in f and "timestamp_seconds" in f for f in media.get("frames") or []
+        ) and (audio is None or ("audio_url" in audio and "start_seconds" in audio))
+
     done = {
         (it["type"], it.get("call_id"))
         for it in items
         if it["type"] in _VIDEO_REPLAY_FIELDS
         and it.get("status", "completed") == "completed"
         and all(k in it for k in _VIDEO_REPLAY_FIELDS[it["type"]][0])
+        and _media_complete(it)
     }
 
     def _paired(it: dict[str, Any]) -> bool:
@@ -354,6 +396,7 @@ class ResponsesLLMStream(llm.LLMStream):
         self._answer_started = False
         self._phase: str | None = None
         self._video_items: list[dict[str, Any]] = []
+        self._reads_video = False
         self._text_sent = False
         self._prev_resp = prev_resp
         self._input_items: list[dict[str, Any]] = []
@@ -369,6 +412,10 @@ class ResponsesLLMStream(llm.LLMStream):
         # only text frames reset this; transport pings and pongs don't
         if self._llm._stream_idle_timeout is not None:
             return self._llm._stream_idle_timeout
+        if self._reads_video:
+            # a read's frames arrive as one message of many megabytes, and response.completed
+            # repeats them; the deadline only resets once a whole message is in
+            return max(self._conn_options.timeout, _VIDEO_READ_IDLE_TIMEOUT)
         return self._conn_options.timeout
 
     async def _run(self) -> None:
@@ -426,6 +473,7 @@ class ResponsesLLMStream(llm.LLMStream):
                 "without function tools for video, or hand off to one",
                 retryable=False,
             )
+        self._reads_video = video_read
         chat_ctx, _ = self._chat_ctx.to_provider_format(
             format="openai.responses",
             prompt_cache_breakpoints=self._prompt_cache_breakpoints,
@@ -440,8 +488,8 @@ class ResponsesLLMStream(llm.LLMStream):
             prev_resp_id, prev_items = self._prev_resp
             # the server already holds these items, so send only what follows them;
             # any difference (e.g. an interrupted reply) resends everything
-            if self._input_items[: len(prev_items)] == prev_items:
-                chat_ctx = chat_ctx[len(prev_items) :]
+            if (held := _held_prefix_len(self._input_items, prev_items)) is not None:
+                chat_ctx = chat_ctx[held:]
                 extra_kwargs = {**extra_kwargs, "previous_response_id": prev_resp_id}
 
         if self._llm._opts.use_websocket is not False:

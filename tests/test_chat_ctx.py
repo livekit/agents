@@ -1011,6 +1011,49 @@ def test_responses_audio_is_encoded_again_after_its_samples_are_edited_in_place(
         assert wav.readframes(wav.getnframes()) == bytes(audio.frame[0].data)
 
 
+def test_responses_audio_is_encoded_again_when_only_its_format_changes() -> None:
+    pcm = (1).to_bytes(2, "little") * 4
+    audio = AudioContent(
+        frame=[
+            rtc.AudioFrame(
+                data=bytearray(pcm), sample_rate=16000, num_channels=1, samples_per_channel=4
+            )
+        ]
+    )
+    _responses_parts(audio)
+    # same writable PCM, another sample rate: the WAV header must follow
+    audio.frame = [
+        rtc.AudioFrame(data=bytearray(pcm), sample_rate=8000, num_channels=1, samples_per_channel=4)
+    ]
+    part = _responses_parts(audio)[0]
+    prefix = "data:audio/wav;base64,"
+    with wave.open(io.BytesIO(base64.b64decode(part["audio_url"][len(prefix) :]))) as wav:
+        assert wav.getframerate() == 8000
+
+
+def test_responses_audio_behind_a_read_only_view_is_encoded_again_after_edits() -> None:
+    buf = bytearray((1).to_bytes(2, "little") * 3)
+    frame = rtc.AudioFrame(
+        data=memoryview(buf).toreadonly(), sample_rate=16000, num_channels=1, samples_per_channel=3
+    )
+    audio = AudioContent(frame=[frame])
+    first = _responses_parts(audio)
+    buf[0] = 0  # the view is read-only, the buffer under it isn't
+    assert _responses_parts(audio) != first
+
+
+def test_responses_audio_keeps_content_order() -> None:
+    parts = _responses_parts("Clip A:", _audio([1]), "Clip B:", _audio([2]), "Which is louder?")
+    assert [p["type"] for p in parts] == [
+        "input_text",
+        "input_audio",
+        "input_text",
+        "input_audio",
+        "input_text",
+    ]
+    assert parts[0]["text"] == "Clip A:"
+
+
 def test_responses_audio_without_frames_is_dropped() -> None:
     assert _responses_parts(AudioContent(frame=[]), "hi") == "hi"
 

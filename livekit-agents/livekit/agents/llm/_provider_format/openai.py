@@ -162,6 +162,9 @@ def _ordered_parts(
 def _message_content(parts: list[dict[str, Any]], *, text_type: str) -> str | list[dict[str, Any]]:
     if any("prompt_cache_breakpoint" in part for part in parts):
         return parts
+    # audio and video keep content order, so text labelling a clip stays next to it
+    if any(part["type"] in ("input_audio", "input_video_reference") for part in parts):
+        return parts
     # no breakpoint: media first, then all text as one part, as before breakpoints existed
     media = [part for part in parts if part["type"] != text_type]
     text = "".join(part["text"] for part in parts if part["type"] == text_type)
@@ -199,11 +202,19 @@ def _to_responses_audio_content(audio: llm.AudioContent) -> dict[str, Any] | Non
     if not audio.frame:
         return None
     # the history is resent every turn; encode each clip once, and again only if its samples
-    # change. A frame over a read-only buffer can't change, so its identity is its key (the
-    # frame itself: an id() of a freed one can be reused); a writable one is hashed, since
-    # AudioFrame.data can be written in place
+    # change. A frame over bytes can't change, so its identity is its key (the frame itself:
+    # an id() of a freed one can be reused); any other is hashed, since its buffer (even
+    # behind a read-only view) can be written in place, along with the format the WAV
+    # header carries
     key = tuple(
-        frame if frame.data.readonly else hashlib.blake2b(frame.data, digest_size=16).digest()
+        frame
+        if isinstance(frame.data.obj, bytes)
+        else (
+            hashlib.blake2b(frame.data, digest_size=16).digest(),
+            frame.sample_rate,
+            frame.num_channels,
+            frame.samples_per_channel,
+        )
         for frame in audio.frame
     )
     cached_key, url = audio._cache.get("wav_data_url", (None, None))
@@ -284,14 +295,24 @@ def to_responses_chat_ctx(
         chat_ctx = merge_dynamic_instructions(chat_ctx)
     item_groups = group_tool_calls(chat_ctx)
     items = []
+    # the videos referenced so far; a replayed read needs its reference ahead of it
+    referenced: set[str] = set()
     for group in item_groups:
         if not group.message and not group.tool_calls and not group.tool_outputs:
             continue
 
         if group.message:
+            if video_input and group.message.role == "user":
+                referenced.update(
+                    c.video for c in group.message.content if isinstance(c, llm.VideoContent)
+                )
             if video_input and group.message.role == "assistant":
                 # the hosted reads behind this answer; a resent history must carry them
-                items.extend(llm.chat_context._replay_media(group.message.extra))
+                items.extend(
+                    _with_references(
+                        llm.chat_context._replay_media(group.message.extra), referenced
+                    )
+                )
             msg = _to_responses_chat_item(
                 group.message,
                 prompt_cache_breakpoints=prompt_cache_breakpoints,
@@ -313,6 +334,20 @@ def to_responses_chat_ctx(
             items.append(_to_responses_chat_item(tool_output))
 
     return items, None
+
+
+def _with_references(video_items: list[dict[str, Any]], referenced: set[str]) -> list[dict]:
+    """The replayed video calls whose file is still referenced, with their results.
+
+    A call (and its result) for a file no earlier user message references is dropped:
+    the request would be rejected, e.g. after a truncation cut the user turn.
+    """
+    orphaned = {
+        it.get("call_id")
+        for it in video_items
+        if it.get("file_id") is not None and it["file_id"] not in referenced
+    }
+    return [it for it in video_items if it.get("call_id") not in orphaned]
 
 
 def _to_responses_chat_item(
