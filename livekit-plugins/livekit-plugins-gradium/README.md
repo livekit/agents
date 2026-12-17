@@ -110,11 +110,22 @@ async for audio in tts.synthesize(script):
 ```
 
 Behind an LLM, tell the model to start each speaker's part with its tag. Gradium's
-[conversation tags](https://docs.gradium.ai/guides/conversation-tags) (listener reactions such as
-`[[oh wow]]`, emotions such as `[whispering]` or `[dramatic:1.5]`, `[laughter]`, `**stressed**`
-words and `<break time="1s"/>`) pass through unchanged. See the
+[conversation tags](https://docs.gradium.ai/guides/conversation-tags) include listener reactions
+such as `[[oh wow]]`, emotions such as `[whispering]` or `[dramatic:1.5]`, `[laughter]`,
+`**stressed**` words and `<break time="1s"/>`. See the
 [Full-Duplex TTS guide](https://docs.gradium.ai/guides/full-duplex-tts) for how to write lines that
 sound natural.
+
+When using `AgentSession`, keep only the emoji filter to preserve Gradium's `**stress**` markers.
+The default Markdown filter strips the asterisks.
+
+```python
+from livekit.agents import AgentSession
+
+session = AgentSession(tts=tts, tts_text_transforms=["filter_emoji"])
+```
+
+Set `tts_text_transforms=None` to disable both text filters.
 
 - One `synthesize` call or one stream instance is one Gradium session. For streaming, call
   `end_input()` after the script and create a fresh stream for each segment. Each stream starts with
