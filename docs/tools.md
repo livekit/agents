@@ -228,10 +228,19 @@ eligibility = RemoteAgent(
 )
 ```
 
-`RemoteAgent(endpoint | url, *, id=None, name=None, description=None, token=None, conn_options=None)`
+`RemoteAgent(endpoint | url, *, id=None, name=None, description=None, token=None, conn_options=None, caller_turns=0)`
 takes `name` and `description` to override the endpoint's or the card's. It accepts the same [connection policy](models.md#connection-options)
 as `AgentClient`. A failed call is a tool error the parent model can answer around; it does
 not end the session.
+
+The parent model writes the request in its own words, and a summary can drop or change a
+detail the person said: a spelling, a number, a choice. `caller_turns=N` attaches the
+person's last `N` turns, verbatim, to each request that starts new work, so the endpoint
+can check the summary against them. In a child agent, these are the person's turns the
+child can see (`chat_history="fork"`); the task its parent passed it is not one of them. Answers to the endpoint's questions already carry the
+person's words and never include them. An endpoint that lists the LiveKit extension reads
+them as `ctx.caller_turns`, and its model sees them beside the request text; other endpoints
+receive text only. See the [caller-turns data part](protocol/a2a.md#caller-turns-data-part).
 
 `id` identifies this configured remote in `SessionState.remote_agents` and frontend event
 eligibility. It defaults to the canonical endpoint URL. Renaming a tool does not change that

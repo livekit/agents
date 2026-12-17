@@ -192,6 +192,7 @@ and must not be interpreted as instructions or authorization.
 | `livekit/channel` | `Message.metadata` | ingress/client | String channel name; absent means `a2a`. Used to select the endpoint's request policy. |
 | `livekit/kind` | `Message.metadata` | delegating caller | String `delegation`: an agent is asking on a person's behalf. Set on every delegated message, never a person's direct message. Overrides channel selection to `delegation`. |
 | `livekit/kind` | `Part.metadata` on the conversation data part | delegating caller | String `chat_ctx`; identifies the payload defined below. |
+| `livekit/kind` | `Part.metadata` on the caller-turns data part | delegating caller | String `caller_turns`; identifies the payload defined below. |
 | `livekit/reason` | `CancelTask` request `params.metadata` | client | Free-text cancellation reason; `caller-canceled` when a delegating caller cancels. |
 | `livekit/reason` | `Task.metadata` and final `TaskStatusUpdateEvent.metadata` after cancellation | server | String cancellation reason supplied by the client. |
 | `livekit/reason` | failed task's `status.message.metadata` | server | String failure code from the errors table below. |
@@ -325,6 +326,34 @@ outputs paired, and exclude the unresolved delegation call. Runtime objects,
 private credentials, provider-only payloads, and application context objects are
 not part of this payload. A receiver validates the payload before using it as
 model history. This contract does not define an audio/image transfer format.
+
+### Caller-turns data part
+
+A delegating caller may attach the person's last few turns, verbatim, to a
+request that starts new work, as one `DataPart` tagged
+`livekit/kind: caller_turns`. The request text is the caller model's summary;
+the turns let the endpoint check it against what the person said. Unlike the
+conversation part, it is sent whether or not the caller shares its thread, it
+belongs to the turn, and an answer to an `input-required` question never
+carries it, since the answer is already the person's words. Only endpoints whose
+card lists the LiveKit extension receive it.
+
+```json
+{
+  "metadata": {
+    "https://livekit.io/a2a/ext/agents/v1/kind": "caller_turns"
+  },
+  "data": {
+    "caller_turns": ["Jon, J-O-N, Smyth with a Y.", "Is my visit on the 14th covered?"]
+  }
+}
+```
+
+`caller_turns` is an array of strings, oldest first: the text of the caller's
+user messages, with turns that have no text skipped. A local child agent's task,
+which its parent model wrote, is not a caller turn. A receiver keeps the part
+in the message, so a model reading the turn sees it beside the request text. A
+part with this kind and any other payload reads as no turns.
 
 ## Additional request fields and attributes
 

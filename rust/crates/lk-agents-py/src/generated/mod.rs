@@ -289,6 +289,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(a2a::_core_a2a_agent_card, m)?)?;
     m.add_function(wrap_pyfunction!(a2a::_core_a2a_message_text, m)?)?;
     m.add_function(wrap_pyfunction!(a2a::_core_a2a_message_data, m)?)?;
+    m.add_function(wrap_pyfunction!(a2a::_core_a2a_caller_turns, m)?)?;
     m.add_class::<a2a::Reply>()?;
     m.add_class::<a2a::AgentClient>()?;
     m.add_class::<a2a::CoreA2ADoor>()?;

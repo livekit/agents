@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from pydantic import BaseModel
 
@@ -19,11 +22,18 @@ from livekit.agents import (
     DelegationOptions,
     InputRequired,
     RunContext,
+    TextSession,
     VoiceSession,
     VoiceTask,
 )
-from livekit.agents.a2a import A2ASessionContext, RemoteAgent
-from livekit.agents.llm import ChatContext, FunctionToolCall
+from livekit.agents.a2a import (  # type: ignore[attr-defined]  # public through `__all__ +=`, which mypy does not follow
+    A2ASessionContext,
+    DataPart,
+    Message,
+    RemoteAgent,
+    TextPart,
+)
+from livekit.agents.llm import ChatContext, ChatMessage, FunctionToolCall
 from livekit.agents.storage import ContextStore
 from tests.fakes import (
     FakeAudioInput,
@@ -36,7 +46,9 @@ from tests.fakes import (
     until,
 )
 
-from .a2a_peer import Peer
+from .a2a_door import message_send
+from .a2a_peer import URI, Peer
+from .conftest import A2AHandler
 
 
 class Booking(BaseModel):
@@ -244,6 +256,97 @@ async def test_a_remote_agents_failure_is_the_calling_tools_outcome(peer: Peer) 
     assert result.status == "completed" and result.output == "Coverage is down."
     output = next(i for i in result.new_messages() if i.type == "function_call_output")
     assert output.is_error and output.output == "coverage unavailable"
+
+
+def _turns_parts(sent: Any) -> list[Any]:
+    return [p for p in sent["parts"] if p.get("metadata", {}).get(URI + "/kind") == "caller_turns"]
+
+
+# Catches: the backend acting on the frontend model's summary with no record of what the
+# caller actually said, or the summary itself being rewritten.
+async def test_a_new_request_carries_the_callers_last_turns_beside_the_models_summary(
+    peer: Peer,
+) -> None:
+    remote = RemoteAgent(
+        peer.url,
+        name="coverage_expert",
+        description="Checks account coverage.",
+        conn_options=APIConnectOptions(max_retry=0),
+        caller_turns=2,
+    )
+    agent = Agent(
+        instructions="Ask coverage_expert.",
+        tools=[remote.as_tool()],
+        llm=FakeLLM([tool_call("coverage_expert", request="Check Jon Smith's visit."), "Done."]),
+    )
+    history = [
+        ChatMessage(role="user", content=["Hi."]),
+        ChatMessage(role="assistant", content=["Hello, who am I speaking with?"]),
+        ChatMessage(role="user", content=["Jon, J-O-N, Smyth with a Y."]),
+    ]
+
+    await agent.run("Is my visit on the 14th covered?", message_history=history)
+
+    [sent] = peer.messages
+    assert sent["parts"][0] == {"text": "Check Jon Smith's visit."}
+    assert _turns_parts(sent) == [
+        {
+            "data": {
+                "caller_turns": ["Jon, J-O-N, Smyth with a Y.", "Is my visit on the 14th covered?"]
+            },
+            "metadata": {URI + "/kind": "caller_turns"},
+        }
+    ]
+    received = Message(
+        parts=[DataPart(data=p["data"], metadata=p["metadata"]) for p in sent["parts"][1:]]
+    )
+    assert received.caller_turns == [
+        "Jon, J-O-N, Smyth with a Y.",
+        "Is my visit on the 14th covered?",
+    ]
+
+
+# Catches: an endpoint dropping the attached turns, or losing them from its model's view.
+async def test_an_endpoint_reads_the_callers_turns_and_its_model_sees_them(
+    a2a_door: Callable[[A2AHandler], AbstractAsyncContextManager[httpx.AsyncClient]],
+) -> None:
+    seen: list[tuple[list[str] | None, list[str]]] = []
+
+    async def handler(ctx: A2ASessionContext) -> str:
+        seen.append((ctx.caller_turns, [c for c in ctx.message.content if isinstance(c, str)]))
+        return "ok"
+
+    body = message_send("Check Jon Smith's visit.")
+    turns = {"caller_turns": ["Jon, J-O-N, Smyth with a Y."]}
+    part = {"data": turns, "metadata": {URI + "/kind": "caller_turns"}}
+    body["params"]["message"]["parts"].append(part)  # type: ignore[index]
+    async with a2a_door(handler) as door:
+        response = await door.post("/v1", json=body)
+        assert response.status_code == 200
+
+    assert seen == [
+        (
+            ["Jon, J-O-N, Smyth with a Y."],
+            ["Check Jon Smith's visit.", json.dumps(turns, separators=(",", ":"))],
+        )
+    ]
+
+
+async def test_caller_turns_are_off_unless_asked_for(peer: Peer) -> None:
+    remote = RemoteAgent(peer.url, name="coverage_expert", description="Checks account coverage.")
+    agent = Agent(
+        instructions="Ask coverage_expert.",
+        tools=[remote.as_tool()],
+        llm=FakeLLM([tool_call("coverage_expert", request="Check"), "Done."]),
+    )
+
+    await agent.run("Is my visit covered?")
+
+    [sent] = peer.messages
+    assert _turns_parts(sent) == []
+    assert Message(parts=[TextPart(text="Check")]).caller_turns is None
+    with pytest.raises(ValueError, match="caller_turns"):
+        RemoteAgent(peer.url, name="x", description="y", caller_turns=-1)
 
 
 @pytest.mark.parametrize("bound", [False, True])
@@ -567,3 +670,42 @@ def test_a_job_process_delegates_to_endpoints_its_worker_named_after_the_import(
 
     monkeypatch.setenv("LIVEKIT_AGENT_ENDPOINTS_URL", "http://127.0.0.1:9/agents/frontdesk/_")
     assert backend.delegation_url() == "http://127.0.0.1:9/agents/frontdesk/_/backend"
+
+
+class Visit(BaseModel):
+    name: str
+
+
+# Catches: a local child's task, the parent model's tool arguments stored as a user message,
+# reaching the backend as the caller's own words and displacing the person's latest turn.
+@pytest.mark.parametrize("surface", ["text", "run"])
+async def test_a_local_childs_task_is_not_a_caller_turn(peer: Peer, surface: str) -> None:
+    remote = RemoteAgent(
+        peer.url,
+        name="coverage_expert",
+        description="Checks account coverage.",
+        conn_options=APIConnectOptions(max_retry=0),
+        caller_turns=1,
+    )
+    child = Agent(
+        name="verifier",
+        instructions="Ask coverage_expert.",
+        output_type=str,
+        tools=[remote.as_tool()],
+        llm=FakeLLM([tool_call("coverage_expert", request="Check John's visit."), "Covered."]),
+    )
+    parent = Agent(
+        name="desk",
+        instructions="Delegate to verifier.",
+        tools=[child.as_tool(tool_name="verifier", parameters=Visit, chat_history="fork")],
+        llm=FakeLLM([tool_call("verifier", name="John"), "It's covered."]),
+    )
+
+    if surface == "text":
+        await TextSession(agent=parent).run("Jon, J-O-N.")
+    else:
+        await parent.run("Jon, J-O-N.")
+
+    [sent] = peer.messages
+    assert sent["parts"][0] == {"text": "Check John's visit."}
+    assert [p["data"] for p in _turns_parts(sent)] == [{"caller_turns": ["Jon, J-O-N."]}]
