@@ -132,6 +132,8 @@ class LLM(llm.LLM):
         self._prompt_warned = False
         self._tools_warned = False
         self._closed = False
+        # loop time before which no session is opened: the retry_after the gateway last gave
+        self._not_before = 0.0
 
     @property
     def model(self) -> str:
@@ -194,12 +196,28 @@ class LLM(llm.LLM):
             await session.aclose()
             self._session = None
 
+        # LLMStream retries on its own short intervals, so an open before the gateway's
+        # retry_after would spend the retries before the gateway is ready
+        loop = asyncio.get_running_loop()
+        if (wait := self._not_before - loop.time()) > 0:
+            if wait > timeout:
+                # longer than a reply can wait: stop the retries (a FallbackAdapter moves on)
+                raise APIConnectionError(
+                    f"VLM Run asked to wait {wait:.1f} s before the next session",
+                    retryable=False,
+                )
+            await asyncio.sleep(wait)
+
         create = session_create(
             model=self._opts.model, prompt=prompt, max_tokens=self._opts.max_tokens
         )
         try:
             opened = await self._connector.open(create, timeout=timeout)
-        except (Refused, Retry) as e:
+        except Retry as e:
+            if e.retry_after is not None and e.retry_after > 0:
+                self._not_before = max(self._not_before, loop.time() + e.retry_after)
+            raise e.error from None
+        except Refused as e:
             raise e.error from None
         except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError) as e:
             raise APIConnectionError(f"VLM Run realtime connection failed: {describe(e)}") from None
@@ -301,7 +319,7 @@ class _Session:
                 error = APIError(f"VLM Run did not reply: {event.get('message')}", body=event)
                 self._settle(event["frame"], error=error)
             else:
-                logger.warning("VLM Run realtime error", extra={"message": event.get("message")})
+                logger.warning("VLM Run realtime error", extra={"error": event.get("message")})
 
     def _settle(self, frame: Any, *, text: str = "", error: APIError | None = None) -> None:
         fut = self.pending.pop(int(frame), None) if frame is not None else None

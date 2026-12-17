@@ -580,6 +580,62 @@ async def test_llm_try_later_at_open_is_retried() -> None:
         await model.aclose()
 
 
+def _opened_at(*sockets: Any) -> tuple[MagicMock, list[float]]:
+    times: list[float] = []
+    queue = list(sockets)
+
+    async def connect(*args: Any, **kwargs: Any) -> Any:
+        times.append(asyncio.get_running_loop().time())
+        next_ = queue.pop(0)
+        return next_() if callable(next_) else next_
+
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    http_session.ws_connect = AsyncMock(side_effect=connect)
+    return http_session, times
+
+
+@pytest.mark.virtual_time
+async def test_llm_try_later_waits_out_the_gateway_s_retry_after() -> None:
+    full = _FakeWS()
+    full.push_error(1013, error_type="rate_limit_error", message="busy", retry_after=6)
+    http, times = _opened_at(full, _AnsweringWS(_CREATED))
+    model = vlmrun.LLM(api_key="vlm-test", http_session=http)
+    try:
+        assert await _ask(model, _vision_ctx("what is this?"), max_retry=1) == ["a cup"]
+        assert times[1] - times[0] >= 6, "the retry opened before the gateway's retry_after"
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_llm_retry_after_longer_than_the_timeout_stops_the_retries() -> None:
+    full = _FakeWS()
+    full.push_error(1013, error_type="rate_limit_error", message="busy", retry_after=60)
+    http, times = _opened_at(full, _AnsweringWS(_CREATED))
+    model = vlmrun.LLM(api_key="vlm-test", http_session=http)
+    loop = asyncio.get_running_loop()
+    try:
+        started = loop.time()
+        with pytest.raises(APIError, match="asked to wait") as exc:
+            await _ask(model, _vision_ctx("what is this?"), max_retry=3, timeout=10.0)
+        assert not exc.value.retryable
+        assert len(times) == 1, "no session opened before the retry_after"
+        assert loop.time() - started < 1, "the turn gave up at once instead of waiting"
+    finally:
+        await model.aclose()
+
+
+async def test_llm_session_error_without_a_frame_keeps_the_session_reading() -> None:
+    ws = _AnsweringWS(_CREATED)
+    ws.push({"type": "error", "message": "transient session warning"})
+    model, _ = _vision_llm(ws)
+    try:
+        assert await _ask(model, _vision_ctx("what is this?")) == ["a cup"]
+        assert model._session is not None and model._session.alive
+    finally:
+        await model.aclose()
+
+
 @pytest.mark.parametrize(
     ("event", "match"),
     [
@@ -707,6 +763,32 @@ async def test_llm_failed_edge_is_retried_on_the_fallback_with_the_api_key() -> 
     try:
         assert await _ask(model, _vision_ctx("what is this?"), max_retry=1) == ["a cup"]
         assert _opened(http)[2] == ("wss://gateway.vlm.run/v1/ws?edge=none", "Bearer vlm-test")
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("on_edge", [True, False], ids=["edge", "gateway"])
+async def test_llm_upgrade_499_is_retried_not_taken_as_a_cancel(on_edge: bool) -> None:
+    async def connect(url: str, *, headers: dict[str, str], **kwargs: Any) -> Any:
+        if url == "wss://gateway.vlm.run/v1/ws?edge=none":
+            return _AnsweringWS(_CREATED)
+        if on_edge and url == "wss://gateway.vlm.run/v1/ws":
+            return _redirect()
+        if not on_edge and http_session.ws_connect.call_count > 1:
+            return _AnsweringWS(_CREATED)
+        raise _handshake_error(url, headers, 499)
+
+    http_session = MagicMock(spec=aiohttp.ClientSession)
+    http_session.ws_connect = AsyncMock(side_effect=connect)
+    model = vlmrun.LLM(api_key="vlm-test", http_session=http_session)
+    try:
+        assert await _ask(model, _vision_ctx("what is this?"), max_retry=1) == ["a cup"]
+        if on_edge:
+            assert _opened(http_session)[2] == (
+                "wss://gateway.vlm.run/v1/ws?edge=none",
+                "Bearer vlm-test",
+            ), "the retry opened the gateway's fallback"
     finally:
         await model.aclose()
 

@@ -204,6 +204,16 @@ class Connector:
                     ) from None
                 # the error's repr carries the request headers, so the bearer token: keep only
                 # the status, and drop the chain
+                if e.status == 499:
+                    # LLMStream reads an APIStatusError 499 as the caller's cancel and ends the
+                    # turn with no reply, retry, or fallback
+                    raise Retry(
+                        APIConnectionError(
+                            "VLM Run failed the realtime connection upgrade (HTTP 499)",
+                            retryable=True,
+                        ),
+                        _retry_after(e.headers),
+                    ) from None
                 error = APIStatusError(
                     "VLM Run failed the realtime connection upgrade",
                     status_code=e.status,
