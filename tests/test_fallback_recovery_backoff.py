@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import email.utils
+import math
 import time
 from collections.abc import Callable
 
@@ -107,6 +108,28 @@ def test_record_failure_survives_many_failures() -> None:
         tracker.record_failure(0)
     assert not tracker.ready(0)
     now[0] += 60.0
+    assert tracker.ready(0)
+
+
+def test_backoff_unbounded_max_delay_never_raises() -> None:
+    # with no cap, the delay still can't overflow a float; the probe simply stays blocked
+    backoff = RecoveryBackoff(base_delay=1.0, factor=2.0, max_delay=math.inf, jitter=0.0)
+    now = [1000.0]
+    tracker = RecoveryTracker(backoff, clock=lambda: now[0])
+    for _ in range(2000):
+        tracker.record_failure(0)  # must not raise OverflowError
+    assert not tracker.ready(0)
+
+
+def test_backoff_factor_one_keeps_constant_delay() -> None:
+    backoff = RecoveryBackoff(base_delay=5.0, factor=1.0, max_delay=60.0, jitter=0.0)
+    now = [1000.0]
+    tracker = RecoveryTracker(backoff, clock=lambda: now[0])
+    tracker.record_failure(0)
+    tracker.record_failure(0)
+    tracker.record_failure(0)
+    assert not tracker.ready(0)
+    now[0] += 5.0
     assert tracker.ready(0)
 
 

@@ -15,7 +15,6 @@ the computed delay.
 
 from __future__ import annotations
 
-import math
 import random
 import time
 from collections.abc import Callable
@@ -51,19 +50,6 @@ class RecoveryBackoff:
             raise ValueError("max_delay must be >= base_delay")
         if not 0.0 <= self.jitter < 1.0:
             raise ValueError("jitter must be in [0, 1)")
-
-
-def _safe_exponent(n: int, cfg: RecoveryBackoff) -> int:
-    """Cap the exponent so ``factor ** n`` can't overflow a float.
-
-    Once ``base_delay * factor**k`` would exceed ``max_delay``, the cap applies anyway,
-    so clamping the exponent at that point changes nothing. ``factor >= 1`` is enforced
-    by ``RecoveryBackoff``; ``factor == 1`` degenerates to ``base_delay`` forever.
-    """
-    if cfg.factor == 1.0 or cfg.base_delay == 0.0 or cfg.max_delay <= 0.0:
-        return 0
-    limit = math.ceil(math.log(cfg.max_delay / cfg.base_delay, cfg.factor))
-    return min(max(n, 0), max(limit, 0))
 
 
 class RecoveryTracker:
@@ -108,8 +94,12 @@ class RecoveryTracker:
             # honor the provider's hint, clamped so a broken hint can't pin the provider forever
             delay = min(cfg.max_delay, retry_after)
         else:
-            exponent = _safe_exponent(failures - 1, cfg)
-            delay = min(cfg.max_delay, cfg.base_delay * (cfg.factor**exponent))
+            try:
+                delay = cfg.base_delay * (cfg.factor ** (failures - 1))
+            except OverflowError:
+                # astronomically many consecutive failures: the cap applies anyway
+                delay = cfg.max_delay
+            delay = min(delay, cfg.max_delay)
             if cfg.jitter:
                 delay *= 1.0 + random.uniform(-cfg.jitter, cfg.jitter)
                 delay = max(delay, 0.0)
