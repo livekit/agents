@@ -85,6 +85,7 @@ from ..types import FlushSentinel
 from ..utils import aio
 from ..voice import ModelSettings
 from ..voice.events import RunContext
+from .policy_plan import PERSON_STEP_TOOL, PlanProgress, PolicyPlan, ToolSucceeded
 
 __all__ = [
     "HOLD_LINE",
@@ -564,12 +565,30 @@ class TaskLedger:
     reads the row again and reapplies its event.
     """
 
-    def __init__(self, store: LedgerStore) -> None:
+    def __init__(
+        self,
+        store: LedgerStore,
+        *,
+        plans: bool = False,
+        plan: PolicyPlan | Callable[[], PolicyPlan | None] | None = None,
+    ) -> None:
+        """Args:
+        store: The thread's store, ``ctx.store`` or a session's ``ContextStore``.
+        plans: Track the procedure being followed (``policy_plan``) beside the tasks: the plans
+            the delegate writes with ``plan_tool``, the tools that succeeded and the steps the
+            person did. Its events live in this thread's store only.
+        plan: A prepared ``PolicyPlan``, or a function returning the latest one; implies
+            ``plans``. A plan the delegate writes for a situation replaces the prepared one.
+        """
         self._store = store
         self._table_ready = False
         self._background = _Background()
         # the delegation calls running in this process, each with the entry it is on
         self._live: set[_CallWatcher] = set()
+        self.plan_progress: PlanProgress | None = (
+            PlanProgress(store, plan) if plans or plan is not None else None
+        )
+        self._person_tool = False
 
     async def _ensure_table(self) -> None:
         # a transaction reads only what was committed before its first write, so the table is
@@ -709,6 +728,33 @@ class TaskLedger:
             return _versioned(rows[0])[0]
         raise TaskLedgerError(f"task {task_id} kept changing; the pending entry was not adopted")
 
+    # --- the plan ---------------------------------------------------------------------------
+
+    def _progress(self) -> PlanProgress:
+        if self.plan_progress is None:
+            raise RuntimeError("this ledger tracks no plan; construct it with plans=True")
+        return self.plan_progress
+
+    def plan_tool(self, tools: Collection[str]) -> Tool:
+        """The ``write_plan`` tool for the delegate: ``Agent(tools=[*tools, ledger.plan_tool(names)])``.
+        ``tools`` names the delegate's tools a step may name."""
+        return self._progress().plan_tool(tools)
+
+    def person_step_tool(self) -> Tool:
+        """The ``record_step`` tool for the frontend, which hears the person report a step they
+        did; the frontend's note then tells it to call the tool."""
+        self._person_tool = True
+        return self._progress().person_step_tool()
+
+    async def plan_note(self) -> str:
+        """The procedure in progress, from a fresh read: each active procedure with its done and
+        remaining steps and the transfer conditions; empty when nothing is planned. The delegate
+        puts it on its request (an ``Agent.run`` has no request notes)."""
+        if self.plan_progress is None:
+            return ""
+        tracker = await self.plan_progress.load()
+        return tracker.render(person_tool=PERSON_STEP_TOOL if self._person_tool else None)
+
     async def flush(self) -> None:
         """Wait for the background reads ``install`` started."""
         await self._background.settled()
@@ -726,6 +772,7 @@ class TaskLedger:
         *,
         agent: str = "",
         write_tools: Collection[str] = (),
+        plan_steps: bool = True,
     ) -> AsyncIterator[TrackedTurn]:
         """Record a backend turn on its task.
 
@@ -738,10 +785,13 @@ class TaskLedger:
         re-raised. A turn that reports nothing leaves the task working: the frontend records the
         outcome it receives. Tool calls a reported run made are recorded as effects, by name;
         those in ``write_tools`` as writes. A call that approval held (it asked, or a check of
-        the answer held it) is not an effect. A turn without a task id is not tracked.
+        the answer held it) is not an effect. A turn without a task id is not tracked. With a
+        plan tracked and ``plan_steps``, each call of the reported run whose output is not an
+        error is recorded as a tool that succeeded; pass ``plan_steps=False`` when the turn
+        records its tools' results itself.
         """
         task_id = ctx.task_id
-        turn = TrackedTurn(self, task_id, write_tools=frozenset(write_tools))
+        turn = TrackedTurn(self, task_id, write_tools=frozenset(write_tools), plan_steps=plan_steps)
         if task_id is None:
             yield turn
             return
@@ -863,11 +913,13 @@ class TaskLedger:
         becomes ``HOLD_LINE``. Sentences without numbers or ids are not checked.
         """
         latest: list[TaskEntry] = []
+        plan_text = ""
 
         async def refresh() -> None:
-            nonlocal latest
+            nonlocal latest, plan_text
             try:
                 latest = await self.read()
+                plan_text = await self.plan_note()
             except Exception as e:  # a failed read must never break a reply
                 logger.warning(
                     "task ledger not read for the note",
@@ -890,6 +942,8 @@ class TaskLedger:
             note = render_note(entries, now=now)
             if note:
                 model_settings.notes.append(note)
+            if plan_text:
+                model_settings.notes.append(plan_text)
 
             stream = _chunks(session.default.llm_node(ctx, chat_ctx, tools, model_settings))
             if not evidence_check or not any(entry.open for entry in entries):
@@ -967,8 +1021,16 @@ class NodeHost(Protocol):
 class TrackedTurn:
     """What ``track`` yields: where the turn reports its output and the tools it ran."""
 
-    def __init__(self, ledger: TaskLedger, task_id: str | None, *, write_tools: frozenset[str]):
+    def __init__(
+        self,
+        ledger: TaskLedger,
+        task_id: str | None,
+        *,
+        write_tools: frozenset[str],
+        plan_steps: bool = True,
+    ):
         self._ledger = ledger
+        self._plan_steps = plan_steps
         self.task_id = task_id
         self._write_tools = write_tools
         self._output: object = None
@@ -995,6 +1057,13 @@ class TrackedTurn:
         output = self._output
         for name in _run_tools(output):
             await self._ledger._note(self.task_id, ToolRan(name, write=name in self._write_tools))
+        progress = self._ledger.plan_progress
+        if progress is not None and self._plan_steps:
+            for name in _succeeded_tools(output):
+                try:
+                    await progress.record(ToolSucceeded(name))
+                except Exception:
+                    logger.exception("plan progress write failed", extra={"taskId": self.task_id})
         event = _outcome_event(output)
         if event is not None:
             await self._ledger._note(self.task_id, event)
@@ -1040,6 +1109,39 @@ def _run_tools(output: object) -> list[str]:
             name = getattr(item, "name", None)
             if isinstance(name, str) and not _held_for_approval(item):
                 names.append(name)
+    return names
+
+
+def _succeeded_tools(output: object) -> list[str]:
+    """The names of the run's calls that ran and whose output is not an error, in order."""
+    new_messages = getattr(output, "new_messages", None)
+    if not callable(new_messages):
+        return []
+    try:
+        items = new_messages()
+    except Exception:
+        return []
+    if not isinstance(items, list | tuple):
+        return []
+    failed = {
+        getattr(item, "call_id", None)
+        for item in items
+        if getattr(item, "type", None) == "function_call_output"
+        and getattr(item, "is_error", False)
+    }
+    answered = {
+        getattr(item, "call_id", None)
+        for item in items
+        if getattr(item, "type", None) == "function_call_output"
+    }
+    names = []
+    for item in items:
+        if getattr(item, "type", None) != "function_call" or _held_for_approval(item):
+            continue
+        call_id = getattr(item, "call_id", None)
+        name = getattr(item, "name", None)
+        if isinstance(name, str) and call_id in answered and call_id not in failed:
+            names.append(name)
     return names
 
 
