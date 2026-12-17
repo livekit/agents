@@ -34,6 +34,7 @@ from . import workflows
 from .workflows import DtmfEvent
 
 if TYPE_CHECKING:
+    from ..voice.agent_run import _TextRun
     from ..voice.agent_session import VoiceSession
 
 __all__ = [
@@ -163,7 +164,7 @@ class ToolSearchToolset(Toolset):
         self._loaded_tools: list[Tool | Toolset] = []
 
         self._search_items: list[SearchItem] = []
-        self._by_call: weakref.WeakKeyDictionary[VoiceSession[Any], _LoadedTools] = (
+        self._views: weakref.WeakKeyDictionary[VoiceSession[Any] | _TextRun[Any], _LoadedTools] = (
             weakref.WeakKeyDictionary()
         )
 
@@ -180,14 +181,12 @@ class ToolSearchToolset(Toolset):
         return [self._search_tool, *self._loaded_tools]
 
     def for_run(self, ctx: RunContext[Any]) -> Toolset:
-        """A view with its own loaded tools over this toolset's index, kept by a call for its
-        whole length."""
-        call = ctx.live_session
-        if call is None:
-            return _LoadedTools(self)
-        if (kept := self._by_call.get(call)) is None:
-            kept = self._by_call[call] = _LoadedTools(self)
-        return kept
+        """A view with its own loaded tools over this toolset's index: one per run or call,
+        however many times its tools list this toolset."""
+        owner = ctx._run if ctx._run is not None else ctx._call()
+        if (view := self._views.get(owner)) is None:
+            view = self._views[owner] = _LoadedTools(self)
+        return view
 
     def _toolset_dependencies(self) -> list[Toolset]:
         return [tool for tool in self._tools if isinstance(tool, Toolset)]

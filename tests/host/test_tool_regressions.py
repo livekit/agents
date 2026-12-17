@@ -660,3 +660,24 @@ async def test_a_tool_search_loads_tools_for_its_own_run_only() -> None:
         {"tool_search"},
         {"tool_search", "refund_order"},
     ]
+
+
+# Catches: a view per listing, whose separate `tool_search` functions clash by name and abort the
+# run before its first request.
+@pytest.mark.parametrize("filtered", [False, True], ids=["same", "filtered"])
+async def test_a_tool_search_listed_twice_is_offered_once(filtered: bool) -> None:
+    @function_tool
+    async def refund_order() -> str:
+        """Refund an order."""
+        return "refunded"
+
+    search = ToolSearchToolset(id="search", tools=[refund_order])
+    again = search.filtered(lambda tool: True) if filtered else search
+    model = FakeLLM([tool_call("tool_search", query="refund"), "found"])
+
+    await Agent(instructions="Help.", llm=model, tools=[search, again]).run("refund me")
+
+    assert [[tool.id for tool in tools] for tools in model.tools] == [
+        ["tool_search"],
+        ["tool_search", "refund_order"],
+    ]
