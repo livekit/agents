@@ -1251,6 +1251,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 if self._room_io is not None:
                     await self._room_io.aclose()
                     self._room_io = None
+                if self._ivr_activity is not None:
+                    await self._ivr_activity.aclose()
+                    self._ivr_activity = None
                 raise
             finally:
                 session_start_span.end()
@@ -1590,6 +1593,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
         if self._ivr_activity is not None:
             await self._ivr_activity.aclose()
+            # a restarted session starts a fresh activity: the closed one has no listeners
+            self._ivr_activity = None
 
         toolsets = [tool for tool in self._tools if isinstance(tool, llm.Toolset)]
         if toolsets:
@@ -1686,7 +1691,16 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             return
 
         self._ivr_activity = IVRActivity(self)
-        self._tools.extend(self._ivr_activity.tools)
+        # skip a DTMF tool the session already has: the tool list outlives a restart, so the
+        # built-in one would pile up on each start, and a caller's own tool with the same name
+        # would fail tool resolution as a duplicate. Wrapped legacy tools have no id.
+        self._tools.extend(
+            [
+                tool
+                for tool in self._ivr_activity.tools
+                if not any(getattr(existing, "id", None) == tool.id for existing in self._tools)
+            ]
+        )
         await self._ivr_activity.start()
         if transcript is not None:
             logger.debug(
