@@ -83,3 +83,45 @@ The trade-off:
   an extra flush request, and a second preview if the words changed.
 - A sound the model does not transcribe (a breath, an "mm") while the VAD stays above the
   threshold does not keep the turn open.
+
+## Full-duplex TTS
+
+`FullDuplexTTS` speaks several voices together with Gradium's `full-duplex-tts` model. The speakers hear
+each other inside one session, so turn-taking and backchannels sound like a real conversation. The
+output is one mixed audio track, so it drops in wherever a TTS goes, including an `AgentSession`.
+
+The text picks its speaker with an inline `<speaker id="N">` tag. Text before the first tag goes
+to `speaker` (0 by default):
+
+```python
+from livekit.plugins import gradium
+
+tts = gradium.FullDuplexTTS(
+    voice_ids=["4SZHfMpw-p46Ywgs", "_6Aslh2DxfmnRLmP"],  # speaker 0, speaker 1
+    extra_json_config=gradium.FullDuplexTTSJsonConfig(turn_gap=4),
+)
+
+script = (
+    '<speaker id="0">So, chess. I keep losing to kids who move instantly,[[ha]] and then type gg. '
+    '<speaker id="1">[playful] That is the **most** humbling hobby you could pick.'
+)
+async for audio in tts.synthesize(script):
+    ...
+```
+
+Behind an LLM, tell the model to start each speaker's part with its tag. Gradium's
+[conversation tags](https://docs.gradium.ai/guides/conversation-tags) (listener reactions such as
+`[[oh wow]]`, emotions such as `[whispering]` or `[dramatic:1.5]`, `[laughter]`, `**stressed**`
+words and `<break time="1s"/>`) pass through unchanged. See the
+[Full-Duplex TTS guide](https://docs.gradium.ai/guides/full-duplex-tts) for how to write lines that
+sound natural.
+
+- One `synthesize` call, or one flushed segment of a stream, is one session. Speakers only hear
+  each other inside a session.
+- Two or three voices: speaker 0 is the first voice. Beyond requiring at least two, the plugin
+  does not validate options, speaker ids or tags: the server does, and its errors propagate from
+  the synthesis.
+- A misspelled emotion is skipped silently. Pass `log_level="warning"` to get the server's warning
+  in the `livekit.plugins.gradium` logger.
+- Use aligned transcripts (`use_tts_aligned_transcript=True`) so the speaker tags don't appear in
+  the transcription.
