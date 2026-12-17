@@ -1,13 +1,12 @@
 """Delegation with several backends: two backends side by side, two backends that both call a shared
 nested backend, each backend in its own process, and a backend in the frontend's process. Models and
-backend tools take real time and act only on what the framework shows them
-(`__init__.py`, `policy.py`). Case IDs are those of
-the delegation contract."""
+backend tools take real time. The models answer by the default rules in `policy.py` unless the
+scenario overrides a reply. Case IDs are those of the delegation contract."""
 
 import pytest
 
 from . import FRONTEND, Call, Delegation
-from .director import Backend, Task
+from .director import Backend, Inbox, Task
 
 DEPART = "Which day do you fly out?"
 CHECK_IN = "Which day do you check in?"
@@ -76,6 +75,24 @@ async def test_requests_for_two_backends_in_two_turns_each_return_their_result(
         await flight.finish(FLIGHT_BOOKED)
         assert await call.hear() == FLIGHT_BOOKED
         assert await flight.received() == ["Book a flight to Lisbon"]
+        assert await hotel.received() == ["Book a hotel in Lisbon"]
+
+
+async def test_the_reply_to_a_backends_result_can_start_work_on_another_backend(
+    delegation: Delegation,
+) -> None:
+    flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
+    async with delegation.call() as call:
+        await call.say("Book a flight to Lisbon", starts=flights)
+        flight = await flights.task()
+        await call.acknowledgement()
+        # the frontend answers the flight's result by booking the hotel the trip also needs
+        delegation.override(
+            FRONTEND, {"call": "hotels", "arguments": {"request": "Book a hotel in Lisbon"}}
+        )
+        await flight.finish(FLIGHT_BOOKED)
+
+        hotel = await hotels.task()
         assert await hotel.received() == ["Book a hotel in Lisbon"]
 
 
@@ -237,8 +254,8 @@ async def test_s2_canceling_one_backends_task_leaves_the_other_backend_working(
         await hotel.work(0.5)
 
         await call.say("Forget the flight", cancels=flight)
-        assert await call.hear() == CANCELLED
         await flight.reached("canceled")
+        await delegation.told(FRONTEND, CANCELLED)
         await hotel.finish(HOTEL_BOOKED)
         assert await call.hear() == HOTEL_BOOKED
         assert await hotel.received() == [TRIP]
@@ -263,7 +280,7 @@ async def test_a_nested_backends_question_is_answered_through_the_middle_backend
 
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
 async def test_two_backends_using_a_shared_nested_backend_at_once_each_get_their_result(
-    delegation: Delegation, inbox: str
+    delegation: Delegation, inbox: Inbox
 ) -> None:
     payments = delegation.backend("payments", inbox=inbox)
     flights = delegation.backend("flights", calls=[payments])
@@ -310,7 +327,7 @@ async def test_canceling_the_top_task_cancels_its_nested_backends_task(
         await call.say("Forget the flight", cancels=flight)
         await flight.reached("canceled")
         await charge.reached("canceled")
-        assert await call.hear() == CANCELLED
+        await delegation.told(FRONTEND, CANCELLED)
 
 
 # TODO: needs a livekit-server with livekit/livekit#5160; red on a released server

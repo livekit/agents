@@ -18,17 +18,29 @@ bounded.
 The `e2e` fixture runs ordinary application modules from `apps/` and owns their processes,
 text clients and RTC callers. Correctness apps use scripted models and deterministic speech;
 application logic, native execution, storage and transports remain real. Restart preserves
-the app's data directory and creates a fresh process.
+the app's data directory and creates a fresh process. The fixture also owns the test's
+`timeline`: an actor adds its events with `e2e.timeline.add(actor, text)` and reports that it
+cannot go on with `fail(actor, reason)`, and `await e2e.timeline.bounded(work, what)` waits at
+most 20 s and ends at once on such a failure. A failed test prints its timeline.
 
 ```python
 async def test_a_spoken_reply(e2e):
     app = await e2e.start_app("tests.e2e.apps.voice_conversation", voice=True)
     async with e2e.voice_client(app) as caller:
         await caller.say("what time is it")
-        reply = await caller.hear()
-        assert reply.text == "it is noon"
-        assert reply.audio_seconds > 0
+        assert await caller.hear() == "it is noon"
+        assert caller.heard[-1].audio_seconds > 0
 ```
+
+The caller (`framework/voice.py`) says words and returns once they played, and hears with
+`hear()` (the next utterance's text, once its audio arrived), `hearing(within=)` (the next
+utterance as it starts; `heard(words)` reads on), `hears_nothing(seconds)`, `speaking(text)`
+and `talked_over()`. Each step is bounded on the timeline. `caller.heard` records every
+utterance the caller received, in order, as `ReceivedSpeech` (text, audio seconds, segment ID,
+and when its first audio frame arrived and its step ended), including one cut short, as far as
+it was read; the transcript does not say whether it was cut. `e2e.chat_client(app, endpoint)`
+is the person writing to a text door (`framework/text.py`): `send`, `read` and the `updates`
+record. A feature passes `client=` to either entry to make its own subclass, as delegation does.
 
 Use `e2e.text_client(app)` for an owned public AgentClient, `app.restart()` for a graceful
 restart and `app.kill()` followed by `app.start()` for a crash. Apps export their ordinary
@@ -42,7 +54,23 @@ an ordinary RemoteAgent tool and resumes its input-required task after frontend 
 [A2A server API](https://adk.dev/a2a/quickstart-exposing/) with scripted inference. Pass
 `python=` to `start_app()` when the peer needs its own dependency environment.
 The shared `framework/media.py` also supplies the v1 compatibility speech fixtures.
+`framework/script.py` is the script service an app's scripted models, tones and host clock ask
+in the test process, and `framework/scripted.py` is its app side (`ScriptedLLM`,
+`ScriptedPhrases`, `follow_clock`), which reads the service's URL from `E2E_SCRIPT`. A plain
+`Script` says the reply the test gave to the person's words (`script.replies`), as
+`apps/scripted_conversation.py` runs it. A suite subclasses `Script` for its own policy and
+routes, as `delegation/director.py` does, and an app overrides `ScriptedLLM.scripted()` to turn
+what the service is shown and replies into its own tools, as `delegation/agent.py` does.
 See the [framework design](../../docs/proposals/e2e.md) for provider and acceptance policies.
+
+An app's model is scripted in one of two ways:
+
+| | `FakeLLM` (`tests/fakes.py`) | `ScriptedLLM` (`framework/scripted.py`) |
+| --- | --- | --- |
+| Where the replies are written | In the app's code | In the test: a suite's default rules, or one reply in the scenario |
+| When a reply is decided | Before the app starts | At each request, while the test runs |
+| What the test sees of the model | Nothing | Every request the model received |
+| Use it when | The reply is known before the run and the test is about something else: a room, a worker, auth, a restart, another A2A server | The reply depends on the run (a task's ID, the second time the person says the same words), the test scripts or checks one model turn, or many tests share one app |
 
 `start_app(module, project=True)` runs the app against the configured project (`LIVEKIT_URL`,
 key and secret) instead of the isolated SFU: its rooms, Cloud endpoint routing and AgentDB. A
@@ -110,7 +138,7 @@ These are model-quality evaluations, not required correctness CI.
 
 | File | Journey | Live or scripted |
 | --- | --- | --- |
-| `test_framework.py` | Conversation restart, received speech and interruption during actual audio playback | Scripted models and tone speech; real app processes, SQLite and isolated SFU |
+| `test_framework.py` | Conversation restart, a model the test scripts, received speech and interruption during actual audio playback | Scripted models and tone speech; real app processes, SQLite and isolated SFU |
 | `test_tool_delivery.py` | Unawaited exact output crosses two A2A hops into received voice audio once; silent Working status and one original business effect/result | Scripted LLM/routing with explicit tone TTS; real app processes, SQLite, HTTP/SSE and isolated SFU |
 | `delegation/test_call.py` | Delegation scenarios on a call, one linear test body each: what the person says, what each backend's tool does step by step, what the person hears and what each backend received; a failure prints the merged timeline (`delegation/`) | Real frontend and backend processes, SQLite, A2A and isolated SFU audio; every model and backend tool step answered by the test's director with real latency, acting only on what each request shows |
 | `delegation/test_text.py` | The same delegation scenarios over the frontend's text door, and a call and text on one thread: what the person reads from each streamed reply, what each backend received | As `delegation/test_call.py`; the person writes through the public `AgentClient` with a thread grant |
