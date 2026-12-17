@@ -45,10 +45,15 @@ from .policy_plan import PolicyPlan, PolicyPlanError
 __all__ = [
     "BUILD_REQUEST_KIND",
     "COMPILER_VERSION",
+    "DEFAULT_BUILDER_MODEL",
+    "DEFAULT_BUILDER_REASONING",
+    "FIELDS_TABLE",
     "DelegatedBuild",
     "KnowledgeGraphBuilder",
     "MAX_BUILD_FAILURES",
     "build_request",
+    "rebuild_followups",
+    "result_fields_of",
     "GRAPH_TABLE",
     "DetachedBuild",
     "EnsuredGraph",
@@ -170,6 +175,32 @@ class KnowledgeGraph:
         return hashlib.sha256(self.policy.encode()).hexdigest()
 
     @property
+    def version(self) -> int:
+        provenance = self.graph.get("provenance")
+        version = provenance.get("version") if isinstance(provenance, Mapping) else None
+        return version if isinstance(version, int) else 1
+
+    @property
+    def result_fields(self) -> dict[str, list[str]]:
+        """The result field names the graph was built with, by tool."""
+        provenance = self.graph.get("provenance")
+        fields = provenance.get("result_fields") if isinstance(provenance, Mapping) else None
+        if not isinstance(fields, Mapping):
+            return {}
+        return {str(t): [str(f) for f in v] for t, v in fields.items() if isinstance(v, list)}
+
+    def named_tools(self) -> set[str]:
+        """The tools a step or a follow-up of the graph names."""
+        tools: set[str] = set()
+        for procedure in _dicts(self.graph.get("procedures")):
+            for step in _dicts(procedure.get("steps")):
+                tools.update(str(t) for t in step.get("agent_tools") or [])
+        tools.update(
+            str(f.get("tool")) for f in _dicts(self.graph.get("followups")) if f.get("tool")
+        )
+        return tools
+
+    @property
     def plan(self) -> PolicyPlan:
         return PolicyPlan.from_map_json(self.graph, policy=self.policy)
 
@@ -217,12 +248,55 @@ def _tool_pairs(tools: Sequence[Mapping[str, Any]]) -> list[tuple[str, str]]:
     return pairs
 
 
-def _request(sections: list[_Section], tools: list[tuple[str, str]], policy: str) -> str:
+def _request(
+    sections: list[_Section],
+    tools: list[tuple[str, str]],
+    policy: str,
+    result_fields: Mapping[str, Sequence[str]] | None = None,
+) -> str:
     lines = ["# Policy", policy, "", "# Section headings"]
     lines += [f"- [{'#' * s.level}] {s.title}" for s in sections]
     lines.append("\n# Tools")
     lines += [f"- {name}: {description[:240]}" for name, description in tools]
+    if result_fields:
+        lines.append("\n# Tool results (the fields each tool's JSON result carries)")
+        lines += [
+            f"- {name}: {', '.join(fields)}" for name, fields in result_fields.items() if fields
+        ]
     return "\n".join(lines)
+
+
+MAX_FIELDS_PER_TOOL = 80
+"""How many result field names are kept per tool."""
+
+
+def result_fields_of(result: str) -> list[str]:
+    """The field names of a tool's JSON result, never its values: top-level keys of an object (or
+    of each object in a list), and ``parent.child`` for an object's scalar fields; a field holding
+    a list of objects adds its items' scalar fields as ``parent.child``. Empty when the result is
+    not JSON."""
+    try:
+        data = json.loads(result)
+    except (TypeError, ValueError):
+        return []
+    found: dict[str, None] = {}
+    for item in data if isinstance(data, list) else [data]:
+        if not isinstance(item, dict):
+            continue
+        for key, value in item.items():
+            if isinstance(value, dict):
+                for child, inner in value.items():
+                    if not isinstance(inner, dict | list):
+                        found.setdefault(f"{key}.{child}", None)
+            elif isinstance(value, list):
+                for element in value:
+                    if isinstance(element, dict):
+                        for child, inner in element.items():
+                            if not isinstance(inner, dict | list):
+                                found.setdefault(f"{key}.{child}", None)
+            else:
+                found.setdefault(str(key), None)
+    return list(found)[:MAX_FIELDS_PER_TOOL]
 
 
 def _json_object(raw: str) -> dict[str, Any]:
@@ -332,14 +406,18 @@ def _normalised(text: str) -> str:
 
 
 def validate_graph(
-    graph: Mapping[str, Any], policy: str, tool_names: Sequence[str]
+    graph: Mapping[str, Any],
+    policy: str,
+    tool_names: Sequence[str],
+    result_fields: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """The graph with only what the policy and the tools back, and what was dropped.
 
     Every step, question, transfer condition, follow-up, limit, effect, requirement and table
     quote must appear word for word in the policy (markdown emphasis and whitespace aside); every
     tool a step, follow-up, limit, effect or requirement names must be one of ``tool_names``; a
-    procedure left without steps is dropped.
+    procedure left without steps is dropped. With ``result_fields``, a follow-up whose condition
+    names a field its tool is not known to return is dropped, for each tool whose fields are known.
     """
     flat = _normalised(policy)
     names = set(tool_names)
@@ -385,9 +463,25 @@ def validate_graph(
                 ],
             }
         )
+    known_fields = {tool: set(fields) for tool, fields in (result_fields or {}).items() if fields}
+
+    def fields_known(f: Mapping[str, Any]) -> bool:
+        cond = f.get("if")
+        fields = known_fields.get(str(f.get("tool")))
+        if not isinstance(cond, dict) or fields is None:
+            return True
+        named = [str(cond.get("field") or "")] + [str(x) for x in cond.get("at_least") or []]
+        unknown = [name for name in named if name and name not in fields]
+        if unknown:
+            dropped.append(
+                f"follow-up of {f.get('tool')}: {', '.join(unknown)} is not a field its result carries"
+            )
+        return not unknown
+
     followups = [
         f
         for f in _dicts(graph.get("followups"))
+        if fields_known(f)
         if known(f.get("tool"), "follow-up")
         and (f.get("who") == "caller" or known(f.get("then"), "follow-up"))
         and said(f.get("quote"), f"follow-up of {f.get('tool')}")
@@ -441,21 +535,75 @@ async def _complete_with(llm: LLM, system: str, user: str, timeout: float) -> st
     return await asyncio.wait_for(run(), timeout)
 
 
+async def _followup_pass(
+    ask: Callable[[str, str], Awaitable[dict[str, Any]]],
+    request: str,
+    names: Sequence[str],
+    result_fields: Mapping[str, Sequence[str]] | None,
+) -> list[dict[str, Any]]:
+    """The follow-up rules: one pass per tool whose result fields are known, naming that tool's
+    fields, or one pass over all tools; merged, one per tool and next step."""
+    targets: list[str | None] = [n for n in names if (result_fields or {}).get(n)] or [None]
+
+    async def one(tool: str | None) -> list[dict[str, Any]]:
+        user = request
+        if tool is not None:
+            fields = ", ".join((result_fields or {}).get(tool) or [])
+            user = (
+                f"{request}\n\n# Tool\n{tool}\nresult fields: {fields}\n"
+                "List only the rules about this tool's result or about what must follow this tool."
+            )
+        try:
+            return _dicts((await ask(FOLLOWUP_SYSTEM, user)).get("followups"))
+        except (TimeoutError, ValueError, TypeError) as e:
+            logger.warning(
+                "knowledge graph: a follow-up pass gave nothing", extra={"error": str(e)}
+            )
+            return []
+
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[object, object]] = set()
+    for found in await asyncio.gather(*(one(t) for t in targets)):
+        for f in found:
+            key = (f.get("tool"), f.get("then"))
+            if key not in seen:
+                seen.add(key)
+                merged.append(f)
+    return merged
+
+
+def _provenance(version: int, result_fields: Mapping[str, Sequence[str]] | None) -> dict[str, Any]:
+    return {
+        "version": version,
+        "result_fields": {
+            tool: list(fields) for tool, fields in (result_fields or {}).items() if fields
+        },
+    }
+
+
 async def build_knowledge_graph(
-    policy: str, tools: Sequence[Mapping[str, Any]], llm: LLM, *, timeout: float = 300.0
+    policy: str,
+    tools: Sequence[Mapping[str, Any]],
+    llm: LLM,
+    *,
+    result_fields: Mapping[str, Sequence[str]] | None = None,
+    timeout: float = 300.0,
 ) -> KnowledgeGraph:
     """Compile ``policy`` for an agent with ``tools`` (their schemas) with ``llm``.
 
     The outline pass names the sections each tool's rules live in, the situations with caller
     phrasings, the transfer sentences and a digest; then, in parallel, one pass per situation
     reads its procedure, one pass reads the follow-ups and one the limits, effects, requirements
-    and tables. The result is validated (``validate_graph``) and each dropped item logged. Raises
+    and tables. With ``result_fields`` (tool name to the field NAMES its results carry, never values)
+    every pass reads them, and the follow-ups are read one pass per tool whose fields are known.
+    The result is validated (``validate_graph``) and each dropped item logged. Raises
     ``PolicyPlanError`` when the outline is not the JSON asked for.
     """
     pairs = _tool_pairs(tools)
     names = {name for name, _ in pairs}
+    result_fields = {t: list(f) for t, f in (result_fields or {}).items() if t in names and f}
     sections = _sections(policy)
-    request = _request(sections, pairs, policy)
+    request = _request(sections, pairs, policy, result_fields)
 
     async def ask(system: str, user: str) -> dict[str, Any]:
         return _json_object(await _complete_with(llm, system, user, timeout))
@@ -493,26 +641,65 @@ async def build_knowledge_graph(
             return {}
 
     found = await asyncio.gather(
-        *(procedure(h) for h in headings), optional(FOLLOWUP_SYSTEM), optional(LIMITS_SYSTEM)
+        *(procedure(h) for h in headings),
+        _followup_pass(ask, request, sorted(names), result_fields),
+        optional(LIMITS_SYSTEM),
     )
     procedures = [p for p in found[: len(headings)] if isinstance(p, dict)]
     followups = found[-2]
     limits = found[-1]
-    assert isinstance(followups, dict) and isinstance(limits, dict)
+    assert isinstance(followups, list) and isinstance(limits, dict)
     raw = {
         **outline,
         "procedures": procedures,
-        "followups": followups.get("followups") or [],
+        "followups": followups,
         **{k: limits.get(k) or [] for k in ("limits", "tables", "effects", "requirements")},
     }
     parsed = _parse(raw, sections, names)
-    clean, dropped = validate_graph(parsed, policy, sorted(names))
+    clean, dropped = validate_graph(parsed, policy, sorted(names), result_fields)
     for item in dropped:
         logger.warning(f"knowledge graph: dropped {item}")
     clean["model"] = llm.model
+    clean["provenance"] = _provenance(1, result_fields)
     return KnowledgeGraph(
         graph=clean,
         policy=policy,
+        tool_names=tuple(sorted(names)),
+        model=llm.model,
+        built_at=time.time(),
+    )
+
+
+async def rebuild_followups(
+    graph: KnowledgeGraph,
+    tools: Sequence[Mapping[str, Any]],
+    llm: LLM,
+    *,
+    result_fields: Mapping[str, Sequence[str]],
+    timeout: float = 300.0,
+) -> KnowledgeGraph:
+    """``graph`` with its follow-ups read again, now with the result fields known; everything else
+    is kept. The new version records the fields it used."""
+    pairs = _tool_pairs(tools)
+    names = {name for name, _ in pairs}
+    fields = {t: list(f) for t, f in result_fields.items() if t in names and f}
+    sections = _sections(graph.policy)
+    request = _request(sections, pairs, graph.policy, fields)
+
+    async def ask(system: str, user: str) -> dict[str, Any]:
+        return _json_object(await _complete_with(llm, system, user, timeout))
+
+    raw = await _followup_pass(ask, request, sorted(names), fields)
+    parsed = _parse({"followups": raw}, sections, names)
+    merged = {**dict(graph.graph), "followups": parsed["followups"]}
+    clean, dropped = validate_graph(merged, graph.policy, sorted(names), fields)
+    for item in dropped:
+        logger.warning(f"knowledge graph: dropped {item}")
+    clean["model"] = llm.model
+    clean["provenance"] = _provenance(graph.version + 1, fields)
+    return KnowledgeGraph(
+        graph=clean,
+        policy=graph.policy,
         tool_names=tuple(sorted(names)),
         model=llm.model,
         built_at=time.time(),
@@ -535,6 +722,8 @@ _COLUMNS = "policy_sha256, policy, graph, tool_names, model, compiler_version, b
 LEASE_TABLE = "knowledge_graph_builds"
 """One row per prompt being built: its lease, its failed attempts, and the prompt and tool schemas
 the builder reads (so a build request carries ids only)."""
+FIELDS_TABLE = "knowledge_graph_fields"
+"""The result field names (never values) calls have seen, by tool."""
 LEASE_TTL_S = 600.0
 """How long a build lease holds: a builder that crashed is retried by a call after it expires."""
 MAX_BUILD_FAILURES = 3
@@ -588,6 +777,8 @@ class EnsuredGraph:
     and started the build; ``"building"``: another call holds the lease; ``"gave_up"``: the
     prompt's builds failed ``MAX_BUILD_FAILURES`` times and none is started."""
     lease: str = ""
+    rebuilding: bool = False
+    """With a present graph: this call started a follow-up-only rebuild with result fields."""
 
 
 StartBuild = Callable[[str, Sequence[Mapping[str, Any]], str], "Awaitable[None] | None"]
@@ -626,6 +817,7 @@ class KnowledgeGraphStore:
         self.namespace = namespace
         self._graphs = _table(GRAPH_TABLE, namespace)
         self._leases = _table(LEASE_TABLE, namespace)
+        self._fields = _table(FIELDS_TABLE, namespace)
         self._database = database
 
     def _db(self) -> GraphDatabase:
@@ -695,9 +887,48 @@ class KnowledgeGraphStore:
         await db.execute(
             f"CREATE TABLE IF NOT EXISTS {self._leases} (prompt_sha256 TEXT PRIMARY KEY, token "
             "TEXT, expires_at REAL NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, "
-            "prompt TEXT NOT NULL DEFAULT '', tools TEXT NOT NULL DEFAULT '[]')"
+            "prompt TEXT NOT NULL DEFAULT '', tools TEXT NOT NULL DEFAULT '[]', "
+            "mode TEXT NOT NULL DEFAULT 'full')"
         )
         return db
+
+    # --- the result fields calls have seen -----------------------------------------------
+
+    async def _fields_ready(self) -> GraphDatabase:
+        db = self._db()
+        await db.execute(
+            f"CREATE TABLE IF NOT EXISTS {self._fields} (tool TEXT NOT NULL, field TEXT NOT NULL, "
+            "PRIMARY KEY (tool, field))"
+        )
+        return db
+
+    async def record_fields(self, tool: str, result: str) -> list[str]:
+        """Record the field names of one successful result of ``tool`` (``result_fields_of``):
+        names only, never values, at most ``MAX_FIELDS_PER_TOOL`` per tool. Returns the names
+        newly recorded."""
+        names = result_fields_of(result)
+        if not names:
+            return []
+        db = await self._fields_ready()
+        rows = await db.fetch(f"SELECT field FROM {self._fields} WHERE tool = ?", [tool])
+        known = {str(r[0]) for r in rows}
+        new = [n for n in names if n not in known][: max(0, MAX_FIELDS_PER_TOOL - len(known))]
+        for name in new:
+            await db.execute(
+                f"INSERT INTO {self._fields} (tool, field) VALUES (?, ?) "
+                "ON CONFLICT(tool, field) DO NOTHING",
+                [tool, name],
+            )
+        return new
+
+    async def known_fields(self) -> dict[str, list[str]]:
+        """The result field names recorded so far, by tool."""
+        db = await self._fields_ready()
+        rows = await db.fetch(f"SELECT tool, field FROM {self._fields} ORDER BY tool, rowid")
+        fields: dict[str, list[str]] = {}
+        for tool, field in rows:
+            fields.setdefault(str(tool), []).append(str(field))
+        return fields
 
     async def failures(self, prompt: str) -> int:
         """The failed build attempts of ``prompt``."""
@@ -712,6 +943,7 @@ class KnowledgeGraphStore:
         tools: Sequence[Mapping[str, Any]] = (),
         *,
         ttl: float = LEASE_TTL_S,
+        mode: str = "full",
     ) -> str | None:
         """Claim the build of ``prompt``'s graph: a lease token when this caller won, ``None``
         when another holds an unexpired lease or the prompt's builds failed
@@ -728,30 +960,31 @@ class KnowledgeGraphStore:
             [sha],
         )
         await db.execute(
-            f"UPDATE {self._leases} SET token = ?, expires_at = ?, prompt = ?, tools = ? "
+            f"UPDATE {self._leases} SET token = ?, expires_at = ?, prompt = ?, tools = ?, mode = ? "
             "WHERE prompt_sha256 = ? AND failures < ? AND (token IS NULL OR expires_at < ?)",
-            [token, now + ttl, prompt, json.dumps(list(tools)), sha, MAX_BUILD_FAILURES, now],
+            [token, now + ttl, prompt, json.dumps(list(tools)), mode, sha, MAX_BUILD_FAILURES, now],
         )
         rows = await db.fetch(f"SELECT token FROM {self._leases} WHERE prompt_sha256 = ?", [sha])
         return token if rows and rows[0][0] == token else None
 
-    async def leased(self, token: str) -> tuple[str, list[dict[str, Any]]] | None:
-        """The prompt and tool schemas a live lease was taken for; ``None`` when the lease is no
-        longer held (released, expired and taken over, or unknown)."""
+    async def leased(self, token: str) -> tuple[str, list[dict[str, Any]], str] | None:
+        """The prompt, tool schemas and build mode (``full`` or ``followups``) a live lease was
+        taken for; ``None`` when the lease is no longer held (released, expired and taken over, or
+        unknown)."""
         db = await self._leases_ready()
         rows = await db.fetch(
-            f"SELECT prompt, tools, expires_at FROM {self._leases} WHERE token = ?", [token]
+            f"SELECT prompt, tools, expires_at, mode FROM {self._leases} WHERE token = ?", [token]
         )
         if not rows:
             return None
-        prompt, tools, expires_at = rows[0]
+        prompt, tools, expires_at, mode = rows[0]
         if isinstance(expires_at, int | float) and expires_at < time.time():
             return None
         try:
             schemas = json.loads(str(tools))
         except ValueError:
             schemas = []
-        return str(prompt), [t for t in schemas if isinstance(t, dict)]
+        return str(prompt), [t for t in schemas if isinstance(t, dict)], str(mode or "full")
 
     async def release(self, token: str, *, failed: bool = False) -> None:
         """Give up a build lease: done, the row goes; failed, the attempt is counted and a later
@@ -781,7 +1014,8 @@ class KnowledgeGraphStore:
         if found is None:
             found = await self.get_for(prompt, refresh=True)
         if found is not None:
-            return EnsuredGraph(found, "present")
+            rebuilding = await self._rebuild_followups(found, prompt, tools, start_build)
+            return EnsuredGraph(found, "present", rebuilding=rebuilding)
         token = await self.claim(prompt, tools)
         if token is None:
             failures = await self.failures(prompt)
@@ -804,6 +1038,38 @@ class KnowledgeGraphStore:
             _spawn_start(self._settle_start(started, token))
         return EnsuredGraph(None, "started", token)
 
+    async def _rebuild_followups(
+        self,
+        graph: KnowledgeGraph,
+        prompt: str,
+        tools: Sequence[Mapping[str, Any]],
+        start_build: StartBuild,
+    ) -> bool:
+        """Start a follow-up-only rebuild of ``graph`` when calls now know the result fields of
+        more tools than it was built with, and of every tool its steps and follow-ups name. Same
+        lease and failure rules as a build; ``True`` when this call started one."""
+        known = await self.known_fields()
+        used = set(graph.result_fields)
+        named = graph.named_tools()
+        known_tools = {tool for tool, fields in known.items() if fields}
+        if not named or not named <= known_tools or not (known_tools & named) - used:
+            return False
+        token = await self.claim(prompt, tools, mode="followups")
+        if token is None:
+            return False
+        logger.info(
+            "knowledge graph: rebuilding the follow-ups with result fields",
+            extra={"version": graph.version, "tools": sorted(known_tools & named)},
+        )
+        try:
+            started = start_build(prompt, tools, token)
+        except Exception:
+            await self.release(token)
+            raise
+        if started is not None:
+            _spawn_start(self._settle_start(started, token))
+        return True
+
     async def _settle_start(self, started: Awaitable[None], token: str) -> None:
         """A background start: a start that fails lets the lease go, uncounted, since no build
         ran."""
@@ -823,6 +1089,7 @@ class KnowledgeGraphStore:
         db = self._db()
         await db.execute(f"DROP TABLE IF EXISTS {self._graphs}")
         await db.execute(f"DROP TABLE IF EXISTS {self._leases}")
+        await db.execute(f"DROP TABLE IF EXISTS {self._fields}")
         _CACHE.pop((self.database_id, self.namespace), None)
 
 
@@ -932,6 +1199,16 @@ def _matched_policy(prompt: str, sha: str) -> str | None:
 
 BUILD_REQUEST_KIND = "knowledge_graph_build"
 
+DEFAULT_BUILDER_MODEL = "google/gemini-4-neon"
+DEFAULT_BUILDER_REASONING = "low"
+"""The builder's default model and effort: on one policy ``low`` took about 30 s against 263 s
+for ``high``; result fields, not effort, recover the follow-ups on result values."""
+
+
+def default_builder_llm() -> LLM:
+    """``DEFAULT_BUILDER_MODEL`` at ``DEFAULT_BUILDER_REASONING``."""
+    return _cli_llm(DEFAULT_BUILDER_MODEL, DEFAULT_BUILDER_REASONING)
+
 
 @dataclass(frozen=True)
 class DelegatedBuild:
@@ -1007,13 +1284,13 @@ class KnowledgeGraphBuilder:
 
     def __init__(
         self,
-        llm: LLM | Callable[[], LLM],
+        llm: LLM | Callable[[], LLM] | None = None,
         *,
         databases: Sequence[str] | None = None,
         store: Callable[[str, str], KnowledgeGraphStore] | None = None,
         timeout: float = 300.0,
     ) -> None:
-        self._llm = llm
+        self._llm = llm if llm is not None else default_builder_llm
         self._databases = set(databases) if databases is not None else None
         self._store = store or (
             lambda database_id, namespace: KnowledgeGraphStore(database_id, namespace=namespace)
@@ -1041,8 +1318,10 @@ class KnowledgeGraphBuilder:
                     f"knowledge graph builder: lease of {sha} is no longer held; not building"
                 )
                 return f"not built: the lease of {sha} is no longer held"
-            prompt, tools = leased
-            logger.info(f"knowledge graph builder: building {sha} (namespace {namespace or '-'})")
+            prompt, tools, mode = leased
+            logger.info(
+                f"knowledge graph builder: building {sha} (namespace {namespace or '-'}, {mode})"
+            )
             started = time.monotonic()
             try:
                 llm = (
@@ -1051,7 +1330,16 @@ class KnowledgeGraphBuilder:
                     else self._llm
                 )
                 assert isinstance(llm, LLM)
-                graph = await build_knowledge_graph(prompt, tools, llm, timeout=self._timeout)
+                fields = await store.known_fields()
+                current = await store.get_for(prompt, refresh=True) if mode == "followups" else None
+                if current is not None:
+                    graph = await rebuild_followups(
+                        current, tools, llm, result_fields=fields, timeout=self._timeout
+                    )
+                else:
+                    graph = await build_knowledge_graph(
+                        prompt, tools, llm, result_fields=fields, timeout=self._timeout
+                    )
                 await store.put(graph)
             except Exception as e:
                 logger.error(f"knowledge graph builder: failed: {type(e).__name__}: {e}")
@@ -1059,11 +1347,14 @@ class KnowledgeGraphBuilder:
                 raise
             await store.release(lease)
             procedures = len(graph.graph.get("procedures") or [])
+            followups = len(graph.graph.get("followups") or [])
             elapsed = time.monotonic() - started
-            logger.info(
-                f"knowledge graph builder: built: {procedures} procedures in {elapsed:.0f} s"
+            said = (
+                f"built: {procedures} procedures, {followups} follow-ups in {elapsed:.0f} s "
+                f"(version {graph.version}, fields of {len(graph.result_fields)} tools)"
             )
-            return f"built: {procedures} procedures in {elapsed:.0f} s"
+            logger.info(f"knowledge graph builder: {said}")
+            return said
         finally:
             await store.aclose()
 
@@ -1095,14 +1386,27 @@ async def _cli_main(argv: Sequence[str]) -> int:
     deploy = commands.add_parser("deploy", help="build a policy's knowledge graph and store it")
     deploy.add_argument("--policy", help="the policy text file")
     deploy.add_argument("--tools", help="a JSON list of the agent's tool schemas")
-    deploy.add_argument("--model", help="the compiling model, e.g. google/gemini-2.5-pro")
+    deploy.add_argument(
+        "--model",
+        default=DEFAULT_BUILDER_MODEL,
+        help=f"the compiling model (default {DEFAULT_BUILDER_MODEL})",
+    )
+    deploy.add_argument(
+        "--fields",
+        default=None,
+        help="a JSON object of tool name to the field names its results carry (names, not values)",
+    )
     deploy.add_argument(
         "--from",
         dest="source",
         default=None,
         help="store a graph already built (a row --out wrote) instead of building one",
     )
-    deploy.add_argument("--reasoning", default=None, help="its reasoning effort, e.g. low")
+    deploy.add_argument(
+        "--reasoning",
+        default=DEFAULT_BUILDER_REASONING,
+        help=f"its reasoning effort (default {DEFAULT_BUILDER_REASONING}); 'none' sends none",
+    )
     deploy.add_argument(
         "--database", default=None, help="the project database (DB_...); created when absent"
     )
@@ -1185,9 +1489,17 @@ async def _deploy(args: argparse.Namespace) -> int:
     if stored and not args.rebuild:
         print(f"{database_id}: a graph of this policy is stored; skipped (--rebuild to build)")
         return 0
-    llm = _cli_llm(args.model, args.reasoning)
+    fields: dict[str, list[str]] | None = None
+    if args.fields:
+        loaded = json.loads(Path(args.fields).read_text())
+        if not isinstance(loaded, dict):
+            print("--fields must hold a JSON object of tool name to field names", file=sys.stderr)
+            return 2
+        fields = {str(t): [str(f) for f in v] for t, v in loaded.items() if isinstance(v, list)}
+    reasoning = None if (args.reasoning or "").lower() in ("", "none") else args.reasoning
+    llm = _cli_llm(args.model, reasoning)
     started = time.monotonic()
-    graph = await build_knowledge_graph(policy, tools, llm)
+    graph = await build_knowledge_graph(policy, tools, llm, result_fields=fields)
     # written before the store, so a failed store never loses the build (deploy --from FILE)
     if args.out:
         Path(args.out).write_text(json.dumps(_row(graph), indent=2) + "\n")

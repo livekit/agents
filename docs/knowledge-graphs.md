@@ -24,6 +24,10 @@ python -m livekit.agents.beta.knowledge_graph deploy \
 - Without `--database`, the command creates a project database and prints its id (`DB_...`); pass
   it as `--database` next time. A policy that already has a graph is skipped unless `--rebuild`.
 - `--out FILE` writes the graph row as JSON before it is stored, so a failed store keeps the build.
+- `--fields FILE` (a JSON object of tool name to the field names its results carry, names only)
+  lets the follow-up pass name conditions on result fields, one pass per tool with fields.
+  Follow-ups that name a field the tool is not known to return are dropped and logged.
+- `--model` defaults to `google/gemini-4-neon` and `--reasoning` to `low`.
 - `--from FILE` stores a graph already built (an `--out` row, or a map with `--policy`) without
   building it again.
 
@@ -115,3 +119,16 @@ plan = ensured.graph.plan if ensured.graph is not None else None  # never waits 
   request to a builder agent.
 - **Namespaces:** each namespace has its own tables. `python -m livekit.agents.beta.knowledge_graph
   clear --database DB_... --namespace NAME` deletes one namespace's graphs and builds.
+
+## Result fields learned from calls
+
+Without the field names of tool results, the compiler misses the follow-ups conditioned on result
+values (a status, a usage over a limit) and can invent a field. `store.record_fields(tool, result)`
+records the field names of a successful result in `knowledge_graph_fields__<namespace>`. Nested
+objects are recorded as `parent.child`, list items' fields are recorded too, values are never
+recorded, and each tool keeps at most `MAX_FIELDS_PER_TOOL` names.
+
+Calls learn fields after a graph was built. Once every tool the graph names has known fields, and
+the graph was built with fields for fewer of those tools than are now known, the next `ensure`
+requests a follow-up-only rebuild. It goes to the same builder under the same lease and failure
+rules. The new row keeps the graph's procedures and records `provenance: {version, result_fields}`.

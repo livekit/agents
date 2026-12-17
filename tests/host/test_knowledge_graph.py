@@ -116,7 +116,7 @@ FOLLOWUPS = {
             "tool": "get_line",
             "quote": "Upgrade every line.",
             "if": None,
-            "then": "add_data",
+            "then": "line_test",
             "who": "agent",
         },
     ]
@@ -1030,7 +1030,7 @@ async def test_the_builder_builds_stores_and_releases(caplog: pytest.LogCaptureF
     with caplog.at_level(logging.INFO, logger="livekit.agents"):
         said = await builder.handle(kg.build_request("DB_kg", "smoke", PROMPT, token))
 
-    assert said.startswith("built: 1 procedures in")
+    assert said.startswith("built: 1 procedures, 1 follow-ups in")
     found = await store.get_for(PROMPT, refresh=True)
     assert found is not None and found.policy == PROMPT
     assert await store.leased(token) is None and await store.failures(PROMPT) == 0
@@ -1041,7 +1041,9 @@ async def test_the_builder_builds_stores_and_releases(caplog: pytest.LogCaptureF
         )
         for m in messages
     )
-    assert any("knowledge graph builder: built: 1 procedures in" in m for m in messages)
+    assert any(
+        "knowledge graph builder: built: 1 procedures, 1 follow-ups in" in m for m in messages
+    )
 
 
 async def test_a_failing_builder_counts_an_attempt_and_releases(
@@ -1096,3 +1098,196 @@ async def test_the_builder_refuses_a_stale_lease_and_another_database() -> None:
         await builder.handle(kg.build_request("DB_other", "smoke", PROMPT, "x"))
     with pytest.raises(ValueError):
         await builder.handle("Please build something for me.")
+
+
+# --- result field names -------------------------------------------------------------------
+
+LINE_RESULT = json.dumps(
+    {
+        "line_id": "L-77",
+        "status": "Suspended",
+        "data_used_gb": 12.5,
+        "data_limit_gb": 10,
+        "plan": {"name": "Gold", "price": 50},
+        "devices": [{"imei": "35-2093", "roaming_enabled": False}],
+    }
+)
+
+
+def test_result_fields_are_names_never_values() -> None:
+    fields = kg.result_fields_of(LINE_RESULT)
+    assert fields == [
+        "line_id",
+        "status",
+        "data_used_gb",
+        "data_limit_gb",
+        "plan.name",
+        "plan.price",
+        "devices.imei",
+        "devices.roaming_enabled",
+    ]
+    assert not any(value in " ".join(fields) for value in ("L-77", "Suspended", "Gold", "35-2093"))
+    listed = kg.result_fields_of(
+        json.dumps([{"bill_id": "B1"}, {"bill_id": "B2", "status": "Overdue"}])
+    )
+    assert listed == ["bill_id", "status"]
+    assert kg.result_fields_of("not json") == []
+
+
+async def test_recorded_fields_keep_names_only_and_are_capped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = SqliteDatabase()
+    store = KnowledgeGraphStore("DB_kg", namespace="smoke", database=db)
+
+    assert await store.record_fields("get_line", LINE_RESULT) == kg.result_fields_of(LINE_RESULT)
+    assert await store.record_fields("get_line", LINE_RESULT) == []
+    stored = db.db.execute("SELECT tool, field FROM knowledge_graph_fields__smoke").fetchall()
+    assert all(value not in repr(stored) for value in ("L-77", "Suspended", "Gold", "12.5"))
+    monkeypatch.setattr(kg, "MAX_FIELDS_PER_TOOL", 9)
+    wide = json.dumps({f"f{n}": n for n in range(20)})
+    assert len(await store.record_fields("get_line", wide)) == 1
+    assert len((await store.known_fields())["get_line"]) == 9
+
+
+def fielded_compiler(seen: list[str]) -> FakeLLM:
+    """The compiler, keeping each follow-up pass's prompt; it answers with a follow-up on a field."""
+    base = compiler()
+
+    def answer(chat_ctx: ChatContext) -> str:
+        system = chat_ctx.items[0].text_content or ""
+        if system == kg.FOLLOWUP_SYSTEM:
+            seen.append(chat_ctx.items[-1].text_content or "")
+            return json.dumps(
+                {
+                    "followups": [
+                        {
+                            "tool": "get_line",
+                            "quote": "Look up the member's line to see its data usage.",
+                            "if": {"field": "data_used_gb", "at_least": ["data_limit_gb"]},
+                            "then": "add_data",
+                            "who": "agent",
+                        },
+                        {
+                            "tool": "get_line",
+                            "quote": "Run a line test on the member's line.",
+                            "if": {"field": "data_usage", "equals": "high"},
+                            "then": "line_test",
+                            "who": "agent",
+                        },
+                    ]
+                }
+            )
+        assert callable(base.replies)
+        return str(base.replies(chat_ctx))
+
+    return FakeLLM(answer, model="test/compiler")
+
+
+async def test_fields_reach_the_follow_up_pass_and_unknown_fields_are_dropped(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    seen: list[str] = []
+    fields = {"get_line": kg.result_fields_of(LINE_RESULT)}
+
+    with caplog.at_level(logging.WARNING, logger="livekit.agents"):
+        graph = await build_knowledge_graph(
+            POLICY, TOOLS, fielded_compiler(seen), result_fields=fields
+        )
+
+    [prompt] = seen
+    assert "# Tool\nget_line\nresult fields: line_id, status, data_used_gb" in prompt
+    assert "Suspended" not in prompt
+    assert [f["if"]["field"] for f in graph.graph["followups"]] == ["data_used_gb"]
+    assert graph.result_fields == fields and graph.version == 1
+    assert any(
+        "data_usage is not a field its result carries" in r.getMessage() for r in caplog.records
+    )
+
+
+async def test_a_graph_built_without_fields_gets_its_follow_ups_rebuilt_once() -> None:
+    db = SqliteDatabase()
+    store = KnowledgeGraphStore("DB_kg", namespace="smoke", database=db)
+    first = await build_knowledge_graph(PROMPT, TOOLS, compiler())
+    await store.put(first)
+    builds = Builds()
+
+    # no fields known yet: nothing to rebuild
+    assert (await store.ensure(PROMPT, TOOLS, builds)).rebuilding is False
+    # calls learn the fields of every tool the graph names
+    await store.record_fields("get_line", LINE_RESULT)
+    await store.record_fields("line_test", json.dumps({"passed": True}))
+    ensured = await store.ensure(PROMPT, TOOLS, builds)
+    assert ensured.status == "present" and ensured.rebuilding is True and ensured.graph == first
+    [(_, token)] = builds.started
+    # while it runs, other calls start none
+    assert (await store.ensure(PROMPT, TOOLS, builds)).rebuilding is False
+
+    seen: list[str] = []
+    builder = kg.KnowledgeGraphBuilder(
+        lambda: fielded_compiler(seen),
+        store=lambda database_id, namespace: KnowledgeGraphStore(
+            database_id, namespace=namespace, database=db
+        ),
+    )
+    said = await builder.handle(kg.build_request("DB_kg", "smoke", PROMPT, token))
+
+    assert "version 2" in said and len(seen) == 2  # one follow-up pass per tool with fields
+    rebuilt = await store.get_for(PROMPT, refresh=True)
+    assert rebuilt is not None and rebuilt.version == 2
+    assert rebuilt.graph["procedures"] == first.graph["procedures"]  # only the follow-ups changed
+    assert sorted(rebuilt.result_fields) == ["get_line", "line_test"]
+    # done: the next call starts no other rebuild
+    assert (await store.ensure(PROMPT, TOOLS, builds)).rebuilding is False
+    assert len(builds.started) == 1
+
+
+def test_the_builder_defaults_to_neon_at_low_effort() -> None:
+    assert kg.DEFAULT_BUILDER_MODEL == "google/gemini-4-neon"
+    assert kg.DEFAULT_BUILDER_REASONING == "low"
+
+
+async def test_deploy_reads_result_fields_from_a_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "policy.md").write_text(POLICY)
+    (tmp_path / "tools.json").write_text(json.dumps(TOOLS))
+    (tmp_path / "fields.json").write_text(
+        json.dumps({"get_line": ["data_used_gb", "data_limit_gb"]})
+    )
+    seen: list[str] = []
+    asked: list[tuple[str, str | None]] = []
+    db = SqliteDatabase()
+
+    def make(model: str, reasoning: str | None) -> FakeLLM:
+        asked.append((model, reasoning))
+        return fielded_compiler(seen)
+
+    monkeypatch.setattr(kg, "_cli_llm", make)
+    monkeypatch.setattr(
+        kg,
+        "_open_store",
+        lambda database_id, namespace="": KnowledgeGraphStore(
+            database_id, namespace=namespace, database=db
+        ),
+    )
+
+    assert (
+        await kg._cli_main(
+            [
+                "deploy",
+                "--policy",
+                str(tmp_path / "policy.md"),
+                "--tools",
+                str(tmp_path / "tools.json"),
+                "--fields",
+                str(tmp_path / "fields.json"),
+                "--database",
+                "DB_kg",
+            ]
+        )
+        == 0
+    )
+
+    assert asked == [("google/gemini-4-neon", "low")]
+    assert "result fields: data_used_gb, data_limit_gb" in seen[0]
