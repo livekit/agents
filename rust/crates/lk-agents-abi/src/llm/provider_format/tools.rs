@@ -291,6 +291,10 @@ pub struct FunctionToolInfo {
     /// ``needs_approval=`` as a function: the read-back the person approves.
     #[host(default = None, annotation = "..llm.tool_context.ReadBack | None")]
     pub read_back: Option<crate::HostRef>,
+    /// ``needs_approval=ApprovalCheck(...)``: the model check of the person's answer before a
+    /// granted call runs.
+    #[host(default = None, annotation = "..llm.tool_context.ApprovalCheck | None")]
+    pub approval_check: Option<crate::HostRef>,
     /// ``retries=``: this tool's retry budget in place of the agent's ``retries['tools']``.
     #[host(default = None)]
     pub retries: Option<i64>,
@@ -312,6 +316,15 @@ pub struct RawFunctionToolInfo {
     pub on_duplicate: DuplicateMode,
     #[host(default = "name")]
     pub duplicate_scope: DuplicateScope,
+    #[host(default = false)]
+    pub needs_approval: bool,
+    /// ``needs_approval=`` as a function: the read-back the person approves.
+    #[host(default = None, annotation = "..llm.tool_context.ReadBack | None")]
+    pub read_back: Option<crate::HostRef>,
+    /// ``needs_approval=ApprovalCheck(...)``: the model check of the person's answer before a
+    /// granted call runs.
+    #[host(default = None, annotation = "..llm.tool_context.ApprovalCheck | None")]
+    pub approval_check: Option<crate::HostRef>,
     #[host(default = None)]
     pub retries: Option<i64>,
 }

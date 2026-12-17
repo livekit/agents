@@ -13,7 +13,7 @@ from typing_extensions import TypedDict
 
 from livekit.agents.llm.tool_context import ToolChoice
 
-from ..llm.tool_context import ReadBack
+from ..llm.tool_context import ApprovalCheck, ReadBack
 from ..types import NOT_GIVEN, NotGivenOr
 from .tool_context import DuplicateMode, DuplicateScope, RawFunctionDescription
 from .tool_flags import ToolFlag
@@ -50,9 +50,10 @@ class ToolOptions:
     flags: NotGivenOr[ToolFlag] = NOT_GIVEN
     on_duplicate: NotGivenOr[DuplicateMode] = NOT_GIVEN
     duplicate_scope: NotGivenOr[DuplicateScope] = NOT_GIVEN
-    needs_approval: NotGivenOr[bool | ReadBack] = NOT_GIVEN
+    needs_approval: NotGivenOr[bool | ReadBack | ApprovalCheck] = NOT_GIVEN
     """Hold each call for the person's approval of a read-back (tools.md "Approval"): `True`
-    reads back the description and the arguments, a `ReadBack` function writes it.
+    reads back the description and the arguments, a `ReadBack` function writes it, and an
+    `ApprovalCheck` also has a model check the person's answer before the call runs.
     """
     retries: NotGivenOr[int | None] = NOT_GIVEN
     """Consecutive retries the model gets for this tool; the agent's `retries['tools']` when
@@ -72,9 +73,10 @@ class ToolOptionsKwargs(TypedDict, total=False):
     flags: ToolFlag
     on_duplicate: DuplicateMode
     duplicate_scope: DuplicateScope
-    needs_approval: bool | ReadBack
+    needs_approval: bool | ReadBack | ApprovalCheck
     """Hold each call for the person's approval of a read-back (tools.md "Approval"): `True`
-    reads back the description and the arguments, a `ReadBack` function writes it.
+    reads back the description and the arguments, a `ReadBack` function writes it, and an
+    `ApprovalCheck` also has a model check the person's answer before the call runs.
     """
     retries: int | None
     """Consecutive retries the model gets for this tool; the agent's `retries['tools']` when

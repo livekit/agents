@@ -47,6 +47,7 @@ from .realtime import (
     RemoteItemAddedEvent,
 )
 from .tool_context import (
+    ApprovalCheck,
     AsyncToolset,
     Completed,
     DuplicateScope,
@@ -72,6 +73,7 @@ from .tool_context import (
 )
 
 __all__ = [
+    "ApprovalCheck",
     "ChatContext",
     "ChatRole",
     "ChatMessage",

@@ -105,6 +105,35 @@ fn approval_binds_the_validated_arguments_and_each_answer_is_consumed_once() {
     assert!(question(&third).starts_with("Please confirm:"));
 }
 
+// A raw-schema tool's identity is its arguments as sent: no defaults are injected, and an
+// admitted answer grants the identical repeat once.
+#[test]
+fn a_raw_schema_tool_asks_and_runs_only_on_the_admitted_repeat() {
+    let raw = || {
+        let mut t = cancel_tool();
+        t.raw_schema = true;
+        text_agent(vec![t])
+    };
+    let sent = json!({"date": "Monday"});
+    let mut first = Driver::new(raw(), "cancel monday", vec![]);
+    first.reply("", &[("cancel_appointment", sent.clone())]);
+    let (call, arguments) = first.prepares()[0].clone();
+    assert_eq!(Value::Object(arguments), sent, "a raw schema's defaults are not injected");
+    first.prepared(call, sent.clone());
+    assert!(first.executes().is_empty(), "the body ran before approval");
+    assert_eq!(
+        question(&first),
+        "Please confirm: Cancel the patient's appointment on a date (date='Monday'). Yes or no?"
+    );
+
+    let mut second = admitted_answer(raw(), first.result(), "yes");
+    second.reply("", &[("cancel_appointment", sent.clone())]);
+    let (call, _) = second.prepares()[0].clone();
+    second.prepared(call, sent);
+    let (_, _, granted) = second.executes().pop().expect("the approved repeat runs");
+    assert_eq!(approval::mark(&granted), Some(Approval::Granted));
+}
+
 // Catches: approval surviving a change the application's validator made to the arguments (the
 // identity is the validated value, not the model's JSON).
 #[test]
