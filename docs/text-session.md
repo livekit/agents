@@ -104,6 +104,17 @@ owns binding validation, object identity, snapshots and save boundaries.
 `retries=` overrides every agent's retry budgets for that turn. An integer sets both budgets;
 AgentRetries selects them individually. See [retries](agents.md#retries).
 
+`TextSession(conn_options=...)` and `agent.run(..., conn_options=...)` set the connection options
+of every model request in the run, including the delegation routing model: retries, the connect
+timeout and the read timeout. A `RemoteAgent`'s own `conn_options` still govern its A2A
+connection. The default
+read timeout is 10 seconds. A reasoning model at high effort can take longer than that before its
+first token, so give such an agent a longer `read_timeout`:
+
+```python
+session = TextSession(agent=agent, conn_options=APIConnectOptions(read_timeout=120.0))
+```
+
 ## Shared state and private histories
 
 Read `app.session.current_agent.chat_ctx` for the current agent's private model history and
