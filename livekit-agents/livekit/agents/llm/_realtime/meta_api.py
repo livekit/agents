@@ -167,33 +167,6 @@ def sanitize_schema(
 
 
 @dataclass
-class ToolSpec:
-    """A function the delegation backend may call; the client runs it."""
-
-    name: str
-    description: str = ""
-    parameters: dict[str, Any] = field(default_factory=lambda: {"type": "object"})
-
-    def to_wire(self) -> dict[str, Any]:
-        tool: dict[str, Any] = {"type": "function", "name": self.name}
-        if self.description:
-            tool["description"] = self.description
-        params = sanitize_schema(self.parameters)
-        if params.get("properties") or params.get("type") != "object":
-            tool["parameters"] = params
-        return tool
-
-    @classmethod
-    def from_openai(cls, tool: dict[str, Any]) -> ToolSpec:
-        fn = tool.get("function", tool)
-        return cls(
-            name=fn["name"],
-            description=fn.get("description") or "",
-            parameters=fn.get("parameters") or {"type": "object"},
-        )
-
-
-@dataclass
 class SessionConfig:
     """Everything the handshake fixes for the session."""
 
@@ -209,7 +182,8 @@ class SessionConfig:
     max_output_tokens: int | None = None
     delegation: DelegationType | None = None
     # RESPONSES delegation: the backend's tools and settings
-    tools: list[ToolSpec] = field(default_factory=list)
+    # flat function definitions, as parse_function_tools("openai.responses") makes them
+    tools: list[dict[str, Any]] = field(default_factory=list)
     web_search: bool = False  # the backend may also search the web
     responses_model: str | None = None
     responses_instructions: str | None = None
@@ -319,7 +293,15 @@ def session_instructions(config: SessionConfig) -> str:
 
 def responses_tools(config: SessionConfig) -> list[dict[str, Any]]:
     """The RESPONSES delegation backend's tools: the agent's functions, then web search."""
-    tools = [t.to_wire() for t in config.tools]
+    tools: list[dict[str, Any]] = []
+    for fn in config.tools:
+        tool: dict[str, Any] = {"type": "function", "name": fn["name"]}
+        if fn.get("description"):
+            tool["description"] = fn["description"]
+        params = sanitize_schema(fn.get("parameters"))
+        if params.get("properties") or params.get("type") != "object":
+            tool["parameters"] = params
+        tools.append(tool)
     if config.web_search:
         tools.append({"type": "web_search"})
     return tools

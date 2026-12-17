@@ -502,6 +502,7 @@ class RealtimeSession(llm.RealtimeSession):
         self._turn_started_at: dict[str | None, float] = {}
         # the newest user turn's transcript, final or (until the final arrives) its deltas
         self._last_user_text = ""
+        self._last_turn_unheard = False
         # the newest user turn (from speech_started) while its final transcript hasn't arrived
         self._turn_item: str | None = None
         # CLIENT delegations waiting for their turn's final transcript (delegation id, turn
@@ -737,7 +738,7 @@ class RealtimeSession(llm.RealtimeSession):
     def _session_config(self) -> proto.SessionConfig:
         cfg = replace(self._session_cfg)
         cfg.instructions = self._instructions
-        schemas = self._tools.parse_function_tools("openai", strict=False)
+        schemas = self._tools.parse_function_tools("openai.responses", strict=False)
         web_search = self._model._opts.web_search
         for tool in self._tools.provider_tools:
             if isinstance(tool, WebSearch):
@@ -749,11 +750,7 @@ class RealtimeSession(llm.RealtimeSession):
                 )
         cfg.delegation = self._delegation_type(schemas, web_search=web_search)
         if cfg.delegation == "RESPONSES":
-            cfg.tools = [
-                proto.ToolSpec.from_openai(t)
-                for t in schemas
-                if t["function"]["name"] != proto.CLIENT_DELEGATE_TOOL
-            ]
+            cfg.tools = [t for t in schemas if t["name"] != proto.CLIENT_DELEGATE_TOOL]
             cfg.web_search = web_search
         elif web_search:
             self._warn_once(
@@ -762,9 +759,9 @@ class RealtimeSession(llm.RealtimeSession):
         if cfg.delegation == "CLIENT" and not cfg.backend_description:
             cfg.backend_description = next(
                 (
-                    t["function"].get("description") or None
+                    t.get("description") or None
                     for t in schemas
-                    if t["function"]["name"] == proto.CLIENT_DELEGATE_TOOL
+                    if t["name"] == proto.CLIENT_DELEGATE_TOOL
                 ),
                 None,
             )
@@ -784,7 +781,7 @@ class RealtimeSession(llm.RealtimeSession):
         mode = self._model._opts.delegation
         if mode != "auto":
             return _DELEGATION_TYPES[mode] if mode else None
-        names = [t["function"]["name"] for t in schemas]
+        names = [t["name"] for t in schemas]
         if names == [proto.CLIENT_DELEGATE_TOOL]:
             return "CLIENT"
         return "RESPONSES" if names or web_search else None
@@ -1215,8 +1212,10 @@ class RealtimeSession(llm.RealtimeSession):
         self._connected = True
         if reconnecting:
             self.emit("session_reconnected", llm.RealtimeSessionReconnectedEvent())
+        # settings changed during the handshake: reconnect first, so a queued reply waits for
+        # the next session instead of going out on this one
+        self._maybe_reconfigure()
         self._pump_replies()
-        self._maybe_reconfigure()  # settings changed during the handshake
         self._last_audio_at = asyncio.get_running_loop().time()
         send_task = asyncio.create_task(self._send_task(ws), name="MuseRealtimeSession._send")
         recv_task = asyncio.create_task(self._recv_task(ws), name="MuseRealtimeSession._recv")
@@ -1366,6 +1365,9 @@ class RealtimeSession(llm.RealtimeSession):
                 self._release_delegations(evt.item_id, "")
             if evt.item_id is not None and evt.item_id == self._turn_item:
                 self._turn_item = None
+                # the latest turn went unheard: a delegation that follows mustn't act on the
+                # turn before's request
+                self._last_turn_unheard = True
             self._on_commit_settled()
         elif isinstance(evt, proto.ItemAdded):
             self._on_item_added(evt)
@@ -1431,6 +1433,7 @@ class RealtimeSession(llm.RealtimeSession):
         if text:
             # the final transcript can come after the voice model has already delegated the turn
             self._last_user_text = text
+            self._last_turn_unheard = False
         if evt.final and text:
             started_at = self._turn_started_at.pop(evt.item_id, None)
             if self._chat_ctx.get_by_id(item_id) is None:
@@ -1579,6 +1582,9 @@ class RealtimeSession(llm.RealtimeSession):
                 self._delegation_text_timer = asyncio.get_running_loop().call_later(
                     _DELEGATION_TRANSCRIPT_WAIT, self._release_delegations
                 )
+            return
+        if self._last_turn_unheard:
+            self._refuse_unheard_delegation(delegation_id)
             return
         self._surface_delegate_call(delegation_id, self._last_user_text)
 

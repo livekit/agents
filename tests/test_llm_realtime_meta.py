@@ -582,9 +582,12 @@ def test_handshake_matches_the_contract() -> None:
         max_output_tokens=512,
         delegation="RESPONSES",
         tools=[
-            proto.ToolSpec(
-                "f", "does f", {"type": "object", "properties": {"x": {"type": "integer"}}}
-            )
+            {
+                "type": "function",
+                "name": "f",
+                "description": "does f",
+                "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}},
+            }
         ],
         responses_model="backend-model",
         responses_instructions="Be exact.",
@@ -924,7 +927,13 @@ def test_responses_delegation_leaves_the_delegation_instructions_to_the_server()
     cfg = proto.SessionConfig(
         instructions="You are a storyteller.",
         delegation="RESPONSES",
-        tools=[proto.ToolSpec("roll_dice", "Roll a die to decide an outcome.")],
+        tools=[
+            {
+                "type": "function",
+                "name": "roll_dice",
+                "description": "Roll a die to decide an outcome.",
+            }
+        ],
     )
     session = proto.build_handshake(cfg, "Bearer k")["session"]
     # the server writes them from the tools; the instructions go out unchanged
@@ -2610,6 +2619,30 @@ async def test_reply_requested_with_new_settings_goes_to_the_new_session() -> No
     await session.aclose()
 
 
+async def test_reply_queued_while_settings_change_in_the_handshake_goes_to_the_new_session() -> (
+    None
+):
+    # the reply waits for the reconnection the new settings need, rather than going out on the
+    # session that is about to close
+    server = FakeMuse()
+    server.hold_handshakes = True
+    session, _ = await start(server, instructions="Be a pirate.")
+    old = server.ws
+    fut = session.generate_reply()
+    await session.update_instructions("Be a robot.")
+    old.accept()
+    await settle()
+    new = server.ws
+    assert new is not old and old.of_type("response.create") == []
+    new.accept()
+    await settle()
+    assert new.handshake is not None and new.handshake["session"]["instructions"] == "Be a robot."
+    assert len(new.of_type("response.create")) == 1
+    reply(new, "resp_1", "Beep.")
+    assert (await asyncio.wait_for(fut, 1)).response_id == "resp_1"
+    await session.aclose()
+
+
 async def test_settings_change_waits_for_the_active_reply() -> None:
     server = FakeMuse()
     session, rec = await start(server, instructions="Be a pirate.")
@@ -3524,6 +3557,17 @@ async def test_client_delegation_waits_for_its_turns_transcript() -> None:
         if "delegation_id" in m["item"]
     ]
     assert outputs == ["dlg_2", "dlg_3"]
+
+    # nor a delegation that comes after the failure, once the turn has ended
+    ws.emit("conversation.delegation.created", delegation_id="dlg_4")
+    await settle()
+    assert len(rec.generations) == count
+    outputs = [
+        m["item"]["delegation_id"]
+        for m in ws.of_type("conversation.item.create")
+        if "delegation_id" in m["item"]
+    ]
+    assert outputs == ["dlg_2", "dlg_3", "dlg_4"]
     await session.aclose()
 
 
