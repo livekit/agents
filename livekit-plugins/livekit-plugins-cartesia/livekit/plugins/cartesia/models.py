@@ -146,9 +146,13 @@ STTEncoding = Literal["pcm_s16le"]
     Only `pcm_s16le`is allowed. Prefer using `AUDIO_ENCODING` from constants.py.
 """
 
-TurnDetectingSTTModel = Literal["ink-2"]
+TurnDetectingSTTModel = Literal["ink-2", "ink-preview"]
 """
 STT models that support turn detection.
+
+``ink-2`` transcribes English, French, Hindi, Japanese, and Spanish.
+``ink-preview`` transcribes 44 languages and also accepts language hints and returns
+detected languages and word timestamps.
 
 See [the docs](https://docs.cartesia.ai/build-with-cartesia/stt-models/latest) for all options.
 """
@@ -200,5 +204,7 @@ STTLanguages = Literal[
     "mr",
     "or",
     "pa",
+    "ur",
+    "yue",
 ]
 """See [the docs](https://docs.cartesia.ai/build-with-cartesia/stt-models/latest) for all options."""

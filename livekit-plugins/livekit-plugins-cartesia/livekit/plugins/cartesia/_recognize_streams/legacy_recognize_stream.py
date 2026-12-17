@@ -168,6 +168,7 @@ class LegacyRecognizeStream(CartesiaRecognizeStream):
         self._speaking = False
         self._speech_duration: float = 0
         self._last_speech_end_time: float = 0
+        self._language_hint_warned = False
 
     async def _run(self) -> None:
         drain_started = asyncio.Event()
@@ -439,13 +440,25 @@ class LegacyRecognizeStream(CartesiaRecognizeStream):
         *,
         language: NotGivenOr[STTLanguages | str] = NOT_GIVEN,
         model: NotGivenOr[str] = NOT_GIVEN,
+        language_hint: NotGivenOr[list[str]] = NOT_GIVEN,
     ) -> None:
         """Change Cartesia STT options. Use sparingly; this will interrupt transcription.
 
         Args:
             language: Used to change the language to match what the user is speaking.
             model: Deprecated. This is a no-op. Construct a new STT instance to change the model.
+            language_hint: Not supported by ``ink-whisper``; ignored with a warning.
         """
+        if utils.is_given(language_hint) and not self._language_hint_warned:
+            self._language_hint_warned = True
+            logger.warning(
+                "Cartesia STT model does not accept language hints; ignoring language_hint",
+                extra={
+                    "model": self._model,
+                    "hint": "use model='ink-preview' to send language hints",
+                },
+            )
+
         # not changing the model and reconnecting since that is likely unexpected behavior
         if utils.is_given(model) and model != self._model:
             logger.warning(
