@@ -35,6 +35,8 @@ from .._generated.tool_context import (
 
 if TYPE_CHECKING:
     from .._generated.agent_authoring import ToolOptionsKwargs
+    from ..voice.agent_run import _TextRun
+    from ..voice.agent_session import VoiceSession
     from ..voice.events import RunContext
 
 
@@ -586,10 +588,9 @@ class _FilteredToolset(AsyncToolset):
         self._inner = inner
         self._predicate = predicate
         self._views: dict[int, tuple[Toolset, _FilteredToolset]] = {}
-        # a view keeps its inner toolset alive, so an id is not reused while its entry exists
-        self._run_views: weakref.WeakValueDictionary[int, _FilteredToolset] = (
-            weakref.WeakValueDictionary()
-        )
+        self._run_views: weakref.WeakKeyDictionary[
+            VoiceSession[Any] | _TextRun[Any], _FilteredToolset
+        ] = weakref.WeakKeyDictionary()
 
     @property
     def tools(self) -> Sequence[Tool | Toolset]:
@@ -611,8 +612,10 @@ class _FilteredToolset(AsyncToolset):
         inner = self._inner.for_run(ctx)
         if inner is self._inner:
             return self
-        if (view := self._run_views.get(id(inner))) is None:
-            view = self._run_views[id(inner)] = _FilteredToolset(inner, self._predicate)
+        owner = ctx._run if ctx._run is not None else ctx._call()
+        view = self._run_views.get(owner)
+        if view is None or view._inner is not inner:
+            view = self._run_views[owner] = _FilteredToolset(inner, self._predicate)
         return view
 
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import inspect
 import json
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, Self, cast
 
 from .. import _core
@@ -161,28 +161,24 @@ class ToolSearchToolset(Toolset):
         super().__init__(id=id, tools=tools)
         self._strategy = search_strategy or BM25SearchStrategy()
         self._max_results = max_results
-        self._loaded_tools: list[Tool | Toolset] = []
-
         self._search_items: list[SearchItem] = []
+        self._search_schema = _core.tool_search_schema(
+            search_description or TOOL_SEARCH_DESCRIPTION,
+            query_description or TOOL_SEARCH_QUERY_DESCRIPTION,
+        )
+
         self._views: weakref.WeakKeyDictionary[VoiceSession[Any] | _TextRun[Any], _LoadedTools] = (
             weakref.WeakKeyDictionary()
         )
-
-        self._search_tool = function_tool(
-            self._handle_search,
-            raw_schema=_core.tool_search_schema(
-                search_description or TOOL_SEARCH_DESCRIPTION,
-                query_description or TOOL_SEARCH_QUERY_DESCRIPTION,
-            ),
-        )
+        # for a toolset nested in another one, which no run or call resolves
+        self._shared_view = _LoadedTools(self)
 
     @property
-    def tools(self) -> list[Tool | Toolset]:
-        return [self._search_tool, *self._loaded_tools]
+    def tools(self) -> Sequence[Tool | Toolset]:
+        return self._shared_view.tools
 
     def for_run(self, ctx: RunContext[Any]) -> Toolset:
-        """A view with its own loaded tools over this toolset's index: one per run or call,
-        however many times its tools list this toolset."""
+        """The run's or call's own loaded tools, over this toolset's index."""
         owner = ctx._run if ctx._run is not None else ctx._call()
         if (view := self._views.get(owner)) is None:
             view = self._views[owner] = _LoadedTools(self)
@@ -229,13 +225,6 @@ class ToolSearchToolset(Toolset):
             await result
         return self
 
-    async def _handle_search(self, raw_arguments: dict[str, object]) -> str:
-        query = str(raw_arguments.get("query", ""))
-        tools = await self._search_tools(query)
-        loaded: str = _core.tool_search_loaded(query, len(tools))
-        self._loaded_tools = tools
-        return loaded
-
     async def _search_tools(self, query: str) -> list[Tool | Toolset]:
         _core.tool_search_validate(query)
         results = self._strategy.search(query, self._search_items, self._max_results)
@@ -247,7 +236,7 @@ class ToolSearchToolset(Toolset):
     async def aclose(self) -> None:
         await super().aclose()
         self._search_items.clear()
-        self._loaded_tools.clear()
+        self._shared_view.clear()
 
         result = self._strategy.cleanup()
         if inspect.isawaitable(result):
@@ -255,15 +244,13 @@ class ToolSearchToolset(Toolset):
 
 
 class _LoadedTools(Toolset):
-    """What one run or call loaded from a shared ``ToolSearchToolset``."""
+    """The search tool of a ``ToolSearchToolset`` and the tools its searches loaded."""
 
     def __init__(self, source: ToolSearchToolset) -> None:
         super().__init__(id=source.id)
         self._source = source
         self._loaded_tools: list[Tool | Toolset] = []
-        self._search_tool = function_tool(
-            self._handle_search, raw_schema=source._search_tool.info.raw_schema
-        )
+        self._search_tool = function_tool(self._handle_search, raw_schema=source._search_schema)
 
     @property
     def tools(self) -> list[Tool | Toolset]:
@@ -279,9 +266,12 @@ class _LoadedTools(Toolset):
         self._loaded_tools = tools
         return loaded
 
+    def clear(self) -> None:
+        self._loaded_tools = []
+
     async def aclose(self) -> None:
         await super().aclose()
-        self._loaded_tools = []
+        self.clear()
 
 
 class KeywordSearchStrategy:
@@ -353,6 +343,7 @@ class ToolProxyToolset(ToolSearchToolset):
         )
         self._tool_ctx: ToolContext | None = None
 
+        self._search_tool = function_tool(self._handle_search, raw_schema=self._search_schema)
         self._call_tool = function_tool(
             self._handle_call,
             raw_schema=_core.call_tool_schema(call_description or CALL_TOOL_DESCRIPTION),

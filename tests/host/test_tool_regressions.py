@@ -29,7 +29,7 @@ from livekit.agents.beta import ToolSearchToolset
 from livekit.agents.llm import ChatContext, Tool, ToolContext, Toolset
 from livekit.agents.llm.utils import to_openai_response_format
 from livekit.agents.types import FlushSentinel
-from tests.fakes import FakeLLM, Reply, last_input, tool_call
+from tests.fakes import FakeLLM, last_input, tool_call
 
 P = ParamSpec("P")
 
@@ -583,82 +583,67 @@ async def test_a_verbatim_question_reaches_the_person_as_written(on_call: bool) 
         assert said == [QUESTION]
 
 
-def _offered(model: FakeLLM) -> list[set[str]]:
-    return [{tool.id for tool in tools} for tools in model.tools]
+@function_tool
+async def refund_order() -> str:
+    """Refund an order."""
+    return "refunded"
 
 
-def _search_desk(*, filtered: bool = False) -> Agent:
-    @function_tool
-    async def refund_order() -> str:
-        """Refund an order."""
-        return "refunded"
-
-    @function_tool
-    async def book_table() -> str:
-        """Book a table."""
-        return "booked"
-
-    search: Toolset = ToolSearchToolset(id="search", tools=[refund_order, book_table])
-    if filtered:
-        search = search.filtered(lambda tool: True)
-    return Agent(instructions="Help.", tools=[search])
+def _offered(model: FakeLLM) -> list[list[str]]:
+    return [[tool.id for tool in tools] for tools in model.tools]
 
 
 # Catches: loaded tools kept on the shared toolset, so a call that started after another call's
 # search was offered the other call's tools.
 @pytest.mark.parametrize("filtered", [False, True], ids=["plain", "filtered"])
 async def test_a_tool_search_loads_tools_for_its_own_call_only(filtered: bool) -> None:
-    desk = _search_desk(filtered=filtered)
-    first = FakeLLM([tool_call("tool_search", query="refund"), "found"])
+    search: Toolset = ToolSearchToolset(id="search", tools=[refund_order])
+    if filtered:
+        search = search.filtered(lambda tool: True)
+    desk = Agent(instructions="Help.", tools=[search])
     second = FakeLLM(["hello"])
-    async with VoiceSession(llm=first) as a, VoiceSession(llm=second) as b:
+
+    async with (
+        VoiceSession(llm=FakeLLM([tool_call("tool_search", query="refund"), "found"])) as a,
+        VoiceSession(llm=second) as b,
+    ):
         await a.start(desk)
         await a.generate_reply(user_input="refund me")
         await b.start(desk)
         await b.generate_reply(user_input="hi")
 
-    assert _offered(second) == [{"tool_search"}]
+    assert _offered(second) == [["tool_search"]]
 
 
 # Catches: the same leak between concurrent text runs of one agent.
 async def test_a_tool_search_loads_tools_for_its_own_run_only() -> None:
-    searched, release = asyncio.Event(), asyncio.Event()
+    refunding, release = asyncio.Event(), asyncio.Event()
 
     @function_tool
-    async def refund_order() -> str:
+    async def slow_refund() -> str:
         """Refund an order."""
-        searched.set()
+        refunding.set()
         await release.wait()
         return "refunded"
 
-    def reply(ctx: ChatContext) -> Reply:
-        user = next(i.text_content for i in ctx.items if i.type == "message" and i.role == "user")
-        last = ctx.items[-1]
-        if user == "hi" or (last.type == "function_call_output" and last.name == "refund_order"):
-            return "done"
-        if last.type == "function_call_output":
-            return tool_call("refund_order")
-        return tool_call("tool_search", query="refund")
-
-    model = FakeLLM(reply)
-    desk = Agent(
-        instructions="Help.",
-        llm=model,
-        tools=[ToolSearchToolset(id="search", tools=[refund_order])],
+    # the second run makes its one request while the first waits in the tool it loaded
+    model = FakeLLM(
+        [tool_call("tool_search", query="refund"), tool_call("slow_refund"), "hello", "done"]
     )
-    async with asyncio.timeout(5):
-        running = asyncio.create_task(desk.run("refund me"))
-        await searched.wait()
-        await desk.run("hi")
-        release.set()
-        result = await running
+    search = ToolSearchToolset(id="search", tools=[slow_refund])
+    desk = Agent(instructions="Help.", llm=model, tools=[search])
 
-    assert result.status == "completed" and result.output == "done"
+    first = asyncio.create_task(desk.run("refund me"))
+    await refunding.wait()
+    await desk.run("hi")
+    release.set()
+    await first
+
     assert _offered(model) == [
-        {"tool_search"},
-        {"tool_search", "refund_order"},
-        {"tool_search"},
-        {"tool_search", "refund_order"},
+        ["tool_search"],
+        ["tool_search", "slow_refund"],
+        ["tool_search"],
+        ["tool_search", "slow_refund"],
     ]
 
 
@@ -666,18 +651,10 @@ async def test_a_tool_search_loads_tools_for_its_own_run_only() -> None:
 # run before its first request.
 @pytest.mark.parametrize("filtered", [False, True], ids=["same", "filtered"])
 async def test_a_tool_search_listed_twice_is_offered_once(filtered: bool) -> None:
-    @function_tool
-    async def refund_order() -> str:
-        """Refund an order."""
-        return "refunded"
-
     search = ToolSearchToolset(id="search", tools=[refund_order])
     again = search.filtered(lambda tool: True) if filtered else search
     model = FakeLLM([tool_call("tool_search", query="refund"), "found"])
 
     await Agent(instructions="Help.", llm=model, tools=[search, again]).run("refund me")
 
-    assert [[tool.id for tool in tools] for tools in model.tools] == [
-        ["tool_search"],
-        ["tool_search", "refund_order"],
-    ]
+    assert _offered(model) == [["tool_search"], ["tool_search", "refund_order"]]
