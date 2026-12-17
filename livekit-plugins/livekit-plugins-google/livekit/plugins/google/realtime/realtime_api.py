@@ -266,18 +266,37 @@ async def _bounded_connect(
         yield session
 
 
-def _inference_refused(error: BaseException) -> bool:
-    """Whether LiveKit Inference refused the session, so a retry would be refused again.
+# close codes after which the same connect can succeed: going away, abnormal closure, a
+# server error, a restart, try again later, a bad gateway
+_RETRYABLE_CLOSE_CODES = frozenset({1001, 1006, 1011, 1012, 1013, 1014})
 
-    The gateway refuses with close 1008 (quota, model access, an invalid setup) or a 4xx on
-    the upgrade (credentials, an endpoint the project cannot use).
+
+def _close_code(error: BaseException) -> int | None:
+    """The WebSocket close code: websockets carries it in rcvd, google-genai's APIError in code."""
+    if hasattr(error, "rcvd"):  # websockets deprecated ConnectionClosed.code
+        code = getattr(error.rcvd, "code", None)
+    else:
+        code = getattr(error, "code", None)
+    return code if isinstance(code, int) else None
+
+
+def _inference_retryable(error: BaseException) -> bool:
+    """Whether a failed connect through LiveKit Inference can succeed on a retry.
+
+    Only transient failures qualify: a timeout, a dropped or refused network connection, a
+    retryable close code, or a 5xx. A refusal (close 1008, a 4xx on the upgrade) and a local
+    failure such as a bad tool schema fail the same way every time.
     """
-    if getattr(error, "code", None) == 1008 or "1008" in str(error):
+    if isinstance(error, (APITimeoutError, asyncio.TimeoutError, OSError)):
         return True
     for exc in (error, error.__cause__, error.__context__):
-        response = getattr(exc, "response", None)
-        status = getattr(response, "status_code", None)
-        if isinstance(status, int) and 400 <= status < 500:
+        if exc is None:
+            continue
+        code = _close_code(exc)
+        if code is not None and (code in _RETRYABLE_CLOSE_CODES or 500 <= code < 600):
+            return True
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if isinstance(status, int) and 500 <= status < 600:
             return True
     return False
 
@@ -761,8 +780,10 @@ class GeminiRealtime(RealtimeModel):
         model_id = model.removeprefix("google/")
         model_id = INFERENCE_MODEL_ALIASES.get(model_id, model_id)
         thinking_config = kwargs.get("thinking_config", NOT_GIVEN)
+        # Gemini refuses a config that sets both thinking_budget and thinking_level
         if model_id in MODELS_REQUIRING_THINKING_LEVEL and (
-            not is_given(thinking_config) or thinking_config.thinking_level is None
+            not is_given(thinking_config)
+            or (thinking_config.thinking_level is None and thinking_config.thinking_budget is None)
         ):
             kwargs["thinking_config"] = (
                 thinking_config.model_copy(update={"thinking_level": types.ThinkingLevel.LOW})
@@ -1697,10 +1718,10 @@ class RealtimeSession(llm.RealtimeSession):
 
                     # we shouldn't retry when it's not connected, usually this means incorrect
                     # parameters or setup. LiveKit Inference also fails a connect for transient
-                    # reasons (no provider available, a draining server), so through it only
-                    # its refusals are final
+                    # reasons (no provider available, a draining server), so through it those
+                    # are retried and everything else is final
                     if (
-                        not session and (not inference or _inference_refused(e))
+                        not session and (not inference or not _inference_retryable(e))
                     ) or max_retries == 0:
                         self._emit_error(e, recoverable=False)
                         error_msg = "Failed to connect to Gemini Live"

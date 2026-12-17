@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import pytest
-from google.genai import types
+from google.genai import errors as genai_errors, types
 from google.genai.live import AsyncLive
 from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
@@ -101,6 +101,13 @@ def test_extended_thinking_gets_the_thinking_level_it_requires() -> None:
         "google/gemini-3.8-live-extended-thinking", thinking_config=chosen
     )
     assert model._opts.thinking_config == chosen
+
+    # Gemini refuses a config with both a budget and a level
+    budget = types.ThinkingConfig(thinking_budget=1024)
+    model = inference.GeminiRealtime(
+        "google/gemini-3.8-live-extended-thinking", thinking_config=budget
+    )
+    assert model._opts.thinking_config == budget
 
 
 @pytest.mark.parametrize("option", ["vertexai", "project", "location"])
@@ -212,6 +219,22 @@ async def test_a_refusal_is_final(monkeypatch: pytest.MonkeyPatch) -> None:
     assert [e.recoverable for e in errors] == [False]
     # the Vertex/Gemini API model-name hint does not apply to LiveKit Inference
     assert "Hint" not in str(errors[0].error)
+
+
+async def test_a_server_error_from_genai_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    """google-genai raises its own APIError, carrying the close code, for a close at setup."""
+    attempts, errors = await _run_connects(
+        monkeypatch, [genai_errors.APIError(1011, {"message": "model unavailable"})]
+    )
+    assert attempts == 2
+    assert [e.recoverable for e in errors] == [True]
+
+
+async def test_a_local_failure_is_final(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A bad tool schema or a missing credential fails the same way on every try."""
+    attempts, errors = await _run_connects(monkeypatch, [ValueError("bad tool schema")])
+    assert attempts == 1
+    assert [e.recoverable for e in errors] == [False]
 
 
 async def test_a_setup_that_never_completes_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:

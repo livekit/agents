@@ -938,4 +938,9 @@ def _gemini_live_model(model: str) -> llm.RealtimeModel | None:
         # thread raises RuntimeError from Plugin.register_plugin
         return None
 
+    # which endpoint a google/ string picks depends on what is installed, so say it
+    logger.info(
+        "running %s on LiveKit Inference's native Gemini Live endpoint (livekit-plugins-google)",
+        model,
+    )
     return GeminiRealtime(model)
