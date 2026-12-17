@@ -3299,3 +3299,56 @@ async def test_ivr_detection_starts_with_a_wrapped_legacy_tool(
         assert session.tools == [wrapped, send_dtmf_events]
     finally:
         await session.aclose()
+
+
+async def test_ivr_detection_adds_dtmf_next_to_a_toolset_sharing_its_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from livekit.agents.beta.tools.send_dtmf import send_dtmf_events
+
+    _mock_job_context(monkeypatch)
+
+    @function_tool
+    async def lookup_directory(name: str) -> str:
+        """Look up a directory entry."""
+        return name
+
+    # a toolset's id only labels the group; it doesn't provide a send_dtmf_events function
+    toolset = Toolset(id="send_dtmf_events", tools=[lookup_directory])
+    session = AgentSession(
+        llm=FakeLLM(),
+        vad=None,
+        turn_handling={"turn_detection": "manual"},
+        ivr_detection=True,
+        tools=[toolset],
+    )
+    await session.start(Agent(instructions="Navigate the phone tree."), session_host=False)
+    try:
+        assert session.tools == [toolset, send_dtmf_events]
+    finally:
+        await session.aclose()
+
+
+async def test_ivr_detection_keeps_a_dtmf_function_from_a_toolset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_job_context(monkeypatch)
+
+    @function_tool(name="send_dtmf_events")
+    async def my_dtmf(digits: str) -> str:
+        """Send keypad tones."""
+        return digits
+
+    toolset = Toolset(id="phone", tools=[my_dtmf])
+    session = AgentSession(
+        llm=FakeLLM(),
+        vad=None,
+        turn_handling={"turn_detection": "manual"},
+        ivr_detection=True,
+        tools=[toolset],
+    )
+    await session.start(Agent(instructions="Navigate the phone tree."), session_host=False)
+    try:
+        assert session.tools == [toolset]
+    finally:
+        await session.aclose()
