@@ -78,10 +78,8 @@ stt = elevenlabs.STT(
 )
 ```
 
-`preflight_threshold` does the same on the client, by comparing the score of
-each partial transcript, and cannot be combined with
-`eager_end_of_turn_threshold`. Use a threshold greater than 0 and less than
-`end_of_turn_threshold`. The default is `None` (disabled).
+`preflight_threshold` is a deprecated alias for `eager_end_of_turn_threshold`.
+Values under 0.3 are raised to 0.3.
 
 > **Warning:** With `scribe_v3_live` and `turn_prediction`, the server can force
 > a segment commit after approximately 36 seconds of audio while the user is

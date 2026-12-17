@@ -113,7 +113,6 @@ def _validate_turn_thresholds(
     *,
     end_of_turn_threshold: NotGivenOr[float],
     eager_end_of_turn_threshold: NotGivenOr[float],
-    preflight_threshold: float | None,
 ) -> None:
     # the numeric ranges are left to the server, which rejects the session with invalid_request
     turn_prediction = commit_strategy == "turn_prediction"
@@ -125,25 +124,11 @@ def _validate_turn_thresholds(
             raise ValueError(f'{name} requires commit_strategy="turn_prediction"')
 
     end_of_turn = end_of_turn_threshold if is_given(end_of_turn_threshold) else TURN_END_THRESHOLD
-    if is_given(eager_end_of_turn_threshold):
-        if preflight_threshold is not None:
-            raise ValueError(
-                "eager_end_of_turn_threshold and preflight_threshold both start the reply early; "
-                "set only one of them"
-            )
-        if not eager_end_of_turn_threshold <= end_of_turn:
-            raise ValueError(
-                f"eager_end_of_turn_threshold ({eager_end_of_turn_threshold}) must be less than "
-                f"or equal to end_of_turn_threshold ({end_of_turn})"
-            )
-
-    if preflight_threshold is not None:
-        if not turn_prediction:
-            raise ValueError('preflight_threshold requires commit_strategy="turn_prediction"')
-        if not 0 < preflight_threshold < end_of_turn:
-            raise ValueError(
-                f"preflight_threshold must be greater than 0 and less than {end_of_turn}"
-            )
+    if is_given(eager_end_of_turn_threshold) and not eager_end_of_turn_threshold <= end_of_turn:
+        raise ValueError(
+            f"eager_end_of_turn_threshold ({eager_end_of_turn_threshold}) must be less than "
+            f"or equal to end_of_turn_threshold ({end_of_turn})"
+        )
 
 
 def _warn_missing_turn_prediction_vad(
@@ -177,7 +162,6 @@ class STTOptions:
     audio_chunk_duration_ms: int = 50
     commit_strategy: NotGivenOr[CommitStrategy] = NOT_GIVEN
     multilang_mode: bool = False
-    preflight_threshold: float | None = None
     end_of_turn_threshold: NotGivenOr[float] = NOT_GIVEN
     eager_end_of_turn_threshold: NotGivenOr[float] = NOT_GIVEN
 
@@ -190,7 +174,10 @@ class STTOptions:
     @property
     def resolved_end_of_turn_threshold(self) -> float:
         """The turn probability at which the server commits the turn."""
-        if is_given(self.end_of_turn_threshold):
+        # the configured threshold is only sent, and so only in effect, under turn_prediction
+        if self.resolved_commit_strategy == "turn_prediction" and is_given(
+            self.end_of_turn_threshold
+        ):
             return self.end_of_turn_threshold
         return TURN_END_THRESHOLD
 
@@ -210,7 +197,7 @@ class STT(stt.STT):
         audio_chunk_duration_ms: int = 50,
         server_vad: NotGivenOr[VADOptions | None] = NOT_GIVEN,
         commit_strategy: NotGivenOr[CommitStrategy] = NOT_GIVEN,
-        preflight_threshold: float | None = None,
+        preflight_threshold: float | None = None,  # Deprecated
         end_of_turn_threshold: NotGivenOr[float] = NOT_GIVEN,
         eager_end_of_turn_threshold: NotGivenOr[float] = NOT_GIVEN,
         vad: vad_module.VAD | None = None,
@@ -257,12 +244,8 @@ class STT(stt.STT):
                 If omitted, uses vad when server_vad is a dict, otherwise manual.
                 An explicit strategy takes precedence over server_vad. turn_prediction is only
                 supported for scribe_v3_live and uses VAD as a fallback.
-            preflight_threshold (float | None): Minimum turn probability for a preflight transcript.
-                Requires scribe_v3_live with commit_strategy="turn_prediction". Use a value
-                greater than 0 and less than `end_of_turn_threshold`. Defaults to None (disabled).
-                The plugin compares it with the score of each partial transcript; prefer
-                `eager_end_of_turn_threshold`, where the server makes the call. The two cannot
-                be combined.
+            preflight_threshold (float | None): Deprecated alias for
+                `eager_end_of_turn_threshold`. Values under 0.3 are raised to 0.3.
             end_of_turn_threshold (NotGivenOr[float]): Turn probability at which the server
                 commits the turn, 0.7 to 0.95. Lower values end the turn sooner. Requires
                 scribe_v3_live with commit_strategy="turn_prediction". The server defaults to 0.9.
@@ -332,11 +315,29 @@ class STT(stt.STT):
         model = model if is_given(model) else "scribe_v1"
         use_realtime = model in _REALTIME_MODELS
         _validate_commit_strategy(model, commit_strategy)
+        if preflight_threshold is not None:
+            if is_given(eager_end_of_turn_threshold):
+                logger.warning(
+                    "both `eager_end_of_turn_threshold` and `preflight_threshold` parameters "
+                    "are provided. `preflight_threshold` will be ignored"
+                )
+            else:
+                logger.warning(
+                    "`preflight_threshold` parameter is deprecated, "
+                    "use `eager_end_of_turn_threshold` instead"
+                )
+                if commit_strategy != "turn_prediction":
+                    raise ValueError(
+                        'preflight_threshold requires commit_strategy="turn_prediction"'
+                    )
+                if not preflight_threshold > 0:
+                    raise ValueError("preflight_threshold must be greater than 0")
+                # the server accepts no eager threshold under 0.3
+                eager_end_of_turn_threshold = max(preflight_threshold, 0.3)
         _validate_turn_thresholds(
             commit_strategy,
             end_of_turn_threshold=end_of_turn_threshold,
             eager_end_of_turn_threshold=eager_end_of_turn_threshold,
-            preflight_threshold=preflight_threshold,
         )
         _validate_multilang_mode(model, multilang_mode)
         _warn_missing_turn_prediction_vad(model, commit_strategy, vad)
@@ -386,7 +387,6 @@ class STT(stt.STT):
             audio_chunk_duration_ms=audio_chunk_duration_ms,
             server_vad=server_vad,
             commit_strategy=commit_strategy,
-            preflight_threshold=preflight_threshold,
             end_of_turn_threshold=end_of_turn_threshold,
             eager_end_of_turn_threshold=eager_end_of_turn_threshold,
             include_timestamps=include_timestamps,
@@ -576,7 +576,6 @@ class STT(stt.STT):
                 eager_end_of_turn_threshold=eager_end_of_turn_threshold
                 if is_given(eager_end_of_turn_threshold)
                 else self._opts.eager_end_of_turn_threshold,
-                preflight_threshold=self._opts.preflight_threshold,
             )
         if is_given(commit_strategy) and commit_strategy != self._opts.resolved_commit_strategy:
             _warn_missing_turn_prediction_vad(self._opts.model_id, commit_strategy, self._vad)
@@ -671,7 +670,6 @@ class SpeechStream(stt.SpeechStream):
         self._reconnect_event = asyncio.Event()
         self._speaking = False  # Track if we're currently in a speech segment
         self._final_alternatives: list[SpeechData] = []
-        self._preflight_candidate: SpeechData | None = None
         self._turn_detection = TurnDetection(
             opts=opts, vad=self._vad, on_end_of_speech=self._emit_end_of_speech
         )
@@ -771,7 +769,6 @@ class SpeechStream(stt.SpeechStream):
         return "committed_transcript"
 
     def _emit_end_of_speech(self) -> None:
-        self._preflight_candidate = None
         if self._speaking:
             self._event_ch.send_nowait(
                 stt.SpeechEvent(
@@ -781,18 +778,6 @@ class SpeechStream(stt.SpeechStream):
             )
             self._final_alternatives = []
             self._speaking = False
-
-    def _maybe_emit_preflight(self) -> None:
-        candidate = self._preflight_candidate
-        if (
-            candidate is None
-            or not self._speaking
-            or not self._turn_detection.should_emit_preflight()
-        ):
-            return
-
-        self._emit_preflight(candidate)
-        self._preflight_candidate = None
 
     def _emit_preflight(self, speech_data: SpeechData) -> None:
         if speech_data.end_time <= self.start_time_offset:
@@ -1148,11 +1133,6 @@ class SpeechStream(stt.SpeechStream):
                 )
                 self._event_ch.send_nowait(interim_event)
 
-            # Scribe can raise the score while repeating the same partial.
-            if self._opts.preflight_threshold is not None:
-                self._preflight_candidate = speech_data if text.strip() else None
-                self._maybe_emit_preflight()
-
         # 11labs sends every commit twice; _final_message_type picks the copy this session reads
         elif message_type == self._final_message_type:
             if text:
@@ -1172,9 +1152,9 @@ class SpeechStream(stt.SpeechStream):
                 )
                 self._event_ch.send_nowait(final_event)
 
-            if is_forced_commit:
-                self._maybe_emit_preflight()
-            elif not text or self._opts.resolved_commit_strategy != "manual":
+            if not is_forced_commit and (
+                not text or self._opts.resolved_commit_strategy != "manual"
+            ):
                 self._turn_detection.end_speech()
 
         elif message_type in ("committed_transcript", "committed_transcript_with_timestamps"):

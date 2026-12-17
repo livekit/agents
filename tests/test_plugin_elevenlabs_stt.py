@@ -78,7 +78,6 @@ def _new_stream(
     stream._event_ch = _EventSink()
     stream._speaking = False
     stream._final_alternatives = []
-    stream._preflight_candidate = None
     stream._vad = None
     stream._reconnect_event = asyncio.Event()
     stream._stt = elevenlabs_stt.STT(api_key="test-key", model="scribe_v2_realtime")
@@ -429,8 +428,8 @@ def test_turn_prediction_rejects_unsupported_models(model: str) -> None:
     assert instance._opts.server_vad is NOT_GIVEN
 
 
-@pytest.mark.parametrize("threshold", [0.0, -0.1, 0.9, 1.0, float("nan")])
-def test_preflight_threshold_must_be_below_turn_end_threshold(threshold: float) -> None:
+@pytest.mark.parametrize("threshold", [0.0, -0.1, float("nan")])
+def test_preflight_threshold_must_be_positive(threshold: float) -> None:
     with pytest.raises(ValueError, match="preflight_threshold must be greater than 0"):
         elevenlabs_stt.STT(
             api_key="test-key",
@@ -903,51 +902,6 @@ def _live_stream(
     return stream
 
 
-@pytest.mark.virtual_time
-async def test_opt_in_preflight_follows_probability_and_transcript_changes() -> None:
-    ws = _FakeWS()
-    stream = _live_stream(
-        ws, model="scribe_v3_live", commit_strategy="turn_prediction", preflight_threshold=0.7
-    )
-    try:
-        for text, probability in (
-            ("hello", 0.69),
-            ("", 0.95),
-            ("hello", 0.7),
-            ("hello", 0.8),
-            ("hello", 0.6),
-            ("hello", 0.8),
-            ("hello there", 0.83),
-            ("hello there", 0.85),
-        ):
-            ws.received.put_nowait({**_partial_transcript(text), "turn_probability": probability})
-        ws.received.put_nowait(_committed_transcript("hello there"))
-        ws.received.put_nowait(_committed_transcript("hello there", with_timestamps=True))
-        ws.received.put_nowait({**_partial_transcript("hello there"), "turn_probability": 0.8})
-
-        events = [await asyncio.wait_for(anext(stream), timeout=1) for _ in range(10)]
-        event_type = stt.SpeechEventType
-        assert [event.type for event in events] == [
-            event_type.START_OF_SPEECH,
-            event_type.INTERIM_TRANSCRIPT,
-            event_type.PREFLIGHT_TRANSCRIPT,
-            event_type.INTERIM_TRANSCRIPT,
-            event_type.PREFLIGHT_TRANSCRIPT,
-            event_type.FINAL_TRANSCRIPT,
-            event_type.END_OF_SPEECH,
-            event_type.START_OF_SPEECH,
-            event_type.INTERIM_TRANSCRIPT,
-            event_type.PREFLIGHT_TRANSCRIPT,
-        ]
-        assert [
-            event.alternatives[0].text
-            for event in events
-            if event.type == event_type.PREFLIGHT_TRANSCRIPT
-        ] == ["hello", "hello there", "hello there"]
-    finally:
-        await stream.aclose()
-
-
 def _turn_prediction_stt(**kwargs: Any) -> elevenlabs_stt.STT:
     return elevenlabs_stt.STT(
         api_key="test-key", model="scribe_v3_live", commit_strategy="turn_prediction", **kwargs
@@ -1004,14 +958,30 @@ def test_eager_threshold_may_equal_end_of_turn_threshold() -> None:
     assert instance._opts.eager_end_of_turn_threshold == 0.8
 
 
-def test_eager_threshold_cannot_be_combined_with_preflight_threshold() -> None:
-    with pytest.raises(ValueError, match="set only one of them"):
-        _turn_prediction_stt(eager_end_of_turn_threshold=0.5, preflight_threshold=0.7)
+@pytest.mark.parametrize(("preflight", "eager"), [(0.7, 0.7), (0.9, 0.9), (0.1, 0.3)])
+def test_preflight_threshold_is_a_deprecated_alias_for_the_eager_threshold(
+    preflight: float, eager: float, caplog: pytest.LogCaptureFixture
+) -> None:
+    # the server accepts no eager threshold under 0.3, so a lower value is raised to it
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.elevenlabs"):
+        instance = _turn_prediction_stt(preflight_threshold=preflight)
+
+    assert instance._opts.eager_end_of_turn_threshold == eager
+    assert "`preflight_threshold` parameter is deprecated" in caplog.text
 
 
-def test_preflight_threshold_is_bounded_by_end_of_turn_threshold() -> None:
-    assert _turn_prediction_stt(end_of_turn_threshold=0.95, preflight_threshold=0.92)
-    with pytest.raises(ValueError, match="less than 0.7"):
+def test_eager_threshold_takes_precedence_over_preflight_threshold(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.elevenlabs"):
+        instance = _turn_prediction_stt(eager_end_of_turn_threshold=0.5, preflight_threshold=0.7)
+
+    assert instance._opts.eager_end_of_turn_threshold == 0.5
+    assert "`preflight_threshold` will be ignored" in caplog.text
+
+
+def test_preflight_threshold_cannot_exceed_end_of_turn_threshold() -> None:
+    with pytest.raises(ValueError, match="must be less than or equal to end_of_turn_threshold"):
         _turn_prediction_stt(end_of_turn_threshold=0.7, preflight_threshold=0.8)
 
 
@@ -1121,6 +1091,11 @@ def test_eager_end_of_turn_waits_for_the_previous_segment_final() -> None:
     stream._process_stream_event(eager)
     assert stt.SpeechEventType.PREFLIGHT_TRANSCRIPT not in [e.type for e in stream._event_ch.events]
 
+    stream._process_stream_event(_committed_transcript("first segment", with_timestamps=True))
+    stream._process_stream_event(_partial_transcript("and then"))
+    stream._process_stream_event(eager)
+    assert stream._event_ch.events[-1].type == stt.SpeechEventType.PREFLIGHT_TRANSCRIPT
+
 
 def test_forced_commit_guard_follows_end_of_turn_threshold() -> None:
     opts = _turn_prediction_stt(end_of_turn_threshold=0.7)._opts
@@ -1134,6 +1109,12 @@ def test_forced_commit_guard_follows_end_of_turn_threshold() -> None:
 
     assert _is_forced_commit(0.6) is True
     # at or above the configured threshold the server committed because the turn ended
+    assert _is_forced_commit(0.75) is False
+
+    # the threshold is not sent under another strategy, so the guard is back to the default
+    opts.commit_strategy = "vad"
+    assert _is_forced_commit(0.75) is True
+    opts.commit_strategy = "turn_prediction"
     assert _is_forced_commit(0.75) is False
 
 
@@ -1927,34 +1908,6 @@ def _forced_commit_stream(**kwargs) -> elevenlabs_stt.SpeechStream:
     stream._turn_detection._audio_duration_since_commit = 35.3
     stream._process_stream_event({**_partial_transcript("still speaking"), "turn_probability": 0.0})
     return stream
-
-
-@pytest.mark.virtual_time
-@pytest.mark.parametrize("probability", [0.69, 0.8])
-async def test_preflight_waits_for_previous_segment_final(probability: float) -> None:
-    stream = _forced_commit_stream(include_timestamps=True)
-    stream.start_time_offset = 7.0
-    stream._opts.preflight_threshold = 0.7
-    try:
-        stream._process_stream_event(_committed_transcript("still speaking"))
-        stream._process_stream_event(
-            {**_partial_transcript("and continuing"), "turn_probability": probability}
-        )
-        assert stream._event_ch.events[-1].type == stt.SpeechEventType.INTERIM_TRANSCRIPT
-
-        stream._process_stream_event(_committed_transcript("still speaking", with_timestamps=True))
-
-        events = stream._event_ch.events
-        if probability < 0.7:
-            assert events[-1].type == stt.SpeechEventType.FINAL_TRANSCRIPT
-        else:
-            assert events[-2].type == stt.SpeechEventType.FINAL_TRANSCRIPT
-            assert events[-1].type == stt.SpeechEventType.PREFLIGHT_TRANSCRIPT
-            candidate = events[-1].alternatives[0]
-            assert candidate.text == "and continuing"
-            assert candidate.start_time == candidate.end_time == 0.0
-    finally:
-        await stream._turn_detection.aclose()
 
 
 @pytest.mark.virtual_time
