@@ -365,6 +365,7 @@ XAIModels = Literal[
 MetaModels = Literal[
     "meta/muse-spark-1.3",
     "meta/muse-wonder-1.0",
+    "meta/muse-ember-1.1",
 ]
 
 LLMModels = (

@@ -60,6 +60,7 @@ from .._realtime_models import (
     DEPRECATED_REALTIME_MODELS,
     RealtimeModels,
     is_duplex_model,
+    is_meta_realtime_model,
     is_translation_model,
 )
 
@@ -90,7 +91,18 @@ class _InferenceOptions:
 
 
 class RealtimeModel(_RealtimeModel):
-    """OpenAI-compatible realtime model authenticated through LiveKit Inference."""
+    """Realtime model authenticated through LiveKit Inference.
+
+    Meta models speak Meta's protocol, not OpenAI's: for them this returns a
+    :class:`livekit.agents.inference.realtime.meta.RealtimeModel`, which takes Meta's options.
+    """
+
+    def __new__(cls, model: RealtimeModels | str, *args: Any, **kwargs: Any) -> RealtimeModel:
+        if cls is RealtimeModel and is_meta_realtime_model(model):
+            from .meta import RealtimeModel as MetaRealtimeModel
+
+            return MetaRealtimeModel(model, *args, **kwargs)  # type: ignore[return-value]
+        return super().__new__(cls)
 
     # set by the realtime model a TranslationModel runs on
     _serves_translation = False
