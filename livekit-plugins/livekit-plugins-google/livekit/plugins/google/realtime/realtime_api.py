@@ -2908,6 +2908,8 @@ class RealtimeSession(llm.RealtimeSession):
         self._handle_input_speech_stopped()
 
         gen = self._current_generation
+        # the turn's calls went into `chat_ctx` as they arrived, so its messages go before them
+        turn_at = gen._created_timestamp if gen.function_calls else NOT_GIVEN
 
         # The only way we'd know that the transcription is complete is by when they are
         # done with generation
@@ -2928,20 +2930,14 @@ class RealtimeSession(llm.RealtimeSession):
                 role="user",
                 content=gen.input_transcription,
                 id=gen.input_id,
+                created_at=turn_at,
             )
 
         for message_id, text in gen.messages():
             if text:
-                self._chat_ctx.add_message(role="assistant", content=text, id=message_id)
-        # mirror the server history, after the turn's messages, so the tool results the
-        # framework appends to `chat_ctx` keep their calls; a sync while the generation was
-        # open may already carry the framework's copy of a call
-        known = {item.call_id for item in self._chat_ctx.items if item.type == "function_call"}
-        for call in gen.function_calls:
-            if call.call_id in known:
-                continue
-            call.created_at = time.time()
-            self._chat_ctx.insert(call)
+                self._chat_ctx.add_message(
+                    role="assistant", content=text, id=message_id, created_at=turn_at
+                )
 
         if self._avatar_decoder and not drained:
             # the reply's last fragments may still be decoding
@@ -3062,9 +3058,10 @@ class RealtimeSession(llm.RealtimeSession):
                 self._synthetic_call_ids.add(call_id)
             self._open_call_ids.add(call_id)
             name = fnc_call.name or ""
-            gen.function_calls.append(
-                llm.FunctionCall(call_id=call_id, name=name, arguments=arguments)
-            )
+            call = llm.FunctionCall(call_id=call_id, name=name, arguments=arguments)
+            gen.function_calls.append(call)
+            # the server holds the call from now on, so a resumption handle restores it
+            self._chat_ctx.insert(call)
             gen.function_ch.send_nowait(
                 llm.FunctionCall(call_id=call_id, name=name, arguments=arguments)
             )

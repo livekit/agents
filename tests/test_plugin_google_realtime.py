@@ -2168,6 +2168,34 @@ async def test_gemini_live_1_resume_sends_a_tool_result_the_server_never_got(
         await session.aclose()
 
 
+async def test_gemini_live_1_resume_restores_a_call_made_while_its_speech_plays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A handle can land after a call arrives but before its generation ends."""
+    opened = _scripted_connect(monkeypatch, [])
+    session = RealtimeModel(model="gemini-live-1").session()
+    try:
+        await session.update_chat_ctx(llm.ChatContext.empty())
+        await _wait_for_socket(opened, 1)
+        session._start_new_generation()
+        session._handle_tool_calls(
+            types.LiveServerToolCall(
+                function_calls=[types.FunctionCall(id="call_1", name="book", args={})]
+            )
+        )
+        session._session_resumption_handle = "resume-1"
+        session._resumption_chat_ctx = session.chat_ctx.copy()
+        session._chat_ctx.items.append(
+            llm.FunctionCallOutput(call_id="call_1", name="book", output="booked", is_error=False)
+        )
+
+        session._mark_restart_needed(on_error=True)
+        await _wait_for_socket(opened, 2)
+        assert _tool_responses(opened[1].sent) == ["call_1"]
+    finally:
+        await session.aclose()
+
+
 async def test_gemini_live_1_instructions_while_reconnecting_keep_the_handle(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
