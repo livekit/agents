@@ -4,11 +4,14 @@ database's wire client. Models and databases are fakes."""
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -916,3 +919,180 @@ def test_the_detached_build_runs_deploy_in_its_own_session(
     assert (tmp_path / "prompt-tok123.md").read_text() == PROMPT
     assert json.loads((tmp_path / "tools-tok123.json").read_text()) == TOOLS
     assert list(tmp_path.glob("kg-build-*.log"))
+
+
+# --- the builder agent and the delegated request ---------------------------------------------
+
+
+class FakeReply:
+    def __init__(self, hang: asyncio.Event | None = None) -> None:
+        self.task_id = "task-1"
+        self.thread_id = "AT_build"
+        self.closed = False
+        self._hang = hang
+
+    async def __anext__(self) -> Any:
+        if self._hang is not None:
+            await self._hang.wait()
+        return SimpleNamespace(state="working")
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class FakeClients:
+    """``AgentClient`` stand-ins: each send is recorded."""
+
+    def __init__(self, hang: asyncio.Event | None = None) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self.replies: list[FakeReply] = []
+        self.hang = hang
+
+    def __call__(self, url: str, *, token: str | None = None) -> Any:
+        clients = self
+
+        class Client:
+            async def send(self, message: str, **kwargs: Any) -> FakeReply:
+                clients.sent.append({"url": url, "token": token, "message": message, **kwargs})
+                clients.replies.append(FakeReply(clients.hang))
+                return clients.replies[-1]
+
+            async def aclose(self) -> None:
+                pass
+
+        return Client()
+
+
+async def _settled() -> None:
+    await kg.settled_starts()
+
+
+async def test_one_delegated_request_per_lease_naming_only_the_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    clients = FakeClients()
+    db = SqliteDatabase()
+    build = kg.DelegatedBuild(
+        "https://builder.example/kg", "DB_kg", namespace="smoke", token="grant", client=clients
+    )
+    stores = [KnowledgeGraphStore("DB_kg", namespace="smoke", database=db) for _ in range(4)]
+
+    results = await asyncio.gather(*(s.ensure(PROMPT, TOOLS, build) for s in stores))
+    await _settled()
+
+    [started] = [r for r in results if r.status == "started"]
+    [sent] = clients.sent
+    assert sent["url"] == "https://builder.example/kg" and sent["token"] == "grant"
+    assert "thread_id" not in sent  # a thread of its own
+    request = json.loads(sent["message"])
+    assert request == {
+        "kind": kg.BUILD_REQUEST_KIND,
+        "database_id": "DB_kg",
+        "namespace": "smoke",
+        "prompt_sha256": hashlib.sha256(PROMPT.encode()).hexdigest(),
+        "lease": started.lease,
+    }
+    assert "Speak briefly" not in sent["message"]  # no prompt text, no conversation
+    assert clients.replies[0].closed  # observation ends; the builder's task does not
+
+
+async def test_the_requester_never_waits_for_the_builder(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    hang = asyncio.Event()
+    store = KnowledgeGraphStore("DB_kg", namespace="smoke", database=SqliteDatabase())
+    build = kg.DelegatedBuild(
+        "https://builder.example/kg", "DB_kg", namespace="smoke", client=FakeClients(hang)
+    )
+
+    ensured = await asyncio.wait_for(store.ensure(PROMPT, TOOLS, build), 1.0)
+
+    assert ensured.status == "started"
+    hang.set()
+    await _settled()
+
+
+async def test_the_builder_builds_stores_and_releases(caplog: pytest.LogCaptureFixture) -> None:
+    db = SqliteDatabase()
+    store = KnowledgeGraphStore("DB_kg", namespace="smoke", database=db)
+    token = await store.claim(PROMPT, TOOLS)
+    assert token is not None
+    builder = kg.KnowledgeGraphBuilder(
+        compiler,
+        databases=["DB_kg"],
+        store=lambda database_id, namespace: KnowledgeGraphStore(
+            database_id, namespace=namespace, database=db
+        ),
+    )
+
+    with caplog.at_level(logging.INFO, logger="livekit.agents"):
+        said = await builder.handle(kg.build_request("DB_kg", "smoke", PROMPT, token))
+
+    assert said.startswith("built: 1 procedures in")
+    found = await store.get_for(PROMPT, refresh=True)
+    assert found is not None and found.policy == PROMPT
+    assert await store.leased(token) is None and await store.failures(PROMPT) == 0
+    messages = [r.getMessage() for r in caplog.records]
+    assert any(
+        m.startswith(
+            f"knowledge graph builder: building {hashlib.sha256(PROMPT.encode()).hexdigest()[:12]}"
+        )
+        for m in messages
+    )
+    assert any("knowledge graph builder: built: 1 procedures in" in m for m in messages)
+
+
+async def test_a_failing_builder_counts_an_attempt_and_releases(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db = SqliteDatabase()
+    store = KnowledgeGraphStore("DB_kg", namespace="smoke", database=db)
+    token = await store.claim(PROMPT, TOOLS)
+    assert token is not None
+    builder = kg.KnowledgeGraphBuilder(
+        lambda: FakeLLM(["not json"]),
+        store=lambda database_id, namespace: KnowledgeGraphStore(
+            database_id, namespace=namespace, database=db
+        ),
+    )
+
+    with caplog.at_level(logging.ERROR), pytest.raises(PolicyPlanError):
+        await builder.handle(kg.build_request("DB_kg", "smoke", PROMPT, token))
+
+    assert await store.failures(PROMPT) == 1
+    assert await store.claim(PROMPT, TOOLS) is not None  # free for a later call
+    assert any("knowledge graph builder: failed:" in r.getMessage() for r in caplog.records)
+
+
+async def test_no_build_starts_after_three_failures(caplog: pytest.LogCaptureFixture) -> None:
+    db = SqliteDatabase()
+    store = KnowledgeGraphStore("DB_kg", namespace="smoke", database=db)
+    for _ in range(kg.MAX_BUILD_FAILURES):
+        token = await store.claim(PROMPT, TOOLS)
+        assert token is not None
+        await store.release(token, failed=True)
+    builds = Builds()
+
+    with caplog.at_level(logging.ERROR):
+        ensured = await store.ensure(PROMPT, TOOLS, builds)
+
+    assert ensured.status == "gave_up" and builds.started == []
+    assert any("no more are started" in r.getMessage() for r in caplog.records)
+
+
+async def test_the_builder_refuses_a_stale_lease_and_another_database() -> None:
+    db = SqliteDatabase()
+
+    def opener(database_id: str, namespace: str) -> KnowledgeGraphStore:
+        return KnowledgeGraphStore(database_id, namespace=namespace, database=db)
+
+    builder = kg.KnowledgeGraphBuilder(compiler, databases=["DB_kg"], store=opener)
+
+    said = await builder.handle(kg.build_request("DB_kg", "smoke", PROMPT, "not-a-lease"))
+    assert said.startswith("not built")
+    with pytest.raises(PermissionError):
+        await builder.handle(kg.build_request("DB_other", "smoke", PROMPT, "x"))
+    with pytest.raises(ValueError):
+        await builder.handle("Please build something for me.")

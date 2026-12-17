@@ -31,7 +31,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -39,10 +39,16 @@ from typing import Any, Protocol
 from ..llm import LLM, ChatContext
 from ..log import logger
 from ..types import APIConnectOptions
+from ..utils import aio
 from .policy_plan import PolicyPlan, PolicyPlanError
 
 __all__ = [
+    "BUILD_REQUEST_KIND",
     "COMPILER_VERSION",
+    "DelegatedBuild",
+    "KnowledgeGraphBuilder",
+    "MAX_BUILD_FAILURES",
+    "build_request",
     "GRAPH_TABLE",
     "DetachedBuild",
     "EnsuredGraph",
@@ -526,9 +532,13 @@ class GraphDatabase(Protocol):
 
 _COLUMNS = "policy_sha256, policy, graph, tool_names, model, compiler_version, built_at"
 
-LEASE_TABLE = "knowledge_graph_leases"
+LEASE_TABLE = "knowledge_graph_builds"
+"""One row per prompt being built: its lease, its failed attempts, and the prompt and tool schemas
+the builder reads (so a build request carries ids only)."""
 LEASE_TTL_S = 600.0
 """How long a build lease holds: a builder that crashed is retried by a call after it expires."""
+MAX_BUILD_FAILURES = 3
+"""Failed builds of one prompt after which no call starts another."""
 
 # graphs read per database and namespace, in this process
 _CACHE: dict[tuple[str, str], list[KnowledgeGraph]] = {}
@@ -575,12 +585,34 @@ class EnsuredGraph:
     graph: KnowledgeGraph | None
     status: str
     """``"present"``: the graph serves this prompt; ``"started"``: this call won the build lease
-    and started the build; ``"building"``: another call holds the lease."""
+    and started the build; ``"building"``: another call holds the lease; ``"gave_up"``: the
+    prompt's builds failed ``MAX_BUILD_FAILURES`` times and none is started."""
     lease: str = ""
 
 
-StartBuild = Callable[[str, Sequence[Mapping[str, Any]], str], None]
-"""Starts a build that outlives the caller: ``(prompt, tool schemas, lease token)``."""
+StartBuild = Callable[[str, Sequence[Mapping[str, Any]], str], "Awaitable[None] | None"]
+"""Starts a build that outlives the caller: ``(prompt, tool schemas, lease token)``. A coroutine
+it returns runs in the background; the caller never waits for it."""
+
+# starts that are coroutines: owned by one task set for the process, so they outlive the store
+# and the call that made them, and kept until they settle
+_STARTS: aio.TaskSet | None = None
+_RUNNING: set[asyncio.Task[None]] = set()
+
+
+def _spawn_start(start: Awaitable[None]) -> None:
+    global _STARTS
+    if _STARTS is None or _STARTS.closed:
+        _STARTS = aio.TaskSet()
+    task = _STARTS.spawn(start)
+    _RUNNING.add(task)
+    task.add_done_callback(_RUNNING.discard)
+
+
+async def settled_starts() -> None:
+    """Wait for the build starts in flight (for tests and shutdown)."""
+    while _RUNNING:
+        await asyncio.gather(*_RUNNING, return_exceptions=True)
 
 
 class KnowledgeGraphStore:
@@ -662,33 +694,77 @@ class KnowledgeGraphStore:
         db = self._db()
         await db.execute(
             f"CREATE TABLE IF NOT EXISTS {self._leases} (prompt_sha256 TEXT PRIMARY KEY, token "
-            "TEXT NOT NULL, expires_at REAL NOT NULL)"
+            "TEXT, expires_at REAL NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, "
+            "prompt TEXT NOT NULL DEFAULT '', tools TEXT NOT NULL DEFAULT '[]')"
         )
         return db
 
-    async def claim(self, prompt: str, *, ttl: float = LEASE_TTL_S) -> str | None:
+    async def failures(self, prompt: str) -> int:
+        """The failed build attempts of ``prompt``."""
+        db = await self._leases_ready()
+        sha = hashlib.sha256(prompt.encode()).hexdigest()
+        rows = await db.fetch(f"SELECT failures FROM {self._leases} WHERE prompt_sha256 = ?", [sha])
+        return int(rows[0][0]) if rows and isinstance(rows[0][0], int) else 0
+
+    async def claim(
+        self,
+        prompt: str,
+        tools: Sequence[Mapping[str, Any]] = (),
+        *,
+        ttl: float = LEASE_TTL_S,
+    ) -> str | None:
         """Claim the build of ``prompt``'s graph: a lease token when this caller won, ``None``
-        when another holds an unexpired lease. An expired lease is taken over. The insert is
-        conditional and the owner is read back, so of callers racing, exactly one wins."""
+        when another holds an unexpired lease or the prompt's builds failed
+        ``MAX_BUILD_FAILURES`` times. The prompt and tools are saved with the lease for the
+        builder. The lease is taken by one conditional update and its owner read back, so of
+        callers racing, exactly one wins; an expired lease is taken over."""
         db = await self._leases_ready()
         sha = hashlib.sha256(prompt.encode()).hexdigest()
         now = time.time()
         token = uuid.uuid4().hex
         await db.execute(
-            f"DELETE FROM {self._leases} WHERE prompt_sha256 = ? AND expires_at < ?", [sha, now]
+            f"INSERT INTO {self._leases} (prompt_sha256, token, expires_at, failures, prompt, tools) "
+            "VALUES (?, NULL, 0, 0, '', '[]') ON CONFLICT(prompt_sha256) DO NOTHING",
+            [sha],
         )
         await db.execute(
-            f"INSERT INTO {self._leases} (prompt_sha256, token, expires_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(prompt_sha256) DO NOTHING",
-            [sha, token, now + ttl],
+            f"UPDATE {self._leases} SET token = ?, expires_at = ?, prompt = ?, tools = ? "
+            "WHERE prompt_sha256 = ? AND failures < ? AND (token IS NULL OR expires_at < ?)",
+            [token, now + ttl, prompt, json.dumps(list(tools)), sha, MAX_BUILD_FAILURES, now],
         )
         rows = await db.fetch(f"SELECT token FROM {self._leases} WHERE prompt_sha256 = ?", [sha])
         return token if rows and rows[0][0] == token else None
 
-    async def release(self, token: str) -> None:
-        """Give up a build lease, done or failed; a later call can then claim the build."""
+    async def leased(self, token: str) -> tuple[str, list[dict[str, Any]]] | None:
+        """The prompt and tool schemas a live lease was taken for; ``None`` when the lease is no
+        longer held (released, expired and taken over, or unknown)."""
         db = await self._leases_ready()
-        await db.execute(f"DELETE FROM {self._leases} WHERE token = ?", [token])
+        rows = await db.fetch(
+            f"SELECT prompt, tools, expires_at FROM {self._leases} WHERE token = ?", [token]
+        )
+        if not rows:
+            return None
+        prompt, tools, expires_at = rows[0]
+        if isinstance(expires_at, int | float) and expires_at < time.time():
+            return None
+        try:
+            schemas = json.loads(str(tools))
+        except ValueError:
+            schemas = []
+        return str(prompt), [t for t in schemas if isinstance(t, dict)]
+
+    async def release(self, token: str, *, failed: bool = False) -> None:
+        """Give up a build lease: done, the row goes; failed, the attempt is counted and a later
+        call can claim the build again, until ``MAX_BUILD_FAILURES``."""
+        db = await self._leases_ready()
+        if failed:
+            await db.execute(
+                f"UPDATE {self._leases} SET token = NULL, expires_at = 0, failures = failures + 1 "
+                "WHERE token = ?",
+                [token],
+            )
+        else:
+            await db.execute(f"DELETE FROM {self._leases} WHERE token = ?", [token])
 
     async def ensure(
         self, prompt: str, tools: Sequence[Mapping[str, Any]], start_build: StartBuild
@@ -697,23 +773,50 @@ class KnowledgeGraphStore:
 
         A stored graph whose policy appears in ``prompt`` serves it. Otherwise the caller claims
         the build lease for this exact prompt; the winner calls ``start_build(prompt, tools,
-        token)``, which must start a build that outlives the call and releases the lease when it
-        ends (``DetachedBuild``). The prompt itself is the policy the graph is built from and
-        matched by, so later calls with the same prompt find it."""
+        token)``, which starts a build that outlives the call (``DelegatedBuild``, a request to
+        the builder agent; ``DetachedBuild``, a local process) and releases the lease when it
+        ends. A coroutine it returns runs in the background. The prompt itself is the policy the
+        graph is built from and matched by, so later calls with the same prompt find it."""
         found = await self.get_for(prompt)
         if found is None:
             found = await self.get_for(prompt, refresh=True)
         if found is not None:
             return EnsuredGraph(found, "present")
-        token = await self.claim(prompt)
+        token = await self.claim(prompt, tools)
         if token is None:
+            failures = await self.failures(prompt)
+            if failures >= MAX_BUILD_FAILURES:
+                logger.error(
+                    "knowledge graph: builds of this prompt failed; no more are started",
+                    extra={
+                        "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()[:12],
+                        "failures": failures,
+                    },
+                )
+                return EnsuredGraph(None, "gave_up")
             return EnsuredGraph(None, "building")
         try:
-            start_build(prompt, tools, token)
+            started = start_build(prompt, tools, token)
         except Exception:
             await self.release(token)
             raise
+        if started is not None:
+            _spawn_start(self._settle_start(started, token))
         return EnsuredGraph(None, "started", token)
+
+    async def _settle_start(self, started: Awaitable[None], token: str) -> None:
+        """A background start: a start that fails lets the lease go, uncounted, since no build
+        ran."""
+        try:
+            await started
+        except Exception as e:
+            logger.warning(
+                f"knowledge graph: the build could not be started: {type(e).__name__}: {e}"
+            )
+            try:
+                await self.release(token)
+            except Exception:
+                logger.exception("knowledge graph: build lease not released")
 
     async def clear(self) -> None:
         """Delete this namespace's graphs and leases."""
@@ -827,6 +930,144 @@ def _matched_policy(prompt: str, sha: str) -> str | None:
     return None
 
 
+BUILD_REQUEST_KIND = "knowledge_graph_build"
+
+
+@dataclass(frozen=True)
+class DelegatedBuild:
+    """Asks the knowledge graph builder agent (``KnowledgeGraphBuilder``) to build, as a request
+    in a thread of its own, and stops observing once the builder accepted it: the build runs as
+    the builder's own job and outlives the call.
+
+    The request names the lease only (``build_request``): the builder reads the prompt and the
+    tools from the lease's row, so no caller conversation reaches it and the message stays small.
+    ``url`` is the builder endpoint's delegation URL (``A2AEndpoint.delegation_url``) or a function
+    returning it; ``token`` a grant that may create a thread, or a function minting one."""
+
+    url: str | Callable[[], str]
+    database_id: str
+    namespace: str = ""
+    token: str | Callable[[], str] | None = None
+    accept_timeout: float = 30.0
+    client: Callable[..., Any] | None = None
+    """Makes the A2A client: ``AgentClient`` by default."""
+
+    def request(self, prompt: str, lease: str) -> str:
+        return build_request(self.database_id, self.namespace, prompt, lease)
+
+    async def __call__(self, prompt: str, tools: Sequence[Mapping[str, Any]], lease: str) -> None:
+        from .._generated.public_a2a import AgentClient
+
+        url = self.url() if callable(self.url) else self.url
+        token = self.token() if callable(self.token) else self.token
+        client = (self.client or AgentClient)(url, token=token)
+        try:
+            # no thread id: a new thread, so the call's own thread sees no second request
+            reply = await client.send(self.request(prompt, lease))
+            try:
+                update = await asyncio.wait_for(reply.__anext__(), self.accept_timeout)
+                logger.info(
+                    "knowledge graph: build requested",
+                    extra={
+                        "task_id": reply.task_id,
+                        "thread_id": reply.thread_id,
+                        "state": str(getattr(update, "state", "")),
+                    },
+                )
+            finally:
+                # closing the reply ends observation only; the builder's task goes on
+                await reply.aclose()
+        finally:
+            await client.aclose()
+
+
+def build_request(database_id: str, namespace: str, prompt: str, lease: str) -> str:
+    """The text of a build request: the store and the lease, nothing of any conversation."""
+    return json.dumps(
+        {
+            "kind": BUILD_REQUEST_KIND,
+            "database_id": database_id,
+            "namespace": namespace,
+            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+            "lease": lease,
+        }
+    )
+
+
+class KnowledgeGraphBuilder:
+    """The agent that builds a knowledge graph on request: serve ``handle`` as an A2A endpoint.
+
+    A request names a store and a lease (``build_request``). The builder reads the prompt and
+    the tools saved with the lease, builds with its model, validates and stores the graph in the
+    lease's namespace, and lets the lease go; a failure counts an attempt. It answers with a
+    summary, or raises, which fails the task. It reads nothing else of any conversation.
+
+    ``llm`` is the compiling model, or a function making one per build. ``databases`` restricts
+    the stores a request may name; ``store`` opens one (for tests)."""
+
+    def __init__(
+        self,
+        llm: LLM | Callable[[], LLM],
+        *,
+        databases: Sequence[str] | None = None,
+        store: Callable[[str, str], KnowledgeGraphStore] | None = None,
+        timeout: float = 300.0,
+    ) -> None:
+        self._llm = llm
+        self._databases = set(databases) if databases is not None else None
+        self._store = store or (
+            lambda database_id, namespace: KnowledgeGraphStore(database_id, namespace=namespace)
+        )
+        self._timeout = timeout
+
+    async def handle(self, text: str) -> str:
+        try:
+            request = json.loads(text)
+        except ValueError as e:
+            raise ValueError("not a knowledge graph build request") from e
+        if not isinstance(request, dict) or request.get("kind") != BUILD_REQUEST_KIND:
+            raise ValueError("not a knowledge graph build request")
+        database_id = str(request.get("database_id") or "")
+        namespace = str(request.get("namespace") or "")
+        lease = str(request.get("lease") or "")
+        sha = str(request.get("prompt_sha256") or "")[:12]
+        if self._databases is not None and database_id not in self._databases:
+            raise PermissionError(f"this builder does not build into {database_id!r}")
+        store = self._store(database_id, namespace)
+        try:
+            leased = await store.leased(lease)
+            if leased is None:
+                logger.warning(
+                    f"knowledge graph builder: lease of {sha} is no longer held; not building"
+                )
+                return f"not built: the lease of {sha} is no longer held"
+            prompt, tools = leased
+            logger.info(f"knowledge graph builder: building {sha} (namespace {namespace or '-'})")
+            started = time.monotonic()
+            try:
+                llm = (
+                    self._llm()
+                    if callable(self._llm) and not isinstance(self._llm, LLM)
+                    else self._llm
+                )
+                assert isinstance(llm, LLM)
+                graph = await build_knowledge_graph(prompt, tools, llm, timeout=self._timeout)
+                await store.put(graph)
+            except Exception as e:
+                logger.error(f"knowledge graph builder: failed: {type(e).__name__}: {e}")
+                await store.release(lease, failed=True)
+                raise
+            await store.release(lease)
+            procedures = len(graph.graph.get("procedures") or [])
+            elapsed = time.monotonic() - started
+            logger.info(
+                f"knowledge graph builder: built: {procedures} procedures in {elapsed:.0f} s"
+            )
+            return f"built: {procedures} procedures in {elapsed:.0f} s"
+        finally:
+            await store.aclose()
+
+
 # --- the deploy command ----------------------------------------------------------------------
 
 
@@ -892,13 +1133,16 @@ async def _cli_main(argv: Sequence[str]) -> int:
         print(f"{args.database}: cleared namespace {args.namespace}")
         return 0
     if args.lease:
+        failed = True
         try:
-            return await _deploy(args)
+            code = await _deploy(args)
+            failed = code != 0
+            return code
         finally:
-            # done or failed, the lease goes, so a later call can build again
+            # done or failed, the lease goes, so a later call can build again; a failure counts
             store = _open_store(args.database or "", args.namespace)
             try:
-                await store.release(args.lease)
+                await store.release(args.lease, failed=failed)
             except Exception as e:
                 print(f"lease not released: {type(e).__name__}: {e}", file=sys.stderr)
             finally:

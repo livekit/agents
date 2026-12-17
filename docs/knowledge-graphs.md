@@ -68,26 +68,50 @@ deploy step and a read at a call's start do not need.
 
 ## Build on a first call
 
-A deployment that cannot run the build step can let its first call start it instead:
+A deployment that has no build step can let its first call start the build. The build runs as
+its own agent: serve a `KnowledgeGraphBuilder` as an A2A endpoint, and let the call send it a
+request it does not wait for.
 
 ```python
-from livekit.agents.beta.knowledge_graph import DetachedBuild, KnowledgeGraphStore
+from livekit.agents import AgentHandler, inference
+from livekit.agents.beta.knowledge_graph import (
+    DelegatedBuild, KnowledgeGraphBuilder, KnowledgeGraphStore,
+)
 
+handler = AgentHandler()
+builder = KnowledgeGraphBuilder(lambda: inference.LLM("google/gemini-4-neon"), databases=["DB_..."])
+
+
+@handler.a2a_session(endpoint="knowledge_graph_builder", description="Builds knowledge graphs.")
+async def build(ctx):
+    return await builder.handle(ctx.message.text_content or "")
+
+
+# in a call
 store = KnowledgeGraphStore("DB_...", namespace="staging")
 ensured = await store.ensure(
-    system_prompt, tool_schemas, DetachedBuild("DB_...", "google/gemini-4-neon", reasoning="high",
-                                               namespace="staging"),
+    system_prompt, tool_schemas,
+    DelegatedBuild(build.delegation_url, "DB_...", namespace="staging", token=mint_thread_grant),
 )
 plan = ensured.graph.plan if ensured.graph is not None else None  # never waits for a build
 ```
 
-- The whole prompt is the text the graph is built from and matched by, so later calls with the
-  same prompt find it. Validation is unchanged: quotes must appear in that text.
-- Of the calls that find no graph, one claims a build lease for the prompt (its sha256). The lease
-  insert is conditional and its owner is read back, so exactly one call wins. The winner starts
-  `deploy --lease <token>` in its own process session, which outlives the call and releases the
-  lease when it ends, built or failed. The others get `status="building"`.
-- A lease expires after ten minutes (`LEASE_TTL_S`), so a builder that crashed is retried by a
-  later call.
-- A namespace has its own tables. `python -m livekit.agents.beta.knowledge_graph clear --database
-  DB_... --namespace NAME` deletes one namespace's graphs and leases.
+- **What the graph is built from:** the whole prompt. Later calls with the same prompt find the
+  graph, because it is matched against that text. Validation is unchanged: quotes must appear in
+  that text.
+- **Who builds:** of the calls that find no graph, exactly one wins the prompt's build lease. The
+  lease is a row keyed by the prompt's sha256, taken by a single conditional update whose owner
+  is read back. The winner saves the prompt and the tools with the lease.
+- **The request:** it is sent to the builder in a thread of its own and names only the store and
+  the lease (`build_request`). The call stops observing once the builder accepts it, and the
+  builder's task goes on. The builder reads the prompt and tools from the lease row. It never sees
+  a conversation, and the message stays small.
+- **When the build ends:** the builder stores the graph in the lease's namespace and releases the
+  lease. A failed build releases the lease too, and counts an attempt.
+- **Retries:** after `MAX_BUILD_FAILURES` (3) failed attempts, no call starts another build for
+  that prompt, and `ensure` logs an error. A lease expires after ten minutes (`LEASE_TTL_S`), so a
+  builder that crashed is retried by a later call.
+- **Local builds:** `DetachedBuild` runs `deploy --lease` as a local process session instead of a
+  request to a builder agent.
+- **Namespaces:** each namespace has its own tables. `python -m livekit.agents.beta.knowledge_graph
+  clear --database DB_... --namespace NAME` deletes one namespace's graphs and builds.
