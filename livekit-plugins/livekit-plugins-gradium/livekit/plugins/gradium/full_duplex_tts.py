@@ -190,8 +190,8 @@ class FullDuplexTTS(tts.TTS):
             <speaker id="0">So, chess.[[ha]] I keep losing. <speaker id="1">[playful] Same.
 
         Text before the first tag goes to `speaker`. Gradium's script markup passes through
-        as-is. Speakers only hear each other within one session: one `synthesize` call, or
-        one flushed segment of a stream. Apart from requiring two voices, options are not
+        as-is. Speakers only hear each other within one session: one `synthesize` call or
+        one stream instance. Apart from requiring two voices, options are not
         checked here: the server validates each session, and its errors propagate from the
         synthesis.
 
@@ -268,6 +268,7 @@ class FullDuplexTTS(tts.TTS):
     def stream(
         self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
     ) -> FullDuplexSynthesizeStream:
+        """Create a stream for one script. Use a fresh stream for each segment."""
         return FullDuplexSynthesizeStream(tts=self, conn_options=conn_options)
 
     def synthesize(
@@ -400,7 +401,7 @@ class FullDuplexChunkedStream(tts.ChunkedStream):
 
 
 class FullDuplexSynthesizeStream(tts.SynthesizeStream):
-    """One session per flushed segment; the speaker carries over to the next segment."""
+    """A single Gradium session ending at the first flush after text."""
 
     def __init__(self, *, tts: FullDuplexTTS, conn_options: APIConnectOptions):
         super().__init__(tts=tts, conn_options=conn_options)
@@ -416,45 +417,46 @@ class FullDuplexSynthesizeStream(tts.SynthesizeStream):
             mime_type="audio/pcm",
             stream=True,
         )
+        # A flush before the first text does not start a session.
+        async for first_text in self._input_ch:
+            if isinstance(first_text, str):
+                break
+        else:
+            return
+
         parser = _ScriptParser(self._opts.speaker)
-        segments_ch = utils.aio.Chan[utils.aio.Chan[Line]]()
+        lines = utils.aio.Chan[Line]()
 
-        async def split_input() -> None:
-            # a segment starts with its first text and ends on a flush
-            segment: utils.aio.Chan[Line] | None = None
+        async def forward_input(text: str) -> None:
             try:
+                for line in parser.push(text):
+                    lines.send_nowait(line)
                 async for data in self._input_ch:
-                    if isinstance(data, str):
-                        if segment is None:
-                            segment = utils.aio.Chan()
-                            segments_ch.send_nowait(segment)
-                        for line in parser.push(data):
-                            segment.send_nowait(line)
-                    elif segment is not None:
-                        for line in parser.flush():
-                            segment.send_nowait(line)
-                        segment.close()
-                        segment = None
+                    if not isinstance(data, str):
+                        break
+                    for line in parser.push(data):
+                        lines.send_nowait(line)
+                for line in parser.flush():
+                    lines.send_nowait(line)
             finally:
-                if segment is not None:
-                    segment.close()
-                segments_ch.close()
+                lines.close()
 
-        async def run_segments() -> None:
-            async for segment in segments_ch:
-                output_emitter.start_segment(segment_id=utils.shortuuid())
-                await self._tts._run_session(
+        output_emitter.start_segment(segment_id=utils.shortuuid())
+        tasks = [
+            asyncio.create_task(forward_input(first_text)),
+            asyncio.create_task(
+                self._tts._run_session(
                     self._opts,
-                    segment,
+                    lines,
                     output_emitter,
                     timeout=self._conn_options.timeout,
                     on_text_sent=self._mark_started,
                 )
-                output_emitter.end_segment()
-
-        tasks = [asyncio.create_task(split_input()), asyncio.create_task(run_segments())]
+            ),
+        ]
         try:
             await asyncio.gather(*tasks)
+            output_emitter.end_segment()
         except APIError:
             raise
         except Exception as e:

@@ -116,8 +116,9 @@ words and `<break time="1s"/>`) pass through unchanged. See the
 [Full-Duplex TTS guide](https://docs.gradium.ai/guides/full-duplex-tts) for how to write lines that
 sound natural.
 
-- One `synthesize` call, or one flushed segment of a stream, is one session. Speakers only hear
-  each other inside a session.
+- One `synthesize` call or one stream instance is one Gradium session. For streaming, call
+  `end_input()` after the script and create a fresh stream for each segment. Each stream starts with
+  the configured `speaker`. Add a speaker tag to select a different opening speaker.
 - Two or three voices: speaker 0 is the first voice. Beyond requiring at least two, the plugin
   does not validate options, speaker ids or tags: the server does, and its errors propagate from
   the synthesis.

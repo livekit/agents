@@ -689,6 +689,32 @@ async def test_full_duplex_stream_releases_text_around_controls():
     ]
 
 
+async def test_full_duplex_stream_finishes_at_flush_and_new_stream_resets_speaker():
+    first_ws = FakeWebSocket([READY, AUDIO, EOS])
+    second_ws = FakeWebSocket([READY, AUDIO, EOS])
+    session = FakeSession(first_ws, second_ws)
+    tts = FullDuplexTTS(
+        voice_ids=VOICES,
+        api_key="test-key",
+        http_session=session,  # type: ignore[arg-type]
+    )
+
+    async def synthesize_first_segment():
+        async with tts.stream(conn_options=CONN_OPTS) as stream:
+            stream.flush()  # An empty flush leaves the stream open for its script.
+            stream.push_text(f"{speaker_tag(1)}First.")
+            stream.flush()
+            return [audio async for audio in stream]
+
+    assert await asyncio.wait_for(synthesize_first_segment(), timeout=1)
+    await _drain_stream(tts, CONN_OPTS, "Second.")
+
+    assert len(session.connects) == 2
+    assert _sent_lines(first_ws) == [(1, "First.")]
+    assert _sent_lines(second_ws) == [(0, "Second.")]
+    assert first_ws.sent[-1] == second_ws.sent[-1] == {"type": "end_of_stream"}
+
+
 async def test_full_duplex_sends_options_and_speaker_ids_unchecked():
     # Beyond the voice count, the plugin does not validate: a speaker without a voice and
     # out-of-range tuning go to the server as given, so the server stays the only judge of
