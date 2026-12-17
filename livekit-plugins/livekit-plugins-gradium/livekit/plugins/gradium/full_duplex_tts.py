@@ -60,8 +60,9 @@ DEFAULT_JSON_CONFIG = FullDuplexTTSJsonConfig()
 _SPEAKER_TAG = re.compile(r'<speaker\s+id\s*=\s*"?(\d+)"?\s*/?>')
 # Only whitespace outside controls is a safe message boundary. An unfinished control
 # consumes the rest of the buffer until another push completes it (or flush sends it).
-_TEXT_BOUNDARY = re.compile(
-    r"<[^>]*(?:>|$)|\[\[.*?(?:\]\]|$)|\[[^\]]*(?:\]|$)|\*\*.*?(?:\*\*|$)|(\s+)",
+_SCRIPT_TOKEN = re.compile(
+    r"(?P<reaction>\[\[.*?(?:\]\]|$))|<[^>]*(?:>|$)|\[[^\]]*(?:\]|$)"
+    r"|(?P<stress>\*\*.*?(?:\*\*|$))|(?P<space>\s+)|(?P<text>[^<\[*\s]+)|.",
     re.DOTALL,
 )
 
@@ -76,8 +77,8 @@ def speaker_tag(speaker_id: int) -> str:
 class _ScriptParser:
     """Turns text into `(speaker_id, text)` lines, removing the speaker tags.
 
-    While streaming, text is released up to its last whitespace outside markup, so
-    messages never split a word or a control, even when either spans several pushes.
+    While streaming, keep the last spoken word buffered so a reaction in a later
+    push can still be sent in the same message.
     """
 
     def __init__(self, speaker: int) -> None:
@@ -87,14 +88,33 @@ class _ScriptParser:
     def push(self, text: str) -> list[Line]:
         self._buf += text
         lines = self._split_tags()
-        space = None
-        for match in _TEXT_BOUNDARY.finditer(self._buf):
-            if match.group(1) is not None:
-                space = match
-        if space is not None:
-            self._add(lines, self._buf[: space.start()])
-            self._buf = self._buf[space.end() :]
+        boundary = self._stream_boundary()
+        if boundary is not None:
+            self._add(lines, self._buf[: boundary.start()])
+            self._buf = self._buf[boundary.end() :]
         return lines
+
+    def _stream_boundary(self) -> re.Match[str] | None:
+        boundary = space = None
+        has_word = False
+        for token in _SCRIPT_TOKEN.finditer(self._buf):
+            if token.lastgroup == "space":
+                # Keep any leading controls with the next word.
+                space = space or token
+            elif token.lastgroup == "reaction":
+                space = None
+            elif token.lastgroup in ("text", "stress"):
+                word = token[0]
+                if token.lastgroup == "stress":
+                    if not word.endswith("**"):
+                        continue
+                    word = word[2:-2]
+                if any(char.isalnum() for char in word):
+                    if has_word and space is not None:
+                        boundary = space
+                    has_word = True
+                    space = None
+        return boundary
 
     def flush(self, text: str = "") -> list[Line]:
         """Release everything buffered, plus `text`."""

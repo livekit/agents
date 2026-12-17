@@ -660,16 +660,30 @@ async def test_full_duplex_stream_keeps_controls_whole(control):
         assert _sent_lines(ws) == [(0, script)]
 
 
+@pytest.mark.parametrize("separator", ["", " "])
+@pytest.mark.parametrize("word", ["hour,", "**hour**"])
+async def test_full_duplex_stream_keeps_listener_reaction_with_its_word(separator, word):
+    pair = f"{word}{separator}[[oh wow]]"
+    script = f"It took us an {pair} which felt illegal."
+    chunkings = ((script[:i], script[i:]) for i in range(1, len(script)))
+    for chunks in [(script,), tuple(script), *chunkings]:
+        tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+        await _drain_stream(tts, CONN_OPTS, *chunks)
+        texts = [text for _, text in _sent_lines(ws)]
+        assert " ".join(texts) == script
+        assert any(pair in text for text in texts)
+
+
 async def test_full_duplex_stream_releases_text_around_controls():
-    # Buffer only the unfinished control and word: ordinary text before and after it
-    # still streams, and a speaker switch keeps the complete control on its own turn.
+    # Text before and after the reaction still streams with one word of lookahead.
     tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
     await _drain_stream(
         tts, CONN_OPTS, "Hello there,[[oh ", "wow]] friend ", speaker_tag(1), "Good bye"
     )
     assert _sent_lines(ws) == [
         (0, "Hello"),
-        (0, "there,[[oh wow]] friend"),
+        (0, "there,[[oh wow]]"),
+        (0, "friend"),
         (1, "Good"),
         (1, "bye"),
     ]
