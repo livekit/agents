@@ -48,6 +48,7 @@ __all__ = [
     "WRITE_PLAN_TOOL",
     "WRITE_PLAN_DESCRIPTION",
     "Followup",
+    "field_values",
     "PersonStepDone",
     "PlanEvent",
     "PlanProgress",
@@ -95,6 +96,9 @@ PLAN_NOTE_INSTRUCTIONS = (
     "remains."
 )
 
+RESULT_CHARS = 4000
+"""How much of a tool's result a ``ToolSucceeded`` keeps for step conditions."""
+
 # how much of a step's quote the note shows
 _QUOTE_CHARS = 160
 
@@ -104,6 +108,36 @@ class PolicyPlanError(ValueError):
 
 
 # --- the plan ------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StepCondition:
+    """A step applies only when the latest successful result of ``tool`` has ``field`` at least
+    the sum of ``at_least``, or equal to ``equals``."""
+
+    tool: str
+    field: str
+    at_least: tuple[str, ...] = ()
+    equals: str | None = None
+
+    def holds(self, result: str) -> bool | None:
+        """On a JSON result: whether it holds, ``None`` when the result does not tell."""
+        try:
+            data = json.loads(result)
+        except (TypeError, ValueError):
+            return None
+        check = Followup(
+            tool=self.tool,
+            quote="",
+            then="",
+            when=FollowupCondition(self.field, self.at_least, self.equals),
+        )
+        return check.holds(data)
+
+    def text(self) -> str:
+        if self.equals is not None:
+            return f"{self.tool} shows {self.field} = {self.equals}"
+        return f"{self.tool} shows {self.field} at least {' + '.join(self.at_least) or '0'}"
 
 
 @dataclass(frozen=True)
@@ -117,6 +151,12 @@ class PlanStep:
     """The policy's sentence for the step, when known."""
     by: Literal["agent", "person"] | None = None
     """Who does the step; ``None``: the person when ``tools`` is empty, else the agent."""
+    when: StepCondition | None = None
+    """The step applies only when this holds on a tool's result; ``None``: always."""
+    after: tuple[str, ...] = ()
+    """Steps, by name, that must be done first."""
+    words: tuple[str, ...] = ()
+    """A few words that name the step when it is said (``PlanTracker.heard``)."""
 
     @property
     def by_person(self) -> bool:
@@ -140,6 +180,29 @@ class FollowupCondition:
     equals: str | None = None
 
 
+def _text(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return ""
+    return str(value).strip().lower()
+
+
+def field_values(record: Mapping[str, Any], path: str) -> list[Any]:
+    """The values at a dotted field path of a record: ``a.b`` reads ``b`` of the object ``a``, or of
+    each object in the list ``a``. Empty when the path is absent."""
+    found: list[Any] = [record]
+    for part in path.split("."):
+        nxt: list[Any] = []
+        for value in found:
+            items = value if isinstance(value, list) else [value]
+            nxt += [item[part] for item in items if isinstance(item, dict) and part in item]
+        found = nxt
+        if not found:
+            return []
+    return found
+
+
 @dataclass(frozen=True)
 class Followup:
     """A next step the policy ties to a tool's result."""
@@ -150,27 +213,41 @@ class Followup:
     """A tool for the agent to call, or what the person does on their side."""
     by: Literal["agent", "person"] = "agent"
     when: FollowupCondition | None = None
-    """``None``: the follow-up applies to every successful result."""
+    """The condition bound to result fields. ``None`` with no ``phrase``: the follow-up applies to
+    every successful result."""
+    phrase: str = ""
+    """The condition in the policy's own words, until it is bound to result fields; a follow-up
+    with a phrase and no binding never fires."""
+
+    @property
+    def bound(self) -> bool:
+        return self.when is not None or not self.phrase
 
     def holds(self, result: object) -> bool | None:
-        """Whether the condition holds on a decoded result; ``None`` when its fields are absent.
-        A list holds when any of its records does."""
+        """Whether the condition holds on a decoded result; ``None`` when its fields are absent
+        or the condition is not bound. A list holds when any of its records does; a field may be a
+        dotted path (``plan.price``), through objects and lists."""
         when = self.when
         if when is None:
-            return True
+            return None if self.phrase else True
         if isinstance(result, list):
             verdicts = [self.holds(item) for item in result]
             known = [v for v in verdicts if v is not None]
             return any(known) if known else None
-        if not isinstance(result, dict) or when.field not in result:
+        if not isinstance(result, dict):
+            return None
+        values = field_values(result, when.field)
+        if not values:
             return None
         if when.equals is not None:
-            return str(result[when.field]).strip().lower() == when.equals.strip().lower()
-        if any(name not in result for name in when.at_least):
+            wanted = when.equals.strip().lower()
+            return any(_text(value) == wanted for value in values)
+        limits = [field_values(result, name) for name in when.at_least]
+        if any(not found for found in limits):
             return None
         try:
-            limit = sum(float(result[name] or 0) for name in when.at_least)
-            return float(result[when.field]) >= limit
+            limit = sum(float(found[0] or 0) for found in limits)
+            return any(float(value) >= limit for value in values if value is not None)
         except (TypeError, ValueError):
             return None
 
@@ -285,6 +362,9 @@ class PolicyPlan:
                     name=str(step.get("name") or "").strip(),
                     tools=tuple(str(t) for t in step.get("agent_tools") or []),
                     quote=str(step.get("quote") or "").strip(),
+                    words=tuple(str(w) for w in step.get("words") or []),
+                    when=_condition(step.get("if")),
+                    after=tuple(str(a) for a in step.get("after") or []),
                 )
                 for step in _dicts(item.get("steps"))
                 if step.get("name") and said(step.get("quote"))
@@ -315,8 +395,15 @@ class PolicyPlan:
                 when = FollowupCondition(
                     field=str(cond["field"]),
                     at_least=tuple(str(f) for f in cond.get("at_least") or []),
-                    equals=str(equals) if isinstance(equals, str) else None,
+                    equals=(
+                        ("true" if equals else "false")
+                        if isinstance(equals, bool)
+                        else str(equals)
+                        if isinstance(equals, str | int | float)
+                        else None
+                    ),
                 )
+            phrase = item.get("when")
             followups.append(
                 Followup(
                     tool=str(item["tool"]),
@@ -324,6 +411,7 @@ class PolicyPlan:
                     then=str(item["then"]),
                     by="person" if item.get("who") in ("caller", "person") else "agent",
                     when=when,
+                    phrase=phrase.strip() if isinstance(phrase, str) else "",
                 )
             )
         known = {
@@ -373,8 +461,10 @@ def _procedure_json(procedure: Procedure) -> dict[str, Any]:
                 "name": s.name,
                 "quote": s.quote,
                 "agent_tools": list(s.tools),
-                "words": [],
+                "words": list(s.words),
                 **({"by": s.by} if s.by is not None else {}),
+                **({"if": _condition_json(s.when)} if s.when is not None else {}),
+                **({"after": list(s.after)} if s.after else {}),
             }
             for s in procedure.steps
         ],
@@ -398,6 +488,7 @@ def _followup_json(followup: Followup) -> dict[str, Any]:
         "if": cond,
         "then": followup.then,
         "who": "caller" if followup.by == "person" else "agent",
+        **({"when": followup.phrase} if followup.phrase else {}),
     }
 
 
@@ -414,6 +505,8 @@ def _procedure_from_json(data: Mapping[str, Any]) -> Procedure:
                 else "agent"
                 if s.get("by") == "agent"
                 else None,
+                when=_condition(s.get("if")),
+                after=tuple(str(a) for a in s.get("after") or []),
             )
             for s in _dicts(data.get("steps"))
         ),
@@ -426,6 +519,32 @@ def _procedure_from_json(data: Mapping[str, Any]) -> Procedure:
         ),
         requires=tuple(str(r) for r in data.get("requires") or []),
     )
+
+
+def _condition(value: object) -> StepCondition | None:
+    """A step's ``if`` in the map format: ``{"tool", "field", "at_least": [...]}`` or with
+    ``"equals"``; anything else is no condition."""
+    if not isinstance(value, dict) or not value.get("tool") or not value.get("field"):
+        return None
+    equals = value.get("equals")
+    at_least = value.get("at_least")
+    if equals is None and not isinstance(at_least, list):
+        return None
+    return StepCondition(
+        tool=str(value["tool"]),
+        field=str(value["field"]),
+        at_least=tuple(str(f) for f in at_least or []),
+        equals=None if equals is None else str(equals),
+    )
+
+
+def _condition_json(condition: StepCondition) -> dict[str, Any]:
+    out: dict[str, Any] = {"tool": condition.tool, "field": condition.field}
+    if condition.equals is not None:
+        out["equals"] = condition.equals
+    else:
+        out["at_least"] = list(condition.at_least)
+    return out
 
 
 def _dicts(value: object) -> list[dict[str, Any]]:
@@ -478,9 +597,11 @@ class PlanWritten:
 
 @dataclass(frozen=True)
 class ToolSucceeded:
-    """A tool returned a successful result."""
+    """A tool returned a successful result; ``result`` is its text, cut to ``RESULT_CHARS``, for
+    the steps whose conditions read it."""
 
     tool: str
+    result: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -500,9 +621,15 @@ class PlanTracker:
 
     A procedure is the last one written for its situation (``PlanWritten``), else the prepared
     plan's. Its done steps are computed from every event, in order: a ``ToolSucceeded`` marks the
-    first step not yet done that lists the tool, in each procedure, so a lookup that ran before
-    the plan was written counts, and a rewritten plan keeps what was already done. A
-    ``PersonStepDone`` marks a step the person does, by name.
+    first step not yet done that lists the tool in the current procedure (the last one chosen or
+    written before it, with the procedures it requires), so a step of another procedure is never
+    marked by work on this one; a success before any procedure was chosen counts for whichever
+    is chosen, and a rewritten plan keeps what was already done. A ``PersonStepDone`` marks a
+    step the person does, by name.
+
+    A step with a condition (``PlanStep.when``) applies only when the latest successful result of
+    its tool satisfies it: it is not remaining when the result rules it out, and it is listed as
+    conditional while no result tells.
     """
 
     def __init__(self, plan: PolicyPlan | None = None, events: Iterable[PlanEvent] = ()) -> None:
@@ -554,18 +681,120 @@ class PlanTracker:
         return out
 
     def _done(self, procedure: Procedure) -> set[int]:
-        done: set[int] = set()
+        return self._marks().get(procedure.situation, set())
+
+    def _marks(self) -> dict[str, set[int]]:
+        """The done steps of every procedure, by situation, from the events in order.
+
+        A ``ToolSucceeded`` marks one step: the first step not yet done that lists the tool,
+        across the current procedure's chain in order (the procedures it requires first), so one
+        lookup never marks two steps. Before any procedure is current, it marks one step in each
+        procedure. A ``PersonStepDone`` marks the person's step of that name."""
+        marks: dict[str, set[int]] = {}
+        current: str | None = None
         for event in self._events:
-            if isinstance(event, ToolSucceeded):
-                for at, step in enumerate(procedure.steps):
-                    if at not in done and event.tool in step.tools:
+            if isinstance(event, SituationChosen | PlanWritten):
+                name = (
+                    event.situation
+                    if isinstance(event, SituationChosen)
+                    else event.procedure.situation
+                )
+                # a situation with no procedure leaves the current one current
+                if self.procedure(name) is not None:
+                    current = name
+            elif isinstance(event, ToolSucceeded):
+                procedures = self.chain(current) if current is not None else self._all_procedures()
+                for procedure in procedures:
+                    done = marks.setdefault(procedure.situation, set())
+                    at = next(
+                        (
+                            n
+                            for n, st in enumerate(procedure.steps)
+                            if n not in done and event.tool in st.tools
+                        ),
+                        None,
+                    )
+                    if at is not None:
                         done.add(at)
-                        break
-            elif isinstance(event, PersonStepDone) and event.situation == procedure.situation:
-                for at, step in enumerate(procedure.steps):
+                        if current is not None:
+                            break
+            elif isinstance(event, PersonStepDone):
+                owner = self.procedure(event.situation)
+                if owner is None:
+                    continue
+                done = marks.setdefault(owner.situation, set())
+                for at, step in enumerate(owner.steps):
                     if step.by_person and _fold(step.name) == _fold(event.step):
                         done.add(at)
-        return done
+        return marks
+
+    def _all_procedures(self) -> list[Procedure]:
+        found: list[Procedure] = []
+        names = [p.situation for p in self.plan.procedures] if self.plan is not None else []
+        names += [e.procedure.situation for e in self._events if isinstance(e, PlanWritten)]
+        for name in dict.fromkeys(names):
+            procedure = self.procedure(name)
+            if procedure is not None:
+                found.append(procedure)
+        return found
+
+    @property
+    def current(self) -> str | None:
+        """The most recent active situation that has a procedure."""
+        return next((name for name in self.active if self.procedure(name) is not None), None)
+
+    def next_steps(self, situation: str | None = None, count: int = 2) -> list[PlanStep]:
+        """The next ``count`` remaining steps of ``situation`` (the current one by default), in
+        order: steps a result ruled out are left out."""
+        name = situation or self.current
+        return self.remaining(name)[:count] if name else []
+
+    def heard(self, text: str) -> list[PersonStepDone]:
+        """The person's steps of the current procedure's chain that ``text`` (what was said in the
+        conversation) shows were done or tried: every word of the step (its ``words``, else its
+        name's words of four letters or more) appears in the text. Returns the events to record;
+        it records nothing itself."""
+        name = self.current
+        if name is None:
+            return []
+        said = {w[:5] for w in re.findall(r"[a-z0-9]+", text.lower())}
+        found: list[PersonStepDone] = []
+        for procedure in self.chain(name):
+            done = self._done(procedure)
+            for at, step in enumerate(procedure.steps):
+                if at in done or not step.by_person:
+                    continue
+                words = [
+                    w
+                    for w in (step.words or tuple(re.findall(r"[a-z0-9]+", step.name.lower())))
+                    if len(w) >= 4
+                ]
+                if words and all(w[:5] in said for w in words):
+                    found.append(PersonStepDone(procedure.situation, step.name))
+        return found
+
+    def handoff_hold(self) -> str | None:
+        """What a transfer is told while the current procedure has steps that certainly remain:
+        the next steps and the transfer conditions; ``None`` when nothing remains."""
+        name = self.current
+        if name is None:
+            return None
+        left = [step for step in self.remaining(name) if self.applies(step) is True]
+        if not left:
+            return None
+        lines = [
+            f"NOT DONE: the procedure for {name} still has steps before a transfer. Do the next "
+            "step now: ask the person to do it when it is theirs, or run its tool."
+        ]
+        lines += [_step_line(step) for step in left[:3]]
+        conditions = self.transfer_conditions()
+        if conditions:
+            lines.append("Transfer now only if one of these holds:")
+            lines += [f"- {c}" for c in conditions]
+        lines.append(
+            "If the person asks for a person again after hearing what remains, call the transfer again."
+        )
+        return "\n".join(lines)
 
     def done(self, situation: str) -> list[PlanStep]:
         out = []
@@ -575,35 +804,96 @@ class PlanTracker:
         return out
 
     def remaining(self, situation: str) -> list[PlanStep]:
-        """The steps not done, in order: those of the procedures it requires first."""
+        """The steps not done, in order: those of the procedures it requires first. A step whose
+        condition a result ruled out is left out."""
         out = []
         for procedure in self.chain(situation):
             marked = self._done(procedure)
-            out += [step for at, step in enumerate(procedure.steps) if at not in marked]
+            out += [
+                step
+                for at, step in enumerate(procedure.steps)
+                if at not in marked and self.applies(step) is not False
+            ]
         return out
 
-    def tool_result(self, tool: str, *, ok: bool) -> ToolSucceeded | None:
+    def applies(self, step: PlanStep) -> bool | None:
+        """Whether a step applies: ``True`` without a condition or when the latest result of its
+        tool satisfies it, ``False`` when that result rules it out, ``None`` while no result of
+        the tool tells."""
+        condition = step.when
+        if condition is None:
+            return True
+        for event in reversed(self._events):
+            if isinstance(event, ToolSucceeded) and event.tool == condition.tool and event.result:
+                return condition.holds(event.result)
+        return None
+
+    def tool_result(self, tool: str, *, ok: bool, result: str = "") -> ToolSucceeded | None:
         """Record a tool's result; a failed one changes nothing. Returns the event to persist."""
         if not ok:
             return None
-        event = ToolSucceeded(tool)
+        event = ToolSucceeded(tool, result[:RESULT_CHARS])
         self.apply(event)
         return event
 
     def person_done(self, step: str, situation: str | None = None) -> PersonStepDone | None:
-        """Record a step the person did: a remaining step without a tool, by name, of
-        ``situation`` or of the most recent active situation that has it. ``None`` when no such
-        step remains."""
+        """Record a step the person did: the remaining step without a tool whose name matches
+        ``step``, of ``situation`` or of the active situations, most recent first. The name
+        matches exactly, else closely: the one remaining step sharing the most of its words with
+        ``step`` (at least half of the shorter name's words). ``None`` when no step matches."""
+        candidates: list[tuple[str, PlanStep]] = []
         for name in [situation] if situation else self.active:
             for procedure in self.chain(name):
                 marked = self._done(procedure)
                 for at, planned in enumerate(procedure.steps):
-                    if at in marked or not planned.by_person or _fold(planned.name) != _fold(step):
-                        continue
-                    event = PersonStepDone(procedure.situation, planned.name)
-                    self.apply(event)
-                    return event
-        return None
+                    if at not in marked and planned.by_person:
+                        candidates.append((procedure.situation, planned))
+        exact = next((c for c in candidates if _fold(c[1].name) == _fold(step)), None)
+        chosen = exact or _closest(step, candidates)
+        if chosen is None:
+            return None
+        event = PersonStepDone(chosen[0], chosen[1].name)
+        self.apply(event)
+        return event
+
+    def person_steps(self) -> list[PlanStep]:
+        """The current procedure's remaining steps the person does themselves, in order."""
+        name = self.current
+        return [s for s in self.remaining(name) if s.by_person] if name else []
+
+    def confirmed(self, turns: Sequence[tuple[str, str]]) -> list[PersonStepDone]:
+        """The person's steps their own turns confirm, from a conversation in order (``(role,
+        text)``, role ``user`` for the person, ``assistant`` for the agent). A step counts only
+        when an agent turn asked for it (named its words) and a later turn of the person, before
+        the agent moves on to ask for another step, names the step's object (shares one of its
+        words) and reports rather than asks (``_reports``). The agent's own words never count.
+        Returns the events to record; it records nothing itself."""
+        name = self.current
+        if name is None:
+            return []
+        open_steps = [
+            (procedure.situation, step)
+            for procedure in self.chain(name)
+            for at, step in enumerate(procedure.steps)
+            if step.by_person and at not in self._done(procedure)
+        ]
+        found: dict[tuple[str, str], PersonStepDone] = {}
+        asked: list[tuple[str, PlanStep]] = []
+        for role, text in turns:
+            words = _stems(text)
+            if role != "user":
+                named = [
+                    (sit, st) for sit, st in open_steps if _step_words(st) and _asks_for(st, words)
+                ]
+                if named:
+                    asked = named
+                continue
+            if not asked or not _reports(text):
+                continue
+            for situation, step in asked:
+                if _step_words(step) & words:
+                    found.setdefault((situation, step.name), PersonStepDone(situation, step.name))
+        return list(found.values())
 
     def transfer_conditions(self) -> list[str]:
         """The transfer conditions of the active procedures, then the policy's sentences about
@@ -655,6 +945,7 @@ class PlanTracker:
                 lines.append("Done: " + "; ".join(step.name for step in done))
             remaining = self.remaining(name)
             if remaining:
+                lines.append(f"Next step: {_step_line(remaining[0])[2:]}")
                 lines.append("Remaining, in order:")
                 lines += [f"{n}. {_step_line(step)[2:]}" for n, step in enumerate(remaining, 1)]
             else:
@@ -665,11 +956,56 @@ class PlanTracker:
             lines += [f"- {c}" for c in conditions]
         lines.append(PLAN_NOTE_INSTRUCTIONS)
         if person_tool:
+            own = self.person_steps()
+            if own:
+                lines.append(
+                    "Steps the caller does themselves: " + "; ".join(s.name for s in own) + "."
+                )
             lines.append(
-                f"When the person tells you the result of a step they do, call {person_tool} "
-                "with its name."
+                f"When the caller tells you they did one of these, call {person_tool} with its "
+                "name before you reply."
             )
         return "\n".join(lines)
+
+
+def _stems(text: str) -> set[str]:
+    """Word stems of ``text``: lowercase words of three letters or more, cut to five letters."""
+    return {w[:5] for w in re.findall(r"[^\W_]+", text.lower()) if len(w) >= 3}
+
+
+def _step_words(step: PlanStep) -> set[str]:
+    """The stems that name a step: its map words, else its name's words."""
+    return _stems(" ".join(step.words)) if step.words else _stems(step.name)
+
+
+def _asks_for(step: PlanStep, said: set[str]) -> bool:
+    """An agent turn asks for ``step`` when it names at least half of the step's words."""
+    own = _step_words(step)
+    return bool(own) and len(own & said) * 2 >= len(own)
+
+
+def _reports(text: str) -> bool:
+    """Whether a person's turn reports (a result, a state, that something was done) rather than
+    asks. The one language-dependent check of ``PlanTracker.confirmed``: a turn whose last
+    sentence ends in a question mark asks."""
+    stripped = text.strip()
+    return bool(stripped) and not stripped.endswith(("?", "？", "¿"))
+
+
+def _closest(name: str, candidates: Sequence[tuple[str, PlanStep]]) -> tuple[str, PlanStep] | None:
+    """The candidate whose name shares the most stems with ``name``, at least half of the shorter
+    name's; ``None`` when none does or two tie."""
+    wanted = _stems(name)
+    scored = []
+    for situation, step in candidates:
+        own = _stems(step.name)
+        shared = len(own & wanted)
+        if own and wanted and shared * 2 >= min(len(own), len(wanted)):
+            scored.append((shared, situation, step))
+    scored.sort(key=lambda item: -item[0])
+    if not scored or (len(scored) > 1 and scored[0][0] == scored[1][0]):
+        return None
+    return scored[0][1], scored[0][2]
 
 
 def _step_line(step: PlanStep) -> str:
@@ -679,6 +1015,10 @@ def _step_line(step: PlanStep) -> str:
         how = "tool: " + ", ".join(step.tools)
     else:
         how = "the agent does this; no tool result marks it done"
+    if step.when is not None:
+        how += f"; only if {step.when.text()}"
+    if step.after:
+        how += "; after " + ", ".join(step.after)
     quote = f' — "{step.quote[:_QUOTE_CHARS]}"' if step.quote else ""
     return f"- {step.name} ({how}){quote}"
 
@@ -699,7 +1039,7 @@ def _event_row(event: PlanEvent) -> tuple[str, str]:
     if isinstance(event, PlanWritten):
         return "plan", json.dumps(_procedure_json(event.procedure))
     if isinstance(event, ToolSucceeded):
-        return "tool", json.dumps({"tool": event.tool})
+        return "tool", json.dumps({"tool": event.tool, "result": event.result[:RESULT_CHARS]})
     return "person", json.dumps({"situation": event.situation, "step": event.step})
 
 
@@ -716,7 +1056,7 @@ def _event(row: Row) -> PlanEvent | None:
     if kind == "plan":
         return PlanWritten(_procedure_from_json(body))
     if kind == "tool":
-        return ToolSucceeded(str(body.get("tool") or ""))
+        return ToolSucceeded(str(body.get("tool") or ""), str(body.get("result") or ""))
     if kind == "person":
         return PersonStepDone(str(body.get("situation") or ""), str(body.get("step") or ""))
     return None
@@ -850,10 +1190,11 @@ class PlanProgress:
             except Exception:
                 logger.exception("plan change callback failed")
 
-    async def tool_result(self, tool: str, *, ok: bool) -> None:
-        """Record a tool's result; a failed one is not recorded."""
+    async def tool_result(self, tool: str, *, ok: bool, result: str = "") -> None:
+        """Record a tool's result, with its text for step conditions; a failed one is not
+        recorded."""
         if ok:
-            await self.record(ToolSucceeded(tool))
+            await self.record(ToolSucceeded(tool, result[:RESULT_CHARS]))
 
     def plan_tool(self, tools: Iterable[str]) -> Tool:
         """The ``write_plan`` tool for the agent that follows the procedure: it records the steps
@@ -882,6 +1223,25 @@ class PlanProgress:
                                     "person does it.",
                                 },
                                 "by": {"type": "string", "enum": ["agent", "person"]},
+                                "if": {
+                                    "type": "object",
+                                    "description": "Only when the policy makes the step depend "
+                                    "on a looked-up value: the tool whose result shows it, the "
+                                    "result field, and at_least (fields whose sum the field must "
+                                    "reach) or equals (the value it must have).",
+                                    "properties": {
+                                        "tool": {"type": "string"},
+                                        "field": {"type": "string"},
+                                        "at_least": {"type": "array", "items": {"type": "string"}},
+                                        "equals": {"type": "string"},
+                                    },
+                                },
+                                "after": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "Names of steps that must be done first, "
+                                    "when the policy says so.",
+                                },
                             },
                             "required": ["name", "tool", "by"],
                         },
@@ -976,7 +1336,19 @@ def _written(raw_arguments: Mapping[str, object], tools: Sequence[str]) -> Proce
         if tool and tool not in tools:
             unknown.append(tool)
             continue
-        steps.append(PlanStep(name=name, tools=(tool,) if tool else (), by=by))
+        when = _condition(item.get("if"))
+        if when is not None and when.tool not in tools:
+            unknown.append(when.tool)
+            continue
+        raw_after = item.get("after")
+        after = tuple(
+            str(a).strip()
+            for a in (raw_after if isinstance(raw_after, list) else [])
+            if str(a).strip()
+        )
+        steps.append(
+            PlanStep(name=name, tools=(tool,) if tool else (), by=by, when=when, after=after)
+        )
     if unknown:
         raise ToolError(
             f"not recorded: {', '.join(dict.fromkeys(unknown))} is not one of your tools. "

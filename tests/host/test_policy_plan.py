@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from livekit.agents import Agent, DelegationOptions, RunContext, function_tool
+from livekit.agents.beta import policy_plan
 from livekit.agents.beta.policy_plan import (
     PersonStepDone,
     PlanProgress,
@@ -806,3 +807,272 @@ async def test_an_advisory_plan_is_never_forced(open_store: OpenStore) -> None:
     await planner(ledger, model).run("slow")
 
     assert model.choices == [NOT_GIVEN, NOT_GIVEN]
+
+
+# --- one current procedure, conditions and prerequisites ------------------------------------
+
+TWO = {
+    "situation": "Slow connection",
+    "steps": [
+        {"name": "look up line", "tool": "get_line", "by": "agent"},
+        {
+            "name": "add data",
+            "tool": "add_data",
+            "by": "agent",
+            "if": {"tool": "get_line", "field": "data_used_gb", "at_least": ["data_limit_gb"]},
+        },
+        {"name": "restart router", "tool": "", "by": "person", "after": ["look up line"]},
+    ],
+}
+
+
+def test_work_on_one_procedure_does_not_mark_another() -> None:
+    first = PlanWritten(
+        policy_plan._procedure_from_json(
+            {
+                "situation": "Messages",
+                "steps": [{"name": "check line", "agent_tools": ["get_line"]}],
+            }
+        )
+    )
+    second = PlanWritten(
+        policy_plan._procedure_from_json(
+            {"situation": "Service", "steps": [{"name": "check line", "agent_tools": ["get_line"]}]}
+        )
+    )
+    tracker = PlanTracker(None, [first, second, ToolSucceeded("get_line")])
+
+    assert [s.name for s in tracker.done("Service")] == ["check line"]
+    assert [s.name for s in tracker.remaining("Messages")] == ["check line"]
+    # naming a situation that has no procedure leaves the current one current
+    tracker.apply(SituationChosen("Something unplanned"))
+    tracker.apply(SituationChosen("Messages"))
+    tracker.apply(ToolSucceeded("get_line"))
+    assert tracker.remaining("Messages") == []
+
+
+async def test_a_conditional_step_applies_by_the_latest_result(open_store: OpenStore) -> None:
+    ledger = TaskLedger(await open_store("back"), plans=True)
+    await ledger.plan_tool(["get_line", "add_data"])(TWO)
+    assert ledger.plan_progress is not None
+    tracker = ledger.plan_progress.tracker
+    [_, add, restart] = tracker.remaining("Slow connection")
+    assert (
+        tracker.applies(add) is None
+        and "only if get_line shows data_used_gb at least data_limit_gb" in tracker.render()
+    )
+    assert "after look up line" in tracker.render()
+
+    await ledger.plan_progress.tool_result(
+        "get_line", ok=True, result='{"data_used_gb": 2, "data_limit_gb": 10}'
+    )
+    assert [s.name for s in ledger.plan_progress.tracker.remaining("Slow connection")] == [
+        "restart router"
+    ]
+
+    await ledger.plan_progress.tool_result(
+        "get_line", ok=True, result='{"data_used_gb": 12, "data_limit_gb": 10}'
+    )
+    # the result is kept in the thread, so a fresh read sees the same
+    reloaded = await ledger.plan_progress.load()
+    assert [s.name for s in reloaded.remaining("Slow connection")] == ["add data", "restart router"]
+
+
+async def test_a_condition_on_an_unknown_tool_is_refused(open_store: OpenStore) -> None:
+    ledger = TaskLedger(await open_store("back"), plans=True)
+    bad = {
+        "situation": "x",
+        "steps": [
+            {
+                "name": "a",
+                "tool": "get_line",
+                "by": "agent",
+                "if": {"tool": "get_meter", "field": "f", "equals": "1"},
+            }
+        ],
+    }
+    with pytest.raises(ToolError, match="get_meter is not one of your tools"):
+        await ledger.plan_tool(["get_line"])(bad)
+
+
+def test_conditions_and_prerequisites_ride_in_the_map_format() -> None:
+    data = sample_map()
+    data["procedures"][0]["steps"][2]["if"] = {
+        "tool": "get_line",
+        "field": "status",
+        "equals": "Degraded",
+    }
+    data["procedures"][0]["steps"][1]["after"] = ["look up line"]
+
+    plan = PolicyPlan.from_map_json(data, policy=POLICY)
+
+    slow = plan.procedure("Slow connection")
+    assert slow is not None
+    assert slow.steps[2].when is not None and slow.steps[2].when.equals == "Degraded"
+    assert slow.steps[1].after == ("look up line",)
+    again = PolicyPlan.from_map_json(plan.to_map_json(), policy=POLICY)
+    assert again.procedure("Slow connection") == slow
+
+
+def test_a_map_condition_on_a_boolean_value_holds() -> None:
+    data = sample_map()
+    data["followups"] = [
+        {
+            "tool": "get_line",
+            "quote": FOLLOWUPS["followups"][0]["quote"],
+            "if": {"field": "roaming_enabled", "equals": False},
+            "then": "add_data",
+            "who": "agent",
+        }
+    ]
+    plan = PolicyPlan.from_map_json(data, policy=POLICY)
+    assert plan.followups_for("get_line", json.dumps({"roaming_enabled": False}))
+    assert not plan.followups_for("get_line", json.dumps({"roaming_enabled": True}))
+
+
+# --- one current procedure's steps: one mark per success, next steps, heard, hand-off hold ------
+
+CHAIN = {
+    "procedures": [
+        {
+            "situation": "Line Suspension",
+            "requires": [],
+            "ask_first": [],
+            "escalate": [],
+            "steps": [
+                {
+                    "name": "look up the line",
+                    "quote": "Look up the member's line to see its data usage.",
+                    "agent_tools": ["get_line"],
+                    "words": ["line"],
+                },
+            ],
+        },
+        {
+            "situation": "Slow connection",
+            "requires": ["Line Suspension"],
+            "ask_first": [],
+            "escalate": [
+                {"quote": "If the line test fails, transfer to a human agent.", "words": ["fails"]}
+            ],
+            "steps": [
+                {
+                    "name": "check the usage",
+                    "quote": "Look up the member's line to see its data usage.",
+                    "agent_tools": ["get_line"],
+                    "words": ["usage"],
+                },
+                {
+                    "name": "restart router",
+                    "quote": "Ask the member to restart the router.",
+                    "agent_tools": [],
+                    "words": ["restart", "router"],
+                },
+                {
+                    "name": "line test",
+                    "quote": "Run a line test on the member's line.",
+                    "agent_tools": ["line_test"],
+                    "words": ["test"],
+                },
+            ],
+        },
+    ],
+    "policy_sha256": hashlib.sha256(POLICY.encode()).hexdigest(),
+}
+
+
+def chain_plan() -> PolicyPlan:
+    return PolicyPlan.from_map_json(CHAIN, policy=POLICY)
+
+
+def test_one_success_marks_one_step_across_the_chain() -> None:
+    tracker = PlanTracker(
+        chain_plan(), [SituationChosen("Slow connection"), ToolSucceeded("get_line")]
+    )
+    # the required procedure's step first; the same lookup does not also mark the later step
+    assert [s.name for s in tracker.done("Slow connection")] == ["look up the line"]
+    assert [s.name for s in tracker.next_steps()] == ["check the usage", "restart router"]
+    tracker.apply(ToolSucceeded("get_line"))
+    assert [s.name for s in tracker.next_steps(count=1)] == ["restart router"]
+
+
+def test_the_note_names_the_next_step() -> None:
+    tracker = PlanTracker(chain_plan(), [SituationChosen("Slow connection")])
+    assert "Next step: look up the line (tool: get_line)" in tracker.render()
+
+
+def test_a_persons_step_counts_when_the_conversation_names_it() -> None:
+    tracker = PlanTracker(chain_plan(), [SituationChosen("Slow connection")])
+    assert tracker.heard("Customer: it is still slow.") == []
+    found = tracker.heard(
+        "Agent: please restart your router. Customer: I restarted the router, no change."
+    )
+    assert found == [PersonStepDone("Slow connection", "restart router")]
+    for event in found:
+        tracker.apply(event)
+    assert "restart router" not in [s.name for s in tracker.remaining("Slow connection")]
+
+
+def test_a_transfer_is_held_while_steps_remain() -> None:
+    tracker = PlanTracker(
+        chain_plan(),
+        [SituationChosen("Slow connection"), ToolSucceeded("get_line"), ToolSucceeded("get_line")],
+    )
+    hold = tracker.handoff_hold()
+    assert hold is not None and hold.startswith("NOT DONE: the procedure for Slow connection")
+    assert "restart router" in hold and "If the line test fails, transfer to a human agent." in hold
+    tracker.apply(PersonStepDone("Slow connection", "restart router"))
+    tracker.apply(ToolSucceeded("line_test"))
+    assert tracker.handoff_hold() is None
+    assert PlanTracker(chain_plan()).handoff_hold() is None  # nothing current: nothing to hold
+
+
+# --- a caller's step counts when the caller confirms it ---------------------------------------
+
+
+def confirming() -> PlanTracker:
+    return PlanTracker(chain_plan(), [SituationChosen("Slow connection")])
+
+
+def test_the_agent_mentioning_a_step_does_not_mark_it() -> None:
+    tracker = confirming()
+    turns = [
+        ("assistant", "Please restart your router and tell me when it is back."),
+        ("assistant", "Restarting the router usually fixes this."),
+    ]
+    assert tracker.confirmed(turns) == []
+
+
+def test_the_caller_confirming_a_step_marks_it() -> None:
+    tracker = confirming()
+    turns = [
+        ("user", "My internet is slow."),
+        ("assistant", "Please restart your router."),
+        ("user", "Okay, the router restarted and the lights are green."),
+    ]
+    assert tracker.confirmed(turns) == [PersonStepDone("Slow connection", "restart router")]
+
+
+def test_a_caller_turn_that_only_asks_about_a_step_does_not_mark_it() -> None:
+    tracker = confirming()
+    turns = [("assistant", "Please restart your router."), ("user", "How do I restart the router?")]
+    assert tracker.confirmed(turns) == []
+    # nor does the caller naming it before anyone asked for it
+    assert confirming().confirmed([("user", "I restarted the router yesterday.")]) == []
+
+
+def test_record_step_takes_a_close_name() -> None:
+    tracker = confirming()
+    assert tracker.person_done("Restarted the router") == PersonStepDone(
+        "Slow connection", "restart router"
+    )
+    assert confirming().person_done("check the bills") is None
+
+
+def test_the_front_note_lists_the_callers_steps_with_the_rule() -> None:
+    note = confirming().render(person_tool="record_step")
+    assert "Steps the caller does themselves: restart router." in note
+    assert (
+        "When the caller tells you they did one of these, call record_step with its name before you reply."
+        in note
+    )
