@@ -13,7 +13,7 @@
 # limitations under the License.
 
 """The VLM Run gateway's realtime WebSocket API (``/v1/ws``): opening a session and reading its
-errors and replies. Shared by ``vlmrun.LLM`` and the realtime model.
+errors and replies, for ``vlmrun.LLM``.
 
 https://docs.vlm.run/gateway/api-reference/ws-realtime
 """
@@ -42,28 +42,17 @@ DEFAULT_MAX_FRAME_BYTES = 2 * 1024 * 1024
 # the gateway holds a queued session for up to 120 s and sends an event only when the place
 # in line changes
 OPEN_TIMEOUT = 150.0
-MAX_RETRY_AFTER = 300.0
 # as in the framework's Responses WebSocket: a peer that stops answering pings is closed
 HEARTBEAT = 30.0
 # the most sockets one open may take: /v1/ws, an edge, and edges that redirect again
 MAX_HOPS = 4
-# the refusal a model that reads frames only gives a session.create with `audio`:
-# "geopavlakos/hamer reads frames only: it takes no input or audio"
-FRAMES_ONLY_REFUSAL = "reads frames only"
 # an `error` at open is followed by the close that says whether to retry
 CLOSE_AFTER_ERROR_TIMEOUT = 5.0
 
 
 class Refused(Exception):
-    def __init__(self, error: Exception, error_type: str | None = None, message: str = "") -> None:
+    def __init__(self, error: Exception) -> None:
         self.error = error
-        self.error_type = error_type
-        self.message = message
-
-    @property
-    def frames_only(self) -> bool:
-        """The model reads frames only, and was sent `audio`."""
-        return self.error_type == "invalid_request_error" and FRAMES_ONLY_REFUSAL in self.message
 
 
 class Retry(Exception):
@@ -108,18 +97,14 @@ def join_prompt(base: str, *extras: str | None) -> str:
     return prompt
 
 
-def session_create(
-    *, model: str, prompt: str, max_tokens: int | None, audio: dict[str, Any] | None
-) -> dict[str, Any]:
+def session_create(*, model: str, prompt: str, max_tokens: int | None) -> dict[str, Any]:
+    # `audio` is left out rather than sent as false: the gateway refuses session.update in an
+    # `audio: false` session
     create: dict[str, Any] = {"type": "session.create", "version": API_VERSION, "model": model}
     if prompt:
         create["prompt"] = prompt
     if max_tokens is not None:
         create["max_tokens"] = max_tokens
-    # with audio off, `audio` is left out rather than sent as false: the gateway refuses
-    # session.update in an `audio: false` session
-    if audio is not None:
-        create["audio"] = audio
     return create
 
 
@@ -133,7 +118,7 @@ def open_error(event: dict[str, Any], code: int | None) -> Exception:
     )
     if code == CLOSE_REFUSED:
         error = APIError(message, body=event, retryable=False)
-        return Refused(error, error_type, str(event.get("message") or ""))
+        return Refused(error)
     retry_after = event.get("retry_after")
     return Retry(
         APIError(message, body=event, retryable=True),
@@ -234,7 +219,7 @@ class Connector:
                 created = await _await_created(ws)
             except (Refused, Retry) as e:
                 await ws.close()
-                if on_edge and not (isinstance(e, Refused) and e.frames_only):
+                if on_edge:
                     if isinstance(e.error, APIError):
                         e.error.retryable = True
                     raise Retry(e.error, e.retry_after if isinstance(e, Retry) else None) from e

@@ -151,8 +151,8 @@ class LLM(llm.LLM):
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
     ) -> LLMStream:
-        # warned, not refused, as the realtime model does: an agent's tools reach every LLM it
-        # is given, a FallbackAdapter's included, and refusing them would end every turn
+        # warned, not refused: an agent's tools reach every LLM it is given, a FallbackAdapter's
+        # included, and refusing them would end every turn
         if tools and not self._tools_warned:
             self._tools_warned = True
             logger.warning("VLM Run realtime models do not take tools; ignoring them")
@@ -195,7 +195,7 @@ class LLM(llm.LLM):
             self._session = None
 
         create = session_create(
-            model=self._opts.model, prompt=prompt, max_tokens=self._opts.max_tokens, audio=None
+            model=self._opts.model, prompt=prompt, max_tokens=self._opts.max_tokens
         )
         try:
             opened = await self._connector.open(create, timeout=timeout)
