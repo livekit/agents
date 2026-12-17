@@ -77,6 +77,11 @@ def model_for(body: Any, status: int = 200) -> tuple[DecisionModel, list[Any]]:
     return DecisionModel(client=_client), requests
 
 
+def test_explicit_v1_model_is_preserved() -> None:
+    model = DecisionModel(client=_client, model="gemini-decision-1")
+    assert model.model == "gemini-decision-1"
+
+
 async def test_batch_is_sent_as_questions_keyed_by_name() -> None:
     model, requests = model_for(response_body())
     context = ChatContext.empty()
@@ -86,7 +91,7 @@ async def test_batch_is_sent_as_questions_keyed_by_name() -> None:
 
     assert requests == [
         {
-            "model": "gemini-decision-1",
+            "model": "gemini-decision-2",
             "input": "user: Please book a table.",
             "questions": {
                 "human": {"type": "noul", "instructions": "The caller wants a human."},
@@ -138,7 +143,7 @@ async def test_every_kind_is_decoded_with_distributions_and_usage() -> None:
     assert (score.value, score.probabilities) == (1.4, {0: 0.1, 1: 0.4, 2: 0.5})
     assert score.levels == ["Calm", "Annoyed", "Angry"]
     assert response.errors == {}
-    assert (response.model, response.provider) == ("gemini-decision-1", "google")
+    assert (response.model, response.provider) == ("gemini-decision-2", "google")
     assert response.request_id == "request-1"
     assert (response.input_tokens, response.output_tokens) == (50, 5)
     assert metrics[0].input_tokens == 50
