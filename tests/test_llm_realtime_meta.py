@@ -2050,9 +2050,20 @@ async def test_unheard_results_note_reaches_muse_until_a_reply_says_it() -> None
         if m["item"].get("role") == "developer"
     ] == ["the user didn't hear: booking ABC123"]
 
-    # once a reply has been heard, the next session doesn't get it
+    # once a reply has been heard, this session is told so (the server deletes nothing), once,
+    # and the next session doesn't get the note
     reply(ws, "resp_1", "Your booking is ABC123.")
     await settle()
+    reply(ws, "resp_2", "Anything else?")
+    await settle()
+    assert [
+        m["item"]["content"][0]["text"]
+        for m in ws.of_type("conversation.item.create")
+        if m["item"].get("role") == "developer"
+    ] == [
+        "the user didn't hear: booking ABC123",
+        proto.UNHEARD_RESULTS_HEARD_INSTRUCTION,
+    ]
     model.update_options(language="fr")
     await settle()
     assert len(server.sockets) == 3

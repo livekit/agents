@@ -1738,8 +1738,12 @@ class RealtimeSession(llm.RealtimeSession):
             return
         gen.done = True
         text = self._heard_text.pop(gen.response_id, gen.text)
-        if status == "completed" and text:
-            self._unheard_note = None  # a reply was heard in full after the note
+        if status == "completed" and text and self._unheard_note is not None:
+            # a reply was heard in full after the note: the next session doesn't get it, and
+            # this one is told it was said, since the server can't delete the note
+            self._unheard_note = None
+            self._send(proto.build_developer_instruction(proto.UNHEARD_RESULTS_HEARD_INSTRUCTION))
+            self._last_item_role = "developer"
         if text and self._chat_ctx.get_by_id(gen.response_id) is None:
             # placed by when the reply started, as user turns are by when they started: a turn
             # that interrupted it, transcribed later, goes after it

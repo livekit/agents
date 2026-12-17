@@ -407,6 +407,11 @@ def clamp_item_text(text: str) -> str:
 # Before a bare response.create, a developer instruction: the server needs new context since
 # the last assistant turn to reply, and a reply into an empty conversation is a greeting.
 CONTINUE_INSTRUCTION = "Respond now, continuing the conversation naturally."
+# developer instructions persist and the server deletes nothing, so this one supersedes an
+# unheard-results note once a reply has told the user
+UNHEARD_RESULTS_HEARD_INSTRUCTION = (
+    "The user has now heard the results they missed earlier. Don't repeat them unless asked."
+)
 START_INSTRUCTION = (
     "This is the start of a new conversation, and nothing has been said yet. "
     "Greet the user briefly. Don't refer to anything earlier."
