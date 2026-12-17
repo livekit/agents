@@ -2775,6 +2775,8 @@ class RealtimeSession(llm.RealtimeSession):
     ) -> None:
         """`drained` means every avatar frame received before this content was dispatched."""
         current_gen = self._current_generation
+        if current_gen and server_content.turn_complete:
+            current_gen._tail_open = False
         if (
             self._avatar_decoder
             and (not current_gen or current_gen._done)
@@ -2889,7 +2891,6 @@ class RealtimeSession(llm.RealtimeSession):
             self._handle_input_speech_started()
 
         if server_content.turn_complete:
-            current_gen._tail_open = False
             self._mark_current_generation_done(drained=drained)
 
         self._end_avatar_turn(server_content, drained=drained)

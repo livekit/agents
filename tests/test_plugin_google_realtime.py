@@ -5237,6 +5237,25 @@ async def test_a_tool_called_without_a_sentence_ends_once_the_stream_is_quiet(
         assert gen.audio_ch.closed and gen._done
 
 
+async def test_an_avatar_reply_after_a_tool_turn_opens_on_its_transcript(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An avatar reply's transcript can arrive before its speech decodes, once the tool call's
+    turn has ended."""
+    async with _avatar_session(monkeypatch) as session:
+        session._start_new_generation()
+        session._handle_tool_calls(_lookup_call())
+        session._handle_server_content(types.LiveServerContent(generation_complete=True))
+        session._handle_server_content(types.LiveServerContent(turn_complete=True))
+
+        caption = types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                output_transcription=types.Transcription(text="I found")
+            )
+        )
+        assert session._is_new_generation(caption)
+
+
 async def test_a_non_blocking_tool_call_keeps_its_audio_for_a_late_sentence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
