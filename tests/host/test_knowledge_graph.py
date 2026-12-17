@@ -354,6 +354,7 @@ class FakeSocket:
         self.closed = False
         self.fail_send = False
         self.lose_answers = False
+        self.refuse: list[str] = []  # error codes to answer requests with, in order
 
     def _send(self, **fields: Any) -> None:
         self.out.append(AgentDB.Wire.ServerMessage(**fields).SerializeToString())
@@ -368,6 +369,8 @@ class FakeSocket:
         rid = message.request_id
         if kind == "hello":
             self._send(request_id=rid, hello_ok=wire.HelloOk(tip=1))
+        elif kind in ("exec", "query") and self.refuse:
+            self._send(request_id=rid, error=wire.Error(code=self.refuse.pop(0), message="refused"))
         elif kind in ("exec", "query"):
             statement = getattr(message, kind)
             params = [getattr(p, p.WhichOneof("value")) for p in statement.params]
@@ -614,3 +617,57 @@ async def test_from_takes_a_bare_map_with_its_policy(
         "restart router",
         "line test",
     ]
+
+
+async def test_a_request_the_server_did_not_apply_is_sent_again() -> None:
+    db_file = sqlite3.connect(":memory:")
+    sockets: list[FakeSocket] = []
+    refusals = [["wrong_shard_server"], ["retry"], []]
+
+    async def connect(url: str, headers: dict[str, str]) -> FakeSocket:
+        sockets.append(FakeSocket(db_file))
+        sockets[-1].refuse = refusals[len(sockets) - 1]
+        return sockets[-1]
+
+    async with ProjectDatabase("DB_abc", connect=connect, retry_delays=(0, 0), **CREDENTIALS) as db:
+        # moved: the socket retires and the same request goes out on a new one, with a fresh hello
+        await db.execute("CREATE TABLE t (a INTEGER)")
+        assert len(sockets) == 2
+        # pressure: the same socket, after a backoff
+        await db.execute("INSERT INTO t VALUES (1)")
+        assert len(sockets) == 2
+        assert await db.fetch("SELECT a FROM t") == [[1]]
+
+    assert db_file.execute("SELECT count(*) FROM t").fetchone() == (1,)
+    assert all(s.sent[0].hello.token for s in sockets)
+
+
+async def test_retries_are_bounded_and_other_errors_raise() -> None:
+    db_file = sqlite3.connect(":memory:")
+    sockets: list[FakeSocket] = []
+
+    async def connect(url: str, headers: dict[str, str]) -> FakeSocket:
+        sockets.append(FakeSocket(db_file))
+        sockets[-1].refuse = ["wrong_shard_server"] * 5
+        return sockets[-1]
+
+    db = ProjectDatabase("DB_abc", connect=connect, retry_delays=(0, 0), **CREDENTIALS)
+    with pytest.raises(ProjectDatabaseError, match="wrong_shard_server"):
+        await db.execute("CREATE TABLE t (a INTEGER)")
+    assert len(sockets) == 3  # three attempts, each on a new socket
+
+
+async def test_an_error_that_may_have_applied_is_not_sent_again() -> None:
+    db_file = sqlite3.connect(":memory:")
+    sockets: list[FakeSocket] = []
+
+    async def connect(url: str, headers: dict[str, str]) -> FakeSocket:
+        sockets.append(FakeSocket(db_file))
+        sockets[-1].refuse = ["commit_unknown_result", "commit_unknown_result"]
+        return sockets[-1]
+
+    db = ProjectDatabase("DB_abc", connect=connect, retry_delays=(0, 0), **CREDENTIALS)
+    with pytest.raises(ProjectDatabaseError, match="commit_unknown_result"):
+        await db.execute("INSERT INTO t VALUES (1)")
+    assert len(sockets) == 1 and sockets[0].refuse == ["commit_unknown_result"]
+    await db.aclose()

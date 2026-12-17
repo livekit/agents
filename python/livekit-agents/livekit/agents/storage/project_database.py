@@ -33,6 +33,10 @@ __all__ = [
 _STAGING_URL = "https://beta-api.staging.livekit.cloud"
 _PRODUCTION_URL = "https://beta-api.livekit.cloud"
 _TOKEN_TTL_S = 600
+# answers that say the request applied nothing: redial (the database moved or was evicted), or
+# send it again after a backoff (pressure, an owner not serving now, an expired snapshot)
+_REDIAL = frozenset({"wrong_shard_server", "idle_evicted"})
+_BACKOFF = frozenset({"retry", "unavailable", "snapshot_expired"})
 _TIMEOUT_S = 20.0
 
 
@@ -195,6 +199,7 @@ class ProjectDatabase:
         api_secret: str | None = None,
         connect: Connect | None = None,
         timeout: float = _TIMEOUT_S,
+        retry_delays: Sequence[float] = (0.1, 0.5),
     ) -> None:
         if not database_id.startswith("DB_"):
             raise ProjectDatabaseError(f"{database_id!r} is not a project database id (DB_...)")
@@ -202,6 +207,7 @@ class ProjectDatabase:
         self._credentials = (url, api_key, api_secret)
         self._connect = connect or _aiohttp_connect
         self._timeout = timeout
+        self._retry_delays = tuple(retry_delays)
         self._socket: WireSocket | None = None
         self._next_id = 0
         self._lock = asyncio.Lock()
@@ -219,42 +225,81 @@ class ProjectDatabase:
 
     async def execute(self, sql: str, params: Sequence[SqlValue] | None = None) -> int:
         """Run a statement that returns no rows; returns the rows it changed."""
-        from livekit.protocol.agentdb import AgentDB
+        changed = 0
 
-        wire = AgentDB.Wire
-        async with self._lock:
-            request_id = self._request_id()
-            message = wire.ClientMessage(request_id=request_id, exec=_statement(sql, params))
-            socket = await self._sent(message.SerializeToString())
-            while True:
-                answer = await self._answer(socket, request_id)
-                kind = answer.WhichOneof("message")
-                if kind == "exec_result":
-                    return int(answer.exec_result.rows_affected)
-                if kind == "done":
-                    return 0
+        async def attempt() -> None:
+            nonlocal changed
+            changed = 0
+            for answer in await self._request("exec", sql, params):
+                if answer.WhichOneof("message") == "exec_result":
+                    changed = int(answer.exec_result.rows_affected)
+
+        await self._with_retries(attempt)
+        return changed
 
     async def fetch(self, sql: str, params: Sequence[SqlValue] | None = None) -> list[DbRow]:
         """Run a query; returns its rows."""
+        rows: list[DbRow] = []
+
+        async def attempt() -> None:
+            nonlocal rows
+            rows = []
+            for answer in await self._request("query", sql, params):
+                if answer.WhichOneof("message") == "column_batch":
+                    rows += _rows(answer.column_batch)
+
+        await self._with_retries(attempt)
+        return rows
+
+    async def _with_retries(self, attempt: Callable[[], Awaitable[None]]) -> None:
+        """Run a request, sending it again when the server says it applied nothing: at once on a
+        new socket for ``wrong_shard_server`` or ``idle_evicted`` (the database moved or was
+        evicted; the old socket retires), after a backoff for ``retry``, ``unavailable`` or
+        ``snapshot_expired``; at most ``len(retry_delays) + 1`` attempts. Other errors raise."""
+        async with self._lock:
+            for tried in range(len(self._retry_delays) + 1):
+                try:
+                    await attempt()
+                    return
+                except ProjectDatabaseError as e:
+                    if tried == len(self._retry_delays):
+                        raise
+                    if e.code in _REDIAL:
+                        await self._drop()
+                        if tried == 0:
+                            continue  # the first redial goes at once
+                    elif e.code not in _BACKOFF:
+                        raise
+                    logger.debug(
+                        "project database request sent again",
+                        extra={"code": e.code, "attempt": tried + 2},
+                    )
+                    await asyncio.sleep(self._retry_delays[tried])
+
+    async def _request(self, kind: str, sql: str, params: Sequence[SqlValue] | None) -> list[Any]:
+        """One request's answers, up to its ``exec_result`` or ``done``; a query's row batches are
+        credited as they arrive."""
         from livekit.protocol.agentdb import AgentDB
 
         wire = AgentDB.Wire
-        rows: list[DbRow] = []
-        async with self._lock:
-            request_id = self._request_id()
-            message = wire.ClientMessage(request_id=request_id, query=_statement(sql, params))
-            socket = await self._sent(message.SerializeToString())
-            while True:
-                answer = await self._answer(socket, request_id)
-                kind = answer.WhichOneof("message")
-                if kind == "column_batch":
-                    rows += _rows(answer.column_batch)
-                    credit = wire.ClientMessage(
-                        request_id=request_id, credit=wire.Credit(batches=1)
-                    )
-                    await socket.send(credit.SerializeToString())
-                elif kind == "done":
-                    return rows
+        request_id = self._request_id()
+        statement = _statement(sql, params)
+        message = (
+            wire.ClientMessage(request_id=request_id, exec=statement)
+            if kind == "exec"
+            else wire.ClientMessage(request_id=request_id, query=statement)
+        )
+        socket = await self._sent(message.SerializeToString())
+        answers = []
+        while True:
+            answer = await self._answer(socket, request_id)
+            answers.append(answer)
+            got = answer.WhichOneof("message")
+            if got == "column_batch":
+                credit = wire.ClientMessage(request_id=request_id, credit=wire.Credit(batches=1))
+                await socket.send(credit.SerializeToString())
+            elif got in ("exec_result", "done"):
+                return answers
 
     async def _sent(self, data: bytes) -> WireSocket:
         """Send a request's first frame; returns the socket its answers come on.
