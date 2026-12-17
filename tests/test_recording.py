@@ -19,7 +19,7 @@ from google.rpc import error_details_pb2, status_pb2
 
 from livekit.agents import Agent, AgentSession
 from livekit.agents.llm import ChatContext, ChatMessage, FunctionCall, FunctionCallOutput
-from livekit.agents.metrics import LLMModelUsage
+from livekit.agents.metrics import LLMModelUsage, STTMetrics
 from livekit.agents.observability import Tagger
 from livekit.agents.telemetry.traces import _upload_session_report
 from livekit.agents.voice.agent_session import (
@@ -27,7 +27,12 @@ from livekit.agents.voice.agent_session import (
     _RECORDING_ALL_ON,
     RecordingOptions,
 )
-from livekit.agents.voice.events import CloseEvent, CloseReason
+from livekit.agents.voice.events import (
+    CloseEvent,
+    CloseReason,
+    MetricsCollectedEvent,
+    SessionUsageUpdatedEvent,
+)
 from livekit.agents.voice.report import SessionReport
 from livekit.protocol import metrics as proto_metrics
 
@@ -401,8 +406,8 @@ async def test_init_recording_called_with_options() -> None:
         await session.start(SimpleAgent(), record=custom)
 
     # _resolve_recording_options merges with defaults, so the result should match
-    mock_ctx.init_recording.assert_called_once()
-    assert mock_ctx.init_recording.call_args[0][0] == {
+    mock_ctx._init_recording.assert_called_once()
+    assert mock_ctx._init_recording.call_args[0][0] == {
         "audio": True,
         "traces": True,
         "logs": False,
@@ -439,8 +444,8 @@ async def test_init_recording_called_even_when_all_false() -> None:
     with _patch_job_ctx(mock_ctx):
         await session.start(SimpleAgent(), record=False)
 
-    mock_ctx.init_recording.assert_called_once()
-    assert mock_ctx.init_recording.call_args[0][0] == _RECORDING_ALL_OFF
+    mock_ctx._init_recording.assert_called_once()
+    assert mock_ctx._init_recording.call_args[0][0] == _RECORDING_ALL_OFF
     await _cleanup(session)
 
 
@@ -452,8 +457,8 @@ async def test_init_recording_defers_to_job_enable_recording() -> None:
     with _patch_job_ctx(mock_ctx, patch_recorder=True):
         await session.start(SimpleAgent())
 
-    mock_ctx.init_recording.assert_called_once()
-    assert mock_ctx.init_recording.call_args[0][0] == _RECORDING_ALL_ON
+    mock_ctx._init_recording.assert_called_once()
+    assert mock_ctx._init_recording.call_args[0][0] == _RECORDING_ALL_ON
     await _cleanup(session)
 
 
@@ -465,7 +470,7 @@ async def test_init_recording_called_when_job_recording_disabled() -> None:
     with _patch_job_ctx(mock_ctx):
         await session.start(SimpleAgent())
 
-    mock_ctx.init_recording.assert_called_once()
+    mock_ctx._init_recording.assert_called_once()
     assert session.options.recording_options == _RECORDING_ALL_OFF
     await _cleanup(session)
 
@@ -505,6 +510,74 @@ async def test_upload_transcript_only() -> None:
     assert "header" in part_names
     assert "chat_history" in part_names
     assert "audio" not in part_names
+
+
+@pytest.fixture
+def job_token_source(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """The observability token of the job, as telemetry reads it in token mode."""
+    tokens: dict[str, str] = {"token": "job-token"}
+    monkeypatch.setattr(
+        f"{_TRACES_MOD}._job_token_sources", {"AJ_job": lambda: tokens.get("token")}
+    )
+    return tokens
+
+
+@pytest.mark.usefixtures("job_token_source")
+@pytest.mark.parametrize("token_mode", [True, False], ids=["token_mode", "key_mode"])
+async def test_upload_authorization(token_mode: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Token mode sends the job's token; with a key and secret the upload signs one."""
+    monkeypatch.setenv("LIVEKIT_TOKEN", "worker-token")
+    monkeypatch.setenv("LIVEKIT_API_KEY", "" if token_mode else "devkey")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "" if token_mode else "secret")
+    report = _make_mock_report({"audio": False, "traces": False, "logs": False, "transcript": True})
+    mock_http = _make_mock_http()
+
+    with _patch_upload_deps():
+        if token_mode:
+            # nothing is signed: an AccessToken without a key and secret may raise
+            with patch(f"{_TRACES_MOD}.api.AccessToken", side_effect=ValueError):
+                await _call_upload(report, http_session=mock_http)
+        else:
+            await _call_upload(report, http_session=mock_http)
+
+    authorization = mock_http.post.call_args.kwargs["headers"]["Authorization"]
+    assert authorization == ("Bearer job-token" if token_mode else "Bearer test-jwt")
+
+
+@pytest.mark.usefixtures("job_token_source")
+@pytest.mark.parametrize("token_mode", [True, False], ids=["token_mode", "key_mode"])
+def test_telemetry_auth_header(token_mode: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from livekit.agents.telemetry.traces import _AuthHeaderProvider
+
+    monkeypatch.setenv("LIVEKIT_TOKEN", "worker-token")
+    monkeypatch.setenv("LIVEKIT_API_KEY", "" if token_mode else "devkey")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "" if token_mode else "secret")
+    with patch(f"{_TRACES_MOD}.api.AccessToken") as mock_at:
+        _stub_access_token(mock_at)
+        headers = _AuthHeaderProvider()()
+
+    assert headers == {"Authorization": "Bearer job-token" if token_mode else "Bearer test-jwt"}
+
+
+def test_telemetry_auth_header_follows_the_job_token(
+    job_token_source: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A token the job renewed after the provider was created is sent on the next export,
+    and the worker token never is."""
+    from livekit.agents.telemetry.traces import _AuthHeaderProvider
+
+    monkeypatch.setenv("LIVEKIT_TOKEN", "worker-token")
+    monkeypatch.delenv("LIVEKIT_API_KEY", raising=False)
+    monkeypatch.delenv("LIVEKIT_API_SECRET", raising=False)
+    provider = _AuthHeaderProvider()
+    assert provider() == {"Authorization": "Bearer job-token"}
+
+    job_token_source["token"] = "renewed-job-token"
+    assert provider() == {"Authorization": "Bearer renewed-job-token"}
+
+    job_token_source.clear()
+    with pytest.raises(RuntimeError, match="no observability token"):
+        provider()
 
 
 async def test_upload_uses_extended_timeout() -> None:
@@ -739,6 +812,50 @@ def test_make_session_report_duration_without_audio_recording() -> None:
     assert report.audio_recording_started_at is None
     assert report.duration is not None
     assert report.duration > 0
+
+
+@pytest.mark.parametrize("record", [False, {"audio": False, "transcript": True}])
+async def test_make_session_report_excludes_live_metrics_and_usage(
+    record: bool | RecordingOptions,
+) -> None:
+    from livekit.agents.job import JobContext
+
+    session = _create_simple_session()
+    metrics_events: list[MetricsCollectedEvent] = []
+    usage_events: list[SessionUsageUpdatedEvent] = []
+    session.on("metrics_collected", metrics_events.append)
+    session.on("session_usage_updated", usage_events.append)
+    await session.start(SimpleAgent(), record=record)
+    try:
+        stt = session.stt
+        assert stt is not None
+        for i in range(3):
+            stt.emit(
+                "metrics_collected",
+                STTMetrics(
+                    label="stt",
+                    request_id=str(i),
+                    timestamp=time.time(),
+                    duration=0.0,
+                    audio_duration=1.0,
+                    streamed=True,
+                ),
+            )
+    finally:
+        await _cleanup(session)
+
+    ctx = object.__new__(JobContext)
+    ctx._info = SimpleNamespace(job=_make_mock_job_ctx().job)
+    ctx._tagger = Tagger()
+    report = ctx.make_session_report(session)
+
+    assert len(metrics_events) == len(usage_events) == 3
+    assert report.events[-1].type == "close"
+    assert {event.type for event in report.events}.isdisjoint(
+        {"metrics_collected", "session_usage_updated"}
+    )
+    assert report.model_usage == usage_events[-1].usage.model_usage
+    assert report.to_dict()["usage"][0]["audio_duration"] == 3.0
 
 
 async def test_upload_audio_only_no_file() -> None:
@@ -1861,6 +1978,71 @@ async def test_invalid_recorder_bit_rate_rejected(audio: bool) -> None:
     assert mock_ctx._primary_agent_session is None
     assert session._room_io is None
     assert not session._started
+
+
+def test_telemetry_token_comes_from_a_job_that_still_has_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Jobs that run in threads share the pipeline: when the job that started last ends and
+    its token expires, the exports use the token of a job that still renews its own."""
+    from livekit.agents.telemetry import traces
+
+    monkeypatch.setattr(traces, "_job_token_sources", {})
+    monkeypatch.setattr(traces, "_ended_token_jobs", set())
+    tokens: dict[str, str | None] = {"AJ_a": "token-a", "AJ_b": "token-b"}
+    traces._set_job_token_source("AJ_a", lambda: tokens["AJ_a"])
+    traces._set_job_token_source("AJ_b", lambda: tokens["AJ_b"])
+
+    assert traces._job_observability_token() == "token-b"
+    assert traces._job_observability_token("AJ_a") == "token-a"  # a job's own upload
+
+    traces._end_job_token_source("AJ_b")
+    tokens["AJ_b"] = None  # the job ended and its last token expired
+    assert traces._job_observability_token() == "token-a"
+    assert traces._job_observability_token("AJ_b") == "token-a"
+
+    traces._set_job_token_source("AJ_c", lambda: "token-c")
+    assert list(traces._job_token_sources) == ["AJ_a", "AJ_c"]
+
+
+def test_telemetry_token_source_of_a_running_job_is_kept_while_it_has_no_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A job that still runs can be without a token for a moment, while it waits to ask
+    again: another job that starts then must not drop its source."""
+    from livekit.agents.telemetry import traces
+
+    monkeypatch.setattr(traces, "_job_token_sources", {})
+    monkeypatch.setattr(traces, "_ended_token_jobs", set())
+    tokens: dict[str, str | None] = {"AJ_a": None, "AJ_b": "token-b"}
+    traces._set_job_token_source("AJ_a", lambda: tokens["AJ_a"])
+    traces._set_job_token_source("AJ_b", lambda: tokens["AJ_b"])
+    assert list(traces._job_token_sources) == ["AJ_a", "AJ_b"]
+
+    tokens["AJ_a"] = "token-a"  # the retry got it
+    traces._end_job_token_source("AJ_b")
+    tokens["AJ_b"] = None
+    assert traces._job_observability_token() == "token-a"
+
+
+def test_telemetry_token_source_is_set_while_another_job_sets_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Jobs in threads register at the same time: a source added during another job's
+    registration must not make that one fail."""
+    from livekit.agents.telemetry import traces
+
+    monkeypatch.setattr(traces, "_job_token_sources", {})
+    monkeypatch.setattr(traces, "_ended_token_jobs", set())
+
+    def _source_a() -> str:
+        traces._job_token_sources.setdefault("AJ_c", lambda: "token-c")  # the other thread
+        return "token-a"
+
+    traces._set_job_token_source("AJ_a", _source_a)
+    traces._end_job_token_source("AJ_a")  # its source is read when the next job starts
+    traces._set_job_token_source("AJ_b", lambda: "token-b")
+    assert list(traces._job_token_sources) == ["AJ_a", "AJ_c", "AJ_b"]
 
 
 def test_setup_cloud_tracer_skips_the_log_handler_after_the_hand_off(

@@ -38,6 +38,7 @@ from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
     APIConnectionError,
     APIConnectOptions,
+    APIError,
     APIStatusError,
     APITimeoutError,
     LanguageCode,
@@ -45,10 +46,13 @@ from livekit.agents import (
     stt,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer
+from livekit.agents.utils.aio.websocket import WebSocketCloseError
 from livekit.agents.utils.misc import is_given
 
+from ._utils import KEYTERMS_MODELS, merge_keyterms, validate_keyterms
 from .log import logger
 
 USER_AGENT = f"Livekit/{livekit_version} Python/{platform.python_version()}"
@@ -77,7 +81,7 @@ _SUNSET_STT_MODELS = frozenset({"saarika:v2.5", "saaras:v2.5"})
 def _warn_if_sunset_stt_model(model: str) -> None:
     if model in _SUNSET_STT_MODELS:
         logger.warning(
-            f"Sarvam STT model '{model}' is sunset. Please migrate to 'saaras:v3' or 'saaras:v4'."
+            "Sarvam STT model has been retired; use saaras:v3 or saaras:v4", extra={"model": model}
         )
 
 
@@ -277,6 +281,7 @@ class SarvamSTTOptions:
         base_url: API endpoint URL (auto-determined from model if not provided)
         streaming_url: WebSocket streaming URL (auto-determined from model if not provided)
         prompt: Optional prompt for STT translate (saaras models only)
+        keyterms: Terms to bias recognition toward (saaras:v4 only)
         with_timestamps: Whether REST recognition requests timestamps
     """
 
@@ -287,6 +292,7 @@ class SarvamSTTOptions:
     base_url: str | None = None
     streaming_url: str | None = None
     prompt: str | None = None  # Optional prompt for STT translate (saaras models only)
+    keyterms: list[str] | None = None
     with_timestamps: bool = False
     high_vad_sensitivity: bool | None = None
     sample_rate: int = 16000
@@ -316,6 +322,7 @@ class SarvamSTTOptions:
             self.language = model_config.default_language
         _validate_language_for_model(self.model, self.language)
         self.mode = _validate_mode_for_model(self.model, self.mode)
+        self.keyterms = validate_keyterms(self.keyterms, self.model)
         if self.sample_rate <= 0:
             raise ValueError("sample_rate must be greater than zero")
 
@@ -353,9 +360,8 @@ def _extract_confidence(
         return float(value)
     if value is not None:
         instance_logger.debug(
-            "Unexpected language_probability type: %s (value=%r); falling back to confidence=1.0",
-            type(value).__name__,
-            value,
+            "ignored an invalid language probability; using full confidence",
+            extra={"actual_type": type(value).__name__, "lk.pii.actual_value": value},
         )
     return 1.0
 
@@ -377,7 +383,7 @@ def _calculate_audio_duration(
             # Single AudioFrame
             return buffer.samples_per_channel / buffer.sample_rate
     except Exception as e:
-        logger.warning(f"Could not calculate audio duration: {e}")
+        logger.warning("failed to calculate audio duration", exc_info=e)
     return 0.0
 
 
@@ -399,6 +405,8 @@ def _build_websocket_url(base_url: str, opts: SarvamSTTOptions) -> str:
         params["mode"] = opts.mode
     if opts.input_audio_codec:
         params["input_audio_codec"] = opts.input_audio_codec
+    if opts.keyterms:
+        params["keyterms"] = json.dumps(opts.keyterms)
 
     if _model_supports_vad_params(opts.model):
         if opts.positive_speech_threshold is not None:
@@ -471,6 +479,15 @@ class STT(stt.STT):
         base_url: API endpoint URL
         http_session: Optional aiohttp session to use
         prompt: Optional prompt for STT translate (saaras models only)
+        keyterms: Names, places, brands or technical terms to bias recognition toward
+            (saaras:v4 only). For best performance, use about 10 terms. Put a phrase such
+            as "New Delhi" in one item. Sarvam accepts up to 50 terms of at most 64
+            characters, within about 8 KB URL-encoded (15 full-length Devanagari terms).
+            Terms the agent session adds (``stt_context_options`` and keyterm detection)
+            are appended and reach open streams by reconnecting between utterances. The
+            session only adds terms when ``model`` is saaras:v4, so create the STT with
+            saaras:v4 rather than overriding the model per stream if you want them.
+            Passing keyterms with a model other than saaras:v4 raises ``ValueError``.
         with_timestamps: Request timestamps from the REST endpoint, so
             non-streaming transcripts carry the speech's real start and end times
     """
@@ -485,6 +502,7 @@ class STT(stt.STT):
         base_url: str | None = None,
         http_session: aiohttp.ClientSession | None = None,
         prompt: str | None = None,
+        keyterms: list[str] | None = None,
         with_timestamps: bool = False,
         high_vad_sensitivity: bool | None = None,
         sample_rate: int = 16000,
@@ -507,6 +525,8 @@ class STT(stt.STT):
                 interim_results=True,
                 # chunk timestamps don't seem to work despite the docs saying they do
                 aligned_transcript=False,
+                # framework keyterms (session config + detection) only reach saaras:v4
+                keyterms=model in KEYTERMS_MODELS,
             )
         )
 
@@ -524,6 +544,7 @@ class STT(stt.STT):
             mode=mode,
             base_url=base_url,
             prompt=prompt,
+            keyterms=keyterms,
             with_timestamps=with_timestamps,
             high_vad_sensitivity=high_vad_sensitivity,
             sample_rate=sample_rate,
@@ -546,6 +567,9 @@ class STT(stt.STT):
         # otherwise take its still-open per-stream aiohttp.ClientSession with it.
         # Streams discard themselves in SpeechStream.aclose() once closed.
         self._streams: set[SpeechStream] = set()
+        # keyterms set by the framework (session config + auto-detection), kept apart from
+        # the user's own so an update from either side never drops the other
+        self._session_keyterms: list[str] = []
         _warn_if_sunset_stt_model(model)
 
     @property
@@ -555,6 +579,29 @@ class STT(stt.STT):
     @property
     def provider(self) -> str:
         return "Sarvam"
+
+    def _update_session_keyterms(self, keyterms: list[str]) -> None:
+        if not self.capabilities.keyterms:
+            super()._update_session_keyterms(keyterms)
+            return
+        # Sarvam takes keyterms only when a connection opens, so open streams reconnect
+        # with the merged set between utterances, as the Deepgram plugin does.
+        if keyterms == self._session_keyterms:
+            return
+        self._session_keyterms = list(keyterms)
+        for stream in self._streams:
+            stream._apply_session_keyterms(self._session_keyterms)
+
+    def _keyterms_for_model(self, keyterms: list[str] | None, model: str) -> list[str] | None:
+        # The constructor rejects keyterms with another model; a per-call model override
+        # drops them with a warning instead, like SpeechStream.update_options does.
+        if keyterms and model not in KEYTERMS_MODELS:
+            self._logger.warning(
+                "dropping keyterms: they are only supported by saaras:v4",
+                extra={"model": model},
+            )
+            return None
+        return validate_keyterms(keyterms, model)
 
     def _ensure_session(self) -> aiohttp.ClientSession:
         if not self._session:
@@ -657,6 +704,13 @@ class STT(stt.STT):
             form_data.add_field("model", str(opts_model))
         if _model_supports_mode(opts_model):
             form_data.add_field("mode", str(opts_mode))
+        keyterms = merge_keyterms(
+            self._keyterms_for_model(self._opts.keyterms, opts_model),
+            self._session_keyterms,
+            opts_model,
+        )
+        if keyterms:
+            form_data.add_field("keyterms", json.dumps(keyterms))
         if self._opts.with_timestamps:
             form_data.add_field("with_timestamps", "true")
 
@@ -680,7 +734,6 @@ class STT(stt.STT):
             ) as res:
                 if res.status != 200:
                     error_text = await res.text()
-                    self._logger.error(f"Sarvam API error: {res.status} - {error_text}")
                     raise APIStatusError(
                         message=f"Sarvam API Error ({res.status}): {error_text}",
                         status_code=res.status,
@@ -734,16 +787,13 @@ class STT(stt.STT):
                 )
 
         except asyncio.TimeoutError as e:
-            self._logger.error(f"Sarvam API timeout: {e}")
             raise APITimeoutError("Sarvam API request timed out") from e
         except aiohttp.ClientError as e:
-            self._logger.error(f"Sarvam API client error: {e}")
             raise APIConnectionError(f"Sarvam API connection error: {e}") from e
         except (APIStatusError, APIConnectionError, APITimeoutError):
             # Preserve provider-originated status/body/retry metadata.
             raise
         except Exception as e:
-            self._logger.error(f"Error during Sarvam STT processing: {e}")
             raise APIConnectionError(f"Unexpected error in Sarvam STT: {e}") from e
 
     def stream(
@@ -754,6 +804,7 @@ class STT(stt.STT):
         mode: NotGivenOr[SarvamSTTModes | str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
         prompt: NotGivenOr[str] = NOT_GIVEN,
+        keyterms: NotGivenOr[list[str] | None] = NOT_GIVEN,
         high_vad_sensitivity: NotGivenOr[bool] = NOT_GIVEN,
         sample_rate: NotGivenOr[int] = NOT_GIVEN,
         flush_signal: NotGivenOr[bool] = NOT_GIVEN,
@@ -769,7 +820,11 @@ class STT(stt.STT):
         pre_speech_pad_frames: NotGivenOr[int] = NOT_GIVEN,
         num_initial_ignored_frames: NotGivenOr[int] = NOT_GIVEN,
     ) -> SpeechStream:
-        """Create a streaming transcription session."""
+        """Create a streaming transcription session.
+
+        ``keyterms`` replaces the instance's keyterms for this stream. With a model other
+        than saaras:v4 they are dropped with a warning.
+        """
         opts_language, opts_model, opts_mode = self._resolve_opts(
             language=language,
             model=model,
@@ -778,6 +833,9 @@ class STT(stt.STT):
 
         # Handle prompt conversion from NotGiven to None
         final_prompt = prompt if isinstance(prompt, str) else self._opts.prompt
+        user_keyterms = self._keyterms_for_model(
+            keyterms if is_given(keyterms) else self._opts.keyterms, opts_model
+        )
 
         opts_high_vad = (
             high_vad_sensitivity
@@ -846,6 +904,7 @@ class STT(stt.STT):
             model=opts_model,
             mode=opts_mode,
             prompt=final_prompt,
+            keyterms=merge_keyterms(user_keyterms, self._session_keyterms, opts_model),
             with_timestamps=self._opts.with_timestamps,
             high_vad_sensitivity=opts_high_vad,
             sample_rate=opts_sample_rate,
@@ -874,6 +933,7 @@ class STT(stt.STT):
             conn_options=single_attempt_conn_options,
             api_key=self._api_key,
             http_session=stream_session,
+            user_keyterms=user_keyterms,
         )
         self._streams.add(stream)
         return stream
@@ -911,6 +971,7 @@ class SpeechStream(stt.SpeechStream):
         http_session: aiohttp.ClientSession,
         client_request_id: str | None = None,
         server_request_id: str | None = None,
+        user_keyterms: list[str] | None = None,
     ) -> None:
         self._opts = opts
         super().__init__(stt=stt, conn_options=conn_options, sample_rate=opts.sample_rate)
@@ -964,9 +1025,17 @@ class SpeechStream(stt.SpeechStream):
             int(self._opts.sample_rate * self._CHUNK_DURATION_MS / 1000),
             1,
         )
+        # set once the final flush is due, so the receiver may end without a failure
+        self._drain_started = asyncio.Event()
         # set while no utterance is open, so end of input knows when it may close
         self._utterance_settled = asyncio.Event()
         self._utterance_settled.set()
+        # its inverse: a drain deadline is a failure only while an utterance is open
+        self._utterance_open = asyncio.Event()
+        # the user's own keyterms, kept apart so session updates can be re-merged
+        self._user_keyterms = user_keyterms
+        # merged keyterms waiting for the open utterance to end before reconnecting
+        self._pending_keyterms: NotGivenOr[list[str] | None] = NOT_GIVEN
 
     def _build_log_context(self) -> dict:
         """Build consistent logging context."""
@@ -1083,6 +1152,8 @@ class SpeechStream(stt.SpeechStream):
         )
         self._eos_emitted_for_utterance = True
         self._pending_eos = False
+        if is_given(self._pending_keyterms):
+            self._reconnect_with_keyterms(self._pending_keyterms)
 
     async def _emit_pending_eos_after_timeout(self) -> None:
         try:
@@ -1096,12 +1167,14 @@ class SpeechStream(stt.SpeechStream):
 
     async def aclose(self) -> None:
         """Close the stream and clean up resources."""
-        self._logger.debug("Starting stream cleanup", extra=self._build_log_context())
+        self._logger.debug("starting stream cleanup", extra=self._build_log_context())
 
         async with self._connection_lock:
             self._connection_state = ConnectionState.DISCONNECTED
 
-        # Cancel running tasks first
+        await super().aclose()
+
+        # Cancel remaining auxiliary tasks
         tasks_to_cancel = []
         if self._audio_task and not self._audio_task.done():
             tasks_to_cancel.append(self._audio_task)
@@ -1116,8 +1189,7 @@ class SpeechStream(stt.SpeechStream):
                 await utils.aio.cancel_and_wait(*tasks_to_cancel)
             except Exception as e:
                 self._logger.warning(
-                    f"Error cancelling tasks: {e}",
-                    extra=self._build_log_context(),
+                    "failed to cancel tasks", extra=self._build_log_context(), exc_info=e
                 )
 
         # Close WebSocket
@@ -1126,15 +1198,11 @@ class SpeechStream(stt.SpeechStream):
                 await self._ws.close()
                 self._logger.debug("WebSocket closed", extra=self._build_log_context())
         except Exception as e:
-            self._logger.warning(f"Error closing WebSocket: {e}", extra=self._build_log_context())
+            self._logger.warning(
+                "failed to close WebSocket", extra=self._build_log_context(), exc_info=e
+            )
         finally:
             self._ws = None
-
-        # Call parent cleanup
-        try:
-            await super().aclose()
-        except Exception as e:
-            self._logger.warning(f"Error in parent cleanup: {e}", extra=self._build_log_context())
 
         # Close session last
         try:
@@ -1142,7 +1210,9 @@ class SpeechStream(stt.SpeechStream):
                 await self._session.close()
                 self._logger.debug("HTTP session closed", extra=self._build_log_context())
         except Exception as e:
-            self._logger.warning(f"Error closing session: {e}", extra=self._build_log_context())
+            self._logger.warning(
+                "failed to close session", extra=self._build_log_context(), exc_info=e
+            )
         finally:
             self._client_request_id = None
             self._server_request_id = None
@@ -1169,6 +1239,17 @@ class SpeechStream(stt.SpeechStream):
         self._opts.language = LanguageCode(language)
         self._opts.model = model
         self._opts.base_url, self._opts.streaming_url = _get_urls_for_model(model)
+        if self._user_keyterms and model not in KEYTERMS_MODELS:
+            # Sarvam rejects the connection outright when keyterms meet another model
+            self._logger.warning(
+                "dropping keyterms while on a model other than saaras:v4",
+                extra={**self._build_log_context(), "model": model},
+            )
+        # re-merge on every switch, so going back to v4 restores the current terms
+        stt = self._stt
+        session_keyterms = stt._session_keyterms if isinstance(stt, STT) else []
+        self._opts.keyterms = self._merge_keyterms(session_keyterms)
+        self._pending_keyterms = NOT_GIVEN
         if prompt is not None:
             self._opts.prompt = prompt
 
@@ -1177,8 +1258,48 @@ class SpeechStream(stt.SpeechStream):
         _validate_language_for_model(model, self._opts.language)
 
         self._logger.info(
-            "Options updated, triggering reconnection",
+            "options updated, triggering reconnection",
             extra={**self._build_log_context(), "lk.pii.prompt": prompt},
+        )
+        self._reconnect_event.set()
+
+    def _apply_session_keyterms(self, session_keyterms: list[str]) -> None:
+        """Reconnect with new session keyterms, waiting for the open utterance to end."""
+        merged = self._merge_keyterms(session_keyterms)
+        if merged == self._opts.keyterms:
+            self._pending_keyterms = NOT_GIVEN
+            return
+        if self._input_ch.closed:
+            # input has ended; a reconnect now would only cut the stream's tail short.
+            # (Not the audio task: a reconnect's settle step cancels that one too.)
+            return
+        if self._speaking or self._pending_eos:
+            # reconnecting mid-utterance would cut it off, so wait for its end
+            self._pending_keyterms = merged
+            return
+        self._reconnect_with_keyterms(merged)
+
+    def _merge_keyterms(self, session_keyterms: list[str]) -> list[str] | None:
+        """Merge the session keyterms into this stream's own keyterms for its current model.
+
+        The stream's own keyterms survive model switches but are sent only to saaras:v4;
+        on any other model both sets are dropped, since Sarvam rejects keyterms there.
+
+        Args:
+            session_keyterms: Keyterms set by the agent session.
+
+        Returns:
+            The keyterms to send on the next connection, or ``None`` for none.
+        """
+        user_keyterms = self._user_keyterms if self._opts.model in KEYTERMS_MODELS else None
+        return merge_keyterms(user_keyterms, session_keyterms, self._opts.model)
+
+    def _reconnect_with_keyterms(self, keyterms: list[str] | None) -> None:
+        self._pending_keyterms = NOT_GIVEN
+        self._opts.keyterms = keyterms
+        self._logger.info(
+            "keyterms updated, reconnecting between utterances",
+            extra={**self._build_log_context(), "keyterm_count": len(keyterms or [])},
         )
         self._reconnect_event.set()
 
@@ -1188,15 +1309,10 @@ class SpeechStream(stt.SpeechStream):
             config_message = {"prompt": self._opts.prompt, "type": "config"}
             await ws.send_str(json.dumps(config_message))
             self._logger.debug(
-                "Sent initial config for saaras model",
+                "sent initial config for saaras model",
                 extra={**self._build_log_context(), "lk.pii.prompt": self._opts.prompt},
             )
         except Exception as e:
-            self._logger.error(
-                f"Failed to send initial configuration: {e}",
-                extra=self._build_log_context(),
-                exc_info=True,
-            )
             raise APIConnectionError(f"Failed to send initial config: {e}") from e
 
     async def _run(self) -> None:
@@ -1205,8 +1321,8 @@ class SpeechStream(stt.SpeechStream):
         self._client_request_id = request_id
         self._server_request_id = None
         try:
-            # update_options() ends a connection to reopen it with the new options;
-            # the input channel carries on into the next connection
+            # update_options() and keyterm updates end a connection to reopen it with the
+            # new options; the input channel carries on into the next connection
             while await self._run_connection():
                 # Sarvam times each connection from zero, so re-anchor on its first audio
                 self._input_ch.restart_provider_clock()
@@ -1215,7 +1331,6 @@ class SpeechStream(stt.SpeechStream):
         except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as e:
             async with self._connection_lock:
                 self._connection_state = ConnectionState.FAILED
-            self._logger.error(f"Connection failed: {e}", extra=self._build_log_context())
             raise APIConnectionError(f"Failed to connect to STT WebSocket: {e}") from e
         except (APIStatusError, APIConnectionError, APITimeoutError):
             async with self._connection_lock:
@@ -1225,11 +1340,6 @@ class SpeechStream(stt.SpeechStream):
         except Exception as e:
             async with self._connection_lock:
                 self._connection_state = ConnectionState.FAILED
-            self._logger.error(
-                f"Unexpected error in STT WebSocket session: {e}",
-                extra=self._build_log_context(),
-                exc_info=True,
-            )
             raise APIStatusError(f"STT WebSocket session failed: {e}") from e
 
     async def _run_connection(self) -> bool:
@@ -1257,8 +1367,8 @@ class SpeechStream(stt.SpeechStream):
         }
 
         self._logger.info(
-            "Connecting to STT WebSocket",
-            extra={**self._build_log_context(), "url": ws_url, "user-agent": USER_AGENT},
+            "connecting to STT WebSocket",
+            extra={**self._build_log_context(), "lk.pii.url": ws_url, "user-agent": USER_AGENT},
         )
 
         ws = await asyncio.wait_for(
@@ -1283,71 +1393,41 @@ class SpeechStream(stt.SpeechStream):
             await self._send_initial_config(ws)
 
         # Create tasks for audio processing and message handling
-        self._audio_task = asyncio.create_task(self._process_audio(ws))
-        self._message_task = asyncio.create_task(self._process_messages(ws))
+        self._drain_started.clear()
+        reconnect_ready = asyncio.Event()
+        sender = asyncio.create_task(self._send_until_reconnect(ws, reconnect_ready))
+        receiver = asyncio.create_task(self._receive_until_settled(ws))
 
-        # Wait for both tasks to complete or reconnection event
-        tasks = [self._audio_task, self._message_task]
-        reconnect_task = asyncio.create_task(self._reconnect_event.wait())
-
+        tasks = [sender, receiver]
         try:
-            done, pending = await asyncio.wait(
-                tasks + [reconnect_task],
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-
-            # Check if reconnection was requested
-            if reconnect_task in done:
-                self._logger.info(
-                    "Reconnection requested, closing current connection",
-                    extra=self._build_log_context(),
-                )
-                self._reconnect_event.clear()
-                await self._settle_utterance_for_reconnect(ws)
-                return True
-
-            # Keep listening for server-side terminal errors when audio finishes first.
-            if self._audio_task in done and self._message_task in pending:
-                audio_exc = self._audio_task.exception()
-                if audio_exc is not None:
-                    raise audio_exc
-
-                # Sarvam ignores end-of-input and never closes the socket itself, so
-                # wait only for the utterance the final flush closes, then close ours.
-                # An update_options() now doesn't reconnect: the old connection finishes
-                # what it has, and a new one would only replay it.
-                settled_task = asyncio.create_task(self._wait_for_utterance_settled())
-                tasks.append(settled_task)
-                done2, pending2 = await asyncio.wait(
-                    [self._message_task, settled_task],
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                done |= done2
-                pending = pending2 | {reconnect_task}
-
-            # Cancel remaining tasks using LiveKit's utility
-            if pending:
-                await utils.aio.cancel_and_wait(*pending)
+            # The sender settles an open utterance on this connection before a reconnect,
+            # so the helper sees the reconnect only once that is done. Sarvam ignores
+            # end-of-input and never closes the socket itself, so the receiver ends the
+            # drain once the utterance open at end of input settles. final_response_timeout
+            # fails an utterance still open then, and ends an idle stream cleanly.
+            error: APIError | None = None
+            try:
+                if await self._run_connection_tasks(
+                    sender,
+                    receiver,
+                    reconnect=reconnect_ready,
+                    drain_started=self._drain_started,
+                    require_completion=self._utterance_open,
+                ):
+                    return True
+            except APIError as e:
+                error = e
 
             if (self._speaking or self._pending_eos) and not self._eos_emitted_for_utterance:
                 # the socket is closing, so close the turn rather than leave it to the
                 # fallback timer that the cleanup below cancels
                 self._try_commit_utterance()
                 self._emit_end_of_speech()
-
-            # Check for exceptions in completed tasks
-            for task in done:
-                if task != reconnect_task:
-                    exc = task.exception()
-                    if exc is not None:
-                        if isinstance(exc, BaseException):
-                            raise exc
-                        else:
-                            raise RuntimeError(f"Task failed with non-BaseException: {exc}")
-
+            if error is not None:
+                raise error
         finally:
             # Clean up tasks
-            all_tasks = tasks + [reconnect_task]
+            all_tasks = tasks
             fallback_task = self._cancel_eos_fallback()
             if fallback_task is not None:
                 all_tasks.append(fallback_task)
@@ -1359,10 +1439,59 @@ class SpeechStream(stt.SpeechStream):
                     await ws.close()
             except Exception as e:
                 self._logger.warning(
-                    f"Error closing WebSocket: {e}",
-                    extra=self._build_log_context(),
+                    "failed to close WebSocket", extra=self._build_log_context(), exc_info=e
                 )
         return False
+
+    async def _send_until_reconnect(
+        self, ws: aiohttp.ClientWebSocketResponse, reconnect_ready: asyncio.Event
+    ) -> None:
+        """Send audio until input ends, or settle the open utterance for a reconnect.
+
+        A reconnect request while audio is still flowing settles the open utterance on
+        this connection, then sets ``reconnect_ready``. Once input has ended, an
+        update_options() doesn't reconnect: the old connection finishes what it has,
+        and a new one would only replay it.
+        """
+        self._audio_task = asyncio.create_task(self._process_audio(ws))
+        reconnect_task = asyncio.create_task(self._reconnect_event.wait())
+        try:
+            await asyncio.wait(
+                [self._audio_task, reconnect_task], return_when=asyncio.FIRST_COMPLETED
+            )
+            if self._audio_task.done():
+                self._audio_task.result()
+                return
+            self._logger.info(
+                "reconnection requested, closing current connection",
+                extra=self._build_log_context(),
+            )
+            await self._settle_utterance_for_reconnect(ws)
+            # settling may queue keyterms, which the new connection picks up anyway
+            self._reconnect_event.clear()
+            reconnect_ready.set()
+        finally:
+            await utils.aio.cancel_and_wait(self._audio_task, reconnect_task)
+
+    async def _receive_until_settled(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        """Receive until the socket closes, or input has ended and its utterance settled."""
+        self._message_task = asyncio.create_task(self._process_messages(ws))
+        settled_task = asyncio.create_task(self._wait_for_input_settled())
+        try:
+            await asyncio.wait(
+                [self._message_task, settled_task], return_when=asyncio.FIRST_COMPLETED
+            )
+            if self._message_task.done():
+                self._message_task.result()
+        finally:
+            await utils.aio.cancel_and_wait(self._message_task, settled_task)
+
+    async def _wait_for_input_settled(self) -> None:
+        await self._drain_started.wait()
+        # The grace is fixed discovery time before an open utterance is waited on; only
+        # the utterance the final flush closes is waited for after it.
+        await asyncio.sleep(END_OF_INPUT_GRACE)
+        await self._utterance_settled.wait()
 
     async def _settle_utterance_for_reconnect(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         """Close an open utterance on the old connection before it is replaced.
@@ -1388,6 +1517,7 @@ class SpeechStream(stt.SpeechStream):
         # connection waits for this utterance again
         self._utterance_resolved.set()
         self._utterance_settled.set()
+        self._utterance_open.clear()
         self._speaking = False
         # the flush closed the utterance on the old connection, so nothing needs replaying
         self._recent_audio.clear()
@@ -1415,8 +1545,9 @@ class SpeechStream(stt.SpeechStream):
             await asyncio.wait_for(self._utterance_resolved.wait(), RECONNECT_SETTLE_TIMEOUT)
         except (asyncio.TimeoutError, aiohttp.ClientError) as e:
             self._logger.warning(
-                f"Open utterance not transcribed before reconnect: {e!r}",
+                "open utterance was not transcribed before reconnect",
                 extra=self._build_log_context(),
+                exc_info=e,
             )
 
     def _carry_audio_into_next_connection(self) -> None:
@@ -1464,19 +1595,6 @@ class SpeechStream(stt.SpeechStream):
         if excess > 0:
             del self._recent_audio[:excess]
 
-    async def _wait_for_utterance_settled(self) -> None:
-        # The grace is fixed discovery time, so it doesn't count against the caller's
-        # timeout; only an utterance that is actually open is bounded by it.
-        await asyncio.sleep(END_OF_INPUT_GRACE)
-        if self._utterance_settled.is_set():
-            return
-        try:
-            await asyncio.wait_for(self._utterance_settled.wait(), self._conn_options.timeout)
-        except asyncio.TimeoutError:
-            raise APITimeoutError(
-                "Timed out waiting for the final transcript after audio input ended"
-            ) from None
-
     @utils.log_exceptions(logger=logger)
     async def _process_audio(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         """Process audio frames and send them in chunks."""
@@ -1497,7 +1615,7 @@ class SpeechStream(stt.SpeechStream):
             flushed = False
 
         self._logger.debug(
-            "Starting audio processing",
+            "starting audio processing",
             extra={**self._build_log_context(), "chunk_size": chunk_size},
         )
 
@@ -1515,8 +1633,8 @@ class SpeechStream(stt.SpeechStream):
                 # Log progress periodically
                 if chunks_sent % 100 == 0:
                     self._logger.debug(
-                        f"Sent {chunks_sent} audio chunks",
-                        extra=self._build_log_context(),
+                        "sent Sarvam audio chunks",
+                        extra={**self._build_log_context(), "chunk_count": chunks_sent},
                     )
 
         try:
@@ -1525,22 +1643,13 @@ class SpeechStream(stt.SpeechStream):
 
             async for frame in self._input_ch:
                 if isinstance(frame, rtc.AudioFrame):
-                    try:
-                        # Convert audio frame to Int16 data
-                        audio_data = frame.data.tobytes()
-                        audio_array = np.frombuffer(audio_data, dtype=np.int16)
-                        audio_buffer.extend(audio_array)
+                    # Convert audio frame to Int16 data
+                    audio_data = frame.data.tobytes()
+                    audio_array = np.frombuffer(audio_data, dtype=np.int16)
+                    audio_buffer.extend(audio_array)
 
-                        # Check if we have enough data for a chunk
-                        await send_full_chunks()
-
-                    except Exception as e:
-                        self._logger.error(
-                            f"Error processing audio frame: {e}",
-                            extra=self._build_log_context(),
-                            exc_info=True,
-                        )
-                        raise
+                    # Check if we have enough data for a chunk
+                    await send_full_chunks()
 
                 elif isinstance(frame, self._FlushSentinel):
                     await send_tail()
@@ -1556,29 +1665,24 @@ class SpeechStream(stt.SpeechStream):
                 # a final from earlier in the utterance doesn't cover the audio sent since,
                 # so only one answering this flush settles it
                 self._utterance_settled.clear()
+                self._utterance_open.set()
+            self._drain_started.set()
             if not flushed or utterance_open:
                 # Sarvam has no end-of-stream message; a flush finalizes the open utterance
                 # (with or without flush_signal), so trailing speech isn't lost.
                 await ws.send_str(json.dumps({"type": "flush"}))
 
-        except Exception as e:
-            self._logger.error(
-                f"Error in audio processing: {e}",
-                extra={**self._build_log_context(), "chunks_sent": chunks_sent},
-                exc_info=True,
-            )
-            raise
         finally:
             self._logger.debug(
-                f"Audio processing completed, sent {chunks_sent} chunks",
-                extra=self._build_log_context(),
+                "finished sending Sarvam audio",
+                extra={**self._build_log_context(), "chunk_count": chunks_sent},
             )
 
     @utils.log_exceptions(logger=logger)
     async def _process_messages(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         """Process incoming messages from the WebSocket."""
         self._logger.info(
-            "Starting message processing",
+            "starting message processing",
             extra={**self._build_log_context(), "ws_closed": ws.closed},
         )
 
@@ -1599,11 +1703,12 @@ class SpeechStream(stt.SpeechStream):
                                 body={"raw_message": msg.data},
                             ) from e
                         self._logger.warning(
-                            "Invalid JSON received from WebSocket",
+                            "invalid JSON received from WebSocket",
                             extra={
                                 **self._build_log_context(),
                                 "lk.pii.raw_data": msg.data,
-                                "error": str(e),
+                                ATTR_LK_ERROR: str(e),
+                                ATTR_ERROR_TYPE: type(e).__name__,
                             },
                         )
                         continue  # Skip malformed message
@@ -1611,79 +1716,52 @@ class SpeechStream(stt.SpeechStream):
                         # Let API errors propagate without re-wrapping
                         raise
                     except Exception as e:
-                        self._logger.error(
-                            "Error processing WebSocket message",
-                            extra={**self._build_log_context(), "error": str(e)},
-                            exc_info=True,
-                        )
                         raise APIStatusError(
                             message=f"Message processing error: {e}. Raw server message: {msg.data}",
                             body={"raw_message": msg.data},
                         ) from e
-
-                elif msg.type == aiohttp.WSMsgType.ERROR:
-                    error_msg = f"WebSocket error: {msg.data}"
-                    self._logger.error(error_msg, extra=self._build_log_context())
-                    raise APIConnectionError(error_msg)
 
                 elif msg.type in (
                     aiohttp.WSMsgType.CLOSED,
                     aiohttp.WSMsgType.CLOSE,
                     aiohttp.WSMsgType.CLOSING,
                 ):
-                    close_code = ws.close_code if ws.close_code is not None else msg.data
+                    close_code = msg.data if isinstance(msg.data, int) else ws.close_code
                     close_reason = msg.extra
                     is_expected_close = close_code in (1000, 1001, None)
                     has_error_reason = _looks_like_error_text(close_reason)
 
                     if not is_expected_close or has_error_reason:
-                        self._logger.error(
-                            f"WebSocket closed: {msg.type}",
+                        self._logger.debug(
+                            "Sarvam WebSocket closed",
                             extra={
                                 **self._build_log_context(),
                                 "close_code": close_code,
                                 "close_reason": close_reason,
+                                "message_type": msg.type,
                             },
                         )
-                        msg_type = getattr(msg.type, "name", str(msg.type))
-                        raw_close = {
-                            "msg_type": msg_type,
-                            "close_code": close_code,
-                            "close_reason": close_reason,
-                        }
-                        raise APIStatusError(
-                            message=(
-                                "Sarvam STT WebSocket closed unexpectedly: "
-                                f"{json.dumps(raw_close, ensure_ascii=False)}"
-                            ),
-                            status_code=int(close_code) if isinstance(close_code, int) else -1,
-                            body=raw_close,
-                        )
-                    self._logger.info(
-                        f"WebSocket closed: {msg.type}",
+                        raise WebSocketCloseError(close_code, close_reason)
+
+                    self._logger.debug(
+                        "Sarvam WebSocket closed",
                         extra={
                             **self._build_log_context(),
                             "close_code": close_code,
                             "close_reason": close_reason,
+                            "message_type": msg.type,
                         },
                     )
                     break
 
                 else:
                     self._logger.debug(
-                        f"Unknown WebSocket message type: {msg.type}",
-                        extra=self._build_log_context(),
+                        "ignored an unexpected Sarvam WebSocket message",
+                        extra={**self._build_log_context(), "message_type": msg.type},
                     )
 
         except (APIStatusError, APIConnectionError, APITimeoutError):
             # Already logged at origin — just propagate
-            raise
-        except Exception as e:
-            self._logger.error(
-                f"Error in message processing loop: {e}",
-                extra=self._build_log_context(),
-                exc_info=True,
-            )
             raise
 
     async def _handle_message(self, data: dict) -> None:
@@ -1693,7 +1771,7 @@ class SpeechStream(stt.SpeechStream):
             self._maybe_set_server_request_id(data)
             if not msg_type:
                 self._logger.warning(
-                    "Received message without type field",
+                    "received message without type field",
                     extra={**self._build_log_context(), "lk.pii.data": data},
                 )
                 return
@@ -1715,24 +1793,24 @@ class SpeechStream(stt.SpeechStream):
                 await self._handle_error_message(data)
             else:
                 self._logger.debug(
-                    f"Unknown message type: {msg_type}",
-                    extra={**self._build_log_context(), "lk.pii.data": data},
+                    "ignored an unknown Sarvam message",
+                    extra={
+                        **self._build_log_context(),
+                        "lk.pii.data": data,
+                        "message_type": msg_type,
+                    },
                 )
 
         except KeyError as e:
             self._logger.warning(
-                f"Missing required field in message: {e}",
+                "missing required field in message",
                 extra={**self._build_log_context(), "lk.pii.data": data},
+                exc_info=e,
             )
         except (APIStatusError, APIConnectionError):
             # Let API errors propagate without re-wrapping
             raise
         except Exception as e:
-            self._logger.error(
-                f"Unexpected error handling message: {e}",
-                extra={**self._build_log_context(), "lk.pii.data": data},
-                exc_info=True,
-            )
             raise APIStatusError(f"Message processing error: {e}") from e
 
     def _release_claimed_audio(self, speech_end: object) -> None:
@@ -1775,9 +1853,10 @@ class SpeechStream(stt.SpeechStream):
         # the utterance is settled once Sarvam has transcribed it, even to nothing; the
         # END_OF_SPEECH fallback can fire before that, so it doesn't count
         self._utterance_settled.set()
+        self._utterance_open.clear()
 
         if not transcript_text:
-            self._logger.debug("Received empty transcript", extra=self._build_log_context())
+            self._logger.debug("received empty transcript", extra=self._build_log_context())
             # a flush that turns up nothing (noise that tripped VAD) still settles the turn
             self._utterance_resolved.set()
             if self._pending_eos:
@@ -1785,51 +1864,39 @@ class SpeechStream(stt.SpeechStream):
                 self._emit_end_of_speech()
             return
 
-        try:
-            # Create usage event with proper metrics extraction
-            metrics = transcript_data.get("metrics", {})
-            # request_data = {
-            #     "original_id": request_id,
-            #     "processing_latency": metrics.get("processing_latency", 0.0),
-            # }
-            usage_event = stt.SpeechEvent(
-                type=stt.SpeechEventType.RECOGNITION_USAGE,
-                request_id=request_id,
-                recognition_usage=stt.RecognitionUsage(
-                    audio_duration=metrics.get("audio_duration", 0.0),
-                ),
-            )
-            self._event_ch.send_nowait(usage_event)
+        # Create usage event with proper metrics extraction
+        metrics = transcript_data.get("metrics", {})
+        # request_data = {
+        #     "original_id": request_id,
+        #     "processing_latency": metrics.get("processing_latency", 0.0),
+        # }
+        usage_event = stt.SpeechEvent(
+            type=stt.SpeechEventType.RECOGNITION_USAGE,
+            request_id=request_id,
+            recognition_usage=stt.RecognitionUsage(
+                audio_duration=metrics.get("audio_duration", 0.0),
+            ),
+        )
+        self._event_ch.send_nowait(usage_event)
 
-            if self._pending_eos:
-                self._pending_final_data = transcript_data
+        if self._pending_eos:
+            self._pending_final_data = transcript_data
+            self._final_received_for_utterance = True
+            self._utterance_resolved.set()
+            self._try_commit_utterance()
+        else:
+            if self._send_final_transcript(transcript_data):
                 self._final_received_for_utterance = True
                 self._utterance_resolved.set()
-                self._try_commit_utterance()
-            else:
-                if self._send_final_transcript(transcript_data):
-                    self._final_received_for_utterance = True
-                    self._utterance_resolved.set()
 
-            self._logger.debug(
-                "Transcript processed successfully",
-                extra={
-                    **self._build_log_context(),
-                    "text_length": len(transcript_text),
-                    "language": self._opts.language,
-                },
-            )
-
-        except Exception as e:
-            self._logger.error(
-                f"Error processing transcript data: {e}",
-                extra={
-                    **self._build_log_context(),
-                    "lk.pii.transcript_data": transcript_data,
-                },
-                exc_info=True,
-            )
-            raise
+        self._logger.debug(
+            "transcript processed successfully",
+            extra={
+                **self._build_log_context(),
+                "text_length": len(transcript_text),
+                "language": self._opts.language,
+            },
+        )
 
     async def _handle_events(self, data: dict) -> None:
         """Handle VAD (Voice Activity Detection) events."""
@@ -1845,82 +1912,58 @@ class SpeechStream(stt.SpeechStream):
             return
 
         self._logger.debug(
-            f"Processing VAD event: {signal_type}",
+            "processing a Sarvam voice activity event",
             extra={**self._build_log_context(), "signal_type": signal_type},
         )
 
-        try:
-            if signal_type == "START_SPEECH":
-                if not self._speaking:
-                    self._reset_utterance_state()
-                    self._speaking = True
-                    self._utterance_settled.clear()
-                    start_event = stt.SpeechEvent(
-                        type=stt.SpeechEventType.START_OF_SPEECH,
-                        request_id=self._server_request_id or "",
-                        speech_start_time=self._utterance_speech_start_wall,
-                    )
-                    self._event_ch.send_nowait(start_event)
-                    self._logger.debug("Speech started", extra=self._build_log_context())
-
-            elif signal_type == "END_SPEECH":
-                if self._release_at_end_speech:
-                    self._release_at_end_speech = False
-                    self._release_up_to(self._sent_samples)
-                else:
-                    self._end_speech_sample = self._sent_samples
-                if self._speaking:
-                    self._speaking = False
-                    self._pending_eos = True
-                    self._try_commit_utterance()
-                    if self._settling_for_reconnect:
-                        # the flushed final follows; the settle step closes the turn after it
-                        pass
-                    elif not self._eos_emitted_for_utterance and self._pending_final_data is None:
-                        if self._final_received_for_utterance:
-                            self._emit_end_of_speech()
-                        elif self._eos_fallback_task is None or self._eos_fallback_task.done():
-                            # Give Sarvam a short grace period to deliver the
-                            # final transcript so LiveKit sees FINAL before EOS.
-                            self._eos_fallback_task = asyncio.create_task(
-                                self._emit_pending_eos_after_timeout()
-                            )
-            else:
-                self._logger.debug(
-                    f"Unknown VAD signal type: {signal_type}",
-                    extra=self._build_log_context(),
+        if signal_type == "START_SPEECH":
+            if not self._speaking:
+                self._reset_utterance_state()
+                self._speaking = True
+                self._utterance_settled.clear()
+                self._utterance_open.set()
+                start_event = stt.SpeechEvent(
+                    type=stt.SpeechEventType.START_OF_SPEECH,
+                    request_id=self._server_request_id or "",
+                    speech_start_time=self._utterance_speech_start_wall,
                 )
+                self._event_ch.send_nowait(start_event)
+                self._logger.debug("speech started", extra=self._build_log_context())
 
-        except Exception as e:
-            self._logger.error(
-                f"Error processing VAD event: {e}",
-                extra={**self._build_log_context(), "lk.pii.event_data": event_data},
-                exc_info=True,
+        elif signal_type == "END_SPEECH":
+            if self._release_at_end_speech:
+                self._release_at_end_speech = False
+                self._release_up_to(self._sent_samples)
+            else:
+                self._end_speech_sample = self._sent_samples
+            if self._speaking:
+                self._speaking = False
+                self._pending_eos = True
+                self._try_commit_utterance()
+                if self._settling_for_reconnect:
+                    # the flushed final follows; the settle step closes the turn after it
+                    pass
+                elif not self._eos_emitted_for_utterance and self._pending_final_data is None:
+                    if self._final_received_for_utterance:
+                        self._emit_end_of_speech()
+                    elif self._eos_fallback_task is None or self._eos_fallback_task.done():
+                        # Give Sarvam a short grace period to deliver the
+                        # final transcript so LiveKit sees FINAL before EOS.
+                        self._eos_fallback_task = asyncio.create_task(
+                            self._emit_pending_eos_after_timeout()
+                        )
+        else:
+            self._logger.debug(
+                "ignored an unknown Sarvam voice activity signal",
+                extra={**self._build_log_context(), "signal_type": signal_type},
             )
-            raise
 
     async def _handle_error_message(self, data: dict) -> None:
         """Handle error messages from the API."""
         error_data = data.get("data", {}) if isinstance(data.get("data"), dict) else {}
-        error_info = (
-            data.get("error")
-            or error_data.get("error")
-            or error_data.get("message")
-            or "Unknown error"
-        )
         error_code = data.get("code", error_data.get("code", "unknown"))
         raw_error_message = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         self._maybe_set_server_request_id(data)
-
-        self._logger.error(
-            f"API error received: {error_info}",
-            extra={
-                **self._build_log_context(),
-                "error_code": error_code,
-                "error_info": error_info,
-                "lk.pii.raw_message": data,
-            },
-        )
 
         status_code = int(error_code) if isinstance(error_code, int) else -1
         if isinstance(error_code, str) and error_code.isdigit():

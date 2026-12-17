@@ -32,6 +32,7 @@ from livekit.agents import (
     tts,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 
@@ -234,7 +235,10 @@ class TTS(tts.TTS):
             await ws.send_str(json.dumps({"type": "close"}))
             await asyncio.wait_for(ws.receive(), timeout=1.0)
         except Exception as e:
-            logger.debug("Bland TTS close handshake skipped", extra={"error": str(e)})
+            logger.debug(
+                "Bland TTS close handshake skipped",
+                extra={ATTR_LK_ERROR: str(e), ATTR_ERROR_TYPE: type(e).__name__},
+            )
         finally:
             await ws.close()
 
@@ -422,7 +426,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                     continue
 
                 if msg.type is not aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected Bland message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Bland message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 data = json.loads(msg.data)
@@ -441,7 +447,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                 elif event == "error":
                     raise _api_error(data)
                 else:
-                    logger.warning("unexpected Bland message %s", data)
+                    logger.debug(
+                        "ignored an unrecognized Bland message", extra={"lk.pii.event": data}
+                    )
 
         async def cancel_and_drain(ws: aiohttp.ClientWebSocketResponse) -> None:
             """Cancel the active turn and consume its terminal event before reuse."""
@@ -529,7 +537,10 @@ class SynthesizeStream(tts.SynthesizeStream):
                             # close, with the one cancellation already spent.
                             logger.debug(
                                 "Bland cancel handshake failed",
-                                extra={"error": str(drain_error)},
+                                extra={
+                                    ATTR_LK_ERROR: str(drain_error),
+                                    ATTR_ERROR_TYPE: type(drain_error).__name__,
+                                },
                             )
                             try:
                                 await ws.close()

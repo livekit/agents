@@ -39,6 +39,7 @@ from livekit.agents import (
     tts,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.tokenize.basic import split_words
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
@@ -191,7 +192,7 @@ class TTS(tts.TTS):
         elif auto_mode and not isinstance(word_tokenizer, tokenize.SentenceTokenizer):
             logger.warning(
                 "auto_mode is enabled, it expects full sentences or phrases, "
-                "please provide a SentenceTokenizer instead of a WordTokenizer."
+                "please provide a SentenceTokenizer instead of a WordTokenizer"
             )
 
         self._opts = _TTSOptions(
@@ -247,9 +248,8 @@ class TTS(tts.TTS):
             and not supports_clone_strength(self._opts.model)
         ):
             logger.warning(
-                "`voice_settings.clone_strength` is only supported by eleven_v4 models and is "
-                "ignored for '%s'",
-                self._opts.model,
+                "ElevenLabs clone strength requires an eleven_v4 model; ignoring it",
+                extra={"model": self._opts.model},
             )
 
         if not is_dialogue_model(self._opts.model):
@@ -277,10 +277,8 @@ class TTS(tts.TTS):
             )
         if ignored:
             logger.warning(
-                "model '%s' is synthesized via ElevenLabs' text-to-dialogue API, which "
-                "does not support these options; they will be ignored: %s",
-                self._opts.model,
-                ", ".join(ignored),
+                "ElevenLabs text-to-dialogue does not support these options; ignoring them",
+                extra={"model": self._opts.model, "ignored_options": ", ".join(ignored)},
             )
 
     async def list_voices(self) -> list[Voice]:
@@ -431,7 +429,11 @@ class TTS(tts.TTS):
                     if not exc.retryable:
                         logger.warning(
                             "elevenlabs prewarm stopped after non-retryable API error",
-                            extra={"status_code": exc.status_code, "lk.pii.error": str(exc)},
+                            extra={
+                                "status_code": exc.status_code,
+                                ATTR_LK_ERROR: str(exc),
+                                ATTR_ERROR_TYPE: type(exc).__name__,
+                            },
                         )
                         return
                     await asyncio.sleep(retry_delay)
@@ -1010,7 +1012,9 @@ class _Connection:
                     break
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected ElevenLabs message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 data = json.loads(msg.data)
@@ -1022,7 +1026,11 @@ class _Connection:
                 if error := data.get("error"):
                     logger.error(
                         "elevenlabs tts returned error",
-                        extra={"context_id": context_id, "error": error, "lk.pii.data": data},
+                        extra={
+                            "context_id": context_id,
+                            ATTR_LK_ERROR: error,
+                            "lk.pii.data": data,
+                        },
                     )
                     if context_id is not None:
                         if ctx and not ctx.waiter.done():
@@ -1279,7 +1287,11 @@ class _DialogueConnection(_Connection):
         except Exception as e:
             logger.warning(
                 "dialogue send loop error",
-                extra={"exception_type": type(e).__name__, "lk.pii.error": str(e)},
+                extra={
+                    "exception_type": type(e).__name__,
+                    ATTR_LK_ERROR: str(e),
+                    ATTR_ERROR_TYPE: type(e).__name__,
+                },
             )
         finally:
             if not self._closed:
@@ -1305,7 +1317,9 @@ class _DialogueConnection(_Connection):
                     break
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected ElevenLabs message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 data = json.loads(msg.data)
@@ -1317,7 +1331,7 @@ class _DialogueConnection(_Connection):
                         "elevenlabs text-to-dialogue returned error",
                         extra={
                             "context_id": context_id,
-                            "lk.pii.error": error,
+                            ATTR_LK_ERROR: error,
                             "lk.pii.data": data,
                         },
                     )
@@ -1393,7 +1407,11 @@ class _DialogueConnection(_Connection):
         except Exception as e:
             logger.warning(
                 "dialogue recv loop error",
-                extra={"exception_type": type(e).__name__, "lk.pii.error": str(e)},
+                extra={
+                    "exception_type": type(e).__name__,
+                    ATTR_LK_ERROR: str(e),
+                    ATTR_ERROR_TYPE: type(e).__name__,
+                },
             )
             for ctx in self._context_data.values():
                 if not ctx.waiter.done():
@@ -1434,6 +1452,10 @@ def _build_synthesize_body(opts: _TTSOptions, input_text: str) -> dict[str, Any]
         body["language_code"] = opts.language.language
     if is_given(opts.apply_language_text_normalization):
         body["apply_language_text_normalization"] = opts.apply_language_text_normalization
+    if is_given(opts.pronunciation_dictionary_locators):
+        body["pronunciation_dictionary_locators"] = _pronunciation_dictionary_locators_payload(
+            opts.pronunciation_dictionary_locators
+        )
     return body
 
 

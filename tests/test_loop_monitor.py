@@ -250,7 +250,7 @@ async def test_stall_without_a_job_is_log_only(
         await _settle()
     assert _blocked_spans(span_exporter) == []
     assert len(monitor.reports) == 1  # type: ignore[attr-defined]
-    assert any("event loop blocked for" in r.getMessage() for r in caplog.records)
+    assert any("event loop blocked" in r.getMessage() for r in caplog.records)
 
 
 async def test_stall_during_a_session_lands_under_it_and_is_summarised(
@@ -439,7 +439,7 @@ async def test_worker_mode_logs_and_records_the_metric_without_spans(
 
     assert _blocked_spans(span_exporter) == []
     assert len(reports) == 1
-    assert any("event loop blocked for" in r.getMessage() for r in caplog.records)
+    assert any("event loop blocked" in r.getMessage() for r in caplog.records)
 
 
 def test_host_descheduling_is_not_logged_and_does_not_use_the_log_quota(
@@ -1101,7 +1101,11 @@ def test_a_warn_threshold_below_the_tick_floor_is_raised_to_it(
         assert m is not None
         assert m.warn_threshold == pytest.approx(0.02) and m.error_threshold == pytest.approx(0.02)
         assert m._tick == pytest.approx(0.02)
-        assert any("raised to 20ms" in r.getMessage() for r in caplog.records)
+        assert any(
+            r.getMessage() == "raised event loop monitor warning threshold to the minimum"
+            and r.minimum_threshold_ms == 20
+            for r in caplog.records
+        )
     finally:
         loop_monitor.stop_monitoring(loop)
         loop.close()

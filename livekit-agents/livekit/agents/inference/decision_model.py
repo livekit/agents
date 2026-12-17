@@ -7,6 +7,8 @@ from typing import Literal
 import aiohttp
 from pydantic import BaseModel, ValidationError
 
+from livekit import rtc
+
 from .._exceptions import (
     APIConnectionError,
     APIError,
@@ -34,7 +36,7 @@ from ._utils import (
 
 DecisionModels = Literal[
     "openai/gpt-6-luna-decisions",
-    "google/gemini-decision-1",
+    "google/gemini-decision-2",
     "microsoft/decision-1",
     "microsoft-eu/decision-1",
 ]
@@ -128,6 +130,7 @@ class DecisionModel(BaseDecisionModel):
         decisions: Mapping[str, Decision],
         conn_options: APIConnectOptions,
         extra_headers: Mapping[str, str],
+        audio: rtc.AudioFrame | None = None,
     ) -> DecisionResponse:
         questions = {name: systemone.encode_question(d) for name, d in decisions.items()}
         body: dict[str, object] = {"model": self._model, "state": input, "questions": questions}

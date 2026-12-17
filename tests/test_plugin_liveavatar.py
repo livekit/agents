@@ -119,7 +119,9 @@ def test_error_event_is_logged(avatar, caplog: pytest.LogCaptureFixture):
                 "error": {"type": "invalid_request_error", "message": "bad audio"},
             }
         )
-    assert "invalid_request_error" in caplog.text
+    record = next(r for r in caplog.records if r.getMessage() == "received a LiveAvatar error")
+    assert getattr(record, "lk.pii.error")["type"] == "invalid_request_error"
+    assert "bad audio" not in record.getMessage()
     assert session._avatar_speaking is False
     assert buf.started == 0
 

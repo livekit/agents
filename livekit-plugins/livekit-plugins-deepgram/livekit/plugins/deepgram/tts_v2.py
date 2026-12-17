@@ -18,6 +18,7 @@ from livekit.agents import (
     tts,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -196,14 +197,10 @@ class TTSv2(tts.TTS):
             ),
             timeout,
         )
-        ws_headers = {
-            k: v for k, v in ws._response.headers.items() if k.startswith("dg-") or k == "Date"
-        }
         logger.debug(
-            "Established new Deepgram Flux TTS WebSocket connection:",
-            extra={"headers": ws_headers},
+            "connected to the Deepgram TTS WebSocket",
+            extra={"request_id": ws._response.headers.get("dg-request-id")},
         )
-
         return ws
 
     async def _close_ws(self, ws: aiohttp.ClientWebSocketResponse) -> None:
@@ -220,7 +217,7 @@ class TTSv2(tts.TTS):
             except asyncio.TimeoutError:
                 pass
         except Exception as e:
-            logger.warning(f"Error during WebSocket close sequence: {e}")
+            logger.warning("failed to complete WebSocket close handshake", exc_info=e)
         finally:
             await ws.close()
 
@@ -468,15 +465,19 @@ class SynthesizeStreamv2(tts.SynthesizeStream):
                         # lifecycle / telemetry messages, no audio action needed
                         pass
                     elif mtype == "Warning":
-                        logger.warning(
-                            "Deepgram warning: %s (code: %s)",
-                            resp.get("description") or resp.get("warn_msg"),
-                            resp.get("code"),
+                        logger.debug(
+                            "Deepgram TTS returned a warning",
+                            extra={
+                                ATTR_LK_ERROR: resp.get("description") or resp.get("warn_msg"),
+                                "warning_code": resp.get("code"),
+                            },
                         )
                     elif mtype in ("Error", "error"):
                         raise APIError(message="Deepgram Flux TTS returned error", body=resp)
                     else:
-                        logger.warning("Unknown Deepgram message type: %s", resp)
+                        logger.debug(
+                            "ignored an unknown Deepgram message", extra={"lk.pii.event": resp}
+                        )
 
         async with self._tts._pool.connection(timeout=self._conn_options.timeout) as ws:
             self._acquire_time = self._tts._pool.last_acquire_time

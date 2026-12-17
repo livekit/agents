@@ -1,3 +1,4 @@
+from .gemini_live_duplex import GeminiLiveDuplexModel, GeminiLiveDuplexSession
 from .gpt_live import (
     DecisionEventEnvelope,
     DecisionsOptions,
@@ -8,6 +9,7 @@ from .gpt_live import (
     OpenAIResponsesOptions,
 )
 from .openai import RealtimeModel, RealtimeSession
+from .translation import TranslationModel, TranslationModelSession
 
 __all__ = [
     "DecisionEventEnvelope",
@@ -15,8 +17,12 @@ __all__ = [
     "DecisionsTrigger",
     "DuplexModel",
     "DuplexSession",
+    "GeminiLiveDuplexModel",
+    "GeminiLiveDuplexSession",
     "OpenAIDuplexOptions",
     "OpenAIResponsesOptions",
     "RealtimeModel",
     "RealtimeSession",
+    "TranslationModel",
+    "TranslationModelSession",
 ]

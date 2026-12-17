@@ -76,6 +76,16 @@ def test_str_stops_after_ten_distinct_causes() -> None:
     assert str(_wrap(root)) == "Connection error. (caused by APIConnectionError: wrapped 10)"
 
 
+def test_str_uses_a_subclass_str_for_the_root() -> None:
+    from livekit.agents.utils.aio.websocket import WebSocketCloseError
+
+    err = _wrap(WebSocketCloseError(1011, "internal error"), APIConnectionError("retries ran out"))
+    assert str(err) == (
+        "retries ran out (caused by WebSocketCloseError: "
+        "WebSocket closed unexpectedly (code=1011): internal error)"
+    )
+
+
 def test_str_omits_separator_for_empty_cause_message() -> None:
     err = _wrap(TimeoutError(), APITimeoutError())
     assert str(err) == "Request timed out. (caused by TimeoutError)"
