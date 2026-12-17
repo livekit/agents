@@ -63,6 +63,15 @@ routes, as `delegation/director.py` does, and an app overrides `ScriptedLLM.scri
 what the service is shown and replies into its own tools, as `delegation/agent.py` does.
 See the [framework design](../../docs/proposals/e2e.md) for provider and acceptance policies.
 
+An app's model is scripted in one of two ways:
+
+| | `FakeLLM` (`tests/fakes.py`) | `ScriptedLLM` (`framework/scripted.py`) |
+| --- | --- | --- |
+| Where the replies are written | In the app's code | In the test: a suite's default rules, or one reply in the scenario |
+| When a reply is decided | Before the app starts | At each request, while the test runs |
+| What the test sees of the model | Nothing | Every request the model received |
+| Use it when | The reply is known before the run and the test is about something else: a room, a worker, auth, a restart, another A2A server | The reply depends on the run (a task's ID, the second time the person says the same words), the test scripts or checks one model turn, or many tests share one app |
+
 `start_app(module, project=True)` runs the app against the configured project (`LIVEKIT_URL`,
 key and secret) instead of the isolated SFU: its rooms, Cloud endpoint routing and AgentDB. A
 voice job that delegates to its own endpoints needs it only to reach them through Cloud's
