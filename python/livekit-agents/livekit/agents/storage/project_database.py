@@ -138,7 +138,8 @@ class WireSocket(Protocol):
     async def close(self) -> None: ...
 
 
-Connect = Callable[[str], Awaitable[WireSocket]]
+Connect = Callable[[str, dict[str, str]], Awaitable[WireSocket]]
+"""Opens the data plane's WebSocket at a URL with the upgrade's headers."""
 
 
 class _AiohttpSocket:
@@ -162,12 +163,12 @@ class _AiohttpSocket:
         await self._session.close()
 
 
-async def _aiohttp_connect(url: str) -> WireSocket:
+async def _aiohttp_connect(url: str, headers: dict[str, str]) -> WireSocket:
     import aiohttp
 
     session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None))
     try:
-        socket = await session.ws_connect(url)
+        socket = await session.ws_connect(url, headers=headers)
     except BaseException:
         await session.close()
         raise
@@ -265,13 +266,16 @@ class ProjectDatabase:
         url = "wss://" + base[len("https://") :] if base.startswith("https://") else base
         if url.startswith("http://"):
             url = "ws://" + url[len("http://") :]
-        socket = await asyncio.wait_for(self._connect(f"{url}/v0/agentstore/db"), self._timeout)
+        token = credentials.token(database_id=self.database_id)
+        # the token rides the upgrade too, so the proxy in front of agent-db admits the socket; in a
+        # header, never the URL, which proxies log
+        upgrade = {"Authorization": f"Bearer {token}"}
+        socket = await asyncio.wait_for(
+            self._connect(f"{url}/v0/agentstore/db", upgrade), self._timeout
+        )
         hello = wire.ClientMessage(
             request_id=0,
-            hello=wire.Hello(
-                token=credentials.token(database_id=self.database_id),
-                database_id=self.database_id,
-            ),
+            hello=wire.Hello(token=token, database_id=self.database_id),
         )
         try:
             await socket.send(hello.SerializeToString())

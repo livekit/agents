@@ -419,9 +419,11 @@ class FakeSocket:
 async def test_the_project_database_says_hello_then_runs_statements() -> None:
     socket = FakeSocket(sqlite3.connect(":memory:"))
     urls: list[str] = []
+    headers: list[dict[str, str]] = []
 
-    async def connect(url: str) -> FakeSocket:
+    async def connect(url: str, upgrade_headers: dict[str, str]) -> FakeSocket:
         urls.append(url)
+        headers.append(dict(upgrade_headers))
         return socket
 
     async with ProjectDatabase(
@@ -441,6 +443,8 @@ async def test_the_project_database_says_hello_then_runs_statements() -> None:
     assert urls == ["wss://beta-api.livekit.cloud/v0/agentstore/db"]
     hello = socket.sent[0].hello
     assert hello.database_id == "DB_abc" and hello.token
+    # the token also rides the upgrade, in the Authorization header, as the core's client sends it
+    assert headers == [{"Authorization": f"Bearer {hello.token}"}]
     assert rows == [["héllo", 2, 1.5], [None, 3, None]]
     assert socket.closed
 
