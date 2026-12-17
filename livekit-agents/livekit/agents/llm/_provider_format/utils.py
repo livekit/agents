@@ -175,8 +175,9 @@ def group_tool_calls(chat_ctx: llm.ChatContext) -> list[_ChatItemGroup]:
             if item.type == "function_call":
                 call_id_to_groups.setdefault(item.call_id, deque()).append(item_groups[group_id])
         elif item.type == "function_call_output":
+            # latest unmatched call: a nested call may reuse its parent's call_id
             if groups := call_id_to_groups.get(item.call_id):
-                groups.popleft().add(item)
+                groups.pop().add(item)
             else:
                 tool_outputs.append(item)
         else:

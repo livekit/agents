@@ -1009,3 +1009,11 @@ def test_group_tool_calls_pairs_output_that_arrives_before_its_call():
         chat_ctx.insert(item)
 
     assert _tool_call_pairs(chat_ctx) == [(["turn1"], ["sunny"])]
+
+
+def test_group_tool_calls_pairs_nested_call_sharing_its_parents_call_id():
+    chat_ctx = ChatContext.empty()
+    for item in (_call("parent"), _call("child"), _output("address"), _output("saved")):
+        chat_ctx.insert(item)
+
+    assert _tool_call_pairs(chat_ctx) == [(["parent"], ["saved"]), (["child"], ["address"])]
