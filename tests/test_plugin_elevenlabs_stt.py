@@ -79,13 +79,19 @@ def _new_stream(
     stream._speaking = False
     stream._final_alternatives = []
     stream._preflight_candidate = None
+    stream._held_partial = None
+    stream._vad_turn_pending = None
     stream._vad = None
     stream._reconnect_event = asyncio.Event()
     stream._stt = elevenlabs_stt.STT(api_key="test-key", model="scribe_v2_realtime")
     stream._stt._opts = stream._opts
     stream._stt._streams.add(stream)
     stream._turn_detection = TurnDetection(
-        opts=stream._opts, vad=None, on_end_of_speech=stream._emit_end_of_speech
+        opts=stream._opts,
+        vad=None,
+        on_end_of_speech=stream._emit_end_of_speech,
+        on_release_held_partial=stream._release_held_partial,
+        on_discard_held_partial=stream._discard_held_partial,
     )
     stream._input_ch = SimpleNamespace(start_time_offset=0.0)
     return stream
@@ -1341,7 +1347,7 @@ async def test_delayed_forced_timestamp_copy_does_not_guard_continuation() -> No
 
 @pytest.mark.virtual_time
 async def test_unselected_timestamp_copy_does_not_cancel_new_partial_timeout() -> None:
-    detector, _, ended, task = await _partial_detector()
+    detector, vad, ended, task = await _partial_detector()
     try:
         detector.on_partial_transcript(0.5, text="Old segment", starts_turn=True)
         detector.on_committed_transcript(
@@ -1349,6 +1355,9 @@ async def test_unselected_timestamp_copy_does_not_cancel_new_partial_timeout() -
             final_message_type="committed_transcript",
         )
         detector.end_speech()
+        vad.streams[0].emit(vad_module.VADEventType.START_OF_SPEECH)
+        vad.streams[0].emit(vad_module.VADEventType.END_OF_SPEECH)
+        await asyncio.sleep(0.01)
         detector.on_partial_transcript(0.5, text="New segment", starts_turn=True)
         detector.on_committed_transcript(
             {"message_type": "committed_transcript_with_timestamps", "text": "Old segment"},
@@ -1464,13 +1473,14 @@ async def test_partial_timeout_stays_disabled_without_eligible_local_vad(
 async def test_stream_closes_dangling_partial_after_optional_committed_turn(
     after_commit: bool,
 ) -> None:
+    vad = _ControlledVAD()
     ws = _FakeWS()
     stream = _live_stream(
         ws,
         model="scribe_v3_live",
         commit_strategy="turn_prediction",
         server_vad={"vad_silence_threshold_secs": 0.5},
-        vad=_ControlledVAD(),
+        vad=vad,
         include_language_detection=False,
     )
     events: list[stt.SpeechEvent] = []
@@ -1482,7 +1492,7 @@ async def test_stream_closes_dangling_partial_after_optional_committed_turn(
     collector = asyncio.create_task(collect_events())
     try:
         stream.push_frame(_frame(50))
-        await _wait_until(lambda: bool(ws.sent))
+        await _wait_until(lambda: bool(ws.sent) and bool(vad.streams))
         if after_commit:
             ws.received.put_nowait(_committed_transcript("Tell me a story."))
             ws.received.put_nowait(_committed_transcript("Tell me a story.", with_timestamps=True))
@@ -1490,6 +1500,9 @@ async def test_stream_closes_dangling_partial_after_optional_committed_turn(
                 lambda: any(event.type == stt.SpeechEventType.END_OF_SPEECH for event in events)
             )
             events.clear()
+            vad.streams[0].emit(vad_module.VADEventType.START_OF_SPEECH)
+            vad.streams[0].emit(vad_module.VADEventType.END_OF_SPEECH)
+            await asyncio.sleep(0.01)
 
         ws.received.put_nowait(_partial_transcript("Yeah."))
         await _wait_until(
@@ -1524,6 +1537,378 @@ async def test_stream_closes_dangling_partial_after_optional_committed_turn(
             stt.SpeechEventType.FINAL_TRANSCRIPT,
             stt.SpeechEventType.END_OF_SPEECH,
         ]
+    finally:
+        await stream.aclose()
+        await collector
+
+
+@pytest.mark.virtual_time
+async def test_post_commit_phantom_partials_do_not_reopen_turn_while_vad_silent(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="livekit.plugins.elevenlabs")
+    vad = _ControlledVAD()
+    ws = _FakeWS()
+    stream = _live_stream(
+        ws,
+        model="scribe_v3_live",
+        commit_strategy="turn_prediction",
+        server_vad={"vad_silence_threshold_secs": 0.5},
+        vad=vad,
+        include_language_detection=False,
+    )
+    events: list[stt.SpeechEvent] = []
+
+    async def collect_events() -> None:
+        async for event in stream:
+            events.append(event)
+
+    collector = asyncio.create_task(collect_events())
+    try:
+        stream.push_frame(_frame(50))
+        await _wait_until(lambda: bool(ws.sent) and bool(vad.streams))
+        ws.received.put_nowait(_committed_transcript("Tell me a story."))
+        ws.received.put_nowait(_committed_transcript("Tell me a story.", with_timestamps=True))
+        await _wait_until(
+            lambda: any(event.type == stt.SpeechEventType.END_OF_SPEECH for event in events)
+        )
+        events.clear()
+
+        # Multiple phantom partials arrive while local VAD stays silent.
+        ws.received.put_nowait(_partial_transcript("Mmm."))
+        await asyncio.sleep(0.3)
+        ws.received.put_nowait(_partial_transcript("Sí."))
+        await asyncio.sleep(0.3)
+        ws.received.put_nowait(_partial_transcript("¿Por qué?"))
+        await asyncio.sleep(0.2)
+        assert events == []
+        assert not stream._speaking
+        assert stream._turn_detection.partial_held
+
+        # After the silence timeout (0.5 + 0.5 = 1.0s from the first phantom partial),
+        # the held phantom partial is discarded without emitting START_OF_SPEECH or END_OF_SPEECH.
+        await asyncio.sleep(0.3)
+        assert events == []
+        assert not stream._speaking
+        assert not stream._turn_detection.partial_held
+        assert any("discarding uncommitted phantom partial" in r.message for r in caplog.records)
+
+        # A subsequent real user utterance with the exact same text is not deduplicated.
+        vad.streams[0].emit(vad_module.VADEventType.START_OF_SPEECH)
+        await asyncio.sleep(0)
+        ws.received.put_nowait(_partial_transcript("¿Por qué?"))
+        await _wait_until(
+            lambda: any(event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT for event in events)
+        )
+        assert [event.type for event in events] == [
+            stt.SpeechEventType.START_OF_SPEECH,
+            stt.SpeechEventType.INTERIM_TRANSCRIPT,
+        ]
+        assert events[-1].alternatives[0].text == "¿Por qué?"
+    finally:
+        await stream.aclose()
+        await collector
+
+
+@pytest.mark.virtual_time
+async def test_post_commit_held_partial_is_released_when_vad_hears_speech() -> None:
+    vad = _ControlledVAD()
+    ws = _FakeWS()
+    stream = _live_stream(
+        ws,
+        model="scribe_v3_live",
+        commit_strategy="turn_prediction",
+        server_vad={"vad_silence_threshold_secs": 0.5},
+        vad=vad,
+        include_language_detection=False,
+    )
+    events: list[stt.SpeechEvent] = []
+
+    async def collect_events() -> None:
+        async for event in stream:
+            events.append(event)
+
+    collector = asyncio.create_task(collect_events())
+    try:
+        stream.push_frame(_frame(50))
+        await _wait_until(lambda: bool(ws.sent) and bool(vad.streams))
+        ws.received.put_nowait(_committed_transcript("First turn."))
+        ws.received.put_nowait(_committed_transcript("First turn.", with_timestamps=True))
+        await _wait_until(
+            lambda: any(event.type == stt.SpeechEventType.END_OF_SPEECH for event in events)
+        )
+        events.clear()
+
+        ws.received.put_nowait(_partial_transcript("Hola"))
+        ws.received.put_nowait(_partial_transcript("Hola mundo"))
+        await asyncio.sleep(0.2)
+        assert events == []
+        assert stream._turn_detection.partial_held
+
+        # VAD detects speech: the latest held partial is released immediately.
+        vad.streams[0].emit(vad_module.VADEventType.START_OF_SPEECH)
+        await _wait_until(
+            lambda: any(event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT for event in events)
+        )
+        assert [event.type for event in events] == [
+            stt.SpeechEventType.START_OF_SPEECH,
+            stt.SpeechEventType.INTERIM_TRANSCRIPT,
+        ]
+        assert events[-1].alternatives[0].text == "Hola mundo"
+        assert stream._speaking
+        assert not stream._turn_detection.partial_held
+
+        # If VAD then goes silent without a commit, the normal partial timeout closes the turn.
+        vad.streams[0].emit(vad_module.VADEventType.END_OF_SPEECH)
+        await asyncio.sleep(1.1)
+        assert events[-1].type == stt.SpeechEventType.END_OF_SPEECH
+        assert not stream._speaking
+    finally:
+        await stream.aclose()
+        await collector
+
+
+@pytest.mark.virtual_time
+async def test_post_commit_late_partial_after_short_vad_speech_is_not_held() -> None:
+    vad = _ControlledVAD()
+    ws = _FakeWS()
+    stream = _live_stream(
+        ws,
+        model="scribe_v3_live",
+        commit_strategy="turn_prediction",
+        server_vad={"vad_silence_threshold_secs": 0.5},
+        vad=vad,
+        include_language_detection=False,
+    )
+    events: list[stt.SpeechEvent] = []
+
+    async def collect_events() -> None:
+        async for event in stream:
+            events.append(event)
+
+    collector = asyncio.create_task(collect_events())
+    try:
+        stream.push_frame(_frame(50))
+        await _wait_until(lambda: bool(ws.sent) and bool(vad.streams))
+        ws.received.put_nowait(_committed_transcript("First turn."))
+        ws.received.put_nowait(_committed_transcript("First turn.", with_timestamps=True))
+        await _wait_until(
+            lambda: any(event.type == stt.SpeechEventType.END_OF_SPEECH for event in events)
+        )
+        events.clear()
+
+        # Short real reply: VAD starts and stops before the partial arrives ~0.8s later.
+        vad.streams[0].emit(vad_module.VADEventType.START_OF_SPEECH)
+        await asyncio.sleep(0.1)
+        vad.streams[0].emit(vad_module.VADEventType.END_OF_SPEECH)
+        await asyncio.sleep(0.8)
+
+        ws.received.put_nowait(_partial_transcript("Sí."))
+        await _wait_until(
+            lambda: any(event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT for event in events)
+        )
+        assert [event.type for event in events] == [
+            stt.SpeechEventType.START_OF_SPEECH,
+            stt.SpeechEventType.INTERIM_TRANSCRIPT,
+        ]
+        assert events[-1].alternatives[0].text == "Sí."
+    finally:
+        await stream.aclose()
+        await collector
+
+
+@pytest.mark.virtual_time
+async def test_post_commit_faint_committed_utterance_without_vad_is_not_dropped() -> None:
+    vad = _ControlledVAD()
+    ws = _FakeWS()
+    stream = _live_stream(
+        ws,
+        model="scribe_v3_live",
+        commit_strategy="turn_prediction",
+        server_vad={"vad_silence_threshold_secs": 0.5},
+        vad=vad,
+        include_language_detection=False,
+    )
+    events: list[stt.SpeechEvent] = []
+
+    async def collect_events() -> None:
+        async for event in stream:
+            events.append(event)
+
+    collector = asyncio.create_task(collect_events())
+    try:
+        stream.push_frame(_frame(50))
+        await _wait_until(lambda: bool(ws.sent) and bool(vad.streams))
+        ws.received.put_nowait(_committed_transcript("First turn."))
+        ws.received.put_nowait(_committed_transcript("First turn.", with_timestamps=True))
+        await _wait_until(
+            lambda: any(event.type == stt.SpeechEventType.END_OF_SPEECH for event in events)
+        )
+        events.clear()
+
+        # Faint utterance missed by local VAD: partial is held, but final commit is delivered.
+        ws.received.put_nowait(_partial_transcript("Sí."))
+        await asyncio.sleep(0.1)
+        assert events == []
+
+        ws.received.put_nowait(_committed_transcript("Sí."))
+        ws.received.put_nowait(_committed_transcript("Sí.", with_timestamps=True))
+        await _wait_until(
+            lambda: any(event.type == stt.SpeechEventType.END_OF_SPEECH for event in events)
+        )
+        assert [event.type for event in events] == [
+            stt.SpeechEventType.START_OF_SPEECH,
+            stt.SpeechEventType.FINAL_TRANSCRIPT,
+            stt.SpeechEventType.END_OF_SPEECH,
+        ]
+        assert events[1].alternatives[0].text == "Sí."
+    finally:
+        await stream.aclose()
+        await collector
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("action", ["empty_commit", "close"])
+async def test_post_commit_held_partial_empty_commit_and_close_emit_nothing(action: str) -> None:
+    vad = _ControlledVAD()
+    ws = _FakeWS()
+    stream = _live_stream(
+        ws,
+        model="scribe_v3_live",
+        commit_strategy="turn_prediction",
+        server_vad={"vad_silence_threshold_secs": 0.5},
+        vad=vad,
+        include_language_detection=False,
+    )
+    events: list[stt.SpeechEvent] = []
+
+    async def collect_events() -> None:
+        async for event in stream:
+            events.append(event)
+
+    collector = asyncio.create_task(collect_events())
+    try:
+        stream.push_frame(_frame(50))
+        await _wait_until(lambda: bool(ws.sent) and bool(vad.streams))
+        ws.received.put_nowait(_committed_transcript("First turn."))
+        ws.received.put_nowait(_committed_transcript("First turn.", with_timestamps=True))
+        await _wait_until(
+            lambda: any(event.type == stt.SpeechEventType.END_OF_SPEECH for event in events)
+        )
+        events.clear()
+
+        ws.received.put_nowait(_partial_transcript("Mmm."))
+        await asyncio.sleep(0.1)
+        assert stream._turn_detection.partial_held
+
+        if action == "empty_commit":
+            ws.received.put_nowait(_committed_transcript(""))
+            ws.received.put_nowait(_committed_transcript("", with_timestamps=True))
+            await asyncio.sleep(0.1)
+            assert not stream._turn_detection.partial_held
+            assert events == []
+        else:
+            await stream.aclose()
+            await collector
+            assert events == []
+    finally:
+        await stream.aclose()
+        await asyncio.gather(collector, return_exceptions=True)
+
+
+@pytest.mark.virtual_time
+async def test_post_commit_held_partial_released_on_local_vad_failure() -> None:
+    vad = _ControlledVAD()
+    ws = _FakeWS()
+    stream = _live_stream(
+        ws,
+        model="scribe_v3_live",
+        commit_strategy="turn_prediction",
+        server_vad={"vad_silence_threshold_secs": 0.5},
+        vad=vad,
+        include_language_detection=False,
+    )
+    events: list[stt.SpeechEvent] = []
+
+    async def collect_events() -> None:
+        async for event in stream:
+            events.append(event)
+
+    collector = asyncio.create_task(collect_events())
+    try:
+        stream.push_frame(_frame(50))
+        await _wait_until(lambda: bool(ws.sent) and bool(vad.streams))
+        ws.received.put_nowait(_committed_transcript("First turn."))
+        ws.received.put_nowait(_committed_transcript("First turn.", with_timestamps=True))
+        await _wait_until(
+            lambda: any(event.type == stt.SpeechEventType.END_OF_SPEECH for event in events)
+        )
+        events.clear()
+
+        ws.received.put_nowait(_partial_transcript("Hola"))
+        await asyncio.sleep(0.1)
+        assert events == []
+        assert stream._turn_detection.partial_held
+
+        vad.streams[0].fail_push = True
+        stream.push_frame(_frame(50))
+        await _wait_until(
+            lambda: any(event.type == stt.SpeechEventType.INTERIM_TRANSCRIPT for event in events)
+        )
+        assert [event.type for event in events] == [
+            stt.SpeechEventType.START_OF_SPEECH,
+            stt.SpeechEventType.INTERIM_TRANSCRIPT,
+        ]
+        assert events[-1].alternatives[0].text == "Hola"
+    finally:
+        await stream.aclose()
+        await collector
+
+
+@pytest.mark.virtual_time
+async def test_post_commit_preflight_not_emitted_for_held_phantom_partial() -> None:
+    vad = _ControlledVAD()
+    ws = _FakeWS()
+    stream = _live_stream(
+        ws,
+        model="scribe_v3_live",
+        commit_strategy="turn_prediction",
+        preflight_threshold=0.7,
+        server_vad={"vad_silence_threshold_secs": 0.5},
+        vad=vad,
+        include_language_detection=False,
+    )
+    events: list[stt.SpeechEvent] = []
+
+    async def collect_events() -> None:
+        async for event in stream:
+            events.append(event)
+
+    collector = asyncio.create_task(collect_events())
+    try:
+        stream.push_frame(_frame(50))
+        await _wait_until(lambda: bool(ws.sent) and bool(vad.streams))
+        ws.received.put_nowait(_committed_transcript("First turn."))
+        ws.received.put_nowait(_committed_transcript("First turn.", with_timestamps=True))
+        await _wait_until(
+            lambda: any(event.type == stt.SpeechEventType.END_OF_SPEECH for event in events)
+        )
+        events.clear()
+
+        ws.received.put_nowait({**_partial_transcript("Sí."), "turn_probability": 0.8})
+        await asyncio.sleep(0.1)
+        assert events == []
+
+        vad.streams[0].emit(vad_module.VADEventType.START_OF_SPEECH)
+        await _wait_until(
+            lambda: any(event.type == stt.SpeechEventType.PREFLIGHT_TRANSCRIPT for event in events)
+        )
+        assert [event.type for event in events] == [
+            stt.SpeechEventType.START_OF_SPEECH,
+            stt.SpeechEventType.INTERIM_TRANSCRIPT,
+            stt.SpeechEventType.PREFLIGHT_TRANSCRIPT,
+        ]
+        assert events[-1].alternatives[0].text == "Sí."
     finally:
         await stream.aclose()
         await collector
