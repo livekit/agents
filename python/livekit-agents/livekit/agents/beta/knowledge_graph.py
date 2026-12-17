@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import bisect
 import hashlib
 import json
 import re
@@ -30,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -405,6 +407,107 @@ def _normalised(text: str) -> str:
     return " ".join(re.sub(r"[*_`]", "", text).split())
 
 
+QUOTE_OVERLAP = 0.9
+"""The share of a quote's words that must appear, in order, within one policy sentence for a
+quote that is not word for word to count as that sentence's."""
+QUOTE_MIN_WORDS = 5
+"""Quotes shorter than this must appear word for word."""
+
+_WORD = re.compile(r"[^\W_]+")
+# where a policy sentence ends: after . ! ? : with space, at a blank line, or before a list item
+# or a heading on the next line
+_SENTENCE_END = re.compile(r"(?<=[.!?:])\s+|\n\s*\n|\n(?=\s*(?:[-*+#]|\d+[.)])\s)")
+
+
+def _word(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+class _PolicyQuotes:
+    """Finds the policy text a quote stands for. Words are compared after Unicode NFKC and case
+    folding; punctuation, markdown emphasis, backticks and whitespace are ignored.
+
+    A quote counts when its words appear contiguously in the policy, or, for a quote of at least
+    ``QUOTE_MIN_WORDS`` words, when at least ``QUOTE_OVERLAP`` of them appear in order within one
+    policy sentence (a quote the model trimmed, or stitched from clauses of one sentence), and the
+    sentence span they cover is at most twice the quote's length plus five words. The policy text
+    returned is the exact span matched, from its first word to its last, with the sentence's
+    closing punctuation when it ends there."""
+
+    def __init__(self, policy: str) -> None:
+        self.policy = policy
+        self.words: list[tuple[str, int, int]] = [
+            (_word(m.group()), m.start(), m.end()) for m in _WORD.finditer(policy)
+        ]
+        # each word's sentence: the number of sentence ends before it
+        ends = [m.end() for m in _SENTENCE_END.finditer(policy)]
+        self.sentences: list[tuple[int, int]] = []
+        for at, (_, start, _) in enumerate(self.words):
+            sentence = bisect.bisect_right(ends, start)
+            if at and bisect.bisect_right(ends, self.words[at - 1][1]) == sentence:
+                self.sentences[-1] = (self.sentences[-1][0], at + 1)
+            else:
+                self.sentences.append((at, at + 1))
+
+    def _text(self, first: int, last: int) -> str:
+        start, end = self.words[first][1], self.words[last][2]
+        if end < len(self.policy) and self.policy[end] in ".!?":
+            end += 1
+        return self.policy[start:end]
+
+    def find(self, quote: str) -> str | None:
+        wanted = [_word(m.group()) for m in _WORD.finditer(quote)]
+        if not wanted:
+            return None
+        names = [w for w, _, _ in self.words]
+        n = len(wanted)
+        for at in range(len(names) - n + 1):
+            if names[at] == wanted[0] and names[at : at + n] == wanted:
+                return self._text(at, at + n - 1)
+        if n < QUOTE_MIN_WORDS:
+            return None
+        needed = QUOTE_OVERLAP * n
+        best: tuple[int, int, int] | None = None
+        for first, last in self.sentences:
+            sentence = names[first:last]
+            if sum(1 for w in wanted if w in sentence) < needed:
+                continue
+            matched = _in_order(wanted, sentence)
+            if len(matched) < needed:
+                continue
+            span = matched[-1] - matched[0] + 1
+            if span > 2 * n + 5:
+                continue
+            if best is None or len(matched) > best[0]:
+                best = (len(matched), first + matched[0], first + matched[-1])
+        return self._text(best[1], best[2]) if best is not None else None
+
+
+def _in_order(quote: list[str], sentence: list[str]) -> list[int]:
+    """Positions in ``sentence`` of the longest run of ``quote``'s words found there in order
+    (a longest common subsequence)."""
+    rows, cols = len(quote), len(sentence)
+    table = [[0] * (cols + 1) for _ in range(rows + 1)]
+    for r in range(rows - 1, -1, -1):
+        for c in range(cols - 1, -1, -1):
+            if quote[r] == sentence[c]:
+                table[r][c] = table[r + 1][c + 1] + 1
+            else:
+                table[r][c] = max(table[r + 1][c], table[r][c + 1])
+    positions: list[int] = []
+    r = c = 0
+    while r < rows and c < cols:
+        if quote[r] == sentence[c]:
+            positions.append(c)
+            r += 1
+            c += 1
+        elif table[r + 1][c] >= table[r][c + 1]:
+            r += 1
+        else:
+            c += 1
+    return positions
+
+
 def validate_graph(
     graph: Mapping[str, Any],
     policy: str,
@@ -414,20 +517,25 @@ def validate_graph(
     """The graph with only what the policy and the tools back, and what was dropped.
 
     Every step, question, transfer condition, follow-up, limit, effect, requirement and table
-    quote must appear word for word in the policy (markdown emphasis and whitespace aside); every
-    tool a step, follow-up, limit, effect or requirement names must be one of ``tool_names``; a
+    quote must stand for policy text (``_PolicyQuotes``: word for word, or nearly all its words in
+    order within one sentence), and is replaced by the exact policy text it stands for; every tool
+    a step, follow-up, limit, effect or requirement names must be one of ``tool_names``; a
     procedure left without steps is dropped. With ``result_fields``, a follow-up whose condition
     names a field its tool is not known to return is dropped, for each tool whose fields are known.
     """
-    flat = _normalised(policy)
+    quotes = _PolicyQuotes(policy)
     names = set(tool_names)
     dropped: list[str] = []
 
-    def said(quote: object, what: str) -> bool:
-        ok = isinstance(quote, str) and bool(quote.strip()) and _normalised(quote) in flat
-        if not ok:
-            dropped.append(f"{what}: quote not in the policy: {str(quote)[:80]!r}")
-        return ok
+    def said(quote: object, what: str) -> str | None:
+        found = quotes.find(quote) if isinstance(quote, str) and quote.strip() else None
+        if found is None:
+            dropped.append(f"{what}: quote not in the policy: {str(quote)[:160]!r}")
+        return found
+
+    def with_quote(item: Mapping[str, Any], what: str) -> dict[str, Any] | None:
+        found = said(item.get("quote"), what)
+        return {**item, "quote": found} if found is not None else None
 
     def known(tool: object, what: str) -> bool:
         ok = isinstance(tool, str) and tool in names
@@ -442,25 +550,23 @@ def validate_graph(
         for step in _dicts(item.get("steps")):
             label = f"step {step.get('name')!r} of {situation!r}"
             tools = [t for t in step.get("agent_tools") or [] if known(t, label)]
-            if said(step.get("quote"), label):
-                steps.append({**step, "agent_tools": tools})
+            kept = with_quote(step, label)
+            if kept is not None:
+                steps.append({**kept, "agent_tools": tools})
         if not steps:
             dropped.append(f"procedure {situation!r}: no step left")
             continue
+        questions = [said(q, f"question of {situation!r}") for q in _strings(item.get("ask_first"))]
+        conditions = [
+            with_quote(e, f"transfer condition of {situation!r}")
+            for e in _dicts(item.get("escalate"))
+        ]
         procedures.append(
             {
                 **item,
                 "steps": steps,
-                "ask_first": [
-                    q
-                    for q in _strings(item.get("ask_first"))
-                    if said(q, f"question of {situation!r}")
-                ],
-                "escalate": [
-                    e
-                    for e in _dicts(item.get("escalate"))
-                    if said(e.get("quote"), f"transfer condition of {situation!r}")
-                ],
+                "ask_first": [q for q in questions if q is not None],
+                "escalate": [e for e in conditions if e is not None],
             }
         )
     known_fields = {tool: set(fields) for tool, fields in (result_fields or {}).items() if fields}
@@ -478,31 +584,41 @@ def validate_graph(
             )
         return not unknown
 
-    followups = [
-        f
-        for f in _dicts(graph.get("followups"))
-        if fields_known(f)
-        if known(f.get("tool"), "follow-up")
-        and (f.get("who") == "caller" or known(f.get("then"), "follow-up"))
-        and said(f.get("quote"), f"follow-up of {f.get('tool')}")
-    ]
-    limits = [
-        x
-        for x in _dicts(graph.get("limits"))
-        if all(known(t, "limit") for t in x.get("tools") or []) and said(x.get("quote"), "limit")
-    ]
-    effects = [
-        x
-        for x in _dicts(graph.get("effects"))
-        if known(x.get("tool"), "effect") and said(x.get("quote"), "effect")
-    ]
-    requirements = [
-        x
-        for x in _dicts(graph.get("requirements"))
-        if known(x.get("tool"), "requirement") and said(x.get("quote"), "requirement")
-    ]
-    tables = [x for x in _dicts(graph.get("tables")) if said(x.get("quote"), "table")]
-    handoff = [h for h in _strings(graph.get("handoff")) if said(h, "transfer sentence")]
+    def present(items: list[dict[str, Any] | None]) -> list[dict[str, Any]]:
+        return [item for item in items if item is not None]
+
+    followups = present(
+        [
+            with_quote(f, f"follow-up of {f.get('tool')}")
+            for f in _dicts(graph.get("followups"))
+            if fields_known(f)
+            and known(f.get("tool"), "follow-up")
+            and (f.get("who") == "caller" or known(f.get("then"), "follow-up"))
+        ]
+    )
+    limits = present(
+        [
+            with_quote(x, "limit")
+            for x in _dicts(graph.get("limits"))
+            if all(known(t, "limit") for t in x.get("tools") or [])
+        ]
+    )
+    effects = present(
+        [
+            with_quote(x, "effect")
+            for x in _dicts(graph.get("effects"))
+            if known(x.get("tool"), "effect")
+        ]
+    )
+    requirements = present(
+        [
+            with_quote(x, "requirement")
+            for x in _dicts(graph.get("requirements"))
+            if known(x.get("tool"), "requirement")
+        ]
+    )
+    tables = present([with_quote(x, "table") for x in _dicts(graph.get("tables"))])
+    sentences = [said(h, "transfer sentence") for h in _strings(graph.get("handoff"))]
     clean = {
         **graph,
         "procedures": procedures,
@@ -511,7 +627,7 @@ def validate_graph(
         "effects": effects,
         "requirements": requirements,
         "tables": tables,
-        "handoff": handoff,
+        "handoff": [h for h in sentences if h is not None],
         "tool_names": sorted(names),
         "policy_sha256": hashlib.sha256(policy.encode()).hexdigest(),
     }

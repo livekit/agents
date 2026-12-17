@@ -1291,3 +1291,88 @@ async def test_deploy_reads_result_fields_from_a_file(
 
     assert asked == [("google/gemini-4-neon", "low")]
     assert "result fields: data_used_gb, data_limit_gb" in seen[0]
+
+
+# --- quotes the model trimmed or stitched --------------------------------------------------
+
+SUSPENSION_POLICY = """# Line policy
+
+## Line Suspension
+
+If a line is suspended, check the bills first. You are allowed to lift the suspension after the
+user has paid all their **overdue bills**, and then the user must reboot the device.
+
+- Never lift a suspension for a line whose contract has ended.
+
+## Roaming
+
+If the user is travelling, check whether roaming is enabled; if it is not, enable it at no cost.
+"""
+
+
+def quoted(quote: str) -> tuple[str | None, list[str]]:
+    graph = {
+        "procedures": [
+            {
+                "situation": "Line Suspension",
+                "steps": [{"name": "lift", "quote": quote, "agent_tools": []}],
+            }
+        ]
+    }
+    clean, dropped = validate_graph(graph, SUSPENSION_POLICY, [])
+    steps = clean["procedures"][0]["steps"] if clean["procedures"] else []
+    return (steps[0]["quote"] if steps else None), dropped
+
+
+def test_a_trimmed_quote_stands_for_the_policy_text_it_trims() -> None:
+    found, dropped = quoted(
+        "You are allowed to lift the suspension after the user has paid all their overdue"
+    )
+    assert dropped == []
+    assert found == (
+        "You are allowed to lift the suspension after the\nuser has paid all their **overdue"
+    )
+
+
+def test_whitespace_punctuation_case_and_emphasis_do_not_matter() -> None:
+    found, _ = quoted(
+        "you are allowed to lift the SUSPENSION after the user has paid all their overdue bills"
+    )
+    assert found is not None and found.endswith("**overdue bills")
+    found, _ = quoted("Never lift a suspension for a line whose contract has ended")
+    assert found == "Never lift a suspension for a line whose contract has ended."
+    found, _ = quoted(
+        "If the user is travelling, check whether roaming is enabled — if it is not, enable it"
+    )
+    assert found is not None and found.startswith("If the user is travelling")
+
+
+def test_a_quote_stitched_from_clauses_of_one_sentence_stands_for_that_span() -> None:
+    found, dropped = quoted(
+        "You are allowed to lift the suspension after the user has paid all their overdue bills "
+        "and the user must reboot the device"
+    )
+    assert dropped == []
+    assert found is not None
+    assert found.startswith("You are allowed to lift the suspension")
+    assert found.endswith("then the user must reboot the device.")
+    assert found in SUSPENSION_POLICY  # the exact policy text, verbatim
+
+
+def test_an_invented_sentence_is_dropped() -> None:
+    found, dropped = quoted(
+        "You are allowed to lift the suspension as soon as the user asks for it"
+    )
+    assert found is None and "quote not in the policy" in dropped[0]
+    found, _ = quoted("Always transfer the user to a human agent after two failed checks")
+    assert found is None
+
+
+def test_words_spread_over_two_sentences_do_not_count() -> None:
+    found, _ = quoted("check the bills first and lift the suspension after the user has paid")
+    assert found is None
+
+
+def test_a_quote_from_another_section_is_accepted() -> None:
+    found, dropped = quoted("If the user is travelling, check whether roaming is enabled")
+    assert dropped == [] and found == "If the user is travelling, check whether roaming is enabled"

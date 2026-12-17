@@ -33,8 +33,12 @@ python -m livekit.agents.beta.knowledge_graph deploy \
 
 The build's only inputs are the policy text and the tool schemas. It runs an outline pass, then in
 parallel one pass per situation, one for follow-ups and one for limits and tables. Before anything
-is stored, every quoted sentence must appear word for word in the policy and every tool must be one
-of the schemas; what fails is dropped and logged.
+is stored, every quote must stand for policy text and every tool must be one of the schemas; what
+fails is dropped and logged. A quote stands for policy text when its words appear in the policy
+contiguously, or, for a quote of five words or more, when at least 90% of them appear in order
+within one policy sentence (a quote the model trimmed, or stitched from clauses of one sentence).
+The quote is then replaced by the exact policy text it matched. Case, Unicode forms, punctuation,
+markdown emphasis and whitespace are ignored.
 
 From Python:
 
