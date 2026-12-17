@@ -43,6 +43,7 @@ from ..voice.background_audio import (
     PlayHandle,
 )
 from ..voice.events import RunContext
+from ._lookups import choose_from_lookup, choose_from_records, records_from_history
 
 if TYPE_CHECKING:
     from ..voice.io import TurnHandlingOptions
@@ -53,9 +54,12 @@ __all__ = [
     "TwilioConnectorWarmTransfer",
     "WarmTransfer",
     "WorkflowInstructions",
+    "choose_from_lookup",
+    "choose_from_records",
     "is_expired",
     "normalize_date_of_birth",
     "receive_dtmf",
+    "records_from_history",
 ]
 __all__ += _public.__all__
 
