@@ -508,10 +508,14 @@ async def test_server_log_frames_are_logged_at_their_level(drain, caplog):
     with caplog.at_level(logging.DEBUG, logger="livekit.plugins.gradium"):
         await drain(tts, CONN_OPTS)
 
-    logged = [(r.levelno, r.getMessage()) for r in caplog.records]
-    assert (logging.WARNING, "Gradium warning: unused json_config keys: tmep") in logged
-    assert (logging.ERROR, "Gradium error: boom") in logged
-    assert not any("unknown message type" in message for _, message in logged)
+    diagnostics = [
+        (r.levelno, getattr(r, "lk.pii.message"))
+        for r in caplog.records
+        if r.getMessage() == "received a Gradium diagnostic"
+    ]
+    assert (logging.WARNING, "unused json_config keys: tmep") in diagnostics
+    assert (logging.ERROR, "boom") in diagnostics
+    assert not any("unknown Gradium message" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.parametrize("drain", [_drain, _drain_stream])
@@ -523,3 +527,12 @@ async def test_setup_asks_for_server_logs_only_when_enabled(drain, ctor, expecte
     tts, _, ws = _make_tts([READY, AUDIO, EOS], tts_kwargs=ctor)
     await drain(tts, CONN_OPTS)
     assert ws.sent[0].get("log_level") == expected
+
+
+@pytest.mark.parametrize("drain", [_drain, _drain_stream])
+async def test_setup_asks_for_48khz_pcm_by_name(drain):
+    # a bare "pcm" is the model's own rate, which a self-hosted server may not run at
+    tts, _, ws = _make_tts([READY, AUDIO, EOS])
+    await drain(tts, CONN_OPTS)
+    assert ws.sent[0]["output_format"] == "pcm_48000"
+    assert tts.sample_rate == 48000

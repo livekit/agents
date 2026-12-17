@@ -273,7 +273,10 @@ class WarmTransferTask(AgentTask[WarmTransferResult]):
         if participant.kind not in DEFAULT_PARTICIPANT_KINDS:
             return
 
-        logger.info(f"participant disconnected from caller room: {participant.identity}, closing")
+        logger.info(
+            "participant disconnected from the caller room; closing",
+            extra={"participant_identity": participant.identity},
+        )
 
         assert self._caller_room is not None
         self._caller_room.off("participant_disconnected", self._on_caller_participant_disconnected)
@@ -304,20 +307,17 @@ class WarmTransferTask(AgentTask[WarmTransferResult]):
         # create a new room for the human agent
         human_agent_room_name = self._caller_room.name + "-human-agent"
         room = rtc.Room()
-        token = (
-            api.AccessToken()
-            .with_identity(self._caller_room.local_participant.identity)
-            .with_grants(
-                api.VideoGrants(
-                    room_join=True,
-                    room=human_agent_room_name,
-                    can_update_own_metadata=True,
-                    can_publish=True,
-                    can_subscribe=True,
-                )
-            )
-            .with_kind("agent")
-        ).to_jwt()
+        token = await job_ctx.create_participant_token(
+            identity=self._caller_room.local_participant.identity,
+            kind="agent",
+            grants=api.VideoGrants(
+                room_join=True,
+                room=human_agent_room_name,
+                can_update_own_metadata=True,
+                can_publish=True,
+                can_subscribe=True,
+            ),
+        )
 
         logger.debug(
             "connecting to human agent room",
@@ -408,7 +408,13 @@ class WarmTransferTask(AgentTask[WarmTransferResult]):
         # we no longer care about the human agent session. it's supposed to be over
         human_agent_room.off("disconnected", self._on_human_agent_room_close)
 
-        logger.debug(f"moving {self._human_agent_identity} to caller room {self._caller_room.name}")
+        logger.debug(
+            "moving human agent to caller room",
+            extra={
+                "participant_identity": self._human_agent_identity,
+                "room_name": self._caller_room.name,
+            },
+        )
         await job_ctx.api.room.move_participant(
             api.MoveParticipantRequest(
                 room=human_agent_room.name,
@@ -626,7 +632,7 @@ class TwilioConnectorWarmTransferTask(WarmTransferTask):
                     # The call was answered before cancellation reached Twilio.
                     await self._twilio_request(session, path, {"Status": "completed"})
             except Exception:
-                logger.warning("Failed to cancel Twilio call")
+                logger.warning("failed to cancel Twilio call")
 
         pending = tasks.create_task(create_call(dial_from, **call_options))
         try:

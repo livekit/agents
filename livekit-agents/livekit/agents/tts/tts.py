@@ -17,7 +17,7 @@ from livekit import rtc
 from livekit.agents.metrics.base import Metadata
 
 from .._exceptions import APIError, APIStatusError
-from ..log import logger
+from ..log import _api_error_log_fields, logger
 from ..metrics import TTSMetrics
 from ..telemetry import gen_ai as gen_ai_telemetry, trace_types, tracer
 from ..types import (
@@ -446,10 +446,15 @@ class ChunkedStream(ABC):
                 retry_interval = self._conn_options._interval_for_retry(i)
                 self._emit_error(e, recoverable=True)
                 logger.warning(
-                    "failed to synthesize speech: %s, retrying in %ss",
-                    e,
-                    retry_interval,
-                    extra={"tts": self._tts._label, "attempt": i + 1, "streamed": False},
+                    "failed to synthesize speech; retrying",
+                    extra={
+                        "tts": self._tts._label,
+                        "attempt": i + 1,
+                        "streamed": False,
+                        "retry_interval_s": retry_interval,
+                        **_api_error_log_fields(e),
+                    },
+                    exc_info=e,
                 )
 
                 await asyncio.sleep(retry_interval)
@@ -546,6 +551,11 @@ class _ChunkedStreamFromStream(ChunkedStream):
                     output_emitter.push_timed_transcript(timed_transcripts)
 
         output_emitter.flush()
+
+    async def _metrics_monitor_task(self, event_aiter: AsyncIterable[SynthesizedAudio]) -> None:
+        # the inner stream reports this request's usage
+        async for _ in event_aiter:
+            pass
 
 
 class SynthesizeStream(ABC):
@@ -649,7 +659,7 @@ class SynthesizeStream(ABC):
                 if not should_retry:
                     if pushed_duration > 0.0:
                         logger.error(
-                            "TTS failed after partial audio was already sent to the user, skip retrying.",
+                            "TTS failed after partial audio was already sent to the user, skip retrying",
                             extra={
                                 "tts": self._tts._label,
                                 "streamed": True,
@@ -662,10 +672,15 @@ class SynthesizeStream(ABC):
                 retry_interval = self._conn_options._interval_for_retry(i)
                 self._emit_error(e, recoverable=True)
                 logger.warning(
-                    "failed to synthesize speech: %s, retrying in %ss",
-                    e,
-                    retry_interval,
-                    extra={"tts": self._tts._label, "attempt": i + 1, "streamed": True},
+                    "failed to synthesize speech; retrying",
+                    extra={
+                        "tts": self._tts._label,
+                        "attempt": i + 1,
+                        "streamed": True,
+                        "retry_interval_s": retry_interval,
+                        **_api_error_log_fields(e),
+                    },
+                    exc_info=e,
                 )
 
                 await asyncio.sleep(retry_interval)
@@ -760,6 +775,13 @@ class SynthesizeStream(ABC):
             if ev.is_final:
                 _emit_metrics()
 
+        # the stream ended before the final audio of the pushed text
+        if self._started_time and self._mtc_text:
+            self._mtc_pending_texts.append(self._mtc_text)
+            self._mtc_text = ""
+        if self._mtc_pending_texts:
+            _emit_metrics()
+
     def push_text(self, token: str) -> None:
         """Push some text to be synthesized"""
         if not token or self._input_ch.closed:
@@ -777,7 +799,7 @@ class SynthesizeStream(ABC):
                 logger.warning(
                     "SynthesizeStream: handling multiple segments in a single instance is "
                     "deprecated. Please create a new SynthesizeStream instance for each segment. "
-                    "Most TTS plugins now use pooled WebSocket connections via ConnectionPool."
+                    "Most TTS plugins now use pooled WebSocket connections via ConnectionPool"
                 )
                 return
 
@@ -913,7 +935,7 @@ class AudioEmitter:
         self._mime_type = mime_type
 
         if not request_id:
-            logger.warning("no request_id provided for TTS %s", self._label)
+            logger.warning("TTS did not provide a request ID", extra={"tts": self._label})
             request_id = "unknown"
 
         self._started = True
@@ -1337,7 +1359,10 @@ class AudioEmitter:
                         dump_segment()
                         segment_ctx = audio_byte_stream = last_frame = None
                     else:
-                        logger.warning("unknown data type: %s", type(data))
+                        logger.debug(
+                            "ignored an unsupported TTS data type",
+                            extra={"data_type": type(data).__name__},
+                        )
                 else:
                     if isinstance(data, bytes):
                         if not audio_decoder:
@@ -1370,7 +1395,10 @@ class AudioEmitter:
                             dump_segment()
                             audio_decoder = segment_ctx = audio_byte_stream = last_frame = None
                         else:
-                            logger.warning("unknown data type: %s", type(data))
+                            logger.debug(
+                                "ignored an unsupported TTS data type",
+                                extra={"data_type": type(data).__name__},
+                            )
 
         finally:
             if flush_timer is not None:

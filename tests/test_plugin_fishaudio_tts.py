@@ -9,19 +9,19 @@ from livekit.agents.types import NOT_GIVEN
 pytestmark = pytest.mark.plugin("fishaudio")
 
 
-def test_default_model_is_s2_1_pro():
-    """A bare TTS() defaults to the s2.1-pro model."""
+def test_default_model_is_s3_pro():
+    """A bare TTS() defaults to the s3-pro model."""
     from livekit.plugins.fishaudio import TTS
 
     tts = TTS(api_key="test-key")
-    assert tts.model == "s2.1-pro"
+    assert tts.model == "s3-pro"
 
 
 def test_model_variants_accepted():
-    """s1, s2-pro, s2.1-pro, and drama-3 are all accepted."""
+    """s1, s2-pro, s2.1-pro, s3-pro, and drama-3 are all accepted."""
     from livekit.plugins.fishaudio import TTS
 
-    for model in ("s1", "s2-pro", "s2.1-pro", "drama-3"):
+    for model in ("s1", "s2-pro", "s2.1-pro", "s3-pro", "drama-3"):
         assert TTS(api_key="test-key", model=model).model == model
 
 
@@ -274,6 +274,32 @@ def test_normalize_loudness_kept_on_s2_pro_family():
         assert prosody == {"normalize_loudness": False}
 
 
+def test_language_omitted_by_default():
+    """An unset language is absent from the request so Fish detects it from the text."""
+    from livekit.plugins.fishaudio.tts import _build_tts_request
+
+    assert "language" not in _build_tts_request(TTS_opts(), text="hi")
+
+
+def test_constructor_sets_language():
+    """language flows onto the request, normalized to a BCP-47 tag."""
+    from livekit.plugins.fishaudio import TTS
+    from livekit.plugins.fishaudio.tts import _build_tts_request
+
+    tts = TTS(api_key="test-key", language="es_mx")
+    assert _build_tts_request(tts._opts, text="hi")["language"] == "es-MX"
+
+
+def test_update_options_sets_language():
+    """update_options forwards language onto the request."""
+    from livekit.plugins.fishaudio import TTS
+    from livekit.plugins.fishaudio.tts import _build_tts_request
+
+    tts = TTS(api_key="test-key")
+    tts.update_options(language="zh-TW")
+    assert _build_tts_request(tts._opts, text="hi")["language"] == "zh-TW"
+
+
 def TTS_opts(**overrides):
     """Build a _TTSOptions with sensible test defaults, overriding as needed."""
     from livekit.plugins.fishaudio.tts import DEFAULT_BASE_URL, DEFAULT_MODEL, _TTSOptions
@@ -283,6 +309,7 @@ def TTS_opts(**overrides):
         "output_format": "wav",
         "sample_rate": 24000,
         "voice_id": NOT_GIVEN,
+        "language": NOT_GIVEN,
         "base_url": DEFAULT_BASE_URL,
         "api_key": "test-key",
         "latency_mode": "balanced",

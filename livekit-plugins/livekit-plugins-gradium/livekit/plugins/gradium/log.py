@@ -14,5 +14,5 @@ def log_server_message(msg_data: dict[str, Any]) -> None:
     if not isinstance(level, int):
         level = logging.WARNING
     logger.log(
-        level, "Gradium %s: %s", logging.getLevelName(level).lower(), msg_data.get("message")
+        level, "received a Gradium diagnostic", extra={"lk.pii.message": msg_data.get("message")}
     )

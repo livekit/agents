@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -35,12 +36,19 @@ from ..types import (
     NotGivenOr,
 )
 from ..utils import is_given, resolve_env_int
-from ._realtime_models import is_duplex_model, is_realtime_model
+from ._realtime_models import (
+    is_duplex_model,
+    is_google_duplex_model,
+    is_realtime_model,
+    is_translation_model,
+)
 from ._utils import (
     HEADER_INFERENCE_PROVIDER,
     InferenceClass,
     _resolve_provider,
+    access_token_available,
     create_access_token,
+    create_client_access_token,
     extract_quota_usage,
     get_default_inference_url,
     get_inference_headers,
@@ -181,6 +189,7 @@ _MIN_REASONING_EFFORT: dict[str, ReasoningEffort] = {
     "gpt-6-luna": "none",
     "gpt-6-sol": "none",
     "gpt-6.1-sol": "low",
+    "gpt-6.1-terra": "none",
     "gpt-5": "minimal",
     "gpt-5-mini": "minimal",
     "gpt-5-nano": "minimal",
@@ -313,6 +322,7 @@ OpenAIModels = Literal[
     "openai/gpt-6-luna",
     "openai/gpt-6-sol",
     "openai/gpt-6.1-sol",
+    "openai/gpt-6.1-terra",
     "openai/chat-latest",
     "openai/gpt-oss-120b",
 ]
@@ -352,7 +362,15 @@ XAIModels = Literal[
     "xai/grok-4.5",
 ]
 
-LLMModels = OpenAIModels | GoogleModels | KimiModels | DeepSeekModels | ZAIModels | XAIModels
+MetaModels = Literal[
+    "meta/muse-spark-1.3",
+    "meta/muse-wonder-1.0",
+    "meta/muse-ember-1.1",
+]
+
+LLMModels = (
+    OpenAIModels | GoogleModels | KimiModels | DeepSeekModels | ZAIModels | XAIModels | MetaModels
+)
 
 
 PromptCacheOptions: TypeAlias = completion_create_params.PromptCacheOptions
@@ -458,7 +476,7 @@ class LLM(llm.LLM):
         )
         self._check_reasoning()
         self._client = openai.AsyncClient(
-            api_key=create_access_token(self._opts.api_key, self._opts.api_secret),
+            api_key=create_client_access_token(self._opts.api_key, self._opts.api_secret),
             base_url=self._opts.base_url,
             max_retries=0,
             http_client=httpx.AsyncClient(
@@ -470,7 +488,14 @@ class LLM(llm.LLM):
             ),
         )
 
+    def prewarm(self, *, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        # prewarm runs once: without a token yet (token mode, before the job) leave it
+        # for the call that the job makes
+        if access_token_available(self._opts.api_key, self._opts.api_secret):
+            super().prewarm(loop=loop)
+
     async def _prewarm_impl(self) -> None:
+        self._client.api_key = create_access_token(self._opts.api_key, self._opts.api_secret)
         await self._client.models.list()
 
     async def aclose(self) -> None:
@@ -871,11 +896,25 @@ class LLMStream(llm.LLMStream):
 def llm_from_model_string(model: str) -> llm.LLM | llm.RealtimeModel | llm.DuplexModel:
     """Create the inference model a ``llm=`` string names.
 
-    Duplex model strings resolve to :class:`livekit.agents.inference.DuplexModel`,
-    realtime (speech-to-speech) model strings to
+    Gemini Live Duplex model strings resolve to
+    :class:`livekit.agents.inference.GeminiLiveDuplexModel`, other duplex model strings to
+    :class:`livekit.agents.inference.DuplexModel`, realtime (speech-to-speech) model strings to
     :class:`livekit.agents.inference.RealtimeModel`, every other string to
     :class:`livekit.agents.inference.LLM`.
+
+    Raises:
+        ValueError: If the string names a translation model, which holds no conversation;
+            run one with :class:`livekit.agents.inference.TranslationModel` instead.
     """
+    if is_translation_model(model):
+        raise ValueError(f"{model} is a translation model; use inference.TranslationModel")
+
+    if is_google_duplex_model(model):
+        # imported lazily: the realtime package imports this module
+        from .realtime import GeminiLiveDuplexModel
+
+        return GeminiLiveDuplexModel.from_model_string(model)
+
     if is_duplex_model(model):
         # imported lazily: the realtime package imports this module
         from .realtime import DuplexModel

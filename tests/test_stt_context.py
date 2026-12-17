@@ -3,13 +3,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from typing import Any
 
 import pytest
 
 from livekit import rtc
+from livekit.agents.cli.log import JsonFormatter
 from livekit.agents.llm import LLM, ChatContext, ChatMessage, CollectedResponse, FunctionToolCall
 from livekit.agents.stt import STT, RecognizeStream, SpeechEvent, STTCapabilities
+from livekit.agents.telemetry import trace_types
 from livekit.agents.types import NOT_GIVEN, APIConnectOptions, NotGivenOr
 from livekit.agents.utils import AudioBuffer
 from livekit.agents.voice.events import ConversationItemAddedEvent
@@ -272,7 +275,8 @@ async def test_failed_pass_keeps_state() -> None:
 # -- STT binding --
 
 
-async def test_push_only_on_applied_change() -> None:
+async def test_push_only_on_applied_change(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="livekit.agents")
     stt = _RecordingSTT()
     session = _FakeSession()
     d = _detector(
@@ -290,6 +294,10 @@ async def test_push_only_on_applied_change() -> None:
     session.add_user("u2")
     await _drain(d)  # confirm Foo: push
     assert stt.pushed[-1] == ["Acme", "Foo"]
+    record = next(record for record in caplog.records if record.getMessage() == "keyterms changed")
+    assert record.__dict__[trace_types.ATTR_KEYTERMS_ADDED] == 1
+    assert record.__dict__[trace_types.ATTR_KEYTERMS_REMOVED] == 0
+    assert "Foo" not in repr(record.__dict__)
     await d.aclose()
 
 
@@ -541,6 +549,24 @@ def test_parse_tool_call_missing() -> None:
     assert _parse_tool_call([]) == ([], [], [])
     bad = FunctionToolCall(call_id="1", name="record_keyterms", arguments="not json")
     assert _parse_tool_call([bad]) == ([], [], [])
+
+
+def test_invalid_keyterm_arguments_do_not_appear_in_cli_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    call = FunctionToolCall(
+        call_id="1",
+        name="record_keyterms",
+        arguments='["private keyterm"]',
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="livekit.agents"):
+        assert _parse_tool_call([call]) == ([], [], [])
+
+    (record,) = caplog.records
+    fields = json.loads(JsonFormatter().format(record))
+    assert fields[trace_types.ATTR_ERROR_TYPE] == "ValueError"
+    assert "private keyterm" not in json.dumps(fields)
 
 
 def test_parse_tool_call_non_list_term_group() -> None:
