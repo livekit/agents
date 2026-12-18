@@ -120,7 +120,7 @@ Timer/external-event waits are execution scheduling facts, not additional A2A st
 | `GetTask`, `tasks/get` | an actual task, with `historyLength`; Message-only exchanges have none |
 | `ListTasks`, `tasks/list` | tracked work for `contextId`, filtered by status and paged by `pageSize` / `pageToken` |
 | `CancelTask`, `tasks/cancel` | explicit cancellation through the execution owner; terminal tasks are not cancelable |
-| `SubscribeToTask`, `tasks/resubscribe` | currently unsupported; durable execution does not imply event replay |
+| `SubscribeToTask`, `tasks/resubscribe` | with durable streams, the task's events after a cursor, then live ones until its terminal status; otherwise unsupported |
 
 Task methods currently need LiveKit's additional `contextId` beside `id`. A stock client
 that sends only an ID gets `TaskNotFoundError`. This addressing restriction remains separate
@@ -145,8 +145,14 @@ taskless token-delta/tool-event feed; buffer ordinary Message output or define a
 extension. Promotion must occur before publishing task events, and cannot retroactively alter
 an already-returned Message. Client migration and pre-promotion streaming remain review gates.
 
-Events currently have no replay cursor. Reconnect to an actual task with `GetTask` to recover
-its current state/output, not past chunks. A public tool feed needs its own authorization,
+With durable streams (`LIVEKIT_AGENT_DURABLE_STREAMS=1`, Cloud storage only), each event of a
+task is appended to the task's stream before it is sent, and its SSE `id:` is its cursor.
+`SubscribeToTask` with `id`, `contextId` and `offset` (or `Last-Event-ID`) replays the events
+after that cursor, then follows the task until its terminal status closes the stream; without a
+cursor it starts at the task's first event. The caller needs read on the thread. An event the
+stream failed to keep is still sent, without an `id:`; nothing after it is kept, so a reader
+never resumes across a gap. Without durable streams, events have no cursor: reconnect with
+`GetTask` to recover the current state/output, not past chunks. A public tool feed needs its own authorization,
 filtering and reconnect contract; the admin journal is not that feed.
 
 ## Answering a task
@@ -353,7 +359,7 @@ do not need to manufacture them. See [threads](../threads.md) and
 | `InvalidParamsError`        | a message with no `messageId`, params that are not an object; a body over the transport's payload budget |
 | `TaskNotFoundError`         | an unknown task id; a `taskId` not in the message's thread; `tasks/*` with no `contextId` |
 | `TaskNotCancelableError`    | `tasks/cancel` on a terminal task |
-| `UnsupportedOperationError` | a message to a terminal task; a message to a thread whose turn runs, on an endpoint whose policy is `reject`; `SubscribeToTask` (use `GetTask`); `GetExtendedAgentCard` |
+| `UnsupportedOperationError` | a message to a terminal task; a message to a thread whose turn runs, on an endpoint whose policy is `reject`; `SubscribeToTask` without durable streams, or for a task that kept no stream (use `GetTask`); `GetExtendedAgentCard` |
 | `PushNotificationNotSupportedError` | any push notification config method |
 | `VersionNotSupportedError`  | an `A2A-Version` header other than `1.0` |
 | `InternalError`             | the endpoint's request budget is exhausted |

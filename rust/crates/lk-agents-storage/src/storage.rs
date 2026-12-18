@@ -33,6 +33,12 @@ enum Config {
     Cloud { opts: AgentDbOptions, minter: TokenMinter },
 }
 
+/// Set to `1` or `true`, a Cloud namespace's A2A tasks publish their events to durable streams,
+/// which `SubscribeToTask` resumes from.
+const DURABLE_STREAMS_ENV: &str = "LIVEKIT_AGENT_DURABLE_STREAMS";
+/// Where those streams are, instead of `<public API>/v0/agentstore/streams`.
+const STREAMS_URL_ENV: &str = "LIVEKIT_AGENT_STREAMS_URL";
+
 /// The project a local store without options belongs to.
 pub const DEFAULT_PROJECT_ID: &str = "default";
 /// Where `SQLiteStorage()` keeps its project directories instead of `~/.livekit/agent-threads`.
@@ -75,6 +81,14 @@ impl Config {
                 "agentstore url {} is not http(s)",
                 opts.url
             )));
+        }
+        let enabled = std::env::var(DURABLE_STREAMS_ENV)
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if enabled {
+            opts.streams = Some(match std::env::var(STREAMS_URL_ENV) {
+                Ok(base) if !base.is_empty() => base,
+                _ => format!("{}/v0/agentstore/streams", opts.url.trim_end_matches('/')),
+            });
         }
         Ok(Config::Cloud { opts, minter: TokenMinter::new(key, secret)? })
     }
@@ -182,6 +196,16 @@ impl Namespace {
     /// The namespace's backend, opened on first use.
     pub async fn storage(&self) -> Result<Arc<dyn Storage>, StorageError> {
         Ok(self.backend().await?.storage())
+    }
+
+    /// Tasks' durable streams: `None` for a local namespace, or a Cloud one without them.
+    pub async fn task_streams(
+        &self,
+    ) -> Result<Option<crate::backends::agentdb::streams::TaskStreams>, StorageError> {
+        Ok(match self.backend().await? {
+            Backend::Local(_) => None,
+            Backend::Cloud(storage) => storage.task_streams().cloned(),
+        })
     }
 
     /// The A2A work accepted over this namespace, which [`aclose`](HostStorageClass::aclose)
