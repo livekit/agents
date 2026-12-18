@@ -58,11 +58,15 @@ DEFAULT_JSON_CONFIG = FullDuplexTTSJsonConfig()
 
 # `<speaker id="1">` or `<speaker id=1/>`: the text after it goes to speaker 1
 _SPEAKER_TAG = re.compile(r'<speaker\s+id\s*=\s*"?(\d+)"?\s*/?>')
-# Only whitespace outside controls is a safe message boundary. An unfinished control
-# consumes the rest of the buffer until another push completes it (or flush sends it).
+# Allow controls to span deltas, but treat an opener as literal text if its
+# closing delimiter doesn't arrive within this many characters of content.
+_MAX_CONTROL_CONTENT = 128
 _SCRIPT_TOKEN = re.compile(
-    r"(?P<reaction>\[\[.*?(?:\]\]|$))|<[^>]*(?:>|$)|\[[^\]]*(?:\]|$)"
-    r"|(?P<stress>\*\*.*?(?:\*\*|$))|(?P<space>\s+)|(?P<text>[^<\[*\s]+)|.",
+    rf"(?P<reaction>\[\[.{{0,{_MAX_CONTROL_CONTENT}}}?(?:\]\]|\]?\Z))"
+    rf"|<(?=[a-zA-Z/])[^>]{{0,{_MAX_CONTROL_CONTENT}}}(?:>|\Z)"
+    rf"|\[(?!\[)[^\]]{{0,{_MAX_CONTROL_CONTENT}}}(?:\]|\Z)"
+    rf"|(?P<stress>\*\*.{{0,{_MAX_CONTROL_CONTENT}}}?(?:\*\*|\*?\Z))"
+    r"|(?P<space>\s+)|(?P<text>[^<\[*\s]+)|\[\[|\*\*|.",
     re.DOTALL,
 )
 

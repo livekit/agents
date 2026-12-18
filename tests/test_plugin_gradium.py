@@ -674,6 +674,25 @@ async def test_full_duplex_stream_keeps_listener_reaction_with_its_word(separato
         assert any(pair in text for text in texts)
 
 
+@pytest.mark.parametrize("literal", ["< 5", "<3"])
+def test_full_duplex_parser_streams_literal_angle_brackets(literal):
+    parser = full_duplex_tts._ScriptParser(0)
+    assert parser.push("If the value is ") == [(0, "If the value")]
+    assert parser.push(f"{literal} we stop. Then ") == [(0, f"is {literal} we stop.")]
+    assert parser.flush() == [(0, "Then")]
+
+
+@pytest.mark.parametrize("opener", ["<break ", "[", "[[", "**"])
+def test_full_duplex_parser_recovers_from_unclosed_control(opener):
+    parser = full_duplex_tts._ScriptParser(0)
+    assert parser.push(f"Start {opener}") == []
+    prose = "More dialogue follows. " * 10
+    released = [text for _, text in parser.push(prose)]
+    assert released
+    remaining = [text for _, text in parser.flush()]
+    assert " ".join(released + remaining) == f"Start {opener}{prose}".strip()
+
+
 async def test_full_duplex_stream_releases_text_around_controls():
     # Text before and after the reaction still streams with one word of lookahead.
     tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
