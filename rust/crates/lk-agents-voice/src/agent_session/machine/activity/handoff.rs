@@ -20,6 +20,9 @@ pub(crate) struct Handoff {
     queue: VecDeque<(Box<AgentUpdate>, Option<crate::events::RunId>)>,
     /// A user turn decided while a switch runs, delivered to the arriving agent once.
     pub(crate) held_user_turn: Option<HeldUserTurn>,
+    /// While a held turn goes through end of turn again: its `unheard`, for an ungated run's
+    /// report of the turn.
+    pub(crate) delivering_unheard: Option<String>,
     /// The host's `say()` / `generate_reply()` asked while the leaving agent drains, in order.
     /// Replayed on the agent the switch leaves driving, or refused by the close.
     pub(crate) held_speech: Vec<SpeechCommand>,
@@ -46,6 +49,9 @@ enum Phase {
 pub(crate) struct HeldUserTurn {
     pub(crate) info: EndOfTurnInfo,
     pub(crate) edits: Option<Vec<TurnEdit>>,
+    /// The words an ungated AMD run has not heard, when a merged part went through end of turn
+    /// before it was held: the run heard that part then. `None` when it heard none of them.
+    pub(crate) unheard: Option<String>,
 }
 
 pub(crate) enum HandoffEvent {
@@ -303,9 +309,15 @@ impl VoiceDriver {
         if self.activity.in_window() {
             return;
         }
-        if let Some(HeldUserTurn { info, edits }) = self.activity.handoff.held_user_turn.take() {
+        if let Some(HeldUserTurn { info, edits, unheard }) =
+            self.activity.handoff.held_user_turn.take()
+        {
             match edits {
-                None => self.on_end_of_turn(now, info),
+                None => {
+                    self.activity.handoff.delivering_unheard = unheard;
+                    self.on_end_of_turn(now, info);
+                    self.activity.handoff.delivering_unheard = None;
+                }
                 Some(edits) => self.finish_turn(now, info, edits, None),
             }
         }
@@ -344,30 +356,40 @@ impl VoiceDriver {
             let eff = self.activity.audio_recognition.on_commit_verdict(now, &info, &taken);
             self.apply_recognition_effects(eff);
         }
-        let edits = match self.activity.handoff.held_user_turn.take() {
-            Some(HeldUserTurn { info: earlier, edits: earlier_edits }) => {
+        let (edits, unheard) = match self.activity.handoff.held_user_turn.take() {
+            Some(HeldUserTurn {
+                info: earlier,
+                edits: earlier_edits,
+                unheard: earlier_unheard,
+            }) => {
                 // The merged park is the undecided turn; the fresh park's id stays.
                 if edits.is_some() && earlier_edits.is_none() {
                     self.user_turn_renamed(info.turn_id, earlier.turn_id);
                     info.turn_id = earlier.turn_id;
                 }
-                let mut words = earlier.new_transcript.trim().to_owned();
-                if !info.new_transcript.trim().is_empty() {
-                    if !words.is_empty() {
-                        words.push(' ');
-                    }
-                    words.push_str(info.new_transcript.trim());
-                }
-                info.new_transcript = words;
+                // A part with edits went through end of turn before it was held, so an ungated
+                // run heard it then: the merged turn reports only the other words to it.
+                let heard_some =
+                    earlier_edits.is_some() || edits.is_some() || earlier_unheard.is_some();
+                let earlier_unheard = match earlier_edits {
+                    Some(_) => String::new(),
+                    None => earlier_unheard.unwrap_or_else(|| earlier.new_transcript.clone()),
+                };
+                let fresh_unheard = match edits {
+                    Some(_) => "",
+                    None => info.new_transcript.as_str(),
+                };
+                let unheard = heard_some.then(|| joined(&earlier_unheard, fresh_unheard));
+                info.new_transcript = joined(&earlier.new_transcript, &info.new_transcript);
                 if info.metrics.started_speaking_at.is_none() {
                     info.metrics.started_speaking_at = earlier.metrics.started_speaking_at;
                 }
                 // The earlier answer was for the earlier words alone.
-                None
+                (None, unheard)
             }
-            None => edits,
+            None => (edits, None),
         };
-        self.activity.handoff.held_user_turn = Some(HeldUserTurn { info, edits });
+        self.activity.handoff.held_user_turn = Some(HeldUserTurn { info, edits, unheard });
         true
     }
 
@@ -473,5 +495,15 @@ impl super::AgentActivity {
     /// The transition window: from a handoff request through the swap.
     pub(crate) fn in_window(&self) -> bool {
         self.handoff.switching()
+    }
+}
+
+/// Two parts of a turn's words, trimmed and joined by a space.
+fn joined(earlier: &str, later: &str) -> String {
+    let (earlier, later) = (earlier.trim(), later.trim());
+    match (earlier.is_empty(), later.is_empty()) {
+        (true, _) => later.to_owned(),
+        (false, true) => earlier.to_owned(),
+        (false, false) => format!("{earlier} {later}"),
     }
 }

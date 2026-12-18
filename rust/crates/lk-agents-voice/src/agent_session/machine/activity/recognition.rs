@@ -736,7 +736,8 @@ impl VoiceDriver {
         edits: Vec<crate::agent::TurnEdit>,
         settled: Option<crate::amd::ReplyDecision>,
     ) {
-        // Kept for the arriving agent. No AMD run is attached inside a handoff's window.
+        // Kept for the arriving agent. A gated AMD run refuses a handoff, so only an ungated
+        // run can be attached in a handoff's window; it heard this turn at its end of turn.
         if self.activity.in_window() {
             self.hold_user_turn(now, info, Some(edits));
             return;

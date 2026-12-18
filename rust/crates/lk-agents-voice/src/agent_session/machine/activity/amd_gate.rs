@@ -559,11 +559,18 @@ impl VoiceDriver {
         let Some(gate) = self.activity.gate.as_mut() else { return };
         let (run, turn) = (gate.run, info.turn_id);
         if !gate.gates_replies {
-            // An observer hears the commit; the turn goes on as without AMD.
+            // An observer hears the commit; the turn goes on as without AMD. A turn merged in a
+            // handoff's window brings only the words the observer has not heard, and none is no
+            // turn for it.
             let bound = gate.active;
+            let transcript = match self.activity.handoff.delivering_unheard.take() {
+                Some(unheard) if unheard.is_empty() => return,
+                Some(unheard) => unheard,
+                None => info.new_transcript.clone(),
+            };
             return self.observe_amd(AmdObservation::TurnCommitted {
                 turn,
-                transcript: info.new_transcript.clone(),
+                transcript,
                 eot_delay: info.metrics.end_of_turn_delay,
                 skip_reply: info.skip_reply,
                 bound,

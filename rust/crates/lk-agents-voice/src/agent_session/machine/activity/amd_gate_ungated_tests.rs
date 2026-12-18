@@ -360,3 +360,31 @@ fn one_run_at_a_time_whatever_its_mode() {
     g.commit(1, "hello");
     assert!(g.reply_to("hello").is_none(), "the gated run holds its turn");
 }
+
+/// A turn the run heard is held for the arriving agent after its hook, and a newer turn in the
+/// handoff's window joins it: the run hears each word once, the newer turn's when the merged
+/// turn reaches the arriving agent.
+#[test]
+fn a_turn_merged_in_a_handoff_window_is_heard_once() {
+    let mut g = Gate::observing_with(|d| d.activity.hook_bound = Some(Duration::from_secs(10)));
+    g.commit(1, "hello");
+    let turn_hook = g.last_hook();
+    let update = crate::agent_session::tests::agent_update("billing", Some(RequestId(41)));
+    g.send(Command::Activity(ActivityCommand::Update(Box::new(update))));
+    g.hook_done(turn_hook, HookOutcome::Returned);
+    assert!(g.d.activity.handoff.held_user_turn.is_some(), "held for the arriving agent");
+    g.commit(2, "who is this?");
+    // The agents' `on_exit` and `on_enter` return; the merged turn reaches the arriving agent.
+    let mut answered = vec![turn_hook];
+    while g.d.activity.agent != "billing" || g.d.activity.in_window() {
+        let Some(hook) = g.hooks().into_iter().find(|h| !answered.contains(h)) else { break };
+        answered.push(hook);
+        g.hook_done(hook, HookOutcome::Returned);
+        g.advance_to(1_000);
+    }
+    assert_eq!(g.d.activity.agent, "billing");
+    assert_eq!(
+        g.turns_committed(),
+        [(TurnId(1), "hello".to_owned()), (TurnId(2), "who is this?".to_owned())]
+    );
+}
