@@ -266,18 +266,12 @@ class SpeechStream(stt.SpeechStream):
                     }
                 )
             )
-            send_task = asyncio.create_task(self._send_task(ws))
-            recv_task = asyncio.create_task(self._recv_task(monitor))
-            try:
-                await asyncio.wait({send_task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
-                if send_task.done():
-                    send_task.result()
-                    # Input has ended: the last final transcript and the close must follow.
-                    await asyncio.wait_for(recv_task, self._conn_options.timeout)
-                else:
-                    recv_task.result()
-            finally:
-                await utils.aio.gracefully_cancel(send_task, recv_task)
+            drain_started = asyncio.Event()
+            await self._run_connection_tasks(
+                asyncio.create_task(self._send_task(ws, drain_started)),
+                asyncio.create_task(self._recv_task(monitor)),
+                drain_started=drain_started,
+            )
         except asyncio.TimeoutError:
             raise APITimeoutError() from None
         except aiohttp.ClientError as e:
@@ -286,7 +280,9 @@ class SpeechStream(stt.SpeechStream):
             self._report_usage()
             await ws.close()
 
-    async def _send_task(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+    async def _send_task(
+        self, ws: aiohttp.ClientWebSocketResponse, drain_started: asyncio.Event
+    ) -> None:
         # Giggy accepts at most 1 s of PCM per message, so send fixed 50 ms chunks.
         audio_bstream = utils.audio.AudioByteStream(
             sample_rate=SAMPLE_RATE, num_channels=1, samples_per_channel=SAMPLE_RATE // 20
@@ -303,6 +299,7 @@ class SpeechStream(stt.SpeechStream):
         for frame in audio_bstream.flush():
             self._audio_sent += frame.duration
             await ws.send_bytes(frame.data.tobytes())
+        drain_started.set()
         self._stopped = True
         await ws.send_str(json.dumps({"type": "stop"}))
 
