@@ -11,6 +11,7 @@ mod opening;
 mod payload;
 mod realtime;
 mod silence;
+mod ungated;
 
 use lk_agents_abi::Role;
 use lk_agents_fuzz::check::Failure;
