@@ -13,6 +13,25 @@ from .utils import (
     parse_tool_call_arguments,
 )
 
+_TOOL_RESULT_BLOCK_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
+    "text": ("text",),
+    "image": ("source",),
+    "search_result": ("content", "source", "title"),
+    "document": ("source",),
+    "tool_reference": ("tool_name",),
+    "browser_state": ("tabs",),
+}
+
+
+def _is_anthropic_content_block(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    block_type = item.get("type")
+    if not isinstance(block_type, str):
+        return False
+    required_keys = _TOOL_RESULT_BLOCK_REQUIRED_KEYS.get(block_type)
+    return required_keys is not None and all(key in item for key in required_keys)
+
 
 @dataclass
 class AnthropicFormatData:
@@ -80,7 +99,11 @@ def to_chat_ctx(
             result_content: list[Any] | str = msg.output
             try:
                 parsed = json.loads(msg.output)
-                if isinstance(parsed, list):
+                if (
+                    isinstance(parsed, list)
+                    and parsed
+                    and all(_is_anthropic_content_block(item) for item in parsed)
+                ):
                     result_content = parsed
             except (json.JSONDecodeError, TypeError):
                 pass
