@@ -1,0 +1,19 @@
+rust/crates/lk-agents-fuzz/src/rules/amd/dtmf_only_when_allowed.rs
+  s_c262ac6b98d222::t_91309b559bb3c2 12-15,33,62-63,101,103-104,106,248-256
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "84cd2872daa9fe88f9f7cdb7d9d6a07fb6b62591",
+  "prompts": {},
+  "sessions": {
+    "s_c262ac6b98d222": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_c262ac6b98d222",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
