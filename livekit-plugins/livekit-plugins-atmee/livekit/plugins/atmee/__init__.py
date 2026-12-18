@@ -24,34 +24,52 @@ studio or with the Atmee API)::
     await avatar.start(session, room=ctx.room)
     await session.start(agent=..., room=ctx.room)       # the agent's TTS drives the avatar's video
 
+With ``tts=atmee.TTS(avatar_id=...)`` on the agent session, a v2 avatar speaks the
+agent's replies in its own voice (text mode).
+
 See https://docs.livekit.io/agents/models/avatar/plugins/atmee/ for more information.
 """
 
+from ._face import EMOTIONS, Emotion
 from .api import (
     SUPPORTED_AVATAR_VERSIONS,
     AtmeeAPI,
+    AtmeeAvatarBusyError,
     AtmeeAvatarNotReadyError,
     AtmeeAvatarWarmingError,
+    AtmeeConnectionError,
     AtmeeException,
     AtmeeNoCapacityError,
+    AtmeeStatusError,
+    AtmeeTimeoutError,
+    AvatarEngine,
     AvatarInfo,
     AvatarSessionInfo,
     AvatarVersion,
 )
 from .avatar import AvatarSession
+from .tts import TTS
 from .version import __version__
 
 __all__ = [
+    "EMOTIONS",
     "SUPPORTED_AVATAR_VERSIONS",
     "AtmeeAPI",
+    "AtmeeAvatarBusyError",
     "AtmeeAvatarNotReadyError",
     "AtmeeAvatarWarmingError",
+    "AtmeeConnectionError",
     "AtmeeException",
     "AtmeeNoCapacityError",
+    "AtmeeStatusError",
+    "AtmeeTimeoutError",
+    "AvatarEngine",
     "AvatarInfo",
     "AvatarSession",
     "AvatarSessionInfo",
     "AvatarVersion",
+    "Emotion",
+    "TTS",
     "__version__",
 ]
 

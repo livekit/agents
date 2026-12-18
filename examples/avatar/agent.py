@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -25,19 +26,21 @@ from livekit.agents import (
     llm as agents_llm,
 )
 from livekit.agents.llm import function_tool
-from livekit.plugins import lemonslice, tavus
+from livekit.plugins import atmee, lemonslice, tavus
 from livekit.rtc import RpcError, RpcInvocationData
 
 load_dotenv(find_dotenv(usecwd=False))
 logger = logging.getLogger("avatar")
 server = AgentServer()
 
+AnyAvatar = lemonslice.AvatarSession | tavus.AvatarSession | atmee.AvatarSession
+
 
 @dataclass
 class State:
     persona: Persona
-    avatar: lemonslice.AvatarSession | tavus.AvatarSession
-    # lemonslice session id, used by the motion actions; tavus returns none
+    avatar: AnyAvatar
+    # lemonslice session id, used by the motion actions; None for the other providers
     session_id: str | None
 
 
@@ -87,6 +90,52 @@ class EmotionAgent(Agent):
         return f"Your face now shows {emotion}."
 
 
+class AtmeeAgent(Agent):
+    """Agent that speaks with a Cartesia voice and sets the Atmee avatar's face from app code."""
+
+    def __init__(self, persona: Persona, avatar: atmee.AvatarSession) -> None:
+        super().__init__(
+            instructions=compose_instructions(persona),
+            tts=inference.TTS("cartesia/sonic-3.5", voice=persona.voice_id or NOT_GIVEN),
+            chat_ctx=agents_llm.ChatContext.empty(),
+        )
+        self._avatar = avatar
+
+    async def on_enter(self) -> None:
+        # a v2 avatar shows these about 2 s later; a v1 avatar's face follows the
+        # conversation on its own and ignores them
+        self._avatar.set_emotion("warm")
+        self._avatar.gesture("waves hello", seconds=2)
+
+
+class AtmeeTextAgent(Agent):
+    """Agent whose replies an Atmee avatar speaks in its own voice (text mode).
+
+    Text mode needs a v2 avatar: with a v1 avatar each reply raises
+    ``atmee.AtmeeStatusError`` (``code="avatar_has_no_voice"``).
+    """
+
+    def __init__(self, persona: Persona, avatar_id: str) -> None:
+        voice = atmee.TTS(avatar_id=avatar_id)
+        super().__init__(
+            instructions=compose_instructions(persona),
+            tts=voice,
+            expressive=True,
+            use_tts_aligned_transcript=True,
+            chat_ctx=agents_llm.ChatContext.empty(),
+        )
+        self._voice = voice
+
+    async def on_exit(self) -> None:
+        # an agent session never closes its agents' TTS: end the voice's speech session,
+        # billed and counted as a concurrent session, once this agent hands off
+        await self._voice.aclose()
+
+
+def atmee_avatar_id(p: Persona) -> str:
+    return p.avatar_id or os.environ["ATMEE_AVATAR_ID"]
+
+
 @server.rtc_session()
 async def entrypoint(ctx: JobContext) -> None:
     meta = json.loads(ctx.job.metadata) if ctx.job.metadata else {}
@@ -101,9 +150,16 @@ async def entrypoint(ctx: JobContext) -> None:
         ),
     )
 
-    def make_avatar(p: Persona) -> lemonslice.AvatarSession | tavus.AvatarSession:
+    def make_avatar(p: Persona) -> AnyAvatar:
         if p.provider == "tavus":
             return tavus.AvatarSession(face_id=p.face_id or NOT_GIVEN)
+        if p.provider == "atmee":
+            # wait for the avatar in start(), which allows for a cold start (a few minutes
+            # for a v2 avatar after a quiet period); wait_for_join() gives up after 30 s
+            return atmee.AvatarSession(
+                avatar_id=atmee_avatar_id(p),
+                wait_for="avatar_joined",
+            )
         return lemonslice.AvatarSession(
             agent_image_url=p.image_url,
             agent_prompt=p.speaking_prompt,
@@ -115,9 +171,11 @@ async def entrypoint(ctx: JobContext) -> None:
     actions = ActionController()
     ctx.add_shutdown_callback(actions.shutdown)
 
-    def make_agent(p: Persona, avatar: lemonslice.AvatarSession | tavus.AvatarSession) -> Agent:
+    def make_agent(p: Persona, avatar: AnyAvatar) -> Agent:
         if isinstance(avatar, tavus.AvatarSession):
             return EmotionAgent(p, avatar)
+        if isinstance(avatar, atmee.AvatarSession):
+            return AtmeeTextAgent(p, atmee_avatar_id(p)) if p.text_mode else AtmeeAgent(p, avatar)
         if supports_actions(p.id):
             return MotionAgent(p, actions)
         return Agent(
@@ -126,6 +184,8 @@ async def entrypoint(ctx: JobContext) -> None:
             chat_ctx=agents_llm.ChatContext.empty(),
         )
 
+    # connect first: an Atmee avatar publishes its video only once the agent is in the room
+    await ctx.connect()
     avatar = make_avatar(initial)
     session_id = await avatar.start(session, room=ctx.room)
     state = State(persona=initial, avatar=avatar, session_id=session_id)
