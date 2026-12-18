@@ -1,3 +1,5 @@
+from . import meta as meta
+from .gemini_live_duplex import GeminiLiveDuplexModel, GeminiLiveDuplexSession
 from .gpt_live import (
     DecisionEventEnvelope,
     DecisionsOptions,
@@ -16,6 +18,8 @@ __all__ = [
     "DecisionsTrigger",
     "DuplexModel",
     "DuplexSession",
+    "GeminiLiveDuplexModel",
+    "GeminiLiveDuplexSession",
     "OpenAIDuplexOptions",
     "OpenAIResponsesOptions",
     "RealtimeModel",

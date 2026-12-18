@@ -36,7 +36,7 @@ from ...llm._realtime.gpt_live import (
     GPTLiveModel as _GPTLiveModel,
     GPTLiveSession as _GPTLiveSession,
 )
-from .._realtime_models import DuplexModels, OpenAIDuplexModels
+from .._realtime_models import DuplexModels, OpenAIDuplexModels, is_google_duplex_model
 
 # the gateway refuses a session.start it cannot run; reconnecting resends the same one
 _FATAL_ERROR_CODES = frozenset(
@@ -160,6 +160,10 @@ class DuplexModel(_GPTLiveModel):
         """
         if "/" not in model:
             raise ValueError("model must be provider-prefixed, for example 'openai/gpt-live-1'")
+        if is_google_duplex_model(model):
+            raise ValueError(
+                f"{model} is a Gemini Live Duplex model; use inference.GeminiLiveDuplexModel"
+            )
         options: dict[str, Any] = dict(extra_kwargs) if is_given(extra_kwargs) else {}
         if unknown := options.keys() - OpenAIDuplexOptions.__optional_keys__:
             raise ValueError(f"unsupported extra_kwargs for {model}: {sorted(unknown)}")
