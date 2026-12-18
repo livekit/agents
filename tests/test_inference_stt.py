@@ -161,6 +161,8 @@ def test_constructor_normalizes_fallback() -> None:
         ("deepgram", {"diarize": True}, True),
         ("deepgram", {"diarize": False}, False),
         ("xai/stt-1", {"diarize": True}, True),
+        ("meta/muse-voice-transcribe-1.0", {"diarize": True}, True),
+        ("meta/muse-voice-transcribe-1.0", {"language_bias": ["English"]}, False),
         ("assemblyai/universal-streaming", {"speaker_labels": True}, True),
     ],
 )
