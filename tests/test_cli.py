@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import _thread
 import asyncio
 import contextlib
 import io
@@ -496,3 +497,43 @@ def test_thin_cli_sets_dev_mode(
     assert thin_cli.main(argv) == 0
     assert seen_at_import == [dev_mode]
     assert is_dev_mode() is dev_mode
+
+
+def test_ctrl_c_in_audio_mode_key_listener_stops_the_console() -> None:
+    """Ctrl+C read by the key-listener thread (Windows delivers it as a character, not a
+    signal) is forwarded to the main thread's SIGINT handler instead of ending only the thread."""
+    timed_out = threading.Event()
+
+    def _raise_ctrl_c() -> str:
+        raise KeyboardInterrupt
+
+    def _handle_exit(sig: int, frame: Any) -> None:
+        raise _ExitCli()
+
+    def _unblock() -> None:
+        timed_out.set()
+        _thread.interrupt_main()
+
+    console = SimpleNamespace(
+        console=None,
+        input_name="mic",
+        set_microphone_enabled=lambda *a, **k: None,
+        set_speaker_enabled=lambda *a, **k: None,
+    )
+    previous = signal.signal(signal.SIGINT, _handle_exit)
+    safety = threading.Timer(2.0, _unblock)
+    safety.daemon = True
+    try:
+        with (
+            patch.object(_legacy, "readkey", _raise_ctrl_c),
+            patch.object(_legacy, "FrequencyVisualizer"),
+            patch.object(_legacy, "Live"),
+        ):
+            safety.start()
+            with pytest.raises(_ExitCli):
+                _legacy._audio_mode(console, input_device=None, output_device=None)  # type: ignore[arg-type]
+    finally:
+        safety.cancel()
+        signal.signal(signal.SIGINT, previous)
+
+    assert not timed_out.is_set(), "Ctrl+C in the key listener never reached the main thread"
