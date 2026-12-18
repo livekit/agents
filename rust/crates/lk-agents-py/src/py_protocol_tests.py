@@ -133,11 +133,15 @@ async def test_a_voice_question_is_presented_only_after_its_audio_reaches_the_pe
                 "a failed first frame cannot present a question"
             )
 
+            def presented_from_history() -> bool:
+                presented = presentation_id(app.session)
+                assert presented is None or any(
+                    item.id == presented for item in voice.history.items
+                ), "the question reads presented before the history holds it"
+                return presented is not None
+
             retry.release()
-            await until(
-                lambda: presentation_id(app.session) is not None,
-                "the heard question has no receipt",
-            )
+            await until(presented_from_history, "the heard question has no receipt")
             heard = next(
                 item for item in voice.history.items if item.id == presentation_id(app.session)
             )

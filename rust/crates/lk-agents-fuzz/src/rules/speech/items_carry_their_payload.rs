@@ -144,10 +144,13 @@ fn message_names_models(
 /// Whether the session had an STT at `at`: a recognition stream open, and no agent since taken
 /// over without one (its turn, decided as the old one's stream closes, names no STT).
 fn stt_open(r: &Recording, at: &Observed) -> bool {
+    // The session's recogniser: the answering-machine detector's own transcribes for it alone.
     let open = r
         .opened()
         .iter()
-        .filter(|o| o.kind == Kind::Stt && o.at.seq <= at.seq)
+        .filter(|o| {
+            o.kind == Kind::Stt && o.detail != crate::record::Detail::AmdStt && o.at.seq <= at.seq
+        })
         .any(|o| {
             !r.closed().iter().any(|(c, k, n)| *k == Kind::Stt && *n == o.nth && c.seq <= at.seq)
         });
@@ -246,6 +249,7 @@ fn reply(interrupted: bool, llm: Option<MetricsMetadata>) -> Step {
         agent: "agent".into(),
         source: Source::Reply { speech: SpeechId(3), step: 1 },
         visibility: lk_agents_voice::agent::Visibility::Both,
+        presents: Vec::new(),
     })
 }
 
@@ -283,6 +287,7 @@ fn a_restored_turn_corrected() -> Recording {
             agent: "agent".into(),
             source: Source::UserTurn { turn: lk_agents_voice::audio_recognition::TurnId(1) },
             visibility: lk_agents_voice::agent::Visibility::Both,
+            presents: Vec::new(),
         })
     };
     Authored::new()

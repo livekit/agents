@@ -461,10 +461,12 @@ effects have their own commit boundaries.
   fields or releasing the lease. It renews the lease, and leaves the routing state as stored
   when it did not change. The routing state's root history refers to the partition's
   `items` rows written with it, so a voice conversation is stored once in `items` and once in
-  the journal. Private frames keep immutable `value` journal entries holding
-  referenced history revisions; a private fork can retain an older revision of an edited
-  item. Only the compact routing state and its references count against the context-state
-  budget.
+  the journal; a row carries every field of its item (metrics and a call's group the protocol
+  has no field for ride its `extra`), so it reads back as written. Other content (private
+  frames, a dialogue ordered apart from the rows, remote work) is immutable `value` journal
+  entries keyed by a hash of their JSON: equal content is one entry, written once, and a
+  private fork can retain an older revision of an edited item. Only the compact routing state
+  and its references count against the context-state budget.
 - **Fail.** A run that raises discards its uncommitted suffix and staged app writes, records
   `run_ended` and releases the lease. Previously committed conversation checkpoints remain.
   When it raised a storage error (the database lost, or
@@ -763,8 +765,8 @@ that the core or storage producing the event builds; a stored payload of the
 wrong shape for its type is refused when read.
 
 On a call, the voice runtime's own events are recorded as well: agent and
-user state changes, transcripts, interruptions and end-of-turn
-detection. They are the same `AgentSessionEvent`
+user state changes, transcripts, interruptions, end-of-turn and
+answering-machine detection. They are the same `AgentSessionEvent`
 payloads exposed by live session events and are not listed here.
 
 ### Reading it

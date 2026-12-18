@@ -5,9 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use lk_agents_abi::llm::chat_context::protocol::decode_chat_item;
 use serde_json::Value;
 
-use lk_agents_storage::{
-    CommitOptions, Committed, ItemRow, Partition, Run, StorageError, shortuuid,
-};
+use lk_agents_storage::{CommitOptions, Committed, ItemRow, Partition, Run, StorageError};
 
 /// The stored session format. A snapshot of another version is refused, never migrated.
 const STORAGE_VERSION: u64 = 3;
@@ -69,10 +67,11 @@ fn partition_reference(value: &Value) -> bool {
     matches!(value.as_str(), Some(PARTITION_HISTORY | PARTITION_DIALOGUE))
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct SessionItems {
-    /// Canonical encoded value -> immutable journal key; shared fork prefixes reuse entries.
-    values: BTreeMap<String, String>,
+/// The key of a value with this JSON: the first 16 bytes of its SHA-256, in hex.
+fn value_key(encoded: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(encoded.as_bytes());
+    digest[..16].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn invalid(message: impl Into<String>) -> StorageError {
@@ -146,77 +145,66 @@ fn content(state: &mut Value) -> Option<Vec<SessionContent<'_>>> {
     Some(content)
 }
 
-impl SessionItems {
-    fn reference(
-        &mut self,
-        value: &Value,
-        operation: &str,
-        writes: &mut Vec<(String, Value)>,
-        referenced: &mut BTreeMap<String, String>,
-    ) -> Result<String, StorageError> {
-        let encoded = serde_json::to_string(value).map_err(|error| invalid(error.to_string()))?;
-        let key = match self.values.get(&encoded) {
-            Some(key) => key.clone(),
-            None => {
-                let key = format!("{operation}/{}", writes.len());
-                writes.push((key.clone(), value.clone()));
-                self.values.insert(encoded.clone(), key.clone());
-                key
-            }
-        };
-        referenced.insert(encoded, key.clone());
-        Ok(key)
+/// `value` with every object's keys sorted: equal content is one JSON text, whatever order its
+/// keys were built in.
+fn canonical(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let mut fields: Vec<_> = fields.iter().collect();
+            fields.sort_by(|a, b| a.0.cmp(b.0));
+            Value::Object(fields.into_iter().map(|(k, v)| (k.clone(), canonical(v))).collect())
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+        other => other.clone(),
     }
+}
 
-    /// Payload revisions and ordered item-reference lists are immutable. Routing stores one
-    /// list reference per frame, so its size does not grow with the conversation length. The
-    /// root frame's history equal to `items`, the partition's rows written with this snapshot,
-    /// refers to those rows instead of copying them.
-    pub(crate) fn pack(
-        &mut self,
-        state: &Value,
-        operation: &str,
-        items: &[ItemRow],
-    ) -> Result<(Value, Vec<(String, Value)>), StorageError> {
-        let mut packed = state.clone();
-        if content(&mut packed).is_none() {
-            return Ok((packed, Vec::new()));
-        }
-        PartitionViews::new(items)?.refer(&mut packed);
-        let content = content(&mut packed).ok_or_else(|| invalid("invalid session content"))?;
-        let mut writes = Vec::new();
-        let mut referenced = BTreeMap::new();
-        for value in content {
-            let history = match value {
-                SessionContent::Value(value) => {
-                    let key = self.reference(value, operation, &mut writes, &mut referenced)?;
-                    *value = Value::String(key);
-                    continue;
-                }
-                SessionContent::Sequence(value) if partition_reference(value) => continue,
-                SessionContent::Sequence(value) => value,
-            };
-            let values = history.as_array().ok_or_else(|| invalid("invalid session history"))?;
-            let mut references = Vec::with_capacity(values.len());
-            for value in values {
-                references.push(Value::String(self.reference(
-                    value,
-                    operation,
-                    &mut writes,
-                    &mut referenced,
-                )?));
-            }
-            let key =
-                self.reference(&Value::Array(references), operation, &mut writes, &mut referenced)?;
-            *history = Value::String(key);
-        }
-        self.values = referenced;
-        packed
-            .as_object_mut()
-            .ok_or_else(|| invalid("session state must be an object"))?
-            .insert("storage_version".into(), Value::from(STORAGE_VERSION));
-        Ok((packed, writes))
+/// `value` as its key, staged once per write. Equal content has one key, and the database keeps
+/// one value per key, so a value is written once however often a snapshot names it.
+fn reference(value: &Value, staged: &mut BTreeMap<String, Value>) -> Result<String, StorageError> {
+    let encoded =
+        serde_json::to_string(&canonical(value)).map_err(|error| invalid(error.to_string()))?;
+    let key = value_key(&encoded);
+    staged.entry(key.clone()).or_insert_with(|| value.clone());
+    Ok(key)
+}
+
+/// Payload revisions and ordered item-reference lists are immutable values. Routing stores one
+/// list reference per frame, so its size does not grow with the conversation length. The root
+/// frame's history equal to `items`, the partition's rows written with this snapshot, refers to
+/// those rows instead of copying them.
+pub(crate) fn pack(
+    state: &Value,
+    items: &[ItemRow],
+) -> Result<(Value, Vec<(String, Value)>), StorageError> {
+    let mut packed = state.clone();
+    if content(&mut packed).is_none() {
+        return Ok((packed, Vec::new()));
     }
+    PartitionViews::new(items)?.refer(&mut packed);
+    let content = content(&mut packed).ok_or_else(|| invalid("invalid session content"))?;
+    let mut staged = BTreeMap::new();
+    for value in content {
+        let history = match value {
+            SessionContent::Value(value) => {
+                *value = Value::String(reference(value, &mut staged)?);
+                continue;
+            }
+            SessionContent::Sequence(value) if partition_reference(value) => continue,
+            SessionContent::Sequence(value) => value,
+        };
+        let values = history.as_array().ok_or_else(|| invalid("invalid session history"))?;
+        let references = values
+            .iter()
+            .map(|value| reference(value, &mut staged).map(Value::String))
+            .collect::<Result<_, _>>()?;
+        *history = Value::String(reference(&Value::Array(references), &mut staged)?);
+    }
+    packed
+        .as_object_mut()
+        .ok_or_else(|| invalid("session state must be an object"))?
+        .insert("storage_version".into(), Value::from(STORAGE_VERSION));
+    Ok((packed, staged.into_iter().collect()))
 }
 
 fn reference_list(value: &Value) -> Result<Vec<String>, StorageError> {
@@ -240,10 +228,10 @@ pub(crate) async fn hydrate(
     stored: &Partition,
     state: Option<Value>,
     items: &[ItemRow],
-) -> Result<(Option<Value>, SessionItems), StorageError> {
-    let Some(mut state) = state else { return Ok((None, SessionItems::default())) };
+) -> Result<Option<Value>, StorageError> {
+    let Some(mut state) = state else { return Ok(None) };
     if state.get("storage_version").is_none() {
-        return Ok((Some(state), SessionItems::default()));
+        return Ok(Some(state));
     }
     if state.get("storage_version") != Some(&Value::from(STORAGE_VERSION)) {
         return Err(invalid("unsupported stored session version"));
@@ -275,17 +263,8 @@ pub(crate) async fn hydrate(
     }
     let lists = stored.values(&keys).await?;
     let mut item_keys = BTreeSet::new();
-    let mut cache = SessionItems::default();
-    for value in &content {
-        let (SessionContent::Sequence(value) | SessionContent::Value(value)) = value;
-        let key = value.as_str().ok_or_else(|| invalid("invalid session content reference"))?;
-        let stored = lists
-            .get(key)
-            .ok_or_else(|| invalid("session checkpoint references missing content"))?;
-        cache.values.insert(
-            serde_json::to_string(stored).map_err(|error| invalid(error.to_string()))?,
-            key.to_owned(),
-        );
+    if !keys.iter().all(|key| lists.contains_key(key)) {
+        return Err(invalid("session checkpoint references missing content"));
     }
     for value in &content {
         if let SessionContent::Sequence(value) = value {
@@ -294,12 +273,6 @@ pub(crate) async fn hydrate(
         }
     }
     let values = stored.values(&item_keys).await?;
-    for (key, value) in &values {
-        cache.values.insert(
-            serde_json::to_string(value).map_err(|error| invalid(error.to_string()))?,
-            key.clone(),
-        );
-    }
     for value in content {
         let history = match value {
             SessionContent::Value(value) => {
@@ -329,7 +302,7 @@ pub(crate) async fn hydrate(
         .as_object_mut()
         .ok_or_else(|| invalid("invalid stored session state"))?
         .remove("storage_version");
-    Ok((Some(state), cache))
+    Ok(Some(state))
 }
 
 /// Context staging accounts for routing/refs; history payloads are budgeted as item writes,
@@ -355,15 +328,14 @@ pub(crate) fn routing_budget(state: &Value) -> Value {
 /// writes, its referenced content written once.
 pub struct SessionRun {
     run: Run,
-    items: SessionItems,
     state: Option<Value>,
 }
 
 impl SessionRun {
     /// A failed read drops `run`, which ends and releases it.
     pub async fn new(run: Run) -> Result<Self, StorageError> {
-        let (state, items) = hydrate(run.partition(), run.state().cloned(), run.history()).await?;
-        Ok(Self { run, items, state })
+        let state = hydrate(run.partition(), run.state().cloned(), run.history()).await?;
+        Ok(Self { run, state })
     }
 
     pub fn state(&self) -> Option<&Value> {
@@ -374,6 +346,16 @@ impl SessionRun {
         self.state = Some(state);
     }
 
+    /// `state` packed against `rows`. Its values are staged unless the stored state is this
+    /// same packed state, which already names them all.
+    fn stage(&mut self, state: &Value, rows: &[ItemRow]) -> Result<Value, StorageError> {
+        let (packed, values) = pack(state, rows)?;
+        if self.run.state() != Some(&packed) {
+            self.run.stage_values(values);
+        }
+        Ok(packed)
+    }
+
     /// The history and the routing state, durable without ending the run.
     pub async fn checkpoint(
         &mut self,
@@ -382,21 +364,17 @@ impl SessionRun {
     ) -> Result<(), StorageError> {
         let rows: Vec<ItemRow> =
             history.iter().cloned().filter_map(|i| i.item.map(ItemRow::new)).collect();
-        let mut items = self.items.clone();
-        let (packed, values) = items.pack(&state, &shortuuid("checkpoint_"), &rows)?;
-        self.run.stage_values(values);
+        let packed = self.stage(&state, &rows)?;
         self.run.checkpoint(packed, history).await?;
-        self.items = items;
         self.state = Some(state);
         Ok(())
     }
 
     pub async fn commit(&mut self, opts: CommitOptions) -> Result<Committed, StorageError> {
-        if let Some(state) = &self.state {
-            let (packed, values) =
-                self.items.clone().pack(state, &shortuuid("session_item_"), self.run.history())?;
+        if let Some(state) = self.state.clone() {
+            let rows = self.run.history().to_vec();
+            let packed = self.stage(&state, &rows)?;
             self.run.set_state(packed);
-            self.run.stage_values(values);
         }
         self.run.commit(opts).await
     }

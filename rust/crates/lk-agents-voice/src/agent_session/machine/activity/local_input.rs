@@ -19,7 +19,7 @@ use lk_agents_core::session::input;
 
 #[cfg(test)]
 #[path = "local_input_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 #[derive(Debug)]
 enum Owner {
@@ -171,7 +171,7 @@ impl VoiceDriver {
             if let Some(request) = self.session.local_inputs.requests.get_mut(&request_id) {
                 request.registration = Registration::PresentedReference(reference.clone());
             }
-            self.record_effect(VoiceEffect::InputPresented {
+            self.publish_event(crate::events::SessionEvent::InputPresented {
                 requests: vec![reference],
                 message_id,
             });
@@ -540,7 +540,7 @@ impl VoiceDriver {
                             Visibility::Model,
                             &agent,
                         );
-                        self.perform_commit(committed);
+                        self.perform_commit(committed, Vec::new());
                     }
                 }
             }
