@@ -64,8 +64,8 @@ class GeminiLiveDuplexModel(_GeminiLiveDuplexModel):
     ) -> None:
         """
         Instructions and voice are fixed once the session starts; function tools can change. The
-        API has no context seeding and no text input, so the model greets the caller only if its
-        instructions tell it to.
+        model takes no text mid-session: the conversation so far is seeded when an interaction is
+        created, and the model greets the caller only if its instructions say to.
 
         Args:
             model: Provider-prefixed model, for example ``google/gemini-live-duplex-1``.

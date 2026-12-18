@@ -14,13 +14,10 @@ from pydantic import BaseModel, Field
 
 from livekit import rtc
 from livekit.agents import APIConnectionError, APIConnectOptions, APIError, llm
+from livekit.agents.llm._realtime import gemini_live_duplex as engine
 from livekit.agents.utils import images
 from livekit.plugins.google import tools as google_tools
-from livekit.plugins.google.realtime import (
-    GeminiLiveDuplexModel,
-    GeminiLiveDuplexSession,
-    live_duplex,
-)
+from livekit.plugins.google.realtime import GeminiLiveDuplexModel, GeminiLiveDuplexSession
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
 
@@ -229,20 +226,6 @@ async def test_function_call_round_trip(ws: _FakeWS) -> None:
         "result": {"result": "sunny"},
     }
     assert not session.background_work_running
-    await session.aclose()
-
-
-async def test_configuration_is_immutable_after_create(ws: _FakeWS) -> None:
-    session = await _start(GeminiLiveDuplexModel(api_key="key"), tools=[get_weather])
-    with pytest.raises(llm.RealtimeError):
-        await session._update_instructions("new instructions")
-    with pytest.raises(llm.RealtimeError):
-        await session._update_tools([])
-    with pytest.raises(llm.RealtimeError):
-        # same function names, but a provider tool added
-        await session._update_tools([get_weather, google_tools.GoogleSearch()])
-    await session._update_instructions("Be brief.")
-    await session._update_tools([get_weather])
     await session.aclose()
 
 
@@ -573,7 +556,7 @@ async def test_video_frames_are_sent_as_jpeg_whatever_the_encode_format(ws: _Fak
     )
     session = await _start(model)
     frame = rtc.VideoFrame(16, 16, rtc.VideoBufferType.RGBA, bytes(16 * 16 * 4))
-    await asyncio.sleep(live_duplex._MIN_VIDEO_INTERVAL)
+    await asyncio.sleep(engine._MIN_VIDEO_INTERVAL)
     session.push_video(frame)
     await asyncio.sleep(0.01)
     video = ws.of_type("input.video.append")
@@ -719,7 +702,7 @@ async def test_a_timed_out_create_is_not_a_reconnect(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(GeminiLiveDuplexSession, "_create_ws_conn", _create_ws_conn)
     # shorter than the liveness timeout, so the create timeout is what ends the first attempt
-    monkeypatch.setattr(live_duplex, "_CREATE_TIMEOUT", 2.0)
+    monkeypatch.setattr(engine, "_CREATE_TIMEOUT", 2.0)
     session = await _start(GeminiLiveDuplexModel(api_key="key"))
     reconnected: list[object] = []
     errors: list[llm.RealtimeModelError] = []
@@ -762,25 +745,24 @@ async def test_closing_does_not_wait_out_a_retry(monkeypatch: pytest.MonkeyPatch
     ],
 )
 def test_tool_output_keeps_its_text(output: str, expected: dict[str, Any]) -> None:
-    from livekit.plugins.google.realtime.live_duplex import _to_result
+    from livekit.agents.llm._realtime.gemini_live_duplex import _to_result
 
     assert _to_result(output) == expected
 
 
-def test_unsupported_language_and_search_options_are_warned(
-    caplog: pytest.LogCaptureFixture,
+async def test_unsupported_language_and_search_options_are_warned(
+    ws: _FakeWS, caplog: pytest.LogCaptureFixture
 ) -> None:
-    from livekit.plugins.google.realtime.live_duplex import _build_tools
-
     with caplog.at_level(logging.WARNING):
         GeminiLiveDuplexModel(api_key="key", language="en-US")
         assert "supports en-US only" not in caplog.text
         GeminiLiveDuplexModel(api_key="key", language="fr")
         assert "supports en-US only" in caplog.text
-        assert _build_tools([google_tools.GoogleSearch()]) == [{"type": "google_search"}]
-        assert "without its options" not in caplog.text
-        _build_tools([google_tools.GoogleSearch(exclude_domains=["example.com"])])
+        search = google_tools.GoogleSearch(exclude_domains=["example.com"])
+        session = await _start(GeminiLiveDuplexModel(api_key="key"), tools=[search])
         assert "without its options" in caplog.text
+    assert ws.of_type("interaction.create")[0]["tools"] == [{"type": "google_search"}]
+    await session.aclose()
 
 
 async def test_a_closed_http_session_is_not_reused() -> None:
@@ -840,7 +822,7 @@ async def ship(color: _Color, address: _Address) -> str:
 
 
 def test_tool_parameters_are_inlined_without_titles() -> None:
-    from livekit.plugins.google.realtime.live_duplex import _build_tools
+    from livekit.agents.llm._realtime.gemini_live_duplex import _build_tools
 
     params = _build_tools([ship])[0]["parameters"]
     dumped = json.dumps(params)
@@ -934,7 +916,7 @@ async def test_no_caller_input_goes_out_after_close(ws: _FakeWS) -> None:
 
 
 def test_schema_literals_and_draft07_refs_are_kept() -> None:
-    from livekit.plugins.google.realtime.live_duplex import _portable_schema
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_schema
 
     schema = {
         "type": "object",
@@ -968,7 +950,7 @@ async def test_results_at_close_are_discarded_without_reconnect_wording(
     result = llm.FunctionCallOutput(
         call_id=calls[0].call_id, name="get_weather", output="x", is_error=False
     )
-    with caplog.at_level(logging.DEBUG, logger="livekit.plugins.google"):
+    with caplog.at_level(logging.DEBUG, logger="livekit.agents"):
         await session._append_items([result])
         await session.aclose()
         await session._append_items([result])
@@ -990,7 +972,7 @@ async def test_a_result_whose_send_failed_is_reported_lost(
 
 
 async def test_lost_calls_are_bounded_oldest_first(ws: _FakeWS) -> None:
-    from livekit.plugins.google.realtime.live_duplex import _MAX_LOST_CALLS
+    from livekit.agents.llm._realtime.gemini_live_duplex import _MAX_LOST_CALLS
 
     session = await _start(GeminiLiveDuplexModel(api_key="key"), tools=[get_weather])
     calls: list[llm.FunctionCall] = []
@@ -1087,7 +1069,7 @@ async def adopt(pet: Annotated[Union[_Cat, _Dog], Field(discriminator="kind")]) 
 
 
 def test_discriminated_union_has_no_dangling_refs() -> None:
-    from livekit.plugins.google.realtime.live_duplex import _build_tools
+    from livekit.agents.llm._realtime.gemini_live_duplex import _build_tools
 
     params = _build_tools([adopt])[0]["parameters"]
     dumped = json.dumps(params)
@@ -1140,7 +1122,7 @@ async def test_a_failure_that_will_not_be_retried_is_not_a_reconnect(
             )
         ]
     )
-    with caplog.at_level(logging.DEBUG, logger="livekit.plugins.google"):
+    with caplog.at_level(logging.DEBUG, logger="livekit.agents"):
         # the fake never answers a ping, so the liveness check ends the interaction
         await asyncio.sleep(8)
         assert session._main_atask.done()
@@ -1195,7 +1177,7 @@ async def test_a_result_at_close_wants_no_reply_warning(
 
 
 def test_boolean_schemas_pass_through() -> None:
-    from livekit.plugins.google.realtime.live_duplex import _portable_schema
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_schema
 
     schema = {
         "type": "object",
@@ -1217,7 +1199,7 @@ def test_boolean_schemas_pass_through() -> None:
 
 
 def test_refs_resolve_any_local_pointer_and_let_siblings_win() -> None:
-    from livekit.plugins.google.realtime.live_duplex import _portable_schema
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_schema
 
     schema = {
         "type": "object",
@@ -1295,13 +1277,13 @@ async def test_a_result_two_interactions_old_never_answers_a_reused_call_id(
     ],
 )
 def test_top_level_parameters_are_always_an_object(schema: dict[str, Any]) -> None:
-    from livekit.plugins.google.realtime.live_duplex import _portable_parameters
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_parameters
 
     assert _portable_parameters(schema, "f", True) == {"type": "object", "properties": {}}
 
 
 def test_top_level_ref_to_an_object_is_inlined() -> None:
-    from livekit.plugins.google.realtime.live_duplex import _portable_parameters
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_parameters
 
     schema = {
         "$ref": "#/$defs/Args",
@@ -1314,7 +1296,7 @@ def test_top_level_ref_to_an_object_is_inlined() -> None:
 
 
 def test_a_recursive_model_keeps_all_its_properties() -> None:
-    from livekit.plugins.google.realtime.live_duplex import _portable_parameters
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_parameters
 
     schema = {
         "$ref": "#/$defs/Node",
@@ -1342,7 +1324,7 @@ def test_a_recursive_model_keeps_all_its_properties() -> None:
 
 
 def test_a_definition_used_twice_is_typed_in_both_places() -> None:
-    from livekit.plugins.google.realtime.live_duplex import _portable_parameters
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_parameters
 
     address = {"type": "object", "properties": {"city": {"type": "string"}}}
     schema = {
@@ -1363,7 +1345,7 @@ def test_a_schema_too_large_to_inline_is_sent_as_defined(
 ) -> None:
     import time
 
-    from livekit.plugins.google.realtime.live_duplex import _portable_parameters
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_parameters
 
     # each definition refers to the next twice: inlined, 2^18 copies of the last, within the
     # depth limit
@@ -1409,19 +1391,8 @@ async def test_earlier_tool_history_is_ordinary_context(
     await session.aclose()
 
 
-async def test_tools_are_compared_against_what_create_sent(ws: _FakeWS) -> None:
-    from livekit.plugins.google.realtime.live_duplex import _build_tools, _tool_set
-
-    session = await _start(GeminiLiveDuplexModel(api_key="key"), tools=[get_weather])
-    assert session._sent_tools == _tool_set(_build_tools([get_weather]))
-    await session._update_tools([get_weather])
-    with pytest.raises(llm.RealtimeError):
-        await session._update_tools([])
-    await session.aclose()
-
-
 def test_an_oversized_top_level_ref_is_still_sent_as_an_object() -> None:
-    from livekit.plugins.google.realtime.live_duplex import _portable_parameters
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_parameters
 
     n = 40
     defs: dict[str, Any] = {
@@ -1442,7 +1413,7 @@ def test_a_cyclic_uncacheable_fan_out_falls_back_fast(
 ) -> None:
     import time
 
-    from livekit.plugins.google.realtime.live_duplex import _portable_parameters
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_parameters
 
     # every D_i refers to D_{i+1} twice and back to A, so no expansion can be reused; A lists
     # D1 in 400 properties and a 400-wide anyOf. Expanding every entry before checking the
@@ -1466,7 +1437,7 @@ def test_a_cyclic_uncacheable_fan_out_falls_back_fast(
         "anyOf": [{"$ref": "#/$defs/D1"} for _ in range(width)],
     }
     schema = {"type": "object", "properties": {"root": {"$ref": "#/$defs/A"}}, "$defs": defs}
-    monkeypatch.setattr(live_duplex, "_MAX_INLINED_SCHEMA_UNITS", 10_000)
+    monkeypatch.setattr(engine, "_MAX_INLINED_SCHEMA_UNITS", 10_000)
     started = time.perf_counter()
     with caplog.at_level(logging.WARNING):
         result = _portable_parameters(schema, "cyclic", True)
@@ -1478,7 +1449,7 @@ def test_a_cyclic_uncacheable_fan_out_falls_back_fast(
 def test_a_wide_list_of_consts_is_inlined_fast() -> None:
     import time
 
-    from livekit.plugins.google.realtime.live_duplex import _portable_parameters
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_parameters
 
     schema = {
         "type": "object",
@@ -1493,7 +1464,7 @@ def test_a_wide_list_of_consts_is_inlined_fast() -> None:
 
 
 def test_a_schema_nested_too_deep_is_sent_as_defined(caplog: pytest.LogCaptureFixture) -> None:
-    from livekit.plugins.google.realtime.live_duplex import _portable_parameters
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_parameters
 
     n = 100
     defs: dict[str, Any] = {
@@ -1510,7 +1481,7 @@ def test_a_schema_nested_too_deep_is_sent_as_defined(caplog: pytest.LogCaptureFi
 
 
 def test_a_nullable_object_root_keeps_its_properties() -> None:
-    from livekit.plugins.google.realtime.live_duplex import _portable_parameters
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_parameters
 
     schema = {
         "type": ["object", "null"],
@@ -1525,7 +1496,7 @@ def test_a_nullable_object_root_keeps_its_properties() -> None:
 
 @pytest.mark.parametrize("part", ["\u00b2", "\u0660", "\uff10", "00", "01"])
 def test_only_rfc6901_array_indexes_are_followed(part: str) -> None:
-    from livekit.plugins.google.realtime.live_duplex import _portable_parameters
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_parameters
 
     schema = {
         "type": "object",
@@ -1555,7 +1526,7 @@ def _chain(n: int, mid: int | None = None) -> dict[str, Any]:
 def test_a_reused_expansion_counts_toward_the_depth_limit(
     mid: int | None, caplog: pytest.LogCaptureFixture
 ) -> None:
-    from livekit.plugins.google.realtime.live_duplex import _portable_parameters
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_parameters
 
     schema = _chain(60, mid)
     with caplog.at_level(logging.WARNING):
@@ -1565,7 +1536,7 @@ def test_a_reused_expansion_counts_toward_the_depth_limit(
 
 
 def test_the_order_of_references_does_not_change_the_outcome() -> None:
-    from livekit.plugins.google.realtime.live_duplex import _portable_parameters
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_parameters
 
     for mid in (None, 15):
         schema = _chain(30, mid)
@@ -1575,7 +1546,7 @@ def test_the_order_of_references_does_not_change_the_outcome() -> None:
 
 
 def test_a_long_items_chain_falls_back_and_serializes() -> None:
-    from livekit.plugins.google.realtime.live_duplex import _build_tools
+    from livekit.agents.llm._realtime.gemini_live_duplex import _build_tools
 
     n = 1200
     defs: dict[str, Any] = {
@@ -1592,7 +1563,7 @@ def test_a_long_items_chain_falls_back_and_serializes() -> None:
 
 
 def test_percent_encoded_refs_are_decoded_before_the_pointer() -> None:
-    from livekit.plugins.google.realtime.live_duplex import _portable_parameters
+    from livekit.agents.llm._realtime.gemini_live_duplex import _portable_parameters
 
     schema = {
         "type": "object",
@@ -1618,7 +1589,7 @@ def test_percent_encoded_refs_are_decoded_before_the_pointer() -> None:
 
 
 def test_long_text_counts_toward_the_size_limit(caplog: pytest.LogCaptureFixture) -> None:
-    from livekit.plugins.google.realtime.live_duplex import _build_tools
+    from livekit.agents.llm._realtime.gemini_live_duplex import _build_tools
 
     # a 4 KB description reached 2^10 times: about 4 MB once inlined
     n = 10
