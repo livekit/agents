@@ -1,0 +1,30 @@
+rust/crates/lk-agents-fuzz/src/rules/amd/ungated_run_only_observes.rs
+  h_a827ab16c3c189 4-5
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate.rs
+  h_a827ab16c3c189 38,224-242
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/mod.rs
+  h_a827ab16c3c189 339-340
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/mod.rs
+  h_a827ab16c3c189 822-823
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/recognition.rs
+  h_a827ab16c3c189 571
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/speech.rs
+  h_a827ab16c3c189 3,17
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/tools.rs
+  h_a827ab16c3c189 607-608,725-726,779-780
+rust/crates/lk-agents-voice/src/amd/mod.rs
+  h_a827ab16c3c189 27
+rust/crates/lk-agents-voice/src/trace.rs
+  h_a827ab16c3c189 317
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3b069bcb14b6e500141fe41c1cbb08dcfff8f56d",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
