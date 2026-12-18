@@ -9,9 +9,10 @@ use crate::{
 
 // Spec §14 invariant 9: AMD's built-in
 // `send_dtmf_events` is offered once in a reply whose decision set `dtmf`, and in no other
-// request, a preemptive generation included. An agent that defines its own tool with that id
-// keeps it in every request, so the tool appearing outside a DTMF reply is judged only when no
-// request made outside one already carried it. A realtime response takes the session's tools, so
+// request, a preemptive generation included. An agent that declares its own tool with that id
+// keeps it in every request, so a request opened after the declaration may carry it outside a
+// DTMF reply; an ungated run's replies are the session's own and never carry AMD's. A realtime
+// response takes the session's tools, so
 // the session sets them to the decision's tools for the response and restores them after
 // (proposal, Realtime): every response dispatched for a DTMF reply's speech finds the tool among
 // the tools the server last received, every other response does not, and once every DTMF reply's
@@ -29,6 +30,7 @@ impl Rule for DtmfOnlyWhenAllowed {
             missing_from_the_ivr_reply,
             offered_twice,
             offered_to_a_plain_reply,
+            offered_to_an_ungated_reply,
             realtime_tools_never_set,
             realtime_tools_never_restored,
             realtime_tools_left_after_the_reply,
@@ -57,7 +59,8 @@ impl Rule for DtmfOnlyWhenAllowed {
                 });
             }
         }
-        let agents_own_tool = amd.agent_declared_at(SEND_DTMF_TOOL).is_some();
+        let declared = amd.agent_declared_at(SEND_DTMF_TOOL);
+        let agents_own_tool = declared.is_some();
         let mut dtmf_responses = std::collections::BTreeSet::new();
         let mut dtmf_speeches = Vec::new();
         for turn in amd.gated_turns() {
@@ -95,17 +98,12 @@ impl Rule for DtmfOnlyWhenAllowed {
                 });
             }
         }
-        let carrying: Vec<_> = amd
-            .requests()
-            .into_iter()
+        let outside: Vec<_> = (amd.requests().into_iter())
             .filter(|q| q.tools.iter().any(|t| t == SEND_DTMF_TOOL))
+            .filter(|q| !ivr_requests.contains(&q.chat))
+            .filter(|q| declared.is_none_or(|at| q.opened < at))
             .collect();
-        let agents_own = carrying.iter().any(|q| !ivr_requests.contains(&q.chat))
-            && carrying.iter().any(|q| amd.gated_at(q.opened).is_none());
-        if agents_own {
-            return;
-        }
-        for request in carrying.iter().filter(|q| !ivr_requests.contains(&q.chat)) {
+        for request in &outside {
             check.expect_with(Subject::Resource(Kind::Chat, request.chat), false, || {
                 format!("request {} offered AMD's DTMF tool outside an IVR reply", request.chat)
             });
@@ -243,6 +241,15 @@ fn offered_to_a_plain_reply() -> Recording {
         .sent(Input::AmdAttach { gate_replies: true })
         .user_turn(Some(1), 1, "hello this is Sam")
         .sent(Input::AmdDecide { turn: Ref::new(0), verdict: AmdVerdict::Allow })
+        .request(10, 1, "hello this is Sam", &[], &[SEND_DTMF_TOOL])
+        .done()
+}
+
+/// An agent that declares no DTMF tool answers a turn under an ungated run: the tool is AMD's.
+fn offered_to_an_ungated_reply() -> Recording {
+    Authored::new()
+        .sent(Input::AmdAttach { gate_replies: false })
+        .user_turn(None, 1, "hello this is Sam")
         .request(10, 1, "hello this is Sam", &[], &[SEND_DTMF_TOOL])
         .done()
 }
