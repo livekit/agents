@@ -218,19 +218,38 @@ async def test_extensible_pcm_is_played() -> None:
     assert rates == {24000}
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
-        make_wav(PCM, extra=False)[:-100],  # cut inside `data`
-        make_wav(PCM, extra=False)[:30],  # cut before `data`
-    ],
-)
-async def test_truncated_body_is_an_error(body: bytes) -> None:
-    fake = FakeVoicefinder(body=body)
+async def test_body_cut_before_audio_is_retried() -> None:
+    fake = FakeVoicefinder(body=make_wav(PCM, extra=False)[:30])  # cut before `data`
     async with serve(fake) as tts:
         with pytest.raises(APIConnectionError) as exc:
             await _synthesize(tts, "Hello there.")
     assert exc.value.retryable
+
+
+async def test_body_cut_after_audio_is_not_replayed() -> None:
+    # part of the sentence was already played: a retry would repeat its opening words
+    fake = FakeVoicefinder(body=make_wav(PCM, extra=False)[:-100])  # cut inside `data`
+    retries = APIConnectOptions(max_retry=2, timeout=2.0, retry_interval=0.0)
+    async with serve(fake) as tts:
+        pcm = b""
+        with pytest.raises(APIError) as exc:
+            async with tts.synthesize("Hello there.", conn_options=retries) as stream:
+                async for ev in stream:
+                    pcm += bytes(ev.frame.data.cast("b"))
+    assert not exc.value.retryable
+    assert len(fake.requests) == 1
+    assert len(pcm) < 2 * len(PCM)  # the audio was not played a second time
+
+
+async def test_rejected_model_switch_keeps_the_voice() -> None:
+    fake = FakeVoicefinder()
+    async with serve(fake, voice="v1") as tts:
+        with pytest.raises(ValueError):
+            tts.update_options(model="pulsar-1", voice="v2")
+        await _synthesize(tts, "Hello there.")
+    (req,) = fake.requests
+    assert req["voice"] == "v1"
+    assert req["json"]["model_id"] == "voyager-1"
 
 
 async def test_data_of_unknown_size_reads_to_the_end() -> None:

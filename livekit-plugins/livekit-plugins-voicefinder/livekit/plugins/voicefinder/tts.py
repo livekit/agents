@@ -185,7 +185,9 @@ class TTS(tts.TTS):
             connect_cb=self._connect_ws,
             close_cb=self._close_ws,
             max_session_duration=PULSAR_MAX_SESSION_DURATION,
-            mark_refreshed_on_get=True,
+            # the gateway closes sockets after PULSAR_MAX_SESSION_DURATION, so a socket's age
+            # must not reset on reuse, or a busy conversation keeps it past that point
+            mark_refreshed_on_get=False,
         )
         self._streams = weakref.WeakSet[SynthesizeStream]()
         self._sentence_tokenizer = (
@@ -258,14 +260,15 @@ class TTS(tts.TTS):
             emotion_intensity (float): How strongly emotion tags come through, 1 to 6.
             instruct (str): A short read-style hint, up to 100 characters.
         """
+        # validate before writing anything, so a rejected call leaves every option unchanged
+        if is_given(model) and _is_pulsar(model) != _is_pulsar(self._opts.model):
+            raise ValueError(
+                "model cannot switch between voyager-1 and pulsar-1 on an existing TTS; "
+                "create a new voicefinder.TTS instead"
+            )
         if is_given(voice):
             self._opts.voice = voice
         if is_given(model):
-            if _is_pulsar(model) != _is_pulsar(self._opts.model):
-                raise ValueError(
-                    "model cannot switch between voyager-1 and pulsar-1 on an existing TTS; "
-                    "create a new voicefinder.TTS instead"
-                )
             self._opts.model = model
         if is_given(language):
             self._opts.language = language
@@ -409,6 +412,7 @@ class ChunkedStream(tts.ChunkedStream):
                 output_emitter._note_provider_request_id(request_id or "")
 
                 parser = WavParser()
+                emitted = False
                 async for data, _ in resp.content.iter_chunks():
                     pcm = parser.feed(data)
                     fmt = parser.format
@@ -422,13 +426,20 @@ class ChunkedStream(tts.ChunkedStream):
                         )
                     if pcm:
                         output_emitter.push(pcm)
-                parser.finish()
+                        emitted = True
+                try:
+                    parser.finish()
+                except WavTruncatedError as e:
+                    if emitted:
+                        # part of the sentence has already been played: a retry would start it
+                        # again from the beginning and repeat those words, so fail instead
+                        raise APIError(str(e), retryable=False) from None
+                    raise
                 output_emitter.flush()
         except asyncio.TimeoutError:
             raise APITimeoutError() from None
         except WavTruncatedError as e:
-            # the connection dropped mid-body: a transport failure, retried like one (the
-            # framework discards the partial audio and restarts under a new request id)
+            # the body ended before any audio: a transport failure, retried like one
             raise APIConnectionError(str(e)) from None
         except WavFormatError as e:
             raise APIError(str(e), retryable=False) from None
