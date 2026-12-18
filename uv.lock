@@ -23,6 +23,7 @@ required-markers = [
 members = [
     "livekit-agents",
     "livekit-example-avatar",
+    "livekit-example-data-capture-sim",
     "livekit-example-drive-thru",
     "livekit-example-expressive-agent",
     "livekit-example-frontdesk",
@@ -30,8 +31,12 @@ members = [
     "livekit-example-homepage",
     "livekit-example-hotel-receptionist",
     "livekit-example-inference",
+    "livekit-example-other",
+    "livekit-example-primitives",
     "livekit-example-survey",
+    "livekit-example-telephony",
     "livekit-example-voice-agents",
+    "livekit-example-warm-transfer",
     "livekit-plugins-aircaps",
     "livekit-plugins-anam",
     "livekit-plugins-anthropic",
@@ -2982,6 +2987,21 @@ requires-dist = [
 ]
 
 [[package]]
+name = "livekit-example-data-capture-sim"
+version = "0"
+source = { virtual = "examples/data_capture_sim" }
+dependencies = [
+    { name = "livekit-agents" },
+    { name = "python-dotenv" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "livekit-agents", editable = "livekit-agents" },
+    { name = "python-dotenv", specifier = ">=1.0.0" },
+]
+
+[[package]]
 name = "livekit-example-drive-thru"
 version = "0"
 source = { virtual = "examples/drive_thru" }
@@ -3121,6 +3141,46 @@ requires-dist = [
 ]
 
 [[package]]
+name = "livekit-example-other"
+version = "0"
+source = { virtual = "examples/other" }
+dependencies = [
+    { name = "livekit-agents" },
+    { name = "livekit-plugins-deepgram" },
+    { name = "livekit-plugins-elevenlabs" },
+    { name = "livekit-plugins-google" },
+    { name = "python-dotenv" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "livekit-agents", editable = "livekit-agents" },
+    { name = "livekit-plugins-deepgram", editable = "livekit-plugins/livekit-plugins-deepgram" },
+    { name = "livekit-plugins-elevenlabs", editable = "livekit-plugins/livekit-plugins-elevenlabs" },
+    { name = "livekit-plugins-google", editable = "livekit-plugins/livekit-plugins-google" },
+    { name = "python-dotenv", specifier = ">=1.0.0" },
+]
+
+[[package]]
+name = "livekit-example-primitives"
+version = "0"
+source = { virtual = "examples/primitives" }
+dependencies = [
+    { name = "livekit-agents" },
+    { name = "livekit-plugins-openai" },
+    { name = "protobuf" },
+    { name = "python-dotenv" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "livekit-agents", editable = "livekit-agents" },
+    { name = "livekit-plugins-openai", editable = "livekit-plugins/livekit-plugins-openai" },
+    { name = "protobuf", specifier = ">=3" },
+    { name = "python-dotenv", specifier = ">=1.0.0" },
+]
+
+[[package]]
 name = "livekit-example-survey"
 version = "0"
 source = { virtual = "examples/survey" }
@@ -3146,6 +3206,25 @@ requires-dist = [
 ]
 
 [[package]]
+name = "livekit-example-telephony"
+version = "0"
+source = { virtual = "examples/telephony" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "livekit-agents" },
+    { name = "livekit-plugins-ai-coustics" },
+    { name = "python-dotenv" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiohttp", specifier = ">=3.9.0" },
+    { name = "livekit-agents", editable = "livekit-agents" },
+    { name = "livekit-plugins-ai-coustics", specifier = "~=0.3.5" },
+    { name = "python-dotenv", specifier = ">=1.0.0" },
+]
+
+[[package]]
 name = "livekit-example-voice-agents"
 version = "0"
 source = { virtual = "examples/voice_agents" }
@@ -3160,6 +3239,23 @@ requires-dist = [
     { name = "duckduckgo-search", specifier = ">=8.0" },
     { name = "livekit-agents", extras = ["openai", "elevenlabs", "deepgram", "silero", "turn-detector", "mcp"], editable = "livekit-agents" },
     { name = "python-dotenv", specifier = ">=1.0" },
+]
+
+[[package]]
+name = "livekit-example-warm-transfer"
+version = "0"
+source = { virtual = "examples/warm-transfer" }
+dependencies = [
+    { name = "livekit-agents" },
+    { name = "livekit-plugins-noise-cancellation" },
+    { name = "python-dotenv" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "livekit-agents", editable = "livekit-agents" },
+    { name = "livekit-plugins-noise-cancellation", specifier = ">=0.2" },
+    { name = "python-dotenv", specifier = ">=1.0.0" },
 ]
 
 [[package]]
@@ -3948,6 +4044,21 @@ dependencies = [
 requires-dist = [
     { name = "livekit-agents", editable = "livekit-agents" },
     { name = "nltk", specifier = ">=3.9.1,<4" },
+]
+
+[[package]]
+name = "livekit-plugins-noise-cancellation"
+version = "0.3.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "livekit" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/96/04/07bae58d18b065a3c487d2d201ca8ec56b08bed6ab26e544cbebd5447409/livekit_plugins_noise_cancellation-0.3.3-py3-none-macosx_10_9_x86_64.whl", hash = "sha256:668556be7c8a781facf1d0e04008408598aea454f899053588a714f7de9155b0", size = 66623987, upload-time = "2026-11-06T14:38:31.341Z" },
+    { url = "https://files.pythonhosted.org/packages/09/2f/5b8a5982a2900ae300f944683f0d754fd96324de0258b132c5fab2d8347d/livekit_plugins_noise_cancellation-0.3.3-py3-none-macosx_11_0_arm64.whl", hash = "sha256:107b506a762875c090d9c04c0631742add52b9ba61cefb035f541e48e5a0b754", size = 65126442, upload-time = "2026-11-06T14:38:36.382Z" },
+    { url = "https://files.pythonhosted.org/packages/11/94/9d9dd25bec9f0f300125fd7fa9a96a585271d7b2fe5bab5592fdf8a1418a/livekit_plugins_noise_cancellation-0.3.3-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:a0bb59c7d5061e487a9c4d90f25d8ca3e0cc228d9b598fe0f1af1b25c1f5a38b", size = 70828028, upload-time = "2026-11-06T14:38:41.689Z" },
+    { url = "https://files.pythonhosted.org/packages/50/3f/f8a0c20a88afedb4072f28bf2c4d7b9ea452e56facba840bfef64535e194/livekit_plugins_noise_cancellation-0.3.3-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:57d175a38ff726638e66a9aa50a2a9712773667a3da556fbdd46bc20ff85fbdc", size = 73609094, upload-time = "2026-11-06T14:38:47.566Z" },
+    { url = "https://files.pythonhosted.org/packages/e9/7c/4104604b1f47720019199a4db434f02c81fe4bb675231aef7aa92e459dee/livekit_plugins_noise_cancellation-0.3.3-py3-none-win_amd64.whl", hash = "sha256:6ddd6f7fb255db0b02309e50e6a193d0ae57dd5624e1045b3e00e9dddec71d33", size = 66307824, upload-time = "2026-11-06T14:38:53.316Z" },
 ]
 
 [[package]]
