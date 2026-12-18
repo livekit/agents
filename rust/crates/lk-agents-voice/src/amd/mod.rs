@@ -74,6 +74,12 @@ pub enum AmdObservation {
     UserSpeech(UserSpeechObservation),
     /// Executed tool calls, for DTMF in classifier history (spec §11.1).
     ToolsExecuted { calls: Vec<ToolCallRecord> },
+    /// Whether the current agent's realtime model detects the turns on the server. Sent at
+    /// attach, then on change: a handoff can change it (spec §17.3).
+    TurnDetection { server: bool },
+    /// The application committed a turn that ends in no end of turn, because the session has no
+    /// STT. Only an ungated run hears it; a gated commit goes through end of turn.
+    ManualCommit { at: Ts },
     /// The session applied `Detach` and removed the gate.
     Detached { run: AmdRunId },
 }
@@ -202,6 +208,11 @@ pub enum DetachCancel {
 }
 
 /// Session commands for AMD. Producer: the host or a test; handler: the session's gate.
+///
+/// `gate_replies` picks the run's mode. A gated run installs the reply gate. An ungated run
+/// (`gate_replies=False`, spec §17) installs an observer: the session reports the same
+/// observations where they exist without a gate, never holds authorization, and takes every path
+/// it takes without AMD, except that it discards participant audio until `Activated`.
 #[derive(Debug, lk_agents_abi::Vocabulary)]
 #[vocabulary(kind = AmdCommandKind)]
 #[allow(
@@ -218,12 +229,13 @@ pub enum AmdCommand {
         run: AmdRunId,
         dtmf_tool: lk_agents_abi::ToolSpec,
         amd_stt: bool,
+        gate_replies: bool,
         call: Option<RequestId>,
     },
     /// The attach's refusals, in its order, with nothing installed: `AMD.__aenter__` checks the
     /// session before it creates the models it names by string, and a refused instance stays
     /// unentered. Answered with [`Answer::AmdAttach`](crate::agent_session::Answer::AmdAttach).
-    Check { amd_stt: bool, call: Option<RequestId> },
+    Check { amd_stt: bool, gate_replies: bool, call: Option<RequestId> },
 }
 
 /// Why the session refused to attach a run.
@@ -236,17 +248,27 @@ pub enum AmdAttachRefused {
     #[error("finish the AgentTask before entering AMD")]
     TaskRunning,
     /// The realtime server detects turns and starts its replies itself, past the gate.
-    #[error("amd requires client-side turn detection with realtime models")]
+    #[error(
+        "amd requires client-side turn detection with realtime models; set gate_replies=False to only detect"
+    )]
     RealtimeServerTurnDetection,
     /// The realtime model cannot take a response's instructions and tools, or replies to tool
     /// results on its own.
     #[error(
-        "amd requires a realtime model with per-response tools and client-controlled tool replies"
+        "amd requires a realtime model with per-response tools and client-controlled tool replies; set gate_replies=False to only detect"
     )]
     RealtimeTools,
-    /// A realtime model with neither session STT nor AMD's own: AMD would classify nothing.
+    /// A realtime model with client-side turn detection and neither session STT nor AMD's own:
+    /// AMD would classify nothing.
     #[error("amd requires session STT or AMD STT with realtime models")]
     RealtimeNoStt,
-    #[error("the session is closing")]
+    /// Ungated, a realtime model that detects turns itself, with no session STT, no AMD STT and
+    /// no user transcription: no transcript would reach AMD.
+    #[error(
+        "amd requires session STT, AMD STT, or user transcription with server-side turn detection"
+    )]
+    RealtimeNoTranscript,
+    /// The close already stopped the run it knew of, so nothing would stop this one.
+    #[error("VoiceSession is closing")]
     Closing,
 }

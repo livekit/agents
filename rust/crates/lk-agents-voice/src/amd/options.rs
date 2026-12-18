@@ -31,6 +31,10 @@ pub struct AmdOptions {
     pub opening_instructions: Option<String>,
     /// Discard SIP audio until the call is answered.
     pub wait_until_answered: bool,
+    /// Hold each reply until its turn's prediction. False only listens and classifies (spec
+    /// §17): the stage instructions, `human_instructions` and `machine_silence_threshold` are
+    /// ignored, and every machine stage is one the application handles.
+    pub gate_replies: bool,
     /// Silent, inactive time before completion outside `machine-vm`.
     pub idle_timeout: Duration,
     /// Silent, inactive time in `machine-vm`.
@@ -57,6 +61,7 @@ impl Default for AmdOptions {
             opening_text: None,
             opening_instructions: None,
             wait_until_answered: true,
+            gate_replies: true,
             idle_timeout: Duration::from_secs(10),
             voicemail_idle_timeout: Duration::from_secs(10),
             timeout: Duration::from_secs(60),
@@ -114,8 +119,12 @@ impl AmdOptions {
         }
     }
 
-    /// A stage's reply instructions as configured; `None` for a stage without any.
+    /// A stage's reply instructions as configured; `None` for a stage without any, and for every
+    /// stage of an ungated run.
     pub fn instructions(&self, stage: Stage) -> Option<&str> {
+        if !self.gate_replies {
+            return None;
+        }
         match stage {
             Stage::MachineScreening => self.screening_instructions.as_deref(),
             Stage::MachineVm => self.voicemail_instructions.as_deref(),
@@ -126,7 +135,7 @@ impl AmdOptions {
     }
 
     /// `_returns_early`: entering this machine stage completes AMD, because its instructions are
-    /// `None` (spec §9.5).
+    /// `None` (spec §9.5). Ungated, every machine stage does (spec §17.4).
     pub fn returns_early(&self, stage: Stage) -> bool {
         matches!(stage, Stage::MachineScreening | Stage::MachineVm | Stage::MachineIvr)
             && self.instructions(stage).is_none()

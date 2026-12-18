@@ -3520,14 +3520,20 @@ impl VoiceSession {
     }
 
     /// `AMD.__aenter__`'s session checks, in its order, with nothing attached: the error it
-    /// raises when the session cannot run AMD now. `amd_stt` says the run brings its own STT.
+    /// raises when the session cannot run AMD now. `amd_stt` says the run brings its own STT;
+    /// `gate_replies` says it holds replies, and false skips the checks only a gated run needs.
     /// A handoff asked before the check is in flight for it.
-    #[pyo3(signature = (amd_stt))]
-    fn check_amd<'py>(&self, py: Python<'py>, amd_stt: bool) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (amd_stt, gate_replies))]
+    fn check_amd<'py>(
+        &self,
+        py: Python<'py>,
+        amd_stt: bool,
+        gate_replies: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let this = ::std::sync::Arc::clone(&self.0);
         crate::py_calls::future_into_py(py, async move {
-            let () = <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::check_amd(&this, amd_stt)
+            let () = <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::check_amd(&this, amd_stt, gate_replies)
                 .await.map_err(|e: ::lk_agents_abi::voice::amd::AmdEnterRefused| <::lk_agents_abi::voice::amd::AmdEnterRefused as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
         })

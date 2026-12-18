@@ -65,6 +65,33 @@ impl VoiceDriver {
         }
     }
 
+    /// Why an ungated run cannot run on this realtime session (spec §17.1): with client-side
+    /// detection nothing transcribes the callee; with server-side detection no transcript at all
+    /// would reach AMD, neither session STT, AMD's own, nor the model's user transcription.
+    pub(crate) fn realtime_ungated_amd_refusal(&self, amd_stt: bool) -> Option<AmdAttachRefused> {
+        let rt = self.activity.realtime_activity()?;
+        let stt = self.activity.audio_recognition.stt_enabled() || amd_stt;
+        if !rt.server_segments() {
+            (!stt).then_some(AmdAttachRefused::RealtimeNoStt)
+        } else {
+            let transcribes = rt.session.capabilities.user_transcription;
+            (!stt && !transcribes).then_some(AmdAttachRefused::RealtimeNoTranscript)
+        }
+    }
+
+    /// An ungated run with server-side detection and no STT of its own classifies the model's
+    /// transcript, which comes late.
+    pub(crate) fn warn_late_realtime_transcript(&mut self, amd_stt: bool) {
+        let late = self
+            .activity
+            .realtime_activity()
+            .is_some_and(|rt| rt.server_segments() && rt.session.capabilities.user_transcription);
+        if late && !amd_stt {
+            let message = "amd classifies the realtime model's own transcript, which arrives late; set an AMD STT to detect faster";
+            self.diagnose(crate::events::DiagnosticEvent::warning(message));
+        }
+    }
+
     /// A turn committed under the gate asks for a reply: its audio becomes the server's user item
     /// now, before the decision.
     pub(crate) fn realtime_gate_commit(&mut self) {

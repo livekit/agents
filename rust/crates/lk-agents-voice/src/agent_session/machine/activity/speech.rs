@@ -118,7 +118,7 @@ impl VoiceDriver {
             return self.activity.handoff.held_speech.push(cmd);
         }
         // AMD owns replies while it runs; only its opening speaks before a prediction.
-        if self.activity.amd_attached() {
+        if self.activity.amd_gated() {
             match cmd {
                 SpeechCommand::Say { call, .. } => {
                     return self.fail_waiter(call, SpeechKind::Say, SAY_UNDER_AMD_REFUSED);

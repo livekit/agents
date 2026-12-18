@@ -99,9 +99,9 @@ impl super::AgentActivity {
         // still reads the model's capability, an existing divergence. The value also decides
         // `cancel_false_interruption`, so under the gate a model whose server detection the
         // session switched off cancels a pending false interruption at commit, as in Python.
-        let rt_turn_detection = self.realtime_activity().is_some_and(|rt| match self.gate {
-            Some(_) => rt.server_segments(),
-            None => rt.session.capabilities.turn_detection,
+        let rt_turn_detection = self.realtime_activity().is_some_and(|rt| match self.amd_gated() {
+            true => rt.server_segments(),
+            false => rt.session.capabilities.turn_detection,
         });
         let decision = decide_commit(&CommitInputs {
             // Scheduling stays paused through the close's hard edge.
@@ -112,10 +112,10 @@ impl super::AgentActivity {
             manual_turn_detection: self.audio_recognition.turn_detection_mode()
                 == crate::audio_recognition::TurnDetectionMode::Manual,
             current_speech: guard,
-            // AMD classifies every turn, so short turns commit while it runs.
-            min_interruption_words: match self.gate {
-                Some(_) => 0,
-                None => interruption.min_words() as usize,
+            // Gated AMD classifies every turn, so short turns commit while it runs.
+            min_interruption_words: match self.amd_gated() {
+                true => 0,
+                false => interruption.min_words() as usize,
             },
             new_transcript: &info.new_transcript,
             realtime_llm: self.realtime().is_some(),
@@ -859,6 +859,10 @@ impl VoiceDriver {
         }
         // Reads the configured recogniser, so a dead stream still waits the timeout.
         if !self.activity.audio_recognition.stt_enabled() || self.session.closing.is_some() {
+            // No end of turn follows: an ungated run hears the commit itself.
+            if self.session.closing.is_none() {
+                self.observe_manual_commit(now);
+            }
             if gated && self.activity.realtime().is_some() && self.session.closing.is_none() {
                 self.on_turn(now, TurnCommand::Commit { skip_reply });
             }

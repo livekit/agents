@@ -671,10 +671,15 @@ pub trait VoiceSession: Send + Sync + Sized + 'static {
     ) -> Result<BoxFuture<'static, Result<VoiceTaskValue, VoiceTaskEnded>>, CommandRefused>;
 
     /// `AMD.__aenter__`'s session checks, in its order, with nothing attached: the error it
-    /// raises when the session cannot run AMD now. `amd_stt` says the run brings its own STT.
+    /// raises when the session cannot run AMD now. `amd_stt` says the run brings its own STT;
+    /// `gate_replies` says it holds replies, and false skips the checks only a gated run needs.
     /// A handoff asked before the check is in flight for it.
     #[host(await)]
-    async fn check_amd(&self, amd_stt: bool) -> Result<(), crate::voice::amd::AmdEnterRefused>;
+    async fn check_amd(
+        &self,
+        amd_stt: bool,
+        gate_replies: bool,
+    ) -> Result<(), crate::voice::amd::AmdEnterRefused>;
 
     /// `async with AMD(session, ...)`: attach a new answering-machine detection run to the
     /// session. Resolves once the session accepted the attach; the run then listens as its callee

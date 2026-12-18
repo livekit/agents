@@ -603,7 +603,7 @@ impl VoiceDriver {
         }
         // AMD owns replies while it runs: an update that arrives then keeps its output on the
         // record and owes no reply, before or after the run ends.
-        if reply_required && !self.activity.amd_attached() {
+        if reply_required && !self.activity.amd_gated() {
             let agent = self.activity.agent.clone();
             let mut hosted = running.hosted.clone();
             hosted.invocation.operation = self.activity.tools.mint_operation();
@@ -716,7 +716,7 @@ impl VoiceDriver {
     pub(crate) fn try_deliver_tool_reply(&mut self) {
         // AMD owns replies while it runs: updates owed a reply from before it attached keep
         // their outputs on the record, with no reply.
-        if self.activity.amd_attached() {
+        if self.activity.amd_gated() {
             self.activity.tools.pending.clear();
             return;
         }
@@ -766,7 +766,7 @@ impl VoiceDriver {
             return;
         };
         // Rendered while AMD runs: the reply is dropped, as one owed under it is.
-        if self.activity.amd_attached() {
+        if self.activity.amd_gated() {
             return;
         }
         if self.session.closing_past_edge() || self.session.idle.held() || !self.is_idle() {

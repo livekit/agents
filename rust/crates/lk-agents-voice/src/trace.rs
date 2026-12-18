@@ -250,9 +250,11 @@ pub use crate::amd::steps::AmdStep;
 /// The AMD reply gate's steps (`agent_session::machine::activity::amd_gate`), once per change.
 #[derive(Debug, Clone, PartialEq, lk_agents_abi::Vocabulary)]
 pub enum GateStep {
-    /// A run attached: authorization is held from here.
+    /// A run attached. A run that gates replies holds authorization from here; an ungated one
+    /// only observes.
     Attached {
         run: crate::amd::AmdRunId,
+        gates_replies: bool,
     },
     AttachRefused {
         run: crate::amd::AmdRunId,
@@ -327,6 +329,9 @@ pub enum AnswerDrop {
     /// The session has the turn's words already: from the realtime server's transcript or its
     /// own STT. Only a realtime model with neither takes AMD's `InsertUserItem`.
     NotNeeded,
+    /// The run does not gate replies: the session decides its own replies and keeps its own
+    /// words, so it takes no `ReplyDecided` or `InsertUserItem`.
+    Ungated,
 }
 
 /// Why the gate did not create the opening (spec §10.6).

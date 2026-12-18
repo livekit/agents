@@ -817,7 +817,7 @@ impl VoiceDriver {
             self.clear_deadline(Timer::RealtimeRequest(key));
         }
         // While AMD is attached the swap regenerates nothing: AMD decides every reply.
-        let regenerate = regenerate && busy && !self.activity.amd_attached();
+        let regenerate = regenerate && busy && !self.activity.amd_gated();
         let Some(rt) = self.activity.realtime_activity_mut() else { return };
         rt.state.swap = Some(Swap { waiting, regenerate });
         self.realtime_replay(now, None);

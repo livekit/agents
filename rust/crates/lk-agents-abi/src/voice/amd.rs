@@ -267,6 +267,20 @@ pub struct AmdOptions {
     /// early media.
     #[host(default = true)]
     pub wait_until_answered: bool,
+    /// When True (the default), AMD holds each reply until its turn has a prediction, then
+    /// allows, denies, or directs it. When False, AMD only listens and classifies. The agent
+    /// replies as it does without AMD, before the prediction arrives. AMD completes at the first
+    /// ``human`` or machine prediction. Then you interrupt the agent, hang up, or continue. When
+    /// the session detects the turns, AMD takes its turns and transcripts as it does with the
+    /// gate, but the session keeps its min_words filter, and AMD gets no turn that the filter
+    /// drops. With a realtime model that detects turns itself, AMD classifies each final
+    /// transcript when it arrives: the AMD STT's, or the session's when AMD has no STT. A final
+    /// can hold only a part of what the participant says, and each ``uncertain`` prediction for
+    /// a final counts toward max_uncertain_turns. AMD ignores the stage instructions,
+    /// human_instructions, and machine_silence_threshold. ``say()``, ``generate_reply()``, and
+    /// agent handoffs stay available.
+    #[host(default = true)]
+    pub gate_replies: bool,
     /// Instructions for each screening turn. None completes AMD when the call enters
     /// screening, without a reply.
     #[host(

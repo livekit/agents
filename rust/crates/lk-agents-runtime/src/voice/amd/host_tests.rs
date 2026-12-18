@@ -5,6 +5,7 @@ fn host_options() -> abi::AmdOptions {
     let machine = AmdOptions::default();
     abi::AmdOptions {
         wait_until_answered: machine.wait_until_answered,
+        gate_replies: machine.gate_replies,
         screening_instructions: machine.screening_instructions,
         voicemail_instructions: machine.voicemail_instructions,
         ivr_instructions: machine.ivr_instructions,
@@ -89,7 +90,11 @@ fn infinite_seconds_are_no_deadline() {
 // the session's state and `ValueError` for a model that does not fit it.
 #[test]
 fn refusals_keep_mains_exception_classes() {
-    let runtime = [AmdAttachRefused::AlreadyAttached, AmdAttachRefused::HandoffInFlight];
+    let runtime = [
+        AmdAttachRefused::AlreadyAttached,
+        AmdAttachRefused::HandoffInFlight,
+        AmdAttachRefused::TaskRunning,
+    ];
     for why in runtime {
         assert!(matches!(refused(why.into()), abi::AmdEnterRefused::Refused(_)));
     }
@@ -97,14 +102,16 @@ fn refusals_keep_mains_exception_classes() {
         AmdAttachRefused::RealtimeServerTurnDetection,
         AmdAttachRefused::RealtimeTools,
         AmdAttachRefused::RealtimeNoStt,
+        AmdAttachRefused::RealtimeNoTranscript,
     ];
     for why in value {
         assert!(matches!(refused(why.into()), abi::AmdEnterRefused::Invalid(_)));
     }
     assert!(matches!(refused(AmdEnterError::NotStreaming), abi::AmdEnterRefused::Invalid(_)));
+    // `main`'s `RuntimeError("AgentSession is closing")`, with v2.0's class name.
     assert_eq!(
         refused(AmdAttachRefused::Closing.into()),
-        abi::AmdEnterRefused::Session(SessionRefused::Closed)
+        abi::AmdEnterRefused::Refused("VoiceSession is closing".into())
     );
 }
 

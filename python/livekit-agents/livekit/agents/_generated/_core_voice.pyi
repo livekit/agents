@@ -671,9 +671,10 @@ class VoiceSession:
         value the host validated, which this resolves to; the parent comes back without its hooks.
         A cancelled await ends the task, and every task it started, and puts the parent back.
         """
-    async def check_amd(self, amd_stt: bool) -> None:
+    async def check_amd(self, amd_stt: bool, gate_replies: bool) -> None:
         """`AMD.__aenter__`'s session checks, in its order, with nothing attached: the error it
-        raises when the session cannot run AMD now. `amd_stt` says the run brings its own STT.
+        raises when the session cannot run AMD now. `amd_stt` says the run brings its own STT;
+        `gate_replies` says it holds replies, and false skips the checks only a gated run needs.
         A handoff asked before the check is in flight for it.
         """
     async def enter_amd(self, entry: AmdEntry) -> AmdRun:

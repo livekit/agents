@@ -14,7 +14,8 @@ impl Amd {
     /// The latest turn's decision, once its prediction exists and AMD is still active. A
     /// prediction that completes AMD sends none: `Detach.pending` decides its turn.
     pub(super) fn decide(&mut self) {
-        if !self.active() {
+        // An ungated run decides no reply, and lets the agent change.
+        if !self.active() || !self.options.gate_replies {
             return;
         }
         let Some(turn) = self.latest else { return };
@@ -109,8 +110,8 @@ impl Amd {
             return ReplyDecision::deny();
         }
         let human_after_machine = self.stage == Stage::Human && self.had_machine_stage;
-        let instructions =
-            if human_after_machine { self.options.human_instructions.clone() } else { None };
+        let instructions = (self.options.instructions(Stage::Human).map(str::to_owned))
+            .filter(|_| human_after_machine);
         ReplyDecision { allow: true, instructions, dtmf: false, silence: None }
     }
 

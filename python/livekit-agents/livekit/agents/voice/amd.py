@@ -108,6 +108,11 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
     finishes. Direct speech generation during AMD is not supported. To let the agent speak
     first, set opening_text or opening_instructions.
 
+    Ungated AMD (``gate_replies=False``) only listens and classifies. It does not
+    hold, cancel, or change a reply. The limits on realtime models, agent handoffs,
+    and direct speech generation do not apply to it. Use it when you do not want
+    the agent to interact with machines.
+
     Example:
         async with AMD(session) as amd:
             result = await amd.execute()
@@ -134,7 +139,7 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
             When omitted, AMD listens to the participant that room I/O links.
         options: ``AMDOptions``' fields: the stage instructions, the opening, the timeouts,
             ``machine_silence_threshold``, ``max_uncertain_turns``,
-            ``max_inference_timeouts`` and ``wait_until_answered``.
+            ``max_inference_timeouts``, ``wait_until_answered`` and ``gate_replies``.
     """
 
     _DEFAULT_LLM_MODEL: str = DEFAULT_AMD_LLM_MODEL
@@ -194,7 +199,9 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
         native = session._running
         # the session's checks first, in `detector.py`'s order: a refused instance creates no
         # model and can enter later
-        await native.check_amd(self._stt is not None or self._stt_model is not None)
+        await native.check_amd(
+            self._stt is not None or self._stt_model is not None, self._options.gate_replies
+        )
         agent = session.current_agent
         agent_llm = agent.llm if is_given(agent.llm) else session.llm
         classifier = self._llm or agent_llm
@@ -247,7 +254,8 @@ class AMD(rtc.EventEmitter[AMDEventTypes]):
         try:
             self._completion = asyncio.get_running_loop().create_future()
             session._amd = self
-            session._amd_tools = _amd_tools()
+            # only a gated run offers the DTMF tool, to an IVR reply
+            session._amd_tools = _amd_tools() if self._options.gate_replies else []
             # the pump ends with the run's completion, which the session's close also brings
             self._pump = self._tasks.spawn(self._deliver(run), name="amd_events")
         except BaseException:

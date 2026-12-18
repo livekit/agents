@@ -16,7 +16,7 @@ fn now(ms: u64) -> Now {
     Now { at: at(ms), wall: std::time::UNIX_EPOCH }
 }
 
-fn driver(hosted: bool) -> VoiceDriver {
+pub(super) fn driver(hosted: bool) -> VoiceDriver {
     let parts = crate::agent_session::SessionParts {
         agent: "agent".into(),
         max_unrecoverable_errors: 3,
@@ -28,12 +28,12 @@ fn driver(hosted: bool) -> VoiceDriver {
     driver
 }
 
-fn host(driver: &mut VoiceDriver, ms: u64, command: Command) -> Vec<VoiceEffect> {
+pub(super) fn host(driver: &mut VoiceDriver, ms: u64, command: Command) -> Vec<VoiceEffect> {
     let sent = Sent { origin: crate::agent_session::VoiceCommandOrigin::Host, command };
     driver.handle(Some(VoiceEvent::Host(sent)), now(ms))
 }
 
-fn answer(driver: &mut VoiceDriver, ms: u64, answer: AmdAnswer) -> Vec<VoiceEffect> {
+pub(super) fn answer(driver: &mut VoiceDriver, ms: u64, answer: AmdAnswer) -> Vec<VoiceEffect> {
     driver.handle(Some(VoiceEvent::Amd(answer)), now(ms))
 }
 
@@ -47,6 +47,7 @@ fn attached(hosted: bool) -> VoiceDriver {
             run: RUN,
             dtmf_tool: super::rule_tests::dtmf_tool(),
             amd_stt: false,
+            gate_replies: true,
             call: None,
         }),
     );
@@ -54,7 +55,7 @@ fn attached(hosted: bool) -> VoiceDriver {
     driver
 }
 
-fn info(turn: u64, transcript: &str) -> EndOfTurnInfo {
+pub(super) fn info(turn: u64, transcript: &str) -> EndOfTurnInfo {
     EndOfTurnInfo {
         turn_id: TurnId(turn),
         owner: TurnDetectionMode::Vad,
@@ -70,7 +71,7 @@ fn info(turn: u64, transcript: &str) -> EndOfTurnInfo {
     }
 }
 
-fn commit(driver: &mut VoiceDriver, turn: u64, transcript: &str) -> Vec<VoiceEffect> {
+pub(super) fn commit(driver: &mut VoiceDriver, turn: u64, transcript: &str) -> Vec<VoiceEffect> {
     driver.on_end_of_turn(driver.step.now, info(turn, transcript));
     driver.handle(None, now(driver.step.now.as_nanos() / 1_000_000))
 }
@@ -79,14 +80,14 @@ fn decide(turn: u64, decision: ReplyDecision) -> AmdAnswer {
     AmdAnswer::ReplyDecided { run: RUN, turn: TurnId(turn), decision }
 }
 
-fn steps(effects: &[VoiceEffect]) -> impl Iterator<Item = &Step> {
+pub(super) fn steps(effects: &[VoiceEffect]) -> impl Iterator<Item = &Step> {
     effects.iter().filter_map(|effect| match effect {
         VoiceEffect::Journal(step) => Some(step.as_ref()),
         _ => None,
     })
 }
 
-fn observations(effects: &[VoiceEffect]) -> Vec<&AmdObservation> {
+pub(super) fn observations(effects: &[VoiceEffect]) -> Vec<&AmdObservation> {
     effects
         .iter()
         .filter_map(|effect| match effect {
@@ -96,7 +97,7 @@ fn observations(effects: &[VoiceEffect]) -> Vec<&AmdObservation> {
         .collect()
 }
 
-fn authorized(effects: &[VoiceEffect]) -> Vec<SpeechId> {
+pub(super) fn authorized(effects: &[VoiceEffect]) -> Vec<SpeechId> {
     steps(effects)
         .filter_map(|step| match step {
             Step::Speech(SpeechStep::Authorized { speech }) => Some(*speech),
@@ -115,7 +116,7 @@ fn replies(effects: &[VoiceEffect]) -> Vec<(TurnId, SpeechId)> {
         .collect()
 }
 
-fn user_items(driver: &VoiceDriver) -> Vec<String> {
+pub(super) fn user_items(driver: &VoiceDriver) -> Vec<String> {
     driver
         .session
         .chat_ctx
@@ -263,6 +264,7 @@ fn only_the_opening_bypasses_the_hold() {
             run: RUN,
             dtmf_tool: super::rule_tests::dtmf_tool(),
             amd_stt: false,
+            gate_replies: true,
             call: None,
         }),
     );

@@ -490,7 +490,7 @@ impl VoiceDriver {
         // An open user turn ends as a release would, whatever the callback is doing.
         let user_turn = self.user_turn_limit_reached(self.step.now);
         // AMD owns replies while it runs, and a voicemail greeting runs long.
-        let skip = if self.activity.amd_attached() {
+        let skip = if self.activity.amd_gated() {
             Some(TurnLimitSkip::AmdAttached)
         } else if self.turn_limit_blocked() {
             Some(TurnLimitSkip::Paused)

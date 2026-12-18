@@ -574,6 +574,7 @@ impl VoiceDriver {
 
         self.release_providers();
         self.settle_internal();
+        self.report_turn_detection();
         self.report_agent_busy(now);
         self.activity.finish_step();
         self.publish_gate();

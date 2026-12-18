@@ -46,6 +46,10 @@ pub const LATE_AMD_FINAL_WAIT: Duration = Duration::from_millis(300);
 pub const MENU_TIMEOUT: Duration = Duration::from_secs(5);
 /// At most this many options in an observed menu; a menu with more is not observed.
 pub const MAX_MENU_OPTIONS: usize = 20;
+/// The first key of a turn the session does not name: an ungated run commits a turn at each final
+/// with server-side turn detection, and at a manual commit without session STT. Session turn ids
+/// count up from 1, so they never reach these.
+pub const OWN_TURNS: u64 = 1 << 63;
 
 /// What the run knows of its session and legs at attach.
 #[derive(Debug, Clone, PartialEq)]
@@ -298,6 +302,13 @@ pub struct Amd {
     /// `TurnEnded { Replied }` keeps it: the session enters the hold after that.
     held: Option<TurnId>,
     activated_at: Option<Ts>,
+    /// The current agent's realtime model detects the turns, as the session last reported. Read
+    /// only by an ungated run, when a final or an end of turn arrives (spec §17.3).
+    server_turns: bool,
+    /// The session reported how turns are detected: the first report fixes the transcripts.
+    turn_detection_known: bool,
+    /// The turns this run committed without a session turn, for their keys.
+    own_turns: u64,
     overall_deadline: Option<Ts>,
     idle_deadline: Option<Ts>,
     last_req: u64,
@@ -346,6 +357,9 @@ impl Amd {
             agent_busy: false,
             held: None,
             activated_at: None,
+            server_turns: false,
+            turn_detection_known: false,
+            own_turns: 0,
             overall_deadline: None,
             idle_deadline: None,
             last_req: 0,
@@ -444,7 +458,7 @@ impl Amd {
                 self.held.take_if(|held| *held == turn);
             }
             AmdObservation::SilenceHold { held: true, .. } => {}
-            AmdObservation::UserSpeech(speech) => self.on_user_speech(speech),
+            AmdObservation::UserSpeech(speech) => self.on_user_speech(now, speech),
             AmdObservation::ToolsExecuted { calls } => {
                 if self.finished() {
                     return;
@@ -454,6 +468,13 @@ impl Amd {
                     if record.call.created_at >= self.setup.entered_at {
                         self.history.add_dtmf(now, &record.call, output);
                     }
+                }
+            }
+            AmdObservation::TurnDetection { server } => self.on_turn_detection(server),
+            AmdObservation::ManualCommit { at } => {
+                // Ungated with client-side detection, the commit is a turn (spec §17.3).
+                if !self.options.gate_replies && !self.server_turns {
+                    self.commit_own_turn(now, at);
                 }
             }
             AmdObservation::Detached { run } if run == self.run => self.on_detached(),
@@ -482,7 +503,7 @@ impl Amd {
 
     /// The gate reports participant speech only once it is active, after this run activated. A
     /// turn's speech duration counts from activation.
-    fn on_user_speech(&mut self, speech: UserSpeechObservation) {
+    fn on_user_speech(&mut self, now: Ts, speech: UserSpeechObservation) {
         if !self.active() {
             return;
         }
@@ -501,15 +522,65 @@ impl Amd {
                 self.speech.ended_at = Some(at);
                 self.speech.boundary_since_commit = true;
             }
-            UserSpeechObservation::Final { text, .. } => {
+            UserSpeechObservation::Final { text, at } => {
+                let own_turn = !self.options.gate_replies && self.server_turns;
+                // With server-side detection, an ungated run classifies one transcript: AMD's
+                // finals while its STT works, else the session's.
+                if own_turn && self.transcripts.amd_active() {
+                    return;
+                }
                 self.transcripts.push(Source::Session, &text, false);
+                if own_turn {
+                    self.commit_own_turn(now, at);
+                }
             }
         }
+    }
+
+    /// How the current agent detects turns. The first report fixes the transcripts an ungated run
+    /// uses: entered with server-side detection, it classifies one transcript, and the session's
+    /// joins AMD's only if it entered with client-side detection (spec §17.3).
+    fn on_turn_detection(&mut self, server: bool) {
+        self.server_turns = server;
+        if !std::mem::replace(&mut self.turn_detection_known, true)
+            && server
+            && !self.options.gate_replies
+        {
+            self.transcripts = Transcripts::new(false, self.setup.amd_stt);
+        }
+    }
+
+    /// An ungated run's turn that no end of turn names: a final with server-side detection, or a
+    /// manual commit without session STT. It has no transcript of the session's own.
+    fn commit_own_turn(&mut self, now: Ts, at: Ts) {
+        if !self.active() {
+            return;
+        }
+        self.own_turns += 1;
+        let commit = Committed {
+            turn: TurnId(OWN_TURNS + self.own_turns),
+            transcript: String::new(),
+            eot_delay: None,
+            skip_reply: false,
+            bound: true,
+            speaking: self.speech.speaking,
+            agent: self.setup.agent.clone(),
+            at,
+        };
+        self.on_bound_commit(now, commit);
     }
 
     // Turns.
 
     fn on_commit(&mut self, now: Ts, commit: Committed) {
+        if !self.options.gate_replies {
+            // Ungated, the session's end of turn is a turn only with client-side detection, and
+            // nothing waits for a decision.
+            if self.active() && commit.bound && !self.server_turns {
+                self.on_bound_commit(now, commit);
+            }
+            return;
+        }
         match self.lifecycle {
             // `Detach` settles it.
             Lifecycle::Finished(_) => {}
@@ -551,6 +622,8 @@ impl Amd {
         }
         self.last_turn_id += 1;
         let has_text = !transcript.transcript().is_empty();
+        // Ungated, the agent may change, and a turn leaves nothing in the session to wait for.
+        let gated = self.options.gate_replies;
         self.turns.insert(
             turn,
             Turn {
@@ -558,12 +631,12 @@ impl Amd {
                 committed_at: at,
                 transcript,
                 speech_duration,
-                agent_changed: agent != self.setup.agent,
+                agent_changed: gated && agent != self.setup.agent,
                 prediction: None,
                 awaiting_final: !has_text && late,
                 decided: false,
                 reply_words: false,
-                ended: false,
+                ended: !gated,
                 no_reply: skip_reply,
             },
         );
@@ -590,7 +663,8 @@ impl Amd {
     fn insert_user_item(&mut self, turn: TurnId) {
         let Some(t) = self.turns.get(&turn) else { return };
         let text = t.transcript.transcript();
-        if self.setup.insert_user_items && !text.is_empty() {
+        // Ungated, the session keeps its own words.
+        if self.setup.insert_user_items && self.options.gate_replies && !text.is_empty() {
             let text = text.to_owned();
             self.answer(AmdAnswer::InsertUserItem { run: self.run, turn, text });
         }
@@ -633,7 +707,14 @@ impl Amd {
                 self.push(AmdEffect::ClearDeadline(AmdTimer::LateFinal(wait.turn)));
                 self.resolve_final(now, wait.turn, Some(text));
             }
-            _ => self.transcripts.push(Source::Amd, text, false),
+            _ => {
+                self.transcripts.push(Source::Amd, text, false);
+                // A final no turn waited for is a turn of its own, ungated with server-side
+                // detection.
+                if !self.options.gate_replies && self.server_turns {
+                    self.commit_own_turn(now, now);
+                }
+            }
         }
     }
 
@@ -1063,8 +1144,12 @@ impl Amd {
         self.voicemail.attempt = None;
         self.held = None;
         let pending = self.completion_decision(reason);
-        let cancel =
-            if self.forbids_reply() { DetachCancel::ForbidReplies } else { DetachCancel::Keep };
+        // Ungated, the session's replies are its own: completion cancels none.
+        let cancel = if self.forbids_reply() && self.options.gate_replies {
+            DetachCancel::ForbidReplies
+        } else {
+            DetachCancel::Keep
+        };
         self.answer(AmdAnswer::Detach { run: self.run, pending, cancel });
     }
 
@@ -1124,3 +1209,7 @@ mod limits_tests;
 #[cfg(test)]
 #[path = "invariants_tests.rs"]
 mod invariants_tests;
+
+#[cfg(test)]
+#[path = "ungated_tests.rs"]
+mod ungated_tests;

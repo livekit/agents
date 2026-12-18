@@ -233,6 +233,12 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         return self._amd
 
     @property
+    def _amd_gates_replies(self) -> bool:
+        """A running ``AMD`` holds each reply: ``say()``, ``generate_reply()`` and handoffs
+        raise. Ungated AMD leaves them to the session."""
+        return self._amd is not None and self._amd._options.gate_replies
+
+    @property
     def input(self) -> io.AgentInput:
         return self._input
 
@@ -420,8 +426,9 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         add_to_chat_ctx: bool = True,
     ) -> io.SpeechHandle:
         """Speak ``text`` without the LLM; see ``_facades.VoiceSession.say``. Raises
-        ``RuntimeError`` while AMD runs: its opening options are the way to speak first."""
-        if self._amd is not None:
+        ``RuntimeError`` while AMD gates replies: its opening options are the way to speak
+        first."""
+        if self._amd_gates_replies:
             # AMD would hold the speech and play it after detection
             raise RuntimeError("say() is not supported while AMD is running")
         return super().say(
@@ -442,8 +449,8 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         chat_ctx: NotGivenOr[ChatContext] = NOT_GIVEN,
     ) -> io.SpeechHandle:
         """Reply now; see ``_facades.VoiceSession.generate_reply``. Raises ``RuntimeError`` while
-        AMD runs: AMD decides each reply."""
-        if self._amd is not None:
+        AMD gates replies: AMD decides each reply."""
+        if self._amd_gates_replies:
             # AMD would hold the reply and play it after detection
             raise RuntimeError("generate_reply() is not supported while AMD is running")
         return super().generate_reply(
@@ -459,8 +466,8 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         """Hand the conversation to ``agent``; the session and its history stay. ``chat_ctx`` is
         the context ``agent`` works on instead of the conversation carried forward; before
         ``start()``, the history the session starts on unless ``start()`` names its own. Raises
-        ``RuntimeError`` while AMD runs."""
-        if self._amd is not None:
+        ``RuntimeError`` while AMD gates replies."""
+        if self._amd_gates_replies:
             raise RuntimeError("agent handoffs are not supported while AMD is running")
         frame = self._frame(agent) if self._core is not None else None
         items = chat_ctx.items if chat_ctx is not None else None

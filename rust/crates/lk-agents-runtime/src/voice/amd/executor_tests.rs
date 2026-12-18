@@ -666,22 +666,22 @@ async fn a_failed_host_listener_ends_the_run_with_internal_error() {
 #[tokio::test(start_paused = true)]
 async fn the_entry_check_answers_as_the_attach_would_and_attaches_nothing() {
     let api = session().await;
-    check(&api, false).await.expect("an idle session would take a run");
-    check(&api, false).await.expect("a check attaches nothing");
+    check(&api, false, true).await.expect("an idle session would take a run");
+    check(&api, false, true).await.expect("a check attaches nothing");
     let run = enter(&api, config(AmdOptions::default())).await.expect("the run attaches");
-    let refused = check(&api, false).await;
+    let refused = check(&api, false, true).await;
     assert!(
         matches!(refused, Err(AmdEnterError::Refused(AmdAttachRefused::AlreadyAttached))),
         "{:?}",
         refused.err()
     );
     within("the close", run.close()).await;
-    check(&api, false).await.expect("the detached run left the session free");
+    check(&api, false, true).await.expect("the detached run left the session free");
     within(
         "the session close",
         api.close(CloseReason::UserInitiated, CloseOptions::default(), None),
     )
     .await;
-    let closed = check(&api, false).await;
+    let closed = check(&api, false, true).await;
     assert!(matches!(closed, Err(AmdEnterError::Session(_))), "{:?}", closed.err());
 }

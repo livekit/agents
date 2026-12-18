@@ -8,7 +8,6 @@ use lk_agents_abi::BoxFuture;
 use lk_agents_abi::errors::{Invalid, ProviderError};
 use lk_agents_abi::telemetry::Cx;
 use lk_agents_abi::voice::amd as abi;
-use lk_agents_abi::voice::session::SessionRefused;
 use lk_agents_voice::amd::AmdAttachRefused;
 use lk_agents_voice::amd::events::{
     AmdEvent, AmdReason, Category, MenuObserved, Outcome, Prediction, Stage,
@@ -57,6 +56,7 @@ pub fn options(host: &abi::AmdOptions) -> Result<AmdOptions, Invalid> {
         opening_text: host.opening_text.clone(),
         opening_instructions: host.opening_instructions.clone(),
         wait_until_answered: host.wait_until_answered,
+        gate_replies: host.gate_replies,
         idle_timeout,
         voicemail_idle_timeout,
         timeout,
@@ -105,19 +105,24 @@ pub fn refused(error: AmdEnterError) -> abi::AmdEnterRefused {
         AmdEnterError::Refused(why) => match why {
             AmdAttachRefused::AlreadyAttached
             | AmdAttachRefused::HandoffInFlight
-            | AmdAttachRefused::TaskRunning => abi::AmdEnterRefused::Refused(message),
+            | AmdAttachRefused::TaskRunning
+            | AmdAttachRefused::Closing => abi::AmdEnterRefused::Refused(message),
             AmdAttachRefused::RealtimeServerTurnDetection
             | AmdAttachRefused::RealtimeTools
-            | AmdAttachRefused::RealtimeNoStt => abi::AmdEnterRefused::Invalid(message),
-            AmdAttachRefused::Closing => SessionRefused::Closed.into(),
+            | AmdAttachRefused::RealtimeNoStt
+            | AmdAttachRefused::RealtimeNoTranscript => abi::AmdEnterRefused::Invalid(message),
         },
         AmdEnterError::Session(refused) => refused.into(),
     }
 }
 
 /// `AMD.__aenter__`'s session checks from the host, before it creates any model.
-pub async fn check(session: &VoiceSession, amd_stt: bool) -> Result<(), abi::AmdEnterRefused> {
-    super::check(session, amd_stt).await.map_err(refused)
+pub async fn check(
+    session: &VoiceSession,
+    amd_stt: bool,
+    gate_replies: bool,
+) -> Result<(), abi::AmdEnterRefused> {
+    super::check(session, amd_stt, gate_replies).await.map_err(refused)
 }
 
 /// `async with AMD(session, ...)` from the host's entry.

@@ -335,7 +335,7 @@ impl VoiceDriver {
                 self.refuse_handoff(update, refused)
             }
             // AMD owns replies while it runs; a handoff waits for it to complete.
-            ActivityCommand::Update(update) if self.activity.amd_attached() => {
+            ActivityCommand::Update(update) if self.activity.amd_gated() => {
                 let refused = crate::agent_session::HandoffRefused::AmdAttached;
                 self.refuse_handoff(update, refused)
             }

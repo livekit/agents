@@ -12,6 +12,12 @@
 //!   `SpeechStep::AuthorizationHeld` traces.
 //! - **Terminal**: `Detach` settles the pending turns, removes the gate and reports `Detached`.
 //!   Later commits are not gated, and a new run can attach.
+//!
+//! An ungated run (`gate_replies=False`) gets an observer in the gate's place: the same
+//! observations where they exist without a gate, keyed by run, but no hold, no turn of its own
+//! and none of the attached rules. The session takes every path it takes without AMD, except that
+//! it discards participant audio until `Activated`. It drops the run's `ReplyDecided` and
+//! `InsertUserItem`, and its `Detach` cancels nothing and settles nothing.
 
 use crate::agent_session::effects::{Timer, VoiceEffect};
 use crate::agent_session::machine::activity::realtime::{GatedResponse, Request};
@@ -57,6 +63,8 @@ pub enum Hold {
 /// The attached run's gate.
 pub(crate) struct Gate {
     run: AmdRunId,
+    /// The run gates replies. False: an observer, which never holds authorization.
+    gates_replies: bool,
     /// Set by `Activated`.
     active: bool,
     /// The latest committed turn and where its reply stands.
@@ -74,6 +82,8 @@ pub(crate) struct Gate {
     boundary_since_commit: bool,
     /// The `AgentBusy` last reported; `None` before the first.
     busy: Option<bool>,
+    /// The `TurnDetection` last reported; `None` before the first.
+    server_turns: Option<bool>,
 }
 
 struct Latest {
@@ -154,18 +164,20 @@ struct OpeningSpeech {
 }
 
 impl Gate {
-    fn new(run: AmdRunId, dtmf_tool: ToolSpec) -> Self {
+    fn new(run: AmdRunId, dtmf_tool: ToolSpec, gates_replies: bool) -> Self {
         Gate {
             run,
+            gates_replies,
             active: false,
             latest: None,
-            hold: Hold::Entry,
+            hold: if gates_replies { Hold::Entry } else { Hold::Open },
             turns: BTreeSet::new(),
             dtmf_tool,
             opening: None,
             boundary: None,
             boundary_since_commit: false,
             busy: None,
+            server_turns: None,
         }
     }
 
@@ -210,14 +222,16 @@ impl Gate {
 }
 
 impl super::AgentActivity {
-    pub(crate) fn amd_attached(&self) -> bool {
-        self.gate.is_some()
+    /// A run that gates replies is attached: the attached rules apply. An ungated run's observer
+    /// leaves the session as it is without AMD.
+    pub(crate) fn amd_gated(&self) -> bool {
+        self.gate.as_ref().is_some_and(|gate| gate.gates_replies)
     }
 
-    /// A commit that asks for a reply while a run is attached goes through end of turn and the
-    /// gate, on a realtime model too.
+    /// A commit that asks for a reply while a gated run is attached goes through end of turn and
+    /// the gate, on a realtime model too.
     pub(crate) fn gates_commit(&self, skip_reply: bool) -> bool {
-        self.amd_attached() && !skip_reply
+        self.amd_gated() && !skip_reply
     }
 }
 
@@ -225,28 +239,31 @@ impl super::AgentActivity {
 impl VoiceDriver {
     pub(crate) fn on_amd(&mut self, now: Ts, cmd: AmdCommand) {
         match cmd {
-            AmdCommand::Attach { run, dtmf_tool, amd_stt, call } => {
-                self.attach_amd(now, run, dtmf_tool, amd_stt, call)
+            AmdCommand::Attach { run, dtmf_tool, amd_stt, gate_replies, call } => {
+                self.attach_amd(now, run, dtmf_tool, (amd_stt, gate_replies), call)
             }
-            AmdCommand::Check { amd_stt, call } => {
-                let checked = self.amd_attach_refusal(amd_stt).map_or(Ok(()), Err);
+            AmdCommand::Check { amd_stt, gate_replies, call } => {
+                let checked = self.amd_attach_refusal(amd_stt, gate_replies).map_or(Ok(()), Err);
                 self.answer(call, Answer::AmdAttach(checked));
             }
         }
     }
 
-    /// Why the session would refuse to attach a run now, in `detector.py`'s order (spec §5.1).
-    fn amd_attach_refusal(&self, amd_stt: bool) -> Option<AmdAttachRefused> {
+    /// Why the session would refuse to attach a run now, in `detector.py`'s order (spec §5.1). An
+    /// ungated run accepts a running task and has its own realtime checks (spec §17.1).
+    fn amd_attach_refusal(&self, amd_stt: bool, gate_replies: bool) -> Option<AmdAttachRefused> {
         if self.session.closing.is_some() {
             Some(AmdAttachRefused::Closing)
         } else if self.activity.gate.is_some() {
             Some(AmdAttachRefused::AlreadyAttached)
         } else if self.activity.in_window() {
             Some(AmdAttachRefused::HandoffInFlight)
-        } else if self.activity.voice_tasks.running() {
+        } else if gate_replies && self.activity.voice_tasks.running() {
             Some(AmdAttachRefused::TaskRunning)
-        } else {
+        } else if gate_replies {
             self.realtime_amd_refusal(amd_stt)
+        } else {
+            self.realtime_ungated_amd_refusal(amd_stt)
         }
     }
 
@@ -255,22 +272,26 @@ impl VoiceDriver {
         now: Ts,
         run: AmdRunId,
         dtmf_tool: ToolSpec,
-        amd_stt: bool,
+        (amd_stt, gate_replies): (bool, bool),
         call: Option<RequestId>,
     ) {
-        if let Some(why) = self.amd_attach_refusal(amd_stt) {
+        if let Some(why) = self.amd_attach_refusal(amd_stt, gate_replies) {
             self.record_trace(GateStep::AttachRefused { run, why });
             return self.answer(call, Answer::AmdAttach(Err(why)));
         }
-        self.activity.gate = Some(Gate::new(run, dtmf_tool));
-        self.record_trace(GateStep::Attached { run });
-        self.record_trace(SpeechStep::AuthorizationHeld(Hold::Entry));
-        // Interruptions are forced on over every layer, the host's `override_options` included,
-        // and the layers decide again at detach.
-        let mut options = AgentSessionOptions::default();
-        options.turn.interruption.enabled = Some(true);
-        let diff = self.session.config.require(Some(options));
-        self.apply_config(now, ConfigLayer::Override, diff);
+        self.activity.gate = Some(Gate::new(run, dtmf_tool, gate_replies));
+        self.record_trace(GateStep::Attached { run, gates_replies: gate_replies });
+        if gate_replies {
+            self.record_trace(SpeechStep::AuthorizationHeld(Hold::Entry));
+            // Interruptions are forced on over every layer, the host's `override_options`
+            // included, and the layers decide again at detach.
+            let mut options = AgentSessionOptions::default();
+            options.turn.interruption.enabled = Some(true);
+            let diff = self.session.config.require(Some(options));
+            self.apply_config(now, ConfigLayer::Override, diff);
+        } else {
+            self.warn_late_realtime_transcript(amd_stt);
+        }
         // No participant speech exists before activation, on either side.
         self.route_session_audio();
         // A speech queued or playing before the run, such as a greeting, is watched too.
@@ -290,6 +311,7 @@ impl VoiceDriver {
             let event = SpeechObservation::Created { kind, add_to_chat_ctx, playing };
             self.observe_amd(AmdObservation::Speech { speech, event, at: now });
         }
+        self.report_turn_detection();
         self.report_agent_busy(now);
         self.answer(call, Answer::AmdAttach(Ok(())));
     }
@@ -305,6 +327,17 @@ impl VoiceDriver {
                 run,
                 turn,
                 why: AnswerDrop::OtherRun,
+            });
+        }
+        let gates_replies = self.activity.gate.as_ref().is_some_and(|gate| gate.gates_replies);
+        if !gates_replies
+            && matches!(answer, AmdAnswer::ReplyDecided { .. } | AmdAnswer::InsertUserItem { .. })
+        {
+            // An observer decides no reply and keeps the session's own words.
+            return self.record_trace(GateStep::AnswerDropped {
+                run,
+                turn,
+                why: AnswerDrop::Ungated,
             });
         }
         match answer {
@@ -417,6 +450,10 @@ impl VoiceDriver {
     /// AMD completed (spec §12.3): cancel what it forbids, restore the session, settle the
     /// pending turns, free authorization, remove the gate.
     fn amd_detach(&mut self, now: Ts, pending: ReplyDecision, cancel: DetachCancel) {
+        if self.activity.gate.as_ref().is_some_and(|gate| !gate.gates_replies) {
+            // An observer changed nothing to restore, and settles and cancels nothing.
+            return self.remove_gate();
+        }
         // A cancel that forbids replies takes every speech with no playout yet.
         if cancel == DetachCancel::ForbidReplies {
             self.cancel_unplayed_speeches(now);
@@ -449,7 +486,11 @@ impl VoiceDriver {
         // Free authorization: a reply held for silence plays at once.
         self.set_hold(now, Hold::Open);
         self.clear_deadline_if_set(Timer::AmdSilence);
-        // The gate is gone: later commits are not gated.
+        self.remove_gate();
+    }
+
+    /// The gate is gone: later commits are not gated, and the run hears `Detached`.
+    fn remove_gate(&mut self) {
         let Some(gate) = self.activity.gate.take() else { return };
         let run = gate.run;
         self.route_session_audio();
@@ -513,6 +554,20 @@ impl VoiceDriver {
         let speaking = self.session.states.user_speaking();
         let Some(gate) = self.activity.gate.as_mut() else { return };
         let (run, turn) = (gate.run, info.turn_id);
+        if !gate.gates_replies {
+            // An observer hears the commit; the turn goes on as without AMD.
+            let bound = gate.active;
+            return self.observe_amd(AmdObservation::TurnCommitted {
+                turn,
+                transcript: info.new_transcript.clone(),
+                eot_delay: info.metrics.end_of_turn_delay,
+                skip_reply: info.skip_reply,
+                bound,
+                speaking,
+                agent: self.activity.agent.clone(),
+                at: now,
+            });
+        }
         // A parked turn is denied, and this run's reply not yet authorized is cancelled.
         let parked = gate.take_parked(TurnReply::Ended);
         let held = self.activity.gated_reply.take_if(|reply| {
@@ -705,7 +760,9 @@ impl VoiceDriver {
     pub(crate) fn gate_remake(&self, turn: TurnId) -> Option<Option<(SpeechId, ReplyPayload)>> {
         let reply = self.activity.gated_reply.as_ref().filter(|reply| reply.turn == turn);
         let remake = reply.map(|reply| (reply.speech, reply.payload.clone()));
-        let Some(gate) = self.activity.gate.as_ref() else { return Some(remake) };
+        let Some(gate) = self.activity.gate.as_ref().filter(|gate| gate.gates_replies) else {
+            return Some(remake);
+        };
         let held_or_open = match gate.hold {
             Hold::Silence { turn: held, .. } => held == turn,
             Hold::Open => true,
@@ -890,6 +947,24 @@ impl VoiceDriver {
         self.observe_amd(AmdObservation::UserSpeech(observation));
     }
 
+    /// The application committed a turn that ends in no end of turn: an observer hears it (spec
+    /// §17.3). A gated commit goes through end of turn instead.
+    pub(crate) fn observe_manual_commit(&mut self, now: Ts) {
+        if self.activity.gate.as_ref().is_some_and(|gate| !gate.gates_replies) {
+            self.observe_amd(AmdObservation::ManualCommit { at: now });
+        }
+    }
+
+    /// At the end of each step: `TurnDetection` when it changed (and once at attach). Whether the
+    /// server detects turns follows the current agent's model.
+    pub(crate) fn report_turn_detection(&mut self) {
+        let server = self.activity.realtime_activity().is_some_and(|rt| rt.server_segments());
+        let Some(gate) = self.activity.gate.as_mut() else { return };
+        if gate.server_turns.replace(server) != Some(server) {
+            self.observe_amd(AmdObservation::TurnDetection { server });
+        }
+    }
+
     /// At the end of each step: `AgentBusy` when it changed (and once at attach).
     pub(crate) fn report_agent_busy(&mut self, now: Ts) {
         let Some(gate) = self.activity.gate.as_ref() else { return };
@@ -930,3 +1005,7 @@ mod rule_tests;
 #[cfg(test)]
 #[path = "amd_gate_realtime_tests.rs"]
 mod realtime_tests;
+
+#[cfg(test)]
+#[path = "amd_gate_ungated_tests.rs"]
+mod ungated_tests;
