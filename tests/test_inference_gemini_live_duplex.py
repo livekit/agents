@@ -268,13 +268,11 @@ async def _start_engine(
     return session
 
 
-async def test_instructions_and_hosted_tools_are_immutable_after_create() -> None:
+async def test_instructions_are_immutable_after_create() -> None:
     http = _FakeHTTPSession()
     session = await _start_engine(http, [get_weather])
     with pytest.raises(llm.RealtimeError):
         await session._update_instructions("new instructions")
-    with pytest.raises(llm.RealtimeError):
-        await session._update_tools([get_weather, google_tools.GoogleSearch()])
     await session._update_instructions("Be brief.")
     await session._update_tools([get_weather])
     assert http.ws.of_type("interaction.update") == []

@@ -80,6 +80,39 @@ async def _start(
     return session
 
 
+async def test_a_google_search_change_starts_a_seeded_interaction(ws: _FakeWS) -> None:
+    session = await _start(GeminiLiveDuplexModel(api_key="key"), tools=[get_weather])
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    calls: list[llm.FunctionCall] = []
+    session.on("function_call", calls.append)
+    for event in (
+        {"event_type": "output.transcript.start", "transcript_id": "u1", "source": "user"},
+        {"event_type": "output.transcript.delta", "transcript_id": "u1", "text": "I'm Zorblax."},
+        {"event_type": "output.transcript.stop", "transcript_id": "u1"},
+        {"event_type": "function_call", "call_id": "c1", "name": "get_weather", "arguments": {}},
+    ):
+        session._handle_event(event)
+    output = llm.FunctionCallOutput(
+        call_id=calls[0].call_id, name="get_weather", output="sunny", is_error=False
+    )
+    await session._append_items([output])
+    await session._update_tools([get_weather, google_tools.GoogleSearch()])
+    await asyncio.sleep(0.5)
+
+    assert ws.of_type("interaction.update") == []
+    assert len(ws.of_type("interaction.disconnect")) == 1
+    create = ws.of_type("interaction.create")[1]
+    assert [t.get("name", t["type"]) for t in create["tools"]] == ["get_weather", "google_search"]
+    assert [step["type"] for step in create["input"]] == [
+        "user_input",
+        "function_call",
+        "function_result",
+    ]
+    assert errors == []
+    await session.aclose()
+
+
 async def test_create_carries_the_whole_configuration(ws: _FakeWS) -> None:
     model = GeminiLiveDuplexModel(
         api_key="key", voice="Kore", language="en-US", thinking_level="high"
