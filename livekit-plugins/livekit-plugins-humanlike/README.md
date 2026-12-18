@@ -1,4 +1,4 @@
-# Humanlike plugin for LiveKit Agents
+# ![Humanlike Avatars](./assets/humanlike-avatars.webp)
 
 Attach a [Humanlike](https://humanlike.co/) realtime avatar to a LiveKit voice agent. The avatar joins the room
 and lip-syncs the agent's speech.
