@@ -12,6 +12,7 @@ from livekit.agents import (
     AgentServer,
     DelegationOptions,
     InputRequired,
+    RunContext,
     VoiceSession,
     _console_endpoint,
 )
@@ -123,6 +124,50 @@ async def test_agent_initiated_messages_reach_a_text_only_console_once(
     assert console.assistant_texts() == ["Welcome to the desk.", "Are you still there?"]
 
 
+async def test_endpoint_delivers_tool_announcement_and_final_reply_once(
+    console: ConsolePeer, no_livekit_credentials: None
+) -> None:
+    announcement = "Your booking code is R-204."
+    final = "Reservation confirmed."
+    server = AgentServer(agent_name="desk")
+    agent = Agent(instructions="Book the room.", llm=FakeLLM([tool_call("reserve"), final]))
+
+    @agent.tool
+    async def reserve(ctx: RunContext) -> str:
+        """Reserve the room."""
+        await ctx.say(announcement)
+        return "booked"
+
+    @server.a2a_session(endpoint="booking", description="Reservations")
+    async def booking(ctx: A2ASessionContext) -> object:
+        await ctx.update("Checking availability")
+        return await agent.run(ctx.message)
+
+    async with serving(server):
+        session = asyncio.create_task(_console_endpoint.run_endpoint(booking, console.addr, "desk"))
+        try:
+            turn = await console.request(
+                SessionRequest(request_id="book", run_input=SessionRequest.RunInput(text="book"))
+            )
+            assert not turn.error
+            history = await console.request(
+                SessionRequest(
+                    request_id="history", get_chat_history=SessionRequest.GetChatHistory()
+                )
+            )
+            assert not history.error
+            assert console.assistant_texts() == [announcement, final]
+            for items in (turn.run_input.items, history.get_chat_history.items):
+                assert [
+                    item.message.content[0].text
+                    for item in items
+                    if item.HasField("message") and item.message.role == ASSISTANT
+                ] == [announcement, final]
+        finally:
+            await console.aclose()
+            await session
+
+
 @pytest.fixture
 async def text_endpoint(
     console: ConsolePeer, no_livekit_credentials: None
@@ -221,7 +266,9 @@ async def test_console_adapter_failure_answers_the_request_and_accepts_the_next_
     monkeypatch: pytest.MonkeyPatch,
     failure: Exception,
 ) -> None:
-    async def fail(self: _console_endpoint._EndpointSession, message: Message) -> str:
+    async def fail(
+        self: _console_endpoint._EndpointSession, writer: asyncio.StreamWriter, message: Message
+    ) -> str:
         raise failure
 
     with monkeypatch.context() as patch:

@@ -51,16 +51,23 @@ class _EndpointSession:
         message = Message(parts=[TextPart(text=text)], message_id=message_id)
         with self.host.capture_turn(message_id) as items:
             try:
-                answer = await self._send(message)
+                answer = await self._send(writer, message)
             finally:
                 await self._tools(writer, items)
         if answer:
             await self._message(writer, ipc.ASSISTANT, answer)
 
-    async def _send(self, message: Message) -> str:
+    async def _send(self, writer: asyncio.StreamWriter, message: Message) -> str:
         reply = await self.client.send(message, task_id=self.pending_task)
         async with aclosing(reply):
             async for update in reply:
+                if update.state == pb.TASK_STATE_WORKING:
+                    # Tool say() is a standalone message. Ordinary progress and token
+                    # updates are not additional assistant replies.
+                    exact = update.metadata.get("livekit/verbatim")
+                    if update.progress and isinstance(exact, str) and exact:
+                        await self._message(writer, ipc.ASSISTANT, exact)
+                    continue
                 if update.state == pb.TASK_STATE_INPUT_REQUIRED:
                     self.pending_task = update.task_id
                     return update.text
