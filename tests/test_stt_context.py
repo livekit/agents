@@ -9,8 +9,11 @@ from typing import Any
 import pytest
 
 from livekit import rtc
+from livekit.agents import Agent, AgentSession
 from livekit.agents.cli.log import JsonFormatter
 from livekit.agents.llm import LLM, ChatContext, ChatMessage, CollectedResponse, FunctionToolCall
+from livekit.agents.metrics import LLMMetrics, LLMModelUsage
+from livekit.agents.metrics.base import Metadata
 from livekit.agents.stt import STT, RecognizeStream, SpeechEvent, STTCapabilities
 from livekit.agents.telemetry import trace_types
 from livekit.agents.types import NOT_GIVEN, APIConnectOptions, NotGivenOr
@@ -26,6 +29,9 @@ from livekit.agents.voice.keyterm_detection import (
     _resolve_stt_context_options,
     _stt_context_from_keyterms_options,
 )
+
+from .fake_llm import FakeLLM
+from .fake_stt import FakeSTT
 
 pytestmark = pytest.mark.unit
 
@@ -330,6 +336,52 @@ async def test_detection_llm_metrics_forwarded() -> None:
     await d.aclose()  # detaches from the detection LLM so a later emit is dropped
     fake.emit("metrics_collected", metrics)
     assert received == [metrics]
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("detection_llm_is_agent_llm", [False, True])
+async def test_detection_llm_usage_counted_once_in_session(
+    detection_llm_is_agent_llm: bool,
+) -> None:
+    # a detection llm that is also the agent's llm reports each request once, not twice:
+    # the activity hears it directly and through the detector's forwarder
+    agent_llm = FakeLLM()
+    stt = FakeSTT()
+    stt._capabilities.keyterms = True
+    detection_llm = agent_llm if detection_llm_is_agent_llm else FakeLLM()
+    session = AgentSession(
+        llm=agent_llm,
+        stt=stt,
+        vad=None,
+        stt_context_options={"keyterm_detection": {"enabled": True, "llm": detection_llm}},
+    )
+    await session.start(Agent(instructions="test"))
+    try:
+        for request_id, llm in (("req_1", agent_llm), ("req_2", detection_llm)):
+            llm.emit(
+                "metrics_collected",
+                LLMMetrics(
+                    label="fake",
+                    request_id=request_id,
+                    timestamp=0.0,
+                    duration=1.0,
+                    ttft=0.1,
+                    cancelled=False,
+                    completion_tokens=10,
+                    prompt_tokens=100,
+                    prompt_cached_tokens=0,
+                    total_tokens=110,
+                    tokens_per_second=10.0,
+                    metadata=Metadata(model_provider="fake", model_name="fake-llm"),
+                ),
+            )
+
+        usage = [u for u in session.usage.model_usage if isinstance(u, LLMModelUsage)]
+        assert len(usage) == 1
+        assert usage[0].input_tokens == 200
+        assert usage[0].output_tokens == 20
+    finally:
+        await session.aclose()
 
 
 async def test_start_same_stt_does_not_repush() -> None:
