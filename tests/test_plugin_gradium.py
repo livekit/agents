@@ -601,14 +601,14 @@ async def test_full_duplex_text_before_the_first_tag_goes_to_the_default_speaker
         (FullDuplexTTSJsonConfig(turn_gap=20), {"turn_gap": 20, "temp": 0.7}),
         # a dict also carries keys the dataclass does not name, but never separate tracks
         (
-            {"turn_gap": 20, "max_padding": 3, "separate_output_streams": True},
+            {"turn_gap": 20, "max_padding": 3},
             {"turn_gap": 20, "temp": 0.7, "max_padding": 3},
         ),
         ({"separate_output_streams": False}, {"turn_gap": 4, "temp": 0.7}),
     ],
 )
 async def test_full_duplex_json_config_merges_defaults_then_caller_config(
-    monkeypatch, caplog, extra, expected
+    monkeypatch, extra, expected
 ):
     # The session's json_config is the plugin defaults, overridden by the caller's
     # `extra_json_config`, and always asks for one mixed track since this TTS plays one.
@@ -621,12 +621,27 @@ async def test_full_duplex_json_config_merges_defaults_then_caller_config(
         **expected,
         "separate_output_streams": False,
     }
-    warnings = [
-        record.message
-        for record in caplog.records
-        if "overrides separate_output_streams to False" in record.message
-    ]
-    assert len(warnings) == int(isinstance(extra, dict) and extra["separate_output_streams"])
+
+
+def test_full_duplex_rejects_separate_output_streams_at_construction():
+    with pytest.raises(ValueError, match="separate_output_streams=False"):
+        _make_full_duplex_tts([], extra_json_config={"separate_output_streams": True})
+
+
+async def test_full_duplex_rejects_separate_output_streams_without_applying_update():
+    tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+    with pytest.raises(ValueError, match="separate_output_streams=False"):
+        tts.update_options(
+            voice_ids=["new-a", "new-b"],
+            speaker=1,
+            extra_json_config={"turn_gap": 20, "separate_output_streams": True},
+        )
+
+    await _drain(tts, CONN_OPTS)
+    assert ws.sent[0]["voice_id"] == VOICES[0]
+    assert ws.sent[0]["additional_voice_ids"] == VOICES[1:]
+    assert json.loads(ws.sent[0]["json_config"]) == {"separate_output_streams": False}
+    assert _sent_lines(ws) == [(0, "hello world")]
 
 
 async def test_full_duplex_stream_parses_tags_split_across_pushes():

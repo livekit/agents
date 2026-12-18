@@ -176,8 +176,8 @@ def _build_json_config(
     else:
         extra = dict(extra_json_config or {})
     if extra.get("separate_output_streams", False) is not False:
-        logger.warning(
-            "FullDuplexTTS overrides separate_output_streams to False because it emits one mixed track"
+        raise ValueError(
+            "FullDuplexTTS requires separate_output_streams=False because it emits one mixed track"
         )
     return {**DEFAULT_JSON_CONFIG.to_dict(), **extra, "separate_output_streams": False}
 
@@ -206,9 +206,8 @@ class FullDuplexTTS(tts.TTS):
 
         Text before the first tag goes to `speaker`. Gradium's script markup passes through
         as-is. Speakers only hear each other within one session: one `synthesize` call or
-        one stream instance. Apart from requiring two voices, options are not
-        checked here: the server validates each session, and its errors propagate from the
-        synthesis.
+        one stream instance. The plugin requires at least two voices and a single mixed
+        output track. The server validates the remaining synthesis options and tags.
 
         Args:
             voice_ids (Sequence[str]): One voice ID per speaker, in speaker order: two or
@@ -273,12 +272,17 @@ class FullDuplexTTS(tts.TTS):
         extra_json_config: NotGivenOr[FullDuplexTTSJsonConfig | dict[str, Any]] = NOT_GIVEN,
     ) -> None:
         """Change options for the sessions opened from now on."""
+        json_config = (
+            _build_json_config(extra_json_config)
+            if isinstance(extra_json_config, (FullDuplexTTSJsonConfig, dict))
+            else None
+        )
         if is_given(voice_ids):
             self._opts.voice_id, self._opts.additional_voice_ids = _split_voices(voice_ids)
         if is_given(speaker):
             self._opts.speaker = speaker
-        if isinstance(extra_json_config, (FullDuplexTTSJsonConfig, dict)):
-            self._opts.json_config = _build_json_config(extra_json_config)
+        if json_config is not None:
+            self._opts.json_config = json_config
 
     def stream(
         self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS

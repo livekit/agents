@@ -131,9 +131,9 @@ Set `tts_text_transforms=None` to disable both text filters.
 - One `synthesize` call or one stream instance is one Gradium session. For streaming, call
   `end_input()` after the script and create a fresh stream for each segment. Each stream starts with
   the configured `speaker`. Add a speaker tag to select a different opening speaker.
-- Two or three voices: speaker 0 is the first voice. Beyond requiring at least two, the plugin
-  does not validate options, speaker ids or tags: the server does, and its errors propagate from
-  the synthesis.
+- Provide two or three voices. Speaker 0 is the first voice.
+- Omit `separate_output_streams` or set it to `False` in `extra_json_config`. Other values raise
+  `ValueError` because `FullDuplexTTS` emits one mixed track.
 - A misspelled emotion is skipped silently. Pass `log_level="warning"` to get the server's warning
   in the `livekit.plugins.gradium` logger.
 - Use aligned transcripts (`use_tts_aligned_transcript=True`) so the speaker tags don't appear in
