@@ -436,7 +436,9 @@ opening.
 
 ### Session rules while attached
 
-The gate's presence gates these, so DST rules read the same flag (spec §5.3): skip
+A gated run's presence gates these, so DST rules read the same flag (spec §5.3). An ungated
+run (see [Ungated AMD](#ungated-amd)) leaves every one of them off except the audio discard
+before `Activated`: skip
 `min_words` at end of turn, force interruptions, refuse `say()` and `generate_reply()`
 except the opening, cancel handoffs, skip `on_user_turn_exceeded`, drop deferred tool
 replies, do not regenerate after a realtime fallback swap, and discard participant audio
@@ -751,7 +753,7 @@ remain, and why:
   `AmdClassifier`, `AmdChoiceRequest`, `AmdEvent`) carry no public `path` in ABI and stay
   in `_generated.amd`.
 - **Speech under AMD.** `say()`, `generate_reply()` and `update_agent()` raise
-  `RuntimeError` while `session.amd` is set, with `main`'s messages. The core also
+  `RuntimeError` while `session.amd` is a gated run, with `main`'s messages. The core also
   refuses a reply or a handoff that reaches it while the gate is attached, such as one a
   tool asks for: the speech handle's `exception()` holds the refusal, or the handoff is
   dropped (`HandoffRefused::AmdAttached`).
@@ -803,6 +805,96 @@ test or story before the port is done:
 | §10.6 | Opening: `opening_instructions` generate with `tool_choice = none`; a failed opening is logged and AMD keeps listening | Session, on `Activated` |
 | §11.2 | Menu extraction: 5 s deadline, at most 20 options, only a non-empty menu is emitted, only a newer turn with text cancels it, skipped for customer-handled stages and decision models, dropped after finish | Machine and menu leg |
 | §13 | Remote sessions get each prediction (turn id, stage, inference duration or unset) and the completion (last prediction or unset) before `amd_completed` fires; menus are not forwarded | Host |
+| §4.1, §17 | `gate_replies` (default `True`): ungated AMD only listens and classifies; its entry checks, turns, completion and the session left as without AMD (see [Ungated AMD](#ungated-amd)) | Attach command, gate observer, machine |
+
+## Ungated AMD
+
+`AMD(session, gate_replies=False)` (spec §17, `main`'s #8795) only listens and classifies. It
+keeps the protocol and changes one thing: the session has no reply gate.
+
+**Mode at attach.** `AmdCommand::Attach` and `AmdCommand::Check` carry `gate_replies`. The
+session installs the gate for a gated run and an observer for an ungated one. Both live in
+`Gate` (`amd_gate.rs`), whose `gates_replies` flag picks the mode; `GateStep::Attached` journals
+it, so the DST tells the modes apart. The observer's hold is `Open` from attach and never
+changes: no `AuthorizationHeld` step, no forced interruptions, no turn of its own. It reports
+`TurnCommitted` at each end of turn, `Speech`, `AgentBusy`, `UserSpeech`, `ToolsExecuted` and
+`Detached`, keyed by run as a gated run's are, and no `TurnEnded`, `ReplyCreated` or
+`SilenceHold`: those describe the gate's own turns. It still discards participant audio until
+`Activated` (spec §17.2). It drops a `ReplyDecided` or `InsertUserItem` for its run as
+`AnswerDrop::Ungated`. `Detach` removes it and cancels and settles nothing, whatever its
+`pending` and `cancel` say.
+
+**Session rules.** `AgentActivity::amd_gated()` replaces `amd_attached()`, so every rule of
+[Session rules while attached](#session-rules-while-attached) and the realtime commit paths of
+[Realtime](#realtime) read "a gated run is attached". With an ungated run the session refuses no
+`say()`, `generate_reply()` or handoff, keeps `min_words`, `on_user_turn_exceeded`, deferred
+tool replies and the fallback swap's regeneration, and its realtime turns take the paths they
+take without AMD. A correction remakes the newest unheard reply as without AMD. The Python
+host's refusals of `say()`, `generate_reply()` and `update_agent()` read
+`AMD._options.gate_replies`, and only a gated run offers the DTMF tool.
+
+**Turns.** The session reports two live facts beside the observations above:
+
+- `TurnDetection { server }`: whether the current agent's realtime model detects turns on the
+  server (`server_segments()`). Sent at attach, then at the end of any step that changed it, so
+  it follows a handoff (spec §17.3).
+- `ManualCommit { at }`: `commit_user_turn` without session STT ends in no end of turn, so the
+  session reports the commit itself, as `main` calls `on_user_turn_committed("", None)`.
+
+The machine reads `server_turns` when a final or an end of turn arrives. With client-side
+detection it commits a turn at each `TurnCommitted` and each `ManualCommit`, with the late AMD
+final rule. With server-side detection it ignores both and commits a turn at each final: AMD
+STT finals while that STT works, else the session's (`UserSpeech::Final`, which carries the
+realtime model's user transcription too: `on_server` publishes it as `UserInputTranscribed`).
+These turns have no session turn id, so the machine keys them itself from `OWN_TURNS` (2^63)
+up; session ids never reach that range. The first `TurnDetection` fixes the transcripts: a run
+that entered with server-side detection uses one transcript (`session_stt && !server`, as
+`main` builds its `AMDTranscriber`), and keeps it after a handoff.
+
+**Machine.** `AmdOptions::gate_replies` false makes `instructions()` answer `None` for every
+stage, so every machine stage is customer-handled (`returns_early`), `human_instructions` is
+dropped from the completion decision, and the stage never leaves `uncertain` while active; the
+likely-human mark, silence hold, voicemail tracking and menu extraction never apply. `decide()`
+sends no `ReplyDecided` and ignores an agent change, `insert_user_item` sends nothing, a turn
+counts as ended at commit for the registry, and `Detach` always carries `DetachCancel::Keep`.
+Deadlines and limits are unchanged.
+
+**Entry checks.** Ungated skips the `TaskRunning` check and the gated realtime checks. With a
+realtime model and client-side detection it needs session STT or AMD STT (`RealtimeNoStt`); with
+server-side detection, session STT, AMD STT or the model's user transcription
+(`RealtimeNoTranscript`, `main`'s message). With server-side detection, no AMD STT and user
+transcription it publishes `main`'s warning as a session diagnostic. The gated
+`RealtimeServerTurnDetection` and `RealtimeTools` messages end with `main`'s "; set
+gate_replies=False to only detect". `Closing` reads "VoiceSession is closing" and raises
+`RuntimeError`, `main`'s "AgentSession is closing" with v2.0's class name.
+
+**Opening.** Unchanged. The observer tracks it, so participant speech before it plays still
+cancels it, and since `Detach` cancels nothing an unplayed opening plays after any result.
+
+**Differences from `main`.**
+
+- `main`'s observer is the same turn hooks with `gates_replies` false; the session still calls
+  every hook. Here the observer is a mode of the gate, and the session calls nothing of AMD's.
+- `main` re-reads `_rt_turn_detection_enabled` from AMD on each final. Here the session pushes
+  `TurnDetection` on change; the machine reads its last value, which is the same fact one step
+  later at most.
+- `main`'s AMD STT emits `user_input_transcribed` for each final it does not hand to a late
+  wait, and the detector listens to it. The v2.0 leg already feeds each final to the machine,
+  which commits a turn for it; no event is emitted to the host.
+- `main` lets AMD enter a session restarted after `shutdown()`. A v2.0 `VoiceSession` cannot
+  start again after its close, so there is nothing to port; the closing check is ported.
+
+**DST.** `Attachment::gates` comes from `Input::AmdAttach { gate_replies }` or the journalled
+`GateStep::Attached`. `gated_turns()` counts only a gated run's turns, so every rule built on it
+leaves an ungated run alone; `only_the_opening_plays_first` keeps only the opening's own rules
+for one, and `dtmf_only_when_allowed`, `amd_user_item_added_once`, `speech_is_heard` and the
+realtime window read the mode where they read "attached". `gate_answers_are_keyed` holds as is:
+an ungated run has no latest gated turn, so each of its decisions must be dropped.
+`ungated_run_only_observes` judges the mode itself: no hold step or gated turn while an ungated
+run is attached, no `TurnEnded`, `ReplyCreated` or `SilenceHold` for it, and each turn with
+nothing in its way answered within the bound `gate_cleans_up` uses after a detach. The scripted
+answerer attaches ungated one run in four, and the setup search draws `gate_replies=False` for
+one executor run in four, which also lets a server-detecting realtime model in.
 
 ## DST
 
@@ -943,3 +1035,6 @@ or the SIP answer path. Live simulations and room tests own those.
 5. The Python host API and the authored stories from `tests/test_amd.py`.
    [AMD test coverage](amd-test-coverage.md) maps each of `main`'s 228 AMD tests to the
    v2.0 test, Rust unit test or DST story that covers it.
+6. Ungated AMD (`gate_replies`, `main`'s #8795): the attach mode, the observer, server-side
+   turns, the machine's customer-handled stages and the entry checks
+   ([Ungated AMD](#ungated-amd)), with `main`'s one-line classifier prompt change.
