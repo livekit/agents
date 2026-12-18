@@ -1,6 +1,8 @@
 use lk_agents_voice::amd::{AmdObservation, AmdRunId, TurnEnd};
 use lk_agents_voice::audio_recognition::TurnId;
-use lk_agents_voice::trace::{GateStep, SpeechStep, Step};
+use lk_agents_voice::agent_session::machine::activity::hooks::TurnLimitSkip;
+use lk_agents_voice::amd::GatedRule;
+use lk_agents_voice::trace::{GateStep, SpeechStep, Step, TurnStep};
 
 use crate::{
     authored::Authored,
@@ -11,8 +13,11 @@ use crate::{
 
 // Spec §17.2, invariant 16: ungated AMD (`gate_replies=False`) never holds, cancels or changes
 // a reply of the session. While an ungated run is attached the session holds no authorization,
-// takes no turn under a gate, and reports no turn end, reply or silence hold to the run; a turn
-// committed for a reply reaches its model as it does without AMD.
+// takes no turn under a gate, applies none of a gated run's session rules (no refused `say()`,
+// `generate_reply()` or handoff, no skipped `on_user_turn_exceeded`, no waived `min_words`, no
+// dropped tool reply, no swap without regeneration, no replies forbidden at its `Detach`), and
+// reports no turn end, reply or silence hold to the run; a turn committed for a reply reaches
+// its model as it does without AMD.
 
 pub struct UngatedRunOnlyObserves;
 
@@ -20,10 +25,18 @@ impl Rule for UngatedRunOnlyObserves {
     const CONTRACT: Contract = Contract {
         id: "ungated_run_only_observes",
         guarantee: "While an ungated AMD run is attached, the session holds nothing, gates no \
-                    turn, reports no turn end, reply or silence hold to the run, and answers a \
-                    turn with nothing in its way as it does without AMD.",
+                    turn, applies no gated run's session rule, reports no turn end, reply or \
+                    silence hold to the run, and answers a turn with nothing in its way as it \
+                    does without AMD.",
         examples: &[observed_and_answered],
-        counterexamples: &[held, turn_gated, turn_end_reported, never_answered],
+        counterexamples: &[
+            held,
+            turn_gated,
+            say_refused,
+            turn_limit_skipped,
+            turn_end_reported,
+            never_answered,
+        ],
         probe: Some(an_ungated_turn),
     };
 
@@ -46,13 +59,14 @@ impl Rule for UngatedRunOnlyObserves {
                                 | GateStep::Parked { .. }
                                 | GateStep::Superseded { .. }
                                 | GateStep::Settled { .. }
-                        )
+                                | GateStep::RuleApplied { .. }
+                        ) | Step::Turn(TurnStep::TurnLimitSkipped(TurnLimitSkip::AmdAttached))
                     )
                 })
                 .map(|(at, step)| (at.at_ms, step.clone()))
                 .collect();
             check.expect_with(Subject::Session, gated.is_empty(), || {
-                format!("the session gated replies under ungated run {run}: {gated:?}")
+                format!("the session gated replies or applied a gated rule under ungated run {run}: {gated:?}")
             });
             let reported: Vec<_> = (amd.observed(run).into_iter())
                 .filter(|(_, o)| {
@@ -93,6 +107,16 @@ fn held() -> Recording {
 fn turn_gated() -> Recording {
     attached()
         .journal(Step::Gate(GateStep::Committed { run: AmdRunId(1), turn: TurnId(1) }))
+        .done()
+}
+
+fn say_refused() -> Recording {
+    attached().journal(Step::Gate(GateStep::RuleApplied { rule: GatedRule::SayRefused })).done()
+}
+
+fn turn_limit_skipped() -> Recording {
+    attached()
+        .journal(Step::Turn(TurnStep::TurnLimitSkipped(TurnLimitSkip::AmdAttached)))
         .done()
 }
 

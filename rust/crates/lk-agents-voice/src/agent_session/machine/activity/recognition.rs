@@ -565,6 +565,12 @@ impl VoiceDriver {
             self.session.close_phase(),
             &self.session.config.effective.turn.interruption,
         );
+        if self.activity.amd_gated()
+            && self.session.config.effective.turn.interruption.min_words() > 0
+        {
+            let rule = crate::agent_session::machine::activity::amd_gate::GatedRule::MinWordsWaived;
+            self.record_trace(crate::trace::GateStep::RuleApplied { rule });
+        }
 
         self.record_trace(TurnStep::EndOfTurn {
             transcript: info.new_transcript.clone(),

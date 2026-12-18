@@ -817,7 +817,13 @@ impl VoiceDriver {
             self.clear_deadline(Timer::RealtimeRequest(key));
         }
         // While AMD is attached the swap regenerates nothing: AMD decides every reply.
-        let regenerate = regenerate && busy && !self.activity.amd_gated();
+        let regenerate = regenerate && busy;
+        if regenerate && self.activity.amd_gated() {
+            let rule =
+                crate::agent_session::machine::activity::amd_gate::GatedRule::NoSwapRegeneration;
+            self.record_trace(crate::trace::GateStep::RuleApplied { rule });
+        }
+        let regenerate = regenerate && !self.activity.amd_gated();
         let Some(rt) = self.activity.realtime_activity_mut() else { return };
         rt.state.swap = Some(Swap { waiting, regenerate });
         self.realtime_replay(now, None);

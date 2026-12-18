@@ -221,6 +221,25 @@ impl Gate {
     }
 }
 
+/// A session rule that holds while a run that gates replies is attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, lk_agents_abi::Vocabulary)]
+pub enum GatedRule {
+    /// `say()` was refused.
+    SayRefused,
+    /// `generate_reply()` was refused.
+    GenerateReplyRefused,
+    /// An agent handoff was refused.
+    HandoffRefused,
+    /// A turn was admitted with `min_words` waived: AMD classifies every turn.
+    MinWordsWaived,
+    /// Tool updates owed a reply, or the deferred reply itself, were dropped.
+    ToolReplyDropped,
+    /// A realtime fallback swap regenerated nothing.
+    NoSwapRegeneration,
+    /// `Detach` forbade replies: every speech with no playout yet was cancelled.
+    RepliesForbidden,
+}
+
 impl super::AgentActivity {
     /// A run that gates replies is attached: the attached rules apply. An ungated run's observer
     /// leaves the session as it is without AMD.
@@ -516,6 +535,7 @@ impl VoiceDriver {
     /// `_cancel_pending_speeches`: the preemptive generation, every queued or held speech, and
     /// the current one unless it plays or is paused.
     fn cancel_unplayed_speeches(&mut self, now: Ts) {
+        self.record_trace(GateStep::RuleApplied { rule: GatedRule::RepliesForbidden });
         self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
         let paused = self.activity.paused_speech.paused_handle();
         let speaking = self.session.states.agent_state() == AgentState::Speaking;

@@ -1,5 +1,6 @@
 use crate::agent::{Source, Visibility};
 use crate::agent_session::effects::{GateCause, GateOp, SpeechHistory, Timer};
+use crate::agent_session::machine::activity::amd_gate::GatedRule;
 use crate::agent_session::machine::activity::realtime::RealtimeReplyRole;
 use crate::agent_session::machine::activity::scheduling::{
     PreemptiveDiscard, SpeechId, SpeechKind, VoiceRunParticipation,
@@ -13,7 +14,7 @@ use crate::events::SessionEvent;
 use crate::generation::TurnOutcome as GenTurnOutcome;
 use crate::generation::{GenEvent, Providers, ReplyContext, ReplySource};
 use crate::tool_executor::{ToolCompletion, Toolset};
-use crate::trace::{GenerationStep, InterruptStep, PlayoutStep, SpeechStep, ToolStep};
+use crate::trace::{GateStep, GenerationStep, InterruptStep, PlayoutStep, SpeechStep, ToolStep};
 use lk_agents_abi::ChatItem;
 use lk_agents_abi::voice::events::AgentState;
 use lk_agents_abi::{ChatContext, ChatMessage, Modality, Role, Ts};
@@ -121,9 +122,12 @@ impl VoiceDriver {
         if self.activity.amd_gated() {
             match cmd {
                 SpeechCommand::Say { call, .. } => {
+                    self.record_trace(GateStep::RuleApplied { rule: GatedRule::SayRefused });
                     return self.fail_waiter(call, SpeechKind::Say, SAY_UNDER_AMD_REFUSED);
                 }
                 SpeechCommand::GenerateReply(request) => {
+                    let rule = GatedRule::GenerateReplyRefused;
+                    self.record_trace(GateStep::RuleApplied { rule });
                     let kind = SpeechKind::GenerateReply;
                     return self.fail_waiter(request.call, kind, GENERATE_REPLY_UNDER_AMD_REFUSED);
                 }

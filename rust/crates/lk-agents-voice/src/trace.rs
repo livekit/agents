@@ -311,6 +311,11 @@ pub enum GateStep {
     Detached {
         run: crate::amd::AmdRunId,
     },
+    /// A rule of a run that gates replies changed what the session did. An ungated run's
+    /// observer applies none.
+    RuleApplied {
+        rule: crate::agent_session::machine::activity::amd_gate::GatedRule,
+    },
 }
 
 /// Why the gate did not apply an AMD answer.
@@ -1131,7 +1136,8 @@ impl Step {
                 | GateStep::Parked { .. }
                 | GateStep::AnswerDropped { .. }
                 | GateStep::Settled { .. }
-                | GateStep::Detached { .. } => None,
+                | GateStep::Detached { .. }
+                | GateStep::RuleApplied { .. } => None,
             },
             Step::Amd(step) => match step {
                 AmdStep::ReplyBound { speech, .. } | AmdStep::VoicemailPlayed { speech, .. } => {

@@ -904,7 +904,10 @@ for one, and `dtmf_only_when_allowed`, `amd_user_item_added_once`, `speech_is_he
 realtime window read the mode where they read "attached". `gate_answers_are_keyed` holds as is:
 an ungated run has no latest gated turn, so each of its decisions must be dropped.
 `ungated_run_only_observes` judges the mode itself: no hold step or gated turn while an ungated
-run is attached, no `TurnEnded`, `ReplyCreated` or `SilenceHold` for it, and each turn with
+run is attached, none of a gated run's session rules applied (the session journals each as
+`GateStep::RuleApplied`: a refused `say()`, `generate_reply()` or handoff, a waived `min_words`, a
+dropped tool reply, a swap without regeneration, replies forbidden at `Detach`; and
+`TurnLimitSkipped(AmdAttached)`), no `TurnEnded`, `ReplyCreated` or `SilenceHold` for it, and each turn with
 nothing in its way answered within the bound `gate_cleans_up` uses after a detach. The scripted
 answerer attaches ungated one run in four, and the setup search draws `gate_replies=False` for
 one executor run in four, which also lets a server-detecting realtime model in.
