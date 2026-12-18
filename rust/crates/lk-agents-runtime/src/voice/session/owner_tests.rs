@@ -123,6 +123,9 @@ impl SessionHost for FailingHost {
             Err(HostError::new("toolset initialization failed"))
         })
     }
+    fn started(&self, _cx: &lk_agents_abi::telemetry::Cx) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async { panic!("failed startup must not announce success") })
+    }
     fn closed(&self, _cx: &lk_agents_abi::telemetry::Cx) -> BoxFuture<'_, Result<(), HostError>> {
         Box::pin(async move {
             self.closed.fetch_add(1, Ordering::SeqCst);
@@ -519,6 +522,9 @@ impl SessionHost for JobHost {
     ) -> BoxFuture<'_, Result<Arc<dyn SessionBindingsPort>, HostError>> {
         panic!("already prepared")
     }
+    fn started(&self, _cx: &lk_agents_abi::telemetry::Cx) -> BoxFuture<'_, Result<(), HostError>> {
+        panic!("not started")
+    }
     fn closed(&self, _cx: &lk_agents_abi::telemetry::Cx) -> BoxFuture<'_, Result<(), HostError>> {
         panic!("not started")
     }
@@ -634,4 +640,19 @@ async fn the_report_belongs_to_the_starting_job_and_a_redacted_one_keeps_no_cont
     assert!(owner.0.recording_options.set(redacted).is_ok());
     assert!(!owner.accepts_event("user_input_transcribed".into()));
     assert!(owner.accepts_event("error".into()) && owner.accepts_event("close".into()));
+}
+
+// Catches: a session's trace on `voice` when the job's dispatch names a channel (the caller's
+// context carries it), and a session started without a channel on none.
+#[tokio::test]
+async fn the_session_trace_uses_the_callers_channel_else_voice() {
+    use lk_agents_abi::telemetry::Cx;
+    for (cx, channel) in [(Cx::NONE.with_channel(Some("phone")), "phone"), (Cx::NONE, "voice")] {
+        let owner = owner();
+        let host = Arc::new(FailingHost::default());
+        let opening = owner.start(storage().await, host.clone(), None, cx).unwrap();
+        assert_eq!(owner.0.startup.get().unwrap().trace.channel(), Some(channel));
+        host.release.notify_one();
+        assert!(opening.await.is_err());
+    }
 }

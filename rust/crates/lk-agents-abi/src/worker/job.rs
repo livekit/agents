@@ -131,6 +131,39 @@ pub fn job_thread(job: &Job) -> Option<&str> {
     Some(job.thread_id.as_str()).filter(|id| !id.is_empty())
 }
 
+/// The channel a job's dispatch names, by its name in telemetry (`phone` for `TSC_PHONE`); none
+/// when the dispatch names none or one this build does not know.
+pub fn dispatch_channel(job: &Job) -> Option<String> {
+    use livekit_protocol::ThreadSessionChannel as Channel;
+    let channel = Channel::try_from(job.thread_session_channel).ok()?;
+    let name = channel.as_str_name().strip_prefix("TSC_")?;
+    (channel != Channel::TscUnspecified).then(|| name.to_ascii_lowercase())
+}
+
+/// The channel of a job's telemetry, decided once as the job starts: the dispatch's, else `voice`.
+pub fn job_channel(job: &Job) -> String {
+    dispatch_channel(job)
+        .unwrap_or_else(|| crate::telemetry::spans::common::VOICE_CHANNEL.to_owned())
+}
+
+/// The protocol's channel of a telemetry channel name; unspecified for a name it has none for.
+pub fn session_channel(name: Option<&str>) -> livekit_protocol::ThreadSessionChannel {
+    name.and_then(|name| {
+        let name = format!("TSC_{}", name.to_ascii_uppercase());
+        livekit_protocol::ThreadSessionChannel::from_str_name(&name)
+    })
+    .unwrap_or_default()
+}
+
+/// The thread a job resolved and the channel its conversation runs on, as its telemetry names
+/// them. The dispatch may name another thread, or none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ResolvedThread {
+    pub thread_id: String,
+    pub channel: Option<String>,
+}
+
 /// The job as its protobuf bytes on the job process channel.
 #[cfg(feature = "serde")]
 mod proto_bytes {

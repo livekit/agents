@@ -413,12 +413,15 @@ impl Partition {
                 waited(ownerless_since);
                 return Err(StorageError::Rejected { running_task_id: None });
             }
-            let Some(at) = poll.next(elapsed()) else {
+            // A final pause can cross the deadline. Do not send an expired acquire.
+            if let Some(at) = poll.next(elapsed()) {
+                clock.wait_until(epoch.saturating_add(at).min(deadline)).await;
+            }
+            if clock.now() >= deadline {
                 log::debug!(target: lk_agents_abi::LOG_TARGET, partition_key = self.name(); "the partition_key was not released within {}s", opts.wait_timeout.as_secs_f64());
                 waited(ownerless_since);
                 return Err(StorageError::Rejected { running_task_id: None });
-            };
-            clock.wait_until(epoch.saturating_add(at)).await;
+            }
         }
     }
 }

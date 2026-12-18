@@ -12,6 +12,7 @@ use livekit_protocol::{
     self as proto, JobStatus, RegisterWorkerResponse, ServerMessage, WorkerMessage,
 };
 use lk_agents_abi::errors::{ApiError, ErrorKind};
+use lk_agents_abi::worker::job::ResolvedThread;
 use lk_agents_abi::{Clock, Spawner, TimerSet, Ts, WallAnchor};
 use lk_agents_abi::{OwnedTask, SpawnerExt};
 use lk_agents_net::blocking_io::BlockingIo;
@@ -79,6 +80,11 @@ pub enum WorkerCommand {
     JobStatus {
         job_id: JobId,
         status: JobStatus,
+    },
+    /// The job resolved `thread`.
+    ResolvedThread {
+        job_id: JobId,
+        thread: ResolvedThread,
     },
     /// Token mode: asks the server for a token with `claims` for the job `job_id`.
     CreateJobToken {
@@ -865,6 +871,8 @@ impl Worker {
         self.publish();
         let result = self.run_loop(&mut connection).await;
 
+        log::info!(target: lk_agents_abi::LOG_TARGET, worker_id = self.worker_id.as_str(), agent_name = self.cfg.agent_name.as_str(); "shutting down worker");
+
         self.decision_tasks.close();
         self.pending.clear();
         self.operations.clear();
@@ -978,6 +986,9 @@ impl Worker {
             WorkerCommand::Drain { timeout } => self.drain(timeout, outbox),
             WorkerCommand::JobStatus { job_id, status } => {
                 self.on_job_status(job_id, status, outbox)
+            }
+            WorkerCommand::ResolvedThread { job_id, thread } => {
+                self.on_resolved_thread(job_id, thread, outbox)
             }
             WorkerCommand::CreateJobToken { job_id, claims, reply } => {
                 self.request_job_token(job_id, claims, reply, outbox)

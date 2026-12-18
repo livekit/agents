@@ -133,7 +133,7 @@ impl Database {
             let partition = thread.partition(&self.partition_key);
             let routing = partition.info().await?.and_then(|partition_key| partition_key.state);
             let items = partition.history().await?;
-            let (routing, _) =
+            let routing =
                 crate::persistence::snapshot::hydrate(&partition, routing, &items).await?;
             Ok((scopes, routing))
         })

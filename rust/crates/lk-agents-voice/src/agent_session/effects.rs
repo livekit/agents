@@ -52,11 +52,6 @@ pub enum VoiceEffect {
         request: lk_agents_core::agent_run::RequestId,
         human: Option<Box<lk_agents_abi::ChatMessage>>,
     },
-    /// Canonical assistant words reached the output boundary for these native occurrences.
-    InputPresented {
-        requests: Vec<lk_agents_abi::session::InputRequestRef>,
-        message_id: String,
-    },
     /// Comes back as `VoiceEvent::StreamOpened{open}`: the loop never awaits `stream()`.
     OpenSttStream {
         open: u64,
@@ -109,6 +104,7 @@ pub enum VoiceEffect {
     /// Recognition checkpoints and accepted conversation without a corresponding speech.
     SaveConversation(Box<lk_agents_abi::voice::store::VoiceConversationProgress>),
     Outputs(crate::agent_session::Outputs),
+    Tap(crate::agent_session::SystemTap),
     SessionView(Arc<crate::agent_session::SessionView>),
     Closing,
     SttConversationItem {

@@ -661,3 +661,159 @@ async fn a_token_mode_job_waits_for_its_parent_and_a_cancelled_run_removes_its_t
     assert!(running.await.unwrap_err().is_cancelled());
     assert!(job_token::cached(Some(&key), INFERENCE_CLAIMS).is_err(), "the tokens stayed");
 }
+
+/// A job run the parent handed over, its dispatch naming `dispatched` and its start resolving
+/// `resolved`, and the parent's end of its channel.
+fn handed_over(
+    fake: bool,
+    dispatched: &str,
+    resolved: Option<&str>,
+) -> (JobRun, Channel<ToChild, ToParent>) {
+    let job = livekit_protocol::Job {
+        id: "AJ_thread".into(),
+        thread_id: dispatched.into(),
+        ..Default::default()
+    };
+    handed_over_job(fake, job, resolved)
+}
+
+fn handed_over_job(
+    fake: bool,
+    job: livekit_protocol::Job,
+    resolved: Option<&str>,
+) -> (JobRun, Channel<ToChild, ToParent>) {
+    let run = JobRun::new(
+        &ProcessEnv::current_runtime(),
+        fake,
+        5.0,
+        false,
+        "ws://localhost".into(),
+        None,
+        5.0,
+        String::new(),
+        String::new(),
+    )
+    .unwrap();
+    let info = lk_agents_abi::worker::job::RunningJobInfo {
+        accept_arguments: Default::default(),
+        job,
+        url: "ws://localhost".into(),
+        token: "join".into(),
+        worker_id: "AW_1".into(),
+        fake_job: fake,
+        received_at: None,
+        accepted_at: None,
+        assigned_at: None,
+        launched_at: 0.0,
+    };
+    run.start_trace(StartJob { info, traceparent: None }, resolved.map(str::to_owned));
+    let (parent, child) = crate::ipc::ipc_channel::memory::<ToChild, ToParent>(&crate::test_rt());
+    run.report_to(Arc::new(child));
+    (run, parent)
+}
+
+fn session_on(thread: Option<&str>) -> telemetry::Cx {
+    telemetry::Cx::NONE.with_thread(thread).with_channel(Some("voice"))
+}
+
+fn voice_thread(thread_id: &str) -> ToParent {
+    ToParent::ResolvedThread(ResolvedThread {
+        thread_id: thread_id.into(),
+        channel: Some("voice".into()),
+    })
+}
+
+// The storage resolves another thread than the dispatch names, then the primary session opens a
+// third. Catches the dispatch's thread sent for the resolved one, a thread sent again unchanged,
+// and a change the worker never hears.
+#[tokio::test]
+async fn the_worker_hears_each_thread_the_job_resolves_once() {
+    use lk_agents_abi::worker::ipc_host::JobExecution as _;
+    let (run, parent) = handed_over(false, "AT_dispatched", Some("AT_resolved"));
+    assert_eq!(parent.recv().await.unwrap(), voice_thread("AT_resolved"));
+
+    run.session_started(session_on(Some("AT_resolved")));
+    run.session_started(session_on(Some("AT_session")));
+    assert_eq!(parent.recv().await.unwrap(), voice_thread("AT_session"));
+}
+
+// The storage refuses the dispatch's thread, so the job starts without one; its session creates
+// one later. Catches the refused ID sent as the job's thread, and the later thread never sent.
+#[tokio::test]
+async fn a_job_without_a_resolved_thread_reports_none_until_its_session_resolves_one() {
+    use lk_agents_abi::worker::ipc_host::JobExecution as _;
+    let (run, parent) = handed_over(false, "AT_refused", None);
+    run.session_started(session_on(None));
+    run.session_started(session_on(Some("AT_created")));
+    assert_eq!(parent.recv().await.unwrap(), voice_thread("AT_created"));
+}
+
+// Catches: a console or simulated job, which has no job on the server, reporting a thread.
+#[tokio::test]
+async fn a_fake_job_reports_no_thread() {
+    let (run, parent) = handed_over(true, "", Some("AT_resolved"));
+    drop(run);
+    assert!(parent.recv().await.is_err(), "the fake job sent its thread");
+}
+
+fn phone_thread(thread_id: &str) -> ToParent {
+    ToParent::ResolvedThread(ResolvedThread {
+        thread_id: thread_id.into(),
+        channel: Some("phone".into()),
+    })
+}
+
+// The primary session links a SIP participant before its thread resolves. Catches a report with
+// a channel and no thread, and a first report that says `voice` for a phone call.
+#[tokio::test]
+async fn a_sip_link_before_the_thread_makes_the_first_report_phone() {
+    use lk_agents_abi::worker::ipc_host::JobExecution as _;
+    let (run, parent) = handed_over(false, "", None);
+    run.participant_linked(true);
+    run.session_started(session_on(Some("AT_created")));
+    assert_eq!(parent.recv().await.unwrap(), phone_thread("AT_created"));
+}
+
+// The channel the worker hears follows the linked participant: SIP is `phone`, any other is the
+// session's own. Catches a link that changes nothing reported again, a SIP link after the first
+// report never sent, and `phone` kept after a relink to a participant that is not SIP.
+#[tokio::test]
+async fn the_reported_channel_follows_the_linked_participant() {
+    use lk_agents_abi::worker::ipc_host::JobExecution as _;
+    let (run, parent) = handed_over(false, "", Some("AT_resolved"));
+    assert_eq!(parent.recv().await.unwrap(), voice_thread("AT_resolved"));
+
+    run.participant_linked(false);
+    run.participant_linked(true);
+    assert_eq!(parent.recv().await.unwrap(), phone_thread("AT_resolved"));
+
+    run.participant_linked(true);
+    run.participant_linked(false);
+    assert_eq!(parent.recv().await.unwrap(), voice_thread("AT_resolved"));
+}
+
+// The dispatch names `sms` and the session links a SIP participant. Catches the link overriding
+// the dispatch's channel, so that the job record and the job's telemetry disagree.
+#[tokio::test]
+async fn the_dispatch_channel_wins_over_a_sip_link() {
+    use lk_agents_abi::worker::ipc_host::JobExecution as _;
+    let job = livekit_protocol::Job {
+        id: "AJ_sms".into(),
+        thread_session_channel: livekit_protocol::ThreadSessionChannel::TscSms as i32,
+        ..Default::default()
+    };
+    let (run, parent) = handed_over_job(false, job, Some("AT_resolved"));
+    let sms = |thread_id: &str| {
+        ToParent::ResolvedThread(ResolvedThread {
+            thread_id: thread_id.into(),
+            channel: Some("sms".into()),
+        })
+    };
+    assert_eq!(parent.recv().await.unwrap(), sms("AT_resolved"));
+
+    run.participant_linked(true);
+    run.session_started(
+        telemetry::Cx::NONE.with_thread(Some("AT_session")).with_channel(Some("sms")),
+    );
+    assert_eq!(parent.recv().await.unwrap(), sms("AT_session"));
+}

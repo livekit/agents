@@ -28,6 +28,22 @@ fn jobs() -> &'static Mutex<BTreeMap<JobKey, JobIdentity>> {
     JOBS.get_or_init(Mutex::default)
 }
 
+fn channels() -> &'static Mutex<BTreeMap<JobKey, String>> {
+    static CHANNELS: OnceLock<Mutex<BTreeMap<JobKey, String>>> = OnceLock::new();
+    CHANNELS.get_or_init(Mutex::default)
+}
+
+/// Records the telemetry channel of `job` as it starts.
+pub fn open_channel(job: JobKey, channel: String) {
+    channels().lock().insert(job, channel);
+}
+
+/// The telemetry channel of `job`, when it is a running job of this process: what a log record
+/// that names the job outside its task carries.
+pub fn channel_of(job: &JobKey) -> Option<String> {
+    channels().lock().get(job).cloned()
+}
+
 /// Records `job`'s identity as it starts.
 pub fn open(job: JobKey, identity: JobIdentity) {
     jobs().lock().insert(job, identity);
@@ -43,6 +59,7 @@ pub fn agent_joined(job: &JobKey, sid: String) {
 /// `job` ended: its requests are done.
 pub fn close(job: &JobKey) {
     jobs().lock().remove(job);
+    channels().lock().remove(job);
 }
 
 /// The identity of `job`, when it is a running job of this process.

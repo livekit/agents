@@ -320,6 +320,33 @@ Only an active job can enable job recording.
 On spans and logs, the resolved run or session thread takes precedence over
 the job thread. Cloud metrics use the job thread. Application metrics omit it.
 
+The job process sends its worker `ToParent::ResolvedThread` with the thread and
+channel of the job's root `Cx` at the job's start, and of the primary session's
+`Cx` when that session starts. It sends only a thread that differs from the last
+one sent, and a fake job sends none. The worker forwards a valid `AT_` ID of a job
+it holds in an `UpdateJobStatus` that repeats `JS_RUNNING`, because the server
+applies the status of every update. The status updates themselves carry no thread.
+A thread that resolves before the launch receipt waits for it. The worker drops a
+thread for a job that ended. A2A and standalone text runs have no worker job and
+send nothing.
+
+`job_channel` (`lk-agents-abi`, `worker/job.rs`) decides a job's channel once as
+the job starts: the name of `Job.thread_session_channel`, or `voice` when that is
+unspecified or unknown. The job's root span, its Cloud metrics identity, the
+host's `for_job` and `for_call` contexts, the session trace and the log records
+that name the job outside its task all use that value. A log record that the
+worker's own process writes about a job keeps `voice`.
+
+Room IO marks `RoomIoEvent::ParticipantLinked` with `sip` when the linked
+participant's kind is SIP. The primary session's listener passes it to
+`JobExecution::participant_linked`. When the dispatch names no channel, the job
+process sends `phone` as the channel while the linked participant is SIP, and a
+relink to another kind restores the session's channel. A dispatch that names a
+channel wins over the link. A channel change is sent like a thread change, and
+never without a resolved thread. `Attribution` does not follow the link, so for
+a SIP-linked job whose dispatch names no channel `lk.channel` stays `voice` in
+logs, spans and Cloud metrics while the job update says `phone`.
+
 The exporter writes the room and job aliases for existing Cloud consumers.
 Structured logs and OTLP records use the same keys for the thread and channel.
 A batched A2A run uses the last message's channel. Each live invocation uses
@@ -365,7 +392,7 @@ Everything that carries attributes is one kind of thing, a struct deriving
 
 ```rust
 /// One request to an LLM provider, retries included.
-#[span(name = "llm_request", parent = LlmNode | KeytermDetection | AgentRun, end = LlmRequestEnd)]
+#[span(name = "llm_request", parent = LlmNode | KeytermDetection | Amd | AgentRun, end = LlmRequestEnd)]
 #[derive(Attrs)]
 pub struct LlmRequest {
     #[attr("gen_ai.request.model", label)]
@@ -588,6 +615,7 @@ dropped or left open without the type system or the `Drop` assertion noticing.
 | `agent_turn`, `agent_speaking` | the speech's scheduler entry, then the record of its running tool calls |
 | `start_agent_activity` + `on_enter`, `drain_agent_activity` + `on_exit` | the callback's hook record |
 | `update_agent` | the activity's agent update, ended once done and no callback runs under it |
+| `amd` | the session's AMD detection, from the detector's attach to its verdict |
 | `keyterm_detection` | the keyterm slot's pass in flight |
 
 Core work that continues in the runtime (an LLM node, a TTS node, a tool call)

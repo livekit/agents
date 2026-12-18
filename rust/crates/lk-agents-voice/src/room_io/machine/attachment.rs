@@ -75,13 +75,17 @@ pub fn publishes_on_behalf_of(attributes: &BTreeMap<String, String>) -> Option<&
     attributes.get(lk_agents_abi::ATTRIBUTE_PUBLISH_ON_BEHALF).map(String::as_str)
 }
 
+/// A SIP participant: the leg of a phone call.
+pub fn is_sip(kind: lk_agents_abi::voice::rtc::ParticipantKind) -> bool {
+    kind == lk_agents_abi::voice::rtc::ParticipantKind::Sip
+}
+
 /// A SIP participant no dispatch rule admitted (`sip.ruleID` unset): a call the agent dialed.
 pub fn outbound_sip(
     kind: lk_agents_abi::voice::rtc::ParticipantKind,
     attributes: &BTreeMap<String, String>,
 ) -> bool {
-    kind == lk_agents_abi::voice::rtc::ParticipantKind::Sip
-        && !attributes.contains_key("sip.ruleID")
+    is_sip(kind) && !attributes.contains_key("sip.ruleID")
 }
 
 /// Publishing on behalf of the agent is a reason to accept: the caption belongs on the avatar's

@@ -988,10 +988,12 @@ WHERE partition_key = :partition_key AND type = 'value'
 }
 
 statement! {
-    /// An immutable value, written in the batch of the state that refers to it.
+    /// An immutable value, written in the batch of the state that refers to it; a key already
+    /// stored is left as it is.
     InsertValue<'a> { partition_key: &'a str, version: i64, token: &'a str, key: &'a str, run_id: &'a str, occurred_at_ms: i64, value: SqlValue } => r#"
 INSERT INTO events (partition_key, run_id, occurred_at_ms, type, event_key, payload)
 SELECT :partition_key, :run_id, :occurred_at_ms, 'value', :key, jsonb(:value)
 WHERE EXISTS (SELECT 1 FROM partitions WHERE partition_key = :partition_key AND version = :version AND lease_token = :token)
+  AND NOT EXISTS (SELECT 1 FROM events WHERE partition_key = :partition_key AND event_key = :key)
 "#
 }

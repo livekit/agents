@@ -7,7 +7,6 @@ pub(crate) use lk_agents_abi::telemetry::instruments::{
     WorkerProcessReadyDuration,
 };
 pub(crate) use lk_agents_abi::telemetry::record::JobKey;
-use lk_agents_abi::telemetry::spans::common::VOICE_CHANNEL;
 use lk_agents_abi::telemetry::spans::job::{
     EntrypointStarted, JobAccepted, JobAssigned, JobReceived, JobStartedOnServer, ProcessAssigned,
 };
@@ -103,6 +102,7 @@ pub(crate) fn start_job(
     let job = &start.info.job;
     let room = job.room.clone().unwrap_or_default();
     let key = JobKey(job.id.clone());
+    let channel = lk_agents_abi::worker::job::job_channel(job);
     if let Some(exporter) = exporter() {
         if let Some(cloud) = cloud {
             exporter.configure_cloud(cloud.clone());
@@ -110,7 +110,7 @@ pub(crate) fn start_job(
         exporter.open_job(
             key.clone(),
             SessionIdentity {
-                channel: Some(VOICE_CHANNEL.into()),
+                channel: Some(channel.clone()),
                 thread: thread.filter(|id| !id.is_empty()).map(str::to_owned),
                 room_id: known(&room.sid),
                 job_id: known(&job.id),
@@ -119,6 +119,7 @@ pub(crate) fn start_job(
             },
         );
     }
+    lk_agents_net::job_identity::open_channel(key.clone(), channel.clone());
     lk_agents_net::job_identity::open(
         key.clone(),
         lk_agents_net::job_identity::JobIdentity {
@@ -135,7 +136,7 @@ pub(crate) fn start_job(
         .continuing(parent)
         .with_job(Some(key.clone()))
         .with_thread(thread)
-        .with_channel(Some(VOICE_CHANNEL));
+        .with_channel(Some(&channel));
     let started = tracer.now_nanos() as f64 / 1e9;
     let f = &start.info;
     let decl = JobEntrypoint {
@@ -202,6 +203,54 @@ mod tests {
         let traced = start_job(&tracer, None, &start, None);
         assert_eq!(traced.span.cx().thread(), None);
         assert_eq!(traced.span.cx().conversation(), None);
+    }
+
+    // Catches: a job whose dispatch names a channel traced and logged as `voice`, and a dispatch
+    // that names none, or one this build does not know, traced as anything else.
+    #[test]
+    fn the_job_channel_is_the_dispatch_channel_else_voice() {
+        use livekit_protocol::ThreadSessionChannel as Channel;
+        let tracer = Tracer::disabled(std::sync::Arc::new(lk_agents_abi::VirtualClock::new()));
+        for (dispatched, channel) in [
+            (Channel::TscPhone as i32, "phone"),
+            (Channel::TscSms as i32, "sms"),
+            (Channel::TscUnspecified as i32, "voice"),
+            (99, "voice"),
+        ] {
+            let job = livekit_protocol::Job {
+                id: format!("AJ_channel_{dispatched}"),
+                thread_session_channel: dispatched,
+                ..Default::default()
+            };
+            let start = StartJob {
+                info: lk_agents_abi::worker::job::RunningJobInfo {
+                    accept_arguments: Default::default(),
+                    job,
+                    url: String::new(),
+                    token: String::new(),
+                    worker_id: String::new(),
+                    fake_job: true,
+                    received_at: None,
+                    accepted_at: None,
+                    assigned_at: None,
+                    launched_at: 0.0,
+                },
+                traceparent: None,
+            };
+            let traced = start_job(&tracer, None, &start, None);
+            assert_eq!(traced.span.cx().channel(), Some(channel));
+            let mut fields = Vec::new();
+            traced
+                .span
+                .cx()
+                .attribution()
+                .log_fields(|key, value| fields.push((key, value.to_owned())));
+            assert!(fields.contains(&("lk.channel", channel.to_owned())), "{fields:?}");
+            // What a log record that names the job outside its task carries.
+            let logged = lk_agents_net::job_identity::channel_of(&traced.job.key);
+            assert_eq!(logged.as_deref(), Some(channel));
+            lk_agents_net::job_identity::close(&traced.job.key);
+        }
     }
 
     // Catches: a text simulation's requests at normal priority (they compete with live calls), or
