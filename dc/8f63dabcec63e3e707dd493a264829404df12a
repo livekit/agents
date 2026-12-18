@@ -1,0 +1,76 @@
+rust/crates/lk-agents-voice/src/amd/options.rs
+  h_a827ab16c3c189 34-37,64,122-123,125-127,138
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/mod.rs
+  h_a827ab16c3c189 338
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/tools.rs
+  h_a827ab16c3c189 606,719,769
+rust/crates/lk-agents-voice/src/amd/machine/ungated_tests.rs
+  h_a827ab16c3c189 1-144
+rust/crates/lk-agents-voice/src/amd/machine/mod.rs
+  h_a827ab16c3c189 49-52,305-311,360-362,461,473-479,506,525-531,533-535,540-572,576-583,625-626,634,639,666-667,710-717,1147-1152,1212-1215
+rust/crates/lk-agents-runtime/src/voice/amd/host_tests.rs
+  h_a827ab16c3c189 8,93-97,105,111,114
+rust/crates/lk-agents-runtime/src/voice/amd/mod.rs
+  h_a827ab16c3c189 284-288,292,332,364,408-409,465,483,494,513,525,527
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/hooks.rs
+  h_a827ab16c3c189 493
+python/livekit-agents/livekit/agents/_generated/_core_voice.pyi
+  h_a827ab16c3c189 674,676-677
+python/livekit-agents/livekit/agents/voice/agent_session.py
+  h_a827ab16c3c189 235-240,429-431,452-453,469-470
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/gated.rs
+  h_a827ab16c3c189 68-94
+python/livekit-agents/livekit/agents/voice/amd.py
+  h_a827ab16c3c189 111-115,142,202-204,257-258
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/recognition.rs
+  h_a827ab16c3c189 102-104,115-118,862-865
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_tests.rs
+  h_a827ab16c3c189 19,31,36,50,58,74,83,90,100,119,267
+rust/crates/lk-agents-abi/src/voice/amd.rs
+  h_a827ab16c3c189 270-283
+rust/crates/lk-agents-voice/src/amd/mod.rs
+  h_a827ab16c3c189 77-82,211-215,232,238,251-253,258,261-262,265-272
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_ungated_tests.rs
+  h_a827ab16c3c189 1-191
+rust/crates/lk-agents-abi/src/voice/session.rs
+  h_a827ab16c3c189 674-675,678-682
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/mod.rs
+  h_a827ab16c3c189 820
+rust/crates/lk-agents-py/src/generated/voice.rs
+  h_a827ab16c3c189 3523-3524,3526-3532,3536
+rust/crates/lk-agents-runtime/src/voice/amd/host.rs
+  h_a827ab16c3c189 59,108-109,112-113,120-125
+rust/crates/lk-agents-py/src/generated/records.rs
+  h_a827ab16c3c189 3759-3761
+rust/crates/lk-agents-voice/src/amd/machine/reply.rs
+  h_a827ab16c3c189 17-18,113-114
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_realtime_tests.rs
+  h_a827ab16c3c189 34,36,38-41,46,55,86,91,101,127,144-148,158,169,179,206,291-296
+rust/crates/lk-agents-voice/src/trace.rs
+  h_a827ab16c3c189 253-254,257,332-334
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_rule_tests.rs
+  h_a827ab16c3c189 147
+python/livekit-agents/livekit/agents/_generated/amd.py
+  h_a827ab16c3c189 186-199,250-263
+rust/crates/lk-agents-runtime/src/voice/session/class.rs
+  h_a827ab16c3c189 384,386
+rust/crates/lk-agents-voice/src/agent_session/machine/driver.rs
+  h_a827ab16c3c189 577
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/speech.rs
+  h_a827ab16c3c189 121
+rust/crates/lk-agents-runtime/src/voice/amd/executor_tests.rs
+  h_a827ab16c3c189 669-670,672,679,685
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate.rs
+  h_a827ab16c3c189 15-20,66-67,85-86,167,170,173,180,225-228,231-232,234,242-243,245-246,252-254,261,263,265-266,275,278,282-294,314,332-342,453-456,489-493,557-570,763-765,950-967,1008-1011
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "dc8f63dabcec63e3e707dd493a264829404df12a",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
