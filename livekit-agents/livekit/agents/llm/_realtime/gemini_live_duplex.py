@@ -660,7 +660,7 @@ class GeminiLiveDuplexSession(
             "interaction.cancelled",
         ):
             if isinstance(usage := event.get("usage"), dict):
-                self._handle_usage(usage)
+                self._handle_usage(usage, cancelled=etype == "interaction.cancelled")
         elif lk_google_debug:
             logger.debug("unhandled Gemini Live Duplex event", extra={"type": etype})
 
@@ -774,7 +774,7 @@ class GeminiLiveDuplexSession(
             raise api_error
         self._emit_error(api_error, recoverable=True)
 
-    def _handle_usage(self, usage: dict[str, Any]) -> None:
+    def _handle_usage(self, usage: dict[str, Any], *, cancelled: bool) -> None:
         # reported cumulatively per interaction, so only the delta goes to the collectors
         previous, self._usage = self._usage, usage
 
@@ -811,6 +811,7 @@ class GeminiLiveDuplexSession(
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 total_tokens=total_tokens,
+                cancelled=cancelled,
                 input_token_details=RealtimeModelMetrics.InputTokenDetails(
                     **_by_modality("input_tokens_by_modality"),
                     cached_tokens=_delta("total_cached_tokens"),

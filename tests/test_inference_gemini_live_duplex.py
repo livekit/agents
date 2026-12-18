@@ -195,7 +195,7 @@ async def test_usage_is_reported_as_deltas_of_each_interaction() -> None:
     metrics: list[Any] = []
     session.on("metrics_collected", metrics.append)
 
-    def _usage(seconds: int, tokens: int) -> None:
+    def _usage(seconds: int, tokens: int, event_type: str = "interaction.status_update") -> None:
         usage = {
             "total_audio_seconds": seconds,
             "total_input_tokens": tokens,
@@ -204,7 +204,7 @@ async def test_usage_is_reported_as_deltas_of_each_interaction() -> None:
             "total_thought_tokens": 5,
             "total_tokens": tokens + 15,
         }
-        session._handle_event({"event_type": "interaction.status_update", "usage": usage})
+        session._handle_event({"event_type": event_type, "usage": usage})
 
     _usage(15, 100)
     # the same interaction acknowledged again keeps its totals
@@ -213,7 +213,7 @@ async def test_usage_is_reported_as_deltas_of_each_interaction() -> None:
     _usage(30, 100)  # nothing new, nothing reported
     # a new interaction counts from zero, however it is acknowledged
     session._handle_event({"event_type": "interaction.connected", "interaction_id": "int_2"})
-    _usage(15, 40)
+    _usage(15, 40, "interaction.cancelled")
 
     assert [(m.session_duration, m.input_tokens, m.output_tokens) for m in metrics] == [
         (15, 100, 15),
@@ -222,6 +222,7 @@ async def test_usage_is_reported_as_deltas_of_each_interaction() -> None:
     ]
     assert metrics[0].input_token_details.text_tokens == 100
     assert metrics[0].total_tokens == 115
+    assert [m.cancelled for m in metrics] == [False, False, True]
     await session.aclose()
 
 
