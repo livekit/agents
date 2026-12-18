@@ -1,0 +1,14 @@
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_ungated_realtime_tests.rs
+  h_a827ab16c3c189 412-414
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c16c8b30f73437fbb0b0cac91c3333a13aa07ca1",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
