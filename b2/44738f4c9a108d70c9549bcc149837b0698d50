@@ -1,0 +1,67 @@
+docs/proposals/amd.md
+  s_ad46edc2fe55c7::t_c7fbfd67a4cc1f 907-910
+  s_bcc348a70aa2a3::t_4b8ecb0a7870d9 881-882
+rust/crates/lk-agents-fuzz/src/rules/amd/ungated_run_only_observes.rs
+  s_ad46edc2fe55c7::t_7b500dd9b056f3 3,16-20,28-30,32-39,62-63,69,113-122
+  h_a827ab16c3c189 4-5
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate.rs
+  s_ad46edc2fe55c7::t_d63644208ba070 538
+  s_bcc348a70aa2a3::t_e14848ea5947f9 420-424
+  h_a827ab16c3c189 38,224-242
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/mod.rs
+  s_ad46edc2fe55c7::t_d6c409812c1d59 341
+  h_a827ab16c3c189 339-340
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/mod.rs
+  s_ad46edc2fe55c7::t_872d7306c07231 820-821,824-826
+  s_bcc348a70aa2a3::t_1a24af5f4ab82c 354
+  h_a827ab16c3c189 822-823
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/recognition.rs
+  s_ad46edc2fe55c7::t_3972b7431fb596 568-570,572-573
+  h_a827ab16c3c189 571
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/speech.rs
+  s_ad46edc2fe55c7::t_42c354628b9611 125,129-130
+  h_a827ab16c3c189 3,17
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/tools.rs
+  s_ad46edc2fe55c7::t_ab73024bd35b9a 606,609-610,724,727-728,781
+  h_a827ab16c3c189 607-608,725-726,779-780
+rust/crates/lk-agents-voice/src/trace.rs
+  s_ad46edc2fe55c7::t_7627853f1c120e 314-316,318-320,1139-1140
+  h_a827ab16c3c189 317
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/gated.rs
+  s_bcc348a70aa2a3::t_04415ae7db27cc 180-191
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/realtime_state.rs
+  s_bcc348a70aa2a3::t_989f22e0a99364 40-41
+tests/host/test_amd.py
+  h_a827ab16c3c189 2598-2600
+rust/crates/lk-agents-voice/src/amd/mod.rs
+  h_a827ab16c3c189 27
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b244738f4c9a108d70c9549bcc149837b0698d50",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  },
+  "sessions": {
+    "s_ad46edc2fe55c7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_ad46edc2fe55c7",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    },
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
