@@ -71,7 +71,7 @@ def _launch(argv: list[str], server: AgentServer) -> int:
 
 def _dispatch(server: AgentServer, args: CliArgs) -> int:
     if isinstance(args, CliArgsConsole):
-        _run_console(server, args.connect_addr, args.record)
+        _run_console(server, args.connect_addr, args.record, args.endpoint)
         return 0
     return _run_worker(server, args)
 
@@ -277,11 +277,17 @@ def _close_loop(loop: asyncio.AbstractEventLoop, shutdown: _core.Shutdown) -> No
         raise ExceptionGroup("event-loop task cleanup failed", failures)
 
 
-def _run_console(server: AgentServer, connect_addr: str, record: bool) -> None:
-    from .voice._session_bindings import ConsoleCall
-
+def _run_console(
+    server: AgentServer, connect_addr: str, record: bool, endpoint: str | None = None
+) -> None:
     setup_logging("debug", "console")
-    ConsoleCall.addr, ConsoleCall.record = connect_addr, record
+    if endpoint is not None and endpoint not in server._a2a_endpoints:
+        names = ", ".join(sorted(server._a2a_endpoints)) or "(none)"
+        raise CLIError(f"unknown text endpoint {endpoint!r}. Available endpoints: {names}")
+    if endpoint is None:
+        from .voice._session_bindings import ConsoleCall
+
+        ConsoleCall.addr, ConsoleCall.record = connect_addr, record
     server._update_options(ProcessOptions(job_executor_type=JobExecutorType.THREAD))
 
     loop = asyncio.new_event_loop()
@@ -290,8 +296,15 @@ def _run_console(server: AgentServer, connect_addr: str, record: bool) -> None:
     shutdown = _core.Shutdown(server._config.shutdown_timeout, 0.0)
 
     async def _call() -> None:
-        # The console is one call: exit once its job ends, or fails.
+        # The console owns one voice job or one endpoint connection.
         try:
+            if endpoint is not None:
+                from ._console_endpoint import run_endpoint
+
+                await run_endpoint(
+                    server._a2a_endpoints[endpoint], connect_addr, server._config.agent_name
+                )
+                return
             await server._simulate_job("console-room", agent_identity="console", fake_job=True)
             await server._drain(None)
         finally:

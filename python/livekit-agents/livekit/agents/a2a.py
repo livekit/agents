@@ -364,6 +364,7 @@ class A2AEndpoint:
         self.version = version or ""
         self.partition_key = partition_key
         self._storage = storage
+        self._host: _TurnHost | None = None
         self._native: _core._core_A2ADoor | None = None
         self._url: str | None = None
         self._config: ServerConfig | None = None
@@ -381,6 +382,9 @@ class A2AEndpoint:
             raise RuntimeError(f"endpoint {self.name!r} is not attached to a server yet")
         if self._native is None:
             partition_key = self.partition_key
+            self._host = _TurnHost(
+                self.handler, thread=Thread(self._storage, "", partition_key=partition_key)
+            )
             self._native = _core._core_A2ADoor(
                 self._storage._core,
                 DoorConfig(
@@ -394,9 +398,7 @@ class A2AEndpoint:
                     ),
                     options=self.turn_options,
                 ),
-                _TurnHost(
-                    self.handler, thread=Thread(self._storage, "", partition_key=partition_key)
-                ),
+                self._host,
                 server=self._config,
             )
         return self._native

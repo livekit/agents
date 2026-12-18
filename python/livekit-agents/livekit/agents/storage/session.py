@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
-from contextlib import aclosing
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import aclosing, contextmanager
 from typing import cast
 
 from .. import _core
@@ -10,7 +10,7 @@ from .._generated.a2a_client import Message
 from .._generated.run_result import _Settled
 from .._generated.storage_class import TaskRecord
 from .._generated.storage_turn import HandlerOutput, ToolExecution, TurnContext
-from ..llm import ChatContext, ChatMessage
+from ..llm import ChatContext, ChatItem, ChatMessage
 from ..log import logger
 from ..voice.agent_run import RunHooks, reset_run_hooks, set_run_hooks
 from . import StorageError, Thread
@@ -72,6 +72,17 @@ class _TurnHost:
     def __init__(self, handler: _Handler, *, thread: Thread) -> None:
         self._handler = handler
         self._thread = thread
+        self._local_turns: dict[str, list[ChatItem]] = {}
+
+    @contextmanager
+    def capture_turn(self, message_id: str) -> Iterator[list[ChatItem]]:
+        """Observe one local input without adding private chat items to the A2A response."""
+        items: list[ChatItem] = []
+        self._local_turns[message_id] = items
+        try:
+            yield items
+        finally:
+            del self._local_turns[message_id]
 
     async def _core_handle(
         self, ctx: TurnContext, reports: _core._core_HandlerTurn
@@ -151,7 +162,7 @@ class _TurnHost:
         interrupted: bool,
         error: str | None = None,
     ) -> HandlerOutput:
-        return _core.normalize_handler_output(
+        result = _core.normalize_handler_output(
             HandlerOutput(
                 output=None,
                 new_items=[],
@@ -170,6 +181,11 @@ class _TurnHost:
             output,
             results,
         )
+        if self._local_turns:
+            for message in ctx.messages:
+                if message.message_id and message.message_id in self._local_turns:
+                    self._local_turns[message.message_id].extend(result.new_items)
+        return result
 
 
 async def _texts(handler: AsyncIterator[object]) -> AsyncIterator[str]:
