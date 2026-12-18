@@ -37,6 +37,7 @@ from livekit.agents.utils import is_given, resolve_env_int
 
 from . import gpt_live_types as types
 from .gpt_live_types import DecisionEventEnvelope as DecisionEventEnvelope
+from .openai_utils import _downmix_to_mono
 
 SAMPLE_RATE = 24000
 NUM_CHANNELS = 1
@@ -1435,11 +1436,14 @@ class GPTLiveSession(
             if speech.quiet_ms >= _FALLBACK_SILENCE_MS:
                 self._end_speech("user")
 
+        if frame.num_channels != NUM_CHANNELS:
+            # rtc.AudioResampler preserves channel layout rather than downmixing, so stereo
+            # frames pushed into a mono resampler would be treated as interleaved mono PCM.
+            frame = _downmix_to_mono(frame)
+
         if self._input_resampler and frame.sample_rate != self._input_resampler._input_rate:
             self._input_resampler = None
-        if self._input_resampler is None and (
-            frame.sample_rate != SAMPLE_RATE or frame.num_channels != NUM_CHANNELS
-        ):
+        if self._input_resampler is None and frame.sample_rate != SAMPLE_RATE:
             self._input_resampler = rtc.AudioResampler(
                 input_rate=frame.sample_rate, output_rate=SAMPLE_RATE, num_channels=NUM_CHANNELS
             )
