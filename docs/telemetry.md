@@ -44,7 +44,9 @@ telemetry.configure(
 
 After storage resolves a thread, the SDK adds `lk.thread_id` to structured logs,
 spans, session report logs, and Cloud metrics. These signals can also carry
-`lk.channel`, even when there is no thread. Calls use `voice`. A2A requests use
+`lk.channel`, even when there is no thread. Calls use the channel that the job's
+dispatch names (`voice`, `chat`, `phone`, `sms`, `email` or `a2a`), and `voice`
+when it names none. The SDK decides this once, when the job starts. A2A requests use
 the [resolved message channel](channels.md). Delegation takes precedence, and
 the default is `a2a`. Nested runs inherit the active channel. Standalone text
 runs use `text`.
@@ -57,10 +59,13 @@ server records the thread the job used and not only the one its dispatch named. 
 job reports again when its session resolves a different thread. A job that resolves
 no thread reports none.
 
-Known difference: when the job's primary session links a SIP participant, the job
-reports the channel `phone` to the server. `lk.channel` in logs, spans and Cloud
-metrics stays `voice` for that call. A SIP participant that the session does not
-link leaves the reported channel at `voice`.
+When the dispatch names a channel, the job reports that channel to the server, so
+the job's record and `lk.channel` agree.
+
+Known difference: when the dispatch names no channel and the job's primary session
+links a SIP participant, the job reports the channel `phone` to the server.
+`lk.channel` in logs, spans and Cloud metrics stays `voice` for that call. A SIP
+participant that the session does not link leaves the reported channel at `voice`.
 
 A signal's own variable overrides the shared one. The destination speaks OTLP/HTTP protobuf; `OTEL_EXPORTER_OTLP_PROTOCOL` set to anything
 else logs a warning and is ignored. Arguments override the environment. A later call replaces the earlier

@@ -330,13 +330,22 @@ A thread that resolves before the launch receipt waits for it. The worker drops 
 thread for a job that ended. A2A and standalone text runs have no worker job and
 send nothing.
 
+`job_channel` (`lk-agents-abi`, `worker/job.rs`) decides a job's channel once as
+the job starts: the name of `Job.thread_session_channel`, or `voice` when that is
+unspecified or unknown. The job's root span, its Cloud metrics identity, the
+host's `for_job` and `for_call` contexts, the session trace and the log records
+that name the job outside its task all use that value. A log record that the
+worker's own process writes about a job keeps `voice`.
+
 Room IO marks `RoomIoEvent::ParticipantLinked` with `sip` when the linked
 participant's kind is SIP. The primary session's listener passes it to
-`JobExecution::participant_linked`. While the linked participant is SIP, the job
-process sends `phone` as the channel, and a relink to another kind restores the
-session's channel. A channel change is sent like a thread change, and never
-without a resolved thread. `Attribution` does not change, so `lk.channel` stays
-`voice` in logs, spans and Cloud metrics.
+`JobExecution::participant_linked`. When the dispatch names no channel, the job
+process sends `phone` as the channel while the linked participant is SIP, and a
+relink to another kind restores the session's channel. A dispatch that names a
+channel wins over the link. A channel change is sent like a thread change, and
+never without a resolved thread. `Attribution` does not follow the link, so for
+a SIP-linked job whose dispatch names no channel `lk.channel` stays `voice` in
+logs, spans and Cloud metrics while the job update says `phone`.
 
 The exporter writes the room and job aliases for existing Cloud consumers.
 Structured logs and OTLP records use the same keys for the thread and channel.

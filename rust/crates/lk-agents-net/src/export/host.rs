@@ -19,6 +19,8 @@ use lk_agents_telemetry::Tracer;
 pub struct HostAttribution {
     pub context: telemetry::Attribution,
     report: Option<Arc<telemetry::report::ReportJob>>,
+    /// The channel of the job's calls, decided as the job starts; `voice` outside a job.
+    call_channel: Option<Arc<str>>,
 }
 
 impl telemetry::host::HostAttribution for HostAttribution {
@@ -27,9 +29,12 @@ impl telemetry::host::HostAttribution for HostAttribution {
     }
 
     fn for_job(&self, job: lk_agents_abi::worker::job::Job, sdk_version: String) -> Self {
+        let channel: Arc<str> = lk_agents_abi::worker::job::job_channel(&job).into();
         let room = job.room.unwrap_or_default();
         let mut next = self.clone();
         next.context.job = Some(Arc::new(JobKey(job.id.clone())));
+        next.context.channel = Some(channel.clone());
+        next.call_channel = Some(channel);
         next.report = Some(Arc::new(telemetry::report::ReportJob {
             job_id: job.id,
             room_id: room.sid,
@@ -53,6 +58,7 @@ impl telemetry::host::HostAttribution for HostAttribution {
         let mut next = self.clone();
         next.context.job.clone_from(&parent.context.job);
         next.report.clone_from(&parent.report);
+        next.call_channel.clone_from(&parent.call_channel);
         next
     }
 
@@ -89,7 +95,10 @@ impl telemetry::host::HostAttribution for HostAttribution {
     }
 
     fn for_call(&self) -> Self {
-        self.for_request(Some(common::VOICE_CHANNEL.into()))
+        let mut next = self.clone();
+        next.context.channel =
+            Some(self.call_channel.clone().unwrap_or_else(|| common::VOICE_CHANNEL.into()));
+        next
     }
 
     fn for_text_run(&self) -> Self {
@@ -289,5 +298,42 @@ impl lk_agents_abi::telemetry::host::HostSpan for HostSpan {
             scope: Key::Owned(open.scope),
             job: self.job.clone(),
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use livekit_protocol::ThreadSessionChannel as Channel;
+    use lk_agents_abi::telemetry::host::HostAttribution as _;
+
+    fn job(channel: i32) -> lk_agents_abi::worker::job::Job {
+        livekit_protocol::Job {
+            id: "AJ_1".into(),
+            thread_session_channel: channel,
+            ..Default::default()
+        }
+    }
+
+    // Catches: a job's logs and application spans, or the calls it starts, on `voice` when its
+    // dispatch names a channel, and a job of a dispatch that names none on anything else.
+    #[test]
+    fn a_job_and_its_calls_use_the_dispatch_channel_else_voice() {
+        let process = HostAttribution::new().for_call();
+        assert_eq!(process.channel().as_deref(), Some("voice"));
+        for (dispatched, channel) in [
+            (Channel::TscPhone as i32, "phone"),
+            (Channel::TscUnspecified as i32, "voice"),
+            (99, "voice"),
+        ] {
+            let job = process.for_job(job(dispatched), "2.0.0".into());
+            assert_eq!(job.channel().as_deref(), Some(channel));
+            assert_eq!(job.log_fields().get("lk.channel").map(String::as_str), Some(channel));
+            // A request inside the job keeps its own channel; a call it starts is the job's.
+            let request = job.for_request(Some("a2a".into()));
+            assert_eq!(request.for_call().channel().as_deref(), Some(channel));
+            let nested = HostAttribution::new().with_job_from(&job);
+            assert_eq!(nested.for_call().channel().as_deref(), Some(channel));
+        }
     }
 }

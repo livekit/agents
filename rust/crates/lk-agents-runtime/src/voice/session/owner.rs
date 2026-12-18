@@ -607,6 +607,11 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
                     ),
                     None => (None, Default::default()),
                 };
+                // The call's channel is the job's, which the caller's context carries.
+                let channel = cx
+                    .channel()
+                    .unwrap_or(lk_agents_abi::telemetry::spans::common::VOICE_CHANNEL)
+                    .to_owned();
                 let trace = self
                     .0
                     .env
@@ -615,7 +620,7 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
                     .continuing(cx.span())
                     .with_attribution(cx.attribution())
                     .with_job(job)
-                    .with_channel(Some(lk_agents_abi::telemetry::spans::common::VOICE_CHANNEL));
+                    .with_channel(Some(&channel));
                 // Reserved here: the room connects and toolsets set up under them before the
                 // driver opens them.
                 let cx = &trace;

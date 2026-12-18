@@ -169,7 +169,7 @@ set.
 
 | Key | Type | When |
 | --- | --- | --- |
-| `lk.channel` | string | `voice` for calls or the resolved A2A message channel. `text` for standalone text runs. |
+| `lk.channel` | string | For calls, the channel the job's dispatch names, else `voice`; or the resolved A2A message channel. `text` for standalone text runs. |
 | `lk.thread_id` | string | The conversation thread ID on spans, structured logs and exported logs. Omitted before storage resolves a thread and when no thread exists. |
 | `gen_ai.conversation.id` | string | start: the conversation's thread id (`AT_...`) on every span of a call or text run, the job's startup spans included; the room session id (`RM_...`) for a call without a thread |
 | job identity (Destinations, internals) | string, bool | start, stamped by the destination |
@@ -341,7 +341,7 @@ step's start, `preemptive_generation_discarded` (`lk.speech_id`).
 
 ### Metrics
 
-Cloud call measurements carry the job identity and `lk.channel=voice`. Once storage resolves a thread, Cloud
+Cloud call measurements carry the job identity and the job's `lk.channel` (`voice` unless the dispatch names another). Once storage resolves a thread, Cloud
 adds `lk.thread_id` to each data point. Application OTLP metrics
 and Prometheus omit both labels.
 
