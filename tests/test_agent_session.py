@@ -2958,6 +2958,41 @@ async def test_runtime_endpointing_opts_survive_handoff() -> None:
         await session.aclose()
 
 
+async def test_session_close_during_a_handoff_runs_on_exit_once() -> None:
+    exit_started = asyncio.Event()
+    release_exit = asyncio.Event()
+    exits = 0
+
+    class DepartingAgent(Agent):
+        async def on_exit(self) -> None:
+            nonlocal exits
+            exits += 1
+            exit_started.set()
+            await release_exit.wait()
+
+    async with AgentSession(llm=FakeLLM()) as session:
+        await session.start(DepartingAgent(instructions="old agent"))
+        session.update_agent(Agent(instructions="new agent"))
+        handoff = session._update_activity_atask
+        assert handoff is not None
+
+        async def close_during_handoff() -> None:
+            await exit_started.wait()
+            # set() doesn't yield, so this drain queues before the handoff's close.
+            # The drain inside session.aclose() then queues behind that close.
+            release_exit.set()
+            await session.drain()
+            await session.aclose()
+
+        try:
+            await asyncio.wait_for(close_during_handoff(), timeout=SESSION_TIMEOUT)
+        finally:
+            release_exit.set()
+            await asyncio.wait_for(handoff, timeout=SESSION_TIMEOUT)
+
+    assert exits == 1
+
+
 class FlushMultiSegmentAgent(Agent):
     """Agent whose llm_node flushes the reply into two segments via FlushSentinel."""
 
