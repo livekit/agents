@@ -60,11 +60,15 @@ impl Call {
 #[test]
 fn the_reply_does_not_wait_and_the_first_machine_completes() {
     let words = "please leave a message after the tone";
+    let mut early = Vec::new();
     let call = Call::run(detecting(ungated()), async |call| {
         call.enter().await;
         call.says(words).await;
         assert!(call.open_ask(AskKind::Classify).is_some(), "the turn is classified");
-        assert!(!call.made(words).is_empty(), "the reply is asked before the prediction");
+        // The session's preemptive request counts: ungated, it is the reply (`main`'s
+        // `test_ungated_amd_keeps_the_preemptive_reply_of_the_session`).
+        early = call.asked(words).iter().map(|q| q.chat).collect();
+        assert!(!early.is_empty(), "the reply is asked before the prediction");
         call.model_answers(LINE).await;
         call.classifier_says(AmdSays::Voicemail).await;
         call.advance(3_000).await;
@@ -73,6 +77,7 @@ fn the_reply_does_not_wait_and_the_first_machine_completes() {
     assert_eq!((outcome.category, outcome.reason), (Stage::MachineVm, AmdReason::Finished));
     let heard = call.heard_requests(words);
     assert_eq!(heard.len(), 1, "the reply is heard: completion cancels no speech");
+    assert!(early.contains(&heard[0].chat), "the reply heard is the one asked before");
     assert!(!heard[0].carries(VOICEMAIL), "AMD adds no stage instructions");
     assert!(call.amd_asks_of(AskKind::Menu).is_empty(), "no menu extraction");
     call.assert_contracts();

@@ -269,11 +269,12 @@ fn a_turn_min_words_drops_does_not_reach_an_ungated_run() {
     assert!(!g.cancelled(said), "and does not interrupt the agent");
 }
 
-/// A manual commit with no session STT ends in no end of turn; the session reports it to the
-/// observer with an empty transcript (`agent_activity.py`'s `on_user_turn_committed("", None)`).
-/// Python: `test_ungated_amd_takes_a_turn_that_the_application_commits`.
+/// A manual commit with no session STT ends in no end of turn; the session reports the commit
+/// itself, as `ManualCommit`, which carries no words (`agent_activity.py`'s
+/// `on_user_turn_committed("", None)`). Python:
+/// `test_ungated_amd_takes_a_turn_that_the_application_commits`.
 #[test]
-fn a_manual_commit_without_stt_is_reported_with_an_empty_transcript() {
+fn a_manual_commit_without_stt_is_reported_once() {
     let mut g = Gate::observing();
     assert!(!g.d.activity.audio_recognition.stt_enabled());
     g.send(Command::Speech(SpeechCommand::CommitUserTurn {
@@ -283,17 +284,21 @@ fn a_manual_commit_without_stt_is_reported_with_an_empty_transcript() {
         call: None,
     }));
     g.advance_to(1_000);
-    let committed = g.turns_committed();
-    assert_eq!(committed.len(), 1, "the run gets the commit once: {committed:?}");
-    assert_eq!(committed[0].1, "");
+    let manual = (g.observed(RUN).into_iter())
+        .filter(|o| matches!(o, AmdObservation::ManualCommit { .. }))
+        .count();
+    assert_eq!(manual, 1, "the run gets the commit once");
+    assert!(g.turns_committed().is_empty(), "and no end of turn");
 }
 
 // ---- Detach ----
 
-/// `Detach` removes the observer and cancels no speech, whatever its `cancel` and `pending`: a
-/// queued reply and an unplayed opening still play (spec §17.2: "Completion cancels no speech",
-/// §10.6: an unplayed opening still plays). Python:
-/// `test_ungated_amd_leaves_replies_and_handoffs_to_the_session`.
+/// `Detach` removes the observer and cancels no speech, whatever its `cancel` and `pending`: an
+/// unplayed opening and a reply in progress still play (spec §17.2: "Completion cancels no
+/// speech", §10.6: an unplayed opening still plays). Python:
+/// `test_ungated_amd_leaves_replies_and_handoffs_to_the_session`. A turn before the opening plays
+/// would cancel it by the session's own rule (participant speech interrupts the agent), so the
+/// opening and the reply are detached in separate calls.
 #[test]
 fn detach_of_an_ungated_run_cancels_nothing() {
     let mut g = Gate::new();
@@ -301,15 +306,18 @@ fn detach_of_an_ungated_run_cancels_nothing() {
     g.attach_ungated(RUN);
     g.activate(Some(Opening::Text("Hello, this is Ada calling.".into())));
     let opening = g.one_opening();
-    g.commit(1, "the mailbox is full");
-    let reply = g.only_reply_to("the mailbox is full");
     let from = g.detach(deny(), DetachCancel::ForbidReplies);
     assert!(!g.cancelled(opening), "the opening is AMD's own speech: it still plays");
-    assert!(!g.cancelled(reply), "a reply at a machine result continues");
     assert!(
         g.observed_since(from).iter().any(|o| matches!(o, AmdObservation::Detached { run: RUN })),
         "the run hears Detached"
     );
+
+    let mut g = Gate::observing();
+    g.commit(1, "the mailbox is full");
+    let reply = g.only_reply_to("the mailbox is full");
+    g.detach(deny(), DetachCancel::ForbidReplies);
+    assert!(!g.cancelled(reply), "a reply at a machine result continues");
     g.advance_to(100);
     let from = g.commit(2, "are you there");
     assert!(g.observed_since(from).is_empty(), "nothing is reported after Detached");

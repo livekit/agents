@@ -339,7 +339,9 @@ fn test_ungated_amd_classifies_each_amd_final_with_server_side_turn_detection() 
 /// changes the realtime model's detection, so the machine is driven with the session's report.
 #[test]
 fn test_ungated_amd_follows_a_handoff_to_another_turn_detection() {
-    let mut h = H::started(ungated());
+    // The session reports at attach that this agent's turns end at the client, as `main`
+    // asserts with `not detector._server_turn_detection`.
+    let mut h = started(false, setup());
     h.session_final("Hello?");
     h.advance(ms(1_000));
     assert!(h.requests().is_empty(), "the session ends the turns");

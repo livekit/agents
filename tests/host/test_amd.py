@@ -2418,7 +2418,8 @@ async def test_ungated_amd_adds_no_user_message_to_the_history_of_the_agent() ->
             await until(lambda: len(model.requests) == 1, "the model was never asked")
             await until(lambda: classifier.classified, "the turn was never classified")
             assert not [m for m in session.history.messages() if m.role == "user"]
-            assert not [m for m in session.current_agent.chat_ctx.messages() if m.role == "user"]
+            # ``Agent.chat_ctx`` reads only inside the agent's hooks and tools; this is its source
+            assert not [m for m in session._agent_chat_ctx().messages() if m.role == "user"]
 
 
 @pytest.mark.parametrize("session_stt", [False, True])
