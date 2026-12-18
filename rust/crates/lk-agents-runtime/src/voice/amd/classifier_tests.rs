@@ -755,3 +755,14 @@ async fn a_menu_failure_is_silent() {
         assert_eq!(model.requests().len(), 1);
     }
 }
+
+// Catches: the classifier prompt drifting from `main`'s `_inference.py`, whose #8795 changed one
+// line: a person who says they are busy is human or uncertain, not `machine-unavailable`.
+#[test]
+fn the_classifier_prompt_reads_a_busy_person_as_main_does() {
+    let line = "answering, so human. A person who clearly says they are busy is more likely to be \
+                human or uncertain, not machine-unavailable.\nA person taking over from a machine \
+                is human.";
+    assert!(CLASSIFY_PROMPT.contains(line), "{CLASSIFY_PROMPT}");
+    assert!(!CLASSIFY_PROMPT.contains("A busy person is human"));
+}

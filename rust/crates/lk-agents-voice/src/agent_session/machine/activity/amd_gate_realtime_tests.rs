@@ -31,19 +31,19 @@ fn now(ms: u64) -> Now {
 
 /// What the realtime model reports and how the session resolved its turn detection.
 #[derive(Clone, Copy)]
-pub(super) struct Model {
+struct Model {
     /// The model detects turns on the server.
-    pub(super) server_vad: bool,
+    server_vad: bool,
     /// The session turned the server's detection off (client-side detection).
-    pub(super) vad_disabled: bool,
-    pub(super) per_response_tool_choice: bool,
-    pub(super) auto_tool_reply_generation: bool,
-    pub(super) user_transcription: bool,
+    vad_disabled: bool,
+    per_response_tool_choice: bool,
+    auto_tool_reply_generation: bool,
+    user_transcription: bool,
 }
 
 /// What AMD needs (spec §5.1): client-side detection over a model whose server detection is
 /// switched off, per-response tools, client tool replies; with user transcription.
-pub(super) const CLIENT_SIDE: Model = Model {
+const CLIENT_SIDE: Model = Model {
     server_vad: true,
     vad_disabled: true,
     per_response_tool_choice: true,
@@ -52,7 +52,7 @@ pub(super) const CLIENT_SIDE: Model = Model {
 };
 
 /// A realtime session over `model`, with or without session STT.
-pub(super) fn rt_driver(model: Model, session_stt: bool) -> VoiceDriver {
+fn rt_driver(model: Model, session_stt: bool) -> VoiceDriver {
     let mut driver = crate::agent_session::tests::realtime_driver();
     driver.journalled = true;
     let rt = driver.activity.realtime_activity_mut().expect("a realtime activity");
@@ -83,12 +83,12 @@ pub(super) fn rt_driver(model: Model, session_stt: bool) -> VoiceDriver {
     driver
 }
 
-pub(super) fn host(driver: &mut VoiceDriver, ms: u64, command: Command) -> Vec<VoiceEffect> {
+fn host(driver: &mut VoiceDriver, ms: u64, command: Command) -> Vec<VoiceEffect> {
     let sent = Sent { origin: crate::agent_session::VoiceCommandOrigin::Host, command };
     driver.handle(Some(VoiceEvent::Host(sent)), now(ms))
 }
 
-pub(super) fn answer(driver: &mut VoiceDriver, ms: u64, answer: AmdAnswer) -> Vec<VoiceEffect> {
+fn answer(driver: &mut VoiceDriver, ms: u64, answer: AmdAnswer) -> Vec<VoiceEffect> {
     driver.handle(Some(VoiceEvent::Amd(answer)), now(ms))
 }
 
@@ -124,7 +124,7 @@ fn attached(model: Model, session_stt: bool) -> VoiceDriver {
     driver
 }
 
-pub(super) fn info(turn: u64, transcript: &str, stt: bool) -> EndOfTurnInfo {
+fn info(turn: u64, transcript: &str, stt: bool) -> EndOfTurnInfo {
     EndOfTurnInfo {
         turn_id: TurnId(turn),
         owner: TurnDetectionMode::Vad,
@@ -141,11 +141,7 @@ pub(super) fn info(turn: u64, transcript: &str, stt: bool) -> EndOfTurnInfo {
 }
 
 /// A turn the session's own detection ended, at `ms`.
-pub(super) fn end_of_turn(
-    driver: &mut VoiceDriver,
-    ms: u64,
-    info: EndOfTurnInfo,
-) -> Vec<VoiceEffect> {
+fn end_of_turn(driver: &mut VoiceDriver, ms: u64, info: EndOfTurnInfo) -> Vec<VoiceEffect> {
     driver.handle(None, now(ms));
     driver.on_end_of_turn(at(ms), info);
     driver.handle(None, now(ms))
@@ -155,7 +151,7 @@ fn decide(turn: u64, decision: ReplyDecision) -> AmdAnswer {
     AmdAnswer::ReplyDecided { run: RUN, turn: TurnId(turn), decision }
 }
 
-pub(super) fn sent(effects: &[VoiceEffect]) -> Vec<&RealtimeCommand> {
+fn sent(effects: &[VoiceEffect]) -> Vec<&RealtimeCommand> {
     effects
         .iter()
         .filter_map(|effect| match effect {
@@ -166,7 +162,7 @@ pub(super) fn sent(effects: &[VoiceEffect]) -> Vec<&RealtimeCommand> {
 }
 
 /// The response requests the server was sent.
-pub(super) fn responses(effects: &[VoiceEffect]) -> Vec<&rt::GenerateReply> {
+fn responses(effects: &[VoiceEffect]) -> Vec<&rt::GenerateReply> {
     sent(effects)
         .into_iter()
         .filter_map(|command| match command {
@@ -176,7 +172,7 @@ pub(super) fn responses(effects: &[VoiceEffect]) -> Vec<&rt::GenerateReply> {
         .collect()
 }
 
-pub(super) fn buffer_commits(effects: &[VoiceEffect]) -> usize {
+fn buffer_commits(effects: &[VoiceEffect]) -> usize {
     sent(effects).iter().filter(|c| matches!(c, RealtimeCommand::CommitAudio(_))).count()
 }
 
@@ -203,7 +199,7 @@ fn observations(effects: &[VoiceEffect]) -> Vec<&AmdObservation> {
         .collect()
 }
 
-pub(super) fn committed(effects: &[VoiceEffect]) -> Vec<TurnId> {
+fn committed(effects: &[VoiceEffect]) -> Vec<TurnId> {
     observations(effects)
         .into_iter()
         .filter_map(|o| match o {
@@ -288,12 +284,7 @@ fn items_added(effects: &[VoiceEffect], text: &str) -> usize {
 }
 
 /// Every effect from `ms` to `until` in `step` ms steps.
-pub(super) fn run_until(
-    driver: &mut VoiceDriver,
-    from: u64,
-    until: u64,
-    step: u64,
-) -> Vec<VoiceEffect> {
+fn run_until(driver: &mut VoiceDriver, from: u64, until: u64, step: u64) -> Vec<VoiceEffect> {
     let mut effects = Vec::new();
     let mut ms = from;
     while ms <= until {
@@ -1017,3 +1008,7 @@ fn a_false_interruption_over_a_gated_realtime_reply_resumes_it() {
     let handle = driver.activity.speech_scheduler.speech(speech).expect("the reply");
     assert!(!handle.done() && !handle.interrupted(), "the reply plays on");
 }
+
+// An ungated run (`gate_replies=False`) on a realtime model.
+#[path = "amd_gate_ungated_realtime_tests.rs"]
+mod ungated;

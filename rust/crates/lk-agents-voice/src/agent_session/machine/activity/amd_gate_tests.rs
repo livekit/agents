@@ -16,7 +16,7 @@ fn now(ms: u64) -> Now {
     Now { at: at(ms), wall: std::time::UNIX_EPOCH }
 }
 
-pub(super) fn driver(hosted: bool) -> VoiceDriver {
+fn driver(hosted: bool) -> VoiceDriver {
     let parts = crate::agent_session::SessionParts {
         agent: "agent".into(),
         max_unrecoverable_errors: 3,
@@ -28,12 +28,12 @@ pub(super) fn driver(hosted: bool) -> VoiceDriver {
     driver
 }
 
-pub(super) fn host(driver: &mut VoiceDriver, ms: u64, command: Command) -> Vec<VoiceEffect> {
+fn host(driver: &mut VoiceDriver, ms: u64, command: Command) -> Vec<VoiceEffect> {
     let sent = Sent { origin: crate::agent_session::VoiceCommandOrigin::Host, command };
     driver.handle(Some(VoiceEvent::Host(sent)), now(ms))
 }
 
-pub(super) fn answer(driver: &mut VoiceDriver, ms: u64, answer: AmdAnswer) -> Vec<VoiceEffect> {
+fn answer(driver: &mut VoiceDriver, ms: u64, answer: AmdAnswer) -> Vec<VoiceEffect> {
     driver.handle(Some(VoiceEvent::Amd(answer)), now(ms))
 }
 
@@ -55,7 +55,7 @@ fn attached(hosted: bool) -> VoiceDriver {
     driver
 }
 
-pub(super) fn info(turn: u64, transcript: &str) -> EndOfTurnInfo {
+fn info(turn: u64, transcript: &str) -> EndOfTurnInfo {
     EndOfTurnInfo {
         turn_id: TurnId(turn),
         owner: TurnDetectionMode::Vad,
@@ -71,7 +71,7 @@ pub(super) fn info(turn: u64, transcript: &str) -> EndOfTurnInfo {
     }
 }
 
-pub(super) fn commit(driver: &mut VoiceDriver, turn: u64, transcript: &str) -> Vec<VoiceEffect> {
+fn commit(driver: &mut VoiceDriver, turn: u64, transcript: &str) -> Vec<VoiceEffect> {
     driver.on_end_of_turn(driver.step.now, info(turn, transcript));
     driver.handle(None, now(driver.step.now.as_nanos() / 1_000_000))
 }
@@ -80,14 +80,14 @@ fn decide(turn: u64, decision: ReplyDecision) -> AmdAnswer {
     AmdAnswer::ReplyDecided { run: RUN, turn: TurnId(turn), decision }
 }
 
-pub(super) fn steps(effects: &[VoiceEffect]) -> impl Iterator<Item = &Step> {
+fn steps(effects: &[VoiceEffect]) -> impl Iterator<Item = &Step> {
     effects.iter().filter_map(|effect| match effect {
         VoiceEffect::Journal(step) => Some(step.as_ref()),
         _ => None,
     })
 }
 
-pub(super) fn observations(effects: &[VoiceEffect]) -> Vec<&AmdObservation> {
+fn observations(effects: &[VoiceEffect]) -> Vec<&AmdObservation> {
     effects
         .iter()
         .filter_map(|effect| match effect {
@@ -97,7 +97,7 @@ pub(super) fn observations(effects: &[VoiceEffect]) -> Vec<&AmdObservation> {
         .collect()
 }
 
-pub(super) fn authorized(effects: &[VoiceEffect]) -> Vec<SpeechId> {
+fn authorized(effects: &[VoiceEffect]) -> Vec<SpeechId> {
     steps(effects)
         .filter_map(|step| match step {
             Step::Speech(SpeechStep::Authorized { speech }) => Some(*speech),
@@ -116,7 +116,7 @@ fn replies(effects: &[VoiceEffect]) -> Vec<(TurnId, SpeechId)> {
         .collect()
 }
 
-pub(super) fn user_items(driver: &VoiceDriver) -> Vec<String> {
+fn user_items(driver: &VoiceDriver) -> Vec<String> {
     driver
         .session
         .chat_ctx

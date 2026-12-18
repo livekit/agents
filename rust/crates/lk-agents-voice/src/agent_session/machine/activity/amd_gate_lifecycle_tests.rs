@@ -103,7 +103,7 @@ fn a_host_override_entered_during_amd_does_not_turn_interruptions_off() {
 
 impl Gate {
     /// A detached tool reports progress that asks for a reply.
-    fn tool_progress(&mut self, text: &str) {
+    pub(super) fn tool_progress(&mut self, text: &str) {
         let mut tool = crate::agent_session::machine::activity::tools::tests::running("run", 1);
         tool.updates = 1;
         self.d.activity.tools.running.push(tool);
@@ -113,7 +113,7 @@ impl Gate {
         self.step(None);
     }
 
-    fn tool_renders(&self) -> Vec<crate::tool_executor::Rendering> {
+    pub(super) fn tool_renders(&self) -> Vec<crate::tool_executor::Rendering> {
         self.out
             .iter()
             .filter_map(|e| match e {

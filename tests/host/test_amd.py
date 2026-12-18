@@ -49,6 +49,7 @@ from livekit.agents import (
 )
 from livekit.agents.beta.workflows import DtmfEvent
 from livekit.agents.types import NotGivenOr
+from livekit.agents.utils import shortuuid
 from livekit.agents.voice.agent_session import SessionConnectOptions
 from livekit.agents.voice.amd import AMDOptions
 from livekit.agents.voice.io import SpeechHandle
@@ -1914,3 +1915,672 @@ async def test_a_human_at_call_start_completes_at_once() -> None:
         assert prediction.delay >= 0
         assert prediction.inference_duration is not None and prediction.inference_duration >= 0
         assert prediction.is_human
+
+
+# -- ungated AMD (§17, `gate_replies=False`)
+#
+# `main`'s ungated tests drive the detector's turn hooks and read `_turn_id`,
+# `_server_turn_detection` and `_authorization_allowed`; v2.0 has none of them. These port each
+# test's intent through a call: what the classifier was asked, what the agent's model was asked
+# and said, and what AMD reported. The session's observer and the machine are tested in Rust
+# (`amd_gate_ungated_tests.rs`, `amd_gate_ungated_realtime_tests.rs`, `amd/machine/ungated_tests.rs`).
+
+
+def realtime_model(
+    *,
+    server_turn_detection: bool,
+    user_transcription: bool = True,
+    reply_control: bool = True,
+) -> FakeRealtime:
+    """A realtime model; with ``server_turn_detection`` its server detects turns and the session
+    cannot switch that off. Without ``reply_control`` it answers tool results itself and takes
+    no per-response tools, which only ungated AMD accepts (§17.1)."""
+    model = FakeRealtime()
+    model._capabilities = replace(
+        model.capabilities,
+        turn_detection=True,
+        can_disable_turn_detection=not server_turn_detection,
+        user_transcription=user_transcription,
+        auto_tool_reply_generation=not reply_control,
+        per_response_tool_choice=reply_control,
+    )
+    return model
+
+
+def model_transcript(rt: Any, transcript: str) -> None:
+    """The realtime model gives its own transcript of the participant's turn."""
+    rt.emit(
+        "input_audio_transcription_completed",
+        llm.InputTranscriptionCompleted(
+            item_id=shortuuid("item_"), transcript=transcript, is_final=True
+        ),
+    )
+
+
+def server_reply(rt: Any, text: str) -> None:
+    """The realtime model ends the participant's turn and starts its own reply, unasked."""
+    from tests.fakes import _none, _one, audio_frame
+
+    modalities: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    modalities.set_result(["audio", "text"])
+    message = llm.MessageGeneration(
+        message_id=shortuuid("msg_"),
+        text_stream=_one(text),
+        audio_stream=_one(audio_frame(0.2, level=0)),
+        modalities=modalities,
+    )
+    rt.emit(
+        "generation_created",
+        llm.GenerationCreatedEvent(
+            message_stream=_one(message),
+            function_stream=_none(),
+            user_initiated=False,
+            response_id=shortuuid("resp_"),
+        ),
+    )
+
+
+def said(session: VoiceSession, text: str) -> bool:
+    return any(m.role == "assistant" and m.text_content == text for m in session.history.messages())
+
+
+@dataclass
+class RealtimeCall:
+    session: VoiceSession
+    amd: AMD
+    classifier: Classifier
+    model: FakeRealtime
+    microphone: FakeAudioInput
+
+    @property
+    def rt(self) -> Any:
+        return self.model.sessions[-1]
+
+    def classified(self) -> list[str]:
+        return [last_user_words(ctx) for ctx in self.classifier.classified]
+
+
+@asynccontextmanager
+async def running_ungated_realtime(
+    answers: Mapping[str, Reply],
+    *,
+    amd_stt: AmdSTT | None = None,
+    session_stt: list[str] | None = None,
+    user_transcription: bool = True,
+) -> AsyncIterator[RealtimeCall]:
+    """Ungated AMD on a realtime model whose server detects turns and answers tool results
+    itself: no end of turn reaches AMD, so it classifies each final transcript (§17.3)."""
+    model = realtime_model(
+        server_turn_detection=True, user_transcription=user_transcription, reply_control=False
+    )
+    microphone = FakeAudioInput()
+    async with VoiceSession(
+        llm=model,
+        stt=FakeSTT(session_stt) if session_stt is not None else NOT_GIVEN,
+        vad=None,
+        aec_warmup_duration=None,
+    ) as session:
+        session.input.audio = microphone
+        session.output.audio = FakeAudioOutput()
+        await session.start(Agent(instructions=AGENT_INSTRUCTIONS))
+        classifier = Classifier(answers)
+        async with AMD(session, llm=classifier, stt=amd_stt, gate_replies=False) as detector:
+            await until(lambda: detector.lifecycle is AMDLifecycle.ACTIVE, "AMD never listened")
+            yield RealtimeCall(session, detector, classifier, model, microphone)
+
+
+# entry (§5.1, §17.1)
+
+
+@pytest.mark.parametrize("close", ["aclose", "shutdown"])
+async def test_amd_cannot_enter_while_the_session_closes(close: str) -> None:
+    """Entry is refused while the session closes: the close has already stopped the AMD it knows
+    of, so nothing would stop this one (§5.1). ``main`` says "AgentSession is closing"; v2.0's
+    session is ``VoiceSession``."""
+    exiting, release = asyncio.Event(), asyncio.Event()
+    agent = Agent(instructions=AGENT_INSTRUCTIONS, name="closing")
+
+    @agent.on_exit
+    async def leave(session: VoiceSession) -> None:
+        exiting.set()
+        await release.wait()
+
+    session, _ = voice_session([])
+    await session.start(agent)
+    closing: asyncio.Future[None] | None = None
+    if close == "aclose":
+        closing = asyncio.ensure_future(session.aclose())
+        # the close has passed its AMD cleanup, so it would not stop an AMD that enters now
+        await until(exiting.is_set, "the agent never began to exit")
+    else:
+        # shutdown() only asks for the close, which has not run yet
+        session.shutdown()
+    try:
+        detector = AMD(session, llm=Classifier(), stt=None)
+        with refused(RuntimeError, "^VoiceSession is closing$"):
+            await detector.__aenter__()
+        assert session.amd is None
+        assert detector.lifecycle is AMDLifecycle.INITIALIZED
+    finally:
+        release.set()
+        if closing is not None:
+            await closing
+        else:
+            await session.aclose()
+
+
+@pytest.mark.parametrize(
+    "configuration", ["server_turn_detection", "auto_tool_reply", "session_tools_only"]
+)
+@pytest.mark.parametrize("gate_replies", [False, True])
+async def test_only_ungated_amd_enters_without_reply_control(
+    configuration: str, gate_replies: bool
+) -> None:
+    """A realtime model AMD cannot gate is refused only for gated AMD, with a hint at
+    ``gate_replies=False``; stages without instructions still hold each reply, so they do not
+    lift the limits. Ungated AMD enters and leaves the agent's replies alone (``main`` reads
+    ``_turn_hooks.gates_replies`` and ``_authorization_allowed``; here ``generate_reply()``
+    works)."""
+    model = FakeRealtime()
+    model._capabilities = replace(
+        model.capabilities,
+        turn_detection=True,
+        can_disable_turn_detection=configuration != "server_turn_detection",
+        auto_tool_reply_generation=configuration == "auto_tool_reply",
+        per_response_tool_choice=configuration != "session_tools_only",
+    )
+    async with VoiceSession(
+        llm=model, stt=FakeSTT(), vad=None, turn_handling={"turn_detection": "manual"}
+    ) as session:
+        await session.start(Agent(instructions=AGENT_INSTRUCTIONS))
+        detector = AMD(
+            session,
+            llm=Classifier(),
+            stt=None,
+            gate_replies=gate_replies,
+            screening_instructions=None,
+            voicemail_instructions=None,
+            ivr_instructions=None,
+        )
+        if gate_replies:
+            with refused(ValueError, "set gate_replies=False to only detect"):
+                await detector.__aenter__()
+            assert session.amd is None
+            return
+
+        async with detector:
+            assert session.amd is detector
+            await asyncio.wait_for(session.generate_reply(instructions="Greet them."), 2)
+            assert len(model.requests) == 1
+            assert detector.lifecycle is not AMDLifecycle.FINISHED
+
+
+@pytest.mark.parametrize("turn_detection", ["client", "server"])
+async def test_ungated_amd_needs_a_transcript_with_a_realtime_model(turn_detection: str) -> None:
+    """Ungated AMD on a realtime model needs something to classify (§17.1): with client-side
+    detection session STT or AMD STT (the model's own transcript comes after the turn); with
+    server-side detection one of those or the model's user transcription."""
+    client = turn_detection == "client"
+    model = realtime_model(server_turn_detection=not client, user_transcription=client)
+    async with VoiceSession(
+        llm=model, vad=None, turn_handling={"turn_detection": "manual"} if client else {}
+    ) as session:
+        await session.start(Agent(instructions=AGENT_INSTRUCTIONS))
+        detector = AMD(session, llm=Classifier(), stt=None, gate_replies=False)
+        error = (
+            "amd requires session STT or AMD STT with realtime models"
+            if client
+            else "amd requires session STT, AMD STT, or user transcription with server-side"
+        )
+        with refused(ValueError, error):
+            await detector.__aenter__()
+        assert session.amd is None
+        assert detector.lifecycle is AMDLifecycle.INITIALIZED
+
+
+async def test_ungated_amd_enters_while_an_agent_task_runs() -> None:
+    """Ungated AMD enters while a ``VoiceTask`` holds the floor, and the task's return to its
+    caller, a handoff, lands (§5.1). ``main`` uses an ``AgentTask``; v2.0's is ``VoiceTask``."""
+    outcome: list[BaseException | None] = []
+    detectors: list[AMD] = []
+    collector = Agent(
+        instructions="Collect.",
+        name="collector",
+        output_type=str,
+        llm=FakeLLM(lambda _: tool_call("collect")),
+    )
+
+    @collector.tool
+    async def collect(ctx: RunContext) -> Completed[str]:
+        """Collect the reference."""
+        session = ctx.live_session
+        assert session is not None
+        detector = AMD(session, llm=Classifier(), stt=None, gate_replies=False)
+        try:
+            await detector.__aenter__()
+            detectors.append(detector)
+            outcome.append(None)
+        except BaseException as error:  # noqa: BLE001 - the refusal is the outcome under test
+            outcome.append(error)
+        return Completed("ref-7")
+
+    front = Agent(instructions="Help.", name="front")
+
+    @front.tool
+    async def lookup(ctx: RunContext) -> str:
+        """Find the reference."""
+        return await VoiceTask(agent=collector).run()
+
+    model = FakeLLM({"hello": tool_call("lookup"), "ref-7": "Found it."})
+    async with VoiceSession(llm=model, vad=None, turn_handling={"turn_detection": "manual"}) as s:
+        await s.start(front)
+        await s.generate_reply(user_input="hello")
+        await until(lambda: outcome, "the task never tried to enter AMD")
+        assert outcome == [None], outcome
+        await until(lambda: said(s, "Found it."), "the task never returned to its caller")
+        assert s.amd is detectors[0]
+        assert detectors[0].lifecycle is not AMDLifecycle.FINISHED
+        await detectors[0].aclose()
+
+
+# the session keeps its own rules (§17.2)
+
+
+async def test_ungated_amd_keeps_the_interruption_settings() -> None:
+    """Ungated AMD forces no interruptions: a reply keeps the session's setting while it runs
+    and after it completes. (``main`` also changes the setting during AMD; v2.0's options are
+    the session's layers, which AMD does not touch when ungated.)"""
+    async with calling(
+        [],
+        gate_replies=False,
+        session_options={
+            "turn_handling": {
+                **TURNS,
+                "preemptive_generation": {"enabled": False},
+                "interruption": {"enabled": False},
+            }
+        },
+    ) as call:
+        during = call.session.generate_reply(instructions="Greet them.")
+        assert during.allow_interruptions is False
+        await during
+        await call.amd.aclose()
+        after = call.session.generate_reply(instructions="Greet them.")
+        assert after.allow_interruptions is False
+        await after
+
+
+@pytest.mark.parametrize("call_kind", ["say", "generate_reply", "handoff"])
+async def test_ungated_amd_leaves_replies_and_handoffs_to_the_session(call_kind: str) -> None:
+    """``say()``, ``generate_reply()`` and agent handoffs work under ungated AMD, and a machine
+    result does not cancel a reply: the application interrupts or hangs up (§17.2)."""
+    replacement = Agent(instructions="Continue the call.", name="replacement")
+    pending_classification = Hang()
+    async with calling(
+        ["The mailbox is full."],
+        {"The mailbox is full.": [pending_classification, record_result(category="machine-vm")]},
+        gate_replies=False,
+    ) as call:
+        if call_kind == "handoff":
+            call.session.update_agent(replacement)
+            await until(lambda: handed_to(call.session, replacement), "the handoff never landed")
+        else:
+            handle = (
+                call.session.say("Hello.")
+                if call_kind == "say"
+                else call.session.generate_reply(instructions="Greet them.")
+            )
+            await asyncio.wait_for(handle, 2)
+            assert not handle.interrupted
+        assert call.amd.lifecycle is AMDLifecycle.ACTIVE
+
+        call.speak()
+        await until(pending_classification.started.is_set, "the turn was never classified")
+        pending = call.session.say("Are you still there?")
+        pending_classification.release()
+        result = await call.result()
+        assert result.category == AMDCategory.MACHINE_VM
+        assert result.reason == AMDReason.FINISHED
+        await asyncio.wait_for(pending, 2)
+        assert not pending.interrupted
+
+
+async def test_ungated_amd_keeps_the_user_turn_limit() -> None:
+    """A long turn calls ``on_user_turn_exceeded`` under ungated AMD; gated AMD skips it."""
+    greeting = "Hi, you've reached Sam, please leave a message after the tone."
+    exceeded: list[object] = []
+
+    def limit(session: VoiceSession) -> None:
+        @session.on_user_turn_exceeded
+        async def over(ctx: RunContext, event: object) -> None:
+            exceeded.append(event)
+
+    async with calling(
+        [greeting],
+        {greeting: "uncertain"},
+        prepare=limit,
+        gate_replies=False,
+        session_options={
+            "turn_handling": {
+                **TURNS,
+                "preemptive_generation": {"enabled": False},
+                # the fake STT's final comes at the end of speech: the duration is what runs out
+                "user_turn_limit": {"max_duration": 0.2},
+            }
+        },
+    ) as call:
+        call.microphone.speak(1.5)
+        await until(lambda: exceeded, "on_user_turn_exceeded was never called")
+        await call.predicted(1)
+        assert call.amd.lifecycle is AMDLifecycle.ACTIVE
+
+
+async def test_ungated_amd_keeps_the_preemptive_reply_of_the_session() -> None:
+    """The session's preemptive reply is kept: a machine prediction completes AMD without
+    cancelling it, and the agent's model is asked once, with no stage instructions. ``main``
+    reads ``_preemptive_generation``; here the agent's model counts its requests."""
+    words = "Please leave a message after the tone."
+    async with calling(
+        [words],
+        {words: "machine-vm"},
+        gate_replies=False,
+        session_options={"turn_handling": {**TURNS, "preemptive_generation": {"enabled": True}}},
+    ) as call:
+        call.speak()
+        result = await call.result()
+        assert (result.category, result.reason) == (AMDCategory.MACHINE_VM, AMDReason.FINISHED)
+        await until(lambda: call.replies(), "the reply never played")
+        assert len(call.agent_model.requests) == 1, "the preemptive reply is the reply"
+        reply = call.agent_model.requests[0]
+        assert not any(VOICEMAIL_INSTRUCTIONS in text for text in message_texts(reply))
+
+
+# turns with client-side turn detection (§17.3)
+
+
+async def test_ungated_amd_takes_the_end_of_turn_of_the_session() -> None:
+    """The session's end of turn makes AMD's turn, with the committed words, and the agent's
+    reply does not wait for the prediction; the first ``human`` completes AMD."""
+    pending = Hang()
+    async with calling(
+        ["hello"], {"hello": [pending, record_result(category="human")]}, gate_replies=False
+    ) as call:
+        call.speak()
+        await until(pending.started.is_set, "the turn was never classified")
+        assert call.classifier.classified and last_user_words(call.classifier.classified[0]) == (
+            "hello"
+        )
+        # the reply of the session does not wait for the prediction
+        await call.replied(1)
+        assert call.predictions == []
+        pending.release()
+        result = await call.result()
+        assert (result.category, result.reason) == (AMDCategory.HUMAN, AMDReason.FINISHED)
+        assert call.session.amd is None
+
+
+async def test_ungated_amd_pairs_the_session_and_amd_transcripts_of_a_turn() -> None:
+    """With session STT and AMD STT, the classifier gets both transcripts of a turn, as gated AMD
+    does (§6.1); the reply does not depend on the prediction (a ``wait`` denies none)."""
+    amd_stt = AmdSTT(["Hello?"])
+    async with calling(["Hello."], {"Hello.": "wait"}, stt=amd_stt, gate_replies=False) as call:
+        call.speak()
+        prediction = await call.predicted(1)
+        assert prediction.turn_id == 1
+        [request] = call.classifier.classified
+        user = [m.text_content or "" for m in request.messages() if m.role == "user"][-1]
+        assert json.loads(user) == {"transcript_1": "Hello.", "transcript_2": "Hello?"}
+        await call.replied(1)
+
+
+@pytest.mark.parametrize("category", [AMDCategory.UNCERTAIN, AMDCategory.WAIT])
+async def test_ungated_amd_keeps_listening_until_a_human_or_a_machine(
+    category: AMDCategory,
+) -> None:
+    """``uncertain`` and ``wait`` keep ungated AMD listening, and each turn gets the agent's
+    reply; the next ``human`` completes it (§17.4)."""
+    async with calling(
+        ["One moment.", "Hello, who is this?"],
+        {"One moment.": category, "Hello, who is this?": "human"},
+        gate_replies=False,
+    ) as call:
+        call.speak()
+        await call.predicted(1)
+        assert call.amd.lifecycle is AMDLifecycle.ACTIVE
+        await call.replied(1)
+        call.speak()
+        assert (await call.predicted(2)).turn_id == 2
+        result = await call.result()
+        assert (result.category, result.reason) == (AMDCategory.HUMAN, AMDReason.FINISHED)
+        await call.replied(2)
+
+
+async def test_ungated_amd_denies_no_reply_after_a_wait_prediction() -> None:
+    """Gated AMD denies the reply to a ``wait`` turn; ungated AMD answers every turn."""
+    async with calling(
+        ["Please hold.", "Hello?"],
+        {"Please hold.": "wait", "Hello?": "uncertain"},
+        gate_replies=False,
+    ) as call:
+        call.speak()
+        assert (await call.predicted(1)).category == AMDCategory.WAIT
+        await call.replied(1)
+        call.speak()
+        await call.predicted(2)
+        await call.replied(2)
+
+
+async def test_ungated_amd_takes_a_turn_that_the_application_commits() -> None:
+    """Without session STT, a manual commit ends in no end of turn; AMD still takes the turn,
+    with its own transcript, and the model is asked once. v2.0 has no public
+    ``commit_user_turn``; the native session's command is what ``main``'s calls."""
+    amd_stt = AmdSTT(["Hello?"])
+    model = realtime_model(server_turn_detection=False)
+    microphone = FakeAudioInput()
+    async with VoiceSession(
+        llm=model, vad=None, turn_handling={"turn_detection": "manual"}
+    ) as session:
+        session.input.audio = microphone
+        session.output.audio = FakeAudioOutput()
+        await session.start(Agent(instructions=AGENT_INSTRUCTIONS))
+        classifier = Classifier({"Hello?": "uncertain"})
+        async with AMD(session, llm=classifier, stt=amd_stt, gate_replies=False) as detector:
+            predictions: list[AMDPredictionEvent] = []
+            detector.on("amd_prediction", predictions.append)
+            await until(lambda: detector.lifecycle is AMDLifecycle.ACTIVE, "AMD never listened")
+            microphone.speak(0.3)
+            await asyncio.sleep(1)
+            assert classifier.classified == [], "a final ends no turn: the commit does"
+            assert await session._running.commit_user_turn(transcript_timeout=0) == ""
+            await until(lambda: len(model.requests) == 1, "the model was never asked")
+            await until(lambda: predictions, "the committed turn was never classified")
+            assert [last_user_words(ctx) for ctx in classifier.classified] == ["Hello?"]
+            assert predictions[0].turn_id == 1
+
+
+async def test_ungated_amd_adds_no_user_message_to_the_history_of_the_agent() -> None:
+    """Gated AMD adds the session STT's words for a realtime model without user transcription
+    (§7.2); ungated AMD changes nothing, so the turn adds no user message."""
+    model = realtime_model(server_turn_detection=False, user_transcription=False)
+    # VAD turn detection switches the server's off: client-side detection
+    turns = {"turn_detection": "vad", "endpointing": {"min_delay": 0.1}}
+    session, microphone = voice_session(
+        ["Hello."],
+        llm_model=model,
+        turn_handling={**turns, "preemptive_generation": {"enabled": False}},
+    )
+    async with session:
+        await session.start(Agent(instructions=AGENT_INSTRUCTIONS))
+        classifier = Classifier({"Hello.": "human"})
+        async with AMD(session, llm=classifier, stt=None, gate_replies=False) as detector:
+            await until(lambda: detector.lifecycle is AMDLifecycle.ACTIVE, "AMD never listened")
+            microphone.speak(0.3)
+            await until(lambda: len(model.requests) == 1, "the model was never asked")
+            await until(lambda: classifier.classified, "the turn was never classified")
+            assert not [m for m in session.history.messages() if m.role == "user"]
+            assert not [m for m in session.current_agent.chat_ctx.messages() if m.role == "user"]
+
+
+@pytest.mark.parametrize("session_stt", [False, True])
+@pytest.mark.parametrize("skip_reply", [False, True])
+async def test_manual_realtime_commit_without_amd(session_stt: bool, skip_reply: bool) -> None:
+    """``main``'s ``ungated_amd=True`` cases: ungated AMD's observer leaves the manual realtime
+    commit as it is without AMD (one buffer commit, a reply unless ``skip_reply``), and AMD gets
+    the commit once, with or without an STT: its one prediction is turn 1, ``reused`` for an empty
+    turn. ``main``'s cases without AMD are not AMD behavior (`docs/proposals/amd-test-coverage.md`).
+    v2.0 has no public ``commit_user_turn``; the native session's command is what ``main``'s
+    calls."""
+    from unittest.mock import Mock
+
+    model = realtime_model(server_turn_detection=False)
+    amd_stt = AmdSTT()
+    async with VoiceSession(
+        llm=model,
+        stt=FakeSTT() if session_stt else NOT_GIVEN,
+        vad=None,
+        turn_handling={"turn_detection": "manual"},
+    ) as session:
+        session.output.audio = FakeAudioOutput()
+        await session.start(Agent(instructions=AGENT_INSTRUCTIONS))
+        async with AMD(session, llm=Classifier(), stt=amd_stt, gate_replies=False) as detector:
+            predictions: list[AMDPredictionEvent] = []
+            detector.on("amd_prediction", predictions.append)
+            await until(lambda: detector.lifecycle is AMDLifecycle.ACTIVE, "AMD never listened")
+            rt = model.sessions[-1]
+            rt.commit_audio = Mock(wraps=rt.commit_audio)  # type: ignore[method-assign]
+            await session._running.commit_user_turn(transcript_timeout=0, skip_reply=skip_reply)
+            await asyncio.sleep(1)
+            assert len(model.requests) == (0 if skip_reply else 1)
+            rt.commit_audio.assert_called_once_with()
+            assert [p.turn_id for p in predictions] == [1], "AMD gets the commit once"
+    if not session_stt:
+        assert not [m for m in session.history.messages() if m.role == "user"]
+
+
+# turns with server-side turn detection (§17.3)
+
+
+@pytest.mark.parametrize("source", ["model", "amd_stt"])
+async def test_ungated_amd_classifies_each_final_without_client_side_turn_detection(
+    source: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Each final is a turn, classified when it arrives: AMD STT's before the model ends the
+    turn, else the model's own transcript, which arrives late, with a warning at entry. The
+    model's reply plays before any prediction, and AMD asks for no reply of its own."""
+    greeting = "Hi, you have reached Sam. Leave a message."
+    amd_stt = AmdSTT([greeting]) if source == "amd_stt" else None
+    async with running_ungated_realtime({greeting: "machine-vm"}, amd_stt=amd_stt) as call:
+        assert ("model's own transcript" in caplog.text) == (source == "model")
+        if amd_stt is not None:
+            call.microphone.speak(0.3)
+            await until(call.classified, "AMD's final was never classified")
+        server_reply(call.rt, "Hello?")
+        await until(lambda: said(call.session, "Hello?"), "the model's reply never played")
+        assert call.model.requests == [], "AMD starts no reply of its own"
+        model_transcript(call.rt, greeting)
+        await until(call.classified, "the model's transcript was never classified")
+        await asyncio.sleep(1)
+        assert call.classified() == [greeting], "the model's transcript adds no turn"
+        result = await asyncio.wait_for(call.amd.execute(), 2)
+        assert (result.category, result.reason) == (AMDCategory.MACHINE_VM, AMDReason.FINISHED)
+        assert result.last_prediction is not None and result.last_prediction.turn_id == 1
+        assert call.session.amd is None
+
+
+async def test_ungated_amd_classifies_the_session_stt_final_without_model_transcription(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A model without user transcription: the session STT's final is the turn."""
+    async with running_ungated_realtime(
+        {"Hello?": "uncertain"}, session_stt=["Hello?"], user_transcription=False
+    ) as call:
+        assert "model's own transcript" not in caplog.text
+        call.microphone.speak(0.3)
+        await until(call.classified, "the session final was never classified")
+        assert call.classified() == ["Hello?"]
+
+
+async def test_ungated_amd_classifies_the_session_final_after_its_stt_fails() -> None:
+    """While AMD's STT works it classifies AMD's finals alone; once it fails, the session's
+    finals (here the model's transcript), but not one from before the failure."""
+    amd_stt = AmdSTT(["Hello?", RuntimeError("stt failed")])
+    async with running_ungated_realtime(
+        {"Hello?": "uncertain", "Who is this?": "uncertain"}, amd_stt=amd_stt
+    ) as call:
+        model_transcript(call.rt, "Are you there?")
+        call.microphone.speak(0.3)
+        await until(call.classified, "AMD's final was never classified")
+        assert call.classified() == ["Hello?"]
+        await asyncio.sleep(0.5)  # AMD's stream failed after its final
+        model_transcript(call.rt, "Who is this?")
+        await until(lambda: len(call.classified()) == 2, "the session final was never classified")
+        assert call.classified() == ["Hello?", "Who is this?"]
+
+
+# agent handoffs (§17.3)
+
+
+async def test_ungated_amd_lets_a_tool_hand_off_the_agent() -> None:
+    """A tool hands off the agent under ungated AMD, and AMD keeps running. v2.0 tools hand off
+    with ``update_agent()``, not by returning an ``Agent``."""
+    replacement = Agent(instructions="Continue the call.", name="replacement")
+    front = Agent(instructions=AGENT_INSTRUCTIONS, name="front")
+
+    @front.tool
+    async def transfer(ctx: RunContext) -> str:
+        """Transfer the call to the next agent."""
+        session = ctx.live_session
+        assert session is not None
+        session.update_agent(replacement)
+        return "Transferred."
+
+    model = FakeLLM({"transfer me": tool_call("transfer"), "Transferred.": "Okay."})
+    async with VoiceSession(llm=model, vad=None, turn_handling={"turn_detection": "manual"}) as s:
+        await s.start(front)
+        async with AMD(s, llm=Classifier(), stt=None, gate_replies=False) as detector:
+            await until(lambda: detector.lifecycle is AMDLifecycle.ACTIVE, "AMD never listened")
+            await s.generate_reply(user_input="transfer me")
+            await until(lambda: handed_to(s, replacement), "the tool's handoff never landed")
+            assert detector.lifecycle is AMDLifecycle.ACTIVE
+            assert s.amd is detector
+
+
+async def test_ungated_amd_follows_a_handoff_to_another_turn_detection() -> None:
+    """``main`` hands off from a pipeline Agent to one whose realtime model detects turns, and
+    AMD follows. v2.0 refuses an agent switch that changes the kind of model, so the handoff is
+    refused and AMD keeps the session's end of turn; the machine's switch on the session's report
+    is tested in Rust (`test_ungated_amd_follows_a_handoff_to_another_turn_detection`)."""
+    realtime_agent = Agent(
+        instructions="Continue the call.",
+        name="realtime",
+        llm=realtime_model(server_turn_detection=True, reply_control=False),
+    )
+    async with calling(["Hello?"], {"Hello?": "uncertain"}, gate_replies=False) as call:
+        with refused(ValueError, "kind of model"):
+            call.session.update_agent(realtime_agent)
+        call.speak()
+        prediction = await call.predicted(1)
+        assert (prediction.turn_id, prediction.transcript) == (1, "Hello?")
+        assert call.amd.lifecycle is AMDLifecycle.ACTIVE
+
+
+async def test_ungated_amd_keeps_its_transcripts_after_a_handoff_to_client_side_turn_detection() -> (
+    None
+):
+    """``main`` hands off from a server-detected realtime model to client-side detection, and
+    the transcripts stay as at entry. v2.0 refuses an agent switch that changes the realtime
+    model's turn detection, so the handoff is refused and AMD keeps classifying each final; the
+    machine's switch is tested in Rust."""
+    client_side = Agent(
+        instructions="Continue the call.",
+        name="client_side",
+        llm=realtime_model(server_turn_detection=False),
+    )
+    amd_stt = AmdSTT(["Hello?"])
+    async with running_ungated_realtime({"Hello?": "uncertain"}, amd_stt=amd_stt) as call:
+        with refused(ValueError, "turn_detection"):
+            call.session.update_agent(client_side)
+        call.microphone.speak(0.3)
+        await until(call.classified, "AMD's final was never classified")
+        assert call.classified() == ["Hello?"]
+        assert call.amd.lifecycle is AMDLifecycle.ACTIVE

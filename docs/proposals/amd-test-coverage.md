@@ -1,7 +1,7 @@
 # AMD test coverage: `tests/test_amd.py` on `main` in v2.0
 
-Where each of the 228 tests of `tests/test_amd.py` on `main` is covered on `v2.0`, for
-[step 5](amd.md#implementation-order) of the AMD proposal. "Python" names the new host tests,
+Where each of the 250 tests of `tests/test_amd.py` on `main` is covered on `v2.0`, for
+[steps 5 and 6](amd.md#implementation-order) of the AMD proposal. "Python" names the new host tests,
 each named after the test it ports (`tests/host/test_amd.py`, and `tests/smoke/test_amd_console.py`
 for the remote session host). "Rust" names the existing unit tests, DST rules and authored stories
 (paths under `rust/crates/`, `lk-agents-` dropped) that check the same behavior, found by name or
@@ -21,11 +21,31 @@ names the arriving agent at once).
 
 | Status | Tests |
 | --- | --- |
-| Python and Rust | 30 |
-| Python only | 31 |
-| Rust only | 150 |
+| Python and Rust | 48 |
+| Python only | 34 |
+| Rust only | 151 |
 | Out of scope | 17 |
 | Gap | 0 |
+
+Step 6 (`gate_replies`, `main` #8795) adds 22 tests to `tests/test_amd.py` and changes two:
+`test_manual_realtime_commit_without_amd` gains its `ungated_amd` cases, which v2.0 now covers,
+and `test_turn_hooks_control_replies_without_amd` gains `gates_replies` on its hooks, still out of
+scope. `main`'s ungated tests read the detector's private hooks; the v2.0 ports drive a call. Where
+v2.0's contract differs, the test reads v2.0's and says so: a closing session refuses with
+"VoiceSession is closing", a `VoiceTask` stands for `AgentTask`, a tool hands off with
+`update_agent()`, the manual commit is the native session's `commit_user_turn`, and the turn limit
+is reached by `max_duration` (the fake STT's final comes at the end of speech). v2.0 refuses an
+agent switch that changes the kind of model or the realtime model's `turn_detection`
+(`ModelSwapRefused`), so the two handoff tests check that the handoff is refused and AMD keeps its
+mode; the machine follows the session's `TurnDetection` report in Rust. The same commit's
+changes to `tests/test_realtime_fallback.py` and `tests/test_tools.py` (no regeneration after a
+fallback swap and no deferred tool reply only while gated) are covered by
+`a_fallback_swap_regenerates_while_an_ungated_run_is_attached` and
+`a_tool_update_under_an_ungated_run_gets_its_deferred_reply`. The session tests
+`a_turn_min_words_drops_does_not_reach_an_ungated_run`,
+`an_ungated_run_discards_audio_until_activated_and_holds_nothing`,
+`a_backchannel_is_decided_as_without_amd` and `one_run_at_a_time_whatever_its_mode` port no
+single test: they check spec §17.2 and §17.3 rules directly.
 
 `tests/smoke/test_amd_console.py::test_a_completion_without_a_prediction_is_forwarded_without_one`
 ports no single test: it checks the §13 rule that a completion without a prediction is forwarded
@@ -76,7 +96,7 @@ that completes the run cannot change its reason, as on `main`),
 | `test_amd_stt_stream_is_tagged_only_for_inference` | Rust | DST story `fuzz/tests/regressions/amd/executor.rs` (`amds_stt_is_tagged_only_on_inference`) |  |
 | `test_prediction_event_carries_its_stage` | Python | Python `tests/host/test_amd.py` | Serialized with a pydantic `TypeAdapter`: v2.0 events are generated dataclasses, not `BaseModel`s. |
 | `test_completed_event_is_error_only_when_amd_stopped_without_detecting` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/amd/machine/limits_tests.rs` (`test_completed_event_is_error_only_when_amd_stopped_without_detecting`) | Serialized with a pydantic `TypeAdapter`, as above. |
-| `test_turn_hooks_control_replies_without_amd` | Out of scope | — | Python _turn_hooks protocol, replaced by the effects-based gate. No v2.0 TurnHooks API |
+| `test_turn_hooks_control_replies_without_amd` | Out of scope | — | Python _turn_hooks protocol, replaced by the effects-based gate. No v2.0 TurnHooks API. Step 6 adds `gates_replies` to its hooks; v2.0's equivalent is `gate_replies` on `AmdCommand::Attach`. |
 | `test_preemptive_generation_commits_only_the_accepted_reply` | Rust | DST story `fuzz/tests/regressions/amd/payload.rs` (`a_plain_allow_adopts_the_preemptive_generation_and_a_staged_one_discards_it`); Rust unit `voice/src/agent_session/machine/activity/amd_gate_reply_tests.rs` (`a_plain_allow_adopts_the_preemptive_generation`) |  |
 | `test_cancel_pending_speech_includes_preemptive_and_queued_speech` | Rust | DST story `fuzz/tests/regressions/amd/detach.rs` (`completion_into_a_handled_stage_cancels_a_generating_reply`); Rust unit `voice/src/agent_session/machine/activity/amd_gate_reply_tests.rs` (`detach_forbidding_replies_keeps_only_what_is_playing`) |  |
 | `test_a_fallback_is_uncertain_and_a_reuse_repeats_the_prediction` | Rust | Rust unit `voice/src/amd/machine/turns_tests.rs` (`test_a_fallback_is_uncertain_and_a_reuse_repeats_the_prediction`) |  |
@@ -258,7 +278,7 @@ that completes the run cannot change its reason, as on `main`),
 | `test_external_stt_preserves_history_without_native_transcription` | Rust | DST rule `fuzz/src/rules/amd/amd_user_item_added_once.rs` (`an_untranscribed_turn`); DST story `fuzz/tests/regressions/amd/realtime.rs` (`amd_supplies_the_user_item_without_native_transcription`, `the_session_supplies_the_user_item_without_native_transcription`); Rust unit `voice/src/amd/machine/turns_tests.rs` (`test_external_stt_preserves_history_without_native_transcription`) |  |
 | `test_session_stt_classifies_before_realtime_transcription` | Rust | DST story `fuzz/tests/regressions/amd/realtime.rs` (`a_manual_commit_replies_only_on_its_prediction`) |  |
 | `test_manual_realtime_commit_returns_the_reply_amd_allows` | Rust | DST story `fuzz/tests/regressions/amd/realtime.rs` (`a_manual_commit_replies_only_on_its_prediction`) |  |
-| `test_manual_realtime_commit_without_amd` | Out of scope | — | realtime manual commit without AMD. Not AMD behavior |
+| `test_manual_realtime_commit_without_amd` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/agent_session/machine/activity/amd_gate_ungated_realtime_tests.rs` (`a_manual_realtime_commit_is_unchanged_and_reported_once`, `the_turn_commit_command_is_unchanged_for_an_ungated_run`) | Only `main`'s `ungated_amd=True` cases; the cases without AMD are not AMD behavior. |
 | `test_amd_stt_supplies_transcripts_at_eot` | Rust | DST story `fuzz/tests/regressions/amd/realtime.rs` (`a_manual_commit_without_session_stt_is_gated`) |  |
 | `test_realtime_tool_handoff_is_cancelled_while_amd_is_running` | Out of scope | — | As above, on a realtime model. |
 | `test_ivr_dtmf_only_generates_a_reply_on_failure` | Rust | DST story `fuzz/tests/regressions/amd/realtime.rs` (`a_dtmf_reply_sets_the_session_tools_and_restores_them`) |  |
@@ -268,3 +288,25 @@ that completes the run cannot change its reason, as on `main`),
 | `test_twilio_connector_call_enters_amd_after_the_answer` | Out of scope | — | example script |
 | `test_voicemail_keeps_call_open_until_amd_finishes` | Out of scope | — | example script |
 | `test_human_can_end_call_after_amd` | Out of scope | — | example script |
+| `test_the_transcriber_emits_a_final_only_for_the_open_turn` | Rust | Rust unit `voice/src/amd/machine/ungated_tests.rs` (`test_the_transcriber_emits_a_final_only_for_the_open_turn`) | v2.0 has no `AMDTranscriber`; the machine sends a late AMD final to the turn that ended and makes the next final a turn. |
+| `test_amd_cannot_enter_while_the_session_closes` | Python | Python `tests/host/test_amd.py` | `main`'s "AgentSession is closing" with v2.0's class name. The session refusal is `AmdAttachRefused::Closing`. |
+| `test_amd_enters_a_session_that_restarts_after_shutdown` | Out of scope | — | A v2.0 `VoiceSession` cannot restart after it closed ("this VoiceSession is closed"). |
+| `test_only_ungated_amd_enters_without_reply_control` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/agent_session/machine/activity/amd_gate_ungated_realtime_tests.rs` (`an_ungated_run_skips_the_gated_realtime_checks`, `gated_realtime_refusals_point_to_gate_replies`) | `main` reads `_authorization_allowed`; the port calls `generate_reply()`. |
+| `test_ungated_amd_needs_a_transcript_with_a_realtime_model` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/agent_session/machine/activity/amd_gate_ungated_realtime_tests.rs` (`server_side_detection_needs_one_transcript`, `an_ungated_run_skips_the_gated_realtime_checks`) | The new refusal is `AmdAttachRefused::RealtimeNoTranscript`. |
+| `test_ungated_amd_keeps_the_interruption_settings` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/agent_session/machine/activity/amd_gate_ungated_tests.rs` (`an_ungated_run_keeps_the_interruption_settings`) | v2.0's options are layers the run does not touch: the port reads each reply's setting. |
+| `test_ungated_amd_takes_the_end_of_turn_of_the_session` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/agent_session/machine/activity/amd_gate_ungated_tests.rs` (`an_ungated_turn_is_reported_and_answered_without_a_decision`, `an_ungated_turn_replies_when_its_hook_returns`); Rust unit `voice/src/agent_session/machine/activity/amd_gate_ungated_realtime_tests.rs` (`an_ungated_realtime_turn_is_answered_at_once`); DST story `fuzz/tests/regressions/amd/ungated.rs` (`the_reply_does_not_wait_and_the_first_machine_completes`) |  |
+| `test_ungated_amd_pairs_the_session_and_amd_transcripts_of_a_turn` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/amd/machine/ungated_tests.rs` (`test_ungated_amd_pairs_the_session_and_amd_transcripts_of_a_turn`) |  |
+| `test_ungated_amd_keeps_listening_until_a_human_or_a_machine` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/amd/machine/ungated_tests.rs` (`test_ungated_amd_keeps_listening_until_a_human_or_a_machine`, `ungated_amd_completes_at_the_first_human_or_machine_prediction`, `the_limits_still_complete_ungated_amd`); DST story `fuzz/tests/regressions/amd/ungated.rs` (`a_wait_turn_denies_no_reply_and_the_next_human_completes`) |  |
+| `test_ungated_amd_denies_no_reply_after_a_wait_prediction` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/agent_session/machine/activity/amd_gate_ungated_tests.rs` (`reply_decisions_for_an_ungated_run_are_dropped`); Rust unit `voice/src/amd/machine/ungated_tests.rs` (`ungated_amd_sends_no_reply_decision_or_user_item`); DST story `fuzz/tests/regressions/amd/ungated.rs` (`a_wait_turn_denies_no_reply_and_the_next_human_completes`) |  |
+| `test_ungated_amd_takes_a_turn_that_the_application_commits` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/agent_session/machine/activity/amd_gate_ungated_tests.rs` (`a_manual_commit_without_stt_is_reported_with_an_empty_transcript`); Rust unit `voice/src/agent_session/machine/activity/amd_gate_ungated_realtime_tests.rs` (`a_manual_realtime_commit_is_unchanged_and_reported_once`) |  |
+| `test_ungated_amd_adds_no_user_message_to_the_history_of_the_agent` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/agent_session/machine/activity/amd_gate_ungated_realtime_tests.rs` (`an_ungated_run_adds_no_user_item`) |  |
+| `test_ungated_amd_classifies_each_final_without_client_side_turn_detection` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/amd/machine/ungated_tests.rs` (`each_amd_final_is_a_turn_when_the_server_detects_turns`, `each_session_final_is_a_turn_without_amd_stt`, `an_end_of_turn_makes_no_turn_when_the_server_detects_turns`, `a_newer_final_cancels_the_pending_request`); Rust unit `voice/src/agent_session/machine/activity/amd_gate_ungated_realtime_tests.rs` (`the_run_hears_whether_the_server_detects_turns`, `the_models_finals_reach_an_ungated_run_and_no_turn_commits`); DST story `fuzz/tests/regressions/amd/ungated.rs` (`each_amd_final_is_a_turn_when_the_server_detects_turns`) |  |
+| `test_ungated_amd_classifies_the_session_stt_final_without_model_transcription` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/amd/machine/ungated_tests.rs` (`each_session_final_is_a_turn_without_amd_stt`) |  |
+| `test_ungated_amd_classifies_the_session_final_after_its_stt_fails` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/amd/machine/ungated_tests.rs` (`after_amd_stt_fails_the_session_finals_are_turns`) | The fake STT fails right after its final, so the session final from before the failure comes before AMD's. |
+| `test_ungated_amd_keeps_the_preemptive_reply_of_the_session` | Python | Python `tests/host/test_amd.py` | `main` reads `_preemptive_generation`; the port counts the agent model's requests. |
+| `test_ungated_amd_enters_while_an_agent_task_runs` | Python | Python `tests/host/test_amd.py` | A `VoiceTask` stands for `AgentTask`. |
+| `test_ungated_amd_lets_a_tool_hand_off_the_agent` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/agent_session/machine/activity/amd_gate_ungated_tests.rs` (`a_handoff_lands_while_an_ungated_run_is_attached`) | v2.0 tools hand off with `update_agent()`. |
+| `test_ungated_amd_follows_a_handoff_to_another_turn_detection` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/amd/machine/ungated_tests.rs` (`test_ungated_amd_follows_a_handoff_to_another_turn_detection`) | v2.0 refuses the handoff (`ModelSwapRefused::KindChanged`): the Python port checks the refusal and that AMD keeps the session's end of turn; the machine follows `TurnDetection`. |
+| `test_ungated_amd_keeps_its_transcripts_after_a_handoff_to_client_side_turn_detection` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/amd/machine/ungated_tests.rs` (`test_ungated_amd_keeps_its_transcripts_after_a_handoff_to_client_side_turn_detection`) | v2.0 refuses the handoff (`ModelSwapRefused::PipelineChanged`): the Python port checks the refusal and that AMD keeps classifying each final; the machine keeps the transcripts of its entry. |
+| `test_ungated_amd_keeps_the_user_turn_limit` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/agent_session/machine/activity/amd_gate_ungated_tests.rs` (`an_ungated_run_keeps_the_user_turn_limit`) | The port reaches the limit with `max_duration`. |
+| `test_ungated_amd_leaves_replies_and_handoffs_to_the_session` | Python + Rust | Python `tests/host/test_amd.py`; Rust unit `voice/src/agent_session/machine/activity/amd_gate_ungated_tests.rs` (`say_and_generate_reply_work_while_an_ungated_run_is_attached`, `a_handoff_lands_while_an_ungated_run_is_attached`, `detach_of_an_ungated_run_cancels_nothing`); DST story `fuzz/tests/regressions/amd/ungated.rs` (`the_reply_does_not_wait_and_the_first_machine_completes`) |  |

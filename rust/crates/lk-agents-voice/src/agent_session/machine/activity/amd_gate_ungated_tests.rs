@@ -1,191 +1,354 @@
-//! An ungated run's observer (spec §17.2): the session reports what it reports to a gated run
-//! where it exists without a gate, and otherwise behaves as without AMD, except that it discards
-//! participant audio until `Activated`.
+//! An ungated AMD run (`gate_replies=False`, spec §17) on a pipeline session: the session
+//! installs an observer instead of the gate. It reports the observations a gated run gets where
+//! they exist without a gate, holds nothing, and keeps every rule it has without AMD, except the
+//! audio discard before `Activated` (spec §17.2). On the harness of the parent module. Python:
+//! the "Ungated AMD" region of `tests/test_amd.py` on `main`.
 
-use super::realtime_tests::{self as rt, CLIENT_SIDE, Model};
-use super::tests::{answer, authorized, commit, driver, host, observations, steps, user_items};
 use super::*;
-use crate::agent_session::{Command, SpeechCall, SpeechCommand};
-use crate::trace::Step;
+use crate::agent_session::RequestId;
+use crate::agent_session::commands::ActivityCommand;
+use crate::agent_session::host_events::HookCall;
+use crate::agent_session::machine::activity::scheduling::SpeechKind;
+use crate::agent_session::{Answer, GenerateReplyRequest, SayText, SpeechCommand};
+use crate::trace::SpeechStep;
 
-/// The pipeline tests' run.
-const RUN: AmdRunId = AmdRunId(7);
-/// The realtime tests' run.
-const RT_RUN: AmdRunId = AmdRunId(9);
+impl Gate {
+    /// Attach `run` without the reply gate.
+    fn attach_ungated(&mut self, run: AmdRunId) -> usize {
+        self.send(Command::Amd(AmdCommand::Attach {
+            run,
+            dtmf_tool: dtmf_tool(),
+            amd_stt: false,
+            gate_replies: false,
+            call: None,
+        }))
+    }
 
-fn attach(run: AmdRunId, amd_stt: bool) -> Command {
-    let dtmf_tool = super::rule_tests::dtmf_tool();
-    Command::Amd(AmdCommand::Attach { run, dtmf_tool, amd_stt, gate_replies: false, call: None })
-}
+    /// An ungated run, attached and listening, with no opening.
+    fn observing() -> Self {
+        Gate::observing_with(|_| {})
+    }
 
-fn refusal(driver: &mut VoiceDriver, amd_stt: bool) -> Option<AmdAttachRefused> {
-    driver.amd_attach_refusal(amd_stt, false)
-}
+    fn observing_with(setup: impl FnOnce(&mut VoiceDriver)) -> Self {
+        let mut g = Gate::with(setup);
+        g.attach_ungated(RUN);
+        g.activate(None);
+        g
+    }
 
-fn say(text: &str) -> Command {
-    Command::Speech(SpeechCommand::Say {
-        text: crate::agent_session::SayText::Text(text.into()),
-        allow_interruptions: None,
-        add_to_chat_ctx: true,
-        call: None::<SpeechCall>,
-    })
-}
+    fn say(&mut self, text: &str) -> usize {
+        self.send(Command::Speech(SpeechCommand::Say {
+            text: SayText::Text(text.into()),
+            allow_interruptions: None,
+            add_to_chat_ctx: true,
+            call: None,
+        }))
+    }
 
-fn created(effects: &[VoiceEffect]) -> usize {
-    (observations(effects).into_iter())
-        .filter(|o| {
-            matches!(o, AmdObservation::Speech { event: SpeechObservation::Created { .. }, .. })
+    fn generate_reply(&mut self, instructions: &str) -> usize {
+        self.send(Command::Speech(SpeechCommand::GenerateReply(GenerateReplyRequest {
+            user_input: None,
+            instructions: Some(instructions.into()),
+            allow_interruptions: None,
+            tool_choice: None,
+            chat_ctx: None,
+            toolset: None,
+            tool_names: None,
+            on_enter: false,
+            call: None,
+        })))
+    }
+
+    /// The session held authorization at some point: a gate's hold, which an observer never has.
+    fn held_authorization(&self) -> bool {
+        self.out.iter().any(|e| {
+            matches!(e, VoiceEffect::Journal(step)
+                if matches!(&**step, Step::Speech(SpeechStep::AuthorizationHeld(_))))
         })
-        .count()
-}
+    }
 
-// Catches: an ungated run that holds authorization, forces interruptions, refuses `say()`, or
-// takes a decision; and one that hears participant audio before `Activated` (spec §17.2).
-#[test]
-fn an_ungated_run_observes_without_holding_or_changing_the_session() {
-    let mut driver = driver(false);
-    let interruptible = driver.session.config.effective.turn.interruption.enabled();
-    driver.session.config.effective.turn.interruption.enabled = Some(false);
-    let effects = host(&mut driver, 0, attach(RUN, false));
-    assert!(observations(&effects).contains(&&AmdObservation::TurnDetection { server: false }));
-    assert!(driver.input.amd_discard, "audio is discarded until Activated");
-    assert!(!steps(&effects).any(|s| matches!(s, Step::Speech(SpeechStep::AuthorizationHeld(_)))));
-    assert_eq!(
-        driver.session.config.effective.turn.interruption.enabled,
-        Some(false),
-        "an ungated run keeps the interruption settings (default {interruptible})"
-    );
-
-    // `say()` works and plays before any prediction.
-    let effects = host(&mut driver, 0, say("hi"));
-    assert_eq!(created(&effects), 1, "the run still watches the speech");
-    assert_eq!(authorized(&effects).len(), 1, "nothing holds it");
-
-    answer(&mut driver, 5, AmdAnswer::Activated { run: RUN, opening: None });
-    assert!(!driver.input.amd_discard, "audio flows from Activated");
-}
-
-// Catches: an ungated turn parked for a decision, a decision or inserted item applied, or the
-// turn's end and reply reported as a gated turn's (spec §17.2).
-#[test]
-fn an_ungated_turn_replies_as_without_amd_and_drops_decisions() {
-    let mut driver = driver(false);
-    host(&mut driver, 0, attach(RUN, false));
-    answer(&mut driver, 0, AmdAnswer::Activated { run: RUN, opening: None });
-    let effects = commit(&mut driver, 1, "hello?");
-    let observed = observations(&effects);
-    assert!(observed.iter().any(|o| matches!(o,
-        AmdObservation::TurnCommitted { turn: TurnId(1), transcript, bound: true, .. }
-            if transcript == "hello?")));
-    assert!(
-        !observed.iter().any(|o| matches!(
-            o,
-            AmdObservation::TurnEnded { .. } | AmdObservation::ReplyCreated { .. }
-        )),
-        "the turn is the session's own: {observed:?}"
-    );
-    assert_eq!(authorized(&effects).len(), 1, "the reply plays without a decision");
-    assert_eq!(user_items(&driver), ["hello?"]);
-
-    let deny = ReplyDecision::deny();
-    let effects = answer(
-        &mut driver,
-        10,
-        AmdAnswer::ReplyDecided { run: RUN, turn: TurnId(1), decision: deny },
-    );
-    let insert = AmdAnswer::InsertUserItem { run: RUN, turn: TurnId(1), text: "hello?".into() };
-    let mut dropped = effects;
-    dropped.extend(answer(&mut driver, 10, insert));
-    let ungated = steps(&dropped)
-        .filter(|s| {
-            matches!(s, Step::Gate(GateStep::AnswerDropped { why: AnswerDrop::Ungated, .. }))
-        })
-        .count();
-    assert_eq!(ungated, 2, "a decision and an inserted item are dropped");
-    assert_eq!(user_items(&driver), ["hello?"]);
-}
-
-// Catches: an ungated `Detach` that cancels a speech, restores settings it never set, or leaves
-// the observer installed (spec §17.2: completion cancels no speech).
-#[test]
-fn an_ungated_detach_cancels_nothing_and_removes_the_observer() {
-    let mut driver = driver(false);
-    driver.session.outputs.audio = None;
-    host(&mut driver, 0, attach(RUN, false));
-    let opening = Some(Opening::Text("Hello, this is Ada calling.".into()));
-    let effects = answer(&mut driver, 0, AmdAnswer::Activated { run: RUN, opening });
-    let [speech] = authorized(&effects)[..] else { panic!("the opening plays: {effects:?}") };
-    let detach = AmdAnswer::Detach {
-        run: RUN,
-        pending: ReplyDecision::deny(),
-        cancel: DetachCancel::ForbidReplies,
-    };
-    let effects = answer(&mut driver, 10, detach);
-    assert!(driver.activity.gate.is_none());
-    assert!(observations(&effects).contains(&&AmdObservation::Detached { run: RUN }));
-    let handle = driver.activity.speech_scheduler.speech(speech);
-    assert!(handle.is_some_and(|h| !h.interrupted()), "the opening is not cancelled");
-}
-
-// Catches: the gated entry checks applied to an ungated run, or its own realtime checks missing
-// (spec §17.1).
-#[test]
-fn an_ungated_realtime_run_needs_a_transcript() {
-    let server = Model { vad_disabled: false, ..CLIENT_SIDE };
-    let no_tools =
-        Model { per_response_tool_choice: false, auto_tool_reply_generation: true, ..server };
-    // The model's user transcription is enough with server-side detection.
-    assert_eq!(refusal(&mut rt::rt_driver(no_tools, false), false), None);
-    let silent = Model { user_transcription: false, ..no_tools };
-    assert_eq!(
-        refusal(&mut rt::rt_driver(silent, false), false),
-        Some(AmdAttachRefused::RealtimeNoTranscript)
-    );
-    assert_eq!(refusal(&mut rt::rt_driver(silent, true), false), None, "session STT");
-    assert_eq!(refusal(&mut rt::rt_driver(silent, false), true), None, "AMD's STT");
-    // With client-side detection, the transcription does not count.
-    assert_eq!(
-        refusal(&mut rt::rt_driver(CLIENT_SIDE, false), false),
-        Some(AmdAttachRefused::RealtimeNoStt)
-    );
-    // The gated refusals name the way out.
-    let gated = rt::rt_driver(server, true).amd_attach_refusal(true, true);
-    assert_eq!(gated, Some(AmdAttachRefused::RealtimeServerTurnDetection));
-    assert!(gated.unwrap().to_string().ends_with("; set gate_replies=False to only detect"));
-}
-
-// Catches: a server-detected realtime session that does not report its turn detection, or a
-// manual commit without session STT that reaches no AMD run (spec §17.3).
-#[test]
-fn an_ungated_realtime_run_hears_the_turn_detection_and_manual_commits() {
-    let server = Model { vad_disabled: false, ..CLIENT_SIDE };
-    let mut driver = rt::rt_driver(server, false);
-    let effects = rt::host(&mut driver, 0, attach(RT_RUN, true));
-    let reported = |effects: &[VoiceEffect]| -> Vec<AmdObservation> {
-        (effects.iter())
-            .filter_map(|effect| match effect {
-                VoiceEffect::Amd { run, observation } if *run == RT_RUN => {
-                    Some(observation.clone())
+    fn turns_committed(&self) -> Vec<(TurnId, String)> {
+        self.observed(RUN)
+            .into_iter()
+            .filter_map(|o| match o {
+                AmdObservation::TurnCommitted { turn, transcript, .. } => {
+                    Some((*turn, transcript.clone()))
                 }
                 _ => None,
             })
             .collect()
-    };
-    assert!(reported(&effects).contains(&AmdObservation::TurnDetection { server: true }));
-    rt::answer(&mut driver, 0, AmdAnswer::Activated { run: RT_RUN, opening: None });
+    }
+}
 
-    let commit = SpeechCommand::CommitUserTurn {
+/// The observer reports each committed turn with its transcript, and the session replies to it
+/// as it does without AMD, before any prediction (spec §17.2: "A reply plays before the turn has
+/// a prediction"). Python: `test_ungated_amd_takes_the_end_of_turn_of_the_session`.
+#[test]
+fn an_ungated_turn_is_reported_and_answered_without_a_decision() {
+    let mut g = Gate::observing();
+    g.commit(1, "hello, who is this?");
+    assert_eq!(g.turns_committed(), [(TurnId(1), "hello, who is this?".to_owned())]);
+    let gated = g.observed(RUN).into_iter().any(|o| {
+        matches!(o, AmdObservation::TurnEnded { .. } | AmdObservation::ReplyCreated { .. })
+    });
+    assert!(!gated, "the turn is the session's own, not a gated turn");
+    let reply = g.only_reply_to("hello, who is this?");
+    assert!(g.authorized(reply), "the reply plays with no decision");
+    assert!(!g.held_authorization(), "an ungated run never holds authorization");
+    assert!(
+        !g.gate_steps().iter().any(|s| matches!(s, GateStep::Parked { .. })),
+        "no turn parks for a decision"
+    );
+}
+
+/// With a hosted `on_user_turn_completed`, the turn replies when its hook returns: it never
+/// parks for a decision.
+#[test]
+fn an_ungated_turn_replies_when_its_hook_returns() {
+    let mut g = Gate::with(|d| d.activity.hook_bound = Some(Duration::from_secs(10)));
+    g.attach_ungated(RUN);
+    g.activate(None);
+    g.commit(1, "hello?");
+    assert!(g.reply_to("hello?").is_none(), "the hook still runs");
+    g.hook_done(g.last_hook(), HookOutcome::Returned);
+    let reply = g.only_reply_to("hello?");
+    assert!(g.authorized(reply));
+    assert!(!g.held_authorization());
+}
+
+/// The session drops any `ReplyDecided` for an ungated run: a denial cancels nothing, an allow
+/// makes no second reply, and a decision that arrives while the hook runs does not decide the
+/// reply. Python: `test_ungated_amd_denies_no_reply_after_a_wait_prediction`.
+#[test]
+fn reply_decisions_for_an_ungated_run_are_dropped() {
+    let mut g = Gate::observing();
+    g.commit(1, "one moment please");
+    let reply = g.only_reply_to("one moment please");
+    let from = g.decide(1, deny());
+    assert!(!g.cancelled(reply), "a denial does not cancel the reply");
+    g.decide(1, allow());
+    assert!(g.generations_since(from).is_empty(), "an allow makes no reply of its own");
+    assert!(g.authorized(reply));
+
+    let mut g = Gate::with(|d| d.activity.hook_bound = Some(Duration::from_secs(10)));
+    g.attach_ungated(RUN);
+    g.activate(None);
+    g.commit(1, "please hold");
+    g.decide(1, deny());
+    g.hook_done(g.last_hook(), HookOutcome::Returned);
+    let reply = g.only_reply_to("please hold");
+    assert!(g.authorized(reply), "a denial in the hook decides nothing");
+}
+
+/// The run's attach discards participant audio until `Activated`, as a gated run's does, but
+/// holds no speech meanwhile (spec §17.2: "While the lifecycle is PENDING, AgentSession still
+/// discards participant audio").
+#[test]
+fn an_ungated_run_discards_audio_until_activated_and_holds_nothing() {
+    use crate::data_plane::AudioInputRouterCommand::SetInputEnabled;
+    let routed = |g: &Gate, from: usize| -> Vec<bool> {
+        g.out[from..]
+            .iter()
+            .filter_map(|e| match e {
+                VoiceEffect::UpdateAudioInputRouting(SetInputEnabled(enabled)) => Some(*enabled),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut g = Gate::new();
+    let from = g.attach_ungated(RUN);
+    assert_eq!(routed(&g, from), [false], "participant audio is discarded at attach");
+    g.say("Hello, this is Ada calling.");
+    let said = g.created(SpeechKind::Say);
+    assert_eq!(said.len(), 1, "say() works before activation");
+    assert!(g.authorized(said[0]), "and plays: nothing is held");
+    let from = g.activate(None);
+    assert_eq!(routed(&g, from), [true], "Activated ends the discard");
+}
+
+// ---- The session's own rules stay (spec §17.2) ----
+
+/// `say()` and `generate_reply()` work while an ungated run is attached. Python:
+/// `test_ungated_amd_leaves_replies_and_handoffs_to_the_session[say|generate_reply]`.
+#[test]
+fn say_and_generate_reply_work_while_an_ungated_run_is_attached() {
+    let mut g = Gate::observing();
+    g.say("Hello there.");
+    g.generate_reply("Say hi.");
+    let said = g.created(SpeechKind::Say);
+    let generated = g.created(SpeechKind::GenerateReply);
+    assert_eq!((said.len(), generated.len()), (1, 1), "neither is refused");
+    assert!(g.authorized(said[0]));
+}
+
+/// An ungated run forces no interruptions: a reply keeps the session's setting, and the session's
+/// effective options are its own. Python: `test_ungated_amd_keeps_the_interruption_settings`.
+#[test]
+fn an_ungated_run_keeps_the_interruption_settings() {
+    let mut g = Gate::observing_with(|d| {
+        d.session.config.edit(|o, _| o.turn.interruption.enabled = Some(false));
+    });
+    assert!(!g.d.session.config.effective().turn.interruption.enabled());
+    g.commit(1, "hello");
+    let reply = g.only_reply_to("hello");
+    let interruptible = g.out.iter().rev().find_map(|e| match e {
+        VoiceEffect::Speech(id, SpeechUpdate::View(view)) if *id == reply => {
+            Some(view.allow_interruptions)
+        }
+        _ => None,
+    });
+    assert_eq!(interruptible, Some(false), "the session's setting, not AMD's");
+}
+
+/// A handoff lands while an ungated run is attached (a gated run refuses it as
+/// `HandoffRefused::AmdAttached`). Python:
+/// `test_ungated_amd_leaves_replies_and_handoffs_to_the_session[handoff]`.
+#[test]
+fn a_handoff_lands_while_an_ungated_run_is_attached() {
+    let mut g = Gate::observing();
+    let update = crate::agent_session::tests::agent_update("billing", Some(RequestId(41)));
+    g.send(Command::Activity(ActivityCommand::Update(Box::new(update))));
+    g.advance_to(1_000);
+    let answered = g.out.iter().find_map(|e| match e {
+        VoiceEffect::Answer(RequestId(41), Answer::Handoff(result)) => Some(*result),
+        _ => None,
+    });
+    assert_eq!(answered, Some(Ok(())), "the handoff is not refused");
+    assert_eq!(g.d.activity.agent, "billing");
+}
+
+/// The user turn limit runs its callback while an ungated run is attached; a gated run skips it.
+/// Python: `test_ungated_amd_keeps_the_user_turn_limit`.
+#[test]
+fn an_ungated_run_keeps_the_user_turn_limit() {
+    let mut g = Gate::observing_with(|d| d.activity.hook_bound = Some(Duration::from_secs(10)));
+    let event = lk_agents_abi::voice::events::UserTurnExceededEvent {
+        transcript: "Hi, you've reached Sam.".into(),
+        accumulated_transcript: "Hi, you've reached Sam.".into(),
+        accumulated_word_count: 50,
+        duration: Duration::from_secs(30),
+        created_at: 0.0,
+    };
+    g.d.on_user_turn_exceeded(&event);
+    g.step(None);
+    g.advance_to(1_000);
+    let called = g.out.iter().any(|e| {
+        matches!(e, VoiceEffect::Host(VoiceHostEvent::Hook(HookCall::OnUserTurnExceeded { .. })))
+    });
+    assert!(called, "on_user_turn_exceeded is called");
+}
+
+/// A tool update that asks for a reply gets it while an ungated run is attached; a gated run
+/// drops it (spec §17.2: "deferred tool replies work as they do without AMD").
+#[test]
+fn a_tool_update_under_an_ungated_run_gets_its_deferred_reply() {
+    let mut g = Gate::observing();
+    g.tool_progress("the order shipped");
+    g.advance_to(1_000);
+    assert!(!g.tool_renders().is_empty(), "the deferred reply is rendered");
+}
+
+/// The session's `min_words` filter stays on: a short turn over interruptible agent speech is
+/// dropped, does not reach the run and does not interrupt the agent. A gated run commits it
+/// (spec §17.3: "a turn that it drops does not reach AMD").
+#[test]
+fn a_turn_min_words_drops_does_not_reach_an_ungated_run() {
+    let mut g = Gate::observing_with(|d| {
+        // `min_words` applies only with session STT (`agent_activity.py`: `self.stt is not None`).
+        d.activity.audio_recognition.set_legs(true, true);
+        let _ =
+            d.activity.audio_recognition.set_turn_detection_mode(Ts::ZERO, TurnDetectionMode::Vad);
+        d.session.config.edit(|o, _| o.turn.interruption.min_words = Some(3));
+    });
+    g.say("Hello, this is Alex calling about your appointment on Tuesday.");
+    let said = g.created(SpeechKind::Say)[0];
+    g.first_frame(said);
+    assert!(g.authorized(said));
+    g.commit(1, "hi");
+    assert!(g.turns_committed().is_empty(), "the dropped turn is not reported");
+    assert!(!g.cancelled(said), "and does not interrupt the agent");
+}
+
+/// A manual commit with no session STT ends in no end of turn; the session reports it to the
+/// observer with an empty transcript (`agent_activity.py`'s `on_user_turn_committed("", None)`).
+/// Python: `test_ungated_amd_takes_a_turn_that_the_application_commits`.
+#[test]
+fn a_manual_commit_without_stt_is_reported_with_an_empty_transcript() {
+    let mut g = Gate::observing();
+    assert!(!g.d.activity.audio_recognition.stt_enabled());
+    g.send(Command::Speech(SpeechCommand::CommitUserTurn {
         transcript_timeout: Duration::ZERO,
         stt_flush_duration: Duration::ZERO,
         skip_reply: false,
         call: None,
+    }));
+    g.advance_to(1_000);
+    let committed = g.turns_committed();
+    assert_eq!(committed.len(), 1, "the run gets the commit once: {committed:?}");
+    assert_eq!(committed[0].1, "");
+}
+
+// ---- Detach ----
+
+/// `Detach` removes the observer and cancels no speech, whatever its `cancel` and `pending`: a
+/// queued reply and an unplayed opening still play (spec §17.2: "Completion cancels no speech",
+/// §10.6: an unplayed opening still plays). Python:
+/// `test_ungated_amd_leaves_replies_and_handoffs_to_the_session`.
+#[test]
+fn detach_of_an_ungated_run_cancels_nothing() {
+    let mut g = Gate::new();
+    g.d.session.outputs.audio = None;
+    g.attach_ungated(RUN);
+    g.activate(Some(Opening::Text("Hello, this is Ada calling.".into())));
+    let opening = g.one_opening();
+    g.commit(1, "the mailbox is full");
+    let reply = g.only_reply_to("the mailbox is full");
+    let from = g.detach(deny(), DetachCancel::ForbidReplies);
+    assert!(!g.cancelled(opening), "the opening is AMD's own speech: it still plays");
+    assert!(!g.cancelled(reply), "a reply at a machine result continues");
+    assert!(
+        g.observed_since(from).iter().any(|o| matches!(o, AmdObservation::Detached { run: RUN })),
+        "the run hears Detached"
+    );
+    g.advance_to(100);
+    let from = g.commit(2, "are you there");
+    assert!(g.observed_since(from).is_empty(), "nothing is reported after Detached");
+    g.only_reply_to("are you there");
+}
+
+/// A gated run can attach after an ungated one detached, and an ungated run is refused while
+/// another run is attached, as any second run is.
+#[test]
+fn one_run_at_a_time_whatever_its_mode() {
+    let mut g = Gate::observing();
+    let second = AmdRunId(2);
+    let answered = |g: &Gate, call: u64| {
+        g.out.iter().find_map(|e| match e {
+            VoiceEffect::Answer(RequestId(c), Answer::AmdAttach(result)) if *c == call => {
+                Some(*result)
+            }
+            _ => None,
+        })
     };
-    let mut effects = rt::host(&mut driver, 10, Command::Speech(commit));
-    effects.extend(rt::run_until(&mut driver, 10, 600, 10));
-    let manual = reported(&effects)
-        .into_iter()
-        .filter(|o| matches!(o, AmdObservation::ManualCommit { .. }))
-        .count();
-    assert_eq!(manual, 1, "the run hears the commit: {effects:?}");
-    assert!(rt::committed(&effects).is_empty(), "no end of turn reaches the run");
+    g.send(Command::Amd(AmdCommand::Attach {
+        run: second,
+        dtmf_tool: dtmf_tool(),
+        amd_stt: false,
+        gate_replies: true,
+        call: Some(RequestId(51)),
+    }));
+    assert_eq!(answered(&g, 51), Some(Err(crate::amd::AmdAttachRefused::AlreadyAttached)));
+    g.detach(deny(), DetachCancel::Keep);
+    g.send(Command::Amd(AmdCommand::Attach {
+        run: second,
+        dtmf_tool: dtmf_tool(),
+        amd_stt: false,
+        gate_replies: true,
+        call: Some(RequestId(52)),
+    }));
+    assert_eq!(answered(&g, 52), Some(Ok(())));
+    g.answer(AmdAnswer::Activated { run: second, opening: None });
+    g.advance_to(100);
+    g.commit(1, "hello");
+    assert!(g.reply_to("hello").is_none(), "the gated run holds its turn");
 }

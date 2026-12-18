@@ -225,6 +225,9 @@ pub enum AmdCommand {
     /// AMD's built-in `send_dtmf_events`, which the host runs: a reply whose decision allows DTMF
     /// offers it, unless the agent has a tool by that name. `amd_stt` says the run has its own STT,
     /// which a realtime model without session STT needs (spec §5.1).
+    ///
+    /// `gate_replies` false attaches an observer instead of the gate (spec §17): the session
+    /// holds nothing, reports the same observations, and keeps every rule it has without AMD.
     Attach {
         run: AmdRunId,
         dtmf_tool: lk_agents_abi::ToolSpec,
