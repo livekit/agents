@@ -213,12 +213,12 @@ class LangGraphStream(llm.LLMStream, Generic[ContextT]):
         snapshot = await self._graph.aget_state(self._config or {})
         sent_ids = {msg.id for msg in self._chat_ctx.messages()}
         return [
-            m.content
+            text
             for m in snapshot.values.get("messages", [])
             if isinstance(m, AIMessage)
-            and isinstance(m.content, str)
-            and m.content
             and m.id not in sent_ids
+            # a model with tools bound (e.g. ChatAnthropic) stores its reply as content blocks
+            and (text := m.text)
         ]
 
 
