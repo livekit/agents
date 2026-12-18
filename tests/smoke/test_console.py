@@ -3,14 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 
 import pytest
 
-from livekit.agents import Agent, VoiceSession
+from livekit.agents import (
+    Agent,
+    AgentServer,
+    DelegationOptions,
+    InputRequired,
+    VoiceSession,
+    _console_endpoint,
+)
+from livekit.agents.a2a import A2ASessionContext, Message
 from livekit.agents.voice import SpeechHandle
 from livekit.agents.voice.room_io import RoomOptions
-from livekit.protocol.agent_pb.agent_session import ASSISTANT, SessionRequest
-from tests.fakes import FakeLLM, FakeTTS
+from livekit.protocol.agent_pb.agent_session import (
+    AS_LISTENING,
+    AS_THINKING,
+    ASSISTANT,
+    SessionRequest,
+)
+from tests.e2e.resources import serving
+from tests.fakes import FakeLLM, FakeTTS, tool_call
 
 from .conftest import ConsolePeer
 
@@ -106,3 +121,125 @@ async def test_agent_initiated_messages_reach_a_text_only_console_once(
 
     assert said(session) == ["Welcome to the desk.", "Are you still there?"]
     assert console.assistant_texts() == ["Welcome to the desk.", "Are you still there?"]
+
+
+@pytest.fixture
+async def text_endpoint(
+    console: ConsolePeer, no_livekit_credentials: None
+) -> AsyncIterator[list[str]]:
+    """Keep one loopback session open and record the task that receives each input."""
+    server = AgentServer(agent_name="desk")
+    tasks: list[str] = []
+    agent = Agent(
+        instructions="Check inventory, then ask for an email.",
+        llm=FakeLLM(
+            [
+                tool_call("lookup", query="x" * 3000),
+                tool_call("email"),
+                "Confirmed",
+            ]
+        ),
+    )
+
+    @agent.tool
+    async def lookup(query: str) -> str:
+        """Check inventory."""
+        return "available"
+
+    @agent.tool
+    async def email() -> InputRequired:
+        """Ask for the confirmation email."""
+        return InputRequired("Which email?", verbatim=True)
+
+    @server.a2a_session(endpoint="chat", description="Inventory")
+    async def chat(ctx: A2ASessionContext) -> object:
+        tasks.append(ctx.task_id)
+        if ctx.message.text_content == "ping":
+            return "pong"
+        routing = FakeLLM([tool_call("route_input_response", candidates=[0], unclear=False)])
+        return await agent.run(ctx.message, delegation=DelegationOptions(routing_model=routing))
+
+    async with serving(server):
+        session = asyncio.create_task(_console_endpoint.run_endpoint(chat, console.addr, "desk"))
+        try:
+            yield tasks
+        finally:
+            await console.aclose()
+            await session
+
+
+async def test_console_resumes_the_question_and_reports_prior_tools_once(
+    console: ConsolePeer, text_endpoint: list[str]
+) -> None:
+    for text, expected in [
+        ("check", "Which email?"),
+        ("alice@example.com", "Confirmed"),
+        ("ping", "pong"),
+    ]:
+        reply = await console.request(
+            SessionRequest(request_id=text, run_input=SessionRequest.RunInput(text=text))
+        )
+        assert not reply.error
+        assert reply.run_input.items[-1].message.content[0].text == expected
+        calls = [i.function_call.name for i in reply.run_input.items if i.HasField("function_call")]
+        assert calls == (["lookup", "email"] if text == "check" else [])
+
+    first, answer, fresh = text_endpoint
+    assert first == answer != fresh
+    assert sum(m.event.HasField("function_tools_executed") for m in console.messages) == 2
+
+
+async def test_console_history_omits_whole_tool_pairs_and_keeps_recent_items(
+    console: ConsolePeer, text_endpoint: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reply = await console.request(
+        SessionRequest(request_id="check", run_input=SessionRequest.RunInput(text="check"))
+    )
+    items = reply.run_input.items
+    assert items[1].function_call.name == "lookup"
+    assert items[2].function_call_output.output == "available"
+    # The lookup arguments no longer fit. Its small output would fit alone.
+    with monkeypatch.context() as patch:
+        patch.setattr(_console_endpoint, "_MAX_FRAME", 2048)
+        recent = await console.request(
+            SessionRequest(request_id="short", get_chat_history=SessionRequest.GetChatHistory())
+        )
+        assert "omitted" in recent.error
+        assert list(recent.get_chat_history.items) == items[3:]
+
+    full = await console.request(
+        SessionRequest(request_id="full", get_chat_history=SessionRequest.GetChatHistory())
+    )
+    assert not full.error
+    assert list(full.get_chat_history.items) == list(items)
+
+
+@pytest.mark.parametrize("failure", [KeyError("missing"), TimeoutError()])
+async def test_console_adapter_failure_answers_the_request_and_accepts_the_next_turn(
+    console: ConsolePeer,
+    text_endpoint: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+) -> None:
+    async def fail(self: _console_endpoint._EndpointSession, message: Message) -> str:
+        raise failure
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_console_endpoint._EndpointSession, "_send", fail)
+        reply = await console.request(
+            SessionRequest(request_id="failed", run_input=SessionRequest.RunInput(text="first"))
+        )
+        assert reply.HasField("run_input")
+        assert reply.error == (str(failure) or type(failure).__name__)
+        states = [
+            m.event.agent_state_changed.new_state
+            for m in console.messages
+            if m.event.HasField("agent_state_changed")
+        ]
+        assert states[-2:] == [AS_THINKING, AS_LISTENING]
+
+    retry = await console.request(
+        SessionRequest(request_id="retry", run_input=SessionRequest.RunInput(text="ping"))
+    )
+    assert not retry.error
+    assert console.assistant_texts() == ["pong"]

@@ -12,7 +12,6 @@ from livekit.protocol.agent_pb import agent_session as ipc
 
 from . import _core
 from ._generated.a2a_client import Message, TextPart
-from ._generated.api_errors import APIError
 from .a2a import A2AEndpoint
 from .llm import ChatItem, FunctionCall, FunctionCallOutput
 from .storage.session import _TurnHost
@@ -125,6 +124,33 @@ class _EndpointSession:
         self.history.items.append(item)
         return item.message.id
 
+    def _history_response(self, frame: ipc.AgentSessionMessage) -> None:
+        history = frame.response.get_chat_history
+        items = self.history.items
+        if self.history.ByteSize() <= _MAX_FRAME:
+            history.SetInParent()
+            history.items.extend(items)
+            if frame.ByteSize() <= _MAX_FRAME:
+                return
+            history.Clear()
+
+        # Report a partial result on the response, without adding synthetic chat items.
+        frame.response.error = "Earlier history omitted to fit the 1 MiB limit."
+        history.SetInParent()
+        # At 1 MiB the two enclosing protobuf lengths can each grow by two bytes.
+        remaining = _MAX_FRAME - frame.ByteSize() - 4
+        start = len(items)
+        while start:
+            item = items[start - 1]
+            remaining -= ipc.ChatContext(items=[item]).ByteSize()
+            if remaining < 0:
+                break
+            start -= 1
+        # _tools always appends a call immediately followed by its output.
+        if start < len(items) and items[start].HasField("function_call_output"):
+            start += 1
+        history.items.extend(items[start:])
+
     async def handle(self, writer: asyncio.StreamWriter, req: ipc.SessionRequest) -> None:
         frame = ipc.AgentSessionMessage()
         response = frame.response
@@ -137,17 +163,20 @@ class _EndpointSession:
             case "get_agent_info":
                 response.get_agent_info.id = self.name
             case "get_chat_history":
-                response.get_chat_history.SetInParent()
-                response.get_chat_history.items.extend(self.history.items)
+                self._history_response(frame)
             case "run_input":
                 start = len(self.history.items)
                 text = req.run_input.text
                 await _state(writer, ipc.AS_LISTENING, ipc.AS_THINKING)
                 try:
                     await self._turn(writer, text)
-                except (APIError, ValueError, RuntimeError) as exc:
-                    response.error = str(exc)
-                await _state(writer, ipc.AS_THINKING, ipc.AS_LISTENING)
+                except Exception as exc:
+                    # This task owns the reply. An uncaught exception leaves lk waiting
+                    # for the request ID forever. Cancellation still propagates.
+                    response.error = str(exc) or type(exc).__name__
+                finally:
+                    if not writer.is_closing():
+                        await _state(writer, ipc.AS_THINKING, ipc.AS_LISTENING)
                 response.run_input.SetInParent()
                 turn = self.history.items[start:]
                 response.run_input.items.extend(turn)
