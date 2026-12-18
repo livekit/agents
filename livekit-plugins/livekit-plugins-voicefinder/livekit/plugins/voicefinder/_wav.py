@@ -29,12 +29,20 @@ _RIFF_HEADER = 12
 _CHUNK_HEADER = 8
 _WAVE_FORMAT_PCM = 1
 _WAVE_FORMAT_EXTENSIBLE = 0xFFFE
+# WAVE_FORMAT_EXTENSIBLE carries the real codec in its SubFormat GUID; this one is integer PCM
+# (KSDATAFORMAT_SUBTYPE_PCM, 00000001-0000-0010-8000-00aa00389b71).
+_KSDATAFORMAT_SUBTYPE_PCM = bytes.fromhex("0100000000001000800000aa00389b71")
+_EXTENSIBLE_FMT_SIZE = 40
 # A `data` size of 0 or 0xFFFFFFFF means "unknown": read until the end of the body.
 _UNKNOWN_SIZES = (0, 0xFFFFFFFF)
 
 
 class WavFormatError(ValueError):
     """The response is not a 16-bit PCM WAV file."""
+
+
+class WavTruncatedError(ValueError):
+    """The body ended before the end of the audio it announced."""
 
 
 @dataclass(frozen=True)
@@ -50,6 +58,7 @@ class WavParser:
         self._buf = bytearray()
         self._header_done = False
         self._data_left: int | None = None  # bytes of `data` still to return
+        self._data_size_known = False
         self._skip_left = 0  # bytes of a non-audio chunk still to drop
         self._done = False
         self.format: WavFormat | None = None
@@ -102,7 +111,15 @@ class WavParser:
                 if len(self._buf) < _CHUNK_HEADER + padded:
                     break
                 tag, channels, rate, _, _, bits = struct.unpack("<HHIIHH", self._buf[8:24])
-                if tag not in (_WAVE_FORMAT_PCM, _WAVE_FORMAT_EXTENSIBLE) or bits != 16:
+                if tag == _WAVE_FORMAT_EXTENSIBLE:
+                    (ext_size,) = struct.unpack("<H", self._buf[24:26]) if size >= 18 else (0,)
+                    if size < _EXTENSIBLE_FMT_SIZE or ext_size < 22:
+                        raise WavFormatError("WAV extensible fmt chunk is incomplete")
+                    if bytes(self._buf[32:48]) != _KSDATAFORMAT_SUBTYPE_PCM:
+                        raise WavFormatError("WAV audio is not PCM")
+                elif tag != _WAVE_FORMAT_PCM:
+                    raise WavFormatError("WAV audio is not PCM")
+                if bits != 16:
                     raise WavFormatError("WAV audio is not 16-bit PCM")
                 self.format = WavFormat(sample_rate=rate, num_channels=channels)
                 del self._buf[: _CHUNK_HEADER + padded]
@@ -112,10 +129,27 @@ class WavParser:
                 if self.format is None:
                     raise WavFormatError("WAV data chunk comes before the fmt chunk")
                 del self._buf[:_CHUNK_HEADER]
-                self._data_left = size if size not in _UNKNOWN_SIZES else 1 << 62
+                self._data_size_known = size not in _UNKNOWN_SIZES
+                self._data_left = size if self._data_size_known else 1 << 62
                 continue
 
             del self._buf[:_CHUNK_HEADER]
             self._skip_left = padded
 
         return bytes(out)
+
+    def finish(self) -> None:
+        """Check, once the body has ended, that all the announced audio arrived.
+
+        Raises:
+            WavTruncatedError: the body ended before the `data` chunk, or inside a `data` chunk
+                of known size.
+        """
+        if self._done:
+            return
+        if self._data_left is None:
+            raise WavTruncatedError("WAV body ended before its audio")
+        if self._data_size_known and self._data_left > 0:
+            raise WavTruncatedError(
+                f"WAV body ended {self._data_left} bytes before the end of its audio"
+            )

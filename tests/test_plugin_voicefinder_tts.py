@@ -9,7 +9,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 
-from livekit.agents import APIConnectOptions, APIError, APIStatusError
+from livekit.agents import APIConnectionError, APIConnectOptions, APIError, APIStatusError
 from livekit.plugins import voicefinder
 from livekit.plugins.voicefinder._wav import WavFormatError, WavParser
 
@@ -28,18 +28,45 @@ def _chunk(chunk_id: bytes, payload: bytes) -> bytes:
     )
 
 
+PCM_GUID = bytes.fromhex("0100000000001000800000aa00389b71")
+FLOAT_GUID = bytes.fromhex("0300000000001000800000aa00389b71")
+
+
 def make_wav(
-    pcm: bytes, *, sample_rate: int = 24000, channels: int = 1, bits: int = 16, extra: bool = True
+    pcm: bytes,
+    *,
+    sample_rate: int = 24000,
+    channels: int = 1,
+    bits: int = 16,
+    extra: bool = True,
+    subformat: bytes | None = None,
+    data_size: int | None = None,
 ) -> bytes:
-    """A WAV file shaped like the API's: an odd-sized chunk before `data` and a C2PA manifest after."""
+    """A WAV file shaped like the API's: an odd-sized chunk before `data` and a C2PA manifest after.
+
+    `subformat` writes a WAVE_FORMAT_EXTENSIBLE header with that SubFormat GUID; `data_size`
+    overrides the size the `data` chunk announces."""
     block = channels * bits // 8
-    fmt = struct.pack("<HHIIHH", 1, channels, sample_rate, sample_rate * block, block, bits)
+    tag = 1 if subformat is None else 0xFFFE
+    fmt = struct.pack("<HHIIHH", tag, channels, sample_rate, sample_rate * block, block, bits)
+    if subformat is not None:
+        fmt += struct.pack("<HHI", 22, bits, 0x4) + subformat
     body = b"WAVE" + _chunk(b"fmt ", fmt)
     if extra:
         body += _chunk(b"LIST", b"INFOodd")
-    body += _chunk(b"data", pcm)
+    if data_size is None:
+        body += _chunk(b"data", pcm)
+    else:
+        body += b"data" + struct.pack("<I", data_size) + pcm
     if extra:
         body += _chunk(b"C2PA", b"\xff" * 1001)
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def _short_extensible_wav(pcm: bytes) -> bytes:
+    """WAVE_FORMAT_EXTENSIBLE whose fmt chunk stops before the SubFormat GUID."""
+    fmt = struct.pack("<HHIIHHH", 0xFFFE, 1, 24000, 48000, 2, 16, 0)
+    body = b"WAVE" + _chunk(b"fmt ", fmt) + _chunk(b"data", pcm)
     return b"RIFF" + struct.pack("<I", len(body)) + body
 
 
@@ -171,6 +198,8 @@ async def test_errors_map_to_status(status: int, code: str, retryable: bool) -> 
         make_wav(PCM, sample_rate=44100),
         make_wav(PCM, channels=2),
         make_wav(PCM, bits=8),
+        make_wav(PCM, subformat=FLOAT_GUID),  # same rate, channels and 16 bits, but not PCM
+        _short_extensible_wav(PCM),
     ],
 )
 async def test_unexpected_audio_is_not_played(body: bytes) -> None:
@@ -179,6 +208,36 @@ async def test_unexpected_audio_is_not_played(body: bytes) -> None:
         with pytest.raises(APIError) as exc:
             await _synthesize(tts, "Hello there.")
     assert not exc.value.retryable
+
+
+async def test_extensible_pcm_is_played() -> None:
+    fake = FakeVoicefinder(body=make_wav(PCM, subformat=PCM_GUID))
+    async with serve(fake) as tts:
+        pcm, rates = await _synthesize(tts, "Hello there.")
+    assert pcm[: len(PCM)] == PCM
+    assert rates == {24000}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        make_wav(PCM, extra=False)[:-100],  # cut inside `data`
+        make_wav(PCM, extra=False)[:30],  # cut before `data`
+    ],
+)
+async def test_truncated_body_is_an_error(body: bytes) -> None:
+    fake = FakeVoicefinder(body=body)
+    async with serve(fake) as tts:
+        with pytest.raises(APIConnectionError) as exc:
+            await _synthesize(tts, "Hello there.")
+    assert exc.value.retryable
+
+
+async def test_data_of_unknown_size_reads_to_the_end() -> None:
+    fake = FakeVoicefinder(body=make_wav(PCM, extra=False, data_size=0xFFFFFFFF))
+    async with serve(fake) as tts:
+        pcm, _ = await _synthesize(tts, "Hello there.")
+    assert pcm[: len(PCM)] == PCM
 
 
 async def test_blank_text_sends_no_request() -> None:

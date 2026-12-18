@@ -33,7 +33,7 @@ from livekit.agents import (
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 
-from ._wav import WavFormatError, WavParser
+from ._wav import WavFormatError, WavParser, WavTruncatedError
 from .models import TTSModels, TTSSampleRates
 
 BASE_URL = "https://api.voicefinder.io/v1"
@@ -268,9 +268,14 @@ class ChunkedStream(tts.ChunkedStream):
                         )
                     if pcm:
                         output_emitter.push(pcm)
+                parser.finish()
                 output_emitter.flush()
         except asyncio.TimeoutError:
             raise APITimeoutError() from None
+        except WavTruncatedError as e:
+            # the connection dropped mid-body: a transport failure, retried like one (the
+            # framework discards the partial audio and restarts under a new request id)
+            raise APIConnectionError(str(e)) from None
         except WavFormatError as e:
             raise APIError(str(e), retryable=False) from None
         except APIError:
