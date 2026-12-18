@@ -241,6 +241,34 @@ async def test_u3_pro_deprecated_rewrites_to_stt_3_7_realtime_agent():
     assert "assemblyai-stt-3-7-realtime-agent" in mock_logger.warning.call_args.args[0]
 
 
+@pytest.mark.parametrize(
+    "model",
+    ["universal-streaming-english", "universal-streaming-multilingual", "universal-3-5-pro"],
+)
+async def test_retiring_models_warn_but_keep_working(model):
+    from livekit.plugins.assemblyai import STT
+
+    with patch("livekit.plugins.assemblyai.stt.logger") as mock_logger:
+        stt = STT(api_key="test-key", model=model)
+
+    assert stt._opts.speech_model == model
+    mock_logger.warning.assert_called_once()
+    extra = mock_logger.warning.call_args.kwargs["extra"]
+    assert extra["speech_model"] == model
+    assert extra["retirement_date"] == "2027-02-01"
+    assert extra["replacement_model"] == "assemblyai-stt-3-7-realtime-agent"
+
+
+async def test_default_model_does_not_warn():
+    from livekit.plugins.assemblyai import STT
+
+    with patch("livekit.plugins.assemblyai.stt.logger") as mock_logger:
+        stt = STT(api_key="test-key")
+
+    assert stt._opts.speech_model == "assemblyai-stt-3-7-realtime-agent"
+    mock_logger.warning.assert_not_called()
+
+
 async def test_continuous_partials_update():
     """Test continuous_partials can be updated dynamically via update_options."""
     from livekit.plugins.assemblyai import STT
@@ -1646,7 +1674,7 @@ async def test_carryover_default_does_not_warn(caplog):
     from livekit.plugins.assemblyai import STT
 
     with caplog.at_level(logging.WARNING):
-        stt = STT(api_key="test-key", model="universal-3-5-pro")
+        stt = STT(api_key="test-key", model="universal-3-6-pro")
 
     assert stt.capabilities.chat_context is True
     assert "deprecated" not in caplog.text
