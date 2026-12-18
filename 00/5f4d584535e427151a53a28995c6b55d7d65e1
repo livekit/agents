@@ -1,0 +1,39 @@
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_lifecycle_tests.rs
+  s_7353bbfa50382f::t_56d25097f4b7e2 106,116
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_ungated_realtime_tests.rs
+  s_bcc348a70aa2a3::t_cfeab83fb57626 1-320
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_ungated_tests.rs
+  s_bcc348a70aa2a3::t_923ac78f593d1b 1-350
+rust/crates/lk-agents-voice/src/amd/machine/ungated_tests.rs
+  s_bcc348a70aa2a3::t_cbf39b0337747b 1-283
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_realtime_tests.rs
+  s_bcc348a70aa2a3::t_13d959a6f7c1f3 1011-1014
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_rule_tests.rs
+  s_bcc348a70aa2a3::t_0e7cfbd630c5fd 892-895
+rust/crates/lk-agents-voice/src/amd/machine/mod.rs
+  s_bcc348a70aa2a3::t_6866a92c71d302 1129-1132
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "005f4d584535e427151a53a28995c6b55d7d65e1",
+  "prompts": {},
+  "sessions": {
+    "s_7353bbfa50382f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "df77dc25-89ce-4388-b4c8-e1419136a801",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    },
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
