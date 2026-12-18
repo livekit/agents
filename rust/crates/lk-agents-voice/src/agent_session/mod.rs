@@ -57,6 +57,9 @@ pub(crate) struct VoiceSessionState {
     pub(crate) aec: AecWarmup,
     /// Guard 1. Cleared when the adaptive detector takes interruption over.
     pub(crate) by_audio_activity: bool,
+    /// The caller was told that a self-replying realtime server ignores
+    /// `allow_interruptions=False`: once per session.
+    pub(crate) ignored_allow_interruptions_told: bool,
     pub(crate) errors: ErrorCounts,
     pub(crate) ids: IdMint,
     /// `_opts`, the layers and the leg facts they resolve against.
@@ -166,6 +169,7 @@ impl VoiceSessionState {
             states: AgentUserState::new(cfg.timers.user_away()),
             aec: AecWarmup::new(cfg.timers.aec_warmup()),
             by_audio_activity: cfg.turn.interruption.by_audio_activity(),
+            ignored_allow_interruptions_told: false,
             errors: ErrorCounts { max: max_unrecoverable_errors, ..Default::default() },
             ids: IdMint { session: session_id, id_seed, next: next_id, user_segment: None },
             config,

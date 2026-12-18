@@ -194,3 +194,31 @@ fn a_reply_the_old_session_never_answered_is_asked_again_after_a_swap() {
     let handle = driver.activity.speech_scheduler.speech(speech).expect("the speech is kept");
     assert!(!handle.interrupted(), "the caller's speech is the one the new session answers");
 }
+
+/// A model whose server replies on its own cannot keep `allow_interruptions=False`: the caller is
+/// told once per session, not at each reply the server starts.
+#[test]
+fn the_ignored_allow_interruptions_warning_is_sent_once() {
+    use crate::agent_session::effects::VoiceEffect;
+    let mut driver = realtime_driver();
+    let rt = driver.activity.realtime_activity_mut().expect("a realtime activity");
+    rt.session.capabilities.turn_detection = true;
+    rt.session.capabilities.auto_turn_reply_generation = true;
+    let _ = driver
+        .activity
+        .audio_recognition
+        .set_turn_detection_mode(Ts::ZERO, TurnDetectionMode::RealtimeLlm);
+    driver.session.config.edit(|o, _| o.turn.interruption.enabled = Some(false));
+    let mut warnings = 0;
+    for response in ["resp-1", "resp-2"] {
+        let created = rt::GenerationCreated { response_id: response.into(), req_id: None };
+        driver.on_realtime(Ts::ZERO, RealtimeWake::Event(Event::GenerationCreated(created)));
+        warnings += (driver.settle_step().iter())
+            .filter(|effect| {
+                matches!(effect, VoiceEffect::Emit(SessionEvent::Diagnostic(d))
+                    if d.message.starts_with("allow_interruptions=False is ignored"))
+            })
+            .count();
+    }
+    assert_eq!(warnings, 1);
+}

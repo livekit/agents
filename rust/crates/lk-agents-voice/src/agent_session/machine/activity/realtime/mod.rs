@@ -650,7 +650,7 @@ impl VoiceDriver {
     ) -> SpeechId {
         let human = asked.is_none();
         // `allow_interruptions=false` holds only when the client owns replies; a self-replying
-        // server interrupts on onset, so the caller is told once.
+        // server interrupts on onset, so the caller is told once per session.
         let server_replies = self.activity.realtime().is_some_and(|s| {
             let caps = s.capabilities;
             caps.turn_detection && caps.auto_turn_reply_generation
@@ -660,11 +660,11 @@ impl VoiceDriver {
         let mut allow = allow_interruptions.unwrap_or(enabled);
         if !allow && server_replies {
             allow = true;
-            self.diagnose(
-                DiagnosticEvent::warning(
+            if !std::mem::replace(&mut self.session.ignored_allow_interruptions_told, true) {
+                self.diagnose(DiagnosticEvent::warning(
                     "allow_interruptions=False is ignored on a realtime model whose server replies on its own",
-                ),
-            );
+                ));
+            }
         }
         let source = ReplySource::Realtime;
         let spec = SpeechSpec {
