@@ -576,7 +576,7 @@ async def test_full_duplex_setup_names_every_voice_and_tags_become_speaker_ids()
     assert ws.sent[0] == {
         "type": "setup",
         "model_name": "full-duplex-tts",
-        "output_format": "pcm",
+        "output_format": "pcm_48000",
         "voice_id": "voice-a",
         "additional_voice_ids": ["voice-b"],
         "json_config": json.dumps({"turn_gap": 4, "separate_output_streams": False}),

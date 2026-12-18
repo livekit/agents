@@ -51,8 +51,8 @@ from .tts import _api_error, _close_error, _timed_text
 
 DEFAULT_MODEL = "full-duplex-tts"
 SAMPLE_RATE = 48000
-# s16le mono; the full-duplex model speaks at 48 kHz
-OUTPUT_FORMAT = "pcm"
+# Pin the server output to the emitter's sample rate, including custom endpoints.
+OUTPUT_FORMAT = f"pcm_{SAMPLE_RATE}"
 # applied first; the caller's `extra_json_config` overrides it field by field
 DEFAULT_JSON_CONFIG = FullDuplexTTSJsonConfig()
 
