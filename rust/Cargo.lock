@@ -1929,6 +1929,7 @@ dependencies = [
  "percent-encoding",
  "prost",
  "rand 0.9.5",
+ "reqwest 0.13.4",
  "rusqlite",
  "serde",
  "serde_json",

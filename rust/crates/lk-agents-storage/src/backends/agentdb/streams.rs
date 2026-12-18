@@ -1,0 +1,258 @@
+//! A task's durable stream on agentstore: the A2A events a task published, in order, each at an
+//! offset a reader resumes after. The stream's id is the task's (`AST_...`).
+
+use std::time::Duration;
+
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
+use serde_json::Value;
+
+use crate::backends::agentdb::TokenMinter;
+use crate::{StorageError, Unapplied};
+
+const NEXT_OFFSET: &str = "stream-next-offset";
+const CLOSED: &str = "stream-closed";
+const THREAD: &str = "stream-thread";
+const PRODUCER_ID: &str = "producer-id";
+const PRODUCER_EPOCH: &str = "producer-epoch";
+const PRODUCER_SEQ: &str = "producer-seq";
+
+/// The offset before a stream's first record.
+pub const START: &str = "-1";
+
+/// How long one append or create waits for its answer.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one read waits: past agentstore's long-poll, which answers empty at its end.
+const READ_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// The project's task streams: `<base>/<task id>`.
+#[derive(Clone)]
+pub struct TaskStreams {
+    base: String,
+    minter: TokenMinter,
+    http: Client,
+}
+
+impl std::fmt::Debug for TaskStreams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskStreams").field("base", &self.base).finish_non_exhaustive()
+    }
+}
+
+/// Records read from a stream, each with the offset a reader resumes after it.
+#[derive(Debug, Default)]
+pub struct StreamBatch {
+    pub records: Vec<(String, Value)>,
+    /// The offset after the last record read, where the next read starts.
+    pub next: String,
+    /// The stream is closed and this read reached its end: no record follows.
+    pub closed: bool,
+}
+
+impl TaskStreams {
+    /// `base` is the streams collection, such as `https://host/v0/agentstore/streams`.
+    pub fn new(base: impl Into<String>, minter: TokenMinter, http: Client) -> Self {
+        Self { base: base.into().trim_end_matches('/').to_owned(), minter, http }
+    }
+
+    /// One publisher's writer of `task_id`'s stream, which belongs to `thread_id`.
+    pub fn writer(&self, task_id: &str, thread_id: &str, producer: String) -> StreamWriter {
+        StreamWriter {
+            streams: self.clone(),
+            task_id: task_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+            producer,
+            seq: 0,
+            created: false,
+        }
+    }
+
+    /// The records of `task_id`'s stream after `offset`. With `live`, a read at the end waits for
+    /// the next record, answering empty when agentstore's long-poll ends first.
+    pub async fn read(
+        &self,
+        task_id: &str,
+        offset: &str,
+        live: bool,
+    ) -> Result<StreamBatch, StorageError> {
+        let token = self.token(task_id, "", false)?;
+        let mut query = vec![("offset", offset)];
+        if live {
+            query.push(("live", "long-poll"));
+        }
+        let request =
+            self.request(Method::GET, task_id, &token).query(&query).timeout(READ_TIMEOUT);
+        let response = send(request).await?;
+        let status = response.status();
+        let next = header(&response, NEXT_OFFSET).unwrap_or_else(|| offset.to_owned());
+        let closed = header(&response, CLOSED).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        if status == StatusCode::NO_CONTENT {
+            return Ok(StreamBatch { records: Vec::new(), next, closed });
+        }
+        let body = answered(response, task_id).await?;
+        let values: Vec<Value> = serde_json::from_slice(&body).map_err(|e| {
+            StorageError::Unavailable(Unapplied::local(format!("stream {task_id} read: {e}")))
+        })?;
+        let records = cursors(&next, values.len())
+            .ok_or_else(|| {
+                StorageError::Unavailable(Unapplied::local(format!(
+                    "stream {task_id} answered offset {next:?}, not a record count"
+                )))
+            })?
+            .into_iter()
+            .zip(values)
+            .collect();
+        Ok(StreamBatch { records, next, closed })
+    }
+
+    fn token(&self, task_id: &str, thread_id: &str, write: bool) -> Result<String, StorageError> {
+        lk_agents_net::token::stream_token(
+            self.minter.api_key(),
+            self.minter.api_secret(),
+            task_id,
+            thread_id,
+            write,
+        )
+        .map_err(|e| StorageError::Invalid(format!("token: {e}")))
+    }
+
+    fn request(&self, method: Method, task_id: &str, token: &str) -> RequestBuilder {
+        self.http.request(method, format!("{}/{task_id}", self.base)).bearer_auth(token)
+    }
+}
+
+/// One publisher's appends to a task's stream, deduplicated by agentstore as one idempotent
+/// producer: an append sent again after a lost answer is not applied twice.
+#[derive(Debug)]
+pub struct StreamWriter {
+    streams: TaskStreams,
+    task_id: String,
+    thread_id: String,
+    producer: String,
+    seq: u64,
+    created: bool,
+}
+
+impl StreamWriter {
+    /// The task, and stream, it writes.
+    pub fn task_id(&self) -> &str {
+        &self.task_id
+    }
+
+    /// Appends `records`, each one JSON value, and with `close` closes the stream after them. The
+    /// offset after each record, in order.
+    pub async fn append(
+        &mut self,
+        records: &[Value],
+        close: bool,
+    ) -> Result<Vec<String>, StorageError> {
+        if records.is_empty() && !close {
+            return Ok(Vec::new());
+        }
+        let token = self.streams.token(&self.task_id, &self.thread_id, true)?;
+        if !self.created {
+            self.create(&token).await?;
+        }
+        let body = if records.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(records)
+                .map_err(|e| StorageError::NotSerializable("stream record".into(), e.to_string()))?
+        };
+        let mut request = self
+            .streams
+            .request(Method::POST, &self.task_id, &token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(PRODUCER_ID, &self.producer)
+            .header(PRODUCER_EPOCH, "0")
+            .header(PRODUCER_SEQ, self.seq.to_string())
+            .timeout(WRITE_TIMEOUT)
+            .body(body);
+        if close {
+            request = request.header(CLOSED, "true");
+        }
+        let response = send(request).await?;
+        let next = header(&response, NEXT_OFFSET);
+        answered(response, &self.task_id).await?;
+        self.seq += 1;
+        let next = next.unwrap_or_default();
+        cursors(&next, records.len()).ok_or_else(|| {
+            StorageError::Unavailable(Unapplied::local(format!(
+                "stream {} answered offset {next:?}, not a record count",
+                self.task_id
+            )))
+        })
+    }
+
+    /// Creates the stream, or finds it: a continued task appends to the stream it already has.
+    async fn create(&mut self, token: &str) -> Result<(), StorageError> {
+        let request = self
+            .streams
+            .request(Method::PUT, &self.task_id, token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(THREAD, &self.thread_id)
+            .timeout(WRITE_TIMEOUT);
+        let response = send(request).await?;
+        answered(response, &self.task_id).await?;
+        self.created = true;
+        Ok(())
+    }
+}
+
+/// The offset after each of the `count` records that end at `next`. agentstore's offsets are
+/// fixed-width decimal record counts, so record `i` of the batch ends at `next - count + i + 1`.
+fn cursors(next: &str, count: usize) -> Option<Vec<String>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let width = next.len();
+    let end: u64 = next.parse().ok()?;
+    let start = end.checked_sub(count as u64)?;
+    Some((1..=count as u64).map(|i| format!("{:0width$}", start + i)).collect())
+}
+
+async fn send(request: RequestBuilder) -> Result<Response, StorageError> {
+    request.send().await.map_err(|e| {
+        StorageError::Unavailable(Unapplied::local(format!(
+            "stream request: {}",
+            lk_agents_net::http::error_chain(&e)
+        )))
+    })
+}
+
+/// The body of a successful answer, else the error its status means.
+async fn answered(response: Response, task_id: &str) -> Result<Vec<u8>, StorageError> {
+    let status = response.status();
+    let body = response.bytes().await.map_err(|e| {
+        StorageError::Unavailable(Unapplied::local(format!("stream {task_id} answer: {e}")))
+    })?;
+    if status.is_success() {
+        return Ok(body.to_vec());
+    }
+    let why = format!("stream {task_id}: {status} {}", String::from_utf8_lossy(&body));
+    Err(match status {
+        StatusCode::NOT_FOUND => StorageError::NotFound(why),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => StorageError::Unauthorized(why),
+        StatusCode::BAD_REQUEST | StatusCode::CONFLICT => StorageError::Invalid(why),
+        _ => StorageError::Unavailable(Unapplied::local(why)),
+    })
+}
+
+fn header(response: &Response, name: &str) -> Option<String> {
+    response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cursors;
+
+    #[test]
+    fn each_record_ends_one_past_the_last() {
+        assert_eq!(
+            cursors("0000000000000005", 2),
+            Some(vec!["0000000000000004".to_owned(), "0000000000000005".to_owned()])
+        );
+        assert_eq!(cursors("0000000000000001", 2), None);
+        assert_eq!(cursors("x", 1), None);
+        assert_eq!(cursors("x", 0), Some(Vec::new()));
+    }
+}

@@ -20,6 +20,7 @@ use lk_agents_core::a2a::wire;
 use lk_agents_net::clock::unix_now_ms;
 use lk_agents_net::env::{ProcessEnv, ProcessError};
 use lk_agents_net::task::TaskSet;
+use lk_agents_storage::backends::agentdb::streams as task_streams;
 use lk_agents_storage::storage::Namespace;
 use lk_agents_storage::thread::db::TaskQuery;
 use lk_agents_storage::thread::schema::TaskRow;
@@ -168,7 +169,7 @@ impl Door {
         body: Vec<u8>,
         principal: AuthPrincipal,
         version: Option<String>,
-        _offset: Option<String>,
+        last_event_id: Option<String>,
         body_size: Option<usize>,
         host_context: Option<lk_agents_abi::HostRef>,
         parent: Option<telemetry::Cx>,
@@ -201,7 +202,7 @@ impl Door {
             let _admission = admission;
             let id = request.id.clone();
             if let Err(error) =
-                inner.execute(request, principal, sender.clone(), host_context, parent).await
+                inner.execute(request, principal, last_event_id, sender.clone(), host_context, parent).await
                 && !sender.try_send(match error {
                     DoorError::Storage(error) => Ok(rpc::storage_failure(id, &error)),
                     auth => Err(auth),
@@ -260,6 +261,7 @@ impl Inner {
         &self,
         request: Request,
         principal: AuthPrincipal,
+        last_event_id: Option<String>,
         sender: Sender,
         host_context: Option<lk_agents_abi::HostRef>,
         parent: Option<telemetry::Cx>,
@@ -287,7 +289,11 @@ impl Inner {
                 }
                 return Ok(());
             }
-            Call::Subscribe { .. } => rpc::subscription_unsupported(id),
+            Call::Subscribe { task, offset } => {
+                // A reconnecting EventSource names where it stopped in `Last-Event-ID`.
+                let offset = offset.or(last_event_id);
+                return self.subscribe(id, &principal, &task, offset, &sender).await;
+            }
             Call::Get { task, history_length } => {
                 let thread = self.thread(&principal, &task.context_id, AuthOperation::Read).await?;
                 let row = thread.task(&task.id).await;
@@ -321,6 +327,60 @@ impl Inner {
         };
         sender.send(Ok(frame)).await;
         Ok(())
+    }
+
+    /// `SubscribeToTask`: the task's events after `offset` (its first without one), as its stream
+    /// keeps them, each with its cursor; then the events it publishes later, until its terminal
+    /// status closes the stream or the observer leaves. A task that kept no stream, or a door whose
+    /// tasks keep none, answers that subscriptions are unsupported.
+    async fn subscribe(
+        &self,
+        id: JsonRpcId,
+        principal: &AuthPrincipal,
+        task: &TaskRef,
+        offset: Option<String>,
+        sender: &Sender,
+    ) -> Result<(), DoorError> {
+        let Some(streams) = self.namespace.task_streams().await? else {
+            sender.send(Ok(rpc::subscription_unsupported(id))).await;
+            return Ok(());
+        };
+        // The thread's read grant covers its tasks; the task must be the thread's, so a stream
+        // is read only through the thread it belongs to.
+        let thread = self.thread(principal, &task.context_id, AuthOperation::Read).await?;
+        let row = thread.task(&task.id).await;
+        thread.close().await;
+        if row?.is_none() {
+            sender.send(Ok(rpc::got(id, task, None, None))).await;
+            return Ok(());
+        }
+        let mut offset = offset.unwrap_or_else(|| task_streams::START.to_owned());
+        loop {
+            let batch = tokio::select! {
+                () = sender.closed() => return Ok(()),
+                batch = streams.read(&task.id, &offset, true) => batch,
+            };
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(StorageError::NotFound(_)) => {
+                    sender.send(Ok(rpc::subscription_unsupported(id))).await;
+                    return Ok(());
+                }
+                Err(StorageError::Invalid(why)) => {
+                    let error = rpc::rpc_error(a2a::error_code::INVALID_PARAMS, why);
+                    sender.send(Ok(wire::frame(rpc::failure(id, error), None))).await;
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            for (cursor, record) in batch.records {
+                sender.send(Ok(wire::success(id.clone(), record, Some(&cursor)))).await;
+            }
+            if batch.closed {
+                return Ok(());
+            }
+            offset = batch.next;
+        }
     }
 
     /// The row after a client's cancel; a terminal row stays as it is.
@@ -419,11 +479,19 @@ impl Inner {
                 }
             }
         };
+        let streams = match self.namespace.task_streams().await {
+            Ok(streams) => streams,
+            Err(error) => {
+                thread.close().await;
+                return Err(error.into());
+            }
+        };
         let publisher = Arc::new(stream::Publisher::new(
             id.clone(),
             context.clone(),
             continuing,
             streaming.then_some(sender.clone()),
+            streams,
         ));
         let turn = Turn {
             server: self.server.clone(),
