@@ -13,9 +13,11 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoomIoEvent {
-    /// `outbound_sip`: a SIP participant the agent dialed (no dispatch rule admitted them).
+    /// `sip`: a SIP participant. `outbound_sip`: one the agent dialed (no dispatch rule admitted
+    /// them).
     ParticipantLinked {
         participant: ParticipantLinked,
+        sip: bool,
         outbound_sip: bool,
     },
     ParticipantUnlinked(ParticipantUnlinked),

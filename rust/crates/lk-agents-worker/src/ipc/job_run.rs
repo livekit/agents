@@ -120,11 +120,17 @@ struct Inner {
     thread: Mutex<ThreadReport>,
 }
 
+/// The channel the worker hears for a job whose primary session linked a SIP participant.
+const PHONE_CHANNEL: &str = "phone";
+
 /// The thread the job resolved and the one its worker last heard, so the worker hears each
 /// change once.
 #[derive(Default)]
 struct ThreadReport {
     resolved: Option<ResolvedThread>,
+    /// The primary session's linked participant is a SIP one: the worker hears `phone` for the
+    /// channel, which the job's telemetry does not follow.
+    sip_linked: bool,
     sent: Option<ResolvedThread>,
 }
 
@@ -141,6 +147,11 @@ impl JobExecution for JobRun {
     fn session_started(&self, trace: telemetry::Cx) {
         self.inner.thread_resolved(&trace);
         let _ = self.inner.session.set(trace);
+    }
+
+    fn participant_linked(&self, sip: bool) {
+        self.inner.thread.lock().sip_linked = sip;
+        self.inner.report_thread();
     }
 
     fn rpc_trace(&self) -> Option<telemetry::Cx> {
@@ -250,18 +261,20 @@ impl Inner {
         self.report_thread();
     }
 
-    /// Tells the worker the resolved thread unless it heard that one last. A fake job has no
-    /// server job to record it on.
+    /// Tells the worker the resolved thread and its channel unless it heard both last; nothing
+    /// before a thread resolves. A fake job has no server job to record it on.
     fn report_thread(&self) {
         let Some(parent) = self.parent.with(|parent| parent.clone()).filter(|_| !self.fake) else {
             return;
         };
         let mut report = self.thread.lock();
-        let Some(thread) =
-            report.resolved.clone().filter(|thread| report.sent.as_ref() != Some(thread))
-        else {
+        let Some(mut thread) = report.resolved.clone() else { return };
+        if report.sip_linked {
+            thread.channel = Some(PHONE_CHANNEL.into());
+        }
+        if report.sent.as_ref() == Some(&thread) {
             return;
-        };
+        }
         match parent.try_send(ToParent::ResolvedThread(thread.clone())) {
             Ok(()) => report.sent = Some(thread),
             Err(error) => {
