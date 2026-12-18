@@ -125,21 +125,25 @@ class _ScriptParser:
     def flush(self, text: str = "") -> list[Line]:
         """Release everything buffered, plus `text`."""
         self._buf += text
-        lines = self._split_tags()
+        lines = self._split_tags(final=True)
         self._add(lines, self._buf)
         self._buf = ""
         return lines
 
-    def _split_tags(self) -> list[Line]:
+    def _split_tags(self, *, final: bool = False) -> list[Line]:
         lines: list[Line] = []
         while m := _SPEAKER_TAG.search(self._buf):
             speaker_id = m["id"]
             if speaker_id is None:
-                # Closing tags are optional and have no effect on speaker selection,
-                # but they still separate words.
+                # Wait for the next chunk to see whether a word follows the tag.
+                if m.end() == len(self._buf) and not final:
+                    break
                 before, after = self._buf[: m.start()], self._buf[m.end() :]
-                joined = before[-1:].isspace() or after[:1].isspace()
-                self._buf = before + ("" if joined else " ") + after
+                # The first asterisk may be the start of a streamed stress marker.
+                starts_word = after[:1].isalnum() or after.startswith("*")
+                if before and not before[-1].isspace() and starts_word:
+                    before += " "
+                self._buf = before + after
                 continue
             self._add(lines, self._buf[: m.start()])
             self._speaker = int(speaker_id)

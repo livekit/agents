@@ -715,6 +715,27 @@ def test_full_duplex_parser_closing_tag_separates_words():
     assert parser.flush("Hey</speaker> again.") == [(0, "Hey again.")]
 
 
+@pytest.mark.parametrize(
+    ("script", "one_shot_text", "streamed_texts"),
+    [
+        ("Hello</speaker>! Next.", "Hello! Next.", ["Hello!", "Next."]),
+        ("Hi</speaker>there", "Hi there", ["Hi", "there"]),
+        ("Hi</speaker>**there**", "Hi **there**", ["Hi", "**there**"]),
+        ("Hello</speaker>", "Hello", ["Hello"]),
+    ],
+)
+async def test_full_duplex_closing_tag_boundaries(script, one_shot_text, streamed_texts):
+    tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+    await _drain(tts, CONN_OPTS, script)
+    assert _sent_lines(ws) == [(0, one_shot_text)]
+
+    chunkings = ([script[:i], script[i:]] for i in range(1, len(script)))
+    for chunks in [[script], list(script), *chunkings]:
+        tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+        await _drain_stream(tts, CONN_OPTS, *chunks)
+        assert _sent_lines(ws) == [(0, text) for text in streamed_texts]
+
+
 @pytest.mark.parametrize("literal", ["< 5", "<3"])
 def test_full_duplex_parser_streams_literal_angle_brackets(literal):
     parser = full_duplex_tts._ScriptParser(0)
