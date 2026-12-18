@@ -70,7 +70,7 @@ class CollectedResponse(BaseModel):
     usage: CompletionUsage | None = None
     extra: dict[str, Any] = Field(default_factory=dict)
     """Provider-specific extra data accumulated across chunks
-    (e.g., xAI encrypted reasoning, Google thought signatures)."""
+    (e.g., streamed reasoning, xAI encrypted reasoning, Google thought signatures)."""
 
 
 class ChoiceDelta(BaseModel):
@@ -78,7 +78,7 @@ class ChoiceDelta(BaseModel):
     content: str | None = None
     tool_calls: list[FunctionToolCall] = Field(default_factory=list)
     extra: dict[str, Any] | None = None
-    """Provider-specific extra data (e.g., Google thought signatures)."""
+    """Provider-specific extra data (e.g., streamed reasoning, Google thought signatures)."""
 
 
 class ChatChunk(BaseModel):
@@ -576,7 +576,11 @@ class LLMStream(ABC):
                     if chunk.delta.tool_calls:
                         tool_calls.extend(chunk.delta.tool_calls)
                     if chunk.delta.extra:
+                        prev_reasoning = extra.get("reasoning")
+                        new_reasoning = chunk.delta.extra.get("reasoning")
                         extra.update(chunk.delta.extra)
+                        if isinstance(prev_reasoning, str) and isinstance(new_reasoning, str):
+                            extra["reasoning"] = prev_reasoning + new_reasoning
                 if chunk.usage is not None:
                     usage = chunk.usage
 
