@@ -56,8 +56,9 @@ OUTPUT_FORMAT = "pcm"
 # applied first; the caller's `extra_json_config` overrides it field by field
 DEFAULT_JSON_CONFIG = FullDuplexTTSJsonConfig()
 
-# `<speaker id="1">` or `<speaker id=1/>`: the text after it goes to speaker 1
-_SPEAKER_TAG = re.compile(r'<speaker\s+id\s*=\s*"?(\d+)"?\s*/?>')
+_SPEAKER_TAG = re.compile(
+    r"""<speaker\s+id\s*=\s*(?P<quote>["']?)(?P<id>\d+)(?P=quote)\s*/?>|</speaker\s*>"""
+)
 # Allow controls to span deltas, but treat an opener as literal text if its
 # closing delimiter doesn't arrive within this many characters of content.
 _MAX_CONTROL_CONTENT = 128
@@ -131,8 +132,13 @@ class _ScriptParser:
     def _split_tags(self) -> list[Line]:
         lines: list[Line] = []
         while m := _SPEAKER_TAG.search(self._buf):
+            speaker_id = m["id"]
+            if speaker_id is None:
+                # Closing tags are optional and have no effect on speaker selection.
+                self._buf = self._buf[: m.start()] + self._buf[m.end() :]
+                continue
             self._add(lines, self._buf[: m.start()])
-            self._speaker = int(m.group(1))
+            self._speaker = int(speaker_id)
             self._buf = self._buf[m.end() :]
         return lines
 

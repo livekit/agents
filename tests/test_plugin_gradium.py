@@ -647,6 +647,19 @@ async def test_full_duplex_stream_parses_tags_split_across_pushes():
     assert ws.sent[-1] == {"type": "end_of_stream"}
 
 
+async def test_full_duplex_accepts_single_quoted_and_closing_speaker_tags():
+    script = """<speaker id="0">Hi</speaker><speaker id='1'>Hey</speaker> again."""
+    expected = [(0, "Hi"), (1, "Hey"), (1, "again.")]
+    tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+    await _drain(tts, CONN_OPTS, script)
+    assert _sent_lines(ws) == [(0, "Hi"), (1, "Hey again.")]
+
+    for chunks in [list(script), *([script[:i], script[i:]] for i in range(1, len(script)))]:
+        tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+        await _drain_stream(tts, CONN_OPTS, *chunks)
+        assert _sent_lines(ws) == expected
+
+
 @pytest.mark.parametrize("control", ['<break time="1s"/>', "[[oh wow]]", "**very happy**"])
 async def test_full_duplex_stream_keeps_controls_whole(control):
     # Whitespace inside a control must never become a message boundary, including when

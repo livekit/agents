@@ -91,7 +91,8 @@ each other inside one session, so turn-taking and backchannels sound like a real
 output is one mixed audio track, so it drops in wherever a TTS goes, including an `AgentSession`.
 
 The text picks its speaker with an inline `<speaker id="N">` tag. Text before the first tag goes
-to `speaker` (0 by default):
+to `speaker` (0 by default). Speaker IDs also accept single quotes or no quotes. Optional
+`</speaker>` tags are stripped, and the selected speaker continues until the next opening tag.
 
 ```python
 from livekit.plugins import gradium
