@@ -990,11 +990,14 @@ impl Amd {
             likely_human,
         };
         self.trace.push(predicted(turn, turn_id, raw, reason));
-        // Empty turns committed during inference reuse its result, each with its own event. A
-        // turn with text would have cancelled this request.
-        for (later_turn, later) in
-            self.turns.iter_mut().filter(|(_, t)| t.id > turn_id && t.prediction.is_none())
-        {
+        // Empty turns committed during inference reuse its result, each with its own event, in
+        // commit order: the run's own turn keys sort after every session turn's. A turn with
+        // text would have cancelled this request.
+        let mut waiting: Vec<_> = (self.turns.iter_mut())
+            .filter(|(_, t)| t.id > turn_id && t.prediction.is_none())
+            .collect();
+        waiting.sort_by_key(|(_, t)| t.id);
+        for (later_turn, later) in waiting {
             self.trace.push(predicted(*later_turn, later.id, None, AmdReason::Reused));
             let reused = Prediction {
                 turn_id: later.id,

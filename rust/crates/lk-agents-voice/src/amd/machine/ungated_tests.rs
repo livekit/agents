@@ -249,6 +249,24 @@ fn a_manual_commit_with_session_stt_and_no_words_is_no_turn() {
     assert_eq!(request.speech_duration, ms(100), "the speech the empty commit heard");
 }
 
+/// Empty turns committed while a request runs get its result in commit order, whether the
+/// session names them or the run keys them itself from `OWN_TURNS`, as `main` sends them.
+#[test]
+fn reused_predictions_follow_the_commit_order() {
+    let mut h = started(false, with_amd_stt(false));
+    h.commit("");
+    h.amd_final("Hello?");
+    assert_eq!(h.requests().len(), 1, "the first turn is classified");
+    h.observe(AmdObservation::ManualCommit { at: h.now, interim: None });
+    h.commit("");
+    h.advance(LATE_AMD_FINAL_WAIT);
+    assert!(h.predictions().is_empty(), "the empty turns wait for the request");
+    answer_latest(&mut h, Category::Uncertain);
+    let order: Vec<_> = h.predictions().iter().map(|p| (p.turn_id, p.reason)).collect();
+    let reused = AmdReason::Reused;
+    assert_eq!(order, [(1, AmdReason::Prediction), (2, reused), (3, reused)]);
+}
+
 // ---- Turns with server-side turn detection (spec §17.3) ----
 
 /// Each AMD final is a turn, classified at once and alone, though the session has an STT too; a
