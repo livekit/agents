@@ -142,6 +142,8 @@ def _replayable_video_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]
         if it["type"] != "video_read_call_output":
             return True
         media = it.get("output")
+        if isinstance(media, str):
+            return True  # a completed read can return a diagnostic instead of media
         if not isinstance(media, dict):
             return False
         audio = media.get("audio")

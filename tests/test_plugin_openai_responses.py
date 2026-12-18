@@ -1187,6 +1187,28 @@ async def test_resent_history_replays_the_video_reads(resend: str) -> None:
     assert question == {"role": "user", "content": "What shape is shown?"}
 
 
+async def test_resent_history_replays_a_video_read_diagnostic() -> None:
+    items = _hosted_video_read_items()
+    items[3]["output"] = "No frames could be decoded in this interval."
+    ws = _ScriptedResponsesWS(
+        [[*items, _output_message("I couldn't read it.")], [_output_message("No.")]]
+    )
+    llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key", store=False)
+    llm_model._ws = ws  # type: ignore[assignment]
+    chat_ctx = agents_llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-abc123")])
+
+    extra = await _video_turn(llm_model, chat_ctx)
+    chat_ctx.add_message(role="assistant", content="I couldn't read it.", extra=extra)
+    chat_ctx.add_message(role="user", content="Why not?")
+    await _video_turn(llm_model, chat_ctx)
+    await llm_model.aclose()
+
+    _, *replayed, _, _ = ws.payloads[1]["input"]
+    assert [it["type"] for it in replayed] == [it["type"] for it in items]
+    assert replayed[-1]["output"] == "No frames could be decoded in this interval."
+
+
 def _unfinished_read(items: list[dict]) -> None:
     items[2]["status"] = items[3]["status"] = "incomplete"
 
