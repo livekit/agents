@@ -1991,6 +1991,7 @@ class RealtimeCall:
     classifier: Classifier
     model: FakeRealtime
     microphone: FakeAudioInput
+    predictions: list[AMDPredictionEvent] = field(default_factory=list)
 
     @property
     def rt(self) -> Any:
@@ -2025,8 +2026,10 @@ async def running_ungated_realtime(
         await session.start(Agent(instructions=AGENT_INSTRUCTIONS))
         classifier = Classifier(answers)
         async with AMD(session, llm=classifier, stt=amd_stt, gate_replies=False) as detector:
+            call = RealtimeCall(session, detector, classifier, model, microphone)
+            detector.on("amd_prediction", call.predictions.append)
             await until(lambda: detector.lifecycle is AMDLifecycle.ACTIVE, "AMD never listened")
-            yield RealtimeCall(session, detector, classifier, model, microphone)
+            yield call
 
 
 # entry (§5.1, §17.1)
@@ -2516,34 +2519,46 @@ async def test_ungated_amd_classifies_the_session_final_after_its_stt_fails() ->
         model_transcript(call.rt, "Who is this?")
         await until(lambda: len(call.classified()) == 2, "the session final was never classified")
         assert call.classified() == ["Hello?", "Who is this?"]
+        # each final is a turn of its own, though the server never ended one: gated AMD makes a
+        # turn only at an end of turn
+        await until(lambda: len(call.predictions) == 2, "the second turn was never predicted")
+        assert [p.turn_id for p in call.predictions] == [1, 2]
 
 
 # agent handoffs (§17.3)
 
 
 async def test_ungated_amd_lets_a_tool_hand_off_the_agent() -> None:
-    """A tool hands off the agent under ungated AMD, and AMD keeps running. v2.0 tools hand off
-    with ``update_agent()``, not by returning an ``Agent``."""
+    """A tool hands off the agent under ungated AMD, and AMD keeps running; gated AMD refuses the
+    tool's ``update_agent()``. ``main``'s tool is called by a server-detecting realtime model,
+    which gated AMD cannot enter; here the participant's turn calls it, so the only refusal
+    gated AMD would make is the tool's. v2.0 tools hand off with ``update_agent()``, not by
+    returning an ``Agent``."""
     replacement = Agent(instructions="Continue the call.", name="replacement")
-    front = Agent(instructions=AGENT_INSTRUCTIONS, name="front")
+    refusals: list[RuntimeError] = []
+    model = FakeLLM({"transfer me": tool_call("transfer"), "Transferred.": "Okay."})
+    front = Agent(instructions=AGENT_INSTRUCTIONS, name="front", llm=model)
 
     @front.tool
     async def transfer(ctx: RunContext) -> str:
         """Transfer the call to the next agent."""
         session = ctx.live_session
         assert session is not None
-        session.update_agent(replacement)
+        try:
+            session.update_agent(replacement)
+        except RuntimeError as error:
+            refusals.append(error)
+            raise
         return "Transferred."
 
-    model = FakeLLM({"transfer me": tool_call("transfer"), "Transferred.": "Okay."})
-    async with VoiceSession(llm=model, vad=None, turn_handling={"turn_detection": "manual"}) as s:
-        await s.start(front)
-        async with AMD(s, llm=Classifier(), stt=None, gate_replies=False) as detector:
-            await until(lambda: detector.lifecycle is AMDLifecycle.ACTIVE, "AMD never listened")
-            await s.generate_reply(user_input="transfer me")
-            await until(lambda: handed_to(s, replacement), "the tool's handoff never landed")
-            assert detector.lifecycle is AMDLifecycle.ACTIVE
-            assert s.amd is detector
+    async with calling(
+        ["transfer me"], {"transfer me": "uncertain"}, agent=front, gate_replies=False
+    ) as call:
+        call.speak()
+        await until(lambda: handed_to(call.session, replacement) or refusals, "no handoff")
+        assert refusals == [], "the tool's handoff is not refused"
+        assert call.amd.lifecycle is AMDLifecycle.ACTIVE
+        assert call.session.amd is call.amd
 
 
 async def test_ungated_amd_follows_a_handoff_to_another_turn_detection() -> None:
