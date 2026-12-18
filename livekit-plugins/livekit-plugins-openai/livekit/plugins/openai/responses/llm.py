@@ -227,10 +227,7 @@ class LLM(llm.LLM):
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
     ) -> LLMStream:
-        extra = {}
-
-        if is_given(extra_kwargs):
-            extra.update(extra_kwargs)
+        extra: dict[str, Any] = {}
 
         if is_given(self._opts.metadata):
             extra["metadata"] = self._opts.metadata
@@ -250,15 +247,19 @@ class LLM(llm.LLM):
         if is_given(self._opts.service_tier):
             extra["service_tier"] = self._opts.service_tier
 
-        if is_given(self._opts.verbosity):
-            text_cfg = extra.get("text") or {}
-            extra["text"] = {**text_cfg, "verbosity": self._opts.verbosity}
-
         if is_given(self._opts.max_output_tokens):
             extra["max_output_tokens"] = self._opts.max_output_tokens
 
         if is_given(self._opts.prompt_cache_options):
             extra["prompt_cache_options"] = self._opts.prompt_cache_options
+
+        # per-call extra_kwargs override the constructor options above
+        if is_given(extra_kwargs):
+            extra.update(extra_kwargs)
+
+        # constructor verbosity only fills in when the per-call text does not set it
+        if is_given(self._opts.verbosity):
+            extra["text"] = {"verbosity": self._opts.verbosity, **(extra.get("text") or {})}
 
         parallel_tool_calls = (
             parallel_tool_calls if is_given(parallel_tool_calls) else self._opts.parallel_tool_calls
