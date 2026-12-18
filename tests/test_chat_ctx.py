@@ -937,3 +937,80 @@ def test_developer_preamble_becomes_the_system_prompt(fmt: str):
     assert len(messages) == 1
     assert messages[0]["role"] == "user"
     assert "You are a helpful assistant." not in str(messages[0])
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        '["apple", "banana"]',
+        "[1, 2, 3]",
+        '[{"id": 1, "name": "Alice"}]',
+        '[{"type": "flight", "price": 200}]',
+        '[{"type": "text", "value": "hello"}]',
+        '[{"type": "text", "text": "ok"}, "not a block"]',
+        "[]",
+    ],
+)
+def test_anthropic_tool_result_keeps_non_block_json_arrays_as_string(output: str) -> None:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=["List items"])
+    chat_ctx.items.append(FunctionCall(call_id="call_1", name="list_items", arguments="{}"))
+    chat_ctx.items.append(
+        FunctionCallOutput(call_id="call_1", name="list_items", output=output, is_error=False)
+    )
+
+    messages, _ = chat_ctx.to_provider_format(format="anthropic")
+    tool_result = messages[-1]["content"][0]
+
+    assert tool_result["type"] == "tool_result"
+    assert tool_result["content"] == output
+    assert isinstance(tool_result["content"], str)
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        (
+            '[{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "abc"}}]',
+            [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": "abc"},
+                }
+            ],
+        ),
+        (
+            '[{"type": "text", "text": "clicked"}, {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}]',
+            [
+                {"type": "text", "text": "clicked"},
+                {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}},
+            ],
+        ),
+        (
+            '[{"type": "search_result", "source": "kb://1", "title": "Doc", "content": [{"type": "text", "text": "body"}]}]',
+            [
+                {
+                    "type": "search_result",
+                    "source": "kb://1",
+                    "title": "Doc",
+                    "content": [{"type": "text", "text": "body"}],
+                }
+            ],
+        ),
+    ],
+)
+def test_anthropic_tool_result_parses_valid_content_block_arrays(
+    output: str, expected: list[dict[str, Any]]
+) -> None:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=["Take screenshot"])
+    chat_ctx.items.append(FunctionCall(call_id="call_1", name="computer", arguments="{}"))
+    chat_ctx.items.append(
+        FunctionCallOutput(call_id="call_1", name="computer", output=output, is_error=False)
+    )
+
+    messages, _ = chat_ctx.to_provider_format(format="anthropic")
+    tool_result = messages[-1]["content"][0]
+
+    assert tool_result["type"] == "tool_result"
+    assert tool_result["content"] == expected
