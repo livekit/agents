@@ -1,0 +1,43 @@
+docs/internals/telemetry-reference.md
+  s_bcc348a70aa2a3::t_33e956056694c6 172,344
+docs/internals/telemetry.md
+  s_bcc348a70aa2a3::t_09f254eeedb299 333-339,342-348
+docs/telemetry.md
+  s_bcc348a70aa2a3::t_a7e34854c379e5 47-49,62-68
+rust/crates/lk-agents-abi/src/worker/job.rs
+  s_bcc348a70aa2a3::t_c9f20f7de6e1b8 134-157
+rust/crates/lk-agents-net/src/export/host.rs
+  s_bcc348a70aa2a3::t_f800da3b48c799 22-23,32,36-37,61,98-101,303-339
+rust/crates/lk-agents-net/src/job_identity.rs
+  s_bcc348a70aa2a3::t_25b73737ff8ca2 31-46,62
+rust/crates/lk-agents-py/src/py_logging.rs
+  s_bcc348a70aa2a3::t_fe4ee2fcda68d3 242-254
+rust/crates/lk-agents-runtime/src/voice/session/owner.rs
+  s_bcc348a70aa2a3::t_fecb261a293062 610-614,623
+rust/crates/lk-agents-runtime/src/voice/session/owner_tests.rs
+  s_bcc348a70aa2a3::t_e8d22caad0b42f 644-658
+rust/crates/lk-agents-worker/src/ipc/job_run.rs
+  s_bcc348a70aa2a3::t_b6fb1eb0a75017 134-135,274,724-725
+rust/crates/lk-agents-worker/src/ipc/job_run_tests.rs
+  s_bcc348a70aa2a3::t_167da9f9645b8c 671-683,699,794-819
+rust/crates/lk-agents-worker/src/ipc/telemetry.rs
+  s_bcc348a70aa2a3::t_8019aa14cfd853 105,113,122,139,208-255
+rust/crates/lk-agents-worker/src/worker/jobs.rs
+  s_bcc348a70aa2a3::t_22e8396b699dc3 18
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "396cb5bb8abc11e5e47d09bad64081a5f5ad3cf8",
+  "prompts": {},
+  "sessions": {
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
