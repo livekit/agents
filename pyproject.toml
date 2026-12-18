@@ -1,5 +1,10 @@
 [tool.uv]
-constraint-dependencies = ['onnxruntime<1.24; python_version < "3.11"']
+constraint-dependencies = [
+    'onnxruntime<1.24; python_version < "3.11"',
+    # Fail resolution if a dependency requires orjson while these CVEs are unpatched.
+    # https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/
+    "orjson<0",
+]
 default-groups = ["dev", "typing"]
 # Universal resolution only checks that a wheel exists for the Python version.
 # A release that publishes wheels for one platform and no sdist (bithuman 2.12.2
