@@ -330,6 +330,14 @@ A thread that resolves before the launch receipt waits for it. The worker drops 
 thread for a job that ended. A2A and standalone text runs have no worker job and
 send nothing.
 
+Room IO marks `RoomIoEvent::ParticipantLinked` with `sip` when the linked
+participant's kind is SIP. The primary session's listener passes it to
+`JobExecution::participant_linked`. While the linked participant is SIP, the job
+process sends `phone` as the channel, and a relink to another kind restores the
+session's channel. A channel change is sent like a thread change, and never
+without a resolved thread. `Attribution` does not change, so `lk.channel` stays
+`voice` in logs, spans and Cloud metrics.
+
 The exporter writes the room and job aliases for existing Cloud consumers.
 Structured logs and OTLP records use the same keys for the thread and channel.
 A batched A2A run uses the last message's channel. Each live invocation uses

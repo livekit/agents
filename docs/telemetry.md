@@ -57,6 +57,11 @@ server records the thread the job used and not only the one its dispatch named. 
 job reports again when its session resolves a different thread. A job that resolves
 no thread reports none.
 
+Known difference: when the job's primary session links a SIP participant, the job
+reports the channel `phone` to the server. `lk.channel` in logs, spans and Cloud
+metrics stays `voice` for that call. A SIP participant that the session does not
+link leaves the reported channel at `voice`.
+
 A signal's own variable overrides the shared one. The destination speaks OTLP/HTTP protobuf; `OTEL_EXPORTER_OTLP_PROTOCOL` set to anything
 else logs a warning and is ignored. Arguments override the environment. A later call replaces the earlier
 configuration for records exported afterwards. `OTEL_SERVICE_NAME` and

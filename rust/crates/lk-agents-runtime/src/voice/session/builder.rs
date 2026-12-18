@@ -42,6 +42,8 @@ pub struct SessionCores {
     /// The room's events and the room IO's, forwarded into the queue until `Closing`.
     pub room_events:
         (Option<Rx<RoomEvent>>, Option<Arc<dyn lk_agents_abi::voice::room_owner::RoomIo>>),
+    /// The job run of a job's primary session, which hears whom the session links.
+    pub job_run: Option<Arc<dyn lk_agents_abi::worker::ipc_host::JobExecution>>,
     /// The camera the runtime reads from the start.
     pub video: Option<Arc<dyn lk_agents_abi::voice::io::VideoInput>>,
     pub shared: Arc<SessionShared>,
@@ -177,6 +179,8 @@ pub struct DriverBuilder {
 
     pub room_events: Option<Rx<RoomEvent>>,
     pub room_io_events: Option<Arc<dyn lk_agents_abi::voice::room_owner::RoomIo>>,
+    /// The job run of a job's primary session, which hears whom the session links.
+    pub job_run: Option<Arc<dyn lk_agents_abi::worker::ipc_host::JobExecution>>,
     pub room_link: Option<lk_agents_voice::agent_session::room::RoomLinkConfig>,
     /// `None` commits turns on silence alone.
     pub eot: Option<Arc<dyn lk_agents_abi::EotDetector>>,
@@ -265,6 +269,7 @@ impl DriverBuilder {
             text_out: None,
             room_events: None,
             room_io_events: None,
+            job_run: None,
             room_link: None,
             eot: None,
             interruption: None,
@@ -510,6 +515,7 @@ impl DriverBuilder {
             interruption,
             realtime_events,
             room_events: (self.room_events.take(), self.room_io_events.take()),
+            job_run: self.job_run.take(),
             video: self.video_in.take(),
             shared,
             peer: peer.clone(),

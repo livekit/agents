@@ -746,3 +746,39 @@ async fn a_fake_job_reports_no_thread() {
     drop(run);
     assert!(parent.recv().await.is_err(), "the fake job sent its thread");
 }
+
+fn phone_thread(thread_id: &str) -> ToParent {
+    ToParent::ResolvedThread(ResolvedThread {
+        thread_id: thread_id.into(),
+        channel: Some("phone".into()),
+    })
+}
+
+// The primary session links a SIP participant before its thread resolves. Catches a report with
+// a channel and no thread, and a first report that says `voice` for a phone call.
+#[tokio::test]
+async fn a_sip_link_before_the_thread_makes_the_first_report_phone() {
+    use lk_agents_abi::worker::ipc_host::JobExecution as _;
+    let (run, parent) = handed_over(false, "", None);
+    run.participant_linked(true);
+    run.session_started(session_on(Some("AT_created")));
+    assert_eq!(parent.recv().await.unwrap(), phone_thread("AT_created"));
+}
+
+// The channel the worker hears follows the linked participant: SIP is `phone`, any other is the
+// session's own. Catches a link that changes nothing reported again, a SIP link after the first
+// report never sent, and `phone` kept after a relink to a participant that is not SIP.
+#[tokio::test]
+async fn the_reported_channel_follows_the_linked_participant() {
+    use lk_agents_abi::worker::ipc_host::JobExecution as _;
+    let (run, parent) = handed_over(false, "", Some("AT_resolved"));
+    assert_eq!(parent.recv().await.unwrap(), voice_thread("AT_resolved"));
+
+    run.participant_linked(false);
+    run.participant_linked(true);
+    assert_eq!(parent.recv().await.unwrap(), phone_thread("AT_resolved"));
+
+    run.participant_linked(true);
+    run.participant_linked(false);
+    assert_eq!(parent.recv().await.unwrap(), voice_thread("AT_resolved"));
+}

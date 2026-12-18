@@ -115,6 +115,7 @@ fn the_protocol_channel_follows_the_telemetry_channel_name() {
     for (name, channel) in [
         (Some("voice"), Channel::TscVoice),
         (Some("chat"), Channel::TscChat),
+        (Some("phone"), Channel::TscPhone),
         (Some("sms"), Channel::TscSms),
         (Some("a2a"), Channel::TscA2a),
         (Some("whatsapp"), Channel::TscUnspecified),

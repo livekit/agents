@@ -116,7 +116,7 @@ impl VoiceDriver {
                     self.begin_closing(now, Close { reason, drain: false, error: None });
                 }
             }
-            RoomIoEvent::ParticipantLinked { participant, outbound_sip } => {
+            RoomIoEvent::ParticipantLinked { participant, outbound_sip, .. } => {
                 self.record_trace(RoomStep::Link(RoomLinkStep::Linked));
                 let identity = participant.identity.as_str();
                 let known = self.session.room.link(identity, false);
