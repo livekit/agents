@@ -1,0 +1,21 @@
+livekit-plugins/livekit-plugins-langchain/pyproject.toml
+  s_6365e982212c05::t_74bccccd2c72e4 30
+uv.lock
+  s_6365e982212c05::t_4e7b54d529891c 2017,2035,2037,3451
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "582eb23e5c5ee032927421d95dc03b4ad62aeb09",
+  "prompts": {},
+  "sessions": {
+    "s_6365e982212c05": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26129-817f-7583-b6a9-e21655945df3",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
