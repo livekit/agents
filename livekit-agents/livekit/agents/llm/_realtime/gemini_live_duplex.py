@@ -14,7 +14,6 @@ import asyncio
 import base64
 import contextlib
 import json
-import math
 import time
 from collections.abc import AsyncIterable, Callable
 from dataclasses import dataclass, field, replace
@@ -277,10 +276,8 @@ class GeminiLiveDuplexSession(
         self._history = llm.ChatContext.empty()
         # the server announced it will close the connection; that close is no failure
         self._draining = False
-        # per-interaction cumulative usage high-water marks
-        self._usage_seconds: dict[str, float] = {}
-        self._usage_tokens: dict[str, int] = {}
-        self._usage_modalities: dict[str, dict[str, int]] = {}
+        # the interaction's cumulative usage as last reported
+        self._usage: dict[str, Any] = {}
         self._reconnecting = False
         # the main task is connecting or backing off, so closing need not wait for it
         self._between_interactions = True
@@ -440,11 +437,6 @@ class GeminiLiveDuplexSession(
             event.get("name"), self._result_lk_ids.pop(call_id, None), call_id, lost=lost
         )
 
-    def _reset_usage(self) -> None:
-        self._usage_seconds.clear()
-        self._usage_tokens.clear()
-        self._usage_modalities.clear()
-
     def _reset_for_reconnect(self) -> None:
         # a new connection is a new interaction, seeded with the conversation's text; what it
         # heard and the calls it had open are gone
@@ -457,7 +449,6 @@ class GeminiLiveDuplexSession(
         self._input_resampler = None
         self._input_pending = False
         self._interaction_id = None
-        self._reset_usage()
 
     def _create_ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
         """The URL and headers of a new connection; each connection asks again."""
@@ -662,7 +653,7 @@ class GeminiLiveDuplexSession(
             interaction_id = event.get("interaction_id") or event.get("id") or self._interaction_id
             if interaction_id != self._interaction_id:
                 # usage is cumulative per interaction, so a new one counts from zero
-                self._reset_usage()
+                self._usage = {}
             self._interaction_id = interaction_id
             if self._created_at is None:
                 self._created_at = time.perf_counter()
@@ -814,71 +805,41 @@ class GeminiLiveDuplexSession(
         self._emit_error(api_error, recoverable=True)
 
     def _handle_usage(self, usage: dict[str, Any], *, cancelled: bool) -> None:
-        # reported cumulatively per interaction, so only the monotonic delta goes to collectors
+        # reported cumulatively per interaction, so only the delta goes to the collectors
+        previous, self._usage = self._usage, usage
+
+        def _delta(key: str) -> int:
+            now, before = usage.get(key), previous.get(key)
+            if not isinstance(now, (int, float)):
+                return 0
+            return max(0, int(now) - (int(before) if isinstance(before, (int, float)) else 0))
 
         def _seconds_delta(key: str) -> float:
-            now = usage.get(key)
-            if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+            now, before = usage.get(key), previous.get(key)
+            if not isinstance(now, (int, float)):
                 return 0.0
-            current = float(now)
-            before = self._usage_seconds.get(key, 0.0)
-            if current <= before:
-                return 0.0
-            self._usage_seconds[key] = current
-            return current - before
-
-        def _token_delta(key: str) -> int:
-            now = usage.get(key)
-            if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
-                return 0
-            current = int(now)
-            before = self._usage_tokens.get(key, 0)
-            if current <= before:
-                return 0
-            self._usage_tokens[key] = current
-            return current - before
+            return max(
+                0.0, float(now) - (float(before) if isinstance(before, (int, float)) else 0.0)
+            )
 
         def _by_modality(key: str) -> dict[str, int]:
-            deltas = {"audio_tokens": 0, "text_tokens": 0, "image_tokens": 0}
-            counts = usage.get(key)
-            if not isinstance(counts, list):
-                return deltas
-            seen: dict[str, int] = {}
-            for entry in counts:
-                if not isinstance(entry, dict):
-                    continue
-                name = f"{str(entry.get('modality', '')).lower()}_tokens"
-                tokens = entry.get("tokens")
-                if name in deltas and isinstance(tokens, int) and not isinstance(tokens, bool):
-                    seen[name] = seen.get(name, 0) + tokens
-            previous = self._usage_modalities.setdefault(key, {})
-            for name, current in seen.items():
-                before = previous.get(name, 0)
-                if current > before:
-                    deltas[name] = current - before
-                    previous[name] = current
-            return deltas
+            tokens = {"audio_tokens": 0, "text_tokens": 0, "image_tokens": 0}
+            for counts, sign in ((usage.get(key), 1), (previous.get(key), -1)):
+                for entry in counts if isinstance(counts, list) else []:
+                    name = f"{str(entry.get('modality', '')).lower()}_tokens"
+                    if name in tokens and isinstance(entry.get("tokens"), int):
+                        tokens[name] += sign * entry["tokens"]
+            return {name: max(0, n) for name, n in tokens.items()}
 
         # duplex bills per second of the session, with video at its own rate
         seconds = _seconds_delta("total_audio_seconds") + _seconds_delta(
             "total_audio_video_seconds"
         )
         # thoughts and tool prompts bill as output and input, and count in the total
-        input_tokens = _token_delta("total_input_tokens") + _token_delta("total_tool_use_tokens")
-        output_tokens = _token_delta("total_output_tokens") + _token_delta("total_thought_tokens")
-        total_tokens = _token_delta("total_tokens")
-        cached_tokens = _token_delta("total_cached_tokens")
-        input_modality = _by_modality("input_tokens_by_modality")
-        output_modality = _by_modality("output_tokens_by_modality")
-        if not (
-            seconds
-            or input_tokens
-            or output_tokens
-            or total_tokens
-            or cached_tokens
-            or any(input_modality.values())
-            or any(output_modality.values())
-        ):
+        input_tokens = _delta("total_input_tokens") + _delta("total_tool_use_tokens")
+        output_tokens = _delta("total_output_tokens") + _delta("total_thought_tokens")
+        total_tokens = _delta("total_tokens")
+        if not (seconds or input_tokens or output_tokens or total_tokens):
             return
         self.emit(
             "metrics_collected",
@@ -886,16 +847,18 @@ class GeminiLiveDuplexSession(
                 timestamp=time.time(),
                 request_id=self._interaction_id or "",
                 label=self._duplex_model_impl.label,
-                session_duration=seconds,
+                session_duration=float(seconds),
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 total_tokens=total_tokens,
                 cancelled=cancelled,
                 input_token_details=RealtimeModelMetrics.InputTokenDetails(
-                    **input_modality,
-                    cached_tokens=cached_tokens,
+                    **_by_modality("input_tokens_by_modality"),
+                    cached_tokens=_delta("total_cached_tokens"),
                 ),
-                output_token_details=RealtimeModelMetrics.OutputTokenDetails(**output_modality),
+                output_token_details=RealtimeModelMetrics.OutputTokenDetails(
+                    **_by_modality("output_tokens_by_modality")
+                ),
                 metadata=Metadata(
                     model_name=self._duplex_model_impl.model,
                     model_provider=self._duplex_model_impl.provider,
