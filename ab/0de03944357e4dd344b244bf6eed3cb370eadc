@@ -1,0 +1,79 @@
+rust/crates/lk-agents-fuzz/src/rules/amd/detached_is_prompt.rs
+  h_a827ab16c3c189 58,66,71
+rust/crates/lk-agents-fuzz/src/rules/amd/gate_settles.rs
+  h_a827ab16c3c189 294,320,427
+rust/crates/lk-agents-fuzz/src/rules/amd/dtmf_only_when_allowed.rs
+  h_a827ab16c3c189 104,163,176,243
+rust/crates/lk-agents-fuzz/tests/regressions/amd/ungated.rs
+  h_a827ab16c3c189 1-91
+rust/crates/lk-agents-fuzz/src/record/amd.rs
+  h_a827ab16c3c189 46-48,65,161,172,210-214,216,235,501-502,554-556,568-569,636
+  s_bcc348a70aa2a3::t_1c2a40829a98b3 557-558
+rust/crates/lk-agents-fuzz/src/rules/amd/gate_answers_are_keyed.rs
+  h_a827ab16c3c189 85
+rust/crates/lk-agents-fuzz/src/rules/amd/completion_respects_wait.rs
+  h_a827ab16c3c189 64
+rust/crates/lk-agents-fuzz/src/rules/amd/gate_cleans_up.rs
+  h_a827ab16c3c189 113,266,355
+rust/crates/lk-agents-fuzz/src/rules/amd/stage_instructions_never_saved.rs
+  h_a827ab16c3c189 102,126
+rust/crates/lk-agents-fuzz/tests/regressions/amd/mod.rs
+  h_a827ab16c3c189 14,172
+rust/crates/lk-agents-fuzz/src/rules/turns/forwarded_while_enabled.rs
+  h_a827ab16c3c189 434,486
+rust/crates/lk-agents-fuzz/src/search/setup.rs
+  h_a827ab16c3c189 255-257,290,305,311-314
+rust/crates/lk-agents-fuzz/src/rules/amd/amd_user_item_added_once.rs
+  h_a827ab16c3c189 49,94
+rust/crates/lk-agents-fuzz/src/rules/speech/speech_is_heard.rs
+  h_a827ab16c3c189 320-321,325-330
+rust/crates/lk-agents-fuzz/src/rules/amd/only_the_opening_plays_first.rs
+  h_a827ab16c3c189 16-17,67,146-148,210,231,247,271
+rust/crates/lk-agents-fuzz/src/search/conversation/answerer.rs
+  h_a827ab16c3c189 83-85,127,132,179-180
+rust/crates/lk-agents-fuzz/src/rules/amd/ungated_run_only_observes.rs
+  h_a827ab16c3c189 1-119
+rust/crates/lk-agents-fuzz/src/rules/amd/realtime_turn_audio_committed.rs
+  h_a827ab16c3c189 122,169
+rust/crates/lk-agents-fuzz/src/fakes/amd.rs
+  h_a827ab16c3c189 115
+rust/crates/lk-agents-fuzz/src/drive/finish.rs
+  h_a827ab16c3c189 21-22
+rust/crates/lk-agents-fuzz/src/rules/amd/adopted_request_matches.rs
+  h_a827ab16c3c189 72
+rust/crates/lk-agents-fuzz/src/rules/amd/observations_pair.rs
+  h_a827ab16c3c189 90
+rust/crates/lk-agents-fuzz/src/rules/amd/machine_reply_waits_for_silence.rs
+  h_a827ab16c3c189 143,165
+rust/crates/lk-agents-fuzz/src/input/mod.rs
+  h_a827ab16c3c189 774-777
+rust/crates/lk-agents-fuzz/tests/regressions/amd/opening.rs
+  h_a827ab16c3c189 79
+rust/crates/lk-agents-fuzz/src/rules/amd/gated_turn_has_one_user_item.rs
+  h_a827ab16c3c189 105
+rust/crates/lk-agents-fuzz/src/drive/apply/call.rs
+  h_a827ab16c3c189 614,621
+rust/crates/lk-agents-fuzz/src/rules/amd/reply_follows_decision.rs
+  h_a827ab16c3c189 111,135
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ab0de03944357e4dd344b244bf6eed3cb370eadc",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  },
+  "sessions": {
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
