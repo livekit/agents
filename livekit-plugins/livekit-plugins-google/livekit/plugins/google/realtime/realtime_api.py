@@ -2360,6 +2360,9 @@ class RealtimeSession(llm.RealtimeSession):
                 self._mark_restart_needed(on_error=True)
         finally:
             self._mark_current_generation_done()
+            if self._current_generation:
+                # the next connection sends nothing more of this turn
+                self._current_generation._tail_open = False
 
     def _tools_config(self, tools: llm.ToolContext | None = None) -> list[types.Tool]:
         tools_config, _ = create_tools_config(
@@ -2691,6 +2694,9 @@ class RealtimeSession(llm.RealtimeSession):
         self._avatar_closing_gen = None
         self._avatar_quiet = 0.0
         self._avatar_onset.clear()
+        if self._avatar_ended_tool_gen:
+            # a tool turn closed without turn_complete sends no more tail
+            self._avatar_ended_tool_gen._tail_open = False
         self._avatar_ended_tool_gen = None
 
     def _end_quiet_avatar_turn(self, media_time: float | None) -> None:
@@ -3221,7 +3227,7 @@ class RealtimeSession(llm.RealtimeSession):
                 and sc.output_transcription.text
                 and not (gen and gen._tail_open)
             )
-            or (sc.input_transcription and sc.input_transcription and sc.input_transcription.text)
+            or (sc.input_transcription and sc.input_transcription.text)
             # or (sc.generation_complete is not None)
             # or (sc.turn_complete is not None)
         ):

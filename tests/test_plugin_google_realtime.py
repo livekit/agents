@@ -1695,6 +1695,42 @@ async def test_a_transcript_tail_after_a_tool_generation_ends_opens_no_reply(
         assert events == []
 
 
+async def test_a_transcript_tail_ends_with_its_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tool call's turn left open by a dropped connection sends no more tail, so the next
+    connection's transcript opens a reply."""
+    async with _make_session(monkeypatch, tool_behavior=types.Behavior.NON_BLOCKING) as session:
+        first = _ScriptedSocket()
+        session._active_session = first  # type: ignore[assignment]
+        task = asyncio.create_task(session._recv_task(first))  # type: ignore[arg-type]
+        first.incoming.put_nowait(types.LiveServerMessage(tool_call=_lookup_call()))
+        first.incoming.put_nowait(
+            types.LiveServerMessage(
+                server_content=types.LiveServerContent(generation_complete=True)
+            )
+        )
+        await asyncio.wait_for(first.incoming.join(), 1)
+        await utils.aio.cancel_and_wait(task)
+
+        events = _record(session, "generation_created")
+        second = _ScriptedSocket()
+        session._active_session = second  # type: ignore[assignment]
+        task = asyncio.create_task(session._recv_task(second))  # type: ignore[arg-type]
+        second.incoming.put_nowait(
+            types.LiveServerMessage(
+                server_content=types.LiveServerContent(
+                    output_transcription=types.Transcription(text="I found")
+                )
+            )
+        )
+        await asyncio.wait_for(second.incoming.join(), 1)
+        await utils.aio.cancel_and_wait(task)
+        session._active_session = None
+
+        assert events == ["generation_created"]
+
+
 async def test_a_call_synced_while_its_generation_is_open_is_kept_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5318,7 +5354,7 @@ async def test_a_tool_turn_ended_by_generation_complete_alone_closes_once_quiet(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """If the server ends a tool turn with generation_complete and no turn_complete, the
-    turn stays open, and with transcription off the answer's speech would open no reply."""
+    turn stays open, and neither the answer's caption nor its speech would open a reply."""
     async with _avatar_session(monkeypatch) as session:
         session._start_new_generation()
         gen = session._current_generation
@@ -5335,6 +5371,12 @@ async def test_a_tool_turn_ended_by_generation_complete_alone_closes_once_quiet(
         for _ in range(205):
             session._on_avatar_audio(_audio(0))
         assert not session._avatar_turn_open
+        caption = types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                output_transcription=types.Transcription(text="I found")
+            )
+        )
+        assert session._is_new_generation(caption)
 
         for _ in range(10):
             session._on_avatar_audio(_audio(8000))
