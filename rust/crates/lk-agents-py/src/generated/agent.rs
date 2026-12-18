@@ -436,7 +436,8 @@ impl CoreRunResources {
                 })
                 .collect::<PyResult<Vec<_>>>()
         })?;
-        let out = py.detach(|| <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::new(&env, namespace, thread_id, activation, partition_key, toolsets)).map_err(|e: ::lk_agents_abi::agent::resources::ResourceError| <::lk_agents_abi::agent::resources::ResourceError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let cx = crate::py_calls::entry_cx()?;
+        let out = py.detach(|| <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::new(&env, namespace, thread_id, activation, partition_key, toolsets, cx)).map_err(|e: ::lk_agents_abi::agent::resources::ResourceError| <::lk_agents_abi::agent::resources::ResourceError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(CoreRunResources(::std::sync::Arc::new(out)))
     }
 

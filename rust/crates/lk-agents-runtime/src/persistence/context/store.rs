@@ -564,6 +564,10 @@ impl HostContextActivation for ContextStore {
         Ok(Self::with(Activation::new(scopes, routing_state, read_only)?, None, false))
     }
 
+    fn resolved_thread_id(&self) -> Option<String> {
+        self.database.as_ref().map(|db| db.thread_id.clone())
+    }
+
     async fn load(
         &self,
         scope_id: String,

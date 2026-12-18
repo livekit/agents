@@ -13,7 +13,7 @@ from typing_extensions import TypeVar
 
 from livekit import rtc
 
-from .. import _core, inference, llm, stt, tts
+from .. import _core, inference, llm, stt, telemetry, tts
 from .._bindings import tool_specs
 from .._generated.connect import SessionConnectOptions as SessionConnectOptions
 from .._generated.keyterms import STTContextOptions
@@ -374,6 +374,7 @@ class SessionHost:
         self.chat_ctx = chat_ctx
         self.io = io
         self._owns_io = False
+        self.telemetry = telemetry._job_context()
         thread = session._thread if session._bound_context is not None else None
         self.storage = _core._core_SessionStorage(
             thread._storage.threads if thread is not None else None,
@@ -423,6 +424,8 @@ class SessionHost:
         else:
             session._store = ContextStore(activation=storage.activation, scope_id=storage.scope_id)
 
+        if resolved := session._store._activation.resolved_thread_id:
+            self.telemetry = self.telemetry.with_thread(resolved)
         hooks = session._hooks = _AgentHooks(session)
         frame = session._frame(agent)
         model = _VoiceBinding(session, agent).llm

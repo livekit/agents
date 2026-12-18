@@ -42,6 +42,10 @@ telemetry.configure(
 | `metadata=` | none | none |
 | `allow_pii=` | `LIVEKIT_TELEMETRY_ALLOW_PII` | `False` |
 
+After storage resolves a thread, the SDK adds `lk.thread_id` to structured logs,
+spans, session report logs, and Cloud metrics. It ignores `lk.thread_id` and
+`thread_id` in process metadata and application span attributes.
+
 A signal's own variable overrides the shared one. The destination speaks OTLP/HTTP protobuf; `OTEL_EXPORTER_OTLP_PROTOCOL` set to anything
 else logs a warning and is ignored. Arguments override the environment. A later call replaces the earlier
 configuration for records exported afterwards. `OTEL_SERVICE_NAME` and
@@ -311,7 +315,19 @@ Service.
 
 ## Logs
 
-Each process writes its logs to standard output; every record a job writes
+Each process writes its logs to standard output. The SDK includes `lk.sdk.version`
+on every log record. It reads `lk.agent_version` from `LIVEKIT_DEPLOYED_AGENT_VERSION`,
+then falls back to `LIVEKIT_AGENT_VERSION`. It reads `lk.deployment_id` from
+`LIVEKIT_AGENT_DEPLOYMENT`. It omits missing values. Fields in `ctx.log_context_fields`
+override these defaults. Fields in `extra` take precedence over both.
+
+Only the SDK sets `lk.thread_id` on structured logs. Cloud metrics use the job's
+resolved thread because the exporter aggregates measurements per job.
+
+The SDK uses `lk.pii.room_name` for the room name unless the application supplies
+its own `room` field. The OS thread ID on shutdown warnings uses `thread_id`.
+
+Every record a job writes
 carries its `room_id`, `job_id` and agent identity. On LiveKit Cloud hosting,
 the hosted agent's log collector ingests them into the session view. The
 framework does not export process logs over OTLP, so a self-hosted agent's

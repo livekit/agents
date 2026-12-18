@@ -120,11 +120,36 @@ pub fn in_host_context<F: Future + Send + 'static>(
     Box::pin(HOST_CONTEXT.scope(context, fut))
 }
 
-/// `fut` in the current task's host context, for a task spawned with it.
+/// Capture identity before the logging bridge queues the record on another thread.
+pub mod logs {
+    use lk_agents_abi::telemetry::Attribution;
+
+    tokio::task_local! {
+        static ACTIVE: Attribution;
+    }
+
+    pub fn current() -> Option<Attribution> {
+        ACTIVE.try_with(Clone::clone).ok()
+    }
+
+    pub fn scope<F: Future>(identity: Attribution, future: F) -> impl Future<Output = F::Output> {
+        ACTIVE.scope(identity, future)
+    }
+
+    pub fn with<T>(identity: Attribution, f: impl FnOnce() -> T) -> T {
+        ACTIVE.sync_scope(identity, f)
+    }
+}
+
+/// Carry the host context and log identity into a spawned task.
 pub fn inherit<F: Future + Send + 'static>(fut: F) -> BoxFuture<'static, F::Output> {
-    match host_context() {
+    let future = match host_context() {
         Some(context) => in_host_context(context, fut),
         None => Box::pin(fut),
+    };
+    match logs::current() {
+        Some(identity) => Box::pin(logs::scope(identity, future)),
+        None => future,
     }
 }
 
@@ -207,6 +232,7 @@ impl Spawner for DedicatedThreads {
 /// `cancel_all` and `drain` do. A task is never addressed by id: work the set joins is spawned
 /// with `spawn`, work an owner may cancel early with `scoped`, whose handle cancels on drop.
 pub struct TaskSet {
+    owner: std::sync::OnceLock<lk_agents_abi::telemetry::Attribution>,
     inner: Mutex<TaskEntries>,
     /// Bumped as a task leaves, so a wait for the set to empty re-checks it.
     left: signal::Producer<u64>,
@@ -214,7 +240,7 @@ pub struct TaskSet {
 
 impl Default for TaskSet {
     fn default() -> Self {
-        TaskSet { inner: Mutex::default(), left: signal::signal(0).0 }
+        TaskSet { owner: Default::default(), inner: Mutex::default(), left: signal::signal(0).0 }
     }
 }
 
@@ -342,6 +368,16 @@ impl Drop for ScopedTasks {
 }
 
 impl TaskSet {
+    /// Bind a session or stream once. Its tasks can start on behalf of an unrelated caller.
+    /// Unbound sets inherit the spawning task's context.
+    pub fn bind_owner(&self, owner: lk_agents_abi::telemetry::Attribution) {
+        let _ = self.owner.set(owner);
+    }
+
+    pub fn attribution(&self) -> lk_agents_abi::telemetry::Attribution {
+        self.owner.get().cloned().or_else(logs::current).unwrap_or_default()
+    }
+
     /// Counts work run elsewhere (another set's task) until the guard drops, so this set's
     /// waits include it; it cannot be cancelled from here.
     pub fn track(self: &Arc<Self>, name: &str) -> Leave {
@@ -468,9 +504,13 @@ impl TaskSet {
             g.admit(name, cleanup)
         };
         let leave = Leave { table: Arc::clone(self), id };
+        let owner = self.owner.get().cloned();
         let work = async move {
             let _leave = leave;
-            fut.await;
+            match owner {
+                Some(identity) => logs::scope(identity, fut).await,
+                None => fut.await,
+            }
         };
         let task = match settled {
             Some(settled) => spawner.spawn_settled(work, settled),
@@ -581,6 +621,54 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn spawned_logs_keep_their_origin_across_yields_and_restore_the_caller() {
+        let child = |thread: &'static str| {
+            let identity =
+                lk_agents_abi::telemetry::Cx::NONE.with_thread(Some(thread)).attribution();
+            logs::with(identity, || {
+                inherit(async move {
+                    tokio::task::yield_now().await;
+                    let active = logs::current().unwrap();
+                    assert_eq!(active.thread.as_deref(), Some(thread));
+                })
+            })
+        };
+        let a = child("a");
+        let b = child("b");
+        assert!(logs::current().is_none());
+        tokio::join!(a, b);
+        assert!(logs::current().is_none());
+    }
+
+    #[tokio::test]
+    async fn only_bound_tasks_override_the_callers_context() {
+        let spawner = TokioSpawner::current();
+        let identity = |id| lk_agents_abi::telemetry::Cx::NONE.with_thread(Some(id)).attribution();
+        for bound in [false, true] {
+            let tasks = Arc::new(TaskSet::default());
+            if bound {
+                tasks.bind_owner(identity("session"));
+            }
+            let (tx, rx) = oneshot::channel();
+            logs::with(identity("caller"), || {
+                assert_eq!(
+                    tasks.attribution().thread.as_deref(),
+                    Some(if bound { "session" } else { "caller" })
+                );
+                tasks.spawn(&spawner, "owner", async move {
+                    tokio::task::yield_now().await;
+                    let _ = tx.send(logs::current().unwrap().thread);
+                });
+            });
+            assert_eq!(
+                rx.await.unwrap().as_deref(),
+                Some(if bound { "session" } else { "caller" })
+            );
+            assert!(logs::current().is_none());
+        }
+    }
 
     #[tokio::test]
     async fn closing_task_admission_refuses_future_work_and_settles_admitted_work() {

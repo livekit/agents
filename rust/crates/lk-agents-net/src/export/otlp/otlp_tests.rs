@@ -145,6 +145,7 @@ pub(crate) fn key(job: &str) -> JobKey {
 
 pub(crate) fn identity(job: &str) -> SessionIdentity {
     SessionIdentity {
+        thread: (job == "AJ_1").then(|| "AT_1".into()),
         room_id: Some(format!("RM_{job}")),
         job_id: Some(job.to_owned()),
         room_name: Some("private-room".into()),
@@ -262,6 +263,9 @@ async fn cloud_requests_carry_one_job_and_its_identity() {
         for span in spans {
             let a = &span.attributes;
             assert_eq!(attr(a, "job_id").cloned(), string(&job));
+            let thread = (job == "AJ_1").then(|| Any::StringValue("AT_1".into()));
+            assert_eq!(attr(a, "lk.thread_id"), thread.as_ref());
+            assert_eq!(attr(a, "thread_id"), None);
             assert_eq!(attr(a, "room_id").cloned(), string(&format!("RM_{job}")));
             assert_eq!(attr(a, "lk.pii.room_name").cloned(), string("private-room"));
             assert_eq!(attr(a, "lk.redaction.enabled"), Some(&Any::BoolValue(false)));
@@ -283,6 +287,8 @@ async fn cloud_requests_carry_one_job_and_its_identity() {
     assert_eq!(scope_logs.scope.as_ref().unwrap().name, "chat_history");
     let record = &scope_logs.log_records[0];
     assert_eq!(attr(&record.attributes, "job_id").cloned(), string("AJ_1"));
+    assert_eq!(attr(&record.attributes, "thread_id"), None);
+    assert_eq!(attr(&record.attributes, "lk.thread_id").cloned(), string("AT_1"));
     assert_eq!(attr(&record.attributes, "lk.redaction.enabled"), Some(&Any::BoolValue(false)));
 }
 
@@ -358,6 +364,55 @@ fn only_span(request: &Received) -> super::proto::trace::v1::Span {
     traces.resource_spans[0].scope_spans[0].spans[0].clone()
 }
 
+#[tokio::test]
+async fn the_resolved_run_thread_wins_over_the_job_on_both_destinations() {
+    let (cloud_url, mut cloud_rx) = endpoint(ok).await;
+    let (app_url, mut app_rx) = endpoint(ok).await;
+    let exporter = exporter(Limits::default());
+    exporter.configure_cloud(cloud(&cloud_url));
+    exporter.configure_app(Some(AppConfig::with_endpoint(&app_url)));
+    exporter.open_job(key("AJ_1"), identity("AJ_1"));
+    exporter.register_job(&key("AJ_1"), recording());
+    exporter.record(span(
+        "agent_run",
+        Some("AJ_1"),
+        vec![("lk.thread_id".into(), "AT_run".into())],
+    ));
+    assert!(exporter.flush(None, LIMIT).await);
+    for rx in [&mut cloud_rx, &mut app_rx] {
+        let span = only_span(&received(rx)[0]);
+        assert_eq!(attr(&span.attributes, "lk.thread_id").cloned(), string("AT_run"));
+        assert_eq!(attr(&span.attributes, "thread_id"), None);
+        assert_eq!(attr(&span.attributes, "job_id").cloned(), string("AJ_1"));
+    }
+}
+
+#[tokio::test]
+async fn cloud_report_logs_prefer_the_session_thread_and_fall_back_to_the_job() {
+    use crate::export::session_report::{self, ReportOutputs};
+    use lk_agents_abi::telemetry::report::{RecordingOptions, SessionReport};
+
+    let (url, mut rx) = endpoint(ok).await;
+    let exporter = exporter(Limits::default());
+    exporter.configure_cloud(cloud(&url));
+    let job = key("AJ_1");
+    exporter.open_job(job.clone(), identity("AJ_1"));
+    exporter.register_job(&job, recording());
+    let report = SessionReport { job_id: "AJ_1".into(), ..Default::default() };
+    let clock = crate::clock::RealClock::new();
+    for (thread, expected) in [(Some("AT_session"), "AT_session"), (None, "AT_1")] {
+        let outputs =
+            ReportOutputs { thread, exporter: Some(&exporter), cloud: None, clock: &clock };
+        session_report::export(outputs, &job, &report, &RecordingOptions::default(), false, LIMIT)
+            .await
+            .unwrap();
+        let logs: ExportLogsServiceRequest = received(&mut rx)[0].decode();
+        let record = &logs.resource_logs[0].scope_logs[0].log_records[0];
+        assert_eq!(attr(&record.attributes, "lk.thread_id").cloned(), string(expected));
+        assert_eq!(attr(&record.attributes, "thread_id"), None);
+    }
+}
+
 // Catches: Cloud stripping `lk.pii.*` itself (ingest does), Cloud keeping GenAI content or
 // exception text for a redacted session, the application endpoint receiving PII without
 // `allow_pii`, at any depth, or `configure(metadata=)` missing from Cloud's copy or overriding
@@ -374,6 +429,8 @@ async fn each_destination_applies_its_own_content_policy() {
         app.metadata = vec![
             ("deployment.environment".into(), "prod".into()),
             ("lk.job_id".into(), "forged".into()),
+            ("thread_id".into(), "stale".into()),
+            ("lk.thread_id".into(), "stale".into()),
         ];
         exporter.configure_app(Some(app));
         exporter.open_job(key("AJ_1"), identity("AJ_1"));
@@ -389,6 +446,8 @@ async fn each_destination_applies_its_own_content_policy() {
         assert_eq!(attr(a, "gen_ai.request.model").cloned(), string("gpt"));
         assert_eq!(attr(a, "deployment.environment").cloned(), string("prod"));
         assert_eq!(attr(a, "lk.job_id").cloned(), string("AJ_1"));
+        assert_eq!(attr(a, "thread_id"), None);
+        assert_eq!(attr(a, "lk.thread_id").cloned(), string("AT_1"));
         let event = &cloud.events[0].attributes;
         let message = if redaction { REDACTED_EXCEPTION } else { "secret failure" };
         assert_eq!(attr(event, "exception.message").cloned(), string(message));
@@ -406,6 +465,7 @@ async fn each_destination_applies_its_own_content_policy() {
         assert_eq!(attr(&options.values, "lk.pii.keyterms").is_some(), allow_pii);
         assert_eq!(attr(&options.values, "model").cloned(), string("gpt"));
         assert_eq!(attr(a, "job_id").cloned(), string("AJ_1"));
+        assert_eq!(attr(a, "lk.thread_id").cloned(), string("AT_1"));
         assert_eq!(attr(a, "deployment.environment").cloned(), string("prod"));
         assert_eq!(attr(a, "lk.redaction.enabled"), None, "session flags are Cloud's");
         let message = if allow_pii { "secret failure" } else { REDACTED_EXCEPTION };
@@ -459,6 +519,12 @@ async fn cloud_metrics_are_delta_per_job_and_application_metrics_cumulative() {
     let labels = &cloud[0].1[0].1;
     assert_eq!(attr(labels, "model_name").cloned(), string("gpt"));
     assert_eq!(attr(labels, "job_id").cloned(), string("AJ_1"));
+    for (_, points) in &cloud {
+        for (_, labels) in points {
+            assert_eq!(attr(labels, "thread_id"), None);
+            assert_eq!(attr(labels, "lk.thread_id").cloned(), string("AT_1"));
+        }
+    }
     assert_eq!(attr(labels, "room_id").cloned(), string("RM_AJ_1"));
 
     let app: Vec<_> = received(&mut app_rx).iter().map(sums).collect();
@@ -467,7 +533,30 @@ async fn cloud_metrics_are_delta_per_job_and_application_metrics_cumulative() {
         app.iter().map(|(t, p)| (*t, p[0].0)).collect::<Vec<_>>(),
         [(cumulative, 5), (cumulative, 109)]
     );
-    assert_eq!(app[0].1[0].1.len(), 1, "only declared labels");
+    for (_, points) in app {
+        for (_, labels) in points {
+            assert_eq!(labels.len(), 1, "only declared labels");
+            assert_eq!(attr(&labels, "model_name").cloned(), string("gpt"));
+        }
+    }
+}
+
+// Catches: an unresolved thread reported as an empty ID or a room ID.
+#[tokio::test]
+async fn cloud_metrics_omit_thread_labels_without_a_resolved_thread() {
+    let (url, mut rx) = endpoint(ok).await;
+    let exporter = exporter(Limits::default());
+    exporter.configure_cloud(cloud(&url));
+    exporter.open_job(key("AJ_2"), identity("AJ_2"));
+    exporter.register_job(&key("AJ_2"), recording());
+    exporter.record(counter(Some("AJ_2"), 1));
+    assert!(exporter.flush(None, LIMIT).await);
+
+    let (_, points) = sums(&received(&mut rx)[0]);
+    let labels = &points[0].1;
+    assert_eq!(attr(labels, "job_id").cloned(), string("AJ_2"));
+    assert_eq!(attr(labels, "thread_id"), None);
+    assert_eq!(attr(labels, "lk.thread_id"), None);
 }
 
 // Catches: a full queue blocking or growing instead of dropping.

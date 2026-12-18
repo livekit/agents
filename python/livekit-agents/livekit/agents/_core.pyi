@@ -183,7 +183,10 @@ from ._generated._core_stt import (
 from ._generated._core_telemetry import (
     Tagger as Tagger,
     TelemetrySpan as TelemetrySpan,
+    _core_Attribution as _core_Attribution,
+    _core_conversation_keys as _core_conversation_keys,
     _core_LoopWatch as _core_LoopWatch,
+    _core_process_fields as _core_process_fields,
     _core_telemetry_export as _core_telemetry_export,
     _core_telemetry_install as _core_telemetry_install,
     _core_telemetry_shutdown as _core_telemetry_shutdown,

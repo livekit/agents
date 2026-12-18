@@ -19,10 +19,12 @@ use lk_agents_abi::telemetry::spans::common::{self, SdkResource, SessionFlags};
 
 use super::config::{CloudRecording, ProcessIdentity, SessionIdentity};
 
-/// Sets each key, replacing a producer's value: the stamp is the one place identity is written.
+/// A record's conversation fields take precedence over the job fallback. Other job fields
+/// are authoritative. Application metadata and host attributes cannot set conversation keys.
 pub(crate) fn stamp(attributes: &mut KeyValues, stamp: &KeyValues) {
     for (key, value) in stamp {
         match attributes.iter_mut().find(|(k, _)| k == key) {
+            Some(_) if common::ConversationAttributes::is_key(key.as_ref()) => {}
             Some(slot) => slot.1 = value.clone(),
             None => attributes.push((key.clone(), value.clone())),
         }
@@ -43,10 +45,11 @@ fn identity(process: &ProcessIdentity, job: &SessionIdentity) -> common::Session
     }
 }
 
-/// What the application destination stamps on a job's spans, before its content policy.
-pub(crate) fn app_stamp(process: &ProcessIdentity, job: &SessionIdentity) -> KeyValues {
+/// Job attributes for application spans and all Cloud signals.
+pub(crate) fn job_stamp(process: &ProcessIdentity, job: &SessionIdentity) -> KeyValues {
     let mut out = KeyValues::new();
     identity(process, job).write(&mut out);
+    common::ConversationAttributes::voice(job.thread.as_deref()).write(&mut out);
     out
 }
 
@@ -57,7 +60,7 @@ pub(crate) fn cloud_stamp(
     job: &SessionIdentity,
     recording: &CloudRecording,
 ) -> KeyValues {
-    let mut out = app_stamp(process, job);
+    let mut out = job_stamp(process, job);
     let simulation = recording.simulation.as_ref();
     SessionFlags {
         redaction: recording.redaction,

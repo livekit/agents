@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Mapping
 from types import TracebackType
-from typing import TypeAlias
+from typing import TYPE_CHECKING, TypeAlias
+
+from . import _core
+from ._generated import semconv
+
+if TYPE_CHECKING:
+    from .telemetry import _TelemetryContext
 
 DEV_LEVEL = 23
 TRACE_LEVEL = 5
@@ -69,27 +74,47 @@ logger: Logger = logging.getLogger("livekit.agents")  # type: ignore[assignment]
 logging.setLoggerClass(_logger_class)
 
 
-# Set by LiveKit Cloud on deployed agents and inherited by job processes; unset elsewhere.
-_deployed_region = os.environ.get("LIVEKIT_REGION_NAME") or None
+_CONVERSATION_KEYS = frozenset(_core._core_conversation_keys())
 
 
-class _GlobalLogFieldsFilter(logging.Filter):
-    # Never overwrites an attribute already on the record, so extra={"region": ...} wins.
+def _add_context(record: logging.LogRecord, fallback: _TelemetryContext | None = None) -> None:
+    from . import telemetry
+
+    context = telemetry._active_context()
+    if context is telemetry._process and fallback is not None:
+        context = fallback
+    if not getattr(record, "_lk_native", False):
+        for key in _CONVERSATION_KEYS:
+            record.__dict__.pop(key, None)
+    fields = context.log_fields
+    if fallback is not None and "job_id" not in fields:
+        # Startup logs can already have dispatch fields before recording starts.
+        fields = {
+            k: v for k, v in fallback.log_fields.items() if k not in _CONVERSATION_KEYS
+        } | fields
+    for key, value in fields.items():
+        if key == semconv.LK_PII_ROOM_NAME and hasattr(record, "room"):
+            continue
+        record.__dict__.setdefault(key, value)
+
+
+class _LogFieldsFilter(logging.Filter):
+    """Fill missing fields after logging has merged the caller's extra fields."""
+
+    def __init__(self, fields: dict[str, object]) -> None:
+        super().__init__()
+        self.fields = fields
+        self.context: _TelemetryContext | None = None
+
     def filter(self, record: logging.LogRecord) -> bool:
-        if _deployed_region is not None and not hasattr(record, "region"):
-            record.region = _deployed_region
-
+        _add_context(record, self.context)
+        for key, value in self.fields.items():
+            record.__dict__.setdefault(key, value)
         return True
 
 
-_global_log_fields_filter = _GlobalLogFieldsFilter()
+class _GlobalLogFieldsFilter(_LogFieldsFilter):
+    def __init__(self) -> None:
+        from . import telemetry
 
-
-def _add_global_log_fields(handler: logging.Handler) -> None:
-    # A filter, not a record factory: the factory runs before makeRecord applies `extra`,
-    # so a user-provided extra={"region": ...} would raise KeyError.
-    if _deployed_region is None:
-        return
-
-    if _global_log_fields_filter not in handler.filters:
-        handler.addFilter(_global_log_fields_filter)
+        super().__init__(dict(telemetry._process_fields().log_fields))

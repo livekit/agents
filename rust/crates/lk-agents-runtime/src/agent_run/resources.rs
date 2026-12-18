@@ -60,6 +60,19 @@ struct Hydration {
 }
 
 impl Inner {
+    fn attribution(&self) -> crate::telemetry::Attribution {
+        let mut identity = self.tasks.attribution();
+        if let Some(thread) = self
+            .opened
+            .get()
+            .and_then(|opened| opened.activation.as_ref())
+            .and_then(ContextStore::resolved_thread_id)
+        {
+            identity.thread = Some(thread.into());
+        }
+        identity
+    }
+
     async fn acquire(&self) -> Outcome {
         let inputs = self.inputs.lock().take().ok_or(ResourceError::Closed)?;
         let mut acquired = Opened::default();
@@ -128,6 +141,13 @@ impl Inner {
             hydration.closed = true;
             (std::mem::take(&mut hydration.views), std::mem::take(&mut hydration.bindings))
         };
+        Self::release(views, bindings);
+    }
+
+    fn release(
+        views: impl IntoIterator<Item = Arc<dyn ContextHydration>>,
+        bindings: impl IntoIterator<Item = Arc<dyn BindingCleanup>>,
+    ) {
         for binding in bindings {
             if let Err(error) = binding.release() {
                 log::warn!(target: lk_agents_abi::LOG_TARGET, "the session binding could not release: {error}");
@@ -141,12 +161,17 @@ impl Inner {
     }
 
     async fn run(self: Arc<Self>, started: Settle, closed: Settle) {
-        let mut started = Some(started);
-        let mut result = if self.closing.is_cancelled() {
+        let result = if self.closing.is_cancelled() {
             Err(ResourceError::Cancelled)
         } else {
             self.acquire().await
         };
+        crate::telemetry::logs::scope(self.attribution(), self.serve(result, started, closed))
+            .await;
+    }
+
+    async fn serve(&self, mut result: Outcome, started: Settle, closed: Settle) {
+        let mut started = Some(started);
         if result.is_ok() {
             if self.closing.is_cancelled() {
                 result = Err(ResourceError::Cancelled);
@@ -213,6 +238,12 @@ impl Drop for RunResources {
 }
 
 impl RunResources {
+    /// Returns the activation's thread or the caller's fallback. Fails until open completes.
+    pub(crate) fn attribution(&self) -> Result<crate::telemetry::Attribution, ResourceError> {
+        self.0.ready()?;
+        Ok(self.0.attribution())
+    }
+
     pub(crate) async fn settle_session(&self, success: bool) -> Outcome {
         if let Some(activation) = self.0.opened.get().and_then(|opened| opened.activation.as_ref())
         {
@@ -255,10 +286,13 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
         activation: Option<ContextStore>,
         partition_key: String,
         toolsets: Vec<Arc<dyn ToolsetHooks>>,
+        cx: lk_agents_abi::telemetry::Cx,
     ) -> Result<Self, ResourceError> {
         let plan = StoragePlan::new(namespace.is_some(), thread_id.is_some(), activation.is_some())
             .ok_or(ResourceError::ThreadStorage)?;
         let ((started_tx, started), (closed_tx, closed)) = (signal::once(), signal::once());
+        let tasks = Arc::new(TaskSet::default());
+        tasks.bind_owner(cx.attribution());
         Ok(Self(Arc::new(Inner {
             env: env.clone(),
             lifecycle: Mutex::default(),
@@ -267,7 +301,7 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
             opened: OnceLock::new(),
             toolsets: crate::toolsets::group::Group::new(env, toolsets),
             hydration: Mutex::default(),
-            tasks: Arc::default(),
+            tasks,
             closing: tokio_util::sync::CancellationToken::new(),
             settle: Mutex::new(Some((started_tx, closed_tx))),
             started,
@@ -311,37 +345,23 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
         if !self.0.plan.own_activation {
             return;
         }
-        let retired = {
-            let mut hydration = self.0.hydration.lock();
-            if hydration.closed {
-                Some(view)
-            } else {
-                hydration.views.push(view);
-                None
-            }
-        };
-        if let Some(view) = retired
-            && let Err(error) = view.release()
-        {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "the run's context hydration could not release: {error}");
+        let mut hydration = self.0.hydration.lock();
+        if !hydration.closed {
+            hydration.views.push(view);
+            return;
         }
+        drop(hydration);
+        crate::telemetry::logs::with(self.0.attribution(), || Inner::release([view], []));
     }
 
     fn retain_binding(&self, view: Arc<dyn BindingCleanup>) {
-        let retired = {
-            let mut hydration = self.0.hydration.lock();
-            if hydration.closed {
-                Some(view)
-            } else {
-                hydration.bindings.push(view);
-                None
-            }
-        };
-        if let Some(view) = retired
-            && let Err(error) = view.release()
-        {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "the session binding could not release: {error}");
+        let mut hydration = self.0.hydration.lock();
+        if !hydration.closed {
+            hydration.bindings.push(view);
+            return;
         }
+        drop(hydration);
+        crate::telemetry::logs::with(self.0.attribution(), || Inner::release([], [view]));
     }
 
     fn aclose(&self) -> BoxFuture<'static, Outcome> {
@@ -351,10 +371,10 @@ impl lk_agents_abi::agent::resources::RunResources for RunResources {
     }
     fn rollback(&self) -> BoxFuture<'static, ()> {
         let closed = self.aclose();
-        Box::pin(async move {
+        Box::pin(crate::telemetry::logs::scope(self.0.attribution(), async move {
             if let Err(error) = closed.await {
                 log::warn!(target: lk_agents_abi::LOG_TARGET, "the failed run's resources could not close: {error}");
             }
-        })
+        }))
     }
 }

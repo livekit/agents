@@ -23389,6 +23389,58 @@ pub mod telemetry {
     use pyo3::prelude::*;
 
     // Declared in rust/crates/lk-agents-abi/src/telemetry/host.rs.
+    static PROCESS_FIELDS: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn process_fields_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::telemetry::host::ProcessFields,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::telemetry::host::ProcessFields {
+            sdk_version,
+            cloud_agent_id,
+            deployment_id,
+            log_fields,
+        } = value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item(
+            "sdk_version",
+            ::pyo3::IntoPyObjectExt::into_bound_py_any(sdk_version, py)?,
+        )?;
+        kwargs.set_item(
+            "cloud_agent_id",
+            match cloud_agent_id {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        kwargs.set_item(
+            "deployment_id",
+            match deployment_id {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        kwargs.set_item("log_fields", {
+            let d = ::pyo3::types::PyDict::new(py);
+            for (k, x) in log_fields {
+                d.set_item(
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(k, py)?,
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+                )?;
+            }
+            d.into_any()
+        })?;
+        crate::py_calls::call(
+            PROCESS_FIELDS
+                .import(py, "livekit.agents._generated.telemetry", "ProcessFields")?
+                .as_any(),
+            (),
+            Some(&kwargs),
+        )
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/telemetry/host.rs.
     pub fn ended_span_from_py(
         obj: &pyo3::Bound<'_, pyo3::PyAny>,
     ) -> pyo3::PyResult<::lk_agents_abi::telemetry::host::EndedSpan> {
@@ -24162,6 +24214,34 @@ pub mod telemetry {
                 v.extract::<::std::string::String>()
             })?,
         })
+    }
+
+    pub fn report_job_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::telemetry::report::ReportJob,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::telemetry::report::ReportJob {
+            job_id,
+            room_id,
+            room,
+            agent_name,
+            sdk_version,
+        } = value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item("job_id", ::pyo3::IntoPyObjectExt::into_bound_py_any(job_id, py)?)?;
+        kwargs.set_item("room_id", ::pyo3::IntoPyObjectExt::into_bound_py_any(room_id, py)?)?;
+        kwargs.set_item("room", ::pyo3::IntoPyObjectExt::into_bound_py_any(room, py)?)?;
+        kwargs
+            .set_item("agent_name", ::pyo3::IntoPyObjectExt::into_bound_py_any(agent_name, py)?)?;
+        kwargs.set_item(
+            "sdk_version",
+            ::pyo3::IntoPyObjectExt::into_bound_py_any(sdk_version, py)?,
+        )?;
+        crate::py_calls::call(
+            REPORT_JOB.import(py, "livekit.agents._generated.telemetry", "ReportJob")?.as_any(),
+            (),
+            Some(&kwargs),
+        )
     }
 }
 

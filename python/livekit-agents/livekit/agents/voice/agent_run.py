@@ -110,6 +110,9 @@ class RunHooks:
     does not phrase its questions, the agent facing the person does.
     """
 
+    telemetry: telemetry._TelemetryContext = dataclasses.field(
+        kw_only=True, default=telemetry._process
+    )
     checkpoint: Callable[[], Awaitable[bool]] | None = None
     on_result: Callable[[RunResult[Any]], None] | None = None
     output: _core._core_HandlerTurn | None = None
@@ -134,6 +137,10 @@ _HooksToken = tuple[contextvars.Token[RunHooks | None], contextvars.Token[Any]]
 
 
 def set_run_hooks(hooks: RunHooks | None) -> _HooksToken:
+    if hooks is not None:
+        parent = telemetry._job_context()
+        thread = hooks.store._activation.resolved_thread_id if hooks.store is not None else None
+        hooks.telemetry = telemetry._TelemetryContext(parent.native.with_thread(thread))
     # the turn is a root: a door reached in process from another run's tool is not nested in it
     return _run_hooks.set(hooks), _BindingContextVar.set(None)
 
@@ -157,11 +164,16 @@ class _TextRun(Generic[Context_T]):
         self.agent = agent
         self.context = context
         self.hooks = hooks
+        attribution = telemetry._current_context()
+        if hooks is not None and hooks.store is not None:
+            attribution = attribution.with_thread(hooks.store._activation.resolved_thread_id)
+        self.telemetry = telemetry._TelemetryContext(attribution)
         self.thread = hooks.thread if hooks is not None else None
         self._store: ContextStore | None = None
         self.llm_conn_options = conn_options
-        self.agent_tools = tools_for_run(agent.tools, RunContext(function_call=None, run=self))
-        self.tools = ToolContext(self.agent_tools)
+        with telemetry._preparing_tools(self.telemetry):
+            self.agent_tools = tools_for_run(agent.tools, RunContext(function_call=None, run=self))
+            self.tools = ToolContext(self.agent_tools)
         self.runner: (
             _core.AgentRunner | _core.TextSessionRunner | _core._core_LocalInteraction | None
         ) = None
@@ -221,6 +233,8 @@ class _TextRun(Generic[Context_T]):
             if self._store is None:
                 self._store = ContextStore(activation=resources.activation)
                 resources.retain_hydration(self._store)
+        if resolved := self.store._activation.resolved_thread_id:
+            self.telemetry = self.telemetry.with_thread(resolved)
 
 
 def run_resources(
@@ -228,13 +242,14 @@ def run_resources(
 ) -> _core._core_RunResources:
     thread = hooks.thread if hooks is not None else None
     store = hooks.store if hooks is not None else None
-    return _core._core_RunResources(
-        thread._storage.threads if thread is not None else None,
-        thread.id if thread is not None else None,
-        store._activation if store is not None else None,
-        thread._partition_key if thread is not None else DEFAULT_PARTITION_KEY,
-        [tool for run in runs for tool in run.agent_tools if isinstance(tool, Toolset)],
-    )
+    with telemetry._preparing_tools(runs[0].telemetry):
+        return _core._core_RunResources(
+            thread._storage.threads if thread is not None else None,
+            thread.id if thread is not None else None,
+            store._activation if store is not None else None,
+            thread._partition_key if thread is not None else DEFAULT_PARTITION_KEY,
+            [tool for run in runs for tool in run.agent_tools if isinstance(tool, Toolset)],
+        )
 
 
 async def start_run(

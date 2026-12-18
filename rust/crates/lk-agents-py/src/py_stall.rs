@@ -56,7 +56,7 @@ struct Watched {
     /// The loop's OS thread (`threading.get_native_id()`).
     os_thread: u64,
     parent: Option<telemetry::record::SpanContext>,
-    job: Option<String>,
+    attribution: telemetry::Attribution,
     /// The process runs this job alone: its other running threads join the job's profile.
     whole_process: bool,
     last_beat: AtomicU64,
@@ -66,26 +66,25 @@ struct Watched {
 }
 
 impl telemetry::host::LoopWatch for LoopWatch {
+    type Attribution = lk_agents_runtime::net::export::host::HostAttribution;
+
     fn new(
         os_thread: u64,
         parent: Option<telemetry::record::SpanContext>,
-        job: Option<String>,
+        job: Option<Arc<Self::Attribution>>,
         whole_process: bool,
     ) -> Self {
         let watched = Arc::new(Watched {
             os_thread,
             parent: parent.and_then(telemetry::record::SpanContext::valid),
-            job,
+            attribution: job.map(|owner| owner.context.clone()).unwrap_or_default(),
             whole_process,
             last_beat: AtomicU64::new(now()),
             closed: CancellationToken::new(),
             profile: Arc::default(),
         });
-        if let Some(job) = &watched.job {
-            telemetry::profile::register(
-                telemetry::record::JobKey(job.clone()),
-                watched.profile.clone(),
-            );
+        if let Some(job) = watched.attribution.job.as_deref() {
+            telemetry::profile::register(job.clone(), watched.profile.clone());
         }
         detector().watch(watched.clone());
         LoopWatch(watched)
@@ -109,8 +108,8 @@ impl Drop for LoopWatch {
 impl Watched {
     fn close(&self) {
         self.closed.cancel();
-        if let Some(job) = &self.job {
-            telemetry::profile::forget(&telemetry::record::JobKey(job.clone()), &self.profile);
+        if let Some(job) = self.attribution.job.as_deref() {
+            telemetry::profile::forget(job, &self.profile);
         }
     }
 }
@@ -370,7 +369,7 @@ impl Stall {
         Some(telemetry::LoopStall {
             duration: Duration::from_nanos(end.saturating_sub(self.since)),
             parent: watched.parent,
-            job: watched.job.clone(),
+            attribution: watched.attribution.clone(),
             stack,
             import,
             state,
@@ -525,7 +524,10 @@ mod tests {
         let watched = Arc::new(Watched {
             os_thread,
             parent: None,
-            job: Some(job.into()),
+            attribution: telemetry::Attribution {
+                job: Some(Arc::new(telemetry::record::JobKey(job.into()))),
+                ..Default::default()
+            },
             whole_process,
             last_beat: AtomicU64::new(0),
             closed: CancellationToken::new(),
@@ -557,7 +559,7 @@ mod tests {
         beat(&e, 420 * MS);
         let stalled = e.check(440 * MS, false, None).record.expect("recorded on the next beat");
         assert_eq!(stalled.duration, Duration::from_millis(400));
-        assert_eq!(stalled.job.as_deref(), Some("AJ_1"));
+        assert_eq!(stalled.attribution.job.as_deref().unwrap().0, "AJ_1");
         assert!(
             stalled.state == telemetry::record::StallState::Ended && stalled.stack.is_none(),
             "no sample, no stack"

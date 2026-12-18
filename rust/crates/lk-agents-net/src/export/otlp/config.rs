@@ -33,24 +33,13 @@ pub struct ProcessIdentity {
     pub deployment_id: Option<String>,
 }
 
-impl ProcessIdentity {
-    pub fn from_env(sdk_name: SdkName, sdk_version: impl Into<String>) -> Self {
-        let var = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
-        ProcessIdentity {
-            sdk_name,
-            sdk_version: sdk_version.into(),
-            cloud_agent_id: var("LIVEKIT_AGENT_ID"),
-            deployment_id: var("LIVEKIT_AGENT_DEPLOYMENT"),
-        }
-    }
-}
-
 /// The session's identity, known when its job is received; `None` is unknown and never stamped.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SessionIdentity {
     pub room_id: Option<String>,
     pub job_id: Option<String>,
     pub room_name: Option<String>,
+    pub thread: Option<String>,
     pub agent_name: Option<String>,
 }
 

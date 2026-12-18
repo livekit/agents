@@ -336,8 +336,7 @@ impl VoiceSession {
             // The room's own IO first, under `session_start`; its events join the driver's queue,
             // one stream, one order.
             room_io.clone().start(builder.startup());
-            let (job, session_span) =
-                (builder.trace.job().cloned(), builder.opening().session.context);
+            let session = cx.under::<telemetry::AgentSession>(builder.opening().session.context);
             builder.room_io_events = Some(room_io.clone());
 
             let tts_adapter = executor.tts_adapter();
@@ -389,8 +388,7 @@ impl VoiceSession {
             // The job's loop stalls are counted on this session.
             let stalled = peer.clone();
             let stalls = crate::telemetry::watch_stalls(
-                job,
-                session_span,
+                session,
                 Arc::new(move |duration| {
                     let _ = stalled.queue.send(
                         lk_agents_voice::agent_session::VoiceEvent::EventLoopBlocked(duration),
@@ -460,7 +458,7 @@ impl VoiceSession {
         let opening =
             self.open(executor, remote.clone(), move |runner| Box::pin(drain.run(runner)))?;
         let room_io = self.room_io.clone();
-        Ok(Box::pin(async move {
+        Ok(Box::pin(telemetry::logs::scope(self.tasks.attribution(), async move {
             let connect = async {
                 match &job {
                     Some(job) => job.connect(&startup).await,
@@ -475,7 +473,7 @@ impl VoiceSession {
             }
             room_io.session_started().map_err(|error| StartFailed::Driver(error.to_string()))?;
             Ok(())
-        }))
+        })))
     }
 
     /// `None` detaches. Safe before or after `open`.

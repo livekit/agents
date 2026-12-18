@@ -297,14 +297,35 @@ the recording decision separately from the application endpoint's admission.
 | Temporality | delta | cumulative unless configured |
 | Transport | OTLP/HTTP protobuf, gzip, with the job's Cloud token | OTLP/HTTP protobuf with configured headers |
 
-The identity stamp is the one place job identity is written. It uses protocol's
-shared keys, and also the spellings Cloud's consumers read today, until they read
-the shared keys:
+Rust captures the process fields at the first logging or exporter setup.
+The host retains that snapshot for both. At dispatch, Rust copies the job ID,
+room ID, room name and agent name for logs and session reports.
 
-| Identity | Shared key (protocol) | Also written for current Cloud consumers |
+Storage supplies the conversation thread only after it resolves.
+
+The binding passes an immutable Rust `Attribution` handle on each call.
+A nested run can change its conversation fields without changing the caller's context.
+Native text runs inherit the caller's job ID for logs. Their spans and measurements
+start from a fresh trace context with no active job for routing or Cloud recording.
+Application spans keep the host's job and conversation at span start, even if
+another task ends them.
+
+Rust carries these fields in `Cx` for spans and in task-local storage for logs.
+A session or stream binds its own tasks once. Other tasks inherit the caller's
+context. The log bridge captures the fields before it queues the record.
+Only an active job can enable job recording.
+
+On spans and logs, the resolved run or session thread takes precedence over
+the job thread. Cloud metrics use the job thread. Application metrics omit it.
+
+The exporter writes the room and job aliases for existing Cloud consumers.
+Structured logs and OTLP records use the same key for the resolved thread.
+
+| Identity | Namespaced key | Additional key |
 | --- | --- | --- |
 | Room session | `lk.room_id` | `room_id` (ingest room association, the session view, Agent Insights) |
 | Job | `lk.job_id` | `job_id` |
+| Conversation thread (spans, logs and Cloud metrics) | `lk.thread_id` | |
 | Room name | `lk.pii.room_name` | |
 | Agent | `lk.agent_name`, `lk.cloud_agent_id`, `lk.deployment_id` (agents registry) | |
 | SDK (resource) | `lk.sdk.name`, `lk.sdk.version` | |

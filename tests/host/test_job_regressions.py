@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
+import json
 import logging
 import sys
 import types
@@ -16,11 +18,12 @@ import pytest
 from aiohttp import web
 
 from livekit import api
-from livekit.agents import Agent, JobContext, Plugin, VoiceSession, _core
+from livekit.agents import Agent, JobContext, Plugin, VoiceSession, _core, cli
 from livekit.agents.beta import EndCallTool, ToolCalledEvent
 from livekit.agents.http import client as http
 from livekit.agents.ipc import load_preload_modules
 from livekit.agents.job import get_job_context
+from livekit.agents.storage import Storage
 from livekit.agents.voice import CloseEvent
 from livekit.protocol import agent, models
 from tests.fakes import FakeLLM, tool_call
@@ -28,6 +31,121 @@ from tests.fakes import FakeLLM, tool_call
 from .conftest import RunJob
 
 KEY, SECRET = "server-key", "server-secret-at-least-32-bytes-long"
+
+
+@pytest.mark.parametrize("resolved", [True, False])
+async def test_job_logs_carry_only_the_resolved_thread(
+    run_job: RunJob,
+    thread_storage: Storage,
+    caplog: pytest.LogCaptureFixture,
+    resolved: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    thread_id = (
+        (await thread_storage.threads.create_thread()).thread_id if resolved else "AT_missing"
+    )
+
+    async def entrypoint(ctx: JobContext) -> None:
+        ctx.log_context_fields["lk.thread_id"] = "AT_stale"
+        logging.getLogger("app").warning("inside job", extra={"lk.thread_id": "AT_requested"})
+        ctx.shutdown("done")
+
+    job = agent.Job(id="AJ_logs", room=models.Room(name="logs"), thread_id=thread_id)
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    handler = cli.setup_logging("info", "json")
+    try:
+        await run_job(entrypoint, job, storage=thread_storage)
+        logging.getLogger("app").warning("outside job", extra={"lk.thread_id": "AT_stale"})
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+    lines = [json.loads(line) for line in output.getvalue().splitlines() if "inside job" in line]
+    [logged] = lines
+    assert "thread_id" not in logged
+    assert logged.get("lk.thread_id") == (thread_id if resolved else None)
+    inside, outside = [r for r in caplog.records if r.name == "app"]
+    assert getattr(inside, "lk.thread_id", None) == (thread_id if resolved else None)
+    assert not hasattr(outside, "lk.thread_id")
+    assert "AT_stale" not in output.getvalue()
+
+
+def test_reused_job_id_does_not_reuse_dispatch_fields() -> None:
+    root = _core._core_Attribution()
+    first = root.for_job(agent.Job(id="AJ_same", room=models.Room(name="first")), "v")
+    second = root.for_job(agent.Job(id="AJ_same", room=models.Room(name="second")), "v")
+    run = first.with_thread("AT_run")
+    assert run.with_thread(None).thread == "AT_run"
+    assert run.with_thread("").thread == "AT_run"
+    assert run.same_job(first)
+    assert not run.same_job(second)
+    rebound = run.with_job_from(second)
+    assert rebound.log_fields["lk.pii.room_name"] == "second"
+    assert rebound.thread == "AT_run"
+    assert run.log_fields["lk.pii.room_name"] == "first"
+    assert "lk.thread_id" not in second.log_fields
+
+
+async def test_report_uses_dispatch_fields_after_the_job_changes(run_job: RunJob) -> None:
+    async def entrypoint(ctx: JobContext) -> None:
+        ctx.job.room.sid = "RM_changed"
+        ctx.job.room.name = "changed"
+        ctx.job.agent_name = "changed"
+        report = ctx._report_job
+        assert (report.room_id, report.room, report.agent_name) == ("RM_original", "room", "desk")
+        ctx.shutdown("done")
+
+    await run_job(
+        entrypoint,
+        agent.Job(
+            id="AJ_report",
+            room=models.Room(sid="RM_original", name="room"),
+            agent_name="desk",
+        ),
+    )
+
+
+async def test_job_version_fields_override_defaults_but_preserve_extra(
+    run_job: RunJob, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from livekit.agents.log import _GlobalLogFieldsFilter
+
+    # A preceding handler could add job fields to the shared record before this filter runs.
+    monkeypatch.setattr(logging.getLogger(), "handlers", [caplog.handler])
+    from livekit.agents import telemetry
+
+    monkeypatch.setattr(telemetry, "_fields", None)
+    monkeypatch.delenv("LIVEKIT_DEPLOYED_AGENT_VERSION", raising=False)
+    monkeypatch.setenv("LIVEKIT_AGENT_VERSION", "host")
+    logger = logging.getLogger("test.versions")
+
+    async def entrypoint(ctx: JobContext) -> None:
+        ctx.log_context_fields["lk.agent_version"] = "job"
+        ctx.log_context_fields["room"] = "masked"
+        logger.warning("job")
+        logger.warning("explicit", extra={"lk.agent_version": "explicit", "room": "custom"})
+        ctx.shutdown("done")
+
+    fields_filter = _GlobalLogFieldsFilter()
+    caplog.handler.addFilter(fields_filter)
+    try:
+        await run_job(entrypoint, agent.Job(id="AJ_versions", room=models.Room(name="private")))
+        logger.warning("outside")
+    finally:
+        caplog.handler.removeFilter(fields_filter)
+    assert all("lk.pii.room_name" not in vars(r) for r in caplog.records if r.name == logger.name)
+    assert [getattr(r, "room", None) for r in caplog.records if r.name == logger.name] == [
+        "masked",
+        "custom",
+        None,
+    ]
+    assert [
+        getattr(r, "lk.agent_version", None) for r in caplog.records if r.name == logger.name
+    ] == [
+        "job",
+        "explicit",
+        "host",
+    ]
 
 
 @pytest.fixture
@@ -216,8 +334,9 @@ async def test_inference_headers_name_the_room_and_job_but_no_unconnected_partic
     assert "X-LiveKit-Agent-ID" not in headers
 
 
+@pytest.mark.parametrize("resolved", [True, False])
 async def test_an_entrypoint_failure_is_logged_with_its_exception(
-    run_job: RunJob, caplog: pytest.LogCaptureFixture
+    run_job: RunJob, caplog: pytest.LogCaptureFixture, thread_storage: Storage, resolved: bool
 ) -> None:
     """An exception escaping the entrypoint is logged with its message.
     https://github.com/livekit/agents/pull/244"""
@@ -225,9 +344,19 @@ async def test_an_entrypoint_failure_is_logged_with_its_exception(
     async def entrypoint(ctx: JobContext) -> None:
         raise RuntimeError("unhandled-entrypoint-regression")
 
-    await run_job(entrypoint, agent.Job(id="AJ_unhandled"), fake_job=False)
+    thread_id = (
+        (await thread_storage.threads.create_thread()).thread_id if resolved else "AT_missing"
+    )
+    job = agent.Job(id="AJ_unhandled", thread_id=thread_id)
+    await run_job(entrypoint, job, storage=thread_storage, fake_job=False)
 
-    assert "unhandled exception while running the job task" in caplog.text
+    record = next(
+        r
+        for r in caplog.records
+        if "unhandled exception while running the job task" in r.getMessage()
+    )
+    assert getattr(record, "job_id", None) == job.id
+    assert getattr(record, "lk.thread_id", None) == (thread_id if resolved else None)
     assert "unhandled-entrypoint-regression" in caplog.text
 
 

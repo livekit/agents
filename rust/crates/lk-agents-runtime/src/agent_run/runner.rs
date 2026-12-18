@@ -59,7 +59,7 @@ impl AgentRunner for Runner {
     }
 
     fn run(&self, request: RunRequest) -> Result<Updates, Invalid> {
-        self.start(request, None)
+        self.start(request, None, self.tracer.root())
     }
 
     fn run_stream(
@@ -68,9 +68,9 @@ impl AgentRunner for Runner {
         stream: Arc<Self::Stream>,
         resources: Arc<Self::Resources>,
     ) -> Result<(), Invalid> {
-        stream.bind(resources, || {
+        stream.bind(resources, |cx| {
             let invocation = request.invocation_id.clone();
-            let updates = self.start(request, Some(stream.output()))?;
+            let updates = self.start(request, Some(stream.output()), cx)?;
             let usage = updates.run.usage();
             Ok(Box::new(crate::run_stream::input::Direct {
                 source: Box::new(updates),
@@ -128,6 +128,7 @@ impl Runner {
         &self,
         request: RunRequest,
         fallback: Option<super::output::Target>,
+        cx: telemetry::Cx,
     ) -> Result<Updates, Invalid> {
         let target = request.output.clone().map(super::output::Target::Handler).or(fallback);
         let ChatItem::Message(mut message) = request.message else {
@@ -153,7 +154,7 @@ impl Runner {
         };
         let parent = request.parent.and_then(telemetry::SpanContext::valid);
         let span = telemetry::start(
-            &self.tracer.root().continuing(parent),
+            &cx.continuing(parent),
             telemetry::AgentRun {
                 operation: telemetry::GenAiOperation::InvokeAgent,
                 agent_name: self.definition.name.clone(),

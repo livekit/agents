@@ -298,6 +298,11 @@ impl<D: SpanDecl> ScopedSpan<D> {
         &self.cx
     }
 
+    /// A request can resolve or create its thread after the span starts.
+    pub fn set_thread(&mut self, thread: &str) {
+        self.cx = self.cx.clone().with_thread(Some(thread));
+    }
+
     /// Ends the span; `None`: dropped without `end`, cancelled.
     fn finish(&self, outcome: Option<&dyn SpanEnd<D>>) {
         let Some(mut open) = self.open.lock().take() else { return };
@@ -320,6 +325,7 @@ impl<D: SpanDecl> ScopedSpan<D> {
             });
         }
         let every = EverySpan {
+            conversation: self.cx.conversation_attributes(),
             conversation_id: self.cx.conversation().map(str::to_owned),
             error_type: error.map(|e| e.error_type()),
             cancelled: outcome.is_none().then_some(true),

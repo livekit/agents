@@ -42,10 +42,9 @@ from ._generated.public_job import *  # noqa: F403
 from ._generated.telemetry import ReportJob, SessionReport as SessionReport
 from ._generated.types import ATTRIBUTE_SIMULATOR_DISPATCH
 from .http import client as http_client
-from .log import logger
+from .log import _CONVERSATION_KEYS, _add_context, _GlobalLogFieldsFilter, logger
 from .types import NotGivenOr
 from .utils import is_given, wait_for_participant
-from .version import __version__
 
 _JobContextVar = contextvars.ContextVar["JobContext"]("agents_job_context")
 
@@ -165,9 +164,11 @@ class _ContextLogFieldsFilter(logging.Filter):
                     return True
 
         for key, value in self.job_ctx._log_fields.items():
-            if not hasattr(record, key):
+            if key not in _CONVERSATION_KEYS and not hasattr(record, key):
                 setattr(record, key, value)
 
+        # A process job also owns records drained outside the caller's Python context.
+        _add_context(record, self.job_ctx._telemetry)
         return True
 
 
@@ -184,6 +185,7 @@ class JobContext:
         *,
         proc: JobProcess,
         info: RunningJobInfo,
+        attribution: telemetry._TelemetryContext,
         room: rtc.Room,
         run: _core.JobRun,
         server_env: dict[str, str],
@@ -194,6 +196,7 @@ class JobContext:
         self._info = info
         self._room = room
         self._run = run
+        self._telemetry = attribution
         # The first session is the primary one, which the job reports.
         self._sessions: list[VoiceSession] = []
 
@@ -216,7 +219,13 @@ class JobContext:
     def _on_setup(self) -> None:
         root_logger = logging.getLogger()
         for handler in root_logger.handlers:
-            handler.addFilter(self._log_filter)
+            # Job fields take precedence over process defaults, after the caller's extra.
+            for index, existing in enumerate(handler.filters):
+                if isinstance(existing, _GlobalLogFieldsFilter):
+                    handler.filters.insert(index, self._log_filter)
+                    break
+            else:
+                handler.addFilter(self._log_filter)
             self._handlers_with_filter.append(handler)
 
     async def _snapshot_session(self) -> None:
@@ -305,13 +314,9 @@ class JobContext:
 
     @functools.cached_property
     def _report_job(self) -> ReportJob:
-        return ReportJob(
-            job_id=self.job.id,
-            room_id=self.job.room.sid,
-            room=self.job.room.name,
-            agent_name=self.job.agent_name,
-            sdk_version=__version__,
-        )
+        job = self._telemetry.native.report_job
+        assert job is not None
+        return job
 
     @functools.cached_property
     def api(self) -> api.LiveKitAPI:

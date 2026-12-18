@@ -89,6 +89,7 @@ impl super::Implementations for Selected {
     type FallbackStt = ::lk_agents_runtime::inference::fallback::FallbackStt;
     type InferenceStt = ::lk_agents_runtime::inference::stt::GatewayStt;
     type SttStreamAdapter = ::lk_agents_runtime::inference::stt::stream_adapter::StreamAdapter;
+    type HostAttribution = ::lk_agents_runtime::net::export::host::HostAttribution;
     type HostSpan = ::lk_agents_runtime::net::export::host::HostSpan;
     type Telemetry = ::lk_agents_runtime::telemetry::Telemetry;
     type LoopWatch = crate::py_stall::LoopWatch;

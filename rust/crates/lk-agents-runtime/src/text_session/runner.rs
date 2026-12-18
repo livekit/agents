@@ -298,7 +298,7 @@ impl TextSessionRunner for Runner {
     }
 
     fn run(&self, request: TextSessionRequest) -> Result<Updates, Invalid> {
-        self.run_with_output(request, None)
+        self.run_with_output(request, None, self.tracer.root())
     }
 
     fn run_stream(
@@ -307,8 +307,8 @@ impl TextSessionRunner for Runner {
         stream: Arc<Self::Stream>,
         resources: Arc<Self::Resources>,
     ) -> Result<(), Invalid> {
-        stream.bind(resources, || {
-            let updates = self.run_with_output(request, Some(stream.output()))?;
+        stream.bind(resources, |cx| {
+            let updates = self.run_with_output(request, Some(stream.output()), cx)?;
             let control =
                 self.control.lock().as_ref().cloned().expect("started session owns control");
             Ok(Box::new(crate::run_stream::input::Session {
@@ -391,6 +391,7 @@ impl Runner {
         &self,
         request: TextSessionRequest,
         fallback: Option<crate::agent_run::output::Target>,
+        cx: telemetry::Cx,
     ) -> Result<Updates, Invalid> {
         let output =
             request.output.clone().map(crate::agent_run::output::Target::Handler).or(fallback);
@@ -413,7 +414,7 @@ impl Runner {
                 )?;
             live::attach(port, request, agents, self.clock.clone(), output)?
         } else {
-            start(self, spawner, agents, request, output)?
+            start(self, spawner, agents, request, output, cx)?
         };
         *current = Some(control);
         Ok(updates)
@@ -426,6 +427,7 @@ fn start(
     agents: BTreeMap<String, TextSessionAgent>,
     request: TextSessionRequest,
     output_target: Option<crate::agent_run::output::Target>,
+    cx: telemetry::Cx,
 ) -> Result<(Updates, Control), Invalid> {
     let clock = runner.clock.clone();
     let ChatItem::Message(message) = request.message.clone() else {
@@ -558,7 +560,7 @@ fn start(
         agents,
         request,
         clock: clock.clone(),
-        cx: runner.tracer.root(),
+        cx,
         spawner: spawner.clone(),
         events_tx,
         progress: progress.clone(),

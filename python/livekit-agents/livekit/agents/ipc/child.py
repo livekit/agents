@@ -36,7 +36,7 @@ from ..job import (
     _JobContextVar,
     callable_name,
 )
-from ..log import logger
+from ..log import _LogFieldsFilter, logger
 from ..storage import DEFAULT_PARTITION_KEY, Storage, _call_thread
 from ..utils import aio, log_exceptions
 
@@ -65,7 +65,7 @@ def job_main(args: JobArgs) -> None:
     _core.init(_core.Role.Job)
     os.environ.update(args.env)
     job_proc = _JobProc(args, JobExecutorType.PROCESS)
-    log_to_stdout(args.log_config, args.logger_levels, job_proc.log_fields)
+    log_to_stdout(args.log_config, args.logger_levels, job_proc.log_filter)
     serve_parent(cast("socket.socket | PipeEnd", args.mp_cch), job_proc)
 
     import traceback
@@ -105,7 +105,7 @@ class _JobProc:
         self._executor_type = executor_type
         self._server_env = dict(args.env)
         self._tasks = aio.TaskSet()
-        self.log_fields: dict[str, Any] = {"pid": os.getpid()}
+        self.log_filter = _LogFieldsFilter({"pid": os.getpid()})
         self._client: _core.IpcClient
         self._loop_monitor = telemetry._LoopMonitor()
 
@@ -124,13 +124,21 @@ class _JobProc:
         _preload._step("the local inference models", _preload._local_inference_models)
 
     async def _core_start_job(self, job: StartJob) -> _core.JobRun:
-        run = self._start_job(job.info)
-        if self._args.storage is not None:
-            self._job_ctx._thread = await _call_thread(
-                self._args.storage, job.info.job, partition_key=self._args.partition_key
-            )
-        await self._job_ctx._prepare_store(self._args.partition_key)
-        thread = self._job_ctx._thread
+        token = telemetry._starting.set(telemetry._process)
+        try:
+            run = self._start_job(job.info)
+            if self._args.storage is not None:
+                self._job_ctx._thread = await _call_thread(
+                    self._args.storage, job.info.job, partition_key=self._args.partition_key
+                )
+            thread = self._job_ctx.thread
+            if thread is not None:
+                self._job_ctx._telemetry = self._job_ctx._telemetry.with_thread(thread.id)
+                self.log_filter.context = self._job_ctx._telemetry
+                telemetry._starting.set(telemetry._job_context().with_thread(thread.id))
+            await self._job_ctx._prepare_store(self._args.partition_key)
+        finally:
+            telemetry._starting.reset(token)
         # The root span must exist before the job task can run.
         run.start_trace(job, thread.id if thread is not None else None)
         job_task = self._tasks.spawn(self._run_job_task(), name="job_task")
@@ -145,8 +153,12 @@ class _JobProc:
         await self._tasks.aclose()
 
     def _start_job(self, info: RunningJobInfo) -> _core.JobRun:
-        job = info.job
-        self.log_fields.update(job_id=job.id, room=job.room.name, room_id=job.room.sid)
+        attribution = telemetry._TelemetryContext(
+            telemetry._job_context().native.for_job(
+                info.job, telemetry._process_fields().sdk_version
+            )
+        )
+        self.log_filter.context = attribution
         if info.fake_job:
             self._room = cast(rtc.Room, _mock_room())
         else:
@@ -168,6 +180,7 @@ class _JobProc:
         self._job_ctx = JobContext(
             proc=self._job_proc,
             info=info,
+            attribution=attribution,
             room=self._room,
             run=self._run,
             server_env=self._server_env,
@@ -207,7 +220,8 @@ class _JobProc:
     async def _core_start_entrypoint(self) -> asyncio.Task[None]:
         # Here so stalls are parented under the entrypoint's span, current at this point.
         self._loop_monitor.start(
-            self._job_ctx.job.id, whole_process=self._executor_type == JobExecutorType.PROCESS
+            self._job_ctx._telemetry.native,
+            whole_process=self._executor_type == JobExecutorType.PROCESS,
         )
         return self._in_job(self._args.job_entrypoint_fnc(self._job_ctx), "job_user_entrypoint")
 
@@ -245,24 +259,13 @@ def thread_main(args: JobArgs) -> None:
 
 
 def log_to_stdout(
-    config: tuple[LogLevel, LogStyle] | None, levels: dict[str, int], fields: dict[str, Any]
+    config: tuple[LogLevel, LogStyle] | None, levels: dict[str, int], log_filter: _LogFieldsFilter
 ) -> None:
     from ..cli import setup_logging
 
-    setup_logging(*(config or ("warn", "json"))).addFilter(_Stamp(fields))
+    setup_logging(*(config or ("warn", "json"))).addFilter(log_filter)
     for name, level in levels.items():
         logging.getLogger(name).setLevel(level)
-
-
-class _Stamp(logging.Filter):
-    def __init__(self, fields: dict[str, Any]) -> None:
-        super().__init__()
-        self._fields = fields
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        for key, value in self._fields.items():
-            record.__dict__.setdefault(key, value)
-        return True
 
 
 class PipeEnd:

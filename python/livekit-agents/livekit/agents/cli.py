@@ -24,7 +24,7 @@ from ._generated.cli import (
 from ._generated.worker_options import ProcessOptions
 from .http import client as http_client
 from .job import JobExecutorType
-from .log import _add_global_log_fields, logger
+from .log import _GlobalLogFieldsFilter, logger
 from .utils.aio import TaskSet, close_loop
 from .worker import AgentServer
 
@@ -171,7 +171,7 @@ def setup_logging(log_level: LogLevel, style: LogStyle = "json") -> logging.Hand
     encoding = (getattr(sys.stdout, "encoding", None) or "").lower().replace("_", "-")
     handler = _LineHandler()
     handler.setFormatter(_LogFormatter(style, ensure_ascii=encoding not in ("utf-8", "utf8")))
-    _add_global_log_fields(handler)
+    handler.addFilter(_GlobalLogFieldsFilter())
     root = logging.getLogger()
     root.addHandler(handler)
     level = _core.host_log_level(log_level)

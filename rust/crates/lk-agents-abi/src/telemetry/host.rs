@@ -4,6 +4,45 @@ use serde_json::Value;
 
 use super::record::{SpanContext, SpanKind};
 
+/// Process fields captured before either logging or the exporter starts.
+#[crate::host(record(module = "telemetry", emit))]
+#[derive(Debug, Clone)]
+pub struct ProcessFields {
+    pub sdk_version: String,
+    pub cloud_agent_id: Option<String>,
+    pub deployment_id: Option<String>,
+    pub log_fields: BTreeMap<String, String>,
+}
+
+/// Immutable attribution for host callbacks. The active native job controls routing.
+#[crate::host(class(name = "_core_Attribution", pid = false))]
+pub trait HostAttribution: Send + Sync + Sized + 'static {
+    #[host(new)]
+    fn new() -> Self;
+
+    #[host(call)]
+    fn for_job(&self, job: crate::worker::job::Job, sdk_version: String) -> Self;
+
+    #[host(call)]
+    fn with_thread(&self, thread: Option<String>) -> Self;
+
+    #[host(call)]
+    fn with_job_from(&self, parent: &Self) -> Self;
+
+    /// Compare dispatches by ownership, even when a job ID is reused.
+    #[host(call)]
+    fn same_job(&self, parent: &Self) -> bool;
+
+    #[host(getter)]
+    fn report_job(&self) -> Option<super::report::ReportJob>;
+
+    #[host(getter)]
+    fn thread(&self) -> Option<String>;
+
+    #[host(getter)]
+    fn log_fields(&self) -> BTreeMap<String, String>;
+}
+
 /// A span started through the host's OpenTelemetry API (an application span, or a framework span
 /// around host-only code). Ended once; recorded by the process's exporter.
 #[crate::host(class(name = "TelemetrySpan"))]
@@ -11,9 +50,10 @@ pub trait HostSpan: Send + Sync + Sized + 'static {
     /// What the hosting process lends the class: its tracer.
     #[host(env)]
     type Env;
+    #[host(class(name = "_core_Attribution"))]
+    type Attribution: HostAttribution;
 
-    /// `parent`: the current span, `None` for a new trace. `ids`: a span the host already started (an SDK span the bridge forwards). `job`: the
-    /// job it belongs to.
+    /// A missing parent starts a trace. The SDK bridge supplies IDs for an existing span.
     #[host(new)]
     #[allow(clippy::too_many_arguments, reason = "Preserve the public Python signature")]
     fn new(
@@ -24,7 +64,7 @@ pub trait HostSpan: Send + Sync + Sized + 'static {
         #[host(kw, default = None)] kind: Option<SpanKind>,
         #[host(kw, default = None)] start_time: Option<u64>,
         #[host(kw, default = None)] ids: Option<SpanContext>,
-        #[host(kw, default = None)] job: Option<String>,
+        #[host(kw, default = None)] attribution: Option<std::sync::Arc<Self::Attribution>>,
     ) -> Self;
 
     #[host(getter)]
@@ -91,12 +131,23 @@ pub trait SpanFacade {
 /// The process's telemetry: the application endpoint, message capture and the export counters.
 #[crate::host(functions(pid = false))]
 pub trait Telemetry {
+    #[host(class(name = "_core_Attribution"))]
+    type Attribution: HostAttribution;
+
+    #[host(function)]
+    fn _core_conversation_keys() -> Vec<String>;
+
+    #[host(function)]
+    fn _core_process_fields(sdk_version: String) -> ProcessFields;
+
     /// Starts the process's exporter, stamping `sdk_version`, with the application endpoint from
     /// the `OTEL_EXPORTER_OTLP_*` environment, and the process's product statistics unless they
     /// are opted out of. Later calls do nothing.
     #[host(function)]
     fn _core_telemetry_install(
         sdk_version: String,
+        #[host(kw, default = None)] cloud_agent_id: Option<String>,
+        #[host(kw, default = None)] deployment_id: Option<String>,
         #[host(kw, default = None)] python_version: Option<String>,
     );
 
@@ -111,9 +162,12 @@ pub trait Telemetry {
     ) -> Result<(), TelemetryConfigError>;
 
     /// Records a span the application's OpenTelemetry SDK ended (the bridge of an SDK provider),
-    /// counted on `job`'s sessions.
+    /// using the context captured when the span started.
     #[host(function)]
-    fn _core_telemetry_export(span: EndedSpan, #[host(kw, default = None)] job: Option<String>);
+    fn _core_telemetry_export(
+        span: EndedSpan,
+        #[host(kw, default = None)] attribution: Option<std::sync::Arc<Self::Attribution>>,
+    );
 
     /// Whether model request and response messages and judge explanations are recorded.
     #[host(function, name = "set_capture_content", path = "livekit.agents.telemetry")]
@@ -129,6 +183,9 @@ pub trait Telemetry {
 /// with the loop thread's stack where it can be read. Beats take no lock.
 #[crate::host(class(name = "_core_LoopWatch"))]
 pub trait LoopWatch: Send + Sync + Sized + 'static {
+    #[host(class(name = "_core_Attribution"))]
+    type Attribution: HostAttribution;
+
     /// Watches the loop running on OS thread `os_thread` (`threading.get_native_id()`); its
     /// stalls go under `parent` and count on `job`'s sessions. `whole_process`: the process runs
     /// this job alone (the process executor), so its other running Python threads join the job's
@@ -137,7 +194,7 @@ pub trait LoopWatch: Send + Sync + Sized + 'static {
     fn new(
         os_thread: u64,
         #[host(kw, default = None)] parent: Option<SpanContext>,
-        #[host(kw, default = None)] job: Option<String>,
+        #[host(kw, default = None)] job: Option<std::sync::Arc<Self::Attribution>>,
         #[host(kw, default = false)] whole_process: bool,
     ) -> Self;
 

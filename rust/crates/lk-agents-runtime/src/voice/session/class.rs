@@ -939,6 +939,7 @@ impl VoiceSession {
         opening: telemetry::Opening,
     ) {
         if let Stage::Ready(ready) = &mut *self.stage.lock() {
+            self.tasks.bind_owner(trace.attribution());
             ready.builder.trace = lk_agents_telemetry::with_clock(&trace, self.time.clock());
             ready.builder.job_ids = job_ids;
             ready.builder.opening = Some(opening);
@@ -957,7 +958,7 @@ impl VoiceSession {
         let eot = self.host.eot.clone().filter(|_| was_running);
         let hooks = self.host.hooks.clone().filter(|_| was_running);
         let closed = Arc::clone(&self.host.closed);
-        Box::pin(async move {
+        Box::pin(telemetry::logs::scope(self.tasks.attribution(), async move {
             closed
                 .get_or_init(|| async move {
                     if let Some(hooks) = &hooks
@@ -987,7 +988,7 @@ impl VoiceSession {
                     }
                 })
                 .await;
-        })
+        }))
     }
 }
 

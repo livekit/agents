@@ -145,9 +145,10 @@ pub trait Implementations: 'static {
     type FallbackStt: ::lk_agents_abi::stt::fallback::FallbackStt;
     type InferenceStt: ::lk_agents_abi::stt::inference::InferenceStt;
     type SttStreamAdapter: ::lk_agents_abi::stt::stream_adapter::SttStreamAdapter;
-    type HostSpan: ::lk_agents_abi::telemetry::host::HostSpan;
-    type Telemetry: ::lk_agents_abi::telemetry::host::Telemetry;
-    type LoopWatch: ::lk_agents_abi::telemetry::host::LoopWatch;
+    type HostAttribution: ::lk_agents_abi::telemetry::host::HostAttribution;
+    type HostSpan: ::lk_agents_abi::telemetry::host::HostSpan<Attribution = Self::HostAttribution>;
+    type Telemetry: ::lk_agents_abi::telemetry::host::Telemetry<Attribution = Self::HostAttribution>;
+    type LoopWatch: ::lk_agents_abi::telemetry::host::LoopWatch<Attribution = Self::HostAttribution>;
     type SessionReportFunctions: ::lk_agents_abi::telemetry::report::SessionReportFunctions;
     type Tagger: ::lk_agents_abi::telemetry::report::Tagger;
     type TextSessionRunner: ::lk_agents_abi::text_session::TextSessionRunner<
@@ -418,7 +419,10 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<stt::InferenceSttStream>()?;
     m.add_class::<stt::SttStreamAdapter>()?;
     m.add_class::<stt::SttAdapterStream>()?;
+    m.add_class::<telemetry::CoreAttribution>()?;
     m.add_class::<telemetry::TelemetrySpan>()?;
+    m.add_function(wrap_pyfunction!(telemetry::_core_conversation_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(telemetry::_core_process_fields, m)?)?;
     m.add_function(wrap_pyfunction!(telemetry::_core_telemetry_install, m)?)?;
     m.add_function(wrap_pyfunction!(telemetry::configure, m)?)?;
     m.add_function(wrap_pyfunction!(telemetry::_core_telemetry_export, m)?)?;

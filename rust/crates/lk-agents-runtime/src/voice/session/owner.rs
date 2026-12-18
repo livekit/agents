@@ -156,6 +156,18 @@ struct Selection {
 }
 
 impl Inner {
+    fn attribution(&self) -> telemetry::Attribution {
+        let mut identity =
+            self.startup.get().map(|startup| startup.trace.attribution()).unwrap_or_default();
+        identity.thread = self.resolved_thread().map(Arc::from);
+        identity
+    }
+
+    fn resolved_thread(&self) -> Option<&str> {
+        let startup = self.startup.get()?;
+        startup.storage.resolved_thread().or(startup.trace.thread())
+    }
+
     /// Reports and avatar item events share the running session's recording timeline.
     fn wall(&self) -> std::time::SystemTime {
         self.session.get().map_or_else(|| self.env.clock.wall(), |session| session.time.wall())
@@ -261,11 +273,21 @@ impl Inner {
         }))
     }
 
-    async fn open(self: &Arc<Self>, startup: Startup) -> Result<(), StartFailed> {
+    async fn open(self: &Arc<Self>, mut startup: Startup) -> Result<(), StartFailed> {
+        let storage = startup.storage.clone();
+        let ready = storage.open_ready(&startup.trace).await?;
+        if let Some(thread) = ready.thread() {
+            startup.trace = startup.trace.with_thread(Some(thread));
+        }
+        telemetry::logs::scope(startup.trace.attribution(), self.start_ready(startup, ready)).await
+    }
+
+    async fn start_ready(
+        self: &Arc<Self>,
+        startup: Startup,
+        ready: &super::storage::Opened,
+    ) -> Result<(), StartFailed> {
         let Startup { storage, host, trace, job_ids, mut opening } = startup;
-        let ready = storage.open_ready(&trace).await?;
-        // `gen_ai.conversation.id` is the call's thread.
-        let trace = trace.with_conversation(ready.thread());
         // Startup work runs under `session_start`, reserved before the driver opens it.
         let starting = trace.clone().under::<telemetry::SessionStart>(opening.start.context);
         let bindings = host.prepare(&starting).await?.bindings();
@@ -349,8 +371,8 @@ impl Inner {
     fn start_failed(&self, error: &StartFailed) {
         let Some(startup) = self.startup.get() else { return };
         let job = startup.trace.job().map(|job| job.0.as_str());
-        let thread = startup.storage.supplied_thread();
-        log::error!(target: lk_agents_abi::LOG_TARGET, job_id = job, thread_id = thread; "the session could not start: {error}");
+        let thread = self.resolved_thread();
+        log::error!(target: lk_agents_abi::LOG_TARGET, job_id = job; "the session could not start: {error}");
         if self.session.get().is_some() {
             return;
         }
@@ -359,6 +381,7 @@ impl Inner {
             parent: trace.span(),
             job: trace.job().cloned(),
             conversation: thread.map(str::to_owned),
+            thread: thread.map(str::to_owned),
             job_ids: startup.job_ids.clone(),
             ids: Some(telemetry::seeded_ids(telemetry::random_seed())),
             opening: Some(startup.opening),
@@ -464,6 +487,10 @@ impl Inner {
     }
 
     async fn cleanup(&self, reason: CloseReason, drain: bool) {
+        telemetry::logs::scope(self.attribution(), self.finish(reason, drain)).await;
+    }
+
+    async fn finish(&self, reason: CloseReason, drain: bool) {
         if let Some(session) = self.session.get() {
             session.close_session(reason, drain).await;
         }
@@ -580,7 +607,14 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
                     ),
                     None => (None, Default::default()),
                 };
-                let trace = self.0.env.tracer.root().continuing(cx.span()).with_job(job);
+                let trace = self
+                    .0
+                    .env
+                    .tracer
+                    .root()
+                    .continuing(cx.span())
+                    .with_attribution(cx.attribution())
+                    .with_job(job);
                 // Reserved here: the room connects and toolsets set up under them before the
                 // driver opens them.
                 let cx = &trace;
@@ -597,9 +631,15 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
                     spawner.as_ref(),
                     "session startup",
                     Box::pin(async move {
-                        let result = inner.open(startup).await;
+                        let result = telemetry::logs::scope(
+                            startup.trace.attribution(),
+                            inner.open(startup),
+                        )
+                        .await;
                         if let Err(error) = &result {
-                            inner.start_failed(error);
+                            telemetry::logs::with(inner.attribution(), || {
+                                inner.start_failed(error)
+                            });
                             // A failed open is terminal and settles every resource acquired so far.
                             let owner = inner.lifecycle.lock().close();
                             let closed = matches!(owner, CloseOwner::Close { .. })

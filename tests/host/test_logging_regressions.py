@@ -10,7 +10,8 @@ from typing import Literal
 
 import pytest
 
-from livekit.agents import cli, log as agent_log
+from livekit.agents import cli
+from livekit.agents.version import __version__
 
 
 @pytest.mark.parametrize("style", ["json", "dev", "console"])
@@ -43,7 +44,7 @@ def test_logging_keeps_scope_user_fields_and_style_without_changing_record_facto
     """Logging preserves user fields and rendering; https://github.com/livekit/agents/pull/4040 https://github.com/livekit/agents/pull/4142 https://github.com/livekit/agents/pull/4146 https://github.com/livekit/agents/pull/4169."""
     output = io.StringIO()
     monkeypatch.setattr(sys, "stdout", output)
-    monkeypatch.setattr(agent_log, "_deployed_region", "cloud-region")
+    monkeypatch.setenv("LIVEKIT_REGION_NAME", "cloud-region")
     factory = logging.getLogRecordFactory()
     handler = cli.setup_logging("info", "json")
     try:
@@ -59,6 +60,83 @@ def test_logging_keeps_scope_user_fields_and_style_without_changing_record_facto
     finally:
         logging.getLogger().removeHandler(handler)
         handler.close()
+
+
+def test_stdout_reserves_conversation_fields_but_keeps_os_thread_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    handler = cli.setup_logging("info", "json")
+    reserved = {"lk.thread_id"}
+    try:
+        logging.getLogger("customer.startup").info(
+            "starting", extra={"thread_id": 42, **dict.fromkeys(reserved, "stale")}
+        )
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+
+    record = json.loads(output.getvalue())
+    assert record["thread_id"] == 42
+    assert reserved.isdisjoint(record)
+
+
+@pytest.mark.parametrize("value", ["hosted", "", None])
+def test_log_version_fields_before_job_start(
+    monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    from livekit.agents import telemetry
+
+    monkeypatch.setattr(telemetry, "_fields", None)
+    monkeypatch.delenv("LIVEKIT_DEPLOYED_AGENT_VERSION", raising=False)
+    for name, suffix in [("LIVEKIT_AGENT_VERSION", "v2"), ("LIVEKIT_AGENT_DEPLOYMENT", "blue")]:
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, f"{value}-{suffix}" if value else "")
+
+    handler = cli.setup_logging("info", "json")
+    try:
+        logger = logging.getLogger("customer.startup")
+        monkeypatch.setenv("LIVEKIT_AGENT_VERSION", "changed")
+        telemetry._install()
+        assert telemetry._process_fields().log_fields.get("lk.agent_version") == (
+            f"{value}-v2" if value else None
+        )
+        logger.info("starting")
+        custom = {
+            "lk.agent_version": "custom",
+            "lk.deployment_id": "test",
+            "lk.sdk.version": "override",
+        }
+        logger.info("ready", extra=custom)
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+
+    default, explicit = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert {"sdk_version", "agent_version", "agent_deployment"}.isdisjoint(default)
+    assert default["lk.sdk.version"] == __version__
+    assert "lk.thread_id" not in default and "thread_id" not in default
+    if value:
+        assert default["lk.agent_version"] == "hosted-v2"
+        assert default["lk.deployment_id"] == "hosted-blue"
+    else:
+        assert "lk.agent_version" not in default
+        assert "lk.deployment_id" not in default
+    assert custom.items() <= explicit.items()
+
+
+def test_deployed_version_takes_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
+    from livekit.agents import telemetry
+
+    monkeypatch.setattr(telemetry, "_fields", None)
+    monkeypatch.setenv("LIVEKIT_DEPLOYED_AGENT_VERSION", "deployed")
+    monkeypatch.setenv("LIVEKIT_AGENT_VERSION", "local")
+    assert telemetry._process_fields().log_fields.get("lk.agent_version") == "deployed"
 
 
 class _Customer:

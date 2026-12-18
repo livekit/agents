@@ -235,6 +235,16 @@ impl Forwarder {
         }
         let mut key_values = Vec::new();
         let _ = record.key_values().visit(&mut KeyValues(&mut key_values));
+        if record.target() == lk_agents_abi::LOG_TARGET {
+            let identity = lk_agents_runtime::telemetry::logs::current();
+            if let Some(context) = identity {
+                context.log_fields(|key, value| {
+                    if !key_values.iter().any(|(name, _)| name == key) {
+                        key_values.push((key.to_owned(), Field::Str(value.to_owned())));
+                    }
+                });
+            }
+        }
         let line = Line {
             level: record.level(),
             target: record.target().to_owned(),
@@ -410,6 +420,8 @@ fn emit(py: Python<'_>, line: &Line) -> PyResult<()> {
         return Ok(());
     }
     let extra = PyDict::new(py);
+    // The drain thread has no caller context. Keep the fields captured on the emitting task.
+    extra.set_item("_lk_native", true)?;
     let mut exc_text = None;
     for (key, value) in &line.key_values {
         match value {
