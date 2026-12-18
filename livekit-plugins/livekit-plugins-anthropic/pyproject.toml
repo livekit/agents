@@ -23,7 +23,7 @@ classifiers = [
 ]
 dependencies = [
     "livekit-agents>=1.9.6",
-    "anthropic>=1.8,<2",
+    "anthropic>=2.17,<3",
     "httpx2",
 ]
 
