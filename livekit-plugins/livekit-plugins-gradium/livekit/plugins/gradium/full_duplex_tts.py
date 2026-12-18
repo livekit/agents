@@ -26,7 +26,8 @@ import base64
 import json
 import os
 import re
-from collections.abc import AsyncIterable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -415,14 +416,32 @@ class FullDuplexChunkedStream(tts.ChunkedStream):
 
 
 class FullDuplexSynthesizeStream(tts.SynthesizeStream):
-    """A single Gradium session ending at the first flush after text."""
+    """A single Gradium session for a script with at least one dialogue line."""
 
     def __init__(self, *, tts: FullDuplexTTS, conn_options: APIConnectOptions):
         super().__init__(tts=tts, conn_options=conn_options)
         self._tts: FullDuplexTTS = tts
         self._opts = replace(tts._opts)
+        self._has_parsed_lines = False
+
+    def _has_synthesizable_text(self) -> bool:
+        return self._has_parsed_lines
+
+    async def _parse_lines(self) -> AsyncGenerator[Line, None]:
+        parser = _ScriptParser(self._opts.speaker)
+        has_input = False
+        async for data in self._input_ch:
+            if isinstance(data, str):
+                has_input = True
+                for line in parser.push(data):
+                    yield line
+            elif has_input:
+                break
+        for line in parser.flush():
+            yield line
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        self._has_parsed_lines = False
         request_id = utils.shortuuid()
         output_emitter.initialize(
             request_id=request_id,
@@ -431,49 +450,28 @@ class FullDuplexSynthesizeStream(tts.SynthesizeStream):
             mime_type="audio/pcm",
             stream=True,
         )
-        # A flush before the first text does not start a session.
-        async for first_text in self._input_ch:
-            if isinstance(first_text, str):
-                break
-        else:
-            return
+        try:
+            async with aclosing(self._parse_lines()) as lines:
+                first_line = await anext(lines, None)
+                if first_line is None:
+                    return
 
-        parser = _ScriptParser(self._opts.speaker)
-        lines = utils.aio.Chan[Line]()
+                async def all_lines(first: Line) -> AsyncGenerator[Line, None]:
+                    yield first
+                    async for line in lines:
+                        yield line
 
-        async def forward_input(text: str) -> None:
-            try:
-                for line in parser.push(text):
-                    lines.send_nowait(line)
-                async for data in self._input_ch:
-                    if not isinstance(data, str):
-                        break
-                    for line in parser.push(data):
-                        lines.send_nowait(line)
-                for line in parser.flush():
-                    lines.send_nowait(line)
-            finally:
-                lines.close()
-
-        output_emitter.start_segment(segment_id=utils.shortuuid())
-        tasks = [
-            asyncio.create_task(forward_input(first_text)),
-            asyncio.create_task(
-                self._tts._run_session(
+                self._has_parsed_lines = True
+                output_emitter.start_segment(segment_id=utils.shortuuid())
+                await self._tts._run_session(
                     self._opts,
-                    lines,
+                    all_lines(first_line),
                     output_emitter,
                     timeout=self._conn_options.timeout,
                     on_text_sent=self._mark_started,
                 )
-            ),
-        ]
-        try:
-            await asyncio.gather(*tasks)
             output_emitter.end_segment()
         except APIError:
             raise
         except Exception as e:
             raise _to_api_error(e, request_id) from e
-        finally:
-            await utils.aio.gracefully_cancel(*tasks)

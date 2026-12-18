@@ -754,6 +754,36 @@ async def test_full_duplex_stream_finishes_at_flush_and_new_stream_resets_speake
     assert first_ws.sent[-1] == second_ws.sent[-1] == {"type": "end_of_stream"}
 
 
+async def test_full_duplex_stream_skips_scripts_with_only_speaker_tags():
+    tts, session, _ = _make_full_duplex_tts([])
+    opts = APIConnectOptions(max_retry=2, retry_interval=0, timeout=5)
+
+    async with tts.stream(conn_options=opts) as stream:
+        stream.push_text("<speaker ")
+        stream.push_text("id='1'></speaker>")
+        stream.end_input()
+        assert [audio async for audio in stream] == []
+
+    assert session.connects == []
+
+
+async def test_full_duplex_stream_retries_when_dialogue_produces_no_audio():
+    first_ws = FakeWebSocket([READY, EOS])
+    second_ws = FakeWebSocket([READY, AUDIO, EOS])
+    session = FakeSession(first_ws, second_ws)
+    tts = FullDuplexTTS(
+        voice_ids=VOICES,
+        api_key="test-key",
+        http_session=session,  # type: ignore[arg-type]
+    )
+    opts = APIConnectOptions(max_retry=1, retry_interval=0, timeout=5)
+
+    await _drain_stream(tts, opts, speaker_tag(1), "Hello.", speaker_tag(0))
+
+    assert len(session.connects) == 2
+    assert _sent_lines(first_ws) == _sent_lines(second_ws) == [(1, "Hello.")]
+
+
 async def test_full_duplex_sends_options_and_speaker_ids_unchecked():
     # Beyond the voice count, the plugin does not validate: a speaker without a voice and
     # out-of-range tuning go to the server as given, so the server stays the only judge of
