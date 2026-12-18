@@ -320,6 +320,16 @@ Only an active job can enable job recording.
 On spans and logs, the resolved run or session thread takes precedence over
 the job thread. Cloud metrics use the job thread. Application metrics omit it.
 
+The job process sends its worker `ToParent::ResolvedThread` with the thread and
+channel of the job's root `Cx` at the job's start, and of the primary session's
+`Cx` when that session starts. It sends only a thread that differs from the last
+one sent, and a fake job sends none. The worker forwards a valid `AT_` ID of a job
+it holds in an `UpdateJobStatus` that repeats `JS_RUNNING`, because the server
+applies the status of every update. The status updates themselves carry no thread.
+A thread that resolves before the launch receipt waits for it. The worker drops a
+thread for a job that ended. A2A and standalone text runs have no worker job and
+send nothing.
+
 The exporter writes the room and job aliases for existing Cloud consumers.
 Structured logs and OTLP records use the same keys for the thread and channel.
 A batched A2A run uses the last message's channel. Each live invocation uses

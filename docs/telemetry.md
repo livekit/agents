@@ -52,6 +52,11 @@ runs use `text`.
 The SDK ignores `lk.channel`, `lk.thread_id`, and `thread_id` in process metadata
 and application span attributes. Application metrics and Prometheus omit these labels.
 
+A job also tells the LiveKit server the thread it resolved and its channel, so the
+server records the thread the job used and not only the one its dispatch named. The
+job reports again when its session resolves a different thread. A job that resolves
+no thread reports none.
+
 A signal's own variable overrides the shared one. The destination speaks OTLP/HTTP protobuf; `OTEL_EXPORTER_OTLP_PROTOCOL` set to anything
 else logs a warning and is ignored. Arguments override the environment. A later call replaces the earlier
 configuration for records exported afterwards. `OTEL_SERVICE_NAME` and

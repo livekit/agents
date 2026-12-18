@@ -131,6 +131,15 @@ pub fn job_thread(job: &Job) -> Option<&str> {
     Some(job.thread_id.as_str()).filter(|id| !id.is_empty())
 }
 
+/// The thread a job resolved and the channel its conversation runs on, as its telemetry names
+/// them. The dispatch may name another thread, or none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ResolvedThread {
+    pub thread_id: String,
+    pub channel: Option<String>,
+}
+
 /// The job as its protobuf bytes on the job process channel.
 #[cfg(feature = "serde")]
 mod proto_bytes {

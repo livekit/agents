@@ -10,13 +10,13 @@ use lk_agents_abi::worker::ipc::{JobCompletion, JobRunnerOptions, JobStatus};
 use lk_agents_abi::worker::ipc_host::{
     self, JobLauncher, LaunchReport, SupervisedJob, WorkerError,
 };
-use lk_agents_abi::worker::job::{RunningJobInfo, StartJob};
+use lk_agents_abi::worker::job::{ResolvedThread, RunningJobInfo, StartJob};
 use lk_agents_net::job_token::JobToken;
 use lk_agents_net::signal;
 
 use super::executor::{RunnerExecutor, ThreadExecutor};
 use super::process::{ProcessExecutor, ProcessReceipt};
-use super::process_pool::JobTokenIssuer;
+use super::process_pool::{JobObserver, JobReport, JobTokenIssuer};
 use super::{
     HEALTH_CHECK_GRACE, Hello, InitError, RunnerFields, RunnerSupervisor, SupervisorCallbacks, secs,
 };
@@ -88,6 +88,12 @@ impl JobSupervisor {
         self
     }
 
+    /// The thread the job resolves goes to `observer`.
+    pub(crate) fn with_observer(mut self, observer: Option<JobObserver>) -> Self {
+        self.logger.observer = observer;
+        self
+    }
+
     /// Whether a launched runner ended; an error when none was started.
     pub(crate) async fn wait_exit(&self) -> Result<bool, HostError> {
         let sup = self.sup().ok_or_else(|| HostError::new("process not started"))?;
@@ -111,7 +117,7 @@ impl ipc_host::JobSupervisor for JobSupervisor {
             options.memory_limit_mb = 0.0;
         }
         let state = Arc::new(Mutex::new(RunnerState::default()));
-        let logger = JobLogger { state: state.clone(), job_tokens: None };
+        let logger = JobLogger { state: state.clone(), job_tokens: None, observer: None };
         let failed =
             |error: lk_agents_net::env::ProcessError| WorkerError::Failed(error.to_string());
         Ok(Self {
@@ -350,12 +356,13 @@ impl ipc_host::ThreadLaunch for ThreadLaunch {
     }
 }
 
-/// What the runner's diagnostics name: its process and its job. In token mode, also where the
-/// job's token requests go.
+/// What the runner's diagnostics name: its process and its job. Also where the thread the job
+/// resolves goes and, in token mode, its token requests.
 #[derive(Clone, Default)]
 pub(crate) struct JobLogger {
     pub(crate) state: Arc<Mutex<RunnerState>>,
     pub(crate) job_tokens: Option<JobTokenIssuer>,
+    pub(crate) observer: Option<JobObserver>,
 }
 
 impl SupervisorCallbacks for JobLogger {
@@ -383,6 +390,13 @@ impl SupervisorCallbacks for JobLogger {
                 let refused = ApiError::new(ErrorKind::Auth, "the worker is not in token mode");
                 Box::pin(std::future::ready(Err(refused)))
             }
+        }
+    }
+
+    fn resolved_thread(&self, thread: ResolvedThread) {
+        let job = self.state.lock().running_job.clone();
+        if let (Some(observer), Some(job)) = (&self.observer, job) {
+            observer(&job, JobReport::Thread(thread));
         }
     }
 }
