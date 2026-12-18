@@ -839,7 +839,9 @@ host's refusals of `say()`, `generate_reply()` and `update_agent()` read
   server (`server_segments()`). Sent at attach, then at the end of any step that changed it, so
   it follows a handoff (spec §17.3).
 - `ManualCommit { at }`: `commit_user_turn` without session STT ends in no end of turn, so the
-  session reports the commit itself, as `main` calls `on_user_turn_committed("", None)`.
+  session reports the commit itself, as `main` calls `on_user_turn_committed("", None)`. A
+  realtime commit ends in none either, with session STT too (`main` runs its end of turn), so it
+  is reported the same way; the turn takes the session finals the run already heard.
 
 The machine reads `server_turns` when a final or an end of turn arrives. With client-side
 detection it commits a turn at each `TurnCommitted` and each `ManualCommit`, with the late AMD

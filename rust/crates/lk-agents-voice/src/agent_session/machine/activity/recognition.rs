@@ -445,6 +445,9 @@ impl VoiceDriver {
                 // A realtime turn the AMD gate decides goes through end of turn like any other.
                 let gated = self.activity.gates_commit(skip_reply);
                 if self.activity.realtime().is_some() && !gated {
+                    // No end of turn follows: an ungated run hears the commit itself, with the
+                    // session STT's finals it already heard.
+                    self.observe_manual_commit(now);
                     // Nothing is pushed: a blank would re-send the context with a blank user turn.
                     if !skip_reply {
                         self.realtime_user_turn(now, None);

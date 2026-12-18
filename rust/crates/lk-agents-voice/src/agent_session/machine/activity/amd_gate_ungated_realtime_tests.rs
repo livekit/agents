@@ -59,6 +59,23 @@ fn turns_committed(effects: &[VoiceEffect]) -> Vec<(TurnId, String)> {
         .collect()
 }
 
+/// The session STT's final, on the session's recognition stream.
+fn stt_final(driver: &mut VoiceDriver, ms: u64, text: &str) -> Vec<VoiceEffect> {
+    use lk_agents_abi::stt::events::{SpeechData, SpeechEvent, SpeechEventType};
+    let stream = *driver.input.live_stt.get_or_insert(lk_agents_abi::resources::ResourceId(1));
+    let mut ev = SpeechEvent::new(SpeechEventType::FinalTranscript);
+    ev.alternatives = vec![SpeechData::new("en", text)];
+    let tagged = crate::audio::Tagged { stream, item: ev };
+    driver.handle(Some(VoiceEvent::Stt(tagged, None)), now(ms))
+}
+
+/// The commits the session reported as `ManualCommit`: those that end in no end of turn.
+fn manual_commits(effects: &[VoiceEffect]) -> usize {
+    (observations(effects).into_iter())
+        .filter(|o| matches!(o, AmdObservation::ManualCommit { .. }))
+        .count()
+}
+
 fn finals(effects: &[VoiceEffect]) -> Vec<String> {
     observations(effects)
         .into_iter()
@@ -241,6 +258,14 @@ fn a_manual_realtime_commit_is_unchanged_and_reported_once() {
     for session_stt in [false, true] {
         for skip_reply in [false, true] {
             let commit = |driver: &mut VoiceDriver| {
+                // `main` hears "Hello." first when the session has an STT: with no words, its
+                // `_run_eou_detection` ends no turn, and neither does v2.0.
+                // `main` runs with manual turn detection: only the commit ends the turn.
+                let _ = (driver.activity.audio_recognition)
+                    .set_turn_detection_mode(at(0), TurnDetectionMode::Manual);
+                if session_stt {
+                    stt_final(driver, 5, "Hello.");
+                }
                 let commit = SpeechCommand::CommitUserTurn {
                     transcript_timeout: Duration::ZERO,
                     stt_flush_duration: Duration::ZERO,
@@ -258,11 +283,11 @@ fn a_manual_realtime_commit_is_unchanged_and_reported_once() {
             assert_eq!(server_did(&effects), server_did(&without), "{case}: as without AMD");
             assert_eq!(responses(&effects).len(), usize::from(!skip_reply), "{case}");
             assert_eq!(buffer_commits(&effects), 1, "{case}");
+            // A realtime commit ends in no end of turn, with or without session STT: the session
+            // reports the commit itself (spec §17.3).
             let turns = turns_committed(&effects);
-            assert_eq!(turns.len(), 1, "{case}: the run gets the commit once: {turns:?}");
-            if !session_stt {
-                assert_eq!(turns[0].1, "", "{case}: no STT, no words");
-            }
+            let manual = manual_commits(&effects);
+            assert_eq!((turns.len(), manual), (0, 1), "{case}: the run gets the commit once");
         }
     }
 }

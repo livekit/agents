@@ -78,7 +78,8 @@ pub enum AmdObservation {
     /// attach, then on change: a handoff can change it (spec §17.3).
     TurnDetection { server: bool },
     /// The application committed a turn that ends in no end of turn, because the session has no
-    /// STT. Only an ungated run hears it; a gated commit goes through end of turn.
+    /// STT or the model is realtime. Only an ungated run hears it; a gated commit goes through
+    /// end of turn.
     ManualCommit { at: Ts },
     /// The session applied `Detach` and removed the gate.
     Detached { run: AmdRunId },
