@@ -15,7 +15,7 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
 from livekit import rtc
-from livekit.agents import inference, llm
+from livekit.agents import APIConnectOptions, inference, llm
 from livekit.agents._exceptions import APIStatusError
 from livekit.agents.inference.realtime import gemini_live_duplex as inference_gemini
 from livekit.agents.utils import images
@@ -385,4 +385,22 @@ async def test_a_drained_connection_moves_on_without_an_error() -> None:
     await asyncio.sleep(0.01)
     assert len(http.ws.of_type("interaction.create")) == 2
     assert errors == []
+    await session.aclose()
+
+
+async def test_a_drain_after_a_stable_interaction_resets_the_retries() -> None:
+    http = _FakeHTTPSession()
+    session = await _start(_model(http, conn_options=APIConnectOptions(max_retry=1)), http)
+    session._num_retries = 1  # earlier failures used up every retry
+    status = json.dumps({"event_type": "interaction.status_update", "status": "in_progress"})
+    for _ in range(4):  # a healthy interaction keeps the connection busy past the 10 s mark
+        http.ws.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, status, None))
+        await asyncio.sleep(3)
+    session._handle_event({"event_type": "interaction.requires_reconnection"})
+    http.ws.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1000, ""))
+    await asyncio.sleep(0.01)
+    # the new interaction is lost at once, and still gets its retry
+    http.ws.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1011, ""))
+    await asyncio.sleep(5)
+    assert len(http.ws.of_type("interaction.create")) == 3
     await session.aclose()

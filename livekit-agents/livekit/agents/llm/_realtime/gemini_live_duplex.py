@@ -355,6 +355,11 @@ class GeminiLiveDuplexSession(
                     if self._closing:
                         # the framework is done with the session; there is nothing to retry for
                         return
+                    if (
+                        created_at is not None
+                        and time.perf_counter() - created_at >= _STABLE_INTERACTION
+                    ):
+                        self._num_retries = 0
                     if draining and created_at is not None:
                         # the server retired the connection; a new interaction picks up the
                         # conversation at once, with no retry spent
@@ -363,11 +368,6 @@ class GeminiLiveDuplexSession(
                         self._drop_interaction(lost=True)
                         self._created_fut = asyncio.Future()
                         continue
-                    if (
-                        created_at is not None
-                        and time.perf_counter() - created_at >= _STABLE_INTERACTION
-                    ):
-                        self._num_retries = 0
                     retries_left = 0 < max_retries and self._num_retries < max_retries
                     if not (e.retryable and retries_left):
                         self._emit_error(e, recoverable=False)
