@@ -1,0 +1,21 @@
+rust/crates/lk-agents-voice/src/amd/machine/mod.rs
+  s_832d6408fa2f06::t_4c713d52cdb934 993-1000
+rust/crates/lk-agents-voice/src/amd/machine/ungated_tests.rs
+  s_832d6408fa2f06::t_5b5c6d77194fa4 252-269
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f050a6a46f40e83cbe3ebe8a2d5e4880c861537d",
+  "prompts": {},
+  "sessions": {
+    "s_832d6408fa2f06": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_832d6408fa2f06",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
