@@ -555,8 +555,13 @@ class ResponsesLLMStream(llm.LLMStream):
             )
             return items
 
-        self._llm._prev_resp_items = [*self._input_items, *_output_wire_items()]
-        self._llm._prev_resp_id = self._response_id
+        if self._extra_kwargs.get("store") is False:
+            # the server does not hold an unstored response, so it can't be chained from
+            self._llm._prev_resp_id = ""
+            self._llm._prev_resp_items = None
+        else:
+            self._llm._prev_resp_items = [*self._input_items, *_output_wire_items()]
+            self._llm._prev_resp_id = self._response_id
 
         chunk = None
         if usage := event.response.usage:
