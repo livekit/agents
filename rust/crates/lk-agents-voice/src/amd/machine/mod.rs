@@ -47,7 +47,7 @@ pub const MENU_TIMEOUT: Duration = Duration::from_secs(5);
 /// At most this many options in an observed menu; a menu with more is not observed.
 pub const MAX_MENU_OPTIONS: usize = 20;
 /// The first key of a turn the session does not name: an ungated run commits a turn at each final
-/// with server-side turn detection, and at a manual commit without session STT. Session turn ids
+/// with server-side turn detection, and at a manual commit with no end of turn. Session turn ids
 /// count up from 1, so they never reach these.
 pub const OWN_TURNS: u64 = 1 << 63;
 
@@ -471,10 +471,10 @@ impl Amd {
                 }
             }
             AmdObservation::TurnDetection { server } => self.on_turn_detection(server),
-            AmdObservation::ManualCommit { at } => {
+            AmdObservation::ManualCommit { at, interim } => {
                 // Ungated with client-side detection, the commit is a turn (spec §17.3).
                 if !self.options.gate_replies && !self.server_turns {
-                    self.commit_own_turn(now, at);
+                    self.on_manual_commit(now, at, interim);
                 }
             }
             AmdObservation::Detached { run } if run == self.run => self.on_detached(),
@@ -550,8 +550,22 @@ impl Amd {
         }
     }
 
+    /// A manual commit with no end of turn. Without session STT it is a turn of no words
+    /// (`main`'s `on_user_turn_committed("", None)`). With session STT its words are the session
+    /// finals heard since the last turn and the interim it took, and a commit with none is no
+    /// turn, as `main`'s end of turn ends none.
+    fn on_manual_commit(&mut self, now: Ts, at: Ts, interim: Option<String>) {
+        if let Some(interim) = interim {
+            self.transcripts.push(Source::Session, &interim, false);
+            if !self.transcripts.has_session_words() {
+                return;
+            }
+        }
+        self.commit_own_turn(now, at);
+    }
+
     /// An ungated run's turn that no end of turn names: a final with server-side detection, or a
-    /// manual commit without session STT. It has no transcript of the session's own.
+    /// manual commit. Its session words are the finals the run heard since the last turn.
     fn commit_own_turn(&mut self, now: Ts, at: Ts) {
         if !self.active() {
             return;

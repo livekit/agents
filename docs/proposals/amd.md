@@ -838,10 +838,13 @@ host's refusals of `say()`, `generate_reply()` and `update_agent()` read
 - `TurnDetection { server }`: whether the current agent's realtime model detects turns on the
   server (`server_segments()`). Sent at attach, then at the end of any step that changed it, so
   it follows a handoff (spec §17.3).
-- `ManualCommit { at }`: `commit_user_turn` without session STT ends in no end of turn, so the
-  session reports the commit itself, as `main` calls `on_user_turn_committed("", None)`. A
-  realtime commit ends in none either, with session STT too (`main` runs its end of turn), so it
-  is reported the same way; the turn takes the session finals the run already heard.
+- `ManualCommit { at, interim }`: `commit_user_turn` without session STT ends in no end of
+  turn, so the session reports the commit itself, as `main` calls
+  `on_user_turn_committed("", None)`; `interim` is `None`. A realtime commit ends in none either,
+  with session STT too (`main` runs its end of turn), so it is reported the same way, with the
+  session STT's interim that the commit takes as final words (`main` promotes it). The turn takes
+  the session finals the run already heard and that interim; with session STT and no words it
+  is no turn, as `main`'s `_run_eou_detection` ends none.
 
 The machine reads `server_turns` when a final or an end of turn arrives. With client-side
 detection it commits a turn at each `TurnCommitted` and each `ManualCommit`, with the late AMD
@@ -883,6 +886,9 @@ cancels it, and since `Detach` cancels nothing an unplayed opening plays after a
 - `main`'s AMD STT emits `user_input_transcribed` for each final it does not hand to a late
   wait, and the detector listens to it. The v2.0 leg already feeds each final to the machine,
   which commits a turn for it; no event is emitted to the host.
+- `main`'s realtime commit with session STT runs its end of turn, so a commit while scheduling
+  is paused, or an interrupting turn shorter than `min_words`, is no AMD turn there. v2.0 runs
+  no end of turn for that commit, with or without AMD, and the run takes any commit with words.
 - `main` lets AMD enter a session restarted after `shutdown()`. A v2.0 `VoiceSession` cannot
   start again after its close, so there is nothing to port; the closing check is ported.
 

@@ -80,7 +80,12 @@ pub enum AmdObservation {
     /// The application committed a turn that ends in no end of turn, because the session has no
     /// STT or the model is realtime. Only an ungated run hears it; a gated commit goes through
     /// end of turn.
-    ManualCommit { at: Ts },
+    ManualCommit {
+        at: Ts,
+        /// With session STT, the interim words the commit took as final words: the run heard the
+        /// session's finals already. `None` without session STT.
+        interim: Option<String>,
+    },
     /// The session applied `Detach` and removed the gate.
     Detached { run: AmdRunId },
 }

@@ -206,11 +206,47 @@ fn test_ungated_amd_pairs_the_session_and_amd_transcripts_of_a_turn() {
 #[test]
 fn test_ungated_amd_takes_a_manual_commit_without_session_stt() {
     let mut h = started(false, with_amd_stt(false));
-    h.observe(AmdObservation::ManualCommit { at: h.now });
+    h.observe(AmdObservation::ManualCommit { at: h.now, interim: None });
     assert!(h.requests().is_empty(), "the turn waits for its AMD final");
     h.amd_final("Please leave a message.");
     let request = h.requests().pop().expect("the late AMD final classifies the turn");
     assert_eq!(user_turns(&request), [(1, "Please leave a message.".to_owned())]);
+}
+
+/// A realtime commit with session STT is a turn of the finals the run heard and the interim the
+/// commit took, as `main`'s commit promotes the interim and ends the turn with it.
+#[test]
+fn a_manual_commit_with_session_stt_takes_its_interim() {
+    let mut h = started(false, setup());
+    h.session_final("Hello,");
+    h.observe(AmdObservation::ManualCommit { at: h.now, interim: Some("who is this?".into()) });
+    assert_eq!(classified(&h), "Hello, who is this?");
+    assert_eq!(h.requests()[0].turn_id, 1);
+}
+
+/// With session STT, a commit that took no words is no turn, as `main`'s end of turn ends none:
+/// it leaves the older turn's late-final wait and the speech it heard to the next turn.
+#[test]
+fn a_manual_commit_with_session_stt_and_no_words_is_no_turn() {
+    let mut h = started(false, with_amd_stt(true));
+    let first = h.commit("Hello.");
+    let wait = h.armed(AmdTimer::LateFinal(first)).expect("the turn waits for its AMD final");
+    h.speech_started(h.now);
+    h.advance(ms(100));
+    h.speech_ended(h.now);
+    h.observe(AmdObservation::ManualCommit { at: h.now, interim: Some(String::new()) });
+    assert!(h.requests().is_empty() && h.predictions().is_empty(), "no turn");
+    h.amd_final("Hello?");
+    assert!(h.now <= wait);
+    let decoded: serde_json::Value = serde_json::from_str(&classified(&h)).expect("dual format");
+    assert_eq!(decoded, json!({ "transcript_1": "Hello.", "transcript_2": "Hello?" }));
+    answer_latest(&mut h, Category::Uncertain);
+    h.session_final("Who is this?");
+    h.observe(AmdObservation::ManualCommit { at: h.now, interim: Some(String::new()) });
+    h.advance(LATE_AMD_FINAL_WAIT);
+    let request = h.requests().pop().expect("the next commit with words is a turn");
+    assert_eq!(request.turn_id, 2);
+    assert_eq!(request.speech_duration, ms(100), "the speech the empty commit heard");
 }
 
 // ---- Turns with server-side turn detection (spec §17.3) ----

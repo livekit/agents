@@ -109,6 +109,11 @@ impl Transcripts {
         self.amd_enabled
     }
 
+    /// The open turn has session words.
+    pub(super) fn has_session_words(&self) -> bool {
+        !self.session.is_empty()
+    }
+
     /// Joins a final to the open turn; a commit's own transcript replaces the session's. A blank
     /// text changes nothing.
     pub(super) fn push(&mut self, source: Source, text: &str, replace: bool) {

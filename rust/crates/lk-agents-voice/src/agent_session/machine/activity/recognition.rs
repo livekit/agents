@@ -446,7 +446,7 @@ impl VoiceDriver {
                 let gated = self.activity.gates_commit(skip_reply);
                 if self.activity.realtime().is_some() && !gated {
                     // No end of turn follows: an ungated run hears the commit itself, with the
-                    // session STT's finals it already heard.
+                    // session STT's finals it already heard and the interim the commit takes.
                     self.observe_manual_commit(now);
                     // Nothing is pushed: a blank would re-send the context with a blank user turn.
                     if !skip_reply {

@@ -197,6 +197,11 @@ impl AudioRecognition {
         }
     }
 
+    /// The words the recogniser has not finalized yet.
+    pub fn interim_transcript(&self) -> &str {
+        &self.interim_transcript
+    }
+
     /// This turn's final words.
     pub fn audio_transcript(&self) -> &str {
         &self.audio_transcript

@@ -948,11 +948,14 @@ impl VoiceDriver {
     }
 
     /// The application committed a turn that ends in no end of turn, because the session has no
-    /// STT or the model is realtime: an observer hears it (spec §17.3). A gated commit goes
-    /// through end of turn instead.
+    /// STT or the model is realtime: an observer hears it (spec §17.3), with the interim the
+    /// commit takes when the session has STT. A gated commit goes through end of turn instead.
     pub(crate) fn observe_manual_commit(&mut self, now: Ts) {
         if self.activity.gate.as_ref().is_some_and(|gate| !gate.gates_replies) {
-            self.observe_amd(AmdObservation::ManualCommit { at: now });
+            let recognition = &self.activity.audio_recognition;
+            let interim = recognition.stt_enabled().then(|| recognition.interim_transcript());
+            let interim = interim.map(str::to_owned);
+            self.observe_amd(AmdObservation::ManualCommit { at: now, interim });
         }
     }
 

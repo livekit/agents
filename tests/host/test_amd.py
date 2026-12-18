@@ -46,6 +46,7 @@ from livekit.agents import (
     beta,
     inference,
     llm,
+    stt,
 )
 from livekit.agents.beta.workflows import DtmfEvent
 from livekit.agents.types import NotGivenOr
@@ -202,11 +203,20 @@ class AmdSTT(FakeSTT):
     def __init__(self, phrases: list[str] | None = None, *, streaming: bool = True) -> None:
         super().__init__(phrases or [], streaming=streaming)
         self.streams: list[stt_stream] = []
+        self.closed_streams = 0
         self.closes = 0
 
     def stream(self, **kwargs: Any) -> stt_stream:
-        self.streams.append(super().stream(**kwargs))
-        return self.streams[-1]
+        stream = super().stream(**kwargs)
+        close = stream.aclose
+
+        async def counted_close() -> None:
+            self.closed_streams += 1
+            await close()
+
+        stream.aclose = counted_close
+        self.streams.append(stream)
+        return stream
 
     async def aclose(self) -> None:
         self.closes += 1
@@ -2392,7 +2402,7 @@ async def test_ungated_amd_takes_a_turn_that_the_application_commits() -> None:
             detector.on("amd_prediction", predictions.append)
             await until(lambda: detector.lifecycle is AMDLifecycle.ACTIVE, "AMD never listened")
             microphone.speak(0.3)
-            await asyncio.sleep(1)
+            await until(lambda: not amd_stt.phrases, "AMD's STT never heard the final")
             assert classifier.classified == [], "a final ends no turn: the commit does"
             assert await session._running.commit_user_turn(transcript_timeout=0) == ""
             await until(lambda: len(model.requests) == 1, "the model was never asked")
@@ -2430,35 +2440,127 @@ async def test_ungated_amd_adds_no_user_message_to_the_history_of_the_agent() ->
 async def test_manual_realtime_commit_without_amd(session_stt: bool, skip_reply: bool) -> None:
     """``main``'s ``ungated_amd=True`` cases: ungated AMD's observer leaves the manual realtime
     commit as it is without AMD (one buffer commit, a reply unless ``skip_reply``), and AMD gets
-    the commit once, with or without an STT: its one prediction is turn 1, ``reused`` for an empty
-    turn. ``main``'s cases without AMD are not AMD behavior (`docs/proposals/amd-test-coverage.md`).
-    v2.0 has no public ``commit_user_turn``; the native session's command is what ``main``'s
-    calls."""
+    the commit once, with or without an STT: its one prediction is turn 1, the session STT's
+    "Hello." or, without one, ``reused`` for an empty turn. ``main``'s cases without AMD are not
+    AMD behavior (`docs/proposals/amd-test-coverage.md`). v2.0 has no public
+    ``commit_user_turn``; the native session's command is what ``main``'s calls."""
     from unittest.mock import Mock
 
     model = realtime_model(server_turn_detection=False)
     amd_stt = AmdSTT()
+    microphone = FakeAudioInput()
+    finals: list[str] = []
     async with VoiceSession(
         llm=model,
-        stt=FakeSTT() if session_stt else NOT_GIVEN,
+        stt=FakeSTT(["Hello."]) if session_stt else NOT_GIVEN,
         vad=None,
         turn_handling={"turn_detection": "manual"},
     ) as session:
+        session.input.audio = microphone
         session.output.audio = FakeAudioOutput()
+        session.on(
+            "user_input_transcribed",
+            lambda ev: finals.append(ev.transcript) if ev.is_final else None,
+        )
         await session.start(Agent(instructions=AGENT_INSTRUCTIONS))
-        async with AMD(session, llm=Classifier(), stt=amd_stt, gate_replies=False) as detector:
+        classifier = Classifier({"Hello.": "uncertain"})
+        async with AMD(session, llm=classifier, stt=amd_stt, gate_replies=False) as detector:
             predictions: list[AMDPredictionEvent] = []
             detector.on("amd_prediction", predictions.append)
             await until(lambda: detector.lifecycle is AMDLifecycle.ACTIVE, "AMD never listened")
             rt = model.sessions[-1]
             rt.commit_audio = Mock(wraps=rt.commit_audio)  # type: ignore[method-assign]
-            await session._running.commit_user_turn(transcript_timeout=0, skip_reply=skip_reply)
-            await asyncio.sleep(1)
+            if session_stt:
+                microphone.speak(0.3)
+                await until(lambda: finals == ["Hello."], "the session STT never heard the turn")
+            committed = await session._running.commit_user_turn(
+                transcript_timeout=0, skip_reply=skip_reply
+            )
+            assert committed == ("Hello." if session_stt else "")
+            await until(lambda: predictions, "AMD never predicted the committed turn")
+            if not skip_reply:
+                await until(lambda: model.requests, "the model was never asked")
             assert len(model.requests) == (0 if skip_reply else 1)
             rt.commit_audio.assert_called_once_with()
             assert [p.turn_id for p in predictions] == [1], "AMD gets the commit once"
+            classified = [last_user_words(ctx) for ctx in classifier.classified]
+            assert classified == (["Hello."] if session_stt else [])
     if not session_stt:
         assert not [m for m in session.history.messages() if m.role == "user"]
+
+
+class InterimSTT(FakeSTT):
+    """The session's STT: hears each phrase as an interim transcript whose final never comes."""
+
+    def _final(self) -> stt.SpeechEvent:
+        event = super()._final()
+        event.type = stt.SpeechEventType.INTERIM_TRANSCRIPT
+        return event
+
+
+async def test_ungated_amd_classifies_the_interim_that_a_manual_realtime_commit_takes() -> None:
+    """A manual realtime commit takes the session STT's interim as the turn's words, and AMD
+    classifies them: ``main``'s commit promotes the interim and ends the turn with it. v2.0
+    reported the commit with no words, so AMD classified an empty turn."""
+    model = realtime_model(server_turn_detection=False)
+    microphone = FakeAudioInput()
+    interims: list[str] = []
+    async with VoiceSession(
+        llm=model, stt=InterimSTT(["Hello"]), vad=None, turn_handling={"turn_detection": "manual"}
+    ) as session:
+        session.input.audio = microphone
+        session.output.audio = FakeAudioOutput()
+        session.on(
+            "user_input_transcribed",
+            lambda ev: None if ev.is_final else interims.append(ev.transcript),
+        )
+        await session.start(Agent(instructions=AGENT_INSTRUCTIONS))
+        classifier = Classifier({"Hello": "uncertain"})
+        async with AMD(session, llm=classifier, stt=None, gate_replies=False) as detector:
+            predictions: list[AMDPredictionEvent] = []
+            detector.on("amd_prediction", predictions.append)
+            await until(lambda: detector.lifecycle is AMDLifecycle.ACTIVE, "AMD never listened")
+            microphone.speak(0.3)
+            await until(lambda: interims, "the session STT never heard the interim")
+            committed = await session._running.commit_user_turn(
+                transcript_timeout=0, skip_reply=True
+            )
+            assert committed == "Hello"
+            await until(lambda: predictions, "AMD never predicted the committed turn")
+            assert [last_user_words(ctx) for ctx in classifier.classified] == ["Hello"]
+            assert (predictions[0].turn_id, predictions[0].transcript) == (1, "Hello")
+
+
+async def test_a_manual_realtime_commit_without_words_is_no_amd_turn() -> None:
+    """With session STT, a manual realtime commit that took no words is no turn for AMD, as
+    ``main``'s end of turn ends none: the next commit, with words, is turn 1."""
+    model = realtime_model(server_turn_detection=False)
+    microphone = FakeAudioInput()
+    finals: list[str] = []
+    async with VoiceSession(
+        llm=model, stt=FakeSTT(["Hello."]), vad=None, turn_handling={"turn_detection": "manual"}
+    ) as session:
+        session.input.audio = microphone
+        session.output.audio = FakeAudioOutput()
+        session.on(
+            "user_input_transcribed",
+            lambda ev: finals.append(ev.transcript) if ev.is_final else None,
+        )
+        await session.start(Agent(instructions=AGENT_INSTRUCTIONS))
+        classifier = Classifier({"Hello.": "uncertain"})
+        async with AMD(session, llm=classifier, stt=None, gate_replies=False) as detector:
+            predictions: list[AMDPredictionEvent] = []
+            detector.on("amd_prediction", predictions.append)
+            await until(lambda: detector.lifecycle is AMDLifecycle.ACTIVE, "AMD never listened")
+            empty = session._running.commit_user_turn(transcript_timeout=0, skip_reply=True)
+            assert await empty == ""
+            microphone.speak(0.3)
+            await until(lambda: finals == ["Hello."], "the session STT never heard the turn")
+            done = session._running.commit_user_turn(transcript_timeout=0, skip_reply=True)
+            assert await done == "Hello."
+            await until(lambda: predictions, "AMD never predicted the turn with words")
+            assert [(p.turn_id, p.transcript) for p in predictions] == [(1, "Hello.")]
+            assert [last_user_words(ctx) for ctx in classifier.classified] == ["Hello."]
 
 
 # turns with server-side turn detection (§17.3)
@@ -2470,10 +2572,20 @@ async def test_ungated_amd_classifies_each_final_without_client_side_turn_detect
 ) -> None:
     """Each final is a turn, classified when it arrives: AMD STT's before the model ends the
     turn, else the model's own transcript, which arrives late, with a warning at entry. The
-    model's reply plays before any prediction, and AMD asks for no reply of its own."""
+    model's reply plays before any prediction, and AMD asks for no reply of its own. As on
+    ``main``, the classification is held until the model's reply and transcript have reached the
+    session: an answer at once would complete AMD before a second report of the transcript could
+    make a second turn."""
     greeting = "Hi, you have reached Sam. Leave a message."
     amd_stt = AmdSTT([greeting]) if source == "amd_stt" else None
-    async with running_ungated_realtime({greeting: "machine-vm"}, amd_stt=amd_stt) as call:
+    pending = Hang()
+    answers = {greeting: [pending, record_result(category="machine-vm")]}
+    async with running_ungated_realtime(answers, amd_stt=amd_stt) as call:
+        finals: list[str] = []
+        call.session.on(
+            "user_input_transcribed",
+            lambda ev: finals.append(ev.transcript) if ev.is_final else None,
+        )
         assert ("model's own transcript" in caplog.text) == (source == "model")
         if amd_stt is not None:
             call.microphone.speak(0.3)
@@ -2481,13 +2593,20 @@ async def test_ungated_amd_classifies_each_final_without_client_side_turn_detect
         server_reply(call.rt, "Hello?")
         await until(lambda: said(call.session, "Hello?"), "the model's reply never played")
         assert call.model.requests == [], "AMD starts no reply of its own"
+        assert call.predictions == [], "the reply played before any prediction"
         model_transcript(call.rt, greeting)
+        await until(
+            lambda: finals == [greeting], "the model's transcript never reached the session"
+        )
         await until(call.classified, "the model's transcript was never classified")
-        await asyncio.sleep(1)
-        assert call.classified() == [greeting], "the model's transcript adds no turn"
+        assert call.classified() == [greeting], "the model's transcript is classified once"
+        assert call.session.amd is not None, "AMD still listens while its request runs"
+        pending.release()
         result = await asyncio.wait_for(call.amd.execute(), 2)
         assert (result.category, result.reason) == (AMDCategory.MACHINE_VM, AMDReason.FINISHED)
         assert result.last_prediction is not None and result.last_prediction.turn_id == 1
+        assert [p.turn_id for p in call.predictions] == [1]
+        assert call.classified() == [greeting], "the model's transcript adds no turn"
         assert call.session.amd is None
 
 
@@ -2515,7 +2634,8 @@ async def test_ungated_amd_classifies_the_session_final_after_its_stt_fails() ->
         call.microphone.speak(0.3)
         await until(call.classified, "AMD's final was never classified")
         assert call.classified() == ["Hello?"]
-        await asyncio.sleep(0.5)  # AMD's stream failed after its final
+        # the run closes its STT stream once it has taken the failure
+        await until(lambda: amd_stt.closed_streams == 1, "AMD's STT stream never failed")
         model_transcript(call.rt, "Who is this?")
         await until(lambda: len(call.classified()) == 2, "the session final was never classified")
         assert call.classified() == ["Hello?", "Who is this?"]

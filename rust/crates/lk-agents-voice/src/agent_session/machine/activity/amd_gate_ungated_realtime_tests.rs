@@ -69,11 +69,26 @@ fn stt_final(driver: &mut VoiceDriver, ms: u64, text: &str) -> Vec<VoiceEffect> 
     driver.handle(Some(VoiceEvent::Stt(tagged, None)), now(ms))
 }
 
-/// The commits the session reported as `ManualCommit`: those that end in no end of turn.
-fn manual_commits(effects: &[VoiceEffect]) -> usize {
-    (observations(effects).into_iter())
-        .filter(|o| matches!(o, AmdObservation::ManualCommit { .. }))
-        .count()
+/// The commits the session reported as `ManualCommit`, those that end in no end of turn, with
+/// the interim each took.
+fn manual_commits(effects: &[VoiceEffect]) -> Vec<Option<String>> {
+    observations(effects)
+        .into_iter()
+        .filter_map(|o| match o {
+            AmdObservation::ManualCommit { interim, .. } => Some(interim.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The session STT's interim, on the session's recognition stream.
+fn stt_interim(driver: &mut VoiceDriver, ms: u64, text: &str) -> Vec<VoiceEffect> {
+    use lk_agents_abi::stt::events::{SpeechData, SpeechEvent, SpeechEventType};
+    let stream = *driver.input.live_stt.get_or_insert(lk_agents_abi::resources::ResourceId(1));
+    let mut ev = SpeechEvent::new(SpeechEventType::InterimTranscript);
+    ev.alternatives = vec![SpeechData::new("en", text)];
+    let tagged = crate::audio::Tagged { stream, item: ev };
+    driver.handle(Some(VoiceEvent::Stt(tagged, None)), now(ms))
 }
 
 fn finals(effects: &[VoiceEffect]) -> Vec<String> {
@@ -258,9 +273,8 @@ fn a_manual_realtime_commit_is_unchanged_and_reported_once() {
     for session_stt in [false, true] {
         for skip_reply in [false, true] {
             let commit = |driver: &mut VoiceDriver| {
-                // `main` hears "Hello." first when the session has an STT: with no words, its
-                // `_run_eou_detection` ends no turn, and neither does v2.0.
-                // `main` runs with manual turn detection: only the commit ends the turn.
+                // `main` hears "Hello." first when the session has an STT. `main` runs with
+                // manual turn detection: only the commit ends the turn.
                 let _ = (driver.activity.audio_recognition)
                     .set_turn_detection_mode(at(0), TurnDetectionMode::Manual);
                 if session_stt {
@@ -284,12 +298,32 @@ fn a_manual_realtime_commit_is_unchanged_and_reported_once() {
             assert_eq!(responses(&effects).len(), usize::from(!skip_reply), "{case}");
             assert_eq!(buffer_commits(&effects), 1, "{case}");
             // A realtime commit ends in no end of turn, with or without session STT: the session
-            // reports the commit itself (spec §17.3).
+            // reports the commit itself (spec §17.3), with no interim left to take here.
             let turns = turns_committed(&effects);
             let manual = manual_commits(&effects);
-            assert_eq!((turns.len(), manual), (0, 1), "{case}: the run gets the commit once");
+            let interim = session_stt.then(String::new);
+            assert_eq!((turns.len(), manual), (0, vec![interim]), "{case}: the commit, once");
         }
     }
+}
+
+// Catches: a realtime commit reported without the interim it took, so the run classified an empty
+// turn where `main` promotes the interim and ends the turn with it.
+#[test]
+fn a_manual_realtime_commit_reports_the_interim_it_takes() {
+    let mut driver = observing(CLIENT_SIDE, true, false);
+    let _ = (driver.activity.audio_recognition)
+        .set_turn_detection_mode(at(0), TurnDetectionMode::Manual);
+    stt_final(&mut driver, 5, "Hello,");
+    stt_interim(&mut driver, 6, "who is this?");
+    let commit = SpeechCommand::CommitUserTurn {
+        transcript_timeout: Duration::ZERO,
+        stt_flush_duration: Duration::ZERO,
+        skip_reply: true,
+        call: None,
+    };
+    let effects = host(&mut driver, 10, Command::Speech(commit));
+    assert_eq!(manual_commits(&effects), [Some("who is this?".to_owned())]);
 }
 
 // Catches: the turn command's realtime path (`realtime_user_turn`) routed through the gate for
