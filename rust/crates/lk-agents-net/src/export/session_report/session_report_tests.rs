@@ -316,6 +316,7 @@ fn job_exporter(url: &str) -> Exporter {
     let key = JobKey("AJ_1".into());
     let identity = SessionIdentity {
         thread: None,
+        channel: Some("voice".into()),
         room_id: Some("RM_1".into()),
         job_id: Some("AJ_1".into()),
         room_name: Some("room".into()),

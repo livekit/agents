@@ -15,6 +15,7 @@ type CoreAttributionImpl =
 type HostAttributionThreadOutput = ::std::option::Option<::std::string::String>;
 type HostAttributionLogFieldsOutput =
     ::std::collections::BTreeMap<::std::string::String, ::std::string::String>;
+type HostAttributionChannelOutput = ::std::option::Option<::std::string::String>;
 
 /// Immutable attribution for host callbacks. The active native job controls routing.
 #[pyclass(frozen, name = "_core_Attribution", module = "livekit.agents._core")]
@@ -113,6 +114,44 @@ impl CoreAttribution {
     fn log_fields(&self, py: Python<'_>) -> PyResult<HostAttributionLogFieldsOutput> {
         let out = py.detach(|| {
             <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::log_fields(
+                &self.0,
+            )
+        });
+        ::pyo3::PyResult::Ok(out)
+    }
+
+    fn for_call(&self, py: Python<'_>) -> PyResult<CoreAttribution> {
+        let out = py.detach(|| {
+            <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::for_call(
+                &self.0,
+            )
+        });
+        ::pyo3::PyResult::Ok(CoreAttribution(::std::sync::Arc::new(out)))
+    }
+
+    fn for_text_run(&self, py: Python<'_>) -> PyResult<CoreAttribution> {
+        let out = py.detach(|| <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::for_text_run(&self.0));
+        ::pyo3::PyResult::Ok(CoreAttribution(::std::sync::Arc::new(out)))
+    }
+
+    #[pyo3(signature = (channel))]
+    fn for_request(
+        &self,
+        py: Python<'_>,
+        channel: ::std::option::Option<::std::string::String>,
+    ) -> PyResult<CoreAttribution> {
+        let out = py.detach(|| {
+            <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::for_request(
+                &self.0, channel,
+            )
+        });
+        ::pyo3::PyResult::Ok(CoreAttribution(::std::sync::Arc::new(out)))
+    }
+
+    #[getter]
+    fn channel(&self, py: Python<'_>) -> PyResult<HostAttributionChannelOutput> {
+        let out = py.detach(|| {
+            <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::channel(
                 &self.0,
             )
         });

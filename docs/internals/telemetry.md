@@ -301,7 +301,9 @@ Rust captures the process fields at the first logging or exporter setup.
 The host retains that snapshot for both. At dispatch, Rust copies the job ID,
 room ID, room name and agent name for logs and session reports.
 
-Storage supplies the conversation thread only after it resolves.
+Storage supplies the conversation thread only after it resolves. The request supplies
+the channel independently, even during call startup. Standalone text runs use
+`text`. A message without channel metadata still resolves to `a2a`.
 
 The binding passes an immutable Rust `Attribution` handle on each call.
 A nested run can change its conversation fields without changing the caller's context.
@@ -319,13 +321,16 @@ On spans and logs, the resolved run or session thread takes precedence over
 the job thread. Cloud metrics use the job thread. Application metrics omit it.
 
 The exporter writes the room and job aliases for existing Cloud consumers.
-Structured logs and OTLP records use the same key for the resolved thread.
+Structured logs and OTLP records use the same keys for the thread and channel.
+A batched A2A run uses the last message's channel. Each live invocation uses
+its own request's channel. Turn cleanup keeps the incoming request's channel.
 
 | Identity | Namespaced key | Additional key |
 | --- | --- | --- |
 | Room session | `lk.room_id` | `room_id` (ingest room association, the session view, Agent Insights) |
 | Job | `lk.job_id` | `job_id` |
 | Conversation thread (spans, logs and Cloud metrics) | `lk.thread_id` | |
+| Channel (spans, logs and Cloud metrics) | `lk.channel` | |
 | Room name | `lk.pii.room_name` | |
 | Agent | `lk.agent_name`, `lk.cloud_agent_id`, `lk.deployment_id` (agents registry) | |
 | SDK (resource) | `lk.sdk.name`, `lk.sdk.version` | |

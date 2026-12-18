@@ -161,10 +161,11 @@ struct Current {
 pub struct Attribution {
     pub job: Option<Arc<JobKey>>,
     pub thread: Option<Arc<str>>,
+    pub channel: Option<Arc<str>>,
 }
 
 impl Attribution {
-    const EMPTY: Self = Self { job: None, thread: None };
+    const EMPTY: Self = Self { job: None, thread: None, channel: None };
 
     pub fn log_fields(&self, mut add: impl FnMut(&'static str, &str)) {
         if let Some(job) = &self.job {
@@ -173,12 +174,15 @@ impl Attribution {
         if let Some(thread) = &self.thread {
             add(spans::common::log_keys::THREAD_ID, thread);
         }
+        if let Some(channel) = &self.channel {
+            add(spans::common::log_keys::CHANNEL, channel);
+        }
     }
 }
 
 impl Cx {
     pub fn conversation_attributes(&self) -> spans::common::ConversationAttributes {
-        spans::common::ConversationAttributes::new(self.thread())
+        spans::common::ConversationAttributes::new(self.thread(), self.channel())
     }
 
     pub fn attribution(&self) -> Attribution {
@@ -248,6 +252,15 @@ impl Cx {
 
     pub fn conversation(&self) -> Option<&str> {
         self.thread().or(self.conversation.as_deref())
+    }
+
+    pub fn channel(&self) -> Option<&str> {
+        self.attribution.channel.as_deref()
+    }
+
+    pub fn with_channel(mut self, channel: Option<&str>) -> Cx {
+        self.attribution.channel = channel.map(Arc::from);
+        self
     }
 
     pub fn thread(&self) -> Option<&str> {

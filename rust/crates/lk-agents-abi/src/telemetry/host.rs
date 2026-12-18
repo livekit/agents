@@ -41,6 +41,18 @@ pub trait HostAttribution: Send + Sync + Sized + 'static {
 
     #[host(getter)]
     fn log_fields(&self) -> BTreeMap<String, String>;
+
+    #[host(call)]
+    fn for_call(&self) -> Self;
+
+    #[host(call)]
+    fn for_text_run(&self) -> Self;
+
+    #[host(call)]
+    fn for_request(&self, channel: Option<String>) -> Self;
+
+    #[host(getter)]
+    fn channel(&self) -> Option<String>;
 }
 
 /// A span started through the host's OpenTelemetry API (an application span, or a framework span

@@ -30,29 +30,35 @@ pub struct SessionIdentity {
     pub deployment_id: Option<String>,
 }
 
-/// The resolved conversation thread on spans, logs and Cloud metrics.
+/// The channel of a dispatched call or a local voice session.
+pub const VOICE_CHANNEL: &str = "voice";
+
+/// The channel belongs to the current request. A thread can span multiple channels.
 #[derive(Attrs)]
 pub struct ConversationAttributes {
     /// The conversation thread ID, when the call or text run has a thread.
     #[attr(log_keys::THREAD_ID)]
     pub lk_thread_id: Option<String>,
+    /// The resolved A2A message channel, `voice` for a call, or `text` for a standalone text run.
+    #[attr(log_keys::CHANNEL)]
+    pub channel: Option<String>,
 }
 
 impl ConversationAttributes {
     /// SDK-owned fields shared by structured logs and OTLP.
-    pub const KEYS: &'static [&'static str] = &[log_keys::THREAD_ID];
+    pub const KEYS: &'static [&'static str] = &[log_keys::THREAD_ID, log_keys::CHANNEL];
 
     pub fn is_key(key: &str) -> bool {
         // Only OTLP reserves the bare spelling. Stdout uses it for the OS thread.
         key == "thread_id" || Self::KEYS.contains(&key)
     }
 
-    pub fn voice(thread: Option<&str>) -> Self {
-        Self::new(thread)
+    pub fn new(thread: Option<&str>, channel: Option<&str>) -> Self {
+        Self { lk_thread_id: thread.map(str::to_owned), channel: channel.map(str::to_owned) }
     }
 
-    pub fn new(thread: Option<&str>) -> Self {
-        Self { lk_thread_id: thread.map(str::to_owned) }
+    pub fn voice(thread: Option<&str>) -> Self {
+        Self::new(thread, Some(VOICE_CHANNEL))
     }
 }
 
@@ -203,6 +209,7 @@ pub mod log_keys {
     pub const REGION: &str = "region";
     pub const ROOM_ID: &str = "room_id";
     pub const JOB_ID: &str = "job_id";
+    pub const CHANNEL: &str = "lk.channel";
     pub const THREAD_ID: &str = "lk.thread_id";
     pub const USER_INPUT: &str = "lk.pii.user_input";
     pub const RAW_ARGUMENTS: &str = "lk.pii.raw_arguments";

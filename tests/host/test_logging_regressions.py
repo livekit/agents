@@ -68,7 +68,7 @@ def test_stdout_reserves_conversation_fields_but_keeps_os_thread_id(
     output = io.StringIO()
     monkeypatch.setattr(sys, "stdout", output)
     handler = cli.setup_logging("info", "json")
-    reserved = {"lk.thread_id"}
+    reserved = {"lk.thread_id", "lk.channel"}
     try:
         logging.getLogger("customer.startup").info(
             "starting", extra={"thread_id": 42, **dict.fromkeys(reserved, "stale")}

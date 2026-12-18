@@ -156,6 +156,7 @@ fn a_stall_reaches_the_sessions_of_its_job() {
                 .root()
                 .with_job(Some(JobKey(job.into())))
                 .with_thread(Some("AT_session"))
+                .with_channel(Some("voice"))
                 .under::<crate::telemetry::AgentSession>(session),
             Arc::new(move |d| heard.lock().push((name, d))),
         )
@@ -186,6 +187,12 @@ fn a_stall_reaches_the_sessions_of_its_job() {
             .iter()
             .any(|(key, value)| key == "lk.thread_id"
                 && value == &Value::String("AT_session".into()))
+    );
+    assert!(
+        spans[0]
+            .attributes
+            .iter()
+            .any(|(key, value)| key == "lk.channel" && value == &Value::String("voice".into()))
     );
     assert_eq!(*heard.lock(), [("ours", std::time::Duration::from_millis(250))]);
 }

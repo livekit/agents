@@ -40,6 +40,7 @@ pub struct SessionIdentity {
     pub job_id: Option<String>,
     pub room_name: Option<String>,
     pub thread: Option<String>,
+    pub channel: Option<String>,
     pub agent_name: Option<String>,
 }
 

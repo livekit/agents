@@ -614,7 +614,8 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
                     .root()
                     .continuing(cx.span())
                     .with_attribution(cx.attribution())
-                    .with_job(job);
+                    .with_job(job)
+                    .with_channel(Some(lk_agents_abi::telemetry::spans::common::VOICE_CHANNEL));
                 // Reserved here: the room connects and toolsets set up under them before the
                 // driver opens them.
                 let cx = &trace;

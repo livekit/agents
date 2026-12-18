@@ -47,7 +47,9 @@ async def test_job_logs_carry_only_the_resolved_thread(
 
     async def entrypoint(ctx: JobContext) -> None:
         ctx.log_context_fields["lk.thread_id"] = "AT_stale"
-        logging.getLogger("app").warning("inside job", extra={"lk.thread_id": "AT_requested"})
+        logging.getLogger("app").warning(
+            "inside job", extra={"lk.thread_id": "AT_requested", "lk.channel": "stale"}
+        )
         ctx.shutdown("done")
 
     job = agent.Job(id="AJ_logs", room=models.Room(name="logs"), thread_id=thread_id)
@@ -62,6 +64,7 @@ async def test_job_logs_carry_only_the_resolved_thread(
         handler.close()
     lines = [json.loads(line) for line in output.getvalue().splitlines() if "inside job" in line]
     [logged] = lines
+    assert logged["lk.channel"] == "voice"
     assert "thread_id" not in logged
     assert logged.get("lk.thread_id") == (thread_id if resolved else None)
     inside, outside = [r for r in caplog.records if r.name == "app"]
@@ -357,6 +360,7 @@ async def test_an_entrypoint_failure_is_logged_with_its_exception(
     )
     assert getattr(record, "job_id", None) == job.id
     assert getattr(record, "lk.thread_id", None) == (thread_id if resolved else None)
+    assert getattr(record, "lk.channel", None) == "voice"
     assert "unhandled-entrypoint-regression" in caplog.text
 
 

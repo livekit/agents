@@ -124,7 +124,9 @@ class _JobProc:
         _preload._step("the local inference models", _preload._local_inference_models)
 
     async def _core_start_job(self, job: StartJob) -> _core.JobRun:
-        token = telemetry._starting.set(telemetry._process)
+        token = telemetry._starting.set(
+            telemetry._TelemetryContext(telemetry._process.native.for_call())
+        )
         try:
             run = self._start_job(job.info)
             if self._args.storage is not None:

@@ -625,13 +625,16 @@ mod tests {
     #[tokio::test]
     async fn spawned_logs_keep_their_origin_across_yields_and_restore_the_caller() {
         let child = |thread: &'static str| {
-            let identity =
-                lk_agents_abi::telemetry::Cx::NONE.with_thread(Some(thread)).attribution();
+            let identity = lk_agents_abi::telemetry::Cx::NONE
+                .with_thread(Some(thread))
+                .with_channel(Some(thread))
+                .attribution();
             logs::with(identity, || {
                 inherit(async move {
                     tokio::task::yield_now().await;
                     let active = logs::current().unwrap();
                     assert_eq!(active.thread.as_deref(), Some(thread));
+                    assert_eq!(active.channel.as_deref(), Some(thread));
                 })
             })
         };

@@ -44,6 +44,7 @@ pub(super) fn open(
             std::time::SystemTime::UNIX_EPOCH,
         )),
         batch: Vec::new(),
+        channel: None,
         delegated: false,
         history: Vec::new(),
         state: None,

@@ -297,6 +297,7 @@ pub enum Read {
 
 /// One open handler: its host call, its unread reports, the checkpoint awaiting a verdict.
 pub struct Handler {
+    pub(super) attribution: crate::telemetry::Attribution,
     call: Option<BoxFuture<'static, Result<HandlerOutput, ProviderError>>>,
     /// The call's result, until the reports it awaited before returning were read.
     output: Option<Result<HandlerOutput, ProviderError>>,
@@ -364,6 +365,8 @@ impl Handler {
         let cancel = Arc::new(Cancellation::default());
         let signal = cancel.clone();
         let admitted = turn.clone();
+        let cx = cx.with_channel(ctx.channel.as_deref());
+        let attribution = cx.attribution();
         let call = Box::pin(async move {
             let result = host.handle(&cx, &ctx, turn, signal).await;
             // Unawaited exact outputs were still enqueued by this callback. Read them before
@@ -372,6 +375,7 @@ impl Handler {
             result
         });
         Self {
+            attribution,
             call: Some(call),
             output: None,
             reports: unread,

@@ -119,6 +119,7 @@ class RunHooks:
     on_token: Callable[[str], Awaitable[None]] | None = None
     thread: Thread | None = None
     task_id: str | None = None
+    channel: str | None = None
     store: ContextStore | None = None
     delegated: bool = False
     interrupted: bool = False
@@ -140,7 +141,9 @@ def set_run_hooks(hooks: RunHooks | None) -> _HooksToken:
     if hooks is not None:
         parent = telemetry._job_context()
         thread = hooks.store._activation.resolved_thread_id if hooks.store is not None else None
-        hooks.telemetry = telemetry._TelemetryContext(parent.native.with_thread(thread))
+        hooks.telemetry = telemetry._TelemetryContext(
+            parent.native.with_thread(thread).for_request(hooks.channel)
+        )
     # the turn is a root: a door reached in process from another run's tool is not nested in it
     return _run_hooks.set(hooks), _BindingContextVar.set(None)
 
@@ -165,6 +168,8 @@ class _TextRun(Generic[Context_T]):
         self.context = context
         self.hooks = hooks
         attribution = telemetry._current_context()
+        if _run_hooks.get() is None:
+            attribution = attribution.for_text_run()
         if hooks is not None and hooks.store is not None:
             attribution = attribution.with_thread(hooks.store._activation.resolved_thread_id)
         self.telemetry = telemetry._TelemetryContext(attribution)

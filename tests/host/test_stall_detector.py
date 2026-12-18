@@ -20,7 +20,7 @@ from livekit.agents import _core, telemetry
 from livekit.protocol import agent
 
 logging.basicConfig(
-    level=logging.INFO, format="%(job_id)s %(lk.thread_id)s %(message)s"
+    level=logging.INFO, format="%(job_id)s %(lk.thread_id)s %(lk.channel)s %(message)s"
 )
 telemetry._install()
 
@@ -29,7 +29,7 @@ def block_the_loop_here():
 
 async def main():
     monitor = telemetry._LoopMonitor()
-    job = _core._core_Attribution().for_job(agent.Job(id="AJ_stall"), "test")
+    job = _core._core_Attribution().for_call().for_job(agent.Job(id="AJ_stall"), "test")
     monitor.start(job.with_thread("AT_stall"), whole_process=True)
     await asyncio.sleep(0.1)  # real wait: the sampler attaches on its own thread
     {before_block}
@@ -85,7 +85,7 @@ def test_a_blocked_loop_is_reported_with_the_blocking_function() -> None:
 
     assert result.returncode == 0, result.stderr
     assert result.stderr.count("event loop blocked for") == 1, result.stderr
-    assert "AJ_stall AT_stall event loop blocked for" in result.stderr
+    assert "AJ_stall AT_stall voice event loop blocked for" in result.stderr
     assert "at block_the_loop_here (" in result.stderr, result.stderr
 
 

@@ -37,6 +37,7 @@ impl TryFrom<TurnContext> for host::TurnContext {
             message,
             delegated: !ctx.batch.is_empty()
                 && ctx.batch.iter().all(|m| m.channel == super::policy::DELEGATION_CHANNEL),
+            channel: ctx.batch.last().map(|message| message.channel.clone()),
             batch: ctx.batch.into_iter().map(Into::into).collect(),
             history: ctx.history.into_iter().map(TryInto::try_into).collect::<Result<_, _>>()?,
             state: ctx.state,

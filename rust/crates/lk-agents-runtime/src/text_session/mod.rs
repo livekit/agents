@@ -529,13 +529,12 @@ impl Driver {
         if let Some(origin) = &origin {
             self.invocation_requests.insert(invocation_id.clone(), origin.request_id.clone());
         }
-        let agent = origin
-            .as_ref()
-            .and_then(|origin| self.live_requests.get(&origin.request_id))
+        let live = origin.as_ref().and_then(|origin| self.live_requests.get(&origin.request_id));
+        let agent = live
             .and_then(|request| request.agents.get(&agent_name))
             .unwrap_or(&self.agents[&agent_name]);
         let span = telemetry::start(
-            &self.cx,
+            live.map_or(&self.cx, |request| &request.cx),
             telemetry::AgentRun {
                 operation: telemetry::GenAiOperation::InvokeAgent,
                 agent_name: agent_name.clone(),
@@ -570,11 +569,8 @@ impl Driver {
             span,
             self.progress.for_invocation(invocation_id.clone()),
         );
-        execution.output = origin
-            .as_ref()
-            .and_then(|origin| self.live_requests.get(&origin.request_id))
-            .and_then(|request| request.output.clone())
-            .or_else(|| self.output_target.clone());
+        execution.output =
+            live.and_then(|request| request.output.clone()).or_else(|| self.output_target.clone());
         self.work.insert(invocation_id, execution);
     }
 

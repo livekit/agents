@@ -21663,6 +21663,7 @@ pub mod storage_turn {
             partition_key,
             message,
             batch,
+            channel,
             delegated,
             history,
             state,
@@ -21694,6 +21695,13 @@ pub mod storage_turn {
                     .collect::<PyResult<Vec<_>>>()?,
             )?
             .into_any(),
+        )?;
+        kwargs.set_item(
+            "channel",
+            match channel {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
         )?;
         kwargs.set_item("delegated", ::pyo3::IntoPyObjectExt::into_bound_py_any(delegated, py)?)?;
         kwargs.set_item(

@@ -87,6 +87,28 @@ impl telemetry::host::HostAttribution for HostAttribution {
         }
         fields
     }
+
+    fn for_call(&self) -> Self {
+        self.for_request(Some(common::VOICE_CHANNEL.into()))
+    }
+
+    fn for_text_run(&self) -> Self {
+        if self.context.channel.is_some() {
+            self.clone()
+        } else {
+            self.for_request(Some("text".into()))
+        }
+    }
+
+    fn for_request(&self, channel: Option<String>) -> Self {
+        let mut next = self.clone();
+        next.context.channel = channel.map(Arc::from);
+        next
+    }
+
+    fn channel(&self) -> Option<String> {
+        self.context.channel.as_deref().map(str::to_owned)
+    }
 }
 
 pub struct HostSpan {
@@ -131,8 +153,11 @@ impl HostSpan {
         let mut attributes = KeyValues::new();
         let conversation = attribution.as_ref().map(|a| &a.context);
         let job = conversation.and_then(|a| a.job.as_deref()).cloned();
-        common::ConversationAttributes::new(conversation.and_then(|a| a.thread.as_deref()))
-            .write(&mut attributes);
+        common::ConversationAttributes::new(
+            conversation.and_then(|a| a.thread.as_deref()),
+            conversation.and_then(|a| a.channel.as_deref()),
+        )
+        .write(&mut attributes);
         let open = Open {
             name,
             scope,

@@ -427,6 +427,7 @@ async def test_failed_say_stream_logs_only_the_resolved_thread(
     )
     _core.flush_logs()
     [error] = [r for r in caplog.records if "the stream it speaks raised" in r.getMessage()]
+    assert getattr(error, "lk.channel", None) == "voice"
     assert getattr(error, "lk.thread_id", None) == (thread_id if resolved else None)
 
 

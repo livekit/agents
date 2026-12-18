@@ -145,6 +145,7 @@ pub(crate) fn key(job: &str) -> JobKey {
 
 pub(crate) fn identity(job: &str) -> SessionIdentity {
     SessionIdentity {
+        channel: Some("voice".into()),
         thread: (job == "AJ_1").then(|| "AT_1".into()),
         room_id: Some(format!("RM_{job}")),
         job_id: Some(job.to_owned()),
@@ -287,6 +288,7 @@ async fn cloud_requests_carry_one_job_and_its_identity() {
     assert_eq!(scope_logs.scope.as_ref().unwrap().name, "chat_history");
     let record = &scope_logs.log_records[0];
     assert_eq!(attr(&record.attributes, "job_id").cloned(), string("AJ_1"));
+    assert_eq!(attr(&record.attributes, "lk.channel").cloned(), string("voice"));
     assert_eq!(attr(&record.attributes, "thread_id"), None);
     assert_eq!(attr(&record.attributes, "lk.thread_id").cloned(), string("AT_1"));
     assert_eq!(attr(&record.attributes, "lk.redaction.enabled"), Some(&Any::BoolValue(false)));
@@ -376,12 +378,13 @@ async fn the_resolved_run_thread_wins_over_the_job_on_both_destinations() {
     exporter.record(span(
         "agent_run",
         Some("AJ_1"),
-        vec![("lk.thread_id".into(), "AT_run".into())],
+        vec![("lk.thread_id".into(), "AT_run".into()), ("lk.channel".into(), "sms".into())],
     ));
     assert!(exporter.flush(None, LIMIT).await);
     for rx in [&mut cloud_rx, &mut app_rx] {
         let span = only_span(&received(rx)[0]);
         assert_eq!(attr(&span.attributes, "lk.thread_id").cloned(), string("AT_run"));
+        assert_eq!(attr(&span.attributes, "lk.channel").cloned(), string("sms"));
         assert_eq!(attr(&span.attributes, "thread_id"), None);
         assert_eq!(attr(&span.attributes, "job_id").cloned(), string("AJ_1"));
     }
@@ -409,6 +412,7 @@ async fn cloud_report_logs_prefer_the_session_thread_and_fall_back_to_the_job() 
         let logs: ExportLogsServiceRequest = received(&mut rx)[0].decode();
         let record = &logs.resource_logs[0].scope_logs[0].log_records[0];
         assert_eq!(attr(&record.attributes, "lk.thread_id").cloned(), string(expected));
+        assert_eq!(attr(&record.attributes, "lk.channel").cloned(), string("voice"));
         assert_eq!(attr(&record.attributes, "thread_id"), None);
     }
 }
@@ -521,6 +525,7 @@ async fn cloud_metrics_are_delta_per_job_and_application_metrics_cumulative() {
     assert_eq!(attr(labels, "job_id").cloned(), string("AJ_1"));
     for (_, points) in &cloud {
         for (_, labels) in points {
+            assert_eq!(attr(labels, "lk.channel").cloned(), string("voice"));
             assert_eq!(attr(labels, "thread_id"), None);
             assert_eq!(attr(labels, "lk.thread_id").cloned(), string("AT_1"));
         }
@@ -541,6 +546,27 @@ async fn cloud_metrics_are_delta_per_job_and_application_metrics_cumulative() {
     }
 }
 
+// Catches: the exporter assuming every recording belongs to a voice call.
+#[tokio::test]
+async fn cloud_metrics_use_only_the_recording_channel() {
+    for channel in [Some("sms"), None] {
+        let (url, mut rx) = endpoint(ok).await;
+        let exporter = exporter(Limits::default());
+        exporter.configure_cloud(cloud(&url));
+        let mut session = identity("AJ_1");
+        session.channel = channel.map(str::to_owned);
+        exporter.open_job(key("AJ_1"), session);
+        exporter.register_job(&key("AJ_1"), recording());
+        exporter.record(counter(Some("AJ_1"), 1));
+        assert!(exporter.flush(None, LIMIT).await);
+
+        let (_, points) = sums(&received(&mut rx)[0]);
+        let labels = &points[0].1;
+        assert_eq!(attr(labels, "lk.channel").cloned(), channel.and_then(string));
+        assert_eq!(attr(labels, "lk.thread_id").cloned(), string("AT_1"));
+    }
+}
+
 // Catches: an unresolved thread reported as an empty ID or a room ID.
 #[tokio::test]
 async fn cloud_metrics_omit_thread_labels_without_a_resolved_thread() {
@@ -555,6 +581,7 @@ async fn cloud_metrics_omit_thread_labels_without_a_resolved_thread() {
     let (_, points) = sums(&received(&mut rx)[0]);
     let labels = &points[0].1;
     assert_eq!(attr(labels, "job_id").cloned(), string("AJ_2"));
+    assert_eq!(attr(labels, "lk.channel").cloned(), string("voice"));
     assert_eq!(attr(labels, "thread_id"), None);
     assert_eq!(attr(labels, "lk.thread_id"), None);
 }

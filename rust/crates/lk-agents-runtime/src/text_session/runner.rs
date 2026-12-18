@@ -412,7 +412,7 @@ impl Runner {
                 (active.as_ref() as &dyn std::any::Any).downcast_ref::<CommandPort>().ok_or_else(
                     || Invalid("the live binding has a different native execution owner".into()),
                 )?;
-            live::attach(port, request, agents, self.clock.clone(), output)?
+            live::attach(port, request, agents, self.clock.clone(), output, cx)?
         } else {
             start(self, spawner, agents, request, output, cx)?
         };
@@ -523,6 +523,7 @@ fn start(
             (
                 origin.request_id.clone(),
                 live::LiveRequest {
+                    cx: cx.clone(),
                     output: output_target.clone(),
                     request: request.clone(),
                     agents: agents.clone(),
