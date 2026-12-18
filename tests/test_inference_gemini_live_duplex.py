@@ -230,6 +230,162 @@ async def test_usage_is_reported_as_deltas_of_each_interaction() -> None:
     await session.aclose()
 
 
+async def test_usage_preserves_fractional_seconds_without_truncation() -> None:
+    http = _FakeHTTPSession()
+    session = await _start(_model(http), http)
+    metrics: list[Any] = []
+    session.on("metrics_collected", metrics.append)
+
+    session._handle_event(
+        {"event_type": "interaction.status_update", "usage": {"total_audio_seconds": 0.6}}
+    )
+    session._handle_event(
+        {
+            "event_type": "interaction.status_update",
+            "usage": {"total_audio_seconds": 1.4, "total_audio_video_seconds": 0.25},
+        }
+    )
+    session._handle_event(
+        {
+            "event_type": "interaction.completed",
+            "usage": {"total_audio_seconds": 1.9, "total_audio_video_seconds": 0.75},
+        }
+    )
+
+    assert [m.session_duration for m in metrics] == pytest.approx([0.6, 1.05, 1.0])
+    assert sum(m.session_duration for m in metrics) == pytest.approx(2.65)
+    await session.aclose()
+
+
+async def test_usage_partial_and_regressive_snapshots_do_not_double_count() -> None:
+    http = _FakeHTTPSession()
+    session = await _start(_model(http), http)
+    metrics: list[Any] = []
+    session.on("metrics_collected", metrics.append)
+
+    # initial full snapshot
+    session._handle_event(
+        {
+            "event_type": "interaction.status_update",
+            "usage": {
+                "total_audio_seconds": 5.5,
+                "total_input_tokens": 100,
+                "total_output_tokens": 20,
+                "total_tokens": 120,
+                "total_cached_tokens": 30,
+                "input_tokens_by_modality": [
+                    {"modality": "text", "tokens": 60},
+                    {"modality": "audio", "tokens": 40},
+                ],
+                "output_tokens_by_modality": [{"modality": "audio", "tokens": 20}],
+            },
+        }
+    )
+    # partial update omitting token totals, text modality, and output modalities
+    session._handle_event(
+        {
+            "event_type": "interaction.status_update",
+            "usage": {
+                "total_audio_seconds": 7.0,
+                "input_tokens_by_modality": [{"modality": "audio", "tokens": 55}],
+            },
+        }
+    )
+    # regressive update should be ignored without lowering high-water marks
+    session._handle_event(
+        {
+            "event_type": "interaction.status_update",
+            "usage": {
+                "total_audio_seconds": 4.0,
+                "total_input_tokens": 50,
+                "input_tokens_by_modality": [{"modality": "text", "tokens": 10}],
+            },
+        }
+    )
+    # subsequent full update should emit only true incremental deltas
+    session._handle_event(
+        {
+            "event_type": "interaction.completed",
+            "usage": {
+                "total_audio_seconds": 8.5,
+                "total_input_tokens": 130,
+                "total_output_tokens": 25,
+                "total_tokens": 155,
+                "total_cached_tokens": 45,
+                "input_tokens_by_modality": [
+                    {"modality": "text", "tokens": 75},
+                    {"modality": "audio", "tokens": 55},
+                ],
+                "output_tokens_by_modality": [{"modality": "audio", "tokens": 25}],
+            },
+        }
+    )
+
+    assert len(metrics) == 3
+    assert [m.session_duration for m in metrics] == pytest.approx([5.5, 1.5, 1.5])
+    assert [m.input_tokens for m in metrics] == [100, 0, 30]
+    assert [m.output_tokens for m in metrics] == [20, 0, 5]
+    assert [m.total_tokens for m in metrics] == [120, 0, 35]
+    assert [m.input_token_details.cached_tokens for m in metrics] == [30, 0, 15]
+    assert [m.input_token_details.text_tokens for m in metrics] == [60, 0, 15]
+    assert [m.input_token_details.audio_tokens for m in metrics] == [40, 15, 0]
+    assert [m.output_token_details.audio_tokens for m in metrics] == [20, 0, 5]
+    await session.aclose()
+
+
+async def test_usage_ignores_malformed_values_and_resets_on_reconnect_without_id() -> None:
+    http = _FakeHTTPSession()
+    session = await _start(_model(http), http)
+    metrics: list[Any] = []
+    session.on("metrics_collected", metrics.append)
+
+    session._handle_event(
+        {
+            "event_type": "interaction.status_update",
+            "usage": {
+                "total_audio_seconds": True,
+                "total_audio_video_seconds": float("nan"),
+                "total_input_tokens": True,
+                "total_output_tokens": float("inf"),
+                "input_tokens_by_modality": [
+                    "invalid",
+                    None,
+                    {"modality": "text", "tokens": True},
+                    {"modality": "audio", "tokens": 12},
+                ],
+            },
+        }
+    )
+    session._handle_event(
+        {"event_type": "interaction.status_update", "usage": {"total_cached_tokens": 7}}
+    )
+
+    assert len(metrics) == 2
+    assert metrics[0].session_duration == 0.0
+    assert metrics[0].input_tokens == 0
+    assert metrics[0].output_tokens == 0
+    assert metrics[0].input_token_details.text_tokens == 0
+    assert metrics[0].input_token_details.audio_tokens == 12
+    assert metrics[1].input_token_details.cached_tokens == 7
+
+    # reconnect without an interaction_id still resets cumulative usage counters
+    session._reconnecting = True
+    session._handle_event({"event_type": "interaction.connected"})
+    session._handle_event(
+        {
+            "event_type": "interaction.status_update",
+            "usage": {
+                "total_audio_seconds": 1.5,
+                "input_tokens_by_modality": [{"modality": "audio", "tokens": 5}],
+            },
+        }
+    )
+    assert len(metrics) == 3
+    assert metrics[2].session_duration == pytest.approx(1.5)
+    assert metrics[2].input_token_details.audio_tokens == 5
+    await session.aclose()
+
+
 async def test_hosted_tools_are_refused() -> None:
     http = _FakeHTTPSession()
     session = _model(http).session()
