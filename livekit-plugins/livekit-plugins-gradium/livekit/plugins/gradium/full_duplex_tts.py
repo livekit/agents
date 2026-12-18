@@ -359,7 +359,9 @@ class FullDuplexTTS(tts.TTS):
                 if type_ == "audio":
                     output_emitter.push(base64.b64decode(data["audio"]))
                 elif type_ == "text":
-                    output_emitter.push_timed_transcript(_timed_text(data))
+                    output_emitter.push_timed_transcript(
+                        _timed_text({**data, "text": data["text"].replace("**", "")})
+                    )
                 elif type_ == "end_of_stream":
                     return
                 elif type_ == "error":
