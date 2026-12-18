@@ -1,0 +1,19 @@
+docs/proposals/amd-test-coverage.md
+  s_bcc348a70aa2a3::t_99422821490552 3-4,24-26,30-49,99,281,291-312
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "de78d99b7ea5c296e16f98dc3cff7d6fa0ff502a",
+  "prompts": {},
+  "sessions": {
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
