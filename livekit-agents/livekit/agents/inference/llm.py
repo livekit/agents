@@ -190,6 +190,7 @@ _MIN_REASONING_EFFORT: dict[str, ReasoningEffort] = {
     "gpt-6-sol": "none",
     "gpt-6.1-sol": "low",
     "gpt-6.1-terra": "none",
+    "gpt-6.3-astra": "low",
     "gpt-5": "minimal",
     "gpt-5-mini": "minimal",
     "gpt-5-nano": "minimal",
@@ -323,6 +324,7 @@ OpenAIModels = Literal[
     "openai/gpt-6-sol",
     "openai/gpt-6.1-sol",
     "openai/gpt-6.1-terra",
+    "openai/gpt-6.3-astra",
     "openai/chat-latest",
     "openai/gpt-oss-120b",
 ]
