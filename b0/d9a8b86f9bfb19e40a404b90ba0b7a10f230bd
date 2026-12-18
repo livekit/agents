@@ -1,0 +1,19 @@
+tests/host/test_amd.py
+  s_bcc348a70aa2a3::t_ff74edfee7fe45 52,1918-2586
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b0d9a8b86f9bfb19e40a404b90ba0b7a10f230bd",
+  "prompts": {},
+  "sessions": {
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
