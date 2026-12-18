@@ -1,0 +1,14 @@
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/handoff.rs
+  h_a827ab16c3c189 360-364
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "012fa7ae6c74dd7b9698efd73a0f6c6a623e68ed",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
