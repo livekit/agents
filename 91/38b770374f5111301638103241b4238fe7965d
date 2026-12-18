@@ -1,0 +1,21 @@
+docs/proposals/amd.md
+  s_bcc348a70aa2a3::t_0842c12ad89e0a 1054-1057
+rust/crates/lk-agents-fuzz/src/rules/amd/latest_turn_is_predicted.rs
+  s_bcc348a70aa2a3::t_b4100decb5fcb5 1-175
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9138b770374f5111301638103241b4238fe7965d",
+  "prompts": {},
+  "sessions": {
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
