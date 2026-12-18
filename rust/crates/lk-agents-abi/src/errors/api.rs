@@ -335,10 +335,10 @@ impl ApiError {
         if let Some(detail) = self.said.as_ref().and_then(|said| said.detail.as_ref()) {
             log::warn!(
                 target: crate::LOG_TARGET,
+                status_code = self.status_code, request_id = self.request_id.as_deref(),
+                retryable = self.retryable,
                 (crate::telemetry::spans::common::log_keys::PROVIDER_DETAIL) = detail.as_str();
-                "{}: the provider's message is attached as {}",
-                self.message,
-                crate::telemetry::spans::common::log_keys::PROVIDER_DETAIL
+                "provider request failed"
             );
         }
     }

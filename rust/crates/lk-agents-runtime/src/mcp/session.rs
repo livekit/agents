@@ -159,7 +159,7 @@ impl Drop for CancelOnDrop<'_> {
             let notification =
                 CancelledNotification::new(CancelledNotificationParam::new(Some(id), reason));
             if let Err(error) = peer.send_notification(notification.into()).await {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, error:% = error; "MCP notification could not be sent");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "MCP notification could not be sent");
             }
         });
     }
@@ -184,7 +184,7 @@ impl Connection {
         let closing = self.background.spawner.spawn(async move {
             match service.waiting().await {
                 Ok(QuitReason::JoinError(error)) | Err(error) => {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, "MCP service ended with a failure: {error}");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "MCP service ended with a failure");
                 }
                 Ok(_) => {}
             }
@@ -322,7 +322,7 @@ impl McpSessionPort for McpSession {
             Ok(tools) => Ok(tools),
             Err(error) => match self.state.lock().listing.last_known() {
                 Some(tools) if !matches!(error, McpError::NotInitialized) => {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, "MCP tool listing failed, using the last listing: {error}");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "MCP tool listing failed, using the last listing");
                     Ok(tools)
                 }
                 _ => Err(error),
@@ -547,7 +547,7 @@ impl McpSession {
                 state.listing.refresh();
             }
             Err(error) => {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "MCP connection failed: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "MCP connection failed");
                 self.state.lock().gate.failed(now);
             }
         }

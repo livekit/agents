@@ -49,7 +49,7 @@ fn duplicate_template(tool: &str, running: &[&FunctionCall], confirm: bool) -> T
 /// falls back.
 pub fn rendered_template(rendered: Result<Option<String>, HostError>) -> Option<String> {
     rendered.unwrap_or_else(|e| {
-        log::error!(target: lk_agents_abi::LOG_TARGET, "a tool_handling template failed: {e}");
+        log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = e; "a tool_handling template failed");
         None
     })
 }
@@ -301,7 +301,7 @@ impl ToolCalls {
             PrepareFailure::Refused(feedback) => ToolOutcome::ToolError(feedback),
             PrepareFailure::Internal => ToolOutcome::Internal,
             PrepareFailure::Host(error) => {
-                log::error!(target: lk_agents_abi::LOG_TARGET, "preparing a tool call failed: {error}");
+                log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "preparing a tool call failed");
                 ToolOutcome::Internal
             }
         };

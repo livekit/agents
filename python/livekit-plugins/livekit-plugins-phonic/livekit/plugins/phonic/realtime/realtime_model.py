@@ -671,7 +671,9 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
                 "was cancelled due to user interruption."
             )
         elif message["type"] == "warning":
-            logger.warning(f"Phonic warning: {message['warning']['message']}")
+            logger.warning(
+                "Phonic warning", extra={"lk.pii.message": message["warning"]["message"]}
+            )
         elif message["type"] == "error":
             # parameter errors are the request's; anything else is Phonic's own failure
             raise APIError(
@@ -721,8 +723,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
     async def update_instructions(self, instructions: str) -> None:
         if self._config_sent:
             logger.warning(
-                "update_instructions called after config was already sent. "
-                "Phonic does not support updating instructions mid-session."
+                "update_instructions called after config was already sent. Phonic does not support updating instructions mid-session"
             )
             return
         self._opts.instructions = instructions
@@ -731,8 +732,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
     async def update_tools(self, tools: list[llm.Tool]) -> None:
         if self._config_sent:
             logger.warning(
-                "update_tools called after config was already sent. "
-                "Phonic does not support updating tools mid-session."
+                "update_tools called after config was already sent. Phonic does not support updating tools mid-session"
             )
             return
         self._tools = llm.ToolContext(tools)
@@ -797,8 +797,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
 
         if not sent_tool_call_output and not sent_system_message and not buffered_user_text:
             logger.warning(
-                "update_chat_ctx called but no new tool call outputs to send. "
-                "Phonic does not support general chat context updates."
+                "update_chat_ctx called but no new tool call outputs to send. Phonic does not support general chat context updates"
             )
         # a tool that forbids speech after its call gets no reply: a turn opened for it would
         # never receive audio nor a finished-speaking event
@@ -1087,7 +1086,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
             self._send_reset()
 
     def push_video(self, frame: rtc.VideoFrame) -> None:
-        logger.warning("push_video is not supported by the Phonic realtime model.")
+        logger.warning("push_video is not supported by the Phonic realtime model")
 
     def _request_reply(
         self, command: _GenerateReply | _Say | None, what: str
@@ -1159,16 +1158,15 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
             self.send_now(_Say(type="say", text=collected))
 
     def commit_audio(self) -> None:
-        logger.warning("commit_audio is not supported by the Phonic realtime model.")
+        logger.warning("commit_audio is not supported by the Phonic realtime model")
 
     def clear_audio(self) -> None:
-        logger.warning("clear_audio is not supported by the Phonic realtime model.")
+        logger.warning("clear_audio is not supported by the Phonic realtime model")
 
     def interrupt(self) -> None:
         if self._current_generation:
             logger.warning(
-                "interrupt() is not supported by Phonic realtime model. "
-                "User interruptions are automatically handled by Phonic."
+                "interrupt() is not supported by Phonic realtime model. User interruptions are automatically handled by Phonic"
             )
 
     def truncate(
@@ -1180,8 +1178,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
         audio_transcript: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
         logger.warning(
-            "truncate is not supported by the Phonic realtime model. "
-            "User interruptions are automatically handled by Phonic."
+            "truncate is not supported by the Phonic realtime model. User interruptions are automatically handled by Phonic"
         )
 
     def _emit_socket_error(self, error: Exception, *, recoverable: bool) -> None:

@@ -370,7 +370,7 @@ impl stream::RunStream for RunStream {
         let closing = <Self as stream::RunStream>::aclose(self);
         Box::pin(crate::telemetry::logs::scope(self.0.tasks.attribution(), async move {
             if let Err(error) = closing.await {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "the failed stream could not close: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the failed stream could not close");
             }
         }))
     }

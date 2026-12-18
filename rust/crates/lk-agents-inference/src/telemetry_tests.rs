@@ -178,6 +178,7 @@ fn request_metrics_carry_the_genai_labels() {
     let trace = LlmTrace::start(&cx, &llm, &req);
     trace.end(Default::default());
     let measured = records.measurements();
+    assert!(!measured.iter().any(|m| m.instrument == "gen_ai.client.token.usage"));
     let duration = measured
         .iter()
         .find(|m| m.instrument == "gen_ai.client.operation.duration")
@@ -444,12 +445,28 @@ fn all_supported_usage_fields_reach_spans() {
     trace.end(Default::default());
     let spans = records.spans();
     let request = named(&spans, "llm_request")[0];
+    let measurements = records.measurements();
+    let totals: Vec<_> =
+        measurements.iter().filter(|m| m.instrument == "gen_ai.client.token.usage").collect();
+    assert_eq!(totals.len(), 2);
+    for (measurement, direction, count) in
+        [(totals[0], "input", 100_u64), (totals[1], "output", 20_u64)]
+    {
+        assert_eq!(measurement.value, count.into());
+        assert!(
+            measurement
+                .labels
+                .contains(&("gen_ai.token.type".into(), Value::String(direction.into())))
+        );
+    }
     for (key, want) in [
         ("gen_ai.usage.input_tokens", 100),
         ("gen_ai.usage.output_tokens", 20),
         ("gen_ai.usage.cache_read.input_tokens", 40),
+        ("gen_ai.usage.input_cached_tokens", 40),
         ("gen_ai.usage.cache_write.input_tokens", 5),
         ("gen_ai.usage.reasoning.output_tokens", 7),
+        ("gen_ai.usage.reasoning_tokens", 7),
     ] {
         assert_eq!(attr(request, key), Some(&Value::Int(want)), "{key}: {request:?}");
     }

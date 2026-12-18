@@ -204,7 +204,11 @@ async def test_speech_and_keepalives_wait_for_the_connected_state(
     audio.flush()
     # an ungated keepalive or chunk goes out at once; the plugin reading the provider's first
     # event is a round trip later
-    await until(lambda: NOT_CONNECTED in caplog.text, "the avatar read the provider's warning")
+    await until(
+        lambda: any(getattr(r, "lk.pii.warning", None) == NOT_CONNECTED for r in caplog.records),
+        "the avatar read the provider's warning",
+    )
+    assert NOT_CONNECTED not in caplog.text
 
     unconnected.connected.set()
     seen: list[Command] = []

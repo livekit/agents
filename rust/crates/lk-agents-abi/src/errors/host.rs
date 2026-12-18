@@ -119,7 +119,7 @@ pub type HostResult<T = ()> = Result<T, HostError>;
 /// failed read is logged and answered by `fallback`, since a label never fails what it names.
 pub fn label_or<T>(what: &str, read: HostResult<T>, fallback: impl FnOnce() -> T) -> T {
     read.unwrap_or_else(|e| {
-        log::warn!(target: crate::LOG_TARGET, "reading {what} failed: {e}");
+        log::warn!(target: crate::LOG_TARGET, (crate::telemetry::spans::common::log_keys::ERROR):% = e; "reading {what} failed");
         fallback()
     })
 }

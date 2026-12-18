@@ -1,7 +1,7 @@
 use lk_agents_abi::telemetry::policy::REDACTED_EXCEPTION;
 use lk_agents_abi::telemetry::record::{KeyValues, LogRecord, SpanRecord, Status, Value};
 use lk_agents_abi::telemetry::semconv::otel;
-use lk_agents_abi::telemetry::spans::common::GENAI_CONTENT;
+use lk_agents_abi::telemetry::spans::common::genai_content;
 
 /// Does `key` carry the dot-delimited `pii` segment the Cloud collector strips? Not a substring:
 /// `lk.piiuser_input` is not marked.
@@ -33,13 +33,17 @@ impl ContentPolicy {
 
     fn removes(&self, key: &str) -> bool {
         (self.strip_pii && marks_pii(key))
-            || (self.redact && (key == otel::EXCEPTION_STACKTRACE || GENAI_CONTENT.contains(&key)))
+            || (self.redact && (key == otel::EXCEPTION_STACKTRACE || genai_content(key)))
     }
 
     fn value(&self, value: &mut Value) {
         match value {
             Value::Array(items) => items.iter_mut().for_each(|item| self.value(item)),
             Value::KvList(entries) => entries.retain_mut(|(key, value)| {
+                if self.redact && key == otel::EXCEPTION_MESSAGE {
+                    *value = Value::String(REDACTED_EXCEPTION.into());
+                    return true;
+                }
                 let keep = !self.removes(key);
                 if keep {
                     self.value(value);
@@ -81,13 +85,37 @@ impl ContentPolicy {
     }
 
     pub fn log(&self, log: &mut LogRecord) {
-        self.attributes(&mut log.attributes);
+        Self { strip_pii: self.strip_pii || self.redact, ..*self }.attributes(&mut log.attributes);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_genai_content_follows_each_destination_policy() {
+        let keys = [
+            "gen_ai.memory.query.text",
+            "gen_ai.memory.records",
+            "gen_ai.retrieval.documents",
+            "gen_ai.retrieval.query.text",
+            "gen_ai.prompt.variable",
+            "gen_ai.prompt.variable.name",
+            "gen_ai.request.model",
+        ];
+        for (policy, expected) in [
+            (ContentPolicy::cloud(true), 1),
+            (ContentPolicy::application(false), 1),
+            (ContentPolicy::cloud(false), keys.len()),
+            (ContentPolicy::application(true), keys.len()),
+        ] {
+            let mut attrs = keys.iter().map(|k| ((*k).into(), "data".into())).collect();
+            policy.attributes(&mut attrs);
+            assert_eq!(attrs.len(), expected);
+            assert_eq!(attrs.last().unwrap().0, "gen_ai.request.model");
+        }
+    }
 
     #[test]
     fn pii_marker_is_a_whole_segment() {

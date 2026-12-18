@@ -149,6 +149,10 @@ pub trait Telemetry {
     #[host(function)]
     fn _core_conversation_keys() -> Vec<String>;
 
+    /// Whether a GenAI attribute carries content in a hosted log.
+    #[host(function)]
+    fn _core_genai_content(key: String) -> bool;
+
     #[host(function)]
     fn _core_process_fields(sdk_version: String) -> ProcessFields;
 

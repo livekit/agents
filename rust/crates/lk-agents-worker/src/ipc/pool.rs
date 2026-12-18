@@ -422,7 +422,7 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
         st.tasks.push(self.0.rt.spawner.spawn(step));
         for task in finished {
             if let Some(Err(error)) = task.now_or_never() {
-                log::error!(target: lk_agents_abi::LOG_TARGET, "process pool task failed: {error}");
+                log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "process pool task failed");
             }
         }
     }
@@ -562,7 +562,7 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
         let process = match self.0.host.create().await {
             Ok(process) => process,
             Err(error) => {
-                log::error!(target: lk_agents_abi::LOG_TARGET, "error creating process: {error}");
+                log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "error creating process");
                 self.update(|pool, st| {
                     pool.spawn_failed(st, id);
                     // Never created: nothing to close or join.
@@ -909,7 +909,7 @@ impl<P: Send + Sync + 'static> ProcPool<P> {
             }
             for task in tasks {
                 if let Err(error) = task.await {
-                    log::error!(target: lk_agents_abi::LOG_TARGET, "process pool task failed: {error}");
+                    log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "process pool task failed");
                 }
             }
         }

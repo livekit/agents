@@ -339,6 +339,7 @@ fn promoted() -> Step {
     ev.alternatives = vec![lk_agents_abi::SpeechData::new("en", "hello")];
     ev.utterance = Some(0);
     Step::Emitted(SessionEvent::UserInputTranscribed(Box::new(UserTranscriptEvent {
+        has_onset: false,
         ev,
         is_final: true,
         speaking: None,

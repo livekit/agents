@@ -822,7 +822,7 @@ impl<B: Backend> RecoveryProbe<B> {
             };
         // a verdict reached after the deadline or the close is no longer the probe's to report
         if let Err(error) = verdict {
-            log::debug!(target: lk_agents_abi::LOG_TARGET, "fallback probe failed while stopping: {error}");
+            log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "fallback probe failed while stopping");
         }
         None
     }

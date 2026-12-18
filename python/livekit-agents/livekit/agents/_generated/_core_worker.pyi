@@ -15,7 +15,9 @@ from livekit.agents.ipc.child import _JobProc
 from livekit.agents.worker import _ServerCallbacks
 
 from .._core import _core_A2ADoor
+from .cli import LogRecord
 from .job_records import RunningJobInfo
+from .telemetry import SpanContext
 from .worker_endpoint import ExchangeEvent, ExchangeMessage, RequestHead
 from .worker_ipc import JobRunnerOptions, JobStatus, StartJob
 from .worker_options import ProcessOptions, ServerOptions
@@ -237,6 +239,8 @@ class JobRun:
         """
     async def close_tasks(self) -> None:
         """Cancels the API calls still running and waits for them."""
+    def record_log(self, record: LogRecord, span: SpanContext | None) -> None:
+        """Sends a host log to this job's Cloud recording, subject to its recording decision."""
     def init_recording(self, options: Mapping[str, bool]) -> None:
         """The session's recording options: the job registers with the exporter's Cloud destination
         once, at the first call.

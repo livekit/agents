@@ -198,7 +198,12 @@ impl RoomIo {
             let Some(span) = participant.take() else { return };
             (cx.clone(), span)
         };
-        let info = ParticipantInfo { identity: identity.clone(), sid: sid.to_owned(), kind };
+        let info = ParticipantInfo {
+            identity: identity.clone(),
+            sid: sid.to_owned(),
+            kind,
+            sip: Default::default(),
+        };
         telemetry::end(span, Some(telemetry::participant_attrs(&info)));
         if let Some(input) = &self.audio_input {
             let identity = telemetry::Content(identity.as_str().to_owned());
@@ -349,7 +354,7 @@ impl RoomIo {
                 accepted_kinds(&self.config),
             )
         }) {
-            self.announce_participant(candidate, sid, kind)?;
+            self.announce_participant(candidate, sid, kind, attrs)?;
             let participant = ParticipantLinked { identity: candidate.clone() };
             let outbound_sip = outbound_sip(kind, attrs);
             self.emit(RoomIoEvent::ParticipantLinked { participant, outbound_sip })?;
@@ -424,8 +429,12 @@ impl RoomIo {
         // Connected or reconnected: the agent's own identity for the session's spans and for the
         // job's inference requests.
         let local = self.room.local();
-        let participant =
-            ParticipantInfo { identity: local.identity()?, sid: local.sid()?, kind: local.kind()? };
+        let participant = ParticipantInfo {
+            identity: local.identity()?,
+            sid: local.sid()?,
+            kind: local.kind()?,
+            sip: Default::default(),
+        };
         if let Some(job) = self.job.get() {
             lk_agents_net::job_identity::agent_joined(job, participant.sid.clone());
         }
@@ -454,8 +463,11 @@ impl RoomIo {
         identity: &ParticipantIdentity,
         sid: &str,
         kind: ParticipantKind,
+        attrs: &BTreeMap<String, String>,
     ) -> Result<()> {
-        let participant = ParticipantInfo { identity: identity.clone(), sid: sid.to_owned(), kind };
+        let sip = sip_attrs(kind, attrs);
+        let participant =
+            ParticipantInfo { identity: identity.clone(), sid: sid.to_owned(), kind, sip };
         self.emit(RoomIoEvent::ParticipantInfo { participant, local: false })
     }
 
@@ -466,14 +478,14 @@ impl RoomIo {
         identity: &ParticipantIdentity,
         participant: Option<&dyn RemoteParticipant>,
     ) -> Result<()> {
-        let outbound_sip = match participant {
-            Some(p) => outbound_sip(p.kind(), &p.attributes()?),
-            None => false,
-        };
-        if let Some(p) = participant {
-            self.announce_participant(identity, p.sid(), p.kind())?;
+        let outbound_sip = if let Some(p) = participant {
+            let attrs = p.attributes()?;
+            self.announce_participant(identity, p.sid(), p.kind(), &attrs)?;
             self.linked_at_startup(identity, p.sid(), p.kind());
-        }
+            outbound_sip(p.kind(), &attrs)
+        } else {
+            false
+        };
         let participant = ParticipantLinked { identity: identity.clone() };
         self.emit(RoomIoEvent::ParticipantLinked { participant, outbound_sip })
     }
@@ -1038,4 +1050,35 @@ pub fn event_participant(event: &RoomEvent) -> Option<&Arc<dyn RemoteParticipant
         | RoomEvent::ParticipantDisconnected { participant, .. } => Some(participant),
         _ => None,
     }
+}
+
+fn sip_attrs(kind: ParticipantKind, attrs: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    if kind != ParticipantKind::Sip {
+        return BTreeMap::new();
+    }
+    attrs
+        .iter()
+        .filter_map(|(key, value)| {
+            key.strip_prefix("sip.").map(|name| (name.to_owned(), value.clone()))
+        })
+        .collect()
+}
+
+#[test]
+fn only_sip_links_supply_telephony_fields() {
+    let attrs = BTreeMap::from([
+        ("sip.callID".into(), "call".into()),
+        ("sip.phoneNumber".into(), "+123".into()),
+        ("sip.header.foo".into(), "custom".into()),
+        ("other".into(), "skip".into()),
+    ]);
+    assert!(sip_attrs(ParticipantKind::Standard, &attrs).is_empty());
+    assert_eq!(
+        sip_attrs(ParticipantKind::Sip, &attrs),
+        BTreeMap::from([
+            ("callID".into(), "call".into()),
+            ("phoneNumber".into(), "+123".into()),
+            ("header.foo".into(), "custom".into()),
+        ])
+    );
 }

@@ -47,4 +47,4 @@ def log_event_data(event_data: SonicOutputEvent) -> None:
 
 
 def log_message(message: str, color: str) -> None:
-    logger.debug(f"{color}{message}{AnsiColors.ENDC}")
+    logger.debug("received Nova Sonic realtime message", extra={"lk.pii.message": message})

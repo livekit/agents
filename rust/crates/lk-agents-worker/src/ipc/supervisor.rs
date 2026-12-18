@@ -36,7 +36,7 @@ pub struct RunnerFields {
     pub room_id: Option<String>,
 }
 
-/// A line on the `livekit.agents` logger naming the runner (`pid`, `job_id`, `room`, `room_id`)
+/// A line on the `livekit.agents` logger naming the runner (`pid`, `job_id`, `lk.pii.room_name`, `room_id`)
 /// after its own key-values.
 macro_rules! runner_log {
     ($runner:expr, $level:expr $(, $key:ident $(:$capture:tt)? = $value:expr)* ; $($message:tt)+) => {{
@@ -47,7 +47,7 @@ macro_rules! runner_log {
             $($key $(:$capture)? = $value,)*
             pid = runner.pid,
             job_id = runner.job_id.as_deref(),
-            room = runner.room.as_deref(),
+            (lk_agents_abi::telemetry::semconv::protocol::LK_PII_ROOM_NAME) = runner.room.as_deref(),
             room_id = runner.room_id.as_deref();
             $($message)+
         )
@@ -363,7 +363,7 @@ async fn refuse(
     mut commands: mpsc::Receiver<Command>,
     status: signal::Producer<Status>,
 ) {
-    runner_log!(host.runner(), log::Level::Error; "launch failed before starting a runner: {cause}");
+    runner_log!(host.runner(), log::Level::Error, exc_text:% = cause; "launch failed before starting a runner");
     status.modify(|status| status.launched = Some(Err(cause.clone())));
     commands.close();
     while let Some(command) = commands.recv().await {

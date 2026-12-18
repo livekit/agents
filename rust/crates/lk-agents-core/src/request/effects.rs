@@ -58,12 +58,13 @@ impl Backoff {
     pub fn announce(self, subject: &str, error: &dyn std::fmt::Display) -> Ts {
         self.error.log_detail();
         let attempt = self.attempt.saturating_add(1);
-        lk_agents_abi::types::retry::retrying(
+        lk_agents_abi::types::retry::retrying_with_api_error(
             log::Level::Warn,
             subject,
             attempt,
             self.delay,
             error,
+            Some(&self.error),
         );
         self.at
     }

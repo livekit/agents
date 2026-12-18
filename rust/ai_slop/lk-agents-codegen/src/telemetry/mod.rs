@@ -513,7 +513,24 @@ impl Reader<'_> {
                         out.push(a);
                     }
                 }
-                t::Field::Attr(attr) => out.push(self.attr(module, field, attr, &at)?),
+                t::Field::Attr(mut attr) => {
+                    let legacy = attr.legacy.take();
+                    let mut current = self.attr(module, field, attr, &at)?;
+                    if let Some(name) = legacy {
+                        let (key, registry) = self.key(module, &t::Name::Lit(name), &at)?;
+                        if current.content.is_some() || key.starts_with("lk.pii.") {
+                            return Err(format!("{at}: legacy keys cannot alias content"));
+                        }
+                        // Old SDK spellings are local, including pre-standard GenAI usage keys.
+                        out.push(current.clone());
+                        current.brief = format!("Legacy spelling of `{}`.", current.key);
+                        current.key = key;
+                        current.registry = registry;
+                        current.label = None;
+                        current.metric = None;
+                    }
+                    out.push(current);
+                }
             }
         }
         Ok(out)
@@ -527,7 +544,8 @@ impl Reader<'_> {
         at: &str,
     ) -> Result<Attr, String> {
         let (key, registry) = self.key(module, &attr.key, at)?;
-        if registry == "agents" && key.starts_with("gen_ai.") {
+        // OTel excludes this deprecated histogram label from dependency resolution.
+        if registry == "agents" && key.starts_with("gen_ai.") && key != "gen_ai.token.type" {
             return Err(format!(
                 "{at}: `{key}` is in the GenAI registry's namespace; declare it in `semconv::otel`"
             ));

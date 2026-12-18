@@ -166,7 +166,7 @@ impl GatewayHttp {
         }
         .await;
         if let Err(error) = result {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "HTTP prewarm failed: {error:?}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):? = error; "HTTP prewarm failed");
         }
     }
 

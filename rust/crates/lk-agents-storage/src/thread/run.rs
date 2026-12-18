@@ -621,7 +621,7 @@ impl Run {
         let released = lease.release(Some((&self.run_id, &ended))).await;
         lease.stop();
         if let Err(e) = released {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.name(), runId = self.run_id.as_str(); "run_ended could not be written after a failed run: {e}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.name(), runId = self.run_id.as_str(), (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = e; "run_ended could not be written after a failed run");
         }
         Ok(())
     }

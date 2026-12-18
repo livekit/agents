@@ -206,7 +206,7 @@ impl lk_agents_abi::voice::session_storage::SessionStorage for SessionStorage {
         if let Some(partition_key) = &opened.partition_key
             && let Err(error) = partition_key.voice_store.aclose().await
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "the voice store could not close: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the voice store could not close");
         }
         let session_sink = opened.session_sink.lock().take();
         drop(session_sink);

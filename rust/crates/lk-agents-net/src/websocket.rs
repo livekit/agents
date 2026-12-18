@@ -301,7 +301,7 @@ impl WsSender for TungsteniteSender {
             match classify_tungstenite(error) {
                 TransportError::Closed => {}
                 error => {
-                    log::debug!(target: lk_agents_abi::LOG_TARGET, "websocket close failed: {error}")
+                    log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "websocket close failed")
                 }
             }
         }

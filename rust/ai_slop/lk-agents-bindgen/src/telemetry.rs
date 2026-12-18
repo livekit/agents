@@ -89,6 +89,7 @@ pub enum Unmeasured {
 }
 
 pub struct Attr {
+    pub legacy: Option<syn::LitStr>,
     pub key: Name,
     pub label: bool,
     /// `label = key`: the key the field takes as a metric label, when not its attribute key.
@@ -317,6 +318,7 @@ pub fn field(field: &syn::Field) -> syn::Result<Field> {
 
 fn attr(input: ParseStream) -> syn::Result<Attr> {
     let key = input.parse::<Name>()?;
+    let mut legacy = None;
     let (mut label, mut label_key, mut metric, mut unmeasured) =
         (false, None, None, Unmeasured::Omit);
     while input.parse::<Option<syn::Token![,]>>()?.is_some() {
@@ -325,6 +327,12 @@ fn attr(input: ParseStream) -> syn::Result<Attr> {
         }
         let word: syn::Ident = input.parse()?;
         match word.to_string().as_str() {
+            "legacy" => {
+                input.parse::<syn::Token![=]>()?;
+                if legacy.replace(input.parse::<syn::LitStr>()?).is_some() {
+                    return Err(input.error("only one legacy key is allowed"));
+                }
+            }
             "label" => {
                 label = true;
                 if input.parse::<Option<syn::Token![=]>>()?.is_some() {
@@ -353,10 +361,10 @@ fn attr(input: ParseStream) -> syn::Result<Attr> {
             _ => {
                 return Err(syn::Error::new_spanned(
                     word,
-                    "#[attr(\"key\", label [= key], metric = Instrument, unmeasured = 0 | -1)]",
+                    "#[attr(\"key\", legacy = key, label [= key], metric = Instrument, unmeasured = 0 | -1)]",
                 ));
             }
         }
     }
-    Ok(Attr { key, label, label_key, metric, unmeasured })
+    Ok(Attr { key, legacy, label, label_key, metric, unmeasured })
 }

@@ -117,7 +117,7 @@ impl Shared {
         }
         if let Err(error) = source.clear_queue() {
             self.lock().cleanup_outcome = Some(Closed::Failed);
-            log::error!(target: lk_agents_abi::LOG_TARGET, "room audio queue cleanup failed: {error}");
+            log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "room audio queue cleanup failed");
         }
     }
 
@@ -133,7 +133,7 @@ impl Shared {
             state.publication.fail(error.clone());
             state.playback.interrupted(source_played, now)
         };
-        log::error!(target: lk_agents_abi::LOG_TARGET, "room audio source failed: {error}");
+        log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "room audio source failed");
         for report in reports {
             self.report(Some(report));
         }
@@ -639,7 +639,7 @@ async fn retire_publication(
 /// A `Closed` carries no error, so a failed cleanup is logged here, where it happened.
 fn cleanup_outcome(result: std::result::Result<(), RtcError>, resource: &str) -> Closed {
     let Err(error) = result else { return Closed::Clean };
-    log::error!(target: lk_agents_abi::LOG_TARGET, "room {resource} cleanup failed: {error}");
+    log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "room {resource} cleanup failed");
     Closed::Failed
 }
 

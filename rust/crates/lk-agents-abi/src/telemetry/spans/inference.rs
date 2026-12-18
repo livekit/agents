@@ -87,11 +87,14 @@ pub struct GenAiUsage {
     pub input_tokens: u64,
     #[attr(otel::GEN_AI_USAGE_OUTPUT_TOKENS)]
     pub output_tokens: u64,
-    #[attr(otel::GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS)]
+    #[attr(
+        otel::GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
+        legacy = "gen_ai.usage.input_cached_tokens"
+    )]
     pub cache_read_input_tokens: Option<u64>,
     #[attr(otel::GEN_AI_USAGE_CACHE_WRITE_INPUT_TOKENS)]
     pub cache_write_input_tokens: Option<u64>,
-    #[attr(otel::GEN_AI_USAGE_REASONING_OUTPUT_TOKENS)]
+    #[attr(otel::GEN_AI_USAGE_REASONING_OUTPUT_TOKENS, legacy = "gen_ai.usage.reasoning_tokens")]
     pub reasoning_output_tokens: Option<u64>,
 }
 
@@ -257,17 +260,20 @@ pub struct RealtimeUsage {
     pub input_tokens: u64,
     #[attr(otel::GEN_AI_USAGE_OUTPUT_TOKENS)]
     pub output_tokens: u64,
-    #[attr(otel::GEN_AI_USAGE_TEXT_INPUT_TOKENS)]
+    #[attr(otel::GEN_AI_USAGE_TEXT_INPUT_TOKENS, legacy = "gen_ai.usage.input_text_tokens")]
     pub text_input_tokens: u64,
-    #[attr(otel::GEN_AI_USAGE_AUDIO_INPUT_TOKENS)]
+    #[attr(otel::GEN_AI_USAGE_AUDIO_INPUT_TOKENS, legacy = "gen_ai.usage.input_audio_tokens")]
     pub audio_input_tokens: u64,
     #[attr(otel::GEN_AI_USAGE_IMAGE_INPUT_TOKENS)]
     pub image_input_tokens: u64,
-    #[attr(otel::GEN_AI_USAGE_TEXT_OUTPUT_TOKENS)]
+    #[attr(otel::GEN_AI_USAGE_TEXT_OUTPUT_TOKENS, legacy = "gen_ai.usage.output_text_tokens")]
     pub text_output_tokens: u64,
-    #[attr(otel::GEN_AI_USAGE_AUDIO_OUTPUT_TOKENS)]
+    #[attr(otel::GEN_AI_USAGE_AUDIO_OUTPUT_TOKENS, legacy = "gen_ai.usage.output_audio_tokens")]
     pub audio_output_tokens: u64,
-    #[attr(otel::GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS)]
+    #[attr(
+        otel::GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS,
+        legacy = "gen_ai.usage.input_cached_tokens"
+    )]
     pub cache_read_input_tokens: u64,
     #[attr(otel::GEN_AI_USAGE_TEXT_CACHE_READ_INPUT_TOKENS)]
     pub text_cache_read_input_tokens: u64,

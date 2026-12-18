@@ -89,6 +89,7 @@ struct Decided {
 pub(crate) struct UserTurnSpan {
     /// `None` once ended.
     span: Option<ManualSpan<UserTurn>>,
+    pub(crate) start_estimated: bool,
     speaking: Option<Speaking>,
     wait: Option<Wait>,
     hook: Option<ManualSpan<OnUserTurnCompleted>>,
@@ -116,6 +117,7 @@ impl UserTurnSpan {
         };
         UserTurnSpan {
             span: Some(trace.open(decl)),
+            start_estimated: false,
             speaking: None,
             wait: None,
             hook: None,
@@ -130,6 +132,7 @@ impl UserTurnSpan {
     pub(crate) fn none() -> Self {
         UserTurnSpan {
             span: None,
+            start_estimated: false,
             speaking: None,
             wait: None,
             hook: None,
@@ -225,9 +228,14 @@ impl UserTurnSpan {
         &mut self,
         trace: &mut Trace,
         detected: &EouDetected,
+        detector: Option<&lk_agents_abi::ProviderId>,
         chat_ctx: ChatContextDict,
     ) {
         let Some(wait) = self.wait.as_mut() else { return };
+        let detection = || EouDetection {
+            model: detector.map(|id| id.model.clone()),
+            provider: detector.map(|id| id.provider.clone()),
+        };
         let (prediction, delay, from_cache, language) = match detected {
             // One detection at a time: a new countdown's replaces the last.
             EouDetected::Awaiting => {
@@ -235,7 +243,7 @@ impl UserTurnSpan {
                     let ended_at = trace.now();
                     trace.end(span, EouDetectionEnd { ended_at, prediction: None });
                 }
-                wait.detection = Some(trace.open_in(&wait.span, EouDetection));
+                wait.detection = Some(trace.open_in(&wait.span, detection()));
                 return;
             }
             EouDetected::Resolved { prediction, delay, from_cache, language } => {
@@ -244,7 +252,7 @@ impl UserTurnSpan {
         };
         let span = match wait.detection.take() {
             Some(span) => span,
-            None => trace.open_in(&wait.span, EouDetection),
+            None => trace.open_in(&wait.span, detection()),
         };
         wait.endpointing.delay = delay.as_secs_f64();
         trace.set(&wait.span, wait.endpointing.decl(wait.started));
@@ -377,6 +385,7 @@ impl UserTurnSpan {
         }
         let d = std::mem::take(&mut self.decided);
         let end = UserTurnEnd {
+            start_estimated: self.start_estimated.then_some(true),
             outcome,
             transcript: Content(d.transcript),
             confidence: d.confidence,

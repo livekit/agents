@@ -713,7 +713,7 @@ impl Driver {
             }
             Kind::Terminate => {
                 let Some(session) = self.terminating.remove(&request) else { return };
-                log::warn!(target: lk_agents_abi::LOG_TARGET, provider = self.opts.provider.as_str(), provider_session_id = session.provider_session_id.as_deref().unwrap_or_default(), error = error.message.as_str();
+                log::warn!(target: lk_agents_abi::LOG_TARGET, provider = self.opts.provider.as_str(), provider_session_id = session.provider_session_id.as_deref().unwrap_or_default(), (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = error.message.as_str();
                     "failed to terminate inference avatar session; it will keep billing until its provider idle timeout unless aclose() is called again");
                 self.held.push(session);
             }

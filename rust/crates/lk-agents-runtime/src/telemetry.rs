@@ -178,6 +178,10 @@ impl lk_agents_abi::telemetry::host::Telemetry for Telemetry {
             .collect()
     }
 
+    fn _core_genai_content(key: String) -> bool {
+        lk_agents_abi::telemetry::spans::common::genai_content(&key)
+    }
+
     fn _core_process_fields(sdk_version: String) -> host::ProcessFields {
         use lk_agents_abi::telemetry::semconv::protocol;
         let env = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
@@ -216,8 +220,11 @@ impl lk_agents_abi::telemetry::host::Telemetry for Telemetry {
         }
         let spawner = match crate::process::host_spawner() {
             Ok(spawner) => spawner,
+            Err(lk_agents_net::env::ProcessError::Inherited) => {
+                return log::warn!(target: lk_agents_abi::LOG_TARGET, "telemetry not started because the Rust core was inherited across a fork");
+            }
             Err(error) => {
-                return log::warn!(target: lk_agents_abi::LOG_TARGET, "telemetry not started: {error}");
+                return log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "telemetry not started");
             }
         };
         productstats::install(|| {
@@ -265,9 +272,11 @@ impl lk_agents_abi::telemetry::host::Telemetry for Telemetry {
             config.allow_pii = allow_pii;
         }
         // Metadata alone still stamps Cloud's copy of the spans.
-        let config =
-            (config.traces.is_some() || config.metrics.is_some() || !config.metadata.is_empty())
-                .then_some(config);
+        let config = (config.traces.is_some()
+            || config.metrics.is_some()
+            || config.logs.is_some()
+            || !config.metadata.is_empty())
+        .then_some(config);
         *PROCESS.app.lock() = config.clone();
         if let Some(exporter) = PROCESS.slot.get() {
             exporter.configure_app(config);

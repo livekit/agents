@@ -8,7 +8,7 @@ use crate::voice::rtc;
 /// of its job (and, without the room name, on the Cloud resource). Never set by a declaration.
 #[derive(Attrs)]
 pub struct SessionIdentity {
-    #[attr(protocol::LK_ROOM_ID)]
+    #[attr(protocol::LK_ROOM_ID, legacy = "lk.room_sid")]
     pub lk_room_id: Option<String>,
     /// The room session id: Cloud's ingest, session view and Agent Insights find a job by it.
     #[attr(log_keys::ROOM_ID)]
@@ -201,8 +201,21 @@ pub const GENAI_CONTENT: &[&str] = &[
     otel::GEN_AI_EVALUATION_EXPLANATION,
 ];
 
-/// Keys of process log lines and session diagnostics. Logs never reach OTLP; the hosted log
-/// sidecar redacts content keys by their `lk.pii.` prefix.
+/// Application instrumentation can supply content keys beyond the framework's own spans.
+pub fn genai_content(key: &str) -> bool {
+    GENAI_CONTENT.contains(&key)
+        || matches!(
+            key,
+            "gen_ai.memory.query.text"
+                | "gen_ai.memory.records"
+                | "gen_ai.retrieval.documents"
+                | "gen_ai.retrieval.query.text"
+        )
+        || key.starts_with("gen_ai.prompt.variable")
+}
+
+/// Keys of process log lines and session diagnostics. Hosted collection and OTLP export
+/// recognize content fields by their `lk.pii.` prefix.
 pub mod log_keys {
     pub const DEPLOYMENT_ID: &str = "lk.deployment_id";
     pub const AGENT_VERSION: &str = "lk.agent_version";

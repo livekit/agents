@@ -97,8 +97,16 @@ impl VoiceDriver {
             SpeechEventType::PreflightTranscript => telemetry::SttEventType::PreflightTranscript,
             _ => telemetry::SttEventType::InterimTranscript,
         };
+        let opens_turn = self.activity.user_turn.is_none();
         self.hear_turn(now, telemetry::UserTurnOrigin::Transcript);
         let Some(turn) = &mut self.activity.user_turn else { return };
+        if t.item_id.is_some() {
+            if opens_turn {
+                turn.start_estimated = !t.has_onset;
+            } else if t.has_onset {
+                turn.start_estimated = false;
+            }
+        }
         turn.transcript(received, kind, text, t.ev.request_id.as_str());
         if t.is_final && !speaking && mode != TurnDetectionMode::Manual {
             let stt = telemetry::Endpointing { source: telemetry::EouSource::Stt, ..endpointing };
@@ -164,7 +172,12 @@ impl VoiceDriver {
             lk_agents_core::telemetry::gen_ai::chat_ctx(&recent.items, &opts)
         });
         if let Some(turn) = &mut self.activity.user_turn {
-            turn.detection(&mut self.telemetry, detected, chat_ctx.unwrap_or_default());
+            turn.detection(
+                &mut self.telemetry,
+                detected,
+                self.activity.audio_recognition.eot_provider(),
+                chat_ctx.unwrap_or_default(),
+            );
         }
     }
 }

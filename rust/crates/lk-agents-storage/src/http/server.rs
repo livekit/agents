@@ -97,7 +97,7 @@ async fn serve(
             () = stopped.cancelled() => break,
             _ = connections.next(), if !connections.is_empty() => {},
             accepted = listener.accept(), if connections.len() < CONNECTION_LIMIT => {
-                let accepted = accepted.inspect_err(|error| log::warn!(target: lk_agents_abi::LOG_TARGET, "thread API accept failed: {error}"));
+                let accepted = accepted.inspect_err(|error| log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "thread API accept failed"));
                 let Ok((socket, _)) = accepted else { break };
                 let clock = background.clock.clone();
                 let served = connection(socket, service.clone(), stopped.clone(), clock);

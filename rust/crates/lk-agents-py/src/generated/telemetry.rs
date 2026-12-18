@@ -378,6 +378,16 @@ pub fn _core_conversation_keys(py: Python<'_>) -> PyResult<TelemetryCoreConversa
     ::pyo3::PyResult::Ok(out)
 }
 
+/// Whether a GenAI attribute carries content in a hosted log.
+#[pyfunction]
+#[pyo3(signature = (key))]
+pub fn _core_genai_content(py: Python<'_>, key: ::std::string::String) -> PyResult<bool> {
+    let out = py.detach(|| {
+        <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_genai_content(key)
+    });
+    ::pyo3::PyResult::Ok(out)
+}
+
 #[pyfunction]
 #[pyo3(signature = (sdk_version))]
 pub fn _core_process_fields<'py>(

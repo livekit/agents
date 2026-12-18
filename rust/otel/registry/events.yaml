@@ -167,6 +167,8 @@ groups:
     attributes:
       - ref: lk.track_id
         requirement_level: required
+      - ref: lk.track_sid
+        requirement_level: required
       - ref: lk.track_source
         requirement_level: required
   - id: event.user_resumed

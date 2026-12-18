@@ -468,7 +468,7 @@ class _DoneCallback:
         try:
             self.callback(self.handle)
         except Exception as e:
-            logger.warning(f"error in done_callback: {self.callback}", exc_info=e)
+            logger.warning("done callback failed", exc_info=e)
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, _DoneCallback) and other.callback == self.callback

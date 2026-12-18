@@ -194,3 +194,34 @@ fn a_reply_the_old_session_never_answered_is_asked_again_after_a_swap() {
     let handle = driver.activity.speech_scheduler.speech(speech).expect("the speech is kept");
     assert!(!handle.interrupted(), "the caller's speech is the one the new session answers");
 }
+
+#[test]
+fn realtime_turn_estimates_the_start_only_without_an_onset() {
+    use lk_agents_abi::telemetry::record::{Record, Value};
+    for (started_at, expected) in [(None, Some(Value::Bool(true))), (Some(1.0), None)] {
+        let mut driver = realtime_driver();
+        driver.on_input_transcription(
+            Ts::ZERO,
+            rt::InputTranscription {
+                item_id: "input".into(),
+                transcript: "Hello".into(),
+                is_final: true,
+                ..Default::default()
+            },
+            started_at,
+        );
+        driver.settle_step();
+        driver.close_spans();
+        let turn = driver
+            .telemetry
+            .drain()
+            .into_iter()
+            .find_map(|r| match r {
+                Record::Span(s) if s.name == "user_turn" => Some(s),
+                _ => None,
+            })
+            .expect("a realtime user turn");
+        let value = turn.attributes.into_iter().find(|(k, _)| k == "lk.user_turn.start_estimated");
+        assert_eq!(value.map(|(_, v)| v), expected);
+    }
+}

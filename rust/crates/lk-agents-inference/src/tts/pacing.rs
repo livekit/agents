@@ -131,5 +131,5 @@ pub(crate) fn trim_python_whitespace(text: &str) -> &str {
 }
 
 pub(crate) fn sent(text: &str, remaining: f64) {
-    log::debug!(target: lk_agents_abi::LOG_TARGET, "sent text to tts: {text:?}, remaining audio {remaining}");
+    log::debug!(target: lk_agents_abi::LOG_TARGET, ("lk.pii.text"):? = text, remaining_audio:% = remaining; "sent text to tts");
 }
