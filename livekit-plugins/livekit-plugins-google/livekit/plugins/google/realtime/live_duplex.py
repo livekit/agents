@@ -54,10 +54,9 @@ class GeminiLiveDuplexModel(_impl.GeminiLiveDuplexModel):
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
         """
-        Instructions and voice are fixed once the session starts. Tools can change, but adding or
-        removing Google Search starts a new interaction. The model takes no text mid-session: the
-        conversation so far is seeded when an interaction is created, and the model greets the
-        caller only if its instructions say to.
+        Instructions, voice and tools are fixed once the session starts. The model takes no text
+        mid-session: the conversation so far is seeded when an interaction is created, and the
+        model greets the caller only if its instructions say to.
 
         Args:
             model: Model name, sent as ``models/<model>``.

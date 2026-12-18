@@ -146,10 +146,9 @@ class GeminiLiveDuplexModel(llm.DuplexModel):
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
         """
-        Instructions and voice are fixed once the session starts. Tools can change, but adding or
-        removing Google Search starts a new interaction. The model takes no text mid-session: the
-        conversation so far is seeded when an interaction is created, and the model greets the
-        caller only if its instructions say to.
+        Instructions, voice and Google Search are fixed once the session starts; function tools
+        can change. The model takes no text mid-session: the conversation so far is seeded when an
+        interaction is created, and the model greets the caller only if its instructions say to.
 
         Args:
             model: Model name, sent as ``models/<model>``.
@@ -174,7 +173,7 @@ class GeminiLiveDuplexModel(llm.DuplexModel):
                 eager_tool_outputs=True,
                 mutable_chat_context=False,
                 mutable_instructions=False,
-                # function tools change in place; a Google Search change starts a new interaction
+                # function tools can change mid-session; Google Search and instructions cannot
                 mutable_tools=True,
             )
         )
@@ -253,7 +252,7 @@ class GeminiLiveDuplexSession(
             INPUT_SAMPLE_RATE, NUM_CHANNELS, samples_per_channel=_KEEPALIVE_SAMPLES
         )
 
-        # interaction.create carries the whole configuration; only tools change after it
+        # interaction.create carries the whole configuration; only function tools change after it
         self._create_sent = False
         self._created_fut: asyncio.Future[None] = asyncio.Future()
         self._interaction_id: str | None = None
@@ -280,9 +279,6 @@ class GeminiLiveDuplexSession(
         self._history = llm.ChatContext.empty()
         # the server announced it will close the connection; that close is no failure
         self._draining = False
-        # a new interaction is needed: Google Search was added or removed, which only a new
-        # interaction can take
-        self._reconnect_needed = False
         # the interaction's cumulative usage as last reported
         self._usage: dict[str, Any] = {}
         self._reconnecting = False
@@ -510,8 +506,6 @@ class GeminiLiveDuplexSession(
                 closing = True
                 return
             self._create_sent = True
-            # this create carries the current tools
-            self._reconnect_needed = False
             await self._ws_send(ws_conn, self._create_event())
             created = self._created_fut
             await asyncio.wait([created], timeout=_CREATE_TIMEOUT)
@@ -534,17 +528,6 @@ class GeminiLiveDuplexSession(
                 if is_result:
                     self._unsent_result = None
                     self._result_lk_ids.pop(msg.get("call_id", ""), None)
-                # audio or keepalive silence wakes this loop at least every few hundred ms
-                if self._reconnect_needed:
-                    # moved like a drain: the next interaction is seeded with the conversation,
-                    # finished calls included, and carries the current tools
-                    self._draining = True
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(
-                            self._ws_send(ws_conn, {"event_type": "interaction.disconnect"}),
-                            _CLOSE_TIMEOUT,
-                        )
-                    raise APIConnectionError("Gemini Live Duplex needs a new interaction")
 
             closing = True
             with contextlib.suppress(Exception):
@@ -1004,16 +987,18 @@ class GeminiLiveDuplexSession(
     async def _update_tools(self, tools: list[llm.Tool]) -> None:
         new_tools = llm.ToolContext(tools)
         if self._create_sent and new_tools != self._tools:
+            # the server refuses to add or remove a hosted tool mid-session
             if {t.id for t in new_tools.provider_tools} != {
                 t.id for t in self._tools.provider_tools
             }:
-                # the server refuses to add or remove a hosted tool mid-session
-                self._reconnect_needed = True
-            else:
-                tools_wire = _build_tools(
-                    new_tools.flatten(), warn=False, provider_tool=self._provider_tool_schema
+                raise llm.RealtimeError(
+                    "Gemini Live Duplex hosted tools such as Google Search are immutable after "
+                    "the interaction starts; only function tools can change"
                 )
-                self.send_event({"event_type": "interaction.update", "tools": tools_wire})
+            tools_wire = _build_tools(
+                new_tools.flatten(), warn=False, provider_tool=self._provider_tool_schema
+            )
+            self.send_event({"event_type": "interaction.update", "tools": tools_wire})
         self._tools = new_tools
 
     async def _append_items(self, items: list[llm.ChatItem]) -> None:
