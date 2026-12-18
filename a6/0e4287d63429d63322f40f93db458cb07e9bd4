@@ -1,0 +1,53 @@
+rust/crates/lk-agents-runtime/src/voice/amd/host_tests.rs
+  s_f1e61d0b195979::t_e144e1d9102746 8
+rust/crates/lk-agents-voice/src/amd/mod.rs
+  s_bcc348a70aa2a3::t_8c8106b7f146f7 79-83,222-224,229-230,236-241,265-271
+rust/crates/lk-agents-voice/src/amd/options.rs
+  s_bcc348a70aa2a3::t_153a41f67f3908 48-51,71
+python/livekit-agents/livekit/agents/_generated/amd.py
+  s_bcc348a70aa2a3::t_6bf57dd784faee 186-199,250-263
+rust/crates/lk-agents-abi/src/voice/amd.rs
+  s_bcc348a70aa2a3::t_f74dc8b6c60215 270-284
+rust/crates/lk-agents-fuzz/src/drive/apply/call.rs
+  s_bcc348a70aa2a3::t_4d7891d042f0d8 621
+rust/crates/lk-agents-py/src/generated/records.rs
+  s_bcc348a70aa2a3::t_708e65f91749a2 3759-3761
+rust/crates/lk-agents-runtime/src/voice/amd/host.rs
+  s_bcc348a70aa2a3::t_4a53ae9dc35634 67,112-113
+rust/crates/lk-agents-runtime/src/voice/amd/mod.rs
+  s_bcc348a70aa2a3::t_fc7e2a875c5351 288-290,330,362,406-407,463,481,492-493,512,524-530
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate.rs
+  s_bcc348a70aa2a3::t_c3804461e9b538 228-229,232
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_realtime_tests.rs
+  s_bcc348a70aa2a3::t_0c084e29ea5423 101
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_rule_tests.rs
+  s_bcc348a70aa2a3::t_2fe6f70c7e9513 147
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_tests.rs
+  s_bcc348a70aa2a3::t_b94fc97a2dd023 50,267
+rust/crates/lk-agents-voice/src/amd/machine/mod.rs
+  s_bcc348a70aa2a3::t_cf1687e60e51f7 461-462
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a60e4287d63429d63322f40f93db458cb07e9bd4",
+  "prompts": {},
+  "sessions": {
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    },
+    "s_f1e61d0b195979": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "agent-afcc64a9565b3081b",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
