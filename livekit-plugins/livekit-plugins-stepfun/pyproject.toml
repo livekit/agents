@@ -25,7 +25,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "livekit-agents[codecs]>=1.9.6",
+    "livekit-agents[codecs]>=1.9.7",
     "aiohttp>=3.10",
 ]
 
