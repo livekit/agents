@@ -36,6 +36,7 @@ class CliArgsStart:
 @dataclass(kw_only=True, slots=True)
 class CliArgsConsole:
     connect_addr: str
+    endpoint: str | None
     record: bool
 
 
