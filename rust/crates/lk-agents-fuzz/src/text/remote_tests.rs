@@ -477,6 +477,7 @@ async fn owner(
     );
     let updates = runner
         .run(TextSessionRequest {
+            record: None,
             output: None,
             session_sink: Some(binding.clone()),
             session_id: "conversation".into(),

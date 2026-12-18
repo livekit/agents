@@ -14,6 +14,7 @@ from opentelemetry.util.types import AttributeValue
 from livekit.agents._core import SpanKind, StatusCode
 from livekit.protocol.agent import Job
 
+from .cli import LogRecord
 from .telemetry import (
     EndedSpan,
     EvaluationRecord,
@@ -28,6 +29,8 @@ from .telemetry import (
 class _core_Attribution:
     """Immutable attribution for host callbacks. The active native job controls routing."""
     def __new__(cls) -> Self: ...
+    def record_log(self, record: LogRecord, span: SpanContext | None) -> None:
+        """Forward a log emitted inside a native callback to its active recording."""
     def for_job(self, job: Job, sdk_version: str) -> _core_Attribution: ...
     def with_thread(self, thread: str | None) -> _core_Attribution: ...
     def with_job_from(self, parent: _core_Attribution) -> _core_Attribution: ...

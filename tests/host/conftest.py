@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from livekit.agents import AgentServer, _core
+from livekit.agents._generated.telemetry import RecordingRequest
 from livekit.agents.a2a import A2ASessionContext, A2ASessionOptions
 from livekit.agents.storage import SQLiteStorage, Storage
 from livekit.protocol import agent
@@ -97,8 +98,11 @@ async def run_job() -> AsyncIterator[RunJob]:
         env: dict[str, str] | None = None,
         fake_job: bool = True,
         storage: Storage | None = None,
+        record: RecordingRequest | None = None,
     ) -> None:
-        runner = job_runner(entrypoint, session_end=session_end, env=env, storage=storage)
+        runner = job_runner(
+            entrypoint, session_end=session_end, env=env, storage=storage, record=record
+        )
         runners.append(runner)
         await runner.start()
         await runner.initialize()

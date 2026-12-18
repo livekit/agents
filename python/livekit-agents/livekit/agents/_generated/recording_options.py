@@ -13,7 +13,7 @@ from typing_extensions import TypedDict
 
 
 class RecordingOptions(TypedDict, total=False):
-    """Which recording features are active; keys default to ``True`` when not specified."""
+    """Recording settings. Omitted keys inherit the server defaults."""
 
     audio: bool
     traces: bool

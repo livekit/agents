@@ -48,8 +48,7 @@ pub struct UploadError(pub String);
 
 /// Where a job's session report goes.
 pub struct ReportOutputs<'a> {
-    /// The primary session's resolved thread, before the exporter's job fallback.
-    pub thread: Option<&'a str>,
+    pub conversation: lk_agents_abi::telemetry::spans::common::ConversationAttributes,
     pub exporter: Option<&'a Exporter>,
     pub cloud: Option<&'a CloudEndpoint>,
     pub clock: &'a dyn Clock,
@@ -66,10 +65,10 @@ pub async fn export(
     simulated: bool,
     limit: Duration,
 ) -> Result<(), UploadError> {
-    let ReportOutputs { thread, exporter, cloud, clock } = outputs;
+    let ReportOutputs { conversation, exporter, cloud, clock } = outputs;
     let deadline = clock.now().saturating_add(limit);
     if let Some(exporter) = exporter {
-        for record in report::records(report, options, thread) {
+        for record in report::records(report, options, conversation) {
             exporter.record(Record::Log(record));
         }
         if !exporter.flush(Some(key), deadline.saturating_duration_since(clock.now())).await {

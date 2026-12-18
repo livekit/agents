@@ -27,6 +27,7 @@ from .._generated import (
 )
 from .._generated.delegation import DelegationOptions
 from .._generated.public_voice_agent_session import *  # noqa: F403
+from .._generated.recording_options import RecordingOptions
 from .._generated.session_options import SessionKwargs
 from .._generated.session_wire import (
     HostWire,
@@ -34,6 +35,7 @@ from .._generated.session_wire import (
 )
 from .._generated.vad import VAD
 from .._generated.voice_session import UpdateAgentArgs
+from .._recording import recording_request
 from ..llm import (
     ChatContext,
     ChatItem,
@@ -330,11 +332,17 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         *,
         room: NotGivenOr[rtc.Room | None] = NOT_GIVEN,
         io: RoomBinding | None = None,
+        record: bool | RecordingOptions | None = None,
         room_options: NotGivenOr[RoomOptions] = NOT_GIVEN,
         chat_ctx: ChatContext | None = None,
     ) -> None:
         """Start the session on ``room`` (the job's room by default, an offline room without
         one) with ``agent`` driving.
+
+        ``record`` overrides the server's Cloud recording defaults for this session.
+        Only the primary session of a recording-enabled job can record.
+        That session captures audio locally from startup, even with ``record=False``.
+        The final audio setting determines whether Cloud receives the entire call.
 
         Raises:
             StorageError: The call's thread did not load (``ThreadNotFound``,
@@ -352,7 +360,15 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
 
         # a start joining one already under way runs on that start's host
         if self._host is None:
-            self._host = SessionHost(self, agent, room, room_options, chat_ctx, io)
+            self._host = SessionHost(
+                self,
+                agent,
+                room,
+                room_options,
+                chat_ctx,
+                io,
+                recording_request(record),
+            )
         host = self._host
         ctx = get_job_context(required=False)
         job = (

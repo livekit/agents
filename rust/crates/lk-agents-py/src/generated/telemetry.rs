@@ -31,6 +31,26 @@ impl CoreAttribution {
         ::pyo3::PyResult::Ok(CoreAttribution(::std::sync::Arc::new(out)))
     }
 
+    /// Forward a log emitted inside a native callback to its active recording.
+    #[pyo3(signature = (record, span))]
+    fn record_log(
+        &self,
+        py: Python<'_>,
+        record: Bound<'_, PyAny>,
+        span: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let record = crate::generated::records::cli::log_record_from_py(record.as_any())?;
+        let span = span
+            .map(|v| crate::generated::records::telemetry::span_context_from_py(v.as_any()))
+            .transpose()?;
+        py.detach(|| {
+            <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::record_log(
+                &self.0, record, span,
+            )
+        });
+        Ok(())
+    }
+
     #[pyo3(signature = (job, sdk_version))]
     fn for_job(
         &self,

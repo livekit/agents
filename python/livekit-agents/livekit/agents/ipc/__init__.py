@@ -18,6 +18,7 @@ from typing import Any, Protocol, cast
 from .. import _core
 from .._generated import public_ipc as _public
 from .._generated.public_ipc import *  # noqa: F403
+from .._generated.telemetry import RecordingRequest
 from .._generated.worker_ipc import JobCompletion
 from ..job import JobContext
 from ..log import logger
@@ -47,6 +48,7 @@ class JobLauncher:
         *,
         job_entrypoint_fnc: Callable[[JobContext], Awaitable[None]],
         storage: Storage | None = None,
+        record: RecordingRequest | None = None,
         partition_key: str = DEFAULT_PARTITION_KEY,
         session_end_fnc: Callable[[JobContext], Awaitable[None]] | None,
         simulation_end_fnc: Callable[[Any], Any] | None,
@@ -63,6 +65,7 @@ class JobLauncher:
         self._args = child.JobArgs(
             job_entrypoint_fnc=job_entrypoint_fnc,
             storage=storage,
+            record=record,
             partition_key=partition_key,
             session_end_fnc=session_end_fnc,
             simulation_end_fnc=simulation_end_fnc,

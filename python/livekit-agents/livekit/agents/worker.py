@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import multiprocessing as mp
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypedDict, TypeVar
 
@@ -14,8 +16,10 @@ from livekit.protocol import models
 
 from . import _core, ipc, telemetry, utils
 from ._generated.job_records import RunningJobInfo
+from ._generated.recording_options import RecordingOptions
 from ._generated.worker_options import ProcessOptions, ServerOptions, ServerOptionsKwargs
 from ._generated.worker_server import ProcessStartOptions
+from ._recording import recording_request
 from .evals import SimulationContext
 from .http import AgentRoutes
 from .ipc import preload_module_names
@@ -133,6 +137,11 @@ class AgentServer(AgentHandler):
     """The worker: its doors (one voice door, text doors under ``/<endpoint>``), the job
     processes, and the connection to LiveKit.
 
+    ``record`` controls Cloud uploads for RTC and A2A. A boolean sets all signals.
+    A dictionary sets individual signals. Session settings override server defaults.
+    The primary RTC session captures audio locally whenever the job permits recording,
+    even with ``record=False``. A2A never records audio.
+
     Options left out default from the environment where one applies (``LIVEKIT_URL``,
     ``LIVEKIT_AGENT_NAME``, ...); ``load_threshold``, ``num_idle_processes`` and the listeners
     default differently in development. A local ``SQLiteStorage`` serves the thread API in
@@ -143,12 +152,14 @@ class AgentServer(AgentHandler):
         self,
         *,
         storage: Storage | None = None,
+        record: bool | RecordingOptions | None = None,
         preload_modules: Sequence[str] = (),
         _load_fnc: Callable[[AgentServer], float] | Callable[[], float] | None = None,
         **options: Unpack[ServerOptionsKwargs],
     ) -> None:
         AgentHandler.__init__(self)
         self._config = _core.ServerConfig(ServerOptions(**options), ProcessOptions(), __version__)
+        self._record = recording_request(record)
         self._storage = storage
         self._thread_server: _core._core_ThreadServer | None = None
         self._preload_modules = preload_module_names(preload_modules)
@@ -198,7 +209,7 @@ class AgentServer(AgentHandler):
             if door.name in self._a2a_endpoints:
                 raise ValueError(f"a2a_session(endpoint={door.name!r}) is already served")
             storage = self._ensure_storage()
-            door.bind(storage=storage, config=self._config)
+            door.bind(storage=storage, config=self._config, record=self._record)
             self._a2a_endpoints[door.name] = door
         return doors
 
@@ -216,8 +227,12 @@ class AgentServer(AgentHandler):
         storage = self._ensure_storage()
         runtime = self._ensure_runtime()
         from .storage import SQLiteStorage
+        from .storage.session import _TurnLogHandler
 
         thread_api_port = self._config.thread_api_port
+        turn_logs = _TurnLogHandler()
+        token = turn_logs.active.set(turn_logs)
+        text_doors: list[_core._core_A2ADoor] = []
         try:
             if isinstance(storage, SQLiteStorage) and (
                 (devmode and not unregistered) or thread_api_port is not None
@@ -233,6 +248,9 @@ class AgentServer(AgentHandler):
                         "project_id": storage.threads.project_id,
                     },
                 )
+            text_doors = [door._door() for door in self._a2a_endpoints.values()]
+            if text_doors:
+                logging.getLogger().addHandler(turn_logs)
             await runtime.run(
                 devmode=devmode,
                 unregistered=unregistered,
@@ -241,14 +259,24 @@ class AgentServer(AgentHandler):
                 routes=self._http._manifest,
                 has_load_fnc=self._load_fnc is not None,
                 endpoints=self._http,
-                text_doors=[door._door() for door in self._a2a_endpoints.values()],
+                text_doors=text_doors,
                 asyncio_debug=asyncio.get_running_loop().get_debug(),
             )
         finally:
-            if self._thread_server is not None:
-                await self._thread_server.aclose()
-                self._thread_server = None
-            await telemetry._shutdown()
+            async with AsyncExitStack() as cleanup:
+                cleanup.push_async_callback(telemetry._shutdown)
+                cleanup.callback(turn_logs.active.reset, token)
+                cleanup.callback(logging.getLogger().removeHandler, turn_logs)
+                if self._thread_server is not None:
+                    cleanup.push_async_callback(self._thread_server.aclose)
+                    self._thread_server = None
+                # A reply can reach the caller before its Cloud report finishes.
+                results = await asyncio.gather(
+                    *(door.aclose() for door in text_doors), return_exceptions=True
+                )
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
 
     def _ensure_runtime(self) -> _core.ServerRuntime:
         if self._runtime is None:
@@ -333,6 +361,7 @@ class _ServerCallbacks:
             return ipc.JobLauncher(
                 job_entrypoint_fnc=door.entrypoint,
                 storage=storage,
+                record=self._server._record,
                 partition_key=door.partition_key,
                 session_end_fnc=door.on_session_end,
                 simulation_end_fnc=door.on_simulation_end,

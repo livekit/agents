@@ -93,9 +93,16 @@ def _context(span: SpanContext) -> otel_context.Context:
     return trace.set_span_in_context(NonRecordingSpan(span))
 
 
-def _activate(span: SpanContext) -> None:
-    # Never detached: the copied context it runs in ends with the host call.
-    otel_context.attach(_context(span))
+_callback_job = contextvars.ContextVar[_core._core_Attribution | None]("callback_job", default=None)
+
+
+def _activate(span: SpanContext | None, job: _core._core_Attribution | None = None) -> None:
+    # The copied context ends with the host call.
+    if span is not None:
+        otel_context.attach(_context(span))
+    # Stream pulls can carry just a child span. Keep the job from the stream open.
+    if job is not None:
+        _callback_job.set(job)
 
 
 def _current() -> SpanContext:
