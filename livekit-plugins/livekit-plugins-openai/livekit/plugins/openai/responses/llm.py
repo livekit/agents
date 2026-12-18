@@ -283,7 +283,7 @@ class LLM(llm.LLM):
         # snapshot now: another stream may complete before this one is serialized
         prev_resp = None
         if (
-            self._opts.store is not False
+            extra.get("store") is not False
             and self._active_streams == 0
             and self._prev_resp_items is not None
             and self._prev_resp_id
