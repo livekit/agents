@@ -1,0 +1,27 @@
+docs/proposals/amd.md
+  s_64048eca5d7d4d::t_3a2681fef7991a 877-881
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_ungated_realtime_tests.rs
+  s_64048eca5d7d4d::t_dee8565fe45bc1 380-428
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/gated.rs
+  s_64048eca5d7d4d::t_43eb897a2cddb0 171
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/mod.rs
+  s_64048eca5d7d4d::t_6433e4d91c389f 302-314,366,368,392-394
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/realtime_state.rs
+  s_64048eca5d7d4d::t_f330550002f65f 40-41
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3a5b14890321ef6d1a981fb473c8eacf4e23ccc1",
+  "prompts": {},
+  "sessions": {
+    "s_64048eca5d7d4d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_64048eca5d7d4d",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
