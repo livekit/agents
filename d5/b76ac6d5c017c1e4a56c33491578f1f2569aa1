@@ -1,0 +1,14 @@
+rust/crates/lk-agents-runtime/src/voice/amd/prompts.rs
+  h_a827ab16c3c189 39
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d5b76ac6d5c017c1e4a56c33491578f1f2569aa1",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
