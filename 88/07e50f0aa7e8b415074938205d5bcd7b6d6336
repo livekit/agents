@@ -1,0 +1,19 @@
+python/livekit-agents/livekit/agents/voice/_session_callbacks.py
+  s_182eea6d5f1e55::t_0ea0534312cefc 23,450-457,515
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8807e50f0aa7e8b415074938205d5bcd7b6d6336",
+  "prompts": {},
+  "sessions": {
+    "s_182eea6d5f1e55": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3b78d6fe-6105-4c1b-af4c-36f3ffd16883",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
