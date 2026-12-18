@@ -1,0 +1,61 @@
+docs/internals/telemetry.md
+  s_bcc348a70aa2a3::t_31d7ecbe1aae5b 323-332
+docs/telemetry.md
+  s_bcc348a70aa2a3::t_318fd1c480ae26 55-59
+rust/Cargo.lock
+  s_bcc348a70aa2a3::t_075360689be0a1 543,1518-1519,1546-1547,1554-1555,1570-1571,1582,1589-1590,1613-1614,2729,2748
+rust/Cargo.toml
+  s_bcc348a70aa2a3::t_7e55550b7c6ddb 63-65,68,71
+rust/crates/lk-agents-abi/src/worker/job.rs
+  s_7353bbfa50382f::t_540f4e3af7778d 134-142
+rust/crates/lk-agents-worker/src/ipc/job_run.rs
+  s_bcc348a70aa2a3::t_adbfce76d4f959 22,120-128,142,164-165,243-272,691,711
+rust/crates/lk-agents-worker/src/ipc/job_run_tests.rs
+  s_bcc348a70aa2a3::t_d05a019b98f5f2 664-748
+rust/crates/lk-agents-worker/src/ipc/owner.rs
+  s_7353bbfa50382f::t_6c523084e530f3 13,19,91-96,120,359-360,365,395-401
+rust/crates/lk-agents-worker/src/ipc/owner_tests.rs
+  s_bcc348a70aa2a3::t_69eff75f78100f 207-227
+rust/crates/lk-agents-worker/src/ipc/process_pool.rs
+  s_7353bbfa50382f::t_cd689aa938fcf8 11,43-53,79-80,128,139
+rust/crates/lk-agents-worker/src/ipc/supervisor.rs
+  s_7353bbfa50382f::t_aba287a74258f1 16,211-214,896
+rust/crates/lk-agents-worker/src/ipc/supervisor_tests.rs
+  s_bcc348a70aa2a3::t_156e213d581255 978-1013
+rust/crates/lk-agents-worker/src/ipc/wire.rs
+  s_7353bbfa50382f::t_b35609fdf97d75 54-55,69
+rust/crates/lk-agents-worker/src/server/mod.rs
+  s_bcc348a70aa2a3::t_47f10b0d422155 568,1008-1009,1012,1014,1016-1028,1032,1034
+rust/crates/lk-agents-worker/src/worker/jobs.rs
+  s_bcc348a70aa2a3::t_7298913119f2de 18,21,85-86,128,581-583,621-644,830-849
+rust/crates/lk-agents-worker/src/worker/jobs_tests.rs
+  s_bcc348a70aa2a3::t_e92705c21e6e71 1233-1235
+rust/crates/lk-agents-worker/src/worker/jobs_thread_tests.rs
+  s_bcc348a70aa2a3::t_ed44f05204343d 1-126
+rust/crates/lk-agents-worker/src/worker/mod.rs
+  s_7353bbfa50382f::t_5354539e1d270d 15,84-88,990-992
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2d2dca46969b939e85d55a9459b429e844f66832",
+  "prompts": {},
+  "sessions": {
+    "s_7353bbfa50382f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "df77dc25-89ce-4388-b4c8-e1419136a801",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    },
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
