@@ -174,6 +174,10 @@ def _build_json_config(
         extra = extra_json_config.to_dict()
     else:
         extra = dict(extra_json_config or {})
+    if extra.get("separate_output_streams", False) is not False:
+        logger.warning(
+            "FullDuplexTTS overrides separate_output_streams to False because it emits one mixed track"
+        )
     return {**DEFAULT_JSON_CONFIG.to_dict(), **extra, "separate_output_streams": False}
 
 

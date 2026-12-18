@@ -604,10 +604,11 @@ async def test_full_duplex_text_before_the_first_tag_goes_to_the_default_speaker
             {"turn_gap": 20, "max_padding": 3, "separate_output_streams": True},
             {"turn_gap": 20, "temp": 0.7, "max_padding": 3},
         ),
+        ({"separate_output_streams": False}, {"turn_gap": 4, "temp": 0.7}),
     ],
 )
 async def test_full_duplex_json_config_merges_defaults_then_caller_config(
-    monkeypatch, extra, expected
+    monkeypatch, caplog, extra, expected
 ):
     # The session's json_config is the plugin defaults, overridden by the caller's
     # `extra_json_config`, and always asks for one mixed track since this TTS plays one.
@@ -620,6 +621,12 @@ async def test_full_duplex_json_config_merges_defaults_then_caller_config(
         **expected,
         "separate_output_streams": False,
     }
+    warnings = [
+        record.message
+        for record in caplog.records
+        if "overrides separate_output_streams to False" in record.message
+    ]
+    assert len(warnings) == int(isinstance(extra, dict) and extra["separate_output_streams"])
 
 
 async def test_full_duplex_stream_parses_tags_split_across_pushes():
