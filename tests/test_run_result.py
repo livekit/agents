@@ -20,9 +20,10 @@ from livekit.agents import (
     function_tool,
 )
 from livekit.agents.beta.workflows.dtmf_inputs import GetDtmfResult
-from livekit.agents.llm import FunctionToolCall, ToolResult
+from livekit.agents.llm import FunctionCall, FunctionToolCall, ToolResult
 from livekit.agents.voice.agent_session import SessionConnectOptions
 from livekit.agents.voice.remote_session import RemoteSession, SessionHost
+from livekit.agents.voice.run_result import FunctionCallEvent, RunResult
 from livekit.protocol.agent_pb import agent_session as agent_pb
 
 from .fake_llm import FakeLLM, FakeLLMResponse
@@ -935,3 +936,19 @@ async def test_function_call_arguments_match_a_call_sent_without_arguments() -> 
     )
     result.expect.next_event().is_function_call(name="get_current_time", arguments={})
     result.expect.next_event().is_function_call(name="book_slot", arguments={"slot_id": "a1"})
+
+
+async def test_unreadable_function_call_arguments_are_a_mismatch() -> None:
+    """The executor never records a call whose arguments don't parse, but a hand-built or
+    restored event can hold one. It must count as a mismatch, so a search moves past it."""
+    result: RunResult[None] = RunResult(output_type=None)
+    result._recorded_items = [
+        FunctionCallEvent(item=FunctionCall(name="book_slot", arguments=args, call_id=call_id))
+        for call_id, args in (("bad", "[]"), ("good", '{"slot_id": "a1"}'))
+    ]
+
+    with pytest.raises(AssertionError, match="unreadable arguments"):
+        result.expect[0].is_function_call(name="book_slot", arguments={"slot_id": "a1"})
+
+    booked = result.expect.contains_function_call(arguments={"slot_id": "a1"})
+    assert booked.event().item.call_id == "good"
