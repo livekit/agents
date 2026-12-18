@@ -73,7 +73,8 @@ enum Save {
 enum TurnEnd {
     /// Committed, then the speech ends with its reply's outcome.
     Commit { outcome: Box<TurnOutcome>, interrupted: bool },
-    /// Abandoned, then the speech ends with its reply's failure.
+    /// The reply failed: what was accepted before it (the person's words) is committed all the
+    /// same, then the speech ends with the failure.
     Abort { error: Box<ProviderError> },
     /// Abandoned; the speech already ended without reporting its turn.
     AbortEnded,
@@ -91,8 +92,8 @@ impl Save {
         match self {
             Save::Reported { end, checkpoints } if checkpoints.is_empty() => {
                 let save = match end {
-                    TurnEnd::Commit { .. } => TurnSave::Commit,
-                    TurnEnd::Abort { .. } | TurnEnd::AbortEnded => TurnSave::Abort,
+                    TurnEnd::Commit { .. } | TurnEnd::Abort { .. } => TurnSave::Commit,
+                    TurnEnd::AbortEnded => TurnSave::Abort,
                 };
                 (Save::Asked { end, edits }, Some(save))
             }

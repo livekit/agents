@@ -249,7 +249,7 @@ async fn canceling_a_checkpoint_waiter_after_the_write_applied_cannot_roll_it_ba
     let partition = thread.partition("desk");
     let raw = partition.info().await.unwrap().unwrap().state;
     let rows = partition.history().await.unwrap();
-    let (saved, _) = crate::persistence::snapshot::hydrate(&partition, raw, &rows).await.unwrap();
+    let saved = crate::persistence::snapshot::hydrate(&partition, raw, &rows).await.unwrap();
     thread.close().await;
     let observer = sqlite.connect(&thread_id).await.unwrap();
     assert_eq!(

@@ -5,6 +5,7 @@ extern crate self as lk_agents_voice;
 
 pub mod agent;
 pub mod agent_session;
+pub mod amd;
 pub mod audio;
 pub mod audio_recognition;
 pub mod av_sync;
@@ -17,6 +18,7 @@ pub mod events;
 pub mod experts;
 pub mod filler_scheduler;
 pub mod generation;
+pub mod ivr;
 pub mod keyterm_detection;
 pub mod playback;
 pub mod provider_layers;

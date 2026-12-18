@@ -610,6 +610,18 @@ impl VoiceDriver {
 
     /// The one write to the record, inserted by its acoustic `created_at`.
     pub(crate) fn commit_item(&mut self, item: ChatItem, source: Source, visibility: Visibility) {
+        self.commit_presenting(item, source, visibility, Vec::new());
+    }
+
+    /// [`commit_item`](Self::commit_item) of a message that presented `presents` to the person:
+    /// the host is told of both in one event.
+    pub(crate) fn commit_presenting(
+        &mut self,
+        item: ChatItem,
+        source: Source,
+        visibility: Visibility,
+        presents: Vec<lk_agents_abi::session::InputRequestRef>,
+    ) {
         self.conversation_changed();
         // Attributed to the speech's agent: a tool may commit after its agent was left.
         let agent = source
@@ -628,7 +640,7 @@ impl VoiceDriver {
             _ => None,
         };
         let commit = self.session.chat_ctx.commit(item, source, visibility, &agent);
-        self.perform_commit(commit);
+        self.perform_commit(commit, presents);
         if let Some((turn, message)) = user_turn {
             self.user_turn_message_added(turn, &message);
         }
@@ -655,6 +667,7 @@ impl VoiceDriver {
                     agent: entry.agent,
                     source: entry.source,
                     visibility: entry.visibility,
+                    presents: Vec::new(),
                 });
             }
         }
@@ -676,7 +689,11 @@ impl VoiceDriver {
         });
     }
 
-    fn perform_commit(&mut self, (entry, outcome): (Committed, CommitOutcome)) {
+    fn perform_commit(
+        &mut self,
+        (entry, outcome): (Committed, CommitOutcome),
+        presents: Vec<lk_agents_abi::session::InputRequestRef>,
+    ) {
         // A call was pushed to the handle when the model made it; everything else is new here.
         let tell_speech =
             entry.source.speech().filter(|_| !matches!(entry.source, Source::ToolCall { .. }));
@@ -719,6 +736,13 @@ impl VoiceDriver {
             self.local_human_observed(&entry.agent, message);
         }
         if !publish {
+            // The item reached the host in a reloaded history, if at all.
+            if !presents.is_empty() {
+                self.publish_event(crate::events::SessionEvent::InputPresented {
+                    requests: presents,
+                    message_id: entry.item.id().to_owned(),
+                });
+            }
             return;
         }
         if self.run_owns_item(&entry.source) {
@@ -730,6 +754,7 @@ impl VoiceDriver {
             agent: entry.agent,
             source: entry.source,
             visibility: entry.visibility,
+            presents,
         });
     }
 }
