@@ -1,0 +1,35 @@
+rust/crates/lk-agents-fuzz/tests/regressions/amd/ungated.rs
+  s_bcc348a70aa2a3::t_ae8a60bac5c3cd 63,68-71,80
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_ungated_tests.rs
+  s_bcc348a70aa2a3::t_67f3f468847ef9 272-275,277,287-291,296-301,315-320
+rust/crates/lk-agents-voice/src/amd/machine/ungated_tests.rs
+  s_bcc348a70aa2a3::t_200113bb3c3f51 342-344
+tests/host/test_amd.py
+  s_182eea6d5f1e55::t_b766558ac61779 2421-2422
+docs/proposals/amd-test-coverage.md
+  s_bcc348a70aa2a3::t_7f722f1b224a0a 301
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1552f59eb8d68d8300bd0cddf03cb982241ab483",
+  "prompts": {},
+  "sessions": {
+    "s_182eea6d5f1e55": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3b78d6fe-6105-4c1b-af4c-36f3ffd16883",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    },
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
