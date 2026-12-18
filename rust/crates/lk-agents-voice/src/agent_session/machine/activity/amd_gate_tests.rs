@@ -47,6 +47,7 @@ fn attached(hosted: bool) -> VoiceDriver {
             run: RUN,
             dtmf_tool: super::rule_tests::dtmf_tool(),
             amd_stt: false,
+            gate_replies: true,
             call: None,
         }),
     );
@@ -263,6 +264,7 @@ fn only_the_opening_bypasses_the_hold() {
             run: RUN,
             dtmf_tool: super::rule_tests::dtmf_tool(),
             amd_stt: false,
+            gate_replies: true,
             call: None,
         }),
     );

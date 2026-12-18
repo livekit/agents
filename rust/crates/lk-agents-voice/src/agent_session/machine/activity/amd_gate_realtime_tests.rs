@@ -98,6 +98,7 @@ fn attach(driver: &mut VoiceDriver, amd_stt: bool) -> Result<(), AmdAttachRefuse
         run: RUN,
         dtmf_tool: super::rule_tests::dtmf_tool(),
         amd_stt,
+        gate_replies: true,
         call: Some(RequestId(77)),
     };
     let effects = host(driver, 0, Command::Amd(attach));

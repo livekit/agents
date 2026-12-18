@@ -64,6 +64,7 @@ pub fn options(host: &abi::AmdOptions) -> Result<AmdOptions, Invalid> {
         machine_silence_threshold,
         max_uncertain_turns,
         max_inference_timeouts,
+        gate_replies: host.gate_replies,
     };
     options.validate().map_err(|error| Invalid(error.to_string()))?;
     Ok(options)
@@ -108,7 +109,8 @@ pub fn refused(error: AmdEnterError) -> abi::AmdEnterRefused {
             | AmdAttachRefused::TaskRunning => abi::AmdEnterRefused::Refused(message),
             AmdAttachRefused::RealtimeServerTurnDetection
             | AmdAttachRefused::RealtimeTools
-            | AmdAttachRefused::RealtimeNoStt => abi::AmdEnterRefused::Invalid(message),
+            | AmdAttachRefused::RealtimeNoStt
+            | AmdAttachRefused::RealtimeNoTranscript => abi::AmdEnterRefused::Invalid(message),
             AmdAttachRefused::Closing => SessionRefused::Closed.into(),
         },
         AmdEnterError::Session(refused) => refused.into(),

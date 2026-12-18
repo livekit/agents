@@ -458,6 +458,8 @@ impl Amd {
             }
             AmdObservation::Detached { run } if run == self.run => self.on_detached(),
             AmdObservation::Detached { .. } => {}
+            // stub: implemented in the ungated AMD commit
+            AmdObservation::ServerTurnDetection { .. } => {}
         }
     }
 

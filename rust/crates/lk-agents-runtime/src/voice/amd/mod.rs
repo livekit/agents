@@ -285,7 +285,9 @@ pub async fn check(session: &VoiceSession, amd_stt: bool) -> Result<(), AmdEnter
     let turn = session.handoff_turn().await;
     let (peer, _) = session.amd_peer()?;
     let (call, checked) = session.call(pick_attach)?;
-    let command = Command::Amd(AmdCommand::Check { amd_stt, call: Some(call.id) });
+    // stub: implemented in the ungated AMD commit
+    let command =
+        Command::Amd(AmdCommand::Check { amd_stt, gate_replies: true, call: Some(call.id) });
     let sent = send_command(&peer.api, VoiceCommandOrigin::Host, command, Some(call));
     drop(turn);
     match sent.ok().map(|()| checked) {
@@ -325,7 +327,7 @@ async fn enter_with(
             return Err(refused);
         }
     };
-    let Prepared { peer, run, machine, legs, dtmf_tool, amd_stt } = prepared;
+    let Prepared { peer, run, machine, legs, dtmf_tool, amd_stt, gate_replies } = prepared;
     // A handoff asked before the attach reaches the loop first, which then refuses the attach.
     let handoff_turn = session.handoff_turn().await;
     let tasks = Arc::clone(peer.route.tasks());
@@ -357,6 +359,7 @@ async fn enter_with(
         observed,
         dtmf_tool,
         amd_stt,
+        gate_replies,
         call,
         attached,
         executor,
@@ -400,6 +403,8 @@ struct Prepared {
     /// The run has its own STT: the session refuses a realtime model with neither session STT
     /// nor AMD's (spec §5.1).
     amd_stt: bool,
+    /// The run gates the session's replies (spec §17).
+    gate_replies: bool,
 }
 
 fn prepare(
@@ -455,6 +460,7 @@ fn prepare(
             wait_until_answered: options.wait_until_answered,
         }
     });
+    let gate_replies = options.gate_replies;
     let machine = Amd::new(run, options, setup)?;
     // AMD's client feature header reaches an Inference STT's every connection (`_stt.py` passes
     // `client_feature_kwargs`); another STT takes none.
@@ -472,7 +478,7 @@ fn prepare(
         callee,
         models: OwnedModels { closers: Vec::new(), time: peer.time.clone(), cleanup: None },
     };
-    Ok(Prepared { peer, run, machine, legs, dtmf_tool, amd_stt })
+    Ok(Prepared { peer, run, machine, legs, dtmf_tool, amd_stt, gate_replies })
 }
 
 /// The run's task: everything one run owns, from its attach to its outcome.
@@ -483,6 +489,8 @@ struct Entry {
     dtmf_tool: ToolSpec,
     /// The run has its own STT.
     amd_stt: bool,
+    /// The run gates the session's replies.
+    gate_replies: bool,
     call: Call,
     attached: Awaited<Result<(), AmdAttachRefused>>,
     executor: Executor,
@@ -501,6 +509,7 @@ impl Entry {
             observed,
             dtmf_tool,
             amd_stt,
+            gate_replies,
             call,
             attached,
             executor,
@@ -512,8 +521,13 @@ impl Entry {
         // Routed before the attach, so the observations the gate sends at attach are heard.
         // Routes are keyed by run: a refused run never displaces the one attached.
         peer.route.attach(run, observed);
-        let attach =
-            Command::Amd(AmdCommand::Attach { run, dtmf_tool, amd_stt, call: Some(call.id) });
+        let attach = Command::Amd(AmdCommand::Attach {
+            run,
+            dtmf_tool,
+            amd_stt,
+            gate_replies,
+            call: Some(call.id),
+        });
         let sent = send_command(&peer.api, VoiceCommandOrigin::Host, attach, Some(call));
         drop(handoff_turn);
         let answer = match sent {

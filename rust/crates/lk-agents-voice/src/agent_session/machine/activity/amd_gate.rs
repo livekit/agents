@@ -225,10 +225,11 @@ impl super::AgentActivity {
 impl VoiceDriver {
     pub(crate) fn on_amd(&mut self, now: Ts, cmd: AmdCommand) {
         match cmd {
-            AmdCommand::Attach { run, dtmf_tool, amd_stt, call } => {
+            // stub: `gate_replies` is implemented in the ungated AMD commit
+            AmdCommand::Attach { run, dtmf_tool, amd_stt, gate_replies: _, call } => {
                 self.attach_amd(now, run, dtmf_tool, amd_stt, call)
             }
-            AmdCommand::Check { amd_stt, call } => {
+            AmdCommand::Check { amd_stt, gate_replies: _, call } => {
                 let checked = self.amd_attach_refusal(amd_stt).map_or(Ok(()), Err);
                 self.answer(call, Answer::AmdAttach(checked));
             }

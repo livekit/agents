@@ -618,6 +618,7 @@ impl Run {
                     run,
                     dtmf_tool: amd::dtmf_tool(),
                     amd_stt: false,
+                    gate_replies: true,
                     call: None,
                 };
                 self.api.send(Command::Amd(attach)).ok()?;

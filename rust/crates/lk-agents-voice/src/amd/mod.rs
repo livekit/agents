@@ -76,6 +76,11 @@ pub enum AmdObservation {
     ToolsExecuted { calls: Vec<ToolCallRecord> },
     /// The session applied `Detach` and removed the gate.
     Detached { run: AmdRunId },
+    /// Whether the current agent's realtime model detects turns on the server: no end of turn
+    /// then reaches the run, and an ungated run takes each final as a turn (spec §17.3). Sent at
+    /// attach, then on change, such as at an agent handoff.
+    // stub: implemented in the ungated AMD commit
+    ServerTurnDetection { enabled: bool },
 }
 
 /// How a turn committed under the gate left the activity.
@@ -214,16 +219,26 @@ pub enum AmdCommand {
     /// AMD's built-in `send_dtmf_events`, which the host runs: a reply whose decision allows DTMF
     /// offers it, unless the agent has a tool by that name. `amd_stt` says the run has its own STT,
     /// which a realtime model without session STT needs (spec §5.1).
+    ///
+    /// `gate_replies` false attaches an observer instead of the gate (spec §17): the session
+    /// holds nothing, reports the same observations, and keeps every rule it has without AMD.
     Attach {
         run: AmdRunId,
         dtmf_tool: lk_agents_abi::ToolSpec,
         amd_stt: bool,
+        // stub: implemented in the ungated AMD commit
+        gate_replies: bool,
         call: Option<RequestId>,
     },
     /// The attach's refusals, in its order, with nothing installed: `AMD.__aenter__` checks the
     /// session before it creates the models it names by string, and a refused instance stays
     /// unentered. Answered with [`Answer::AmdAttach`](crate::agent_session::Answer::AmdAttach).
-    Check { amd_stt: bool, call: Option<RequestId> },
+    Check {
+        amd_stt: bool,
+        // stub: implemented in the ungated AMD commit
+        gate_replies: bool,
+        call: Option<RequestId>,
+    },
 }
 
 /// Why the session refused to attach a run.
@@ -247,6 +262,13 @@ pub enum AmdAttachRefused {
     /// A realtime model with neither session STT nor AMD's own: AMD would classify nothing.
     #[error("amd requires session STT or AMD STT with realtime models")]
     RealtimeNoStt,
+    /// An ungated run on a realtime model that detects turns on the server, with neither session
+    /// STT, AMD's own nor the model's user transcription: AMD would classify nothing.
+    // stub: implemented in the ungated AMD commit
+    #[error(
+        "amd requires session STT, AMD STT, or user transcription with server-side turn detection"
+    )]
+    RealtimeNoTranscript,
     #[error("the session is closing")]
     Closing,
 }

@@ -5,6 +5,7 @@ fn host_options() -> abi::AmdOptions {
     let machine = AmdOptions::default();
     abi::AmdOptions {
         wait_until_answered: machine.wait_until_answered,
+        gate_replies: machine.gate_replies,
         screening_instructions: machine.screening_instructions,
         voicemail_instructions: machine.voicemail_instructions,
         ivr_instructions: machine.ivr_instructions,

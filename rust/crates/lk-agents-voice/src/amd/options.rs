@@ -45,6 +45,10 @@ pub struct AmdOptions {
     pub max_uncertain_turns: u32,
     /// Request timeouts before completion.
     pub max_inference_timeouts: u32,
+    /// `False` makes AMD only listen and classify (spec §17): no reply gate, every machine stage
+    /// handled by the application, and the stage instructions and silence hold ignored.
+    // stub: implemented in the ungated AMD commit
+    pub gate_replies: bool,
 }
 
 impl Default for AmdOptions {
@@ -64,6 +68,7 @@ impl Default for AmdOptions {
             machine_silence_threshold: Duration::from_millis(1500),
             max_uncertain_turns: 3,
             max_inference_timeouts: 3,
+            gate_replies: true,
         }
     }
 }

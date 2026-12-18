@@ -3756,6 +3756,9 @@ pub mod amd {
                 "wait_until_answered",
                 |v| v.extract::<bool>(),
             )?,
+            gate_replies: crate::py_values::attr_with(obj, "AMDOptions", "gate_replies", |v| {
+                v.extract::<bool>()
+            })?,
             screening_instructions: crate::py_values::attr_with(
                 obj,
                 "AMDOptions",

@@ -144,6 +144,7 @@ impl Gate {
             run,
             dtmf_tool: dtmf_tool(),
             amd_stt: false,
+            gate_replies: true,
             call: None,
         }))
     }
