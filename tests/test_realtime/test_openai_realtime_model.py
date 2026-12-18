@@ -1082,6 +1082,51 @@ async def test_a_failed_response_leaves_no_unretrieved_exception() -> None:
     assert [r for r in reports if "never retrieved" in r.get("message", "")] == []
 
 
+async def test_a_connection_closed_during_the_reconnect_wait_reconnects() -> None:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def realtime(request: web.Request) -> web.StreamResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_json({"type": "session.created", "event_id": "e", "session": {}})
+        async for msg in ws:
+            event = msg.json()
+            if event["type"] != "response.create":
+                continue
+            response = {
+                "id": "resp_a",
+                "object": "realtime.response",
+                "output": [],
+                "metadata": event["response"].get("metadata"),
+            }
+            await ws.send_json({"type": "response.created", "event_id": "e", "response": response})
+            # the reconnect wait starts, then the provider closes before response.done
+            await asyncio.sleep(0.1)
+            await ws.close()
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/realtime", realtime)
+    server = TestServer(app)
+    await server.start_server()
+    model = _server_model(server, max_session_duration=0.05)
+    session = model.session()
+    reconnected: list[Any] = []
+    session.on("session_reconnected", reconnected.append)
+    try:
+        await asyncio.wait_for(session.generate_reply(), 5)
+        for _ in range(100):
+            if reconnected:
+                break
+            await asyncio.sleep(0.01)
+        assert len(reconnected) == 1
+    finally:
+        await session.aclose()
+        await model.aclose()
+        await server.close()
+
+
 async def test_a_response_failing_during_the_reconnect_wait_reconnects() -> None:
     # max_session_duration expires during the reply, so _run_ws waits for the generation
     # before it reconnects; the failed response must not end the session
@@ -1467,6 +1512,34 @@ async def test_late_events_of_an_interrupted_response_leave_the_next_one_running
     assert function_ch.recv_nowait().name == "get_weather"
 
 
+async def test_a_late_discarded_response_leaves_the_running_one_to_its_own_done() -> None:
+    """A cancelled reply created while another response runs does not leave that one open."""
+    session, sent = _offline_session()
+    session._realtime_model = SimpleNamespace(  # type: ignore[assignment]
+        _provider_label="openai", label="openai", model="m", provider="openai"
+    )
+    session._discarded_event_ids = {"evt_b"}
+    session._response_created_futures = {}
+    session._current_generation = None
+    emitted: list[tuple[str, Any]] = []
+    session.emit = lambda name, ev: emitted.append((name, ev))  # type: ignore[method-assign,misc]
+
+    for response in ({"id": "resp_a"}, {"id": "resp_b", "metadata": {"client_event_id": "evt_b"}}):
+        session._handle_response_created(
+            ResponseCreatedEvent.construct(type="response.created", event_id="e", response=response)
+        )
+    session._handle_response_done(
+        ResponseDoneEvent.construct(
+            type="response.done", event_id="e", response={"id": "resp_a", "status": "cancelled"}
+        )
+    )
+
+    (running,) = [ev for name, ev in emitted if name == "generation_created"]
+    assert [m async for m in running.message_stream] == []
+    assert [c async for c in running.function_stream] == []
+    assert sent[-1].response_id == "resp_b"
+
+
 async def test_update_chat_ctx_does_not_send_new_empty_messages() -> None:
     session, sent = _offline_session()
     chat_ctx = llm.ChatContext.empty()
@@ -1511,7 +1584,9 @@ def test_response_done_handles_string_status_details() -> None:
     with patch.object(logger, "debug") as debug:
         session._handle_response_done_but_not_complete(event)  # type: ignore[arg-type]
 
-    assert debug.call_args.args[3:5] == ("incomplete", None)
+    extra = debug.call_args.kwargs["extra"]
+    assert extra["event_response_status_type"] == "incomplete"
+    assert extra["event_response_status_reason"] is None
 
 
 def test_long_call_id_is_shortened_consistently() -> None:

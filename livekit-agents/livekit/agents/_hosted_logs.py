@@ -376,9 +376,8 @@ class _ThreadJobOutput:
         token = current_job_output.set(None)
         try:
             logger.warning(
-                f"failed to {failed_action} the hosted log file, "
-                "dropping the rest of this job's output",
-                extra={"job_id": self._job_id},
+                "hosted log file operation failed; dropping the rest of the job output",
+                extra={"job_id": self._job_id, "operation": failed_action},
             )
         finally:
             current_job_output.reset(token)

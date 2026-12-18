@@ -190,7 +190,7 @@ class RTZROpenAPIClient:
                 if not isinstance(access_token, str) or not isinstance(expire_at, (int, float)):
                     raise RTZRStatusError("Invalid token response payload")
                 self._token = {"access_token": access_token, "expire_at": float(expire_at)}
-                logger.debug("Successfully refreshed RTZR access token")
+                logger.debug("successfully refreshed RTZR access token")
         except aiohttp.ClientResponseError as e:
             raise RTZRStatusError("RTZR authentication failed", status_code=e.status) from None
         except aiohttp.ClientError:

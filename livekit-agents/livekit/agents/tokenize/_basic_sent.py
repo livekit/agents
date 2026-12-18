@@ -18,11 +18,6 @@ def split_sentences(
     multiple_dots = r"\.{2,}"
 
     # fmt: off
-    if retain_format:
-        text = text.replace("\n","<nel><stop>")
-    else:
-        text = text.replace("\n"," ")
-
     text = re.sub(prefixes,"\\1<prd>", text)
     text = re.sub(websites,"<prd>\\1", text)
     # a number can hold several dot-separated groups ("1.2.3", "192.168.1.1"), and
@@ -34,13 +29,13 @@ def split_sentences(
     text = re.sub(multiple_dots, lambda match: "<prd>" * len(match.group(0)), text)
     if "Ph.D" in text:
         text = text.replace("Ph.D.","Ph<prd>D<prd>")
-    text = re.sub(r"\s" + alphabets + "[.] "," \\1<prd> ",text)
+    text = re.sub(r"(^|\s)" + alphabets + "[.] ", "\\1\\2<prd> ", text)
     text = re.sub(acronyms+" "+starters,"\\1<stop> \\2",text)
     text = re.sub(alphabets + "[.]" + alphabets + "[.]" + alphabets + "[.]","\\1<prd>\\2<prd>\\3<prd>",text)  # noqa: E501
     text = re.sub(alphabets + "[.]" + alphabets + "[.]","\\1<prd>\\2<prd>",text)
     text = re.sub(r" "+suffixes+"[.] "+starters," \\1<stop> \\2",text)
     text = re.sub(r" "+suffixes+"[.]"," \\1<prd>",text)
-    text = re.sub(r" " + alphabets + "[.]"," \\1<prd>",text)
+    text = re.sub(r"(^|\s)" + alphabets + "[.]", "\\1\\2<prd>", text)
 
     # mark end of sentence punctuations with <stop>
     # (also Arabic "؟", Urdu "۔" and the Devanagari/Bengali dandas "।" "॥")
@@ -50,12 +45,11 @@ def split_sentences(
     text = re.sub(
         r"(?<![.!?。！？؟۔।॥])([.!?。！？؟۔।॥]+)(?![\"”.!?。！？؟۔।॥])", "\\1<stop>", text
     )
+    text = text.replace("\n", "\n<stop>")
 
     text = text.replace("<prd>",".")
     # fmt: on
 
-    if retain_format:
-        text = text.replace("<nel>", "\n")
     splitted_sentences = text.split("<stop>")
     text = text.replace("<stop>", "")
 
@@ -71,6 +65,7 @@ def split_sentences(
         else:
             sentence = match.strip()
         if not sentence:
+            end_pos += len(match)
             continue
 
         buff += pre_pad + sentence

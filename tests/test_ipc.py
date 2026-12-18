@@ -638,6 +638,59 @@ async def test_shutdown_callback_runs(
     assert start_args.shutdown_counter.value == 1
 
 
+async def _job_entrypoint_failing_shutdown_callback(job_ctx: JobContext) -> None:
+    """One shutdown callback raises while another is still running."""
+    start_args: _StartArgs = job_ctx.proc.user_arguments
+
+    async def _failing_shutdown() -> None:
+        raise RuntimeError("simulated shutdown callback failure")
+
+    async def _slow_shutdown() -> None:
+        await asyncio.sleep(0.5)
+        with start_args.shutdown_counter.get_lock():
+            start_args.shutdown_counter.value += 1
+
+    job_ctx.add_shutdown_callback(_failing_shutdown)
+    job_ctx.add_shutdown_callback(_slow_shutdown)
+
+    with start_args.entrypoint_counter.get_lock():
+        start_args.entrypoint_counter.value += 1
+
+    job_ctx.shutdown("trigger shutdown callbacks with one failing")
+
+
+@pytest.mark.parametrize("executor_type", [job.JobExecutorType.PROCESS, job.JobExecutorType.THREAD])
+async def test_failing_shutdown_callback_does_not_cut_off_others(
+    executor_type: job.JobExecutorType,
+):
+    """Every shutdown callback runs to completion even when another one raises."""
+    if executor_type == job.JobExecutorType.PROCESS:
+        proc, start_args = _create_proc(
+            close_timeout=10.0,
+            mp_ctx=mp.get_context("spawn"),
+            job_entrypoint_fnc=_job_entrypoint_failing_shutdown_callback,
+        )
+    else:
+        proc, start_args = _create_thread_proc(
+            close_timeout=10.0,
+            job_entrypoint_fnc=_job_entrypoint_failing_shutdown_callback,
+        )
+
+    try:
+        await proc.start()
+        await proc.initialize()
+        await proc.launch_job(_generate_fake_job())
+        await _poll_until(lambda: start_args.entrypoint_counter.value >= 1)
+        await asyncio.wait_for(proc.join(), timeout=30.0)
+
+        assert start_args.shutdown_counter.value == 1, (
+            "the healthy callback was cut off by a sibling callback raising"
+        )
+        assert proc.status == ipc.job_executor.JobStatus.SUCCESS
+    finally:
+        await proc.aclose()
+
+
 @pytest.mark.parametrize("executor_type", [job.JobExecutorType.PROCESS, job.JobExecutorType.THREAD])
 async def test_entrypoint_error_reports_failure(executor_type: job.JobExecutorType):
     if executor_type == job.JobExecutorType.PROCESS:
@@ -723,6 +776,95 @@ async def test_start_job_error_reports_failure_and_exits():
 
     await asyncio.wait_for(job_proc.entrypoint(cch), timeout=5.0)
     assert job_proc.failed
+
+
+@pytest.mark.virtual_time
+@pytest.mark.no_concurrent
+@pytest.mark.parametrize(
+    ("connect_delay", "warns"),
+    [
+        (None, True),
+        (1.0, True),
+        (0.0, False),
+    ],
+    ids=["no-attempt", "pending-attempt", "connected"],
+)
+async def test_job_room_connection_warning(
+    connect_delay: float | None,
+    warns: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from livekit.agents.ipc import job_proc_lazy_main, proto
+
+    async def entrypoint(ctx: JobContext) -> None:
+        if connect_delay is not None:
+            await asyncio.sleep(9.5)
+            await ctx.connect()
+        await asyncio.sleep(11)
+        ctx.shutdown()
+
+    async def connect_room(*args: object, **kwargs: object) -> None:
+        assert connect_delay is not None
+        await asyncio.sleep(connect_delay)
+
+    room = MagicMock(
+        remote_participants={}, connect=AsyncMock(side_effect=connect_room), disconnect=AsyncMock()
+    )
+    room.local_participant.sid = "PA_agent"
+    room.local_participant.identity = "agent"
+    monkeypatch.setattr(job_proc_lazy_main.rtc, "Room", lambda: room)
+    monkeypatch.setattr(time, "monotonic", asyncio.get_running_loop().time)
+    monkeypatch.delenv("LIVEKIT_TOKEN", raising=False)
+
+    job_proc = job_proc_lazy_main._JobProc(
+        _initialize_proc,
+        entrypoint,
+        None,
+        session_end_timeout=1,
+        executor_type=job.JobExecutorType.THREAD,
+    )
+    job_proc._client = MagicMock(send=AsyncMock())
+    job_proc._inf_client = job_proc_lazy_main._InfClient(job_proc._client)
+    job_proc._job_token_client = job_proc_lazy_main._JobTokenClient(job_proc._client)
+    job_proc._job_proc = MagicMock()
+
+    start_req = proto.StartJobRequest()
+    start_req.running_job = _generate_fake_job()
+    start_req.running_job.fake_job = False
+    cch = utils.aio.Chan[ipc.channel.Message]()
+    cch.send_nowait(start_req)
+    await job_proc.entrypoint(cch)
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith(
+            "the room connection was not established within 10 seconds"
+        )
+    ]
+    assert not job_proc.failed
+    if not warns:
+        assert not warnings
+    else:
+        assert len(warnings) == 1
+        warning = warnings[0]
+        assert warning.msg == (
+            "the room connection was not established within 10 seconds "
+            "after the job entrypoint started"
+        )
+        assert not warning.args
+        if connect_delay is None:
+            assert warning.__dict__["connect_started"] is False
+            assert "connect_elapsed_s" not in warning.__dict__
+            assert warning.__dict__["hint"] == (
+                "check whether the entrypoint reached job_ctx.connect() or started an "
+                "AgentSession with RoomIO"
+            )
+        else:
+            assert warning.__dict__["connect_started"] is True
+            assert warning.__dict__["connect_elapsed_s"] == 0.5
+            assert warning.__dict__["hint"] == "check the logs for connection timeouts or retries"
 
 
 def _create_thread_proc(

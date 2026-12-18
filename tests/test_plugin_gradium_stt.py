@@ -238,12 +238,16 @@ async def test_server_log_frames_are_logged_at_their_level(monkeypatch, caplog):
         await stream.aclose()
         await provider.aclose()
 
-    logged = [(r.levelno, r.getMessage()) for r in caplog.records]
-    assert (logging.WARNING, "Gradium warning: delay_in_tokens is deprecated") in logged
-    assert (logging.INFO, "Gradium info: fyi") in logged
+    diagnostics = [
+        (r.levelno, getattr(r, "lk.pii.message"))
+        for r in caplog.records
+        if r.getMessage() == "received a Gradium diagnostic"
+    ]
+    assert (logging.WARNING, "delay_in_tokens is deprecated") in diagnostics
+    assert (logging.INFO, "fyi") in diagnostics
     # a level this plugin does not know is still surfaced, as a warning
-    assert (logging.WARNING, "Gradium warning: odd") in logged
-    assert not any("Unknown message type" in message for _, message in logged)
+    assert (logging.WARNING, "odd") in diagnostics
+    assert not any("unknown Gradium message" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.parametrize(
@@ -670,7 +674,7 @@ async def test_vad_flush_without_a_reply_ends_the_turn_at_the_connection_timeout
         assert _final_texts(collector.events) == []
         await _keep_alive(ws, 2)
         assert _final_texts(collector.events) == ["hello"]
-        assert "did not answer a flush" in caplog.text
+        assert "Gradium flush timed out, ending the turn" in caplog.text
 
         ws.incoming.put_nowait(_text("again", 5.0))
         ws.incoming.put_nowait(_step(0.95))
@@ -710,7 +714,7 @@ async def test_answered_flush_waits_for_the_confirmations_past_the_connection_ti
         ws.incoming.put_nowait(_step(0.95))
         await _keep_alive(ws, int(timeout) + 2, inactivity_prob=0.85)
         assert _final_texts(collector.events) == []
-        assert "did not answer a flush" not in caplog.text
+        assert "Gradium flush timed out, ending the turn" not in caplog.text
 
         ws.incoming.put_nowait(_step(0.95))
         await collector.drain(ws)
@@ -825,7 +829,7 @@ async def test_caller_flush_without_a_reply_does_not_hold_back_later_turns(caplo
         ws.incoming.put_nowait({"type": "flushed", "flush_id": 1})
         await _keep_alive(ws, int(timeout) + 1)
         assert _final_texts(collector.events) == ["hello"]
-        assert "did not answer a flush" in caplog.text
+        assert "Gradium flush timed out, ending the turn" in caplog.text
 
         ws.incoming.put_nowait(_text("again", 15.0))
         ws.incoming.put_nowait(_step(0.95))
@@ -875,7 +879,7 @@ async def test_commit_during_the_pause_confirmation_without_a_reply_ends_at_the_
         assert _final_texts(collector.events) == []
         await _keep_alive(ws, 2)
         assert _final_texts(collector.events) == ["book"]
-        assert "did not answer a flush" in caplog.text
+        assert "Gradium flush timed out, ending the turn" in caplog.text
 
 
 async def test_caller_flush_still_queued_holds_back_the_vad_flush_final():

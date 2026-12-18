@@ -126,6 +126,30 @@ async def test_the_session_connects_with_its_translation_config(
         await session.aclose()
 
 
+@pytest.mark.parametrize("model", ["gemini-3.5-live-translate-preview", "gemini-4-live-translate"])
+async def test_the_session_connects_to_the_chosen_model(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    from google.genai.live import AsyncLive
+
+    models: list[str] = []
+
+    @contextlib.asynccontextmanager
+    async def _connect(
+        self: AsyncLive, *, model: str, config: types.LiveConnectConfig
+    ) -> AsyncIterator[_FakeLiveSession]:
+        models.append(model)
+        yield _FakeLiveSession(config)
+
+    monkeypatch.setattr(AsyncLive, "connect", _connect)
+    session = _model(model=model).session()
+    try:
+        await _wait_for(lambda: bool(models))
+        assert models == [model]
+    finally:
+        await session.aclose()
+
+
 def test_transcription_can_be_turned_off() -> None:
     model = _model(input_audio_transcription=None)
     assert not model.capabilities.input_transcription

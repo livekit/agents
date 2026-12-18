@@ -7,6 +7,7 @@ import pytest
 from livekit.agents.llm.async_toolset import AsyncToolset
 from livekit.agents.llm.mcp import (
     MCPServer,
+    MCPServerHTTP,
     MCPToolOptions,
     MCPToolset,
     _resolve_tool_options,
@@ -121,6 +122,22 @@ async def test_list_tools_applies_named_options_else_blocking() -> None:
     # unlisted tools fall back to a plain blocking call
     assert by_name["get_weather"].info.flags == ToolFlag.NONE
     assert not _has_run_context_param(by_name["get_weather"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("allowed_tools", "expected"),
+    [(None, ["a", "b"]), (["a"], ["a"]), ([], [])],
+)
+async def test_http_server_allowed_tools_filter(
+    allowed_tools: list[str] | None, expected: list[str]
+) -> None:
+    server = MCPServerHTTP("https://example.com/mcp", allowed_tools=allowed_tools)
+    server._client = _FakeClient(["a", "b"])  # type: ignore[assignment]
+
+    tools = await server.list_tools()
+
+    assert [t.info.name for t in tools] == expected
 
 
 @pytest.mark.asyncio
