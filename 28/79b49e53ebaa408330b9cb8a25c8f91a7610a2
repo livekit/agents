@@ -1,0 +1,35 @@
+docs/proposals/amd.md
+  s_ad46edc2fe55c7::t_c7fbfd67a4cc1f 906-909
+rust/crates/lk-agents-fuzz/src/rules/amd/ungated_run_only_observes.rs
+  s_ad46edc2fe55c7::t_7b500dd9b056f3 3-4,15-19,27-29,31-38,61-62,68,112-121
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate.rs
+  s_ad46edc2fe55c7::t_d63644208ba070 38,515
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/mod.rs
+  s_ad46edc2fe55c7::t_d6c409812c1d59 339-340
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/realtime/mod.rs
+  s_ad46edc2fe55c7::t_872d7306c07231 837-842
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/recognition.rs
+  s_ad46edc2fe55c7::t_3972b7431fb596 568-573
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/speech.rs
+  s_ad46edc2fe55c7::t_42c354628b9611 16-18,126,130-131
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/tools.rs
+  s_ad46edc2fe55c7::t_ab73024bd35b9a 606-609,723-726,777-778
+rust/crates/lk-agents-voice/src/trace.rs
+  s_ad46edc2fe55c7::t_7627853f1c120e 314-337,1158-1159
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2879b49e53ebaa408330b9cb8a25c8f91a7610a2",
+  "prompts": {},
+  "sessions": {
+    "s_ad46edc2fe55c7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_ad46edc2fe55c7",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
