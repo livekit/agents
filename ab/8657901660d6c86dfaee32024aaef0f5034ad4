@@ -1,0 +1,23 @@
+rust/crates/lk-agents-fuzz/tests/regressions/amd/mod.rs
+  s_bcc348a70aa2a3::t_67909bd55b6851 14
+rust/crates/lk-agents-fuzz/tests/regressions/amd/ungated.rs
+  s_bcc348a70aa2a3::t_7c4d97e987fe22 1-153
+rust/crates/lk-agents-runtime/src/voice/amd/classifier_tests.rs
+  s_bcc348a70aa2a3::t_0324d38d24df22 758-768
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ab8657901660d6c86dfaee32024aaef0f5034ad4",
+  "prompts": {},
+  "sessions": {
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
