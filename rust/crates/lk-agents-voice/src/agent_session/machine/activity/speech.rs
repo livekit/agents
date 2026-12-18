@@ -1014,25 +1014,17 @@ impl VoiceDriver {
                         && message.raw_text_content().is_some_and(|text| !text.trim().is_empty())
                 })
                 .map(|message| message.id.clone());
-            let expert = match message_id {
-                Some(_) => self.session.experts.delivered(speech),
+            let presents = match message_id {
+                Some(message_id) => {
+                    let mut requests = self.session.experts.delivered(speech);
+                    requests.extend(self.local_input_presented(speech, &message_id));
+                    requests.sort();
+                    requests.dedup();
+                    requests
+                }
                 None => Vec::new(),
             };
-            self.commit_item(item, source, Visibility::Both);
-            if let Some(message_id) = message_id {
-                let mut requests = self.local_input_presented(speech, &message_id);
-                requests.extend(expert);
-                requests.sort();
-                requests.dedup();
-                if !requests.is_empty() {
-                    self.record_effect(
-                        crate::agent_session::effects::VoiceEffect::InputPresented {
-                            requests,
-                            message_id,
-                        },
-                    );
-                }
-            }
+            self.commit_presenting(item, source, Visibility::Both, presents);
         } else if let Some(state) = self.activity.speech_scheduler.speech_mut(speech) {
             state.item_added(&item);
             self.observe_reply_item(speech, &item);

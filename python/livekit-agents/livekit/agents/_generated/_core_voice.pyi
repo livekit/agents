@@ -24,14 +24,7 @@ from livekit.agents.voice.io import AudioInput, AudioOutput, TranscriptionOutput
 from livekit.agents.voice.room_io import RemoteParticipant, TrackPublication
 from livekit.rtc import Room, RpcInterceptor, RpcInvocationData, VideoFrame
 
-from .._core import (
-    JobRun,
-    SessionRecorder,
-    Storage,
-    VoiceAgent,
-    _core_ContextActivation,
-    _core_VoiceStore,
-)
+from .._core import JobRun, SessionRecorder, Storage, VoiceAgent, _core_ContextActivation
 from ..types import NotGivenOr
 from .agent_nodes import NodeFrame
 from .agent_run import SayOutcome
@@ -1211,6 +1204,15 @@ class SpeechHandle:
         before creating and for a handle constructed directly, and when the session closes for one
         it never reported. Never raises.
         """
+
+class _core_VoiceStore:
+    """The stable context store and initial snapshot belonging to one live call's partition."""
+    @property
+    def initial_history(self) -> list[ChatItem] | None:
+        """`None` preserves the application's explicit constructor history."""
+    @property
+    def activation(self) -> _core_ContextActivation: ...
+    async def aclose(self) -> None: ...
 
 def dtmf_capture_plan(confirmation: bool) -> CapturePlan: ...
 

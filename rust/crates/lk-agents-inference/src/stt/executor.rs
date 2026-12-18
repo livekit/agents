@@ -311,8 +311,11 @@ impl SttStreamExecutor {
 
     /// Gateway headers and the client's request identity, independent of gateway correlation.
     fn connection_headers(&self) -> Result<(Headers, String), ApiError> {
-        let token =
-            lk_agents_net::token::inference_bearer(&self.opts.api_key, &self.opts.api_secret)?;
+        let token = lk_agents_net::token::inference_bearer(
+            self.cx.job(),
+            &self.opts.api_key,
+            &self.opts.api_secret,
+        )?;
         let mut headers = gateway_headers(&self.cx, None, None, &token);
         for (name, value) in &self.opts.extra_headers {
             headers.insert(name.as_str(), value.as_str());

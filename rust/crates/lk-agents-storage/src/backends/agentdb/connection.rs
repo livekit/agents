@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -14,11 +15,10 @@ use parking_lot::Mutex;
 use prost::Message as _;
 use tokio::sync::{mpsc, oneshot};
 use wire as pb;
+use zstd::zstd_safe::{CCtx, DCtx};
 
 use super::TokenMinter;
-use super::rows::{Results, statement};
 use crate::deadline::REQUEST_WAIT;
-use crate::sql::{BatchResult, Row, Statement, StatementResult};
 use crate::telemetry::{self, Cx, StorageOp, StorageOutcome, StorageRetryReason, log_keys};
 use lk_agents_abi::storage::agentdb_error::ErrorCode;
 use lk_agents_abi::storage::thread::{RETRY_MAX_BACKOFF, RETRY_MIN_BACKOFF};
@@ -47,8 +47,12 @@ use lk_agents_abi::storage::thread::{RETRY_MAX_BACKOFF, RETRY_MIN_BACKOFF};
 // socket. A frame the socket fails to send is not sent. Socket-less, the connection is dormant,
 // which no pool takes back. The read loop never waits on a caller: each request's answers queue
 // in a channel sized for every answer its window allows, and a request whose answers overrun it
-// is cancelled. Outgoing frames queue for the socket's writer, which sends them in order; a
-// request's caller waits until its own frame is sent, a credit or cancel is queued and forgotten.
+// is cancelled. A batch's window is its whole result, which the read loop credits as it queues
+// it, so a caller slow to read never stalls the server. Outgoing frames queue for the socket's
+// writer, which sends them in order; a request's caller waits until its own frame is sent, a
+// credit or cancel is queued and forgotten. An exec, query or batch, or a row batch, of
+// `COMPRESS_AT` bytes or more travels zstd-compressed: a `CompressedRequest` or `CompressedAnswer` in
+// the oneof's `zstd`, beside its `request_id`. Nothing else is, the `Hello` never.
 
 type WsRead = futures_util::stream::SplitStream<RawWebSocket>;
 type WsSink = futures_util::stream::SplitSink<RawWebSocket, Message>;
@@ -136,6 +140,88 @@ fn conn_ref(description: &str, request: u32) -> Option<&str> {
 
 /// The largest frame either way, as the protocol fixes it.
 pub const MAX_FRAME: usize = 16 << 20;
+
+/// The most bytes of results the server holds for a batch (agent-db's `max_batch_result_bytes`).
+const MAX_BATCH_RESULT_BYTES: usize = 64 << 20;
+
+/// The smallest message, serialized, sent compressed: below it zstd's frame and CPU outweigh what
+/// it saves.
+const COMPRESS_AT: usize = 1 << 10;
+
+/// zstd's fastest level, as the server compresses its answers.
+const ZSTD_LEVEL: i32 = 1;
+
+thread_local! {
+    /// Each thread's zstd contexts, reused across frames.
+    static COMPRESSOR: RefCell<CCtx<'static>> = RefCell::new(CCtx::create());
+    static DECOMPRESSOR: RefCell<DCtx<'static>> = RefCell::new(DCtx::create());
+}
+
+/// A server frame's message: one that came as `zstd` holds a compressed `CompressedAnswer`, whose
+/// row batch takes the `zstd` field's place beside the frame's `request_id`.
+fn decode_answer(bytes: &[u8]) -> Result<pb::ServerMessage, WsdbError> {
+    let protocol = |e: prost::DecodeError| WsdbError::Protocol(e.to_string());
+    let mut resp = pb::ServerMessage::decode(bytes).map_err(protocol)?;
+    let Some(pb::server_message::Message::Zstd(compressed)) = &resp.message else {
+        return Ok(resp);
+    };
+    let answer =
+        pb::CompressedAnswer::decode(decompress(compressed)?.as_slice()).map_err(protocol)?;
+    let rows = answer
+        .column_batch
+        .ok_or_else(|| WsdbError::Protocol("a compressed answer carries no row batch".into()))?;
+    resp.message = Some(pb::server_message::Message::ColumnBatch(rows));
+    Ok(resp)
+}
+
+/// A request's `CompressedRequest` serialization when it is a kind that may travel compressed:
+/// an exec, query or batch. The `Hello` never is: it carries the token, which compressed beside
+/// data an attacker influences would leak through the frame's length (CRIME). Each kind is encoded
+/// in place under its `CompressedRequest` field, so a large statement is not copied.
+fn compressed_request(message: &pb::client_message::Message, size: usize) -> Option<Vec<u8>> {
+    use pb::client_message::Message as M;
+    use prost::encoding::message::encode;
+    let mut body = Vec::with_capacity(size);
+    match message {
+        M::Exec(statement) => encode(1, statement, &mut body),
+        M::Query(statement) => encode(2, statement, &mut body),
+        M::Batch(batch) => encode(3, batch, &mut body),
+        _ => return None,
+    }
+    Some(body)
+}
+
+/// `body` zstd-compressed at `ZSTD_LEVEL`, its size in the zstd header.
+fn compress(body: &[u8]) -> Result<Vec<u8>, WsdbError> {
+    let mut compressed = Vec::with_capacity(zstd::zstd_safe::compress_bound(body.len()));
+    COMPRESSOR
+        .with_borrow_mut(|c| c.compress(&mut compressed, body, ZSTD_LEVEL))
+        .map_err(|code| WsdbError::Protocol(zstd::zstd_safe::get_error_name(code).into()))?;
+    Ok(compressed)
+}
+
+/// What `compressed` decompresses to, refused before it is decompressed when the size its zstd
+/// header declares is over `MAX_FRAME`, so a small frame cannot claim a large allocation. One that
+/// declares no size, or decompresses to another, is corrupt.
+fn decompress(compressed: &[u8]) -> Result<Vec<u8>, WsdbError> {
+    let size = match zstd::zstd_safe::get_frame_content_size(compressed) {
+        Ok(Some(size)) if size <= MAX_FRAME as u64 => size as usize,
+        Ok(Some(size)) => {
+            return Err(WsdbError::Protocol(format!(
+                "a {size} byte compressed message is over the {MAX_FRAME} byte limit"
+            )));
+        }
+        _ => return Err(WsdbError::Protocol("a compressed message declares no size".into())),
+    };
+    let mut body = Vec::with_capacity(size);
+    DECOMPRESSOR
+        .with_borrow_mut(|d| d.decompress(&mut body, compressed))
+        .map_err(|code| WsdbError::Protocol(zstd::zstd_safe::get_error_name(code).into()))?;
+    if body.len() != size {
+        return Err(WsdbError::Protocol("a compressed message is not the size it declares".into()));
+    }
+    Ok(body)
+}
 
 /// What this client names itself in `Hello`.
 const CLIENT_VERSION: &str = concat!("lk-agents/", env!("CARGO_PKG_VERSION"));
@@ -226,6 +312,10 @@ struct Pending {
     /// The generation of its socket; `None` once that socket drained (or none was live when it
     /// registered): nothing it sends there is read, so it goes out again on the next one.
     socket: Option<u64>,
+    /// A batch's: the read loop credits its row batches as it queues them. Its whole result is
+    /// already in the server's memory, so pacing it to the caller's polls buys nothing, and a
+    /// caller not polled for the server's stall bound would have the batch cut.
+    batch: bool,
 }
 
 struct State {
@@ -535,7 +625,8 @@ impl Conn {
                 client_version: CLIENT_VERSION.into(),
             })),
         };
-        lk_agents_abi::before(clock, deadline, sink.send(Message::binary(hello.encode_to_vec())))
+        let hello_bytes = Self::encode(&hello)?;
+        lk_agents_abi::before(clock, deadline, sink.send(Message::binary(hello_bytes)))
             .await
             .map_err(timed_out)?
             .map_err(|e| WsdbError::Io(e.to_string()))?;
@@ -543,8 +634,7 @@ impl Conn {
             loop {
                 match read.next().await {
                     Some(Ok(Message::Binary(bytes))) => {
-                        return pb::ServerMessage::decode(bytes.as_ref())
-                            .map_err(|e| WsdbError::Protocol(e.to_string()));
+                        return decode_answer(bytes.as_ref());
                     }
                     Some(Ok(Message::Close(_))) | None => {
                         return Err(WsdbError::Io("socket closed during hello".into()));
@@ -680,8 +770,7 @@ impl Conn {
         generation: u64,
         ready: Option<&Producer<bool>>,
     ) -> Result<Routed, WsdbError> {
-        let resp =
-            pb::ServerMessage::decode(bytes).map_err(|e| WsdbError::Protocol(e.to_string()))?;
+        let resp = decode_answer(bytes)?;
         match (&resp.message, resp.request_id) {
             (Some(pb::server_message::Message::Pong(_)), _) => Ok(Routed::Answer),
             (Some(pb::server_message::Message::Error(e)), 0) if is_notice(ErrorCode(e.code)) => {
@@ -715,7 +804,8 @@ impl Conn {
         }
     }
 
-    /// Queues an answer for its request, keeping the slot for its ending. A request whose answers
+    /// Queues an answer for its request, keeping the slot for its ending, and credits a batch's
+    /// row batch as it queues it (`Pending::batch`). A request whose answers
     /// overran their window is cancelled: it ends `Overrun`, and the server is told to stop.
     fn deliver(&self, generation: u64, resp: pb::ServerMessage) {
         let id = resp.request_id;
@@ -725,8 +815,15 @@ impl Conn {
             return;
         };
         if pending.answers.capacity() > 1 {
+            let credit = pending.batch
+                && matches!(resp.message, Some(pb::server_message::Message::ColumnBatch(_)));
             if pending.answers.try_send(Answer::Frame(resp)).is_err() {
                 log::trace!(target: lk_agents_abi::LOG_TARGET, "agentdb answer for a request dropped meanwhile");
+            } else if credit {
+                let writer = st.writers.get(&generation).cloned();
+                drop(st);
+                let credit = pb::client_message::Message::Credit(pb::Credit { batches: 1 });
+                Self::queue(writer.as_ref(), id, credit);
             }
             return;
         }
@@ -865,7 +962,12 @@ impl Conn {
     /// `Timeout`, unsent; the supervisor gone, it closed the connection first. Nothing is sent
     /// with no time left for its answer. Its queue holds `answers`, all its window allows, and
     /// the slot for its ending.
-    async fn register(&self, deadline: Ts, answers: usize) -> Result<Request<'_>, WsdbError> {
+    async fn register(
+        &self,
+        deadline: Ts,
+        answers: usize,
+        batch: bool,
+    ) -> Result<Request<'_>, WsdbError> {
         if self.is_closed() {
             return Err(self.closed_error());
         }
@@ -890,7 +992,7 @@ impl Conn {
         }
         // the gate read open, then a drain or drop closed it: bound to no socket, sent again
         let socket = st.live;
-        st.pending.insert(id, Pending { answers: tx, socket });
+        st.pending.insert(id, Pending { answers: tx, socket, batch });
         Ok(Request { conn: self, id, rx, deadline, heard: false, answered: false })
     }
 
@@ -904,7 +1006,8 @@ impl Conn {
         moved: &mut bool,
     ) -> Result<Request<'_>, WsdbError> {
         loop {
-            let mut req = self.register(deadline, answers).await?;
+            let batch = matches!(frame.message, Some(pb::client_message::Message::Batch(_)));
+            let mut req = self.register(deadline, answers, batch).await?;
             frame.request_id = req.id;
             match self.write(frame).await {
                 Ok(()) => {
@@ -917,13 +1020,20 @@ impl Conn {
         }
     }
 
-    /// The frame's bytes for the socket writer, refused when over the server's limit.
+    /// The frame's bytes for the socket writer, refused when over the server's limit: an exec,
+    /// query or batch of `COMPRESS_AT` bytes or more as its `request_id` then a compressed
+    /// `CompressedRequest` in `zstd`.
     fn encode(frame: &pb::ClientMessage) -> Result<Vec<u8>, WsdbError> {
         let size = frame.encoded_len();
         if size > MAX_FRAME {
             return Err(WsdbError::TooLarge(size));
         }
-        Ok(frame.encode_to_vec())
+        let body = frame.message.as_ref().filter(|_| size >= COMPRESS_AT);
+        let Some(body) = body.and_then(|m| compressed_request(m, size)) else {
+            return Ok(frame.encode_to_vec());
+        };
+        let message = Some(pb::client_message::Message::Zstd(compress(&body)?));
+        Ok(pb::ClientMessage { request_id: frame.request_id, message }.encode_to_vec())
     }
 
     /// The writer for request `request_id`'s frame: its socket's, while that is the live one.
@@ -1031,162 +1141,15 @@ impl Conn {
         );
     }
 
-    fn observe_tip(&self, tip: i64) {
-        let mut st = self.0.state.lock();
-        st.tip = st.tip.max(tip);
-    }
-
-    /// One write statement; returns once durable, or fails unsent past `deadline`.
-    pub async fn exec(&self, s: &Statement, deadline: Ts) -> Result<ExecResult, WriteError> {
-        let exec = pb::client_message::Message::Exec(statement(s));
-        let (mut frame, mut moved) =
-            (pb::ClientMessage { request_id: 0, message: Some(exec) }, false);
-        let started = self.0.clock.now();
-        let out = loop {
-            // its result, or an error
-            let sent = self.send(&mut frame, deadline, 1, &mut moved).await;
-            let mut req = match sent {
-                Ok(req) => req,
-                Err(error) => break Err(WriteError::NotSent(error)),
-            };
-            match self.exec_answer(&mut req).await {
-                Err(WsdbError::Drained) if self.again(&mut moved) => {}
-                answer => break answer.map_err(WriteError::Sent),
-            }
-        };
-        self.measure(StorageOp::Exec, started, out.as_ref().err().map(WriteError::error));
-        out
-    }
-
-    async fn exec_answer(&self, req: &mut Request<'_>) -> Result<ExecResult, WsdbError> {
-        let r = match req.next().await?.message {
-            Some(pb::server_message::Message::ExecResult(r)) => r,
-            other => {
-                return Err(WsdbError::Protocol(format!("unexpected exec response {other:?}")));
-            }
-        };
-        req.answered = true;
-        self.observe_tip(r.tip);
-        Ok(ExecResult {
-            rows_affected: r.rows_affected,
-            last_insert_id: r.last_insert_id,
-            tip: r.tip,
-        })
-    }
-
     /// The batches a streaming request may have unread, and its answers besides: its `Columns`,
     /// and its `Done` or error.
     fn window(&self) -> usize {
         self.0.opts.credits as usize + 2
     }
 
-    /// A query's rows, all of them, sent by `deadline`: one credit back per batch consumed, so the
-    /// server sends no further than the caller reads.
-    pub async fn query_all(&self, s: &Statement, deadline: Ts) -> Result<Vec<Row>, WsdbError> {
-        let query = pb::client_message::Message::Query(statement(s));
-        let (mut frame, mut moved) =
-            (pb::ClientMessage { request_id: 0, message: Some(query) }, false);
-        let started = self.0.clock.now();
-        let out = loop {
-            let mut req = match self.send(&mut frame, deadline, self.window(), &mut moved).await {
-                Ok(req) => req,
-                Err(error) => break Err(error),
-            };
-            match self.query_answer(&mut req).await {
-                Err(WsdbError::Drained) if self.again(&mut moved) => {}
-                answer => break answer,
-            }
-        };
-        self.measure(StorageOp::Query, started, out.as_ref().err());
-        out
-    }
-
-    async fn query_answer(&self, req: &mut Request<'_>) -> Result<Vec<Row>, WsdbError> {
-        let id = req.id;
-        let mut results = Results::new(1);
-        loop {
-            match req.next().await?.message {
-                Some(pb::server_message::Message::Columns(columns)) => results.columns(columns)?,
-                Some(pb::server_message::Message::ColumnBatch(batch)) => {
-                    results.batch(batch)?;
-                    self.credit(id, 1);
-                }
-                Some(pb::server_message::Message::Done(done)) => {
-                    let mut result = results.finish(&done)?;
-                    req.answered = true;
-                    self.observe_tip(done.tip);
-                    return match result.results.pop() {
-                        Some(StatementResult::Rows(rows)) => Ok(rows),
-                        _ => Err(WsdbError::Protocol("a query did not return rows".into())),
-                    };
-                }
-                other => {
-                    return Err(WsdbError::Protocol(format!(
-                        "unexpected query response {other:?}"
-                    )));
-                }
-            }
-        }
-    }
-
-    /// Statements applied atomically, in order, each answered in order, sent by `deadline`.
-    pub async fn batch(
-        &self,
-        statements: &[Statement],
-        deadline: Ts,
-    ) -> Result<BatchResult, WriteError> {
-        let statements: Vec<pb::Statement> = statements.iter().map(statement).collect();
-        let n = statements.len();
-        let batch = pb::client_message::Message::Batch(pb::Batch { statements });
-        let (mut frame, mut moved) =
-            (pb::ClientMessage { request_id: 0, message: Some(batch) }, false);
-        // its window, past one `Columns` or `ExecResult` per statement
-        let answers = self.window() + n.saturating_sub(1);
-        let started = self.0.clock.now();
-        let out = loop {
-            let mut req = match self.send(&mut frame, deadline, answers, &mut moved).await {
-                Ok(req) => req,
-                Err(error) => break Err(WriteError::NotSent(error)),
-            };
-            match self.batch_answer(&mut req, n).await {
-                Err(WsdbError::Drained) if self.again(&mut moved) => {}
-                answer => break answer.map_err(WriteError::Sent),
-            }
-        };
-        self.measure(StorageOp::Batch, started, out.as_ref().err().map(WriteError::error));
-        out
-    }
-
-    /// The server grants the batch its initial window, as it does a query: a credit is sent back
-    /// only per batch consumed.
-    async fn batch_answer(
-        &self,
-        req: &mut Request<'_>,
-        n: usize,
-    ) -> Result<BatchResult, WsdbError> {
-        let id = req.id;
-        let mut results = Results::new(n);
-        loop {
-            match req.next().await?.message {
-                Some(pb::server_message::Message::Columns(columns)) => results.columns(columns)?,
-                Some(pb::server_message::Message::ColumnBatch(batch)) => {
-                    results.batch(batch)?;
-                    self.credit(id, 1);
-                }
-                Some(pb::server_message::Message::ExecResult(result)) => results.exec(result)?,
-                Some(pb::server_message::Message::Done(done)) => {
-                    let result = results.finish(&done)?;
-                    req.answered = true;
-                    self.observe_tip(done.tip);
-                    return Ok(result);
-                }
-                other => {
-                    return Err(WsdbError::Protocol(format!(
-                        "unexpected batch response {other:?}"
-                    )));
-                }
-            }
-        }
+    fn observe_tip(&self, tip: i64) {
+        let mut st = self.0.state.lock();
+        st.tip = st.tip.max(tip);
     }
 }
 
@@ -1238,6 +1201,9 @@ impl Drop for Request<'_> {
         }
     }
 }
+
+#[path = "connection_calls.rs"]
+mod calls;
 
 #[path = "connection_redial.rs"]
 mod redial;

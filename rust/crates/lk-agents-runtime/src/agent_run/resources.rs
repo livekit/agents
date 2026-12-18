@@ -1,3 +1,4 @@
+use crate::persistence::context::store::ContextStore;
 use lk_agents_abi::agent::resources::{BindingCleanup, ContextHydration, ResourceError};
 use lk_agents_abi::llm::toolsets::{ToolsetGroup as _, ToolsetHooks};
 use lk_agents_abi::storage::Storage as _;
@@ -5,7 +6,7 @@ use lk_agents_abi::storage::context::ContextActivation as _;
 use lk_agents_abi::{BoxFuture, errors::HostError};
 use lk_agents_core::resource_lifecycle::{CloseOwner, OwnerLifecycle, StartOwner, StoragePlan};
 use lk_agents_net::{env::ProcessEnv, signal, task::TaskSet};
-use lk_agents_storage::{context::store::ContextStore, storage::Namespace};
+use lk_agents_storage::storage::Namespace;
 use parking_lot::Mutex;
 use std::sync::{Arc, OnceLock};
 
@@ -69,7 +70,9 @@ impl Inner {
                 Some(activation) => activation,
                 None => match acquired.namespace.as_ref().zip(acquired.thread_id.clone()) {
                     Some((namespace, thread_id)) => {
-                        namespace._core_context_store(thread_id, inputs.partition_key).await?
+                        let storage = namespace.storage().await?;
+                        let cx = namespace.cx();
+                        ContextStore::bound(storage, thread_id, inputs.partition_key, cx).await?
                     }
                     None => ContextStore::new(Vec::new(), None, false)?,
                 },

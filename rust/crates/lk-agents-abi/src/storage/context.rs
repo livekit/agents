@@ -60,6 +60,38 @@ pub struct ContextValues {
     pub fields: Map<String, Value>,
 }
 
+/// The context stores of one storage namespace's partitions.
+#[crate::host(class(name = "_core_ContextStores"))]
+pub trait ContextStores: Send + Sync + Sized + 'static {
+    #[host(class(name = "Storage"))]
+    type Namespace: Send + Sync + 'static;
+    #[host(class(name = "_core_ContextActivation"))]
+    type Activation: Send + Sync + 'static;
+
+    #[host(new)]
+    fn new(namespace: std::sync::Arc<Self::Namespace>) -> Self;
+
+    /// A field store whose explicit saves commit outside a managed turn.
+    #[host(await)]
+    async fn bound(
+        &self,
+        thread_id: String,
+        partition_key: String,
+    ) -> Result<Self::Activation, StorageError>;
+
+    /// A managed turn's field store over the scopes and routing state its run loaded: saves
+    /// and `transaction()` writes stage for the turn's commit.
+    #[host(await)]
+    async fn turn(
+        &self,
+        thread_id: String,
+        partition_key: String,
+        scopes: Vec<ContextScope>,
+        #[host(kw, default = None)] routing_state: Option<Value>,
+        #[host(default = false)] read_only: bool,
+    ) -> Result<Self::Activation, StorageError>;
+}
+
 /// Activation state and revision/schema decisions. Application type validation stays in the host.
 #[crate::host(class(name = "_core_ContextActivation"))]
 pub trait ContextActivation: Send + Sync + Sized + 'static {

@@ -595,6 +595,7 @@ impl Authored {
             agent: "agent".into(),
             source: lk_agents_voice::agent::Source::UserTurn { turn: TurnId(turn) },
             visibility: lk_agents_voice::agent::Visibility::Both,
+            presents: Vec::new(),
         })
     }
 

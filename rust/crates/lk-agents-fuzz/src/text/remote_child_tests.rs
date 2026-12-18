@@ -477,7 +477,7 @@ async fn seeded(clock: Arc<dyn Clock>, seed: u64) -> Store {
         .await
         .unwrap();
     run.set_state(
-        lk_agents_runtime::storage::session_state::snapshot_value(accepted_child()).unwrap(),
+        lk_agents_runtime::persistence::session_state::snapshot_value(accepted_child()).unwrap(),
     );
     run.commit(CommitOptions::default()).await.unwrap();
     thread.close().await;

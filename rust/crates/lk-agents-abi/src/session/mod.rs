@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 /// neither a saved snapshot nor a host API. The owner applies decisions before committing it.
 pub trait SessionCheckpoint: Send + Sync {
     /// Rows reconciled under the acquired lease; memory-only checkpoints have no reload.
-    fn history(&self) -> Option<crate::storage::voice::VoiceHistory>;
+    fn history(&self) -> Option<crate::voice::store::VoiceHistory>;
     fn commit(&self) -> crate::BoxFuture<'_, Result<Value, crate::storage::StorageError>>;
 }
 

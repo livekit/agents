@@ -60,7 +60,7 @@ class AvatarSession(BaseAvatarSession):
 
     @property
     def provider(self) -> str:
-        return "d-id"
+        return "did"
 
     async def create_session(self, ctx: AvatarStart) -> str:
         async with http.http_session().post(
@@ -70,7 +70,7 @@ class AvatarSession(BaseAvatarSession):
                 "transport": {
                     "provider": "livekit",
                     "server_url": ctx.livekit_url,
-                    "token": ctx.livekit_token(),
+                    "token": await ctx.livekit_token(),
                     "room_name": ctx.room.name,
                 },
                 "audio_config": {"sample_rate": self.sample_rate},

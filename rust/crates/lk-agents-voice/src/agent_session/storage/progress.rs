@@ -1,16 +1,13 @@
-//! Live recognition durability, independent of agent speech ownership.
+//! Saves accepted conversation that no agent speech saves, such as a user turn with no reply.
 //!
-//! Pending user turns remain separate from accepted conversation. One checkpoint is in flight;
-//! new observations request a fresh snapshot after its receipt. Reconciliation stays in the
-//! shared storage crate. Every result (including task death) returns through the session queue.
-
-use std::collections::BTreeMap;
+//! Recognition is not saved before its turn is accepted: the person's words become durable with
+//! the accepted user item, in the next speech checkpoint or commit. One save is in flight; new
+//! changes request a fresh snapshot after its receipt. Reconciliation stays in the shared storage
+//! crate. Every result (including task death) returns through the session queue.
 
 use lk_agents_abi::storage::StorageError;
-use lk_agents_abi::storage::voice::{
-    VoiceConversationBoundary, VoiceConversationProgress, VoiceHistory,
-};
-use lk_agents_abi::{ChatContent, ChatItem, ChatMessage, Role, Ts};
+use lk_agents_abi::voice::store::{VoiceConversationProgress, VoiceHistory};
+use lk_agents_abi::{ChatItem, Ts};
 
 use crate::agent_session::VoiceDriver;
 use crate::agent_session::effects::VoiceEffect;
@@ -23,16 +20,10 @@ mod tests;
 #[derive(Default)]
 pub(super) struct ConversationSaves {
     state: SaveState,
-    last: Option<Version>,
-    inputs: BTreeMap<TurnId, ChatMessage>,
+    /// The conversation's view revision as last saved or handed to a speech's save.
+    last: Option<u64>,
     failure: Option<StorageError>,
     dirty: bool,
-}
-
-#[derive(PartialEq)]
-struct Version {
-    history: u64,
-    pending: Vec<ChatMessage>,
 }
 
 #[derive(Default)]
@@ -57,26 +48,12 @@ impl VoiceDriver {
         }
     }
 
-    pub(crate) fn forget_user_input(&mut self, turn: TurnId) {
-        self.session.storage.conversation.inputs.remove(&turn);
-    }
+    /// The accepted user item's id for `turn`, minted until the turn is accepted.
     pub(crate) fn user_input_item_id(&mut self, turn: TurnId) -> String {
-        if let Some(message) = self.session.chat_ctx.user_turn_message(turn) {
-            return message.id.clone();
+        match self.session.chat_ctx.user_turn_message(turn) {
+            Some(message) => message.id.clone(),
+            None => self.session.ids.mint("item"),
         }
-        if let Some(message) = self.session.storage.conversation.inputs.get(&turn) {
-            return message.id.clone();
-        }
-        let id = self.session.ids.mint("item");
-        if !self.session.storage.enabled {
-            return id;
-        }
-        self.session
-            .storage
-            .conversation
-            .inputs
-            .insert(turn, ChatMessage::text(id.clone(), Role::User, "", self.step.wall()));
-        id
     }
 
     pub(crate) fn checkpoint_conversation(&mut self) {
@@ -87,42 +64,18 @@ impl VoiceDriver {
             return;
         }
         self.session.storage.conversation.dirty = false;
-        let mut pending = Vec::new();
-        for (turn, started, text) in self.activity.pending_user_inputs() {
-            if text.trim().is_empty() || self.session.chat_ctx.user_turn_message(turn).is_some() {
-                continue;
-            }
-            self.user_input_item_id(turn);
-            let message = self
-                .session
-                .storage
-                .conversation
-                .inputs
-                .get_mut(&turn)
-                .expect("input identity exists");
-            if let Some(started) = started {
-                message.created_at = self.step.wall_at(started);
-            }
-            message.content = vec![ChatContent::Text(text)];
-            pending.push(message.clone());
-        }
-        let version = Version { history: self.session.chat_ctx.view_revision(), pending };
-        let previous = self.session.storage.conversation.last.as_ref();
-        // Startup publishes the agent handoff before any user evidence or speech exists.
-        // Establish that local baseline without acquiring a partition just to store setup.
-        if previous.is_none() && version.pending.is_empty() {
-            self.session.storage.conversation.last = Some(version);
+        let revision = self.session.chat_ctx.view_revision();
+        let previous = self.session.storage.conversation.last;
+        // Startup publishes the agent handoff before any user turn or speech exists. Establish
+        // that local baseline without acquiring a partition just to store setup.
+        if previous.is_none() || previous == Some(revision) {
+            self.session.storage.conversation.last = Some(revision);
             return;
         }
-        if previous == Some(&version) {
-            return;
-        }
-        let input_changed = previous.is_some_and(|previous| previous.pending != version.pending)
-            || !version.pending.is_empty();
-        // Existing speech barriers already persist ordinary assistant/tool history. This owner
-        // covers recognition changes and accepted conversation with no speech to save it.
-        if !input_changed && !self.session.storage.turns.is_empty() {
-            self.session.storage.conversation.last = Some(version);
+        // A speech's checkpoints and commit save the conversation up to its reply, the user turn
+        // it answers included. This owner saves accepted conversation with no speech to save it.
+        if !self.session.storage.turns.is_empty() {
+            self.session.storage.conversation.last = Some(revision);
             return;
         }
         if let SaveState::InFlight { queued, .. } = &mut self.session.storage.conversation.state {
@@ -132,20 +85,12 @@ impl VoiceDriver {
             return;
         }
         let sequence = self.session.storage.next_sequence();
-        let boundary = if version.pending.is_empty() {
-            VoiceConversationBoundary::UserTurnCompleted
-        } else {
-            VoiceConversationBoundary::Progress
-        };
         let progress = VoiceConversationProgress {
             sequence,
-            agent: self.activity.agent_name().to_owned(),
             history: self.session.storage.capture(self.session.chat_ctx.items().cloned().collect()),
-            pending_user_turns: version.pending.clone(),
-            boundary,
         };
         let edits = self.session.chat_ctx.saving();
-        self.session.storage.conversation.last = Some(version);
+        self.session.storage.conversation.last = Some(revision);
         self.record_trace(crate::trace::CoreStep::ConversationCheckpointPrepared { sequence });
         self.session.storage.conversation.state =
             SaveState::InFlight { sequence, edits, queued: false };

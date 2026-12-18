@@ -93,8 +93,8 @@ pub enum StatementKind {
     Commit,
     /// Reads the partition's version and lease.
     FenceRead,
-    /// Loads immutable content referenced by a session snapshot.
-    SessionItemsRead,
+    /// Reads immutable values a partition's state refers to.
+    ValuesRead,
     /// Writes the partition row or the journal, nothing a run staged.
     Bookkeeping,
 }
@@ -117,7 +117,7 @@ statement! {
     /// unless an older message is still waiting for it: waiters go in arrival order. A waiting
     /// message stops counting once its row is older than `wait_ms`
     /// (its waiter died) or once it is queued in the inbox (drained as one batch). A run with no
-    /// task row (a voice turn) is not ordered. Answers the partition's version when taken.
+    /// task row is not ordered. Answers the partition's version when taken.
     TakeLease<'a> {
         partition_key: &'a str,
         holder: &'a str,
@@ -608,9 +608,17 @@ RETURNING version
 }
 
 statement! {
-    /// A conversation checkpoint retains the active run's version and ownership.
-    CheckpointState<'a> { partition_key: &'a str, version: i64, token: &'a str, state: SqlValue } as Commit => r#"
-UPDATE partitions SET state = COALESCE(jsonb(:state), state)
+    /// A conversation checkpoint retains the active run's version and ownership, and renews
+    /// its lease as [`ExtendLease`] does. NULL `state` keeps the stored one.
+    CheckpointState<'a> {
+        partition_key: &'a str,
+        version: i64,
+        token: &'a str,
+        state: SqlValue,
+        lease_ms: i64,
+    } as Commit => r#"
+UPDATE partitions SET state = COALESCE(jsonb(:state), state),
+  lease_expires_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER) + :lease_ms
 WHERE partition_key = :partition_key AND version = :version AND lease_token = :token
 RETURNING version
 "#
@@ -971,19 +979,21 @@ ORDER BY i.id
 }
 
 statement! {
-    /// Immutable values referenced by compact routing snapshots, indexed by event_key.
-    SelectSessionItems<'a> { partition_key: &'a str, keys: SqlValue } as SessionItemsRead => r#"
+    /// Immutable values a partition's state refers to, indexed by event_key.
+    SelectValues<'a> { partition_key: &'a str, keys: SqlValue } as ValuesRead => r#"
 SELECT event_key, json(payload) FROM events
-WHERE partition_key = :partition_key AND type = 'session_item'
+WHERE partition_key = :partition_key AND type = 'value'
   AND event_key IN (SELECT value FROM json_each(:keys))
 "#
 }
 
 statement! {
-    /// The checkpoint inserts new immutable history revisions before publishing references.
-    InsertSessionItem<'a> { partition_key: &'a str, version: i64, token: &'a str, key: &'a str, run_id: &'a str, occurred_at_ms: i64, value: SqlValue } => r#"
+    /// An immutable value, written in the batch of the state that refers to it; a key already
+    /// stored is left as it is.
+    InsertValue<'a> { partition_key: &'a str, version: i64, token: &'a str, key: &'a str, run_id: &'a str, occurred_at_ms: i64, value: SqlValue } => r#"
 INSERT INTO events (partition_key, run_id, occurred_at_ms, type, event_key, payload)
-SELECT :partition_key, :run_id, :occurred_at_ms, 'session_item', :key, jsonb(:value)
+SELECT :partition_key, :run_id, :occurred_at_ms, 'value', :key, jsonb(:value)
 WHERE EXISTS (SELECT 1 FROM partitions WHERE partition_key = :partition_key AND version = :version AND lease_token = :token)
+  AND NOT EXISTS (SELECT 1 FROM events WHERE partition_key = :partition_key AND event_key = :key)
 "#
 }

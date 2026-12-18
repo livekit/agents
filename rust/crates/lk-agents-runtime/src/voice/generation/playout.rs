@@ -12,7 +12,9 @@ use lk_agents_voice::generation::GenEvent;
 use lk_agents_voice::generation::TurnAccumulator;
 use lk_agents_voice::generation::effects::AudioPlaybackEffect;
 use lk_agents_voice::generation::machine::audio_playback::SinkReport;
-use lk_agents_voice::generation::machine::audio_playback::{AudioPlayback, AudioPlaybackEvent};
+use lk_agents_voice::generation::machine::audio_playback::{
+    AudioPlayback, AudioPlaybackEvent, PlaybackReceipt,
+};
 use lk_agents_voice::trace::{PlayoutStep, SinkCall};
 use lk_agents_voice::transcription::Heard;
 use std::sync::Arc;
@@ -496,7 +498,7 @@ impl Playing<'_> {
     /// A missing report is bounded from the flush by delivered audio plus the transport
     /// allowance. Expiry reports uncertainty; it never manufactures heard audio or a leaf finish.
     /// The turn records the progress the sink confirmed, a true lower bound of where it stopped.
-    async fn played_out_report(&mut self) -> Result<Option<PlaybackFinished>, DriverError> {
+    async fn played_out_report(&mut self) -> PlaybackReceipt {
         let out = self.out;
         let time = self.shared.time.clone();
         let due = self
@@ -505,8 +507,8 @@ impl Playing<'_> {
             .expect("accepted audio was flushed before awaiting playback");
         let left = due.saturating_duration_since(time.now());
         match self.watched(time.timeout(left, out.wait_for_playout())).await {
-            None => Ok(None),
-            Some(Ok(event)) => Ok(Some(event)),
+            None => PlaybackReceipt::Interrupted,
+            Some(Ok(event)) => PlaybackReceipt::Finished(event),
             Some(Err(_)) => {
                 let (speech, position) = (
                     self.handle.id(),
@@ -518,9 +520,9 @@ impl Playing<'_> {
                     position,
                 });
                 self.shared.report(GenEvent::PlayedTo { speech, position });
-                Err(DriverError::PlaybackReportTimeout(
+                PlaybackReceipt::Lost(
                     self.state.segment_key().expect("captured audio has a playback key"),
-                ))
+                )
             }
         }
     }

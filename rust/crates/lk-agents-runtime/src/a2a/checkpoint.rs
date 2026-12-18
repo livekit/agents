@@ -2,8 +2,8 @@
 
 use super::*;
 use lk_agents_abi::BoxFuture;
-use lk_agents_abi::storage::voice::VoiceHistory;
 use lk_agents_abi::text_session::{SessionCheckpointPort, SessionSnapshot};
+use lk_agents_abi::voice::store::VoiceHistory;
 use lk_agents_net::signal;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
@@ -17,7 +17,7 @@ pub(super) struct Write {
     state: Value,
     history: VoiceHistory,
     done: signal::Producer<
-        Option<Result<lk_agents_storage::thread::SessionCheckpointData, StorageError>>,
+        Option<Result<crate::persistence::session_checkpoint::SessionCheckpointData, StorageError>>,
     >,
 }
 
@@ -54,7 +54,7 @@ impl SessionCheckpointPort for Port {
                 })?
                 .history
                 .clone();
-            let state = lk_agents_storage::session_state::snapshot_value(state)?;
+            let state = crate::persistence::session_state::snapshot_value(state)?;
             let (done, receipt) = signal::once();
             self.sender.send(Write { state, history, done }).await.map_err(|_| {
                 StorageError::Invalid("the leased endpoint checkpoint owner ended".into())

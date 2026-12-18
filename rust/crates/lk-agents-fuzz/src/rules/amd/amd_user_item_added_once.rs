@@ -110,6 +110,7 @@ fn item(a: Authored, id: &str, text: &str, source: Source) -> Authored {
         agent: "agent".into(),
         source,
         visibility: lk_agents_voice::agent::Visibility::Both,
+        presents: Vec::new(),
     })
 }
 

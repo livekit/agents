@@ -4,6 +4,19 @@ Crate boundaries, decision ownership, runtime composition and the design basis.
 
 [Contributor index](README.md)
 
+## Task execution boundary (proposed)
+
+The [task proposal](../proposals/a2a-tasks.md) separates request admission from tracked
+work. The current A2A path allocates a task before invoking the host; the target allows
+request/run execution without a task and promotes only explicit work or input outcomes.
+`@task` / `.as_tool()` reuse async-tool execution and session coordination. A2A is a
+projection of shared task state rather than the owner of all local background work.
+
+Keep lifecycle decisions in shared Rust, storage/I/O in runtime and execution services,
+and host adaptation in generated bindings. A persistent execution owner must redispatch
+saved work without a live voice or request worker. The proposal is pending review; this
+docs PR changes neither the crate graph nor current execution paths.
+
 ## Execution paths
 
 The public Python API crosses generated ABI bindings into runtime executors and synchronous
@@ -91,6 +104,17 @@ Do not infer that a server follow-up should also start a client-generated respon
 
 ## Ownership boundaries
 
+Use sans-I/O for components whose complex state transitions benefit from isolated tests or
+whose decisions need deterministic event/time exploration in DST. Simple computations stay
+ordinary functions; straightforward I/O stays async. The existing ABI, core, voice and media
+crates retain their enforced purity boundaries.
+
+DST exercises synchronous machines and selected real async executors, including voice, room
+and avatar runtime code, through injected scheduling, time and fake ports. Worker supervision,
+IPC and job processes are outside DST and represented by fakes. Inclusion alone does not
+require a component to become a machine. The async I/O crates below retain their own resource
+lifecycles and execution responsibilities.
+
 | Layer | Owns | Boundary |
 | --- | --- | --- |
 | Span recording | The spans sans-I/O machines own through their `Trace`, and the process `Tracer` with the `ScopedSpan`s of async work (`lk-agents-telemetry`) | No executor or transport: the sans-I/O crates depend on it; their Clippy policy bans its async half |
@@ -114,47 +138,38 @@ map recognition, speech, playback and transcript decisions to their owners.
 Follow the pipeline or realtime execution path above to reach those owners;
 [effect execution](#effect-execution) explains how their results return.
 
-### Effect and machine source layout
+### State-machine source layout
 
-Every decision subject in `lk-agents-core` and `lk-agents-voice` has the same three parts, so
-a reader can tell from the path what is state and what is output:
+A decision subject separates its consumer contract from its state and transitions:
 
 ```text
 <subject>/
-├── mod.rs       the subject: its records, configuration and re-exports
-├── machine.rs   the state machine: inputs in, effects out (machine/ once it has several owners)
-└── effects.rs   the machine's output: what it asks the runtime to do
+├── mod.rs          public exports
+├── public.rs       inputs, outputs and supporting public types
+└── machine/
+    └── mod.rs      state and synchronous transitions
 ```
 
-- **`machine`** holds the synchronous owners: their private state, their input enum
-  (`AudioPlaybackEvent`, `AgentRunEvent`) and `handle(event, now) -> effects` with their domain
-  methods. Nothing in it performs I/O; it is what the DST drives.
-- **`effects.rs`** holds only the effect enums the subject's machines return, and their payload
-  types (`AudioPlaybackEffect`, `ToolCallEffect`). It is the subject's contract with its
-  executor in `lk-agents-runtime`: reading it tells you everything the machine can make
-  happen. Effects never carry behavior beyond data.
-- **`mod.rs`** is the subject's entry: `pub mod machine; pub mod effects;`, the re-exports
-  callers use, and the records both sides share. These are configuration, setup, limits and
-  observations that are neither state nor output (`StreamBudget`).
+- **`public.rs`** declares the consumer-facing input events, configuration, outcomes, effects
+  and payload types. It describes what callers submit and receive, including correlations and
+  completion semantics. Shared records come from ABI. Effects contain data and resource IDs,
+  never behavior.
+- **`machine/`** owns state, synchronous transitions and private coordination. Its entry point
+  is `machine/mod.rs`. Submachines and helpers occupy files grouped by responsibility within
+  this directory. Transitions consume interface inputs and return outcomes and effects.
+- **`mod.rs`** exposes the subject's interface and machine entry points. Consumers name the
+  interface types through the subject's exports, without implementation paths.
 
-`machine` is a single file until it has several owners or outgrows the file limit, then a
-directory with one file per owner (`generation/machine/audio_playback.rs`,
-`room_io/machine/attachment.rs`); an owner large enough to need several files gets its own
-directory there (`agent_session/machine/activity/`, the active agent's state inside
-`VoiceDriver`, whose effects are `agent_session/effects.rs`). Inputs shared by several machines and also forwarded by the
-runtime (`generation::events::SpeechSegmentEvent`) get their own file beside `effects.rs`.
-Helpers that return values instead of effects (`transcription::filters`) sit beside the three
-parts.
-Each crate's `effects.rs` indexes every subject's effect enums with its producer and executor;
-a new effect enum is added there. Data-plane code in `lk-agents-media` and the async I/O
-crates do not use this layout.
+`public.rs` contains the complete consumer-facing contract. Unrelated application notifications
+and execution envelopes belong to their respective domains; private submachine protocols stay
+inside their implementation owner. Interface types have domain names such as `AudioPlaybackEvent`
+and `AudioPlaybackEffect`. Their declarations identify the producer, consumer and state owner.
 
-For example, `generation::machine::AudioPlayback` produces
-`generation::effects::AudioPlaybackEffect`. `VoiceDriver` is in `agent_session::machine`;
-`VoiceRuntime` executes it. `AudioInputRouter` routes source frames independently of
-generated-audio playback.
+Each lifecycle/domain has a cohesive interface, without per-enum files, wrapper enums or a global
+workspace catalogue. Crate-level effect indexes map producers and executors without exposing
+private protocols. Plain helpers stay beside their users. This layout applies to decision
+subjects; media transformations and async I/O code follow their own responsibilities.
 
-Small helpers stay beside their component instead of introducing another module to learn.
 The current core/voice source locations are:
 
 | Component | Source location |
@@ -240,7 +255,7 @@ audio; it does not authorize playback, route room tracks, or report what a perso
 | `lk-agents-abi` | Public export declarations and typed boundary records: chat items, events, effects, errors and resource descriptions; contracts and data, plus the hand-written Python plugin bases (`stt.py`, `tts.py`, `llm.py`, `realtime.py`, `vad.py`) beside their proxy traits |
 | `lk-agents-core` | Shared AgentRun, request planning, the attempt machine every retried request shares (connection limits, retry allowance and backoff, total deadline, cleanup), tool/approval/recovery and output acceptance; backend TextSession routing/frame composition; A2A endpoint policies and task transitions (`lk_agents_core::a2a`) over ABI-declared storage request/result records and error types; MCP tool listing, schema rendering, result and error mapping, pagination, close decisions and HTTP response classification; chat formatting, tool-argument processing, JSON repair, tool search and deterministic run/event assertions; speech tokenization and expressive markup (`lk_agents_core::tokenize`, `lk_agents_core::markup`); telemetry destination policy, metric admission and session report records (`lk_agents_core::telemetry`); no voice lifecycle or transport dependency |
 | `lk-agents-voice` | Frontend/session lifecycle, recognition, speech scheduling, interruption and media coordination; transcript pacing decisions; composes agent execution from `lk-agents-core` |
-| `lk-agents-storage` | Async database I/O, AgentDB and SQLite backends, shared thread/run/lease engine; see [storage](storage.md#rust-interface) for contracts and typed errors |
+| `lk-agents-storage` | Async database I/O, AgentDB and SQLite backends, shared thread/run/lease engine with opaque state; no session, voice or routing knowledge; see [storage](storage.md#rust-interface) for contracts and typed errors |
 | `lk-agents-media` | Synchronous decoding, encoding, TTS audio framing, image preparation and conversion, resampling, media filters, recording files and sample arithmetic; optional native codecs; synchronous CPU work with no async runtime; the one worker pool primitive (bounded plain threads with per-class admission) and the process's media pool |
 | `lk-agents-net` | Async I/O: the shared transport: HTTP with per-limit deadlines, SSE, WebSocket connect, owned tasks and gateway token signing; the host stream adapter through which native sources reach the host (one pull at a time, a close that settles the pull in flight); the delegation A2A client for remote agent calls; telemetry's export (`lk_agents_net::export`): the OTLP exporter for every telemetry destination and the process's exporter slot, the LiveKit Cloud session report and recording upload with its own bounded admission, the host span (`_core.TelemetrySpan`) and `Tagger` classes, event-loop stall recording, the job's sampled stack profile (`export/profile`, pprof, carried by the recording upload) and the worker's Prometheus exposition (`export/prometheus.rs`); the process environment value (`lk_agents_net::env::ProcessEnv`) and the process's blocking I/O pool |
 | `lk-agents-telemetry` | Span recording: `Trace` and `ManualSpan` for sans-I/O machines; the process `Tracer`, `Cx`'s recorder, `ScopedSpan` and `start`/`end`/`event`/`measure` for async work. Depends only on ABI; no executor or transport |
@@ -429,9 +444,11 @@ The runtime's executors (voice session, room I/O, avatar transport and their
 drains and legs) use no Tokio runtime: no `tokio::spawn`, `tokio::time`,
 `tokio::net`, `Handle` or `Runtime`. They spawn and sleep only through the
 injected `Spawner` and `Clock`, so the [DST](testing.md#deterministic-simulation-testing)
-runs the same code on its deterministic scheduler. Tokio's executor-agnostic
-sync primitives (`watch`, `mpsc`, `oneshot`, `Notify`) are allowed, and every
-`select!` is `biased;`: an unbiased select picks a branch at random. A socket
+runs the same code on its deterministic scheduler. Executor-agnostic channels
+such as `mpsc` and `oneshot` carry messages; waits and shared state use
+`lk_agents_net::signal`, whose producer lifetime makes termination explicit.
+Raw `watch` and `Notify` stay inside that primitive. Every `select!` is
+`biased;`: an unbiased select picks a branch at random. A socket
 belongs to a boundary adapter, like the SDK room or the console's TCP port,
 which the DST replaces with a port fake; everything above the port follows the
 executor rules.
@@ -450,6 +467,7 @@ lk-agents-runtime/src/
   host/           HostInvoker: invocation lifecycle, scope admission, owned callback tasks
   telemetry.rs    the process exporter's install and exit flush, a running session as a stall reaches it
   output_validation.rs  an accepted output's live value and its persisted form
+  persistence/    the session layer over storage: field stores, routing state, its compact snapshot, bindings
   agent_run/      AgentRun driver: runs effects (host calls, model streams); the declared AgentRunner
   run_stream/     a streaming run's host-facing stream and its input
   toolsets/       shared toolset groups, scopes and lifetimes over core's toolset decisions
@@ -476,6 +494,7 @@ lk-agents-runtime/src/
     keyterm_detection.rs keyterm extraction's provider stream, reported to voice's detection pass
     console.rs          the console TCP port adapter
     remote_session/     host runtime loops and drain, room byte-stream transport
+    store/              the voice session's partition store: turns' acquires, checkpoints and commits
     workflows/          DTMF publish/collect; warm transfer dialing, room watching, its LiveKit and Twilio requests (TransferApi over lk-agents-net)
   room_io/        RoomIo owner, participant input readers, audio and transcription output, pre-connect receiver
   avatar/         data-stream audio output, receiver and runner, each implementing its ABI class directly

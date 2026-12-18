@@ -93,7 +93,7 @@ pub fn run_commit(w: RunWrites<'_>) -> Result<Commit, StorageError> {
         events.push(EventWrite::new(w.now_ms, JournalEvent::Usage(w.usage.clone())));
     }
     Ok(Commit {
-        session_items: Vec::new(),
+        values: Vec::new(),
         run_id: w.run_id.to_owned(),
         delete_items,
         items,
@@ -274,7 +274,6 @@ pub struct CommitOptions {
 
 /// Everything a run reads and writes, committed together.
 pub struct Run {
-    pub(super) session_items: crate::session_snapshot::SessionItems,
     pub(super) partition_key: Partition,
     /// The lease the run holds; `None` under the `concurrent` policy, which takes none.
     pub(super) lease: Option<Lease>,
@@ -292,10 +291,14 @@ pub struct Run {
     /// The state snapshot as loaded, `None` for a fresh partition; the caller can replace it
     /// explicitly, and the commit writes it when it differs from what was loaded.
     pub(super) state: Option<Value>,
+    /// Immutable values the next checkpoint or commit writes before the state refers to them.
+    pub(super) values: Vec<(String, Value)>,
     pub(super) context_scopes: Vec<ContextScope>,
     pub(super) scope_writes: Vec<ContextScopeWrite>,
     /// Application statements managed transactions staged, applied first in the commit.
     pub(super) app_writes: Vec<AppStatement>,
+    /// The state as stored, loaded or last checkpointed: a write of the same bytes leaves the
+    /// row as it is.
     pub(super) loaded_state: Option<Value>,
     pub(super) events: EventLog,
     pub(super) tasks: Tasks,
@@ -331,6 +334,13 @@ impl Run {
     }
     pub fn set_state(&mut self, state: Value) {
         self.state = Some(state);
+    }
+    /// Immutable values, by key, written with the next checkpoint or commit.
+    pub fn stage_values(&mut self, values: Vec<(String, Value)>) {
+        self.values.extend(values);
+    }
+    pub fn partition(&self) -> &Partition {
+        &self.partition_key
     }
     pub fn context_scopes(&self) -> &[ContextScope] {
         &self.context_scopes
@@ -387,14 +397,7 @@ impl Run {
         commit.context_scopes = self.context_scopes.clone();
         commit.scope_writes = self.scope_writes.clone();
         commit.app_writes = self.app_writes.clone();
-        if let Some(state) = &commit.state {
-            let (packed, items) =
-                self.session_items.clone().pack(state, &shortuuid("session_item_"))?;
-            commit.state = Some(packed);
-            commit.session_items = items;
-        }
-        commit.loaded_state =
-            commit.loaded_state.as_ref().map(crate::session_snapshot::routing_budget);
+        commit.values = self.values.clone();
         Ok(commit)
     }
 
@@ -406,8 +409,9 @@ impl Run {
         Ok(())
     }
 
-    /// Persist conversation progress without committing application fields or releasing ownership.
-    pub async fn checkpoint_session(
+    /// Writes the history, the state and the staged values without ending the run or committing
+    /// its scopes, statements or tasks' end; renews the lease as it writes.
+    pub async fn checkpoint(
         &mut self,
         state: Value,
         history: Vec<ChatItem>,
@@ -415,9 +419,10 @@ impl Run {
         if self.closed || self.finished {
             return Err(StorageError::Invalid("the run has ended".into()));
         }
-        let lease = self.lease.as_ref().ok_or_else(|| {
-            StorageError::Invalid("session checkpoints require an exclusive turn".into())
-        })?;
+        let lease = self
+            .lease
+            .as_ref()
+            .ok_or_else(|| StorageError::Invalid("checkpoints require an exclusive run".into()))?;
         lease.check()?;
         let rows: Vec<_> = history
             .into_iter()
@@ -448,34 +453,31 @@ impl Run {
             answer_task: None,
         })?;
         commit.context_scopes = self.context_scopes.clone();
+        commit.values = self.values.clone();
         let id = shortuuid("checkpoint_");
-        let mut cache = self.session_items.clone();
-        let (packed, items) = cache.pack(&state, &id)?;
-        commit.state = Some(packed);
-        commit.session_items = items;
-        let conn = &*self.partition_key.thread.conn;
+        let thread = &self.partition_key.thread;
+        let (conn, lease_ms) = (&*thread.conn, thread.timing.millis());
         let partition_key = self.partition_key.name();
         let fence = lease.fence();
         let write = || async {
             lease.check()?;
-            db::session_checkpoint(conn, partition_key, fence, &id, &commit).await
+            db::checkpoint_run(conn, partition_key, fence, lease_ms, &id, &commit).await
         };
         let probe = || async {
             let rows = conn.query(SelectAppliedWrite { id: &id }.bind()).await?;
             Ok((!rows.is_empty()).then_some(()))
         };
-        self.partition_key
-            .thread
-            .resend(crate::telemetry::StorageWrite::Commit)
-            .probed(write, probe)
-            .await?;
+        // The checkpoint renews the lease as it writes, from before its first attempt.
+        let started = thread.clock().now();
+        thread.resend(crate::telemetry::StorageWrite::Commit).probed(write, probe).await?;
+        lease.renewed_by_write(started)?;
+        self.values.clear();
         self.loaded = rows
             .iter()
             .filter(|row| row.stored())
             .map(|row| (row.id.clone(), row.payload.clone()))
             .collect();
         self.history = rows;
-        self.session_items = cache;
         self.loaded_state = Some(state.clone());
         self.state = Some(state);
         // These framework writes are durable. A later checkpoint or the final commit must
@@ -511,6 +513,11 @@ impl Run {
             self.partition_key.thread.ensure_schema().await?;
         }
         let lease = opts.lease;
+        if lease == LeaseAfterCommit::Release
+            && let Some(held) = &self.lease
+        {
+            held.releasing();
+        }
         let out = match self.writes(opts) {
             Ok(commit) => match self.send_resolving(&commit, lease).await {
                 Err(StorageError::Invalid(why)) if !commit.app_writes.is_empty() => {

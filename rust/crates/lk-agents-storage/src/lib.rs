@@ -12,9 +12,6 @@ pub mod context;
 mod cursor;
 pub mod deadline;
 pub mod http;
-pub mod session_binding;
-mod session_snapshot;
-pub mod session_state;
 pub mod sql;
 pub mod storage;
 mod telemetry;
@@ -22,7 +19,6 @@ mod telemetry;
 #[allow(clippy::unwrap_used, reason = "test fixtures: a failure fails the test")]
 pub mod testing;
 pub mod thread;
-pub mod voice;
 
 pub use backends::{Storage, ThreadDbConnection};
 pub use lk_agents_abi::storage::thread::{

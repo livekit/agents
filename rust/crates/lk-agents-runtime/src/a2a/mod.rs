@@ -4,6 +4,7 @@ pub mod door;
 pub mod handler;
 mod live;
 
+use crate::persistence::snapshot::SessionRun as Run;
 use crate::telemetry;
 use handler::{Handler, Read};
 use lk_agents_abi::a2a::metadata::REASON_KEY;
@@ -23,7 +24,7 @@ use lk_agents_net::task::{Leave, TaskSet};
 use lk_agents_storage::thread::db::{Receive, ReceiveInput};
 use lk_agents_storage::thread::run::ItemRow;
 use lk_agents_storage::{
-    CommitOptions, Lease, LeaseAfterCommit, Partition, PartitionAccess, Run, RunOptions, Thread,
+    CommitOptions, Lease, LeaseAfterCommit, Partition, PartitionAccess, RunOptions, Thread,
     WhenHeld, shortuuid,
 };
 use lk_agents_storage::{Holder, StorageError, Unapplied};
@@ -102,10 +103,11 @@ impl Call {
             Access::Kept => PartitionAccess::Exclusive(WhenHeld::Reject),
         };
         let options = RunOptions { access: partition_access, ..options };
-        let run = match (access, self.lease.take()) {
+        let run = Run::new(match (access, self.lease.take()) {
             (Access::Kept, Some(lease)) => self.partition_key.resume(options, lease).await?,
             _ => self.partition_key.open(options, &self.holder).await?,
-        };
+        })
+        .await?;
         let history_end = run.history().iter().map(ItemRow::created_at).fold(0.0, f64::max);
         let opened =
             Completion::Opened { closed: run.closed(), picked_up: run.picked_up(), history_end };
@@ -630,7 +632,7 @@ impl Turn {
         call: &mut Call,
         should_yield: Option<bool>,
     ) -> Result<HandlerEvent, StorageError> {
-        let lease = call.run.as_ref().and_then(Run::lease).cloned();
+        let lease = call.run.as_ref().and_then(|run| run.lease()).cloned();
         let handler = call
             .handler_id
             .as_ref()
@@ -681,7 +683,7 @@ impl Turn {
                                     )
                                 })
                                 .collect::<Vec<_>>();
-                            run.checkpoint_session(write.state, history).await
+                            run.checkpoint(write.state, history).await
                         }
                         None => Err(StorageError::Invalid("no session run is active".into())),
                     };
@@ -792,7 +794,6 @@ mod lease_tests {
     use lk_agents_abi::a2a::turn::HandlerPort;
     use lk_agents_abi::errors::ProviderError;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     /// Counts the handler calls the host was entered for.
     #[derive(Clone)]
@@ -852,7 +853,8 @@ mod lease_tests {
         let holder = Holder::new("worker");
         let run = partition_key.open(RunOptions::new("run", "task"), &holder).await.unwrap();
         run.lease().unwrap().stop();
-        tokio::time::advance(Duration::from_secs(10)).await;
+        let ttl = lk_agents_storage::thread::LeaseTiming::default().ttl;
+        tokio::time::advance(ttl).await;
         let probe = Probe(Arc::default());
         let host: Arc<dyn TurnHost> = Arc::new(probe.clone());
         let spawner = ProcessEnv::current_runtime().spawner;
@@ -863,7 +865,7 @@ mod lease_tests {
         let mut call = Call {
             partition_key,
             holder,
-            run: Some(run),
+            run: Some(Run::new(run).await.unwrap()),
             lease: None,
             handlers: [("test".into(), handler)].into(),
             handler_id: Some("test".into()),

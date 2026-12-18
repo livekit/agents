@@ -7,8 +7,8 @@ WhatsApp, and email into endpoint requests and delivers their replies.
 
 | Channel                      | How it reaches the thread                                          | Which thread                                                      | The reply                               |
 | ---------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------ | --------------------------------------- |
-| web chat, API, partner agent | an A2A client calls the endpoint directly                           | `contextId` on every message after the first                       | the task's answer, streamed or returned |
-| another agent, delegating    | the same, with `livekit/kind: delegation`                           | the caller's thread under [explicit authority](protocol/a2a.md#delegation-and-conversation-data), else its own | the task's answer                       |
+| web chat, API, partner agent | an A2A client calls the endpoint directly                           | `contextId` on every message after the first                       | a Message reply or the tracked task's answer |
+| another agent, delegating    | the same, with `livekit/kind: delegation`                           | the caller's thread under [explicit authority](protocol/a2a.md#delegation-and-conversation-data), else its own | a Message or task result                |
 | phone call                   | a SIP rule dispatches a job; the call runs on a `VoiceSession`       | the job's `thread_id`: the caller's `phone:+E164` thread           | speech                                  |
 
 Every A2A message may carry `livekit/channel` with the channel's name, and
@@ -20,6 +20,15 @@ channel selection, delegation precedence, batching and debounce defaults.
 
 Messages address a thread by ID; see [threads](threads.md). A routing key
 selects that ID before the message reaches the endpoint.
+
+## Messages and tasks across channels (proposed)
+
+The [hybrid A2A design](proposals/a2a-tasks.md#messages-and-a2a-exposure) lets channel
+adapters deliver ordinary Message responses without fabricating task records. A task's
+question/result keeps its destination and correlation across supported channel changes.
+Routing to the same thread does not itself answer a pending question, start work, or create
+a task. Task input may continue much later only if execution ownership, retention and
+channel authorization support it. This behavior awaits implementation approval.
 
 ## Channel routing
 

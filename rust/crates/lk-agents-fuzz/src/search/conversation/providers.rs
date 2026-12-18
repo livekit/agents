@@ -1,9 +1,9 @@
 use super::*;
 
-use crate::calibration::llm::{LLM_CHARS_PER_CHUNK, LLM_CHUNK_GAP, LLM_FIRST_CHUNK};
+use crate::input::calibration::llm::{LLM_CHARS_PER_CHUNK, LLM_CHUNK_GAP, LLM_FIRST_CHUNK};
 
-pub use crate::calibration::stt::{STT_MODELS, SttModel};
 use crate::fakes::SttSpeech;
+pub use crate::input::calibration::stt::{STT_MODELS, SttModel};
 
 /// The model's side: every chat request is answered on the model's own clock, as a real one
 /// answers -- the first chunk after a while, then token-sized pieces a few milliseconds apart,
@@ -55,6 +55,10 @@ impl Talk {
             Some(Detail::Chat { input_candidates, .. }) => *input_candidates,
             _ => None,
         };
+        let tools = match self.run.record.resource(Kind::Chat, chat).map(|r| r.detail()) {
+            Some(Detail::Chat { tools, .. }) => tools.clone(),
+            _ => Vec::new(),
+        };
         let tool_call = if let Some(candidates) = input_candidates {
             // Untrusted provider choices: no-match, one/several matches, unclear, or an
             // out-of-range reference. The actual parser and owner decide their admission.
@@ -71,12 +75,9 @@ impl Talk {
                 ToolArgs(verdict.into()),
             ))
         } else if offered(&self.run, RECORD_KEYTERMS_TOOL) {
-            // Terms to track, to apply and to drop, drawn from the call's names, or an answer
-            // that changes nothing.
-            let mut terms = || -> Vec<&str> {
-                let n = self.rng.usize(0..3);
-                (0..n).map(|_| NAMES[self.rng.usize(0..NAMES.len())]).collect()
-            };
+            // Terms from the application's vocabulary, or an answer that changes nothing.
+            let mut terms =
+                || -> Vec<&str> { KEYTERM_SETS[self.rng.usize(0..KEYTERM_SETS.len())].to_vec() };
             let (pending, confirm, remove) = (terms(), terms(), terms());
             let args = if self.rng.u8(0..100) < 15 {
                 "{}".to_owned()
@@ -85,15 +86,19 @@ impl Talk {
                     .to_string()
             };
             Some((RECORD_KEYTERMS_TOOL.to_owned(), ToolArgs(args)))
-        } else if !self.run.setup.tools.is_empty() && self.rng.u8(0..100) < self.host.tool_calls {
-            let tools = &self.run.setup.tools;
+        } else if !tools.is_empty() && self.rng.u8(0..100) < self.host.tool_calls {
             let name = tools[self.rng.usize(0..tools.len())].clone();
             if name == crate::fakes::remote_tool::REMOTE_TOOL {
                 // A request stated in full, or arguments the delegation refuses.
                 let args = REMOTE_REQUESTS[self.rng.usize(0..REMOTE_REQUESTS.len())];
                 Some((name, ToolArgs(args.into())))
             } else {
-                Some((name, self.draw::<ToolArgs>()))
+                let valid = crate::input::tools::arguments(&name, &mut self.rng);
+                let args = match valid {
+                    Some(args) if self.rng.u8(0..100) < 90 => args,
+                    _ => self.draw::<ToolArgs>(),
+                };
+                Some((name, args))
             }
         } else {
             None
@@ -143,18 +148,26 @@ impl Talk {
         let end = self.now_ms() + ms;
         loop {
             self.plan_chats();
+            self.plan_tools();
             let now = self.now_ms();
-            let next = self.streams.values().filter_map(|due| due.front().map(|(at, _)| *at)).min();
+            let next = self
+                .streams
+                .values()
+                .chain(self.tool_events.values())
+                .filter_map(|due| due.front().map(|(at, _)| *at))
+                .min();
             let Some(at) = next.filter(|at| *at <= end) else {
                 if end > now {
-                    self.send(Input::Advance { ms: Millis(end - now) }).await?;
+                    self.apply(Input::Advance { ms: Millis(end - now) }).await?;
+                    continue;
                 }
                 return Ok(());
             };
             if at > now {
-                self.send(Input::Advance { ms: Millis(at - now) }).await?;
+                self.apply(Input::Advance { ms: Millis(at - now) }).await?;
             }
             self.deliver_due().await?;
+            self.deliver_tool_due().await?;
         }
     }
 
@@ -173,7 +186,7 @@ impl Talk {
         self.streams.retain(|_, queue| !queue.is_empty());
         for input in due {
             self.delivered += 1;
-            self.send(input).await?;
+            self.apply(input).await?;
         }
         Ok(())
     }

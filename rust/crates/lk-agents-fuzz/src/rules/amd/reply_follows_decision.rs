@@ -169,6 +169,7 @@ fn decided_before_the_host_heard() -> Recording {
             agent: "agent".into(),
             source: lk_agents_voice::agent::Source::UserTurn { turn: TurnId(1) },
             visibility: lk_agents_voice::agent::Visibility::Both,
+            presents: Vec::new(),
         })
         .request(10, 1, words, &[], &[])
         .pushed(10)

@@ -246,6 +246,7 @@ fn reply(interrupted: bool, llm: Option<MetricsMetadata>) -> Step {
         agent: "agent".into(),
         source: Source::Reply { speech: SpeechId(3), step: 1 },
         visibility: lk_agents_voice::agent::Visibility::Both,
+        presents: Vec::new(),
     })
 }
 
@@ -283,6 +284,7 @@ fn a_restored_turn_corrected() -> Recording {
             agent: "agent".into(),
             source: Source::UserTurn { turn: lk_agents_voice::audio_recognition::TurnId(1) },
             visibility: lk_agents_voice::agent::Visibility::Both,
+            presents: Vec::new(),
         })
     };
     Authored::new()

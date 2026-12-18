@@ -120,20 +120,16 @@ fn a_failed_storage_answer_ends_the_speech_at_once() {
             assert_eq!(saves(&driver.take_outbox()), 1, "the reported turn commits");
             StorageRequest::Commit
         }),
-        ("the checkpoint its next step waits on", |driver, speech| {
-            let next_step = AgentRunEffect::PlanRequest {
-                request: RequestId(1),
-                message_id: "reply".into(),
-                pending: Vec::new(),
-                tools: Vec::new(),
-                tools_forbidden: false,
-            };
-            driver.checkpoint_reply_effect(speech, next_step);
+        ("a checkpoint of the words heard", |driver, speech| {
+            let heard = ChatMessage::text("reply", Role::Assistant, "heard", std::time::UNIX_EPOCH);
+            driver.storage_progress(speech, heard);
+            driver.heard_speech_window_passes(speech);
             StorageRequest::Checkpoint(checkpoint_of(&driver.take_outbox()))
         }),
         ("the checkpoint its commit waits on", |driver, speech| {
             let heard = ChatMessage::text("reply", Role::Assistant, "heard", std::time::UNIX_EPOCH);
             driver.storage_progress(speech, heard);
+            driver.heard_speech_window_passes(speech);
             let checkpoint = checkpoint_of(&driver.take_outbox());
             driver.storage_settle(Ts::ZERO, speech, outcome(), false);
             assert_eq!(saves(&driver.take_outbox()), 0, "the commit waits on the checkpoint");
@@ -170,7 +166,29 @@ fn a_turn_saves_nothing_before_its_partition_is_taken() {
         "nothing is checkpointed before the partition is taken"
     );
     driver.storage_answered(Ts::ZERO, other, StorageRequest::Acquire, Ok(()));
+    driver.heard_speech_window_passes(other);
     checkpoint_of(&driver.take_outbox());
+}
+
+/// A turn's first model call reads no tool result, so it goes on once the partition is taken,
+/// without a checkpoint: the accepted user turn is saved with the turn's next write.
+#[test]
+fn a_turns_first_model_call_is_not_checkpointed() {
+    let speech = SpeechId(17);
+    let mut driver = speaking(speech);
+    let first_call = AgentRunEffect::PlanRequest {
+        request: RequestId(1),
+        message_id: "reply".into(),
+        pending: Vec::new(),
+        tools: Vec::new(),
+        tools_forbidden: false,
+    };
+    driver.checkpoint_reply_effect(speech, first_call);
+    let effects = driver.take_outbox();
+    assert!(
+        !effects.iter().any(|e| matches!(e, VoiceEffect::StorageCheckpoint { .. })),
+        "the first model call wrote nothing: {effects:?}"
+    );
 }
 
 #[test]

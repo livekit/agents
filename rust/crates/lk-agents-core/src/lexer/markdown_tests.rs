@@ -222,6 +222,73 @@ fn emoji_sequences_are_one_token_however_they_arrive() {
 }
 
 #[test]
+fn emoji_outside_the_original_blocks_never_reach_synthesis() {
+    let emoji = [
+        "⌚",
+        "⌛",
+        "⏳",
+        "⏰",
+        "⏱️",
+        "⌨️",
+        "⏩",
+        "⏸️",
+        "⏏️",
+        "▶️",
+        "◀️",
+        "◽",
+        "▪️",
+        "↔️",
+        "↩️",
+        "⤴️",
+        "‼️",
+        "⁉️",
+        "ℹ️",
+        "Ⓜ️",
+        "〰️",
+        "〽️",
+        "㊗️",
+        "㊙️",
+        "🙂\u{200D}↔️",
+        "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+        "🏴\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
+        "🏴\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}",
+    ];
+    for emoji in emoji {
+        // Include leading, inter-word and trailing emoji, including an emoji-only reply.
+        for text in [format!("{emoji} Reminder {emoji} at 3 PM. {emoji}"), emoji.to_owned()] {
+            let chars: Vec<String> = text.chars().map(String::from).collect();
+            for size in 1..=chars.len() {
+                let deltas: Vec<String> = chars.chunks(size).map(|chunk| chunk.concat()).collect();
+                let deltas: Vec<&str> = deltas.iter().map(String::as_str).collect();
+                for spoken in [View::Spoken, View::Synthesis] {
+                    let want = if text == emoji { "" } else { "Reminder at 3 PM. " };
+                    assert_eq!(view(spoken, &deltas), want, "{text:?}, chunk size {size}");
+                }
+                for kept in [View::Display, View::Plain] {
+                    assert_eq!(view(kept, &deltas), text, "{text:?}, chunk size {size}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ordinary_text_symbols_remain_in_synthesis() {
+    let text = "Acme© Widget® Brand™: 2 → 3 ← here, 5 × 4. Keycap 1\u{FE0F}\u{20E3}.";
+    let chars: Vec<String> = text.chars().map(String::from).collect();
+    let chars: Vec<&str> = chars.iter().map(String::as_str).collect();
+    for spoken in [View::Spoken, View::Synthesis] {
+        for deltas in [&[text][..], &chars] {
+            assert_eq!(
+                view(spoken, deltas),
+                "Acme© Widget® Brand™: 2 → 3 ← here, 5 × 4. Keycap 1."
+            );
+        }
+        assert_eq!(view(spoken, &["Acme©\u{FE0F} Brand™\u{FE0F}"]), "Acme© Brand™");
+    }
+}
+
+#[test]
 fn code_is_literal_even_when_it_quotes_markup() {
     let rules = Rules::speech(Vocabulary::LiveKit);
     let tokens = Lexer::all(rules, "use `<expr type=\"sound\"/>` like this");

@@ -20,8 +20,9 @@ from livekit.agents import (
     VoiceTaskFailed,
     _core,
 )
-from livekit.agents.llm import ChatContext, ChatMessage
+from livekit.agents.llm import ChatContext, ChatMessage, FunctionToolCall
 from livekit.agents.metrics import VADMetrics
+from livekit.agents.voice import SpeechHandle
 from tests.fakes import (
     FakeAudioInput,
     FakeAudioOutput,
@@ -276,6 +277,78 @@ async def test_a_task_failure_handled_by_its_tool_does_not_fail_the_run() -> Non
             ("assistant", "Anything else?"),
         ]
         assert session.current_agent is front
+
+
+@pytest.mark.parametrize(
+    "opening",
+    [tool_call("collect", call_id="collect-1"), "", "What is your reference?"],
+    ids=["dropped_tool_call", "empty_reply", "spoken_reply"],
+)
+async def test_a_task_reply_that_ends_leaves_the_agent_listening(
+    opening: str | FunctionToolCall,
+) -> None:
+    """A `VoiceTask` reply that ends, spoken or not, leaves the agent `listening`: the parent
+    tool awaiting the task waits on the person and does not hold the agent in `thinking`."""
+    collector = Agent(
+        instructions="Collect.", name="collector", output_type=str, llm=FakeLLM([opening])
+    )
+    asked: list[SpeechHandle] = []
+
+    @collector.tool
+    async def collect(ctx: RunContext) -> Completed[str]:
+        """Collect the reference."""
+        return Completed("ref-7")
+
+    @collector.on_enter
+    async def entered(session: VoiceSession) -> None:
+        asked.append(session.generate_reply(instructions="ask", tool_choice="none"))
+
+    front = Agent(instructions="Help.", name="front")
+
+    @front.tool
+    async def lookup(ctx: RunContext) -> str:
+        """Find the reference."""
+        return await VoiceTask(agent=collector).run()
+
+    model = FakeLLM([tool_call("lookup", call_id="lookup-1")])
+    async with VoiceSession(
+        llm=model, vad=None, turn_handling={"turn_detection": "manual"}
+    ) as session:
+        await session.start(front)
+        session.generate_reply(user_input="find")
+        await until(lambda: asked, "the task's on_enter asked")
+        await asked[0]
+        await until(lambda: session.agent_state == "listening", "the agent kept thinking")
+        assert session.current_agent is collector
+
+
+async def test_a_reply_that_ends_while_a_tool_runs_leaves_the_agent_thinking() -> None:
+    """A reply that ends without words while another speech's tool runs leaves the agent
+    `thinking`: only a tool awaiting a `VoiceTask` waits on the person."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    agent = Agent(instructions="Help.")
+
+    @agent.tool
+    async def lookup(ctx: RunContext) -> str:
+        """Look up a value."""
+        entered.set()
+        await release.wait()
+        return "found"
+
+    model = FakeLLM(
+        [tool_call("lookup", call_id="lookup-1"), tool_call("lookup", call_id="lookup-2"), "Done."]
+    )
+    async with VoiceSession(
+        llm=model, vad=None, turn_handling={"turn_detection": "manual"}
+    ) as session:
+        await session.start(agent)
+        first = session.generate_reply(user_input="find")
+        await until(entered.is_set, "the first tool started")
+        await session.generate_reply(instructions="ask", tool_choice="none")
+        assert session.agent_state == "thinking"
+        release.set()
+        await first
 
 
 async def test_a_tts_node_can_feed_an_async_text_generator_to_synthesis() -> None:

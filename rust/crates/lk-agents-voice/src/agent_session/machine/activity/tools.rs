@@ -556,16 +556,14 @@ impl VoiceDriver {
                     self.apply_user_state_updates(updates);
                 };
                 // A silent return (`None` or `StopResponse`) voices nothing.
-                match report.outcome {
-                    ToolOutcome::Cancelled => {
-                        self.publish_event(tool_ended(id, call_id, None, ToolEndStatus::Cancelled));
-                        return self.try_deliver_tool_reply();
-                    }
-                    ToolOutcome::Nothing | ToolOutcome::StopResponse => {
-                        self.publish_event(tool_ended(id, call_id, None, ToolEndStatus::Done));
-                        return self.try_deliver_tool_reply();
-                    }
-                    _ => {}
+                let silent = match report.outcome {
+                    ToolOutcome::Cancelled => Some(ToolEndStatus::Cancelled),
+                    ToolOutcome::Nothing | ToolOutcome::StopResponse => Some(ToolEndStatus::Done),
+                    _ => None,
+                };
+                if let Some(status) = silent {
+                    self.publish_event(tool_ended(id, call_id, None, status));
+                    return self.try_deliver_tool_reply();
                 }
                 let pair = pair_for(&running, &id, report, wall, || self.session.ids.mint("item"));
                 let status = match pair.end {
@@ -580,6 +578,10 @@ impl VoiceDriver {
                     Some(pair.output.output.clone()),
                     status,
                 ));
+                // Past the close's hard edge the result is told, never recorded or spoken.
+                if closing {
+                    return;
+                }
                 self.commit_pair(&running, id, pair);
             }
         }

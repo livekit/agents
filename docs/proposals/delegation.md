@@ -11,6 +11,16 @@ until implementation lands. The implementation checklist is the ordered completi
 Each milestone names its remaining changes, implementation owners and observable exit;
 the acceptance matrix below supplies the detailed cases.
 
+## Alignment with declared tasks
+
+[Tasks and conversational A2A](a2a-tasks.md) is the companion proposal for `@task` /
+`.as_tool()`, the replacement of AsyncToolset, and taskless conversations. A task records
+unfinished work rather than a transport turn. Preserve this document's frontend behavior,
+input routing, exact delivery and cancellation while removing mandatory per-message tasks.
+Local task work and remote work share a lifecycle without requiring local HTTP delegation.
+Durable execution needs an independent owner; voice handoff and Python awaits are not
+restart checkpoints. Implementation remains gated on docs approval.
+
 ## Product direction
 
 The intended experience is one capable conversational partner. Its frontend is optimized for
@@ -720,7 +730,8 @@ payment, or assume an uncertain spoken receipt was heard.
   requires an authorized stored thread/partition.
 - Checkpoint accepted input before delegation reads the same partition. Refuse self/ancestor
   delegation that would wait on an owned partition. Preserve explicit application saves.
-- Same-partition text reaches a call through its fenced owner and retains its transport task.
+- Same-partition text reaches a call through its fenced owner and retains request correlation
+  and an optional tracked task destination.
   RoomIO bindings and legacy primary selection do not select that owner. VoiceTasks own their
   input independently; agent replacement cannot grant access to an unrelated expert.
 - Task IDs do not guarantee exactly-once business effects or speech across crashes. Use stable
@@ -905,7 +916,7 @@ a public Python export or an additional SDK constructor.
 | LocalInputs and LocalInputDelivery, private voice records | Transient eligibility and an owned checkpoint receipt for local input. | Retain the exact live body or agent/task context selected before the write. Changing the speaking floor cannot redirect or discard an accepted response; body death closes only that body's occurrences. Nothing restores a Python await or saves another agent tree. |
 | DelegationInput, internal host record | Replaces the live continuation's bare response string. | Business arguments plus their structured-input flag and optional exact input reservation. A clarification can reach the same live task without consuming its question; local live delegates receive text. Generated from ABI; applications do not construct it. |
 | ConversationHistory and ConversationStateFailed | Internal voice effect/input; no Python types. | Publish core-accepted history through the native binding before host callbacks; preserve pending recognition and refreshed remote state. The core closes voice on a refused state publication. |
-| InputPresented and ToolReport.input_request | Reuse the shared InputRequestRef in a private voice effect and the existing host report. | A checkpointed A2A occurrence follows rephrasing into actual output delivery. The existing voice inbox holds transient speech correlation; a failed/unspoken presentation can be retried without creating another input occurrence. No new question or presentation class. |
+| InputPresented and ToolReport.input_request | Reuse the shared InputRequestRef on the spoken item's host event, recorded once the host holds the item, and the existing host report. | A checkpointed A2A occurrence follows rephrasing into actual output delivery. The existing voice inbox holds transient speech correlation; a failed/unspoken presentation can be retried without creating another input occurrence. No new question or presentation class. |
 | RouteInput, InputRouted and InputReserved | Private voice effect/inputs extending the current driver. | The first frontend plan waits for classification and checkpoint admission. Saved reservations reach the conversation independently of the assistant waiter, including after interruption. No host export or new saved record. |
 | RemoteTaskDriver and its Driver/Command/Message/Completion, internal ABI/runtime | One bounded native message inbox for a live remote task. | New business input, immutable prepared-request recovery and task reconciliation share the original observer. A new tool call awaits admission, while the originating call receives the final result. Producer-owned receipts settle on task death or owner loss; no suspended Python response future. |
 | Drivers and Registry, private runtime records | Weak operation handles and transient task occupancy in the existing command port. | Saved operations establish task association. A late reply that merges requests cannot replace an existing observer; it wakes that observer to reconcile accepted work. No second durable task index or saved authority. |

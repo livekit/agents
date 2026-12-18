@@ -6,7 +6,7 @@ use lk_agents_voice::agent_session::effects::Timer;
 use lk_agents_voice::trace::{CoreStep, Step};
 
 use crate::{
-    input::{DELAYS_MS, Input, Millis, RoomIn, Sampler},
+    input::{Input, Millis, RoomIn, Sampler},
     record::Recording,
 };
 
@@ -27,16 +27,16 @@ pub const TICK: u8 = 50;
 /// Time passing between two steps: aimed at an armed deadline when there is one, a stock delay
 /// otherwise.
 pub fn tick(record: &Recording, rng: &mut Rng) -> Input {
-    let mut sampler = Sampler::new(record.live(), rng);
+    let mut sampler = Sampler::new(record, rng);
     let ms = aim_at_armed_timer(record, &mut sampler)
-        .unwrap_or_else(|| Millis(*sampler.pick(DELAYS_MS)));
+        .unwrap_or(Millis(crate::input::sampling::AUDIO_FRAME_MS));
     Input::Advance { ms }
 }
 
 /// Sample the next input to send, or `None` when the run can send nothing at all.
 pub fn sample_next(record: &Recording, rng: &mut Rng) -> Option<Input> {
     let live = record.live();
-    let mut sampler = Sampler::new(live, rng);
+    let mut sampler = Sampler::new(record, rng);
     // How the call ends is its own dial; a uniform move never ends it.
     let sendable: Vec<Input> = Input::available(&mut sampler)
         .into_iter()

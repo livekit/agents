@@ -281,8 +281,8 @@ fn a_realtime_reply_plays_while_its_partition_reloads() {
 #[test]
 fn an_interruption_after_the_turn_is_reported_waits_for_its_receipt() {
     let recording = simulate(async {
-        // The database goes down between the reply's checkpoint and its commit, past the watchdog.
-        let storage = StorageSetup { outage: Some((2_001, 9_000)), ..StorageSetup::default() };
+        // The database goes down after the reply's acquire, past its commit and the watchdog.
+        let storage = StorageSetup { outage: Some((1_000, 10_000)), ..StorageSetup::default() };
         let setup = Setup { tts: false, storage: Some(storage), ..Setup::default() };
         let mut run = Run::start(&setup, 0, Default::default()).await;
         for input in [

@@ -10472,6 +10472,13 @@ pub mod llm_provider_options {
                 "msgpack_body",
                 |v| v.extract::<bool>(),
             )?,
+            provider: crate::py_values::attr_with(obj, "ProviderEndpoint", "provider", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (v.extract::<::std::string::String>()).map(Some)
+                }
+            })?,
         })
     }
 }
@@ -24088,47 +24095,6 @@ pub mod telemetry {
         Ok(value)
     }
 
-    // Declared in rust/crates/lk-agents-abi/src/telemetry/host.rs.
-    static TELEMETRY_DIAGNOSTICS: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
-        ::pyo3::sync::PyOnceLock::new();
-
-    pub fn telemetry_diagnostics_to_py<'py>(
-        py: Python<'py>,
-        value: ::lk_agents_abi::telemetry::host::TelemetryDiagnostics,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let ::lk_agents_abi::telemetry::host::TelemetryDiagnostics {
-            dropped,
-            failed,
-            conflicts,
-            incomplete_cleanup,
-            swept_spans,
-            abandoned_sessions,
-        } = value;
-        let kwargs = ::pyo3::types::PyDict::new(py);
-        kwargs.set_item("dropped", ::pyo3::IntoPyObjectExt::into_bound_py_any(dropped, py)?)?;
-        kwargs.set_item("failed", ::pyo3::IntoPyObjectExt::into_bound_py_any(failed, py)?)?;
-        kwargs.set_item("conflicts", ::pyo3::IntoPyObjectExt::into_bound_py_any(conflicts, py)?)?;
-        kwargs.set_item(
-            "incomplete_cleanup",
-            ::pyo3::IntoPyObjectExt::into_bound_py_any(incomplete_cleanup, py)?,
-        )?;
-        kwargs.set_item(
-            "swept_spans",
-            ::pyo3::IntoPyObjectExt::into_bound_py_any(swept_spans, py)?,
-        )?;
-        kwargs.set_item(
-            "abandoned_sessions",
-            ::pyo3::IntoPyObjectExt::into_bound_py_any(abandoned_sessions, py)?,
-        )?;
-        crate::py_calls::call(
-            TELEMETRY_DIAGNOSTICS
-                .import(py, "livekit.agents._generated.telemetry", "TelemetryDiagnostics")?
-                .as_any(),
-            (),
-            Some(&kwargs),
-        )
-    }
-
     // Declared in rust/crates/lk-agents-abi/src/telemetry/record.rs.
     pub fn span_context_from_py(
         obj: &pyo3::Bound<'_, pyo3::PyAny>,
@@ -30176,7 +30142,18 @@ pub mod voice_session {
                 if v.is_none() {
                     Ok(None)
                 } else {
-                    (crate::py_objects::native::<dyn ::lk_agents_abi::storage::voice::VoiceStorage>(v.as_any()).and_then(|native| native.ok_or_else(|| ::pyo3::exceptions::PyTypeError::new_err(concat!("VoiceSessionArgs.storage", ": expected a native voice storage manager"))))).map(Some)
+                    (crate::py_objects::native::<dyn ::lk_agents_abi::voice::store::VoiceStorage>(
+                        v.as_any(),
+                    )
+                    .and_then(|native| {
+                        native.ok_or_else(|| {
+                            ::pyo3::exceptions::PyTypeError::new_err(concat!(
+                                "VoiceSessionArgs.storage",
+                                ": expected a native voice storage manager"
+                            ))
+                        })
+                    }))
+                    .map(Some)
                 }
             })?,
             session_sink: crate::py_values::attr_with(

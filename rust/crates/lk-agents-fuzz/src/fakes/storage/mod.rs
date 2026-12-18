@@ -7,15 +7,15 @@ use parking_lot::Mutex;
 
 use super::Registry;
 use crate::drive::StorageSetup;
-use crate::record::{StorageOperation, StorageStep};
+use crate::record::{DurableWrite, StorageOperation, StorageStep};
 use lk_agents_abi::SpawnerExt as _;
 use lk_agents_abi::llm::chat_context::protocol::{decode_chat_item, encode_chat_item};
-use lk_agents_abi::storage::voice::{
+use lk_agents_abi::storage::{StorageError, Unacknowledged, Unapplied};
+use lk_agents_abi::telemetry::Cx;
+use lk_agents_abi::voice::store::{
     StorageWork, VoiceHistory, VoiceStorage, VoiceStorageCommand, VoiceStorageEvent,
     VoiceStore as _,
 };
-use lk_agents_abi::storage::{StorageError, Unacknowledged, Unapplied};
-use lk_agents_abi::telemetry::Cx;
 use lk_agents_abi::{ChatItem, ChatMessage, Clock, Role, StreamInput, Ts};
 use lk_agents_runtime::net::owned::Background;
 use lk_agents_runtime::net::signal;
@@ -24,11 +24,11 @@ use lk_agents_runtime::storage::sql::{BatchResult, Row, SqlValue, Statement, Sta
 use lk_agents_runtime::storage::testing::{Dying, TempDir, Wrapped, lessee};
 use lk_agents_runtime::storage::thread::LeaseTiming;
 use lk_agents_runtime::storage::thread::lease::Holder;
-use lk_agents_runtime::storage::voice::VoiceStore;
 use lk_agents_runtime::storage::{
     CommitOptions, ItemRow, PartitionAccess, RunOptions, Storage as _, Thread, ThreadDbConnection,
     WhenHeld,
 };
+use lk_agents_runtime::voice::store::VoiceStore;
 
 // The voice partition runs on storage's own code (`VoiceStore`, `Partition`, `Lease`, renewal, fenced
 // commit) over the production SQLite backend in a directory of the run's own: its workers are
@@ -65,17 +65,17 @@ pub struct FakeStore {
     voice: Arc<VoiceStore>,
     pub port: Arc<dyn VoiceStorage>,
     database: Arc<FakeDatabase>,
-    _session_sink: lk_agents_runtime::storage::context::store::SessionSinkGuard,
+    _session_sink: lk_agents_runtime::persistence::context::store::SessionSinkGuard,
 }
 
 impl FakeStore {
     /// The production bound view, over the same activation the voice store checkpoints.
     pub fn session_sink(&self) -> Arc<dyn lk_agents_abi::text_session::SessionStateSink> {
         use lk_agents_abi::storage::session::{PersistedSessionState as _, SessionBinding as _};
-        let view = lk_agents_runtime::storage::session_state::SessionState::new(None)
+        let view = lk_agents_runtime::persistence::session_state::SessionState::new(None)
             .expect("an empty conversation view is valid");
         Arc::new(
-            lk_agents_runtime::storage::session_binding::SessionBinding::new(
+            lk_agents_runtime::persistence::session_binding::SessionBinding::new(
                 self.voice.activation(),
                 view,
             )
@@ -312,7 +312,9 @@ impl FakeDatabase {
         // Mixed: neighbouring seeds' streams stay correlated at one position for a while.
         let mut rng =
             fastrand::Rng::with_seed((seed ^ 0x6c61_6e65).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let text_turn_every = rng.u32(2..=6);
+        // Drawn either way, so `alone` leaves the rest of the stream as it was.
+        let drawn = rng.u32(2..=6);
+        let text_turn_every = if setup.alone { u32::MAX } else { drawn };
         let state = State {
             read_gate: None,
             authored_history: 0,
@@ -452,6 +454,27 @@ impl FakeDatabase {
         lessee(&self.observer, PARTITION_KEY).await
     }
 
+    /// The partition as an applied write left it, recorded with what the write did.
+    async fn trace_write(&self, took: bool, committed: bool) {
+        let lessee = self.lessee().await;
+        let write = match (took, committed, lessee.is_some()) {
+            (true, _, _) => DurableWrite::Acquire,
+            (false, true, true) => DurableWrite::Checkpoint,
+            (false, true, false) => DurableWrite::Commit,
+            (false, false, true) => DurableWrite::Renewal,
+            (false, false, false) => DurableWrite::Release,
+        };
+        let items =
+            lk_agents_runtime::storage::testing::conversation(&self.observer, PARTITION_KEY)
+                .await
+                .expect("the partition reads back");
+        let journal = lk_agents_runtime::storage::testing::journal(&self.observer, PARTITION_KEY)
+            .await
+            .expect("the journal reads back");
+        let lease_until_ms = lessee.map(|(_, until)| until);
+        self.registry.record_storage(StorageStep::Wrote { write, items, journal, lease_until_ms });
+    }
+
     /// Another worker's handle on the same database, beside the call's.
     async fn thread(&self) -> Option<Thread> {
         self.storage.open(&self.thread_id).await.ok()
@@ -580,7 +603,7 @@ impl ThreadDbConnection for FakeConnection {
 impl FakeConnection {
     async fn query_once(&self, statement: Statement) -> Result<Vec<Row>, StorageError> {
         let db = &self.db;
-        let session_read = statement.kind() == Some(StatementKind::SessionItemsRead);
+        let session_read = statement.kind() == Some(StatementKind::ValuesRead);
         let plan = db.plan(false, false, None);
         let layer = db.layer(false, false);
         if !db.wait(plan.before).await {
@@ -671,6 +694,9 @@ impl FakeConnection {
             self.inner.batch(statements).await
         };
         db.count_resend(plan.worker_dies, sent, &result);
+        if db.setup.trace_writes && result.is_ok() {
+            db.trace_write(!takes.is_empty(), commits).await;
+        }
         if layer.crash && result.is_ok() {
             return Err(db.crash());
         }
@@ -714,32 +740,13 @@ struct RecordedStore {
 
 impl RecordedStore {
     async fn record_checkpoint(&self, sequence: u64) {
-        let (items, state) = lk_agents_runtime::storage::testing::conversation(
+        let items = lk_agents_runtime::storage::testing::conversation(
             &self.database.observer,
             PARTITION_KEY,
         )
         .await
         .expect("the checkpoint content reads");
-        let pending_user_turns = state
-            .as_ref()
-            .and_then(|state| state.get("pending_user_turns"))
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|item| {
-                let encoded = serde_json::from_value(item.clone())
-                    .expect("pending input encodes a chat item");
-                match decode_chat_item(encoded).expect("pending input decodes") {
-                    ChatItem::Message(message) => message,
-                    _ => panic!("pending input is a message"),
-                }
-            })
-            .collect();
-        self.registry.record_storage(StorageStep::ConversationCheckpoint {
-            sequence,
-            items,
-            pending_user_turns,
-        });
+        self.registry.record_storage(StorageStep::ConversationCheckpoint { sequence, items });
     }
 }
 
@@ -750,7 +757,7 @@ impl VoiceStorage for RecordedStore {
 
     fn conversation(
         &self,
-        progress: lk_agents_abi::storage::voice::VoiceConversationProgress,
+        progress: lk_agents_abi::voice::store::VoiceConversationProgress,
     ) -> StorageWork<'_, VoiceHistory> {
         let sequence = progress.sequence;
         self.registry

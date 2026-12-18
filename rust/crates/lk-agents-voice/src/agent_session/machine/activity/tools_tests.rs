@@ -407,6 +407,7 @@ fn forced_reply_cleanup_removes_exact_blocking_owners_and_preserves_other_lifeti
         })
         .collect();
     assert_eq!(cancelled, [11, 12], "reused model IDs must not select another execution");
+    eprintln!("{effects:#?}");
     let ended: Vec<_> = effects
         .iter()
         .enumerate()
@@ -435,4 +436,64 @@ fn forced_reply_cleanup_removes_exact_blocking_owners_and_preserves_other_lifeti
 
     driver.end_live_tools(Ts::ZERO, speech);
     assert!(driver.take_outbox().is_empty(), "repeated force cleanup must not end an owner twice");
+}
+
+/// A detached body returning after the close's hard edge, while the close waits on a
+/// conversation save: refused as a late command, its call was never told it ended, and the
+/// body's host kept returning into a session that never went quiet.
+#[test]
+fn a_detached_result_past_the_close_edge_is_told_ended() {
+    use crate::agent_session::VoiceCommandOrigin;
+    use crate::agent_session::closing::ClosePhase;
+    use crate::agent_session::effects::VoiceEffect;
+    use crate::agent_session::time::Now;
+    use crate::agent_session::{Close, Command, Sent, SpeechCommand, VoiceEvent};
+    use crate::events::{SessionEvent, ToolEndStatus, ToolLifecycle};
+    use crate::trace::Step;
+
+    let mut driver = crate::agent_session::tests::driver();
+    driver.journalled = true;
+    driver.begin_closing(Ts::ZERO, Close::default());
+    driver.settle_step();
+    driver.take_outbox();
+    // Held at the edge (a conversation save outstanding) with the detached body still running.
+    driver.session.closing.as_mut().expect("closing").phase = ClosePhase::Edge;
+    assert!(driver.session.closing_past_edge());
+    let mut tool = running("run", 1);
+    tool.updates = 1;
+    driver.activity.tools.running.push(tool);
+
+    let done = ToolOutcome::Value {
+        text: "shipped".into(),
+        reply_required: false,
+        verbatim: false,
+        more: None,
+    };
+    let final_update = Command::Speech(SpeechCommand::ToolUpdate {
+        invocation_id: "run".into(),
+        operation: 1,
+        call_id: "reused".into(),
+        update: ToolUpdate::Final { report: done.into() },
+    });
+    let effects = driver.handle(
+        Some(VoiceEvent::Host(Sent { origin: VoiceCommandOrigin::Host, command: final_update })),
+        Now { at: Ts::ZERO, wall: std::time::UNIX_EPOCH },
+    );
+    let ended: Vec<_> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            VoiceEffect::Journal(step) => match step.as_ref() {
+                Step::Emitted(SessionEvent::ToolExecutionUpdated(ToolLifecycle::Ended {
+                    call_id,
+                    status,
+                    message,
+                    ..
+                })) => Some((call_id.clone(), *status, message.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ended, [("reused".to_owned(), ToolEndStatus::Done, Some("shipped".to_owned()))]);
+    assert!(driver.activity.tools.running.is_empty(), "the told call no longer runs");
 }

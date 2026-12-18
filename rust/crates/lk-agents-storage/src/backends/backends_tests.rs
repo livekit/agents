@@ -567,3 +567,52 @@ mod process {
         if module.is_empty() { name.to_owned() } else { format!("{module}::{name}") }
     }
 }
+
+#[test]
+#[ignore = "manual JSON/JSONB CPU and encoded-size measurement"]
+#[allow(clippy::print_stdout, reason = "an explicitly invoked benchmark reports its measurements")]
+fn jsonb_history_payload_benchmark() {
+    let payloads: Vec<_> = (0..2000)
+        .map(|index| {
+            serde_json::to_string(&serde_json::json!({
+                "id": format!("message-{index}"), "type":"message", "role":"assistant",
+                "content":[{"type":"text","text":"word ".repeat(100)}],
+                "created_at":1_700_000_000 + index,"extra":{"source":"test"}
+            }))
+            .unwrap()
+        })
+        .collect();
+    for (label, encode) in [("JSON", "?2"), ("JSONB", "jsonb(?2)")] {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, payload)").unwrap();
+        let started = std::time::Instant::now();
+        let transaction = conn.transaction().unwrap();
+        for (index, payload) in payloads.iter().enumerate() {
+            transaction
+                .execute(
+                    &format!("INSERT INTO items VALUES (?1, {encode})"),
+                    rusqlite::params![index as i64, payload],
+                )
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        let write = started.elapsed();
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            let length: i64 = conn
+                .query_row(
+                    "SELECT SUM(length(json_extract(payload, '$.content[0].text'))) FROM items",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(length, 1_000_000);
+        }
+        let read = started.elapsed();
+        let bytes: i64 =
+            conn.query_row("SELECT SUM(length(payload)) FROM items", [], |row| row.get(0)).unwrap();
+        println!(
+            "{label}: 2000 items, encoded_bytes={bytes}, write={write:?}, 100 history field scans={read:?}"
+        );
+    }
+}

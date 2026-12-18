@@ -14,6 +14,8 @@ use super::settings::tests::settings;
 use crate::RunningJobInfo;
 use host::{JobPool, PoolFactory};
 
+type SnapshotHook = Box<dyn FnOnce() + Send>;
+
 #[derive(Clone)]
 struct Host {
     started: Arc<tokio::sync::Notify>,
@@ -25,6 +27,8 @@ struct Host {
     fail_start: bool,
     /// The host's start panics.
     panic_start: bool,
+    /// Runs once in the pool's next `active_jobs`, after the pool took its snapshot.
+    on_snapshot: Arc<parking_lot::Mutex<Option<SnapshotHook>>>,
 }
 
 impl Host {
@@ -37,6 +41,7 @@ impl Host {
             start_gate: None,
             fail_start: false,
             panic_start: false,
+            on_snapshot: Arc::default(),
         }
     }
 }
@@ -95,12 +100,15 @@ impl JobPool for Pool {
     async fn start(&self) -> Result<(), HostError> {
         Ok(())
     }
-    async fn launch(&self, _: RunningJobInfo) -> Result<(), HostError> {
-        Ok(())
+    async fn launch(&self, info: RunningJobInfo) -> Result<(), HostError> {
+        if info.job.id == "AJ_fails" { Err("the job process did not start".into()) } else { Ok(()) }
     }
     async fn terminate(&self, _: &str) {}
     fn set_target_idle(&self, _: usize) {}
     fn active_jobs(&self) -> Vec<RunningJobInfo> {
+        if let Some(hook) = self.0.on_snapshot.lock().take() {
+            hook();
+        }
         Vec::new()
     }
     async fn join(&self) {
@@ -132,12 +140,110 @@ fn options() -> ServerStart {
         has_rtc: true,
         has_text_doors: true,
         has_load_fnc: false,
+        token: Default::default(),
         endpoints: vec![],
         transport: crate::TransportConfig::WebSocket { heartbeat: crate::HEARTBEAT_INTERVAL },
         serving: Arc::default(),
         context: Default::default(),
         asyncio_debug: false,
     }
+}
+
+fn kept(id: &str) -> RunningJobInfo {
+    RunningJobInfo {
+        accept_arguments: Default::default(),
+        job: livekit_protocol::Job { id: id.into(), ..Default::default() },
+        url: String::new(),
+        token: String::new(),
+        worker_id: String::new(),
+        fake_job: false,
+        received_at: None,
+        accepted_at: None,
+        assigned_at: None,
+        launched_at: 0.0,
+    }
+}
+
+fn ids(jobs: Vec<RunningJobInfo>) -> Vec<String> {
+    jobs.into_iter().map(|info| info.job.id).collect()
+}
+
+// A reload of two kept jobs where the first fails to launch. Catches a reload that stops at the
+// failure, so the jobs after it never resume, or one that reports the failed job as launched.
+#[tokio::test]
+async fn a_kept_job_that_fails_to_launch_does_not_stop_the_jobs_after_it() {
+    let host = Host::new();
+    let callbacks = hosted(&host);
+    let runtime = ServerRuntime::new(callbacks.clone(), Some(blocking_io()), crate::test_rt());
+    let run = runtime.run(options());
+    tokio::pin!(run);
+    assert!(futures_util::poll!(&mut run).is_pending());
+    tokio::time::timeout(Duration::from_secs(1), host.started.notified()).await.unwrap();
+
+    let launched = parking_lot::Mutex::new(Vec::new());
+    let reload = callbacks.reload(
+        vec![kept("AJ_fails"), kept("AJ_ok")],
+        |info| async move { Some(info) },
+        |info| launched.lock().push(info.job.id),
+    );
+    tokio::time::timeout(Duration::from_secs(1), reload).await.unwrap().unwrap();
+    assert_eq!(*launched.lock(), ["AJ_ok"]);
+    assert!(callbacks.active_jobs().is_empty());
+
+    host.release_close.add_permits(1);
+    assert_eq!(runtime.close().await, Ok(()));
+    assert_eq!(run.await, Ok(()));
+}
+
+// A reload of three kept jobs: the server refuses the first, the second launches, and the third
+// still waits for its join token. The capture for the next reload comes then. Catches a capture
+// without the job that waits (the next reload drops its call), and one that still names a job
+// whose restore has settled (the next reload revives a job that ended).
+#[tokio::test]
+async fn a_capture_during_a_reload_names_only_the_kept_jobs_that_still_wait() {
+    let host = Host::new();
+    let callbacks = hosted(&host);
+    let runtime = ServerRuntime::new(callbacks.clone(), Some(blocking_io()), crate::test_rt());
+    let run = runtime.run(options());
+    tokio::pin!(run);
+    assert!(futures_util::poll!(&mut run).is_pending());
+    tokio::time::timeout(Duration::from_secs(1), host.started.notified()).await.unwrap();
+
+    let (asked, release) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+    let renew = |info: RunningJobInfo| {
+        let (asked, release) = (&asked, &release);
+        async move {
+            match info.job.id.as_str() {
+                "AJ_refused" => None,
+                "AJ_held" => {
+                    asked.notify_one();
+                    release.notified().await;
+                    Some(info)
+                }
+                _ => Some(info),
+            }
+        }
+    };
+    let jobs = vec![kept("AJ_refused"), kept("AJ_ok"), kept("AJ_held")];
+    // Held before the reload runs: it can wait for the worker to register first.
+    callbacks.hold_for_reload(&jobs);
+    assert_eq!(ids(callbacks.active_jobs()), ["AJ_refused", "AJ_ok", "AJ_held"]);
+    let reload = callbacks.reload(jobs, renew, |_| {});
+    tokio::pin!(reload);
+    assert!(futures_util::poll!(&mut reload).is_pending());
+    tokio::select! {
+        _ = &mut reload => panic!("the reload ended before the held token"),
+        _ = asked.notified() => {}
+    }
+    // The fake pool reports no job, so `AJ_ok` is not named again after its launch.
+    assert_eq!(ids(callbacks.active_jobs()), ["AJ_held"]);
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), reload).await.unwrap().unwrap();
+    assert!(callbacks.active_jobs().is_empty());
+
+    host.release_close.add_permits(1);
+    assert_eq!(runtime.close().await, Ok(()));
+    assert_eq!(run.await, Ok(()));
 }
 
 #[tokio::test]
@@ -288,7 +394,11 @@ async fn server_cleanup_deadline_returns_while_the_actor_retains_the_pool() {
     assert_eq!(runtime.close().await, Ok(()));
     let snapshot = runtime.snapshot();
     assert_eq!(snapshot.phase, ServerPhase::Closing);
-    assert_eq!(snapshot.incomplete_cleanup, vec![ServerResource::Processes]);
+    // The connection closes only after the processes, so it is still open too.
+    assert_eq!(
+        snapshot.incomplete_cleanup,
+        vec![ServerResource::Processes, ServerResource::Worker]
+    );
     assert_eq!(run.await, Ok(()));
     host.release_close.add_permits(1);
     let closed = runtime.snapshot.wait_until(|s| (s.phase == ServerPhase::Closed).then_some(()));
@@ -422,4 +532,43 @@ fn a_simulated_job_names_its_agent_and_room() {
     )
     .unwrap();
     assert_eq!(named.accept_arguments.identity, minted.accept_arguments.identity);
+}
+
+// A kept job that launches between the two reads of a capture: after the pool gave its jobs,
+// before the waiting jobs are read. Catches a capture that names the job on neither list, so
+// the next reload drops it.
+#[tokio::test]
+async fn a_capture_names_a_kept_job_that_launches_during_it() {
+    let host = Host::new();
+    let callbacks = hosted(&host);
+    let runtime = ServerRuntime::new(callbacks.clone(), Some(blocking_io()), crate::test_rt());
+    let run = runtime.run(options());
+    tokio::pin!(run);
+    assert!(futures_util::poll!(&mut run).is_pending());
+    tokio::time::timeout(Duration::from_secs(1), host.started.notified()).await.unwrap();
+
+    let jobs = vec![kept("AJ_ok")];
+    callbacks.hold_for_reload(&jobs);
+    let reloader = callbacks.clone();
+    let reload = Arc::new(parking_lot::Mutex::new(None));
+    let started = reload.clone();
+    *host.on_snapshot.lock() = Some(Box::new(move || {
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            rt.block_on(reloader.reload(jobs, |info| async { Some(info) }, |_| {}))
+        });
+        // The reload ends here, or it waits for the capture to end.
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while !thread.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        *started.lock() = Some(thread);
+    }));
+    assert_eq!(ids(callbacks.active_jobs()), ["AJ_ok"]);
+    let thread = reload.lock().take().unwrap();
+    thread.join().unwrap().unwrap();
+
+    host.release_close.add_permits(1);
+    assert_eq!(runtime.close().await, Ok(()));
+    assert_eq!(run.await, Ok(()));
 }

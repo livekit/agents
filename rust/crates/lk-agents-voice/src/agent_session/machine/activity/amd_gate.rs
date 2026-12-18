@@ -201,10 +201,6 @@ impl Gate {
         self.parked().map(|parked| parked.info.turn_id)
     }
 
-    pub(crate) fn parked_info(&self) -> Option<&EndOfTurnInfo> {
-        self.parked().map(|parked| &parked.info)
-    }
-
     pub(crate) fn parked_info_mut(&mut self) -> Option<&mut EndOfTurnInfo> {
         match &mut self.latest.as_mut()?.reply {
             TurnReply::Parked(parked) => Some(&mut parked.info),

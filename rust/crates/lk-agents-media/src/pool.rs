@@ -1,7 +1,7 @@
 #![allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,
-    reason = "media's worker pool is the one threaded module of the sans-I/O cores"
+    reason = "the worker pool implements native threads, locks and fork-aware process state; decision code stays synchronous"
 )]
 
 use std::collections::VecDeque;

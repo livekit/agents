@@ -20,6 +20,20 @@ ReplyExecution contains an explicit pure plan and resource snapshot; execution d
 dereference into decision state. Related speech attribution and completion facts share one
 activity-owned history, including the intentional late-event retention window.
 
+### Task lifecycle owner (proposed)
+
+The [task design](../proposals/a2a-tasks.md) makes tracked work independent of message
+admission and A2A encoding. Shared Rust decisions own task lifecycle, input/terminal
+transitions and recovery policy; runtime performs claims, wakeups, host calls and I/O.
+Bindings adapt generated contracts without a Python-only task manager. Exact module and
+ABI changes await design approval.
+
+Conversation owners retain task/call/input references and choose presentation. They do not
+replace task IDs on every human turn. A2A projects the same task identity remotely; direct
+Messages and ordinary tools require no task. Request receipts own deduplication even in
+taskless turns. Existing component descriptions below identify current implementation;
+the new lifecycle must preserve scheduling, handoff, cancellation and fencing contracts.
+
 ### State ownership
 
 | Fact | Authority |
@@ -98,7 +112,7 @@ local child or one synthetic task.
 | `core::delegation::remote` | Remote interaction decisions, journal projection, accepted terminal observations, control recovery and model-facing result content |
 | `core::session` | Local agent contexts, response reservations, remote eligibility and source ownership across text turns |
 | `runtime::delegation::{local, remote}` | Host/body and network execution of those decisions, owned observations and cleanup |
-| `storage::session_state` | Generated bound/detached views, native encoding and command capability tied to a live store |
+| `runtime::persistence::session_state` | Generated bound/detached views, native encoding and command capability tied to a live store |
 
 The journal appends wire observations. Mutable dispatch facts and task/input state live beside
 it. A late stale working poll remains evidence but cannot reopen an accepted terminal task.

@@ -154,6 +154,7 @@ fn staged_and_saved() -> Recording {
             agent: "agent".into(),
             source: lk_agents_voice::agent::Source::HostCtx,
             visibility: lk_agents_voice::agent::Visibility::Both,
+            presents: Vec::new(),
         })
         .done()
 }

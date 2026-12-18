@@ -151,8 +151,14 @@ async fn borrowed_thread_and_context_remain_usable_after_the_request() {
     let store = lk_agents_storage::testing::Backend::Sqlite.store(Default::default()).await;
     let namespace = store.namespace.clone();
     let info = namespace.create_thread(None, None, 0).await.unwrap();
-    let activation =
-        namespace._core_context_store(info.thread_id.clone(), "agent".into()).await.unwrap();
+    let activation = crate::persistence::context::store::ContextStore::bound(
+        namespace.storage().await.unwrap(),
+        info.thread_id.clone(),
+        "agent".into(),
+        namespace.cx(),
+    )
+    .await
+    .unwrap();
     let owner = RunResources::new(
         &env,
         Some(namespace.clone()),

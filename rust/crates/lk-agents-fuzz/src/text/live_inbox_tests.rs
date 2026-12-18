@@ -17,9 +17,9 @@ use lk_agents_abi::telemetry::Cx;
 use lk_agents_abi::text_session::SessionStateSink as _;
 use lk_agents_abi::{BoxFuture, ChatRequest, ChoiceDelta, Closed, LlmChunk, LlmStream};
 use lk_agents_runtime::net::{clock::SimClock, outbox, signal, task::TaskSet};
-use lk_agents_runtime::storage::context::store::ContextStore;
-use lk_agents_runtime::storage::session_binding::SessionBinding;
-use lk_agents_runtime::storage::session_state::SessionState;
+use lk_agents_runtime::persistence::context::store::ContextStore;
+use lk_agents_runtime::persistence::session_binding::SessionBinding;
+use lk_agents_runtime::persistence::session_state::SessionState;
 use serde_json::{Map, Value};
 use std::sync::Weak;
 

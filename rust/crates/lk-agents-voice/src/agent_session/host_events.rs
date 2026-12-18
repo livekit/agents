@@ -131,7 +131,9 @@ impl SessionEvent {
         let host_stamp = 0.0;
         Some(match self {
             // The room's: the host reads the corrected message in its history.
-            SessionEvent::Telemetry(_) | SessionEvent::UserInputCorrected { .. } => return None,
+            SessionEvent::Telemetry(_)
+            | SessionEvent::UserInputCorrected { .. }
+            | SessionEvent::InputPresented { .. } => return None,
             SessionEvent::HistoryReloaded { items } => {
                 HostWire::HistoryReloaded(w::HistoryReloadedWire { items: items.clone() })
             }

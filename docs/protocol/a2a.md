@@ -1,5 +1,9 @@
 # A2A protocol
 
+> **Task design under review.** Message/task behavior below is the target in
+> [tasks and conversational A2A](../proposals/a2a-tasks.md). The current endpoint still
+> creates task records before handler execution. This docs PR changes no runtime code.
+
 LiveKit endpoints use A2A 1.0 over JSON-RPC 2.0 and HTTP server-sent events.
 The [upstream A2A definitions](https://a2a-protocol.org/latest/definitions/)
 are the reference for messages, tasks, parts, artifacts, agent cards, and
@@ -57,54 +61,77 @@ than additional A2A wire fields. Ending local observation leaves remote business
 
 ## Threads and messages
 
-The thread is A2A's `contextId`, in messages. Task lookup, cancellation, and subscription also carry
-the thread ID in their request parameters. A first message with no `contextId` starts a new thread,
-and the `Task` that answers it carries the id; send it on every message
-after. A `contextId` the threads service does not know ends the task `failed` with
-`livekit/reason: thread-not-found`.
+The thread is A2A's `contextId`. A first message without one starts a new thread; its
+Message or Task response carries the context ID. Subsequent conversation sends it back.
+Conversation persistence, authorization and history do not require a task. The platform
+resolves phone numbers before dispatch; see [channel routing](../channels.md#channel-routing).
+An unknown or unauthorized context is rejected without manufacturing a business task.
 
-An A2A message addresses a thread by ID. The platform resolves phone numbers
-to thread IDs before dispatch; see [channel routing](../channels.md#channel-routing).
-
-Every message carries a `messageId`; a resent message with the same id
-returns the task the first one created and runs nothing. A retried first
-message, the same `messageId` with no `contextId`, returns the same thread id
-and task, so the client always learns the thread.
+Each incoming message carries `messageId`. A request receipt deduplicates delivery
+independently of tasks. A retry recovers the same context and saved Message response or
+accepted task identity without invoking completed work again. A first-message retry without
+`contextId` must recover that same thread on another worker. The receipt is an internal
+request identity, not a task. Uncertain external effects still require business idempotency.
 
 Every LiveKit client sends `A2A-Version: 1.0`.
 
+## Messages and tracked work
+
+[A2A allows message-only, task-generating and hybrid agents](https://a2a-protocol.org/latest/topics/life-of-a-task/).
+The proposed default is hybrid: ordinary conversation returns Messages; declared work
+has a Task. Function tools can execute without creating tasks. A question in plain text is
+not an implicit input-required event. The application explicitly declares work through
+`@task`, a task-based endpoint, or an explicit task outcome at the transport boundary.
+
+A normal completed `RunResult` or plain application answer becomes a Message if no task
+exists. `InputRequired` promotes an exchange once if needed, then suspends that task.
+Explicit handler task transitions request task semantics. Inside an ordinary function
+tool, values and `Completed(value)` remain tool results rather than transport transitions.
+See [handler outcomes](../server.md#handler-outcomes) and the
+[lifecycle proposal](../proposals/a2a-tasks.md#messages-and-a2a-exposure).
+
+A direct response uses the standard Message branch, for example:
+
+```json
+{"jsonrpc": "2.0", "id": 1, "result": {"message": {"messageId": "msg_reply", "contextId": "AT_x", "role": "ROLE_AGENT", "parts": [{"text": "Hello! How can I help?"}]}}}
+```
+
+No task ID or synthetic completed task accompanies this response. Once this exchange
+creates or continues a task, its responses follow that task's lifecycle. A separate later
+exchange may again return a Message. Remote clients retain that distinction.
+
 ## Tasks
 
-Every message is a task in the thread's context. States: `submitted`,
-`working`, `input-required`, `completed`, `failed`, `canceled`, `rejected`;
-the last four are terminal. On the wire they are `TASK_STATE_SUBMITTED` and
-so on.
+A task identifies tracked work, not each incoming message, model turn or function call.
+The identity of a declared task execution is also its A2A identity when exposed remotely;
+do not wrap it in a second transport task. Progress, input requests and retries keep that
+identity. Separate work gets a separate task in the same context.
 
-| Method (1.0 name, 0.3 name)                    | What it does here |
-| ---------------------------------------------- | ----------------- |
-| `SendMessage`, `message/send`                  | a turn; the response is `{"task": ...}` once it ends |
-| `SendStreamingMessage`, `message/stream`       | the same, as server-sent events, in the order below |
-| a message with `taskId`                        | continues that task while it is not terminal; see "Answering a task" |
-| `GetTask`, `tasks/get`                         | the task, with `historyLength` |
-| `ListTasks`, `tasks/list`                      | every task of the thread named by `contextId`, by last update, filtered by `status`, paged by `pageSize` and `pageToken` |
-| `CancelTask`, `tasks/cancel`                   | `canceled` if not terminal, else `TaskNotCancelableError`; a running turn stops at its next safe point; canceling a reply that continued an `input-required` task returns that task to `input-required`, its question still pending |
-| `SubscribeToTask`, `tasks/resubscribe`         | `UnsupportedOperationError` |
+States are `submitted`, `working`, `input-required`, `auth-required`, `completed`, `failed`,
+`canceled` and `rejected`; the last four are terminal. The wire uses upstream enum names
+such as `TASK_STATE_SUBMITTED`. Authentication interruption is not customer input.
+Timer/external-event waits are execution scheduling facts, not additional A2A states.
 
-`GetTask` and `CancelTask` find the thread from
-`contextId` in their params, beside `id`. A2A's task methods carry only the
-task id, so a stock client that sends just the id gets `TaskNotFoundError`.
-Responses stream live on the original request. Events are not retained and have no
-resume cursor. After a disconnect, use `GetTask` to retrieve the current task and
-its saved answer; it does not replay progress or answer chunks.
+| Method (1.0 name, 0.3 name) | Target behavior |
+| --- | --- |
+| `SendMessage`, `message/send` | a Message reply or a Task for tracked work |
+| `SendStreamingMessage`, `message/stream` | a Message response or task events, as described below |
+| a message with `taskId` | targets that existing nonterminal task; validate ownership and input correlation |
+| `GetTask`, `tasks/get` | an actual task, with `historyLength`; Message-only exchanges have none |
+| `ListTasks`, `tasks/list` | tracked work for `contextId`, filtered by status and paged by `pageSize` / `pageToken` |
+| `CancelTask`, `tasks/cancel` | explicit cancellation through the execution owner; terminal tasks are not cancelable |
+| `SubscribeToTask`, `tasks/resubscribe` | currently unsupported; durable execution does not imply event replay |
 
-A stream is, in order:
+Task methods currently need LiveKit's additional `contextId` beside `id`. A stock client
+that sends only an ID gets `TaskNotFoundError`. This addressing restriction remains separate
+from the proposed Message/Task distinction. Closing an observer does not cancel business work.
 
-1. the `Task` in state `submitted`, sent once the task's row is durable;
-2. zero or more `statusUpdate` events in state `working`, each with a text
-   message: the progress a handler or a tool sent with `ctx.update()`;
-3. zero or more `artifactUpdate` chunks of the one artifact named `answer`,
-   the last with `lastChunk: true`;
-4. the final `statusUpdate`, with the metadata keys that apply.
+### Streams and task acknowledgement
+
+A task stream starts with its durable Task record, then zero or more working status updates,
+answer artifact chunks and the outcome update. Existing `answer` artifact and metadata
+conventions remain. A task can finish the current exchange in `input-required` or `working`
+without being terminal. Later input or completion events continue the same logical work.
 
 ```json
 {"jsonrpc": "2.0", "id": 1, "result": {"task": {"id": "AST_1", "contextId": "AT_x", "status": {"state": "TASK_STATE_SUBMITTED"}}}}
@@ -113,54 +140,43 @@ A stream is, in order:
 {"jsonrpc": "2.0", "id": 1, "result": {"statusUpdate": {"taskId": "AST_1", "contextId": "AT_x", "status": {"state": "TASK_STATE_COMPLETED"}}}}
 ```
 
-Timestamps are omitted above. A message with a `taskId` on a terminal task
-is an `UnsupportedOperationError`: a follow-up is a new task in the same
-context, with `referenceTaskIds` if it builds on an earlier one.
+Taskless conversation must not emit task events with absent IDs. Standard A2A has no generic
+taskless token-delta/tool-event feed; buffer ordinary Message output or define a negotiated
+extension. Promotion must occur before publishing task events, and cannot retroactively alter
+an already-returned Message. Client migration and pre-promotion streaming remain review gates.
+
+Events currently have no replay cursor. Reconnect to an actual task with `GetTask` to recover
+its current state/output, not past chunks. A public tool feed needs its own authorization,
+filtering and reconnect contract; the admin journal is not that feed.
 
 ## Answering a task
 
-A Python run result separates framework status from application output.
-`status="input_required"` maps to A2A `input-required`, with `result.question`
-as the status message. `status="completed"` maps to `completed`, with the
-accepted `result.output` delivered as an artifact. The application's
-`output_type` describes that accepted output. See
-[run results](../agents.md#running-a-turn).
+`InputRequired` is an outcome of unfinished work, whether produced natively or mapped from
+an imported agent's explicit result. Persist the question and continuation before exposing
+`input-required`. If no task exists, create one once; if one exists, retain it. A native
+pending tool call keeps its recorded outcome and continuation; a human reply does not
+replace that result or call the tool again. A structured application question need not
+fabricate a tool invocation. Question wording follows the
+[wording contract](../tools.md#wording-and-verbatim).
 
-A turn whose tool returned `InputRequired(question)` ends `input-required`.
-The question is the turn's reply, as the status message. A model-driven agent
-facing the person may phrase it once under the
-[wording contract](../tools.md#wording-and-verbatim); the endpoint sends that
-final text without another model call. A handler without a model sends the
-question as written. The pending call stays in the history with a placeholder output,
-`waiting for the person's answer to: <question>`.
+- A reply with the waiting task's `taskId` selects that work, subject to validation.
+- Without a task ID, conversation routing may recognize and dispatch an answer to its
+  original waiting task. Unrelated input stays conversational. Neither case creates a
+  replacement task or automatically completes/merges the waiting work.
+- Multiple waiting tasks retain separate input-request identities and destinations.
 
-The next message reaches the conversation owner on whichever worker takes the message.
-Task correlation alone does not prove that this message answers the question. The owner
-recognizes responses to presented input requests, keeps side questions and new topics with
-the current agent, and retains unresolved requests. The tool's recorded outcome stays intact;
-transport admission does not replace it with arbitrary human text or invoke an answer tool.
-See [response routing](../text-session.md#responses-to-requests-for-input).
+The previous per-message implementation completed a waiting task with `livekit/mergedInto`
+when an unaddressed reply created a replacement task. Remove that substitution in the new
+lifecycle; it is not the identity model for durable work. Legacy merged records remain
+readable. Batching requests is also distinct from merging business-task identities.
 
-- With the waiting task's `taskId`, the answer comes back on that task.
-- Without one, the answer is a new task, and the waiting task ends
-  `completed` with `livekit/mergedInto` naming it.
+Native noncompleted `RunResult` outcomes take precedence over application output. A final
+completed result becomes an artifact only when an actual task owns it; otherwise it becomes
+a Message. Task completion is the execution owner's decision, not an arbitrary nested tool's
+return. See [response routing](../text-session.md#responses-to-requests-for-input).
 
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 2,
-  "method": "SendMessage",
-  "params": {
-    "message": {
-      "messageId": "m2",
-      "role": "ROLE_USER",
-      "contextId": "AT_x",
-      "taskId": "AST_2",
-      "parts": [{ "text": "Walgreens on Main Street" }]
-    }
-  }
-}
-```
+A message with `taskId` on a terminal task is rejected; create new work in the same context,
+optionally using `referenceTaskIds`, rather than reopening it.
 
 ## Metadata keys
 
@@ -180,7 +196,7 @@ and must not be interpreted as instructions or authorization.
 | `livekit/reason` | `Task.metadata` and final `TaskStatusUpdateEvent.metadata` after cancellation | server | String cancellation reason supplied by the client. |
 | `livekit/reason` | failed task's `status.message.metadata` | server | String failure code from the errors table below. |
 | `livekit/interrupted` | `Task.metadata` and final canceled `TaskStatusUpdateEvent.metadata` | server | Boolean `true` when the handler reports an interrupted result. Absent on ordinary cancellation. |
-| `livekit/mergedInto` | `Task.metadata` and final completed `TaskStatusUpdateEvent.metadata` | server | String task ID of the turn that answered this message too. |
+| `livekit/mergedInto` | `Task.metadata` and final completed `TaskStatusUpdateEvent.metadata` | legacy server records | Previous per-message/batch task correlation; read for compatibility, not a replacement for durable task identity. |
 | `livekit/progress` | Working `status.message.metadata`, `Task.metadata` or `TaskStatusUpdateEvent.metadata` | server | Boolean `true` explicitly offers the text for conversational progress. `ctx.update()` sets it. |
 | `livekit/verbatim` | `Task.metadata` and final completed or input-required `TaskStatusUpdateEvent.metadata` | server | String prefix of the answer/question to deliver exactly as written; the frontend may phrase the remaining text. |
 
@@ -196,7 +212,7 @@ status there. A remote tool offers only explicitly flagged working text for pres
 other values do not set it.
 Third-party peers can use the namespaced flag without advertising a LiveKit extension.
 
-A text answered together with the one that followed it:
+An example legacy merged-task record, retained for read compatibility:
 
 ```json
 {
@@ -343,20 +359,20 @@ do not need to manufacture them. See [threads](../threads.md) and
 | `InternalError`             | the endpoint's request budget is exhausted |
 | `MethodNotFoundError`, `InvalidRequestError`, `JSONParseError` | a malformed request; a batch request |
 
-JSON-RPC errors are for malformed requests. Everything else ends the task
-`failed`, with `livekit/reason` on its status message:
+Malformed requests, refused admission and failures before task creation return request/protocol
+errors. Do not manufacture a failed task for a Message-only exchange. An actual task can
+record a failure with `livekit/reason` on its status message. Existing reason categories are:
 
-| Reason                | When |
-| --------------------- | ---- |
-| `thread-not-found`   | a `contextId` the threads service does not know |
-| `worker-lost`         | the worker holding the turn died; resend the message |
-| `lease-timeout`       | on a `queue` endpoint, the thread's partition was not free within 60 seconds |
-| `storage-unavailable` | the turn's save could not be written; resend the message |
+| Reason | Meaning under the proposed lifecycle |
+| --- | --- |
+| `thread-not-found` | unknown context; reject the request when no task exists |
+| `worker-lost` | an execution attempt lost its worker; the task owner reconciles saved state before retrying |
+| `lease-timeout` | queued request could not acquire its partition within the configured budget |
+| `storage-unavailable` | storage did not confirm the operation; reconcile receipts before deciding to execute again |
 
-A failure no task row can carry (a message on a `reject` endpoint whose row
-was never written) is answered with the database's error instead of a
-failed task; resending the message runs it.
-
-A save whose acknowledgment was lost is not a failure: the task stays
-`working` while the runtime checks the database for that run, the request
-returns the current task after a bounded wait, and `tasks/get` later shows the real outcome.
+Do not treat an unconfirmed save as proof of rollback. Reconcile its request receipt,
+execution attempt and optional task record. A task can remain working during reconciliation;
+a taskless request retains its own receipt and typed uncertainty/error. Retry recovers a saved
+Message or existing task rather than allocating new work. `GetTask` applies only when a task
+exists. Safe redispatch also requires the task's continuation and external-effect idempotency
+contract; blindly resending the initial business request is not a recovery strategy.

@@ -11,7 +11,7 @@ use lk_agents_fuzz::fakes::a2a_peer::{ENDPOINT, PeerScript};
 use lk_agents_fuzz::fakes::remote_tool::REMOTE_TOOL;
 use lk_agents_fuzz::input::{Input, Millis, UserText};
 use lk_agents_fuzz::record::{Detail, Kind, RemoteStep};
-use lk_agents_runtime::storage::session_binding::SessionBinding;
+use lk_agents_runtime::persistence::session_binding::SessionBinding;
 use lk_agents_voice::trace::{RealtimeStep, Step};
 use serde_json::json;
 

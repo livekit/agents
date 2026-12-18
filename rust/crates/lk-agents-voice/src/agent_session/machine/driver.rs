@@ -90,7 +90,7 @@ pub enum VoiceEvent {
     /// The partition storage gave back for a speech, and the request items it was read with.
     StorageReloaded {
         read: Vec<lk_agents_abi::ChatItem>,
-        history: lk_agents_abi::storage::voice::VoiceHistory,
+        history: lk_agents_abi::voice::store::VoiceHistory,
     },
     /// A request a speech's turn made of the store was answered: success or failure, or the
     /// death of the task that carried it. Each request is answered exactly once.
@@ -104,10 +104,8 @@ pub enum VoiceEvent {
     ConversationSaved {
         sequence: u64,
         read: Vec<lk_agents_abi::ChatItem>,
-        result: Result<
-            lk_agents_abi::storage::voice::VoiceHistory,
-            lk_agents_abi::storage::StorageError,
-        >,
+        result:
+            Result<lk_agents_abi::voice::store::VoiceHistory, lk_agents_abi::storage::StorageError>,
     },
     ConversationStateFailed(lk_agents_abi::storage::StorageError),
     Realtime(crate::agent_session::machine::activity::realtime::RealtimeWake),
@@ -293,7 +291,9 @@ impl VoiceDriver {
         &self,
         state: &lk_agents_abi::session::snapshot::SessionSnapshot,
     ) -> Result<(), lk_agents_abi::storage::StorageError> {
-        self.admit_conversation()?;
+        if let Some(error) = self.conversation_failure() {
+            return Err(error.clone());
+        }
         lk_agents_core::session::validate_voice(state, &self.session.root_agent)
             .map_err(|error| lk_agents_abi::storage::StorageError::Invalid(error.0))
     }
@@ -471,9 +471,18 @@ impl VoiceDriver {
                 self.command_origin = origin;
                 self.session.providers.extend(command.resources());
                 // Past the close's hard edge no command takes effect: its promise is answered.
-                // A `Close` joins; a hook's answer is still read.
+                // A `Close` joins; a hook's answer and a detached body's result are still read:
+                // the host is owed that its call ended.
                 let late = self.session.closing_past_edge()
-                    && !matches!(command, Command::Close(_) | Command::HookDone { .. });
+                    && !matches!(
+                        command,
+                        Command::Close(_)
+                            | Command::HookDone { .. }
+                            | Command::Speech(crate::agent_session::SpeechCommand::ToolUpdate {
+                                update: crate::agent_session::ToolUpdate::Final { .. },
+                                ..
+                            })
+                    );
                 if late {
                     self.refuse_command(command);
 
@@ -709,6 +718,7 @@ impl VoiceDriver {
                 Timer::RealtimeRequest(key) => self.realtime_request_timed_out(key),
                 Timer::Filler(id) => self.on_filler_timer(now, id),
                 Timer::PartitionRelease(speech) => self.partition_release_due(speech),
+                Timer::HeardSpeechDue(speech) => self.heard_speech_due(speech),
                 Timer::ExpertFollowUp => self.expert_follow_up_window_closed(now),
                 Timer::EotPredictionTimeout
                 | Timer::EndpointingDelay

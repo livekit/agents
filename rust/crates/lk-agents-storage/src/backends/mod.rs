@@ -78,7 +78,7 @@ pub trait Storage: Send + Sync {
             .await
     }
     /// Where its work outliving a caller runs (a lease's renewal and release, a thread's
-    /// deferred close, a voice turn's settle), on the executor and clock every wait of its
+    /// deferred close, a caller's settle), on the executor and clock every wait of its
     /// threads reads. [`Storage::close`] joins its tasks.
     fn background(&self) -> &Background;
     /// Releases backend resources, its background tasks settled or, past their bound,

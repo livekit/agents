@@ -15,7 +15,7 @@ pub enum SpeechHistory {
     /// The speech takes the partition using conversation items, never its private model prompt.
     /// The core replans from the reconciled record before the model reads it.
     VoicePartition {
-        history: lk_agents_abi::storage::voice::VoiceHistory,
+        history: lk_agents_abi::voice::store::VoiceHistory,
         /// Immutable configured root; transient speaking roles cannot select a saved child.
         root_agent: String,
     },
@@ -51,11 +51,6 @@ pub enum VoiceEffect {
         speech: SpeechId,
         request: lk_agents_core::agent_run::RequestId,
         human: Option<Box<lk_agents_abi::ChatMessage>>,
-    },
-    /// Canonical assistant words reached the output boundary for these native occurrences.
-    InputPresented {
-        requests: Vec<lk_agents_abi::session::InputRequestRef>,
-        message_id: String,
     },
     /// Comes back as `VoiceEvent::StreamOpened{open}`: the loop never awaits `stream()`.
     OpenSttStream {
@@ -97,17 +92,17 @@ pub enum VoiceEffect {
         checkpoint: u64,
         speech: SpeechId,
         agent: String,
-        history: lk_agents_abi::storage::voice::VoiceHistory,
+        history: lk_agents_abi::voice::store::VoiceHistory,
     },
     StorageAbort(SpeechId),
     StorageCommit {
         speech: SpeechId,
         /// Shares the checkpoint sequence: a late older snapshot cannot replace this one.
         sequence: u64,
-        history: lk_agents_abi::storage::voice::VoiceHistory,
+        history: lk_agents_abi::voice::store::VoiceHistory,
     },
     /// Recognition checkpoints and accepted conversation without a corresponding speech.
-    SaveConversation(Box<lk_agents_abi::storage::voice::VoiceConversationProgress>),
+    SaveConversation(Box<lk_agents_abi::voice::store::VoiceConversationProgress>),
     Outputs(crate::agent_session::Outputs),
     SessionView(Arc<crate::agent_session::SessionView>),
     Closing,
@@ -292,6 +287,8 @@ pub enum Timer {
     ConsecutiveSpeechDelay,
     /// A speech that ended without reporting its turn: past it, its partition is released.
     PartitionRelease(SpeechId),
+    /// A speech's oldest heard but unsaved words reached the save window: they are checkpointed.
+    HeardSpeechDue(SpeechId),
     /// An answered expert task sent nothing yet: past it, other tasks' questions go ahead.
     ExpertFollowUp,
 }

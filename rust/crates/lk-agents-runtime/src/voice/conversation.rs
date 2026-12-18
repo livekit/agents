@@ -12,6 +12,8 @@ use lk_agents_abi::session::{
 use lk_agents_abi::storage::{StorageError, Unapplied};
 use lk_agents_core::session::{input, remote};
 use lk_agents_net::{signal, task::ScopedTask};
+use lk_agents_voice::agent_session::VoiceHostEvent;
+use lk_agents_voice::events::SessionEvent;
 use serde_json::Value;
 
 /// The owner keeps the caller's receipt until the admitted write settles. Acquiring a scope
@@ -104,29 +106,99 @@ pub(super) async fn checkpointed(work: &Option<Work>) -> Advance {
     }
 }
 
+/// Input requests a message presented, recorded once the host holds every event up to the one
+/// that told it of them: nothing reads them presented before the message is in its history.
+pub(super) struct Presentation {
+    /// Ends once the host's drain has taken the event.
+    handed: signal::Cell<bool>,
+    requests: Vec<InputRequestRef>,
+    message_id: String,
+}
+
+/// The oldest presentation's event taken by the host; never while none waits.
+pub(super) async fn handed(presentations: &std::collections::VecDeque<Presentation>) {
+    match presentations.front() {
+        Some(presentation) => presentation.handed.until(|_| false).await,
+        None => std::future::pending().await,
+    }
+}
+
 impl VoiceRuntime {
-    /// View effects run first, so the delivery's canonical message is already present.
-    pub(super) fn input_presented(&mut self, requests: Vec<InputRequestRef>, message_id: String) {
-        let result = (|| {
-            let mut state = self.conversation_snapshot()?;
-            input::apply(
-                &mut state,
-                vec![lk_agents_abi::session::SessionInputCommand::Presented {
-                    requests,
-                    message_id,
-                }],
-            )?;
-            self.session_sink.as_ref().expect("snapshot has a binding").stage_voice(state)
-        })();
-        if let Err(error) = result {
-            let _ = self.reports.send(VoiceEvent::ConversationStateFailed(error));
-        } else {
-            self.publish_local_input_candidates();
+    /// The writer `event`'s delivery ends once the host has taken it, when it presents input
+    /// requests.
+    pub(super) fn presenting(&mut self, event: &VoiceHostEvent) -> Option<signal::Producer<bool>> {
+        let (requests, message_id) = match event {
+            VoiceHostEvent::Session(SessionEvent::ConversationItemAdded {
+                item, presents, ..
+            }) if !presents.is_empty() => (presents.clone(), item.id().to_owned()),
+            VoiceHostEvent::Session(SessionEvent::InputPresented { requests, message_id }) => {
+                (requests.clone(), message_id.clone())
+            }
+            _ => return None,
+        };
+        let (writer, handed) = signal::signal(false);
+        self.presentations.push_back(Presentation { handed, requests, message_id });
+        Some(writer)
+    }
+
+    /// Saves the oldest presentation, whose event the host has taken, as a conversation write.
+    pub(super) fn present_handed(&mut self) {
+        let presentation = self.presentations.pop_front().expect("a presentation was handed");
+        let (done, _saved) = signal::once();
+        self.conversation_command(SessionCommand::Input {
+            command: lk_agents_abi::session::SessionInputCommand::Presented {
+                requests: presentation.requests,
+                message_id: presentation.message_id,
+            },
+            done,
+        });
+    }
+
+    /// At close, once the host has taken the events or the teardown bound passed: the owner's
+    /// last write, so a question heard as the call ends keeps its receipt.
+    pub(super) async fn present_pending(&mut self) {
+        let time = self.shared.time.clone();
+        let deadline = time.now().saturating_add(lk_agents_abi::HOST_TEARDOWN_TIMEOUT);
+        tokio::select! {
+            biased;
+            () = async {
+                for presentation in &self.presentations {
+                    presentation.handed.until(|_| false).await;
+                }
+            } => {}
+            () = time.wait_until(deadline) => {}
+        }
+        let Some(sink) = self.session_sink.clone() else { return };
+        if self.presentations.is_empty() {
+            return;
+        }
+        let saved = async {
+            let checkpoint = sink.checkpoint_voice(self.driver.checkpoint_history()).await?;
+            // The owner's own last write, so it lands while the conversation closes.
+            let mut state = self.staged_conversation()?;
+            let presented =
+                std::mem::take(&mut self.presentations).into_iter().map(|presentation| {
+                    lk_agents_abi::session::SessionInputCommand::Presented {
+                        requests: presentation.requests,
+                        message_id: presentation.message_id,
+                    }
+                });
+            input::apply(&mut state, presented.collect())?;
+            sink.stage_voice(state)?;
+            checkpoint.commit().await
+        };
+        if let Err(error) = saved.await {
+            log::warn!(target: lk_agents_abi::LOG_TARGET, error = error.to_string().as_str();
+                "the presentations heard as the session closed were not saved");
         }
     }
 
     pub(super) fn conversation_snapshot(&self) -> Result<SessionSnapshot, StorageError> {
         self.driver.admit_conversation()?;
+        self.staged_conversation()
+    }
+
+    fn staged_conversation(&self) -> Result<SessionSnapshot, StorageError> {
         let state = self
             .session_sink
             .as_ref()
@@ -400,6 +472,10 @@ impl VoiceRuntime {
             write.into_command().fail(error.clone());
             let _ = self.reports.send(VoiceEvent::ConversationStateFailed(error));
             return;
+        }
+        // A presented question can now take the person's answer.
+        if matches!(write, ConversationWrite::Input { .. }) {
+            self.publish_local_input_candidates();
         }
         let (complete, result) = signal::once();
         let task = self.shared.tasks.scoped(
