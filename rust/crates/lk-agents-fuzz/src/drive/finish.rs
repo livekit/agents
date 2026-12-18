@@ -18,7 +18,8 @@ impl Run {
     /// its completion. The scripted answerer is the progress the gate's liveness assumes.
     fn amd_releases(&self) -> Vec<Input> {
         let applied = self.record.applied();
-        let Some(attached) = applied.iter().rposition(|a| matches!(a.input, Input::AmdAttach {}))
+        let Some(attached) =
+            applied.iter().rposition(|a| matches!(a.input, Input::AmdAttach { .. }))
         else {
             return Vec::new();
         };

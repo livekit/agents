@@ -101,7 +101,7 @@ impl Rule for DtmfOnlyWhenAllowed {
             .filter(|q| q.tools.iter().any(|t| t == SEND_DTMF_TOOL))
             .collect();
         let agents_own = carrying.iter().any(|q| !ivr_requests.contains(&q.chat))
-            && carrying.iter().any(|q| amd.attached_at(q.opened).is_none());
+            && carrying.iter().any(|q| amd.gated_at(q.opened).is_none());
         if agents_own {
             return;
         }
@@ -160,7 +160,7 @@ fn restored(r: &Recording, dtmf_speeches: &[u64], check: &mut Check) {
 
 fn ivr() -> Authored {
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .user_turn(Some(1), 1, "press one for sales")
         .sent(Input::AmdDecide { turn: Ref::new(0), verdict: AmdVerdict::Ivr })
 }
@@ -173,7 +173,7 @@ fn realtime_ivr() -> Authored {
     use crate::record::RtSent;
     Authored::new()
         .rt_sent(RtSent::Tools(vec!["lookup".into()]))
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .user_turn(Some(1), 1, "press one for sales")
         .sent(Input::AmdDecide { turn: Ref::new(0), verdict: AmdVerdict::Ivr })
 }
@@ -240,7 +240,7 @@ fn offered_twice() -> Recording {
 
 fn offered_to_a_plain_reply() -> Recording {
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .user_turn(Some(1), 1, "hello this is Sam")
         .sent(Input::AmdDecide { turn: Ref::new(0), verdict: AmdVerdict::Allow })
         .request(10, 1, "hello this is Sam", &[], &[SEND_DTMF_TOOL])

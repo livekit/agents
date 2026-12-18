@@ -611,13 +611,14 @@ impl Run {
         use lk_agents_voice::amd::{AmdAnswer, AmdCommand, AmdRunId};
         let run = AmdRunId(self.amd_runs);
         let answer = match input {
-            Input::AmdAttach {} => {
+            Input::AmdAttach { gate_replies } => {
                 self.amd_runs += 1;
                 let run = AmdRunId(self.amd_runs);
                 let attach = AmdCommand::Attach {
                     run,
                     dtmf_tool: amd::dtmf_tool(),
                     amd_stt: false,
+                    gate_replies: *gate_replies,
                     call: None,
                 };
                 self.api.send(Command::Amd(attach)).ok()?;

@@ -108,7 +108,7 @@ impl Rule for ReplyFollowsDecision {
 }
 
 fn attached() -> Authored {
-    Authored::new().sent(Input::AmdAttach {}).user_turn(Some(1), 1, "hello who is this")
+    Authored::new().sent(Input::AmdAttach { gate_replies: true }).user_turn(Some(1), 1, "hello who is this")
 }
 
 fn decide(verdict: AmdVerdict) -> Input {
@@ -132,7 +132,7 @@ fn decided_before_the_host_heard() -> Recording {
     use lk_agents_voice::trace::{GateStep, Step};
     let words = "hello who is this";
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .journal(Step::Gate(GateStep::Committed { run: AmdRunId(1), turn: TurnId(1) }))
         .opens(Kind::AmdTurn, crate::record::Detail::AmdTurn { run: 1, turn: 1 })
         .amd(

@@ -61,7 +61,7 @@ impl Rule for CompletionRespectsWait {
 
 fn waiting() -> Authored {
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .user_turn(Some(1), 1, "please hold")
         .sent(Input::AmdDecide { turn: Ref::new(0), verdict: AmdVerdict::Allow })
         .sent(Input::AmdDetach { category: AmdVerdict::Wait, forbid: false })

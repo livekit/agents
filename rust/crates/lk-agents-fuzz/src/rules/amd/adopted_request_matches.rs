@@ -69,7 +69,7 @@ impl Rule for AdoptedRequestMatches {
 
 fn guessed() -> Authored {
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .speech_created(10, SpeechKind::Preemptive)
         .request(10, 9, "hello this is Sam", &[], &[])
         .user_turn(Some(1), 1, "hello this is Sam")

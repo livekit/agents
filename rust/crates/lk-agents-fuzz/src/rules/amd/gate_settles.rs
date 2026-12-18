@@ -291,7 +291,7 @@ fn next_input(r: &Recording, at: Observed) -> Observed {
 }
 
 fn turn() -> Authored {
-    Authored::new().sent(Input::AmdAttach {}).user_turn(Some(1), 1, "hello")
+    Authored::new().sent(Input::AmdAttach { gate_replies: true }).user_turn(Some(1), 1, "hello")
 }
 
 fn ended(how: TurnEnd) -> AmdObservation {
@@ -317,7 +317,7 @@ fn superseded_and_ended() -> Recording {
 
 fn never_reported() -> Recording {
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .user_turn(None, 1, "hello")
         .sent(Input::Advance { ms: crate::input::Millis(1) })
         .later(3_000)
@@ -424,7 +424,7 @@ fn realtime_denied(transcribes: bool) -> Authored {
     use crate::record::RtSent;
     Authored::new()
         .rt_sent(RtSent::Opened { transcribes })
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .user_turn_unsaved(Some(1), 1, "please hold")
         .rt_sent(RtSent::CommitAudio)
         .sent(Input::AmdDecide { turn: Ref::new(0), verdict: AmdVerdict::Deny })

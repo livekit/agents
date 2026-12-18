@@ -76,7 +76,7 @@ fn speech_before_the_opening_plays_cancels_it() {
             if already_speaking {
                 call.send(Input::VadStart { vad: Ref::new(0), speech_ms: Millis(0) }).await;
             }
-            call.send(Input::AmdAttach {}).await;
+            call.send(Input::AmdAttach { gate_replies: true }).await;
             call.send(Input::AmdActivate { opening: Some(AmdOpening::Text) }).await;
             if !already_speaking {
                 call.send(Input::VadStart { vad: Ref::new(0), speech_ms: Millis(0) }).await;

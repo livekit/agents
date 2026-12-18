@@ -82,7 +82,7 @@ impl Rule for GateAnswersAreKeyed {
 
 fn two_turns() -> Authored {
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .user_turn(Some(1), 1, "hello")
         .user_turn(Some(1), 2, "is anyone there")
 }

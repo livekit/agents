@@ -110,7 +110,7 @@ const BOUND_MS: u64 = 2_000;
 /// judged: past its customer hook, not stopped or dropped by it or behind a speech it could not
 /// interrupt, with no newer turn, fault, refusal, handoff, drain, model swap or close before the
 /// bound.
-fn answers_later_turns(
+pub(super) fn answers_later_turns(
     r: &Recording,
     run: u64,
     detached: Observed,
@@ -263,7 +263,7 @@ fn hook_running(r: &Recording, from: Observed, to: u64) -> bool {
 
 fn attached() -> Authored {
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .sent(Input::AmdDetach { category: AmdVerdict::Allow, forbid: false })
         .amd(1, AmdObservation::Detached { run: AmdRunId(1) })
 }
@@ -352,7 +352,7 @@ fn interruptions_kept_forced() -> Recording {
     Authored::new()
         .speech_created(5, SpeechKind::TurnReply)
         .speech(5, reply(false))
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .sent(Input::AmdDetach { category: AmdVerdict::Allow, forbid: false })
         .amd(1, AmdObservation::Detached { run: AmdRunId(1) })
         .speech_created(6, SpeechKind::TurnReply)

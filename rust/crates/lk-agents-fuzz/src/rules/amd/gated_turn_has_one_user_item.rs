@@ -102,7 +102,7 @@ fn turn(transcribes: bool, words: &str) -> Authored {
     Authored::new()
         .rt_sent(RtSent::Opened { transcribes })
         .amd_entered(1)
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .user_turn_unsaved(Some(1), 1, words)
         .rt_sent(RtSent::CommitAudio)
         .sent(Input::AmdDecide { turn: Ref::new(0), verdict: AmdVerdict::Deny })

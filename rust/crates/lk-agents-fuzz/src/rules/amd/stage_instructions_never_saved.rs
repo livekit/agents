@@ -99,7 +99,7 @@ impl Rule for StageInstructionsNeverSaved {
 
 fn staged() -> Authored {
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .user_turn(Some(1), 1, "you have reached the screener")
         .sent(Input::AmdDecide { turn: Ref::new(0), verdict: AmdVerdict::Stage })
 }
@@ -123,7 +123,7 @@ fn realtime_staged_but_rewritten() -> Recording {
 
 fn realtime_plain_reply_staged() -> Recording {
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .user_turn(Some(1), 1, "hello this is Sam")
         .sent(Input::AmdDecide { turn: Ref::new(0), verdict: AmdVerdict::Allow })
         .rt_response("rt_1", Some(STAGE))

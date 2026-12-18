@@ -55,7 +55,7 @@ fn detach() -> Input {
 
 fn acknowledged() -> Recording {
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .sent(detach())
         .amd(1, AmdObservation::Detached { run: lk_agents_voice::amd::AmdRunId(1) })
         .later(1_000)
@@ -63,12 +63,12 @@ fn acknowledged() -> Recording {
 }
 
 fn never_acknowledged() -> Recording {
-    Authored::new().sent(Input::AmdAttach {}).sent(detach()).later(1_000).done()
+    Authored::new().sent(Input::AmdAttach { gate_replies: true }).sent(detach()).later(1_000).done()
 }
 
 fn acknowledged_late() -> Recording {
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .sent(detach())
         .later(1_000)
         .amd(1, AmdObservation::Detached { run: lk_agents_voice::amd::AmdRunId(1) })

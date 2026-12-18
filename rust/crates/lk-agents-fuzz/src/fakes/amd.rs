@@ -112,7 +112,7 @@ pub mod probe {
 
     /// AMD attaches and starts listening, with this opening.
     pub fn attached(opening: Option<AmdOpening>) -> Vec<Input> {
-        vec![Input::AmdAttach {}, Input::AmdActivate { opening }]
+        vec![Input::AmdAttach { gate_replies: true }, Input::AmdActivate { opening }]
     }
 
     /// The person says `words` as the case's utterance `utterance`, for 300 ms, and the turn

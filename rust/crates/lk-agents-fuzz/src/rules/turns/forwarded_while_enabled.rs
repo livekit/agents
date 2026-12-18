@@ -431,7 +431,7 @@ fn discarded_then_delivered() -> Recording {
     use lk_agents_voice::amd::AmdRunId;
     use lk_agents_voice::trace::GateStep;
     mic_stt_vad()
-        .journal(Step::Gate(GateStep::Attached { run: AmdRunId(1) }))
+        .journal(Step::Gate(GateStep::Attached { run: AmdRunId(1), gates_replies: true }))
         .then_act()
         .sent(frames(1))
         .then_act()
@@ -483,7 +483,7 @@ fn discarded_after_64_allowed_pushes() -> Recording {
         .then_act()
         .forwarded(Kind::Stt, 0, allowed.clone())
         .forwarded(Kind::Vad, 0, allowed)
-        .journal(Step::Gate(GateStep::Attached { run: AmdRunId(1) }))
+        .journal(Step::Gate(GateStep::Attached { run: AmdRunId(1), gates_replies: true }))
         .then_act()
         .sent(frames(1))
         .then_act()

@@ -87,7 +87,7 @@ fn hold(held: bool) -> AmdObservation {
 
 fn decided(verdict: AmdVerdict) -> Authored {
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .amd(1, busy(false))
         .user_turn(Some(1), 1, "please leave a message")
         .amd(1, busy(true))

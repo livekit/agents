@@ -140,7 +140,7 @@ fn silences(boundaries: &[(bool, u64, crate::record::Observed)]) -> Vec<(u64, u6
 
 fn held(silence_ms: u64) -> Authored {
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .sent(Input::VadStart { vad: Ref::new(0), speech_ms: Millis(0) })
         .later(1_000)
         .sent(Input::VadEnd { vad: Ref::new(0), silence_ms: Millis(silence_ms) })
@@ -162,7 +162,7 @@ fn released_by_detach() -> Recording {
 
 fn realtime_held(silence_ms: u64) -> Authored {
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .sent(Input::VadStart { vad: Ref::new(0), speech_ms: Millis(0) })
         .later(1_000)
         .sent(Input::VadEnd { vad: Ref::new(0), silence_ms: Millis(silence_ms) })

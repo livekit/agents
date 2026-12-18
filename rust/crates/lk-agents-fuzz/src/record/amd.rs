@@ -43,6 +43,9 @@ impl Recording {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Attachment {
     pub run: u64,
+    /// The run gates replies. An ungated run (`gate_replies=False`) only observes: its turns are
+    /// the session's own, and none of the rules of a gated run apply to it (spec §17).
+    pub gates: bool,
     pub attached: Observed,
     /// The session's `Detached` for this run.
     pub detached: Option<Observed>,
@@ -59,7 +62,7 @@ impl Attachment {
     }
 }
 
-/// A turn committed for a reply while a run was attached.
+/// A turn committed for a reply while a run that gates replies was attached.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GatedTurn {
     pub run: u64,
@@ -155,7 +158,7 @@ impl<'a> AmdView<'a> {
         let mut run = 0;
         for applied in self.0.applied() {
             match &applied.input {
-                Input::AmdAttach {} => {
+                Input::AmdAttach { gate_replies } => {
                     run += 1;
                     // A refused attach (a handoff in flight, a task running, a realtime model the
                     // gate cannot hold, the close) installs no gate (spec §5.1 entry checks).
@@ -166,6 +169,7 @@ impl<'a> AmdView<'a> {
                         });
                         out.push(Attachment {
                             run,
+                            gates: *gate_replies,
                             attached: applied.at,
                             detached,
                             detach_asked: None,
@@ -203,11 +207,13 @@ impl<'a> AmdView<'a> {
         let mut out = Vec::new();
         for (_, run) in view.entered() {
             // The gate's window opens where it attached: a run it never attached gates nothing.
-            let attached = self.0.journal().iter().find_map(|(at, step)| {
-                matches!(step, Step::Gate(GateStep::Attached { run: r }) if *r == run)
-                    .then_some(*at)
+            let attached = self.0.journal().iter().find_map(|(at, step)| match step {
+                Step::Gate(GateStep::Attached { run: r, gates_replies }) if *r == run => {
+                    Some((*at, *gates_replies))
+                }
+                _ => None,
             });
-            let Some(attached) = attached else { continue };
+            let Some((attached, gates)) = attached else { continue };
             let answers = view.answers(run);
             let detach_asked = answers
                 .iter()
@@ -226,7 +232,7 @@ impl<'a> AmdView<'a> {
                 AmdObservation::Detached { run: r } if *r == run => Some(*at),
                 _ => None,
             });
-            out.push(Attachment { run: run.0, attached, detached, detach_asked, activated });
+            out.push(Attachment { run: run.0, gates, attached, detached, detach_asked, activated });
         }
         out
     }
@@ -492,7 +498,8 @@ impl<'a> AmdView<'a> {
             _ => None,
         });
         let attachments = self.attachments();
-        let gated = |at: Observed| attachments.iter().any(|a| a.attached < at && at < a.until());
+        let gated =
+            |at: Observed| attachments.iter().any(|a| a.gates && a.attached < at && at < a.until());
         let host_speech = self.0.applied().iter().find_map(|a| {
             (a.accepted
                 && a.at > turn.committed
@@ -544,6 +551,11 @@ impl<'a> AmdView<'a> {
         self.attachments().into_iter().rev().find(|a| a.attached < at && at < a.until())
     }
 
+    /// The run attached at `at`, if it gates replies.
+    pub fn gated_at(&self, at: Observed) -> Option<Attachment> {
+        self.attached_at(at).filter(|a| a.gates)
+    }
+
     /// Every turn committed for a reply under a gate, in order.
     pub fn gated_turns(&self) -> Vec<GatedTurn> {
         let host = self.0.host_view().events();
@@ -553,7 +565,8 @@ impl<'a> AmdView<'a> {
             if !self.replies(*at) {
                 continue;
             }
-            let Some(attachment) = self.attached_at(*at) else { continue };
+            // An ungated run's turn is the session's own.
+            let Some(attachment) = self.gated_at(*at) else { continue };
             // The gate's own commit, which the host hears after: AMD may answer in between.
             let at = &self.gate_committed(attachment.run, done.turn.0, *at);
             let item_id = host.iter().find_map(|(_, e)| match e {
@@ -620,7 +633,7 @@ impl<'a> AmdView<'a> {
         let mut out = Vec::new();
         for applied in self.0.applied() {
             match &applied.input {
-                Input::AmdAttach {} => run += 1,
+                Input::AmdAttach { .. } => run += 1,
                 Input::AmdDecide { turn, verdict } if applied.accepted => {
                     if let Some(Detail::AmdTurn { run, turn }) =
                         self.0.resource(Kind::AmdTurn, turn.nth).map(|r| r.detail().clone())

@@ -80,6 +80,9 @@ pub(super) struct Answerer {
     rng: Rng,
     on: bool,
     callee: Callee,
+    /// The run gates replies; one in four only observes (spec §17), and the session drops its
+    /// decisions.
+    gates: bool,
     attached: bool,
     activate_at_ms: Option<u64>,
     opening: Option<AmdOpening>,
@@ -121,10 +124,12 @@ impl Answerer {
         let detaches_pending = completes_after == Some(0) && rng.bool();
         let forbids = rng.u8(0..100) < 20;
         let reattaches = rng.u8(0..100) < REATTACH;
+        let gates = rng.u8(0..4) != 0;
         Answerer {
             rng,
             on,
             callee,
+            gates,
             attached: false,
             activate_at_ms: None,
             opening,
@@ -171,7 +176,8 @@ impl Talk {
             // participant may already be speaking.
             let delay = if self.amd.rng.bool() { 0 } else { self.amd.rng.u64(100..3_000) };
             self.amd.activate_at_ms = Some(now + delay);
-            return self.send(Input::AmdAttach {}).await;
+            let gate_replies = self.amd.gates;
+            return self.send(Input::AmdAttach { gate_replies }).await;
         }
         // A completion before it ever listened: a callee that never answers.
         if self.amd.detaches_pending && self.amd.activate_at_ms.is_some() {

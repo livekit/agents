@@ -46,7 +46,7 @@ impl Rule for AmdUserItemAddedOnce {
             .collect();
         for (i, (at, run, turn, text)) in inserted.iter().enumerate() {
             let attached = amd.attachments().into_iter().find(|a| a.run == *run);
-            if attached.is_none_or(|a| *at >= a.until()) {
+            if attached.is_none_or(|a| !a.gates || *at >= a.until()) {
                 continue;
             }
             let until = inserted.get(i + 1).map_or(Observed::END, |next| next.0);
@@ -91,6 +91,7 @@ fn turn() -> Authored {
         .amd_entered(1)
         .journal(lk_agents_voice::trace::Step::Gate(lk_agents_voice::trace::GateStep::Attached {
             run: AmdRunId(1),
+            gates_replies: true,
         }))
         .user_turn(None, 1, "")
 }

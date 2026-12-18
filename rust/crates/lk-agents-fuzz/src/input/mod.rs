@@ -771,9 +771,10 @@ inputs! {
     /// conversation's tool bodies, never drawn uniformly.
     VoiceTask { tool: Ref<Tool>, agent: String => sampling::agent_name, reply: bool } opens [Answer] leaf command::VoiceTask never true;
     Run { user_input: Option<UserText> } leaf command::Run;
-    /// A new AMD run attaches to the session: the reply gate installs and holds every reply.
-    /// Made only by the scripted AMD answerer, which then answers every turn it observes.
-    AmdAttach { } leaf amd::Attach never true;
+    /// A new AMD run attaches to the session: the reply gate installs and holds every reply, or,
+    /// with `gate_replies` false, an observer that holds nothing (spec §17). Made only by the
+    /// scripted AMD answerer, which then answers every turn it observes.
+    AmdAttach { gate_replies: bool } leaf amd::Attach never true;
     /// The attached run starts listening, with or without an opening (spec §5.2, §10.6). AMD's
     /// answers are session inputs, not commands.
     AmdActivate { opening: Option<AmdOpening> } never true;

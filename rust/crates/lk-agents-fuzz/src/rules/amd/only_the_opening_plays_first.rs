@@ -13,7 +13,8 @@ use crate::{
 // started speaking after activation, before it played (spec §10.6): before the session's
 // `speaking` edge for it. A run lets at most one speech
 // bypass its hold, and that speech is a `say` or a `generate_reply`, or a realtime model's own
-// speech. A speech already authorized when the run attached is left as it was.
+// speech. A speech already authorized when the run attached is left as it was. An ungated run
+// (spec §17.2) holds nothing, so only its opening's rules apply to it.
 
 pub struct OnlyTheOpeningPlaysFirst;
 
@@ -63,7 +64,7 @@ impl Rule for OnlyTheOpeningPlaysFirst {
             // The session's own order: what it authorized before it attached the run was already
             // playing.
             let attached_step = r.journal().iter().find_map(|(at, step)| match step {
-                Step::Gate(GateStep::Attached { run }) if run.0 == attachment.run => Some(*at),
+                Step::Gate(GateStep::Attached { run, .. }) if run.0 == attachment.run => Some(*at),
                 _ => None,
             });
             let authorized_before = |speech: u64| {
@@ -142,7 +143,9 @@ impl Rule for OnlyTheOpeningPlaysFirst {
                     replies.chain(amd.rt_reply_speeches(t)).collect::<Vec<_>>()
                 })
                 .collect();
-            for speech in r.host_view().speeches() {
+            // An ungated run holds nothing: the session's own speech plays as without AMD, and only
+            // the opening's own rules apply (spec §17.2).
+            for speech in r.host_view().speeches().into_iter().filter(|_| attachment.gates) {
                 if earlier.contains(&speech.id) || authorized_before(speech.id) {
                     continue;
                 }
@@ -204,7 +207,7 @@ impl Rule for OnlyTheOpeningPlaysFirst {
 
 fn activated() -> Authored {
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .sent(Input::AmdActivate { opening: Some(AmdOpening::Text) })
         .speech_created(5, SpeechKind::Say)
         .journal(Step::Gate(GateStep::OpeningBypass {
@@ -225,7 +228,7 @@ fn opening_then_allowed_reply() -> Recording {
 
 fn reply_before_any_decision() -> Recording {
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .sent(Input::AmdActivate { opening: None })
         .user_turn(Some(1), 1, "hello")
         .speech_created(10, SpeechKind::TurnReply)
@@ -241,7 +244,7 @@ fn reply_heard_before_its_decision_applied() -> Recording {
     use lk_agents_voice::audio_recognition::TurnId;
     use lk_agents_voice::trace::HandoffStep;
     Authored::new()
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .sent(Input::AmdActivate { opening: None })
         .sent(Input::Advance { ms: Millis(1) })
         .user_turn(Some(1), 1, "hello")
@@ -265,7 +268,7 @@ fn realtime_bypass(instructions: Option<&str>) -> Recording {
     use lk_agents_voice::agent_session::machine::activity::scheduling::SpeechId;
     Authored::new()
         .rt_sent(crate::record::RtSent::Opened { transcribes: true })
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .sent(Input::AmdActivate { opening: Some(AmdOpening::Instructions) })
         .speech_created(5, SpeechKind::Realtime)
         .journal(Step::Gate(GateStep::OpeningBypass { speech: SpeechId(5) }))

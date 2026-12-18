@@ -11,6 +11,7 @@ mod opening;
 mod payload;
 mod realtime;
 mod silence;
+mod ungated;
 
 use lk_agents_abi::Role;
 use lk_agents_fuzz::check::Failure;
@@ -168,7 +169,7 @@ impl Call {
 
     /// AMD attaches and starts listening, with this opening.
     pub async fn attach(&mut self, opening: Option<AmdOpening>) {
-        self.send(Input::AmdAttach {}).await;
+        self.send(Input::AmdAttach { gate_replies: true }).await;
         self.send(Input::AmdActivate { opening }).await;
     }
 

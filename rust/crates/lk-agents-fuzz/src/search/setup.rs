@@ -252,8 +252,9 @@ pub fn sample_setup(rng: &mut Rng) -> Setup {
     }
     // AMD through its executor on a call in ten, drawn after everything else. The answerer then
     // answers the executor's model requests instead of the gate (`search::conversation::answerer`).
-    // AMD enters only a realtime model with client-side turn detection, per-response tools and
-    // client tool replies, and some STT (spec §5.1). A realtime call mostly detects turns on the
+    // Gated AMD enters only a realtime model with client-side turn detection, per-response tools
+    // and client tool replies, and some STT (spec §5.1); ungated AMD, one run in four, enters any
+    // realtime model with a transcript (spec §17.1). A realtime call mostly detects turns on the
     // client, and AMD mostly brings its own recogniser when the session has none; the rest are
     // refused.
     // A model without its own transcription leaves the turn's words to the session's recogniser,
@@ -286,7 +287,7 @@ pub fn sample_setup(rng: &mut Rng) -> Setup {
 }
 
 /// AMD's models and options for a run of the executor: a decision model or an LLM, AMD's own
-/// recogniser or not, an opening, and a stage the application handles. A realtime model hears the
+/// recogniser or not, an opening, a stage the application handles, and whether it gates replies. A realtime model hears the
 /// caller itself, so AMD may bring its own recogniser without session STT.
 fn amd(rng: &mut Rng, stt: bool, realtime: bool) -> crate::fakes::amd::AmdSetup {
     let mut options = crate::fakes::amd::options();
@@ -301,13 +302,16 @@ fn amd(rng: &mut Rng, stt: bool, realtime: bool) -> crate::fakes::amd::AmdSetup 
         2 => options.ivr_instructions = None,
         _ => {}
     }
-    crate::fakes::amd::AmdSetup {
+    let mut setup = crate::fakes::amd::AmdSetup {
         decision: rng.u8(0..100) < 25,
         own_stt: (stt || realtime) && rng.bool(),
         inference: rng.bool(),
         options,
         ..Default::default()
-    }
+    };
+    // Ungated: AMD only listens and classifies (spec §17).
+    setup.options.gate_replies = rng.u8(0..4) != 0;
+    setup
 }
 
 /// How the remote peer works and misbehaves: slow work, progress bursts, questions, a lost

@@ -317,10 +317,17 @@ fn amd_holds(r: &Recording, speech: u64, made: u64, deadline: u64) -> bool {
     use lk_agents_voice::trace::GateStep;
     let mut last: Option<(u64, Option<Hold>)> = None;
     let mut opening = false;
+    // An ungated run holds nothing, so its detach releases nothing.
+    let mut ungated = std::collections::BTreeSet::new();
     for (at, step) in r.journal().iter().filter(|(at, _)| at.at_ms <= deadline) {
         match step {
             Step::Speech(SpeechStep::AuthorizationHeld(hold)) => last = Some((at.at_ms, Some(*hold))),
-            Step::Gate(GateStep::Detached { .. }) => last = Some((at.at_ms, None)),
+            Step::Gate(GateStep::Attached { run, gates_replies: false }) => {
+                ungated.insert(*run);
+            }
+            Step::Gate(GateStep::Detached { run }) if !ungated.contains(run) => {
+                last = Some((at.at_ms, None))
+            }
             Step::Gate(GateStep::OpeningBypass { speech: s }) if s.0 == speech => opening = true,
             _ => {}
         }

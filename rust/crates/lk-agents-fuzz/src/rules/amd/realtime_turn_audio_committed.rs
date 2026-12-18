@@ -119,7 +119,7 @@ fn connection_lost(r: &Recording) -> bool {
 fn wait_then_person() -> Authored {
     Authored::new()
         .rt_sent(RtSent::Tools(Vec::new()))
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .user_turn(Some(1), 1, "please hold")
 }
 
@@ -166,7 +166,7 @@ fn committed_with_the_reply() -> Recording {
 fn committed_at_the_commit_and_again_with_the_reply() -> Recording {
     Authored::new()
         .rt_sent(RtSent::Tools(Vec::new()))
-        .sent(Input::AmdAttach {})
+        .sent(Input::AmdAttach { gate_replies: true })
         .user_turn(Some(1), 1, "hello who is this")
         .rt_sent(RtSent::CommitAudio)
         .sent(Input::AmdDecide { turn: Ref::new(0), verdict: AmdVerdict::Allow })
