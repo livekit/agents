@@ -874,7 +874,12 @@ gate_replies=False to only detect". `Closing` reads "VoiceSession is closing" an
 `RuntimeError`, `main`'s "AgentSession is closing" with v2.0's class name.
 
 **Opening.** Unchanged. The observer tracks it, so participant speech before it plays still
-cancels it, and since `Detach` cancels nothing an unplayed opening plays after any result.
+cancels it, and since `Detach` cancels nothing an unplayed opening plays after any result. A
+realtime model without `per_response_tool_choice`, which only ungated AMD enters, drops the
+opening's `tool_choice=none`: `main` sets the session's tool choice for the reply, and v2.0,
+which sends no session tool choice, empties the session's tools for the opening's response and
+restores the agent's after it, as it sets a DTMF reply's. Other replies asked with `none` keep
+the tools: emptying them is stronger than `main`'s tool choice, which leaves them declared.
 
 **Differences from `main`.**
 

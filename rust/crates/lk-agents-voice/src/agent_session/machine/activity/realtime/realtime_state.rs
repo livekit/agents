@@ -37,7 +37,8 @@ pub struct RealtimeSessionState {
     pub(super) closing: bool,
     ended: bool,
     /// What an AMD decision adds to its reply's responses, by speech, until the speech's player
-    /// closes: its tool follow-ups ask with the same instructions and tools.
+    /// closes: its tool follow-ups ask with the same instructions and tools. AMD's opening on a
+    /// model without per-response tool choice has no tools here.
     pub(super) gated: BTreeMap<SpeechId, super::gated::GatedResponse>,
     /// The gated speech whose tools the server holds in place of the agent's.
     pub(super) tools_for: Option<SpeechId>,

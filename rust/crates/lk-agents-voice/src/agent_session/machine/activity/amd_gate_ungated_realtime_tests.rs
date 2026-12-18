@@ -377,3 +377,52 @@ fn a_backchannel_is_decided_as_without_amd() {
         assert_eq!(server_did(&effects), server_did(&without), "server_vad={}", model.server_vad);
     }
 }
+
+// Catches: the ungated opening's `tool_choice=none` dropped on a model that takes no tool choice
+// per response (Gemini Live, Nova Sonic, Ultravox, Phonic, NVIDIA), so the opening could call the
+// agent's tools. The gated entry refuses such a model; ungated AMD enters. `main` sets the
+// session's tool choice for the reply (`agent_activity.py`); here the session offers no tools for
+// the opening's response and the agent's again after it.
+#[test]
+fn the_ungated_opening_calls_no_tool_without_per_response_tool_choice() {
+    let no_per_response = Model { per_response_tool_choice: false, ..CLIENT_SIDE };
+    let mut driver = rt_driver(no_per_response, true);
+    driver.activity.toolset = std::sync::Arc::new(crate::tool_executor::Toolset {
+        specs: vec![lk_agents_abi::ToolSpec {
+            name: "lookup_account".into(),
+            description: "Look up the account.".into(),
+            json_schema: serde_json::json!({"type": "object"}),
+            flags: Default::default(),
+            provider_tool: None,
+        }],
+        host: None,
+        agent: None,
+    });
+    attach_ungated_with(&mut driver, false, false).expect("the ungated run attaches");
+    let opening = Some(Opening::Instructions("Greet the callee.".into()));
+    let effects = answer(&mut driver, 0, AmdAnswer::Activated { run: RUN, opening });
+    let speech = steps(&effects)
+        .find_map(|s| match s {
+            Step::Gate(GateStep::OpeningBypass { speech }) => Some(*speech),
+            _ => None,
+        })
+        .expect("the opening plays");
+    let commands = sent(&effects);
+    let asked = commands.iter().position(|c| matches!(c, RealtimeCommand::GenerateReply(_)));
+    let emptied = commands
+        .iter()
+        .position(|c| matches!(c, RealtimeCommand::UpdateTools(update) if update.tools.is_empty()));
+    let (Some(emptied), Some(asked)) = (emptied, asked) else {
+        panic!("the opening is asked with no tools on the session: {commands:?}")
+    };
+    assert!(emptied < asked, "the tools leave before the response is asked");
+    let request = responses(&effects)[0].req_id.clone();
+    assert_eq!(responses(&effects)[0].tool_choice, None, "the model takes no choice per response");
+
+    let effects = finish_response(&mut driver, 600, &request, speech);
+    assert_eq!(
+        tool_updates(&effects).last().map(Vec::as_slice),
+        Some(["lookup_account".to_owned()].as_slice()),
+        "the agent's tools come back after the opening: {effects:?}"
+    );
+}

@@ -168,13 +168,25 @@ impl VoiceDriver {
         }
     }
 
-    /// The agent's tools, or `speech`'s gated tools: the agent's with AMD's DTMF tool.
+    /// The agent's tools, or `speech`'s own: the agent's with AMD's DTMF tool, or none.
     fn set_server_tools(&mut self, speech: Option<SpeechId>) {
         let Some(rt) = self.activity.realtime_activity_mut() else { return };
         let gated = speech.and_then(|s| rt.state.gated.get(&s)?.toolset.clone());
         rt.state.tools_for = speech.filter(|_| gated.is_some());
         let tools = gated.as_ref().unwrap_or(&self.activity.toolset).specs.clone();
         self.rt_send(RealtimeCommand::UpdateTools(rt::UpdateTools { tools }));
+    }
+
+    /// A model without per-response tool choice drops the `none` of AMD's opening: the server
+    /// holds no tools while `speech`'s responses run, as `main` sets the session's tool choice
+    /// for the opening.
+    pub(crate) fn realtime_opening_without_tools(&mut self, speech: SpeechId) {
+        let Some(rt) = self.activity.realtime_activity_mut() else { return };
+        if rt.state.caps.per_response_tool_choice {
+            return;
+        }
+        let toolset = Some(Arc::new(Toolset::default()));
+        rt.state.gated.insert(speech, GatedResponse { instructions: None, toolset });
     }
 
     /// Something sent the agent's tools to the server: no gated tools are left on it.

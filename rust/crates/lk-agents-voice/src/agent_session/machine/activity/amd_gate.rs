@@ -398,7 +398,11 @@ impl VoiceDriver {
                 let (instructions, read_back) = (Some(instructions), false);
                 let request =
                     Request::GenerateReply { instructions, tool_choice: forbidden, read_back };
-                self.realtime_request(now, request, None, Some(true), outside)
+                let speech = self.realtime_request(now, request, None, Some(true), outside);
+                if let Some(speech) = speech {
+                    self.realtime_opening_without_tools(speech);
+                }
+                speech
             }
             Opening::Instructions(instructions) => Some(self.start_speech(
                 now,
