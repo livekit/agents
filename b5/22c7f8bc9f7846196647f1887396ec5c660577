@@ -1,0 +1,39 @@
+docs/proposals/amd.md
+  s_bcc348a70aa2a3::t_fe5523b6eaca2b 68,533,630-662,1009-1010
+rust/crates/lk-agents-fuzz/tests/regressions/amd/deferral.rs
+  s_bcc348a70aa2a3::t_6b113ff55333e3 1-150
+rust/crates/lk-agents-fuzz/tests/regressions/amd/mod.rs
+  s_bcc348a70aa2a3::t_49eff9caf5cc3f 7
+rust/crates/lk-agents-voice/src/amd/effects.rs
+  s_bcc348a70aa2a3::t_596191ef8236ea 42-44
+rust/crates/lk-agents-voice/src/amd/machine/deferral_tests.rs
+  s_bcc348a70aa2a3::t_7e4306201c148d 1-320
+rust/crates/lk-agents-voice/src/amd/machine/harness.rs
+  s_bcc348a70aa2a3::t_ae9d88c06a96e8 8
+rust/crates/lk-agents-voice/src/amd/machine/machine_tests.rs
+  s_bcc348a70aa2a3::t_673d352c17c86b 6
+rust/crates/lk-agents-voice/src/amd/machine/mod.rs
+  s_bcc348a70aa2a3::t_3b4e547261e723 18-19,25,28,31,33,168-170,256-258,509,518,626-627,643,670-674,748,764,766,813,815,1024-1025,1037,1162-1165
+rust/crates/lk-agents-voice/src/amd/machine/request.rs
+  s_bcc348a70aa2a3::t_8a959a2e480e9a 1-241
+rust/crates/lk-agents-voice/src/amd/machine/ungated_tests.rs
+  s_bcc348a70aa2a3::t_c6f39759612070 241-243
+tests/host/test_amd.py
+  s_bcc348a70aa2a3::t_47151aa9f8c773 1930-1954
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b522c7f8bc9f7846196647f1887396ec5c660577",
+  "prompts": {},
+  "sessions": {
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
