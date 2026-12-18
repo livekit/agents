@@ -1,0 +1,19 @@
+pyproject.toml
+  s_6365e982212c05::t_67ad5b08908b41 2-7
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f4ef243d561b114f940f913e175277a105cbcb44",
+  "prompts": {},
+  "sessions": {
+    "s_6365e982212c05": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26129-817f-7583-b6a9-e21655945df3",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
