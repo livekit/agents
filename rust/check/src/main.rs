@@ -1,4 +1,4 @@
-//! The `[check]` rules of AGENTS.md "Rust architecture rules" that Clippy and codegen do not
+//! The architecture rules of CODE_STYLE.md that Clippy and codegen do not
 //! cover. Run by `make -C rust check`. Each module lists the rules it checks:
 //!
 //! - [`graph`]: the crate graph, sans-I/O dependency bans, pyo3 dependencies.
@@ -23,9 +23,6 @@ fn main() -> ExitCode {
     if errors.is_empty() {
         return ExitCode::SUCCESS;
     }
-    eprintln!(
-        "{} architecture violation(s); see AGENTS.md \"Rust architecture rules\"",
-        errors.len()
-    );
+    eprintln!("{} architecture violation(s); see CODE_STYLE.md", errors.len());
     ExitCode::FAILURE
 }

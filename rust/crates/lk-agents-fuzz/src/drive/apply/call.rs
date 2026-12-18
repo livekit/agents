@@ -501,11 +501,11 @@ impl Run {
             Input::SetStaticKeyterms { terms } => {
                 api.send(Command::SetStaticKeyterms(terms.clone())).ok()?
             }
-            Input::Dtmf { input, key, digits, confirm, timeout } => match input {
+            Input::Dtmf { input, key, num_digits, confirm, timeout } => match input {
                 DtmfInput::Start => {
                     let reply = api
                         .collect_dtmf(
-                            digits.0 as usize + 1,
+                            num_digits.0 as usize,
                             *confirm,
                             secs(*timeout),
                             lk_agents_abi::voice::workflows::dtmf::DtmfEvent::Pound,

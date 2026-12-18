@@ -1,5 +1,5 @@
 # The base Clippy configuration; the sans-I/O and I/O crates use rust/check/{purity,io}.
-# Tests may unwrap, print and debug (AGENTS.md "Idiomatic Rust").
+# Tests may unwrap, print and debug; library code follows CODE_STYLE.md.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-dbg-in-tests = true

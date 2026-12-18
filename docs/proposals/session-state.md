@@ -5,6 +5,16 @@ Agent.run. The logical schema below is framework-owned; applications use generat
 and store binding. Rust owns transitions and persistence contracts. The implementation
 checklist tracks the native encoding and validation work still required.
 
+## Alignment with declared tasks
+
+The companion [task proposal](a2a-tasks.md) introduces `@task` / `.as_tool()` as the
+successor to AsyncToolset. Conversation state retains work/input references while a separate
+execution owner manages durable attempts and wakeups. Keep the local agent/call schema and
+remote communication scope distinct from a declared task. Ordinary messages and tools can
+have no task; A2A exposure preserves a declared execution's identity. Native agent
+continuations use saved state, not Python stack restoration. These changes do not make
+VoiceTask or arbitrary tool bodies durable by declaration.
+
 ## Expected experience
 
 A person can start a request by voice and return by text through a supported transition.

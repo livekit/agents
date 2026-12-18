@@ -4,6 +4,21 @@ An `Agent` is configuration: instructions, an LLM, tools, output type and
 hooks. It is built once, at import, and shared by every thread in the
 process. It holds no history, and nothing changes it after construction.
 
+## Tracked work (proposed)
+
+An Agent defines reasoning behavior; a run executes one turn; a task owns tracked work
+that can span turns. The [task proposal](proposals/a2a-tasks.md) introduces `@task` and
+`.as_tool()` as the successor to `AsyncToolset`. These APIs await implementation approval.
+An agent can invoke task tools while the frontend continues the conversation. Ordinary
+function calls and direct agent runs do not inherently create tasks.
+
+`RunResult.status` describes the invocation, not every enclosing business task. A task
+adapter first propagates native waiting/approval state, then interprets its final accepted
+output. An agent can use structured output to distinguish a customer question from completed
+work; a synthetic question tool is not required. The
+[Tau example](proposals/a2a-tasks.md#tau-backend-and-imported-agents) shows where that output
+contract belongs. Do not infer task outcomes from arbitrary assistant text.
+
 ## Definition
 
 An agent declares its application context type with `context_type=` and its
@@ -202,7 +217,7 @@ through any parameter annotated with it; the parameter is optional:
 | `ctx.store` | the managed store for explicit `load_context` and `save_context` calls |
 | `ctx.thread` | the durable thread this run belongs to, the same object an `a2a_session` handler gets; raises `RuntimeError` in a direct run without storage; see [threads.md](threads.md) |
 | `ctx.live_session` | the `VoiceSession` of the call, `None` outside a call |
-| `ctx.task_id` | the A2A task ID of the turn, or `None` outside A2A; external operations need an operation-specific idempotency key |
+| `ctx.task_id` | proposed: the optional logical task ID, local or exposed over A2A; absent for ordinary conversation and tool calls. Current implementation supplies an A2A turn ID. External operations still need operation-specific idempotency keys |
 | `ctx.usage` | latest immutable usage snapshot of the owning execution scope; see [usage](usage.md#scope-and-delegation) |
 | `ctx.function_call` | the call being executed, inside a tool |
 | `ctx.update(message, *, silent=False)` | immediately enqueue progress; await admission; the frontend may word or batch it |
@@ -332,13 +347,14 @@ final typed result; `ModelRetry` asks the model to correct its attempted output.
 Output functions resolve already committed effects. Effectful operations have
 their own idempotency contract.
 
-`ctx.execution_id` identifies the conversational task across human turns.
-Each turn has its own run identity. The framework records the execution id on
-the run's input message, so supplied history can retain that correlation. It does
-not grant authority to answer pending input or approve a tool; conversation
-continuation uses the store binding. Otherwise a run starts a new execution at its own
-invocation id. On A2A it is the transport task id, which a frontend can supply by continuing that
-task. On a call it is one id for the whole call.
+`ctx.execution_id` correlates conversational execution across human turns; each attempt
+has its own run identity. It grants no authority to answer pending input or approve a tool;
+conversation continuation uses the store binding. The current A2A runtime aliases this
+correlation to its per-message transport task, and voice uses one ID for the call.
+The proposed task API separates these identities: taskless turns retain execution
+correlation without allocating a task, and declared work retains its task ID across
+attempts. Do not use a call-wide or conversation-wide execution ID as the idempotency key
+for unrelated business operations.
 
 Use the [tool approval gate](tools.md#approval) for effects that require confirmation.
 The booking tool must recheck availability and authorization before committing;

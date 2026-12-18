@@ -19,6 +19,7 @@ pub mod remote_session;
 pub mod resources;
 pub mod session;
 pub mod speech_handle;
+pub mod store;
 pub mod transcription;
 pub mod workflows;
 
@@ -59,13 +60,14 @@ pub use speech_handle::SpeechHandle;
 pub struct VoiceRuntime {
     publications: session::shared::Publications,
     driver: VoiceDriver,
-    storage: Option<Arc<dyn lk_agents_abi::storage::voice::VoiceStorage>>,
+    storage: Option<Arc<dyn lk_agents_abi::voice::store::VoiceStorage>>,
     session_sink: Option<Arc<dyn lk_agents_abi::text_session::SessionStateSink>>,
     delegation: Option<lk_agents_abi::delegation::DelegationOptions>,
     conversation_port: Arc<crate::session::CommandPort>,
     conversation: tokio::sync::mpsc::Receiver<crate::session::SessionCommand>,
     conversation_work: Option<conversation::Work>,
     local_inputs_checkpoint_pending: bool,
+    presentations: std::collections::VecDeque<conversation::Presentation>,
     shared: Arc<SessionShared>,
     /// Where host events and taps go.
     peer: PeerHandle,
@@ -274,6 +276,7 @@ impl VoiceRuntime {
             conversation,
             conversation_work: None,
             local_inputs_checkpoint_pending: false,
+            presentations: Default::default(),
             shared,
             peer,
             forwarder,
@@ -373,6 +376,9 @@ impl VoiceRuntime {
                 result = conversation::checkpointed(&self.conversation_work) => {
                     self.conversation_advanced(result, time.read());
                 },
+                () = conversation::handed(&self.presentations), if self.conversation_work.is_none() => {
+                    self.present_handed();
+                },
                 Some(command) = self.conversation.recv(), if self.conversation_work.is_none() => {
                     self.conversation_command(command);
                 },
@@ -384,6 +390,7 @@ impl VoiceRuntime {
     /// session's tasks, which end at `Closing`, are drained. Returns the names of those still
     /// running at the cleanup bound, which are cancelled.
     pub async fn close(&mut self) -> Vec<String> {
+        self.present_pending().await;
         self.close_conversation();
         let mut undelivered = self.close_queue();
         // `try_recv` may miss a sender between reserving admission and publishing its value.
@@ -754,8 +761,7 @@ impl Drop for VoiceRuntime {
         self.pending_legs.clear();
         self.driver.release_all_providers();
         // The spans end here only when the session never closed; either way they go out below.
-        let abandoned = self.driver.abandon_spans();
-        telemetry::session_ended(self.driver.spans_swept(), abandoned);
+        self.driver.abandon_spans();
         let effects = self.driver.take_outbox();
         self.perform_voice(effects);
         self.calls.clear();

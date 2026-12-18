@@ -7,17 +7,21 @@
 //! Stable item IDs identify revisions; speech IDs correlate requests, while the store owns
 //! database runs and may bind overlapping speeches to one run.
 //!
-//! Checkpoints precede the continuation they protect. A commit waits for outstanding
-//! checkpoints; only its receipt marks the included edits saved. Floor release may precede
-//! tools and persistence: those outcomes still belong to their original speech. Close and
-//! task death must resolve outstanding operations rather than leave an orphaned waiter.
+//! A turn's durable points are its acquire, each tool's intent and result, the speech the person
+//! heard and its commit. A tool's checkpoint precedes the step it protects: its execution, or the
+//! model call that reads its result. Heard speech is saved once its oldest unsaved part is
+//! [`HEARD_SPEECH_SAVE_WINDOW`] old; its final delivery and an interruption's cut ride the
+//! commit. A commit waits for outstanding checkpoints; only its receipt marks the included edits
+//! saved. Floor release may precede tools and persistence: those outcomes still belong to their
+//! original speech. Close and task death must resolve outstanding operations rather than leave
+//! an orphaned waiter.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use lk_agents_abi::errors::ProviderError;
 use lk_agents_abi::storage::StorageError;
-use lk_agents_abi::storage::voice::VoiceHistory;
+use lk_agents_abi::voice::store::VoiceHistory;
 use lk_agents_abi::{ChatItem, Ts};
 use lk_agents_core::agent_run::AgentRunEffect;
 
@@ -34,6 +38,10 @@ mod progress;
 /// How long a speech that ended without reporting its turn (its tasks aborted by the
 /// interruption watchdog or `cancel_tasks`) may still report it before its partition is released.
 pub(crate) const PARTITION_RELEASE_BOUND: Duration = Duration::from_secs(30);
+
+/// Heard speech is durable within this long of being heard: a crash mid-reply loses at most
+/// this much of what the person heard.
+pub(crate) const HEARD_SPEECH_SAVE_WINDOW: Duration = Duration::from_secs(5);
 
 /// A started speech's turn in the thread. A speech waits on its storage only through its
 /// [`Save`], whose every request is answered exactly once (success, failure, or the death of
@@ -65,7 +73,8 @@ enum Save {
 enum TurnEnd {
     /// Committed, then the speech ends with its reply's outcome.
     Commit { outcome: Box<TurnOutcome>, interrupted: bool },
-    /// Abandoned, then the speech ends with its reply's failure.
+    /// The reply failed: what was accepted before it (the person's words) is committed all the
+    /// same, then the speech ends with the failure.
     Abort { error: Box<ProviderError> },
     /// Abandoned; the speech already ended without reporting its turn.
     AbortEnded,
@@ -83,8 +92,8 @@ impl Save {
         match self {
             Save::Reported { end, checkpoints } if checkpoints.is_empty() => {
                 let save = match end {
-                    TurnEnd::Commit { .. } => TurnSave::Commit,
-                    TurnEnd::Abort { .. } | TurnEnd::AbortEnded => TurnSave::Abort,
+                    TurnEnd::Commit { .. } | TurnEnd::Abort { .. } => TurnSave::Commit,
+                    TurnEnd::AbortEnded => TurnSave::Abort,
                 };
                 (Save::Asked { end, edits }, Some(save))
             }
@@ -116,7 +125,8 @@ pub(crate) struct StorageTurns {
     turns: BTreeMap<u64, Turn>,
     /// Each turn's message heard so far.
     progress: BTreeMap<u64, lk_agents_abi::ChatMessage>,
-    progress_dirty: BTreeSet<SpeechId>,
+    /// When each speech's oldest heard but unsaved words were heard.
+    progress_unsaved: BTreeMap<SpeechId, Ts>,
     conversation: progress::ConversationSaves,
 }
 
@@ -165,7 +175,7 @@ impl StorageTurns {
     fn remove(&mut self, n: u64) -> Option<Turn> {
         let turn = self.turns.remove(&n)?;
         self.progress.remove(&n);
-        self.progress_dirty.remove(&turn.speech);
+        self.progress_unsaved.remove(&turn.speech);
         Some(turn)
     }
 }
@@ -175,24 +185,56 @@ impl VoiceDriver {
         self.checkpoint_speech(speech, Some(effect));
     }
 
+    /// The person heard more of `speech`: saved once the oldest unsaved words are
+    /// [`HEARD_SPEECH_SAVE_WINDOW`] old, or sooner with another checkpoint.
     pub(crate) fn storage_progress(&mut self, speech: SpeechId, item: lk_agents_abi::ChatMessage) {
+        let now = self.step.now;
         let storage = &mut self.session.storage;
         if let Some(n) = storage.turn_of(speech)
             && storage.unreported(speech)
         {
             storage.progress.insert(n, item);
-            storage.progress_dirty.insert(speech);
+            if let std::collections::btree_map::Entry::Vacant(unsaved) =
+                storage.progress_unsaved.entry(speech)
+            {
+                unsaved.insert(now);
+                let due = now.saturating_add(HEARD_SPEECH_SAVE_WINDOW);
+                self.set_deadline(Timer::HeardSpeechDue(speech), due);
+            }
             self.flush_progress(speech);
         }
     }
 
-    /// One progress checkpoint at a time: the latest words go once the last one is answered.
+    /// The heard words' window passed.
+    pub(crate) fn heard_speech_due(&mut self, speech: SpeechId) {
+        self.flush_progress(speech);
+    }
+
+    /// One progress checkpoint at a time, once the heard words are due: the latest words go
+    /// once the last checkpoint is answered.
     fn flush_progress(&mut self, speech: SpeechId) {
+        let now = self.step.now;
         let storage = &mut self.session.storage;
-        if storage.running(speech).is_some_and(|checkpoints| checkpoints.is_empty())
-            && storage.progress_dirty.remove(&speech)
-        {
+        let due = storage
+            .progress_unsaved
+            .get(&speech)
+            .is_some_and(|heard| now >= heard.saturating_add(HEARD_SPEECH_SAVE_WINDOW));
+        if due && storage.running(speech).is_some_and(|checkpoints| checkpoints.is_empty()) {
             self.checkpoint_speech(speech, None);
+        }
+    }
+
+    /// The heard words' window passes for `speech`, as its timer fires.
+    #[cfg(test)]
+    pub(crate) fn heard_speech_window_passes(&mut self, speech: SpeechId) {
+        self.step.now = self.step.now.saturating_add(HEARD_SPEECH_SAVE_WINDOW);
+        self.heard_speech_due(speech);
+    }
+
+    /// Nothing heard is left unsaved for `speech`.
+    fn progress_saved(&mut self, speech: SpeechId) {
+        if self.session.storage.progress_unsaved.remove(&speech).is_some() {
+            self.clear_deadline_if_set(Timer::HeardSpeechDue(speech));
         }
     }
 
@@ -201,12 +243,13 @@ impl VoiceDriver {
         if let Some(n) = storage.turn_of(speech) {
             storage.progress.remove(&n);
         }
-        storage.progress_dirty.remove(&speech);
+        self.progress_saved(speech);
     }
 
     /// Saves the conversation so far for a running turn; `effect`, the reply's next step, runs
     /// once the checkpoint is answered. A turn still taking the partition holds the step until
-    /// it is taken; one that has nothing left to save hands it on at once.
+    /// it is taken; one that has nothing left to save hands it on at once, as does a model call
+    /// with no tool result to protect.
     fn checkpoint_speech(&mut self, speech: SpeechId, effect: Option<AgentRunEffect>) {
         let storage = &mut self.session.storage;
         if let Some(n) = storage.turn_of(speech)
@@ -215,10 +258,13 @@ impl VoiceDriver {
             held.extend(effect);
             return;
         }
-        storage.progress_dirty.remove(&speech);
-        if storage.running(speech).is_none() {
+        if storage.running(speech).is_none()
+            || effect.as_ref().is_some_and(|effect| !self.protects_tool_steps(speech, effect))
+        {
             return self.hand_on(speech, effect.into_iter().collect());
         }
+        self.progress_saved(speech);
+        let storage = &mut self.session.storage;
         let checkpoint = storage.next_sequence();
         let checkpoints = storage.running(speech).expect("the save is running");
         checkpoints.insert(checkpoint, effect);
@@ -229,6 +275,19 @@ impl VoiceDriver {
             agent: self.activity.agent_name().to_owned(),
             history,
         });
+    }
+
+    /// A tool's execution needs its intent saved, and a model call the tool results it reads;
+    /// a turn's first model call reads none.
+    fn protects_tool_steps(&self, speech: SpeechId, effect: &AgentRunEffect) -> bool {
+        match effect {
+            AgentRunEffect::PlanRequest { .. } => self
+                .checkpoint_reply_items()
+                .filter(|(reply, _)| *reply == speech)
+                .flat_map(|(_, items)| items)
+                .any(|item| matches!(item, ChatItem::FunctionCallOutput(_))),
+            _ => true,
+        }
     }
 
     /// The conversation as the session will hold it with what the turns have in flight: the

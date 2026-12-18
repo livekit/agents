@@ -14,6 +14,25 @@ and judging; the SDK also supports tests and evaluations without a simulation.
 Agent execution and result types are defined in [agents.md](agents.md).
 Simulation callbacks belong to the [server entrypoint](server.md) lifecycle.
 
+## Task API acceptance coverage (proposed)
+
+The [task design](proposals/a2a-tasks.md#implementation-and-review-gates) is docs-only until
+approved. Its implementation must exercise the shared production lifecycle through public
+APIs in each binding: taskless chat/tools, task.as_tool admission, handoff, input/resume,
+concurrent work, observer detachment and explicit cancellation. Direct Message peers must
+remain distinguishable from task updates.
+
+Use controlled failures for retries before/after task creation, saved input across workers,
+stale attempt completion and uncertain external effects. Cover handler/state migration and
+retention/wakeup behavior before claiming long-running recovery. Tau checks must preserve
+domain schemas/execution and exclude evaluator data from agent-visible context.
+
+Handle-return coverage must include running/completed work, duplicate attachment,
+agent handoff, frontend close/restore, input while offline, multiple authorized observers,
+completion racing subscription, and a crash after start but before handle return. Updates
+must not force one model call or spoken announcement per event. No runtime tests or fixtures
+are added by the docs PR.
+
 ## Programmatic tests
 
 Keep small tests close to application code. Run the agent with `agent.run(...)`

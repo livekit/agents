@@ -326,7 +326,7 @@ impl Queue {
         if trail.last.len() == TRAIL {
             trail.last.pop_front();
         }
-        trail.last.push_back((self.sched.dispatches(), kind));
+        trail.last.push_back((self.sched.num_dispatches(), kind));
     }
 
     /// FNV-1a over the dispatch's kind and identity (an event's arrival, a task's id).

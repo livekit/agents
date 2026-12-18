@@ -6275,6 +6275,61 @@
   ],
   "groups": [
     {
+      "name": "product_stats_resource",
+      "brief": "What every product statistics export says of its process.",
+      "attributes": [
+        {
+          "key": "service.name",
+          "type": "string",
+          "required": true,
+          "registry": "otel"
+        },
+        {
+          "key": "lk.productstats.framework.version",
+          "type": "string",
+          "required": true
+        },
+        {
+          "key": "lk.productstats.python.version",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "lk.productstats.os",
+          "type": "string",
+          "required": true
+        },
+        {
+          "key": "lk.productstats.arch",
+          "type": "string",
+          "required": true
+        },
+        {
+          "key": "lk.productstats.runner.launch",
+          "type": "string",
+          "required": true,
+          "members": [
+            "dev",
+            "console",
+            "simulation",
+            "start",
+            "none"
+          ]
+        },
+        {
+          "key": "lk.productstats.runner.kind",
+          "type": "string",
+          "required": true,
+          "members": [
+            "production",
+            "development",
+            "ci",
+            "unknown"
+          ]
+        }
+      ]
+    },
+    {
       "name": "session_identity",
       "brief": "The session's identity, stamped by the exporter on every span, log record and Cloud measurement of its job (and, without the room name, on the Cloud resource). Never set by a declaration.",
       "attributes": [

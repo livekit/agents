@@ -63,7 +63,7 @@ impl Turn {
         pause: Option<std::time::Duration>,
     ) -> Result<Completion, StorageError> {
         let lease =
-            call.run.as_ref().and_then(Run::lease).cloned().ok_or_else(|| {
+            call.run.as_ref().and_then(|run| run.lease()).cloned().ok_or_else(|| {
                 StorageError::Invalid("live scheduling lost its fenced run".into())
             })?;
         lease.check()?;
@@ -136,7 +136,7 @@ impl Turn {
                     .iter()
                     .map(lk_agents_abi::llm::chat_context::protocol::encode_chat_item)
                     .collect();
-                let result = call.run()?.checkpoint_session(write.state, history).await;
+                let result = call.run()?.checkpoint(write.state, history).await;
                 let _ = write.reply.send(result.clone());
                 result?;
             }

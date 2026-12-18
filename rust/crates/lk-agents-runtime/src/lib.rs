@@ -48,6 +48,7 @@ pub mod delegation;
 pub mod host;
 pub mod mcp;
 mod output_validation;
+pub mod persistence;
 pub mod process;
 pub mod recording;
 mod session;

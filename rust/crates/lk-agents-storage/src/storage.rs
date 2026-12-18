@@ -21,13 +21,10 @@ use tokio::sync::OnceCell;
 use crate::backends::agentdb::{AgentDbOptions, AgentDbStorage, TokenMinter};
 use crate::backends::sqlite::{SqliteStorage, Workers};
 use crate::backends::with_thread;
-use crate::context::store::ContextStore;
 use crate::thread::LeaseTiming;
 use crate::thread::db::{ItemPage, TaskPage, TaskQuery};
-use crate::voice::VoiceStore;
 use crate::{CommitOptions, ItemRow, Run, RunOptions, RunOutcome, Storage, Thread, Unapplied};
-use lk_agents_abi::storage::context::ContextScope;
-use lk_agents_abi::storage::context::ContextScopeWrite;
+use lk_agents_abi::storage::context::{ContextScope, ContextScopeWrite};
 use serde_json::Map;
 
 /// What the lazily opened backend is built from.
@@ -140,26 +137,6 @@ pub struct Namespace {
 const LOCAL_PAGE: i64 = 100;
 
 impl Namespace {
-    /// A call's partition, its turns' health metrics recorded under the call's span `cx`.
-    pub async fn voice_store(
-        &self,
-        thread_id: String,
-        partition_key: String,
-        initial_history: Option<Vec<lk_agents_abi::ChatItem>>,
-        cx: lk_agents_abi::telemetry::Cx,
-        activation: Option<ContextStore>,
-    ) -> Result<VoiceStore, StorageError> {
-        VoiceStore::bound_with_activation(
-            self.storage().await?,
-            thread_id,
-            partition_key,
-            initial_history,
-            cx,
-            activation,
-        )
-        .await
-    }
-
     async fn backend(&self) -> Result<&Backend, StorageError> {
         self.backend
             .get_or_try_init(|| async {
@@ -195,6 +172,11 @@ impl Namespace {
                 })
             })
             .await
+    }
+
+    /// The span its operations' health metrics record under.
+    pub fn cx(&self) -> lk_agents_abi::telemetry::Cx {
+        self.cx.clone()
     }
 
     /// The namespace's backend, opened on first use.
@@ -317,7 +299,6 @@ pub(crate) async fn thread_tasks(
 
 impl HostStorageClass for Namespace {
     type Thread = Thread;
-    type ContextActivation = ContextStore;
     type ThreadServer = crate::http::ThreadServer;
     type Env = ProcessEnv;
 
@@ -326,11 +307,15 @@ impl HostStorageClass for Namespace {
         api_key: String,
         api_secret: String,
         port: u16,
-    ) -> Result<Self::ThreadServer, StorageError> {
+    ) -> Result<Option<Self::ThreadServer>, StorageError> {
         if !matches!(self.config, Config::Local { .. }) {
             return Err(StorageError::Invalid(
                 "the local ThreadService requires SQLiteStorage".into(),
             ));
+        }
+        if api_key.is_empty() || api_secret.is_empty() {
+            log::info!(target: lk_agents_abi::LOG_TARGET, "local thread service off: it needs LIVEKIT_API_KEY and LIVEKIT_API_SECRET");
+            return Ok(None);
         }
         crate::http::ThreadServer::start(
             self.storage().await?,
@@ -340,6 +325,7 @@ impl HostStorageClass for Namespace {
             port,
         )
         .await
+        .map(Some)
     }
 
     fn new(
@@ -501,28 +487,6 @@ impl HostStorageClass for Namespace {
 
     async fn open(&self, thread_id: String) -> Result<Thread, StorageError> {
         Ok(self.storage().await?.open(&thread_id).await?.with_holder(&self.holder))
-    }
-
-    async fn _core_context_store(
-        &self,
-        thread_id: String,
-        partition_key: String,
-    ) -> Result<Self::ContextActivation, StorageError> {
-        ContextStore::bound(self.storage().await?, thread_id, partition_key, self.cx.clone()).await
-    }
-
-    async fn _core_turn_store(
-        &self,
-        thread_id: String,
-        partition_key: String,
-        scopes: Vec<ContextScope>,
-        routing_state: Option<Value>,
-        read_only: bool,
-    ) -> Result<Self::ContextActivation, StorageError> {
-        let storage = self.storage().await?;
-        let cx = self.cx.clone();
-        ContextStore::turn(storage, thread_id, partition_key, scopes, routing_state, read_only, cx)
-            .await
     }
 
     async fn aclose(&self) {

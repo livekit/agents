@@ -10,6 +10,37 @@ Application-facing field saves and independently committed business records
 follow the [context transaction contract](../persistence.md#application-records-and-transactions).
 The storage sections below define how managed transport writes are implemented.
 
+## Task storage separation (proposed)
+
+The [task design](../proposals/a2a-tasks.md) changes the current transport coupling described
+below. It is a docs-only target, not a schema migration. Admission and retry deduplication
+must use request receipts even when no task exists; execution attempts retain their own
+IDs. Logical task identity is optional until work is accepted and stable across attempts.
+
+Persist task input, serializable continuation, pending-input occurrence, terminal output,
+handler/state version, wakeup facts and fenced execution ownership. Create/transition state
+before publishing it. Promotion links the existing receipt to one task atomically; retries
+on another worker return the same context and saved Message or task. A stale owner cannot
+complete or resume canceled work. Do not silently merge waiting work into a new message's task.
+
+A waiting task holds no lease, process, browser object or stream. Independent execution
+ownership redispatches recorded work after a valid input/event/timer. Define storage parity,
+durable wakeups, retention beyond thread idle TTL, and handler migration before claiming
+week-long execution. Task records alone are not a workflow executor. External effects still
+need operation-specific idempotency.
+
+A managed tool returning TaskHandle also needs a durable conversation attachment. Persist
+originating calls, task reference, observed revisions/cursor and pending-input correlation
+before acknowledging the tool result. Reconcile task snapshots with new events to cover
+completion racing subscription. Recover start-before-return through accepted request/origin
+receipts; do not launch another task after an ambiguous start. Repeated attachment must not
+multiply deliveries, and answer reservation must remain single-consumption across observers.
+The exact storage/transaction design remains part of implementation review.
+
+The table/schema and per-message TaskWrite path below describe the current implementation.
+Their migration must preserve history, request batching, authorization, fencing and
+worker-loss handling while removing mandatory task rows. Exact schema/resume APIs await review.
+
 ## Configuration
 
 `Storage` is a host-neutral Rust trait, exposed as the public abstract storage
@@ -58,7 +89,9 @@ The engine has three layers:
 | Shared `Thread`, `Partition`, `Run` and `Lease` | Typed reads, submission, partition acquisition and renewal, fencing and managed commits           |
 | `ThreadDbConnection`                       | Execute the shared engine's reads and atomic statement batches against Cloud or local SQLite |
 
-`lk-agents-storage` is a plain async crate that owns all database interaction:
+`lk-agents-storage` is a plain async crate that owns all database interaction and knows
+nothing about sessions, voice or chat routing: a run's state is opaque JSON, written only
+when its bytes changed, beside immutable keyed values the state may refer to. It owns
 both backends, retries, fencing, lease renewal, resolution of lost
 acknowledgments, pools and resources, reaching the network through
 `lk-agents-net`. Every failure is a precise typed error: a database failure is
@@ -78,13 +111,17 @@ The crate groups implementation by responsibility:
 | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `backends/`  | Backend contracts; `agentdb/` and `sqlite/` each hold the backend (`mod.rs`) and its connection (`connection.rs`), and SQLite its cross-process `lifecycle.rs`                         |
 | `thread/`    | `Thread` (`mod.rs`), `Partition` (`partition.rs`), `Run` and its commit (`run.rs`), lease ownership (`lease.rs`), batched operations (`db.rs`) and every thread-database statement (`schema.rs`) |
-| `context/`   | Context scope validation and activation (`mod.rs`), the host's field store (`store.rs`) and application transactions (`transaction.rs`)                                                |
+| `context.rs` | Context scope rows, the state size budget and application statements                                                                                                                  |
 | `storage.rs` | The host's `Storage` class, `ctx.thread`, and the thread and run handles                                                                                                               |
-| `voice.rs`   | Voice-session storage over a thread partition                                                                                                                                               |
 | `http/`      | Generated ThreadService contract, request handling and the local listener                                                                                                              |
 | `sql.rs`     | Bound statements, typed results, row decoding and schema splitting                                                                                                                     |
 | `cursor.rs`  | Opaque page cursors                                                                                                                                                                    |
 | `testing.rs` | Test support: temporary local storage and thread fixtures                                                                                                                              |
+
+The session layer over it lives in `lk-agents-runtime`: `persistence/` holds the field store
+(`context/`), the routing state (`session_state/`), its compact snapshot (`snapshot.rs`:
+`SessionRun` hydrates a run's state as it opens and packs it as it writes) and the bindings;
+`voice/store/` is the voice session's store.
 
 SQL is declared with `statement!` beside the database it runs on: the thread database's in
 `thread/schema.rs`, the local registry's in `backends/sqlite/mod.rs`.
@@ -171,6 +208,15 @@ proof of rollback. The engine applies the existing run-id idempotency and
 version/fence rules when resolving uncertain outcomes and reports an outcome it
 cannot resolve as `Uncertain`. Both backends enforce
 the same schema compatibility, serialization limits and storage error contract.
+
+### Write retry contract
+
+- Writes use `Resend` with the same idempotency key across retries.
+- Only a connection that actually sent a write constructs `Unacknowledged::sent`; other
+  layers preserve the uncertainty they receive.
+- Lease-free writes check the run's `run_ended` state so repeated application adds no effects.
+- Resending an already-applied write returns success.
+- `Uncertain` reaches the caller only after retries are exhausted and the outcome is still unknown.
 
 ## Reading thread items and tasks
 
@@ -315,10 +361,12 @@ mechanism requires application code to manage another public queue API.
 A partition has exactly one writer at a time, held two ways:
 
 - **The lease.** A run takes the partition's lease before it loads anything and
-  keeps it until its commit. The lease lives for 10 seconds and the holder
-  renews it every 3; both are storage options. The renewal interval must be
+  keeps it until its commit. The lease lives for 30 seconds. Every fenced
+  checkpoint renews it, and the holder sends a renewal only after 10 seconds
+  without one. Both durations are storage options. The renewal interval must be
   positive and less than half the TTL, leaving room for a renewal request
-  before expiry. A worker that dies stops renewing, allowing takeover after expiry.
+  before expiry. A worker that dies stops renewing, allowing takeover after expiry:
+  within 30 seconds of its last write or renewal.
 - **The fence.** Every commit is conditional on the version the run loaded
   and on its lease token, and bumps the version. A run that outlived its
   ownership and finds its token or version replaced gets `VersionConflict`
@@ -329,8 +377,9 @@ Renewal uses monotonic deadlines anchored immediately before the database
 request starts, including the initial acquisition. Time waiting for an acknowledgment
 consumes the ownership budget. Requests run on a start-to-start cadence and are bounded
 by both the renewal interval and the remaining budget; retryable failures never extend
-that budget. A successful renewal received before the deadline establishes a new budget
-from that request's start time.
+that budget. A successful renewal or checkpoint received before the deadline establishes a
+new budget from that request's start time, and the next renewal waits a full interval from
+it.
 
 Once the local ownership deadline passes, or the database reports that the token
 was replaced or released, the handle reports `LeaseLost`. Loss is terminal for that
@@ -371,8 +420,8 @@ commit append-only, with no fence, and write no state.
 ### Voice and text share a partition
 
 A store-bound `VoiceSession` and a text endpoint selecting the same thread and
-partition share the database's ownership boundary. Voice can acquire ownership
-to checkpoint recognition before a reply exists; overlapping speeches can keep
+partition share the database's ownership boundary. Voice acquires ownership when
+a speech starts or an accepted turn with no reply saves; overlapping speeches can keep
 the same run alive until their work settles. Text requests wait under the
 endpoint's admission policy while that ownership is held. Each acquisition
 reconciles committed transport history before execution. Application code must
@@ -409,9 +458,15 @@ effects have their own commit boundaries.
   nothing.
 - **Checkpoint.** A bound session writes accepted conversation progress under its existing
   fence without advancing the partition version, ending its task, saving ordinary application
-  fields or releasing the lease. Immutable `session_item` journal entries hold referenced
-  history revisions. Private forks can retain an older revision of an edited item. Only the
-  compact routing state and its references count against the context-state budget.
+  fields or releasing the lease. It renews the lease, and leaves the routing state as stored
+  when it did not change. The routing state's root history refers to the partition's
+  `items` rows written with it, so a voice conversation is stored once in `items` and once in
+  the journal; a row carries every field of its item (metrics and a call's group the protocol
+  has no field for ride its `extra`), so it reads back as written. Other content (private
+  frames, a dialogue ordered apart from the rows, remote work) is immutable `value` journal
+  entries keyed by a hash of their JSON: equal content is one entry, written once, and a
+  private fork can retain an older revision of an edited item. Only the compact routing state
+  and its references count against the context-state budget.
 - **Fail.** A run that raises discards its uncommitted suffix and staged app writes, records
   `run_ended` and releases the lease. Previously committed conversation checkpoints remain.
   When it raised a storage error (the database lost, or
@@ -439,37 +494,36 @@ effects have their own commit boundaries.
 
 Text streaming checkpoints coalesce at 250 ms or 64 KiB of new text and flush at execution
 boundaries. Incomplete replies retain their stable item id and are marked interrupted. Voice
-pipeline progress records delivered speech segments, with final delivery/truncation replacing
-the partial item. Generated but unheard text is never stored as completed speech. A stored
+records heard speech within 5 seconds of its being heard, not per segment; final delivery and
+truncation ride the turn's commit, replacing the partial item. A crash mid-reply loses at most
+the last 5 seconds of what was heard. Generated but unheard text is never stored as speech. A stored
 tool call without a result requires reconciliation before new execution; recovery does not
 replay its body automatically.
 
 ### Session checkpoints and reconciliation
 
 Persistence serves both session kinds. A session decides when its state is ready
-to save; storage owns database runs, reconciliation, item diffs, fencing and retries.
+to save and how it is packed; storage owns database runs, item diffs, fencing and retries.
 
 Voice's `agent_session::storage` coordinator owns checkpoint timing and receipt
-barriers for recognition, delivered speech and tool steps. `VoiceStore` is the
-storage adapter for overlapping speech owners and recognition recovery.
+barriers for delivered speech and tool steps. The runtime's `VoiceStore` is the
+storage adapter for overlapping speech owners.
 `SessionBinding` owns explicit binding, live session views and text checkpoint
 publication through `ContextStore` and native `SessionState`. Both adapters use
 the shared `Run` for database history baselines, item diffs, fenced writes and
 write identity. Runtime executes correlated effects and returns acknowledgments,
 including task death.
 
-Unaccepted recognition is a draft. A bound voice session checkpoints its latest text into
-`pending_user_turns` in the persisted voice state, independently of whether an assistant reply
-exists. Drafts do not enter model-visible history. Acceptance moves the words into conversation
-history with the same item ID and clears the pending projection. A turn accepted without a
-reply still saves. On recovery, the store reconciles pending words under the acquired lease;
-stable IDs prevent inserting them twice.
+A voice turn's durable points are its acquire, each tool's intent and result, heard speech and
+its commit. Recognition is not saved before its turn is accepted, and the accepted user item is
+saved with the turn's first checkpoint or its commit: a crash before then loses the user's
+words, never what the agent said. A turn accepted without a reply still saves.
 
 The [public persistence contract](../persistence.md) defines binding, snapshots,
 explicit application saves and transaction boundaries. Both session adapters
 use the shared run/checkpoint machinery below.
 
-Voice additionally checkpoints live recognition and delivered playback. A save carries concrete
+Voice additionally checkpoints delivered playback. A save carries concrete
 items and a submission sequence, rather than asking storage to guess which user turn to save.
 The database compares stable IDs, payloads and positions against the run's loaded baseline.
 Already stored items are unchanged unless their accepted revision or position changed.
@@ -490,7 +544,8 @@ window is promised. Immutable history revisions and message/task receipts remain
 thread's lifetime. Consumed inbox rows are deleted in a fenced commit once their task is terminal;
 retries still resolve through the retained task receipt. Nonterminal rows are retained.
 Internal applied-write receipts have a 24-hour horizon, exceeding the bounded write-resolution
-period. History pruning must preserve every referenced item revision and ordered history list.
+period. History pruning must preserve every referenced item revision and ordered history list,
+and the `items` rows a routing state's root history refers to.
 
 ### Application writes and failure boundaries
 
@@ -556,8 +611,8 @@ databases and the threads service mints `AT_` ids and manages thread metadata.
 | Argument                | Environment variable when omitted                                                                                   |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------- |
 | `api_key`, `api_secret` | `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`                                                                             |
-| `lease_ttl`             | a `timedelta`; `LIVEKIT_AGENTDB_LEASE_TTL` in seconds, else 10 seconds                                              |
-| `renew_interval`        | a `timedelta`; `LIVEKIT_AGENTDB_RENEW_INTERVAL` in seconds, else 3 seconds; positive and less than half `lease_ttl` |
+| `lease_ttl`             | a `timedelta`; `LIVEKIT_AGENTDB_LEASE_TTL` in seconds, else 30 seconds                                              |
+| `renew_interval`        | a `timedelta`; `LIVEKIT_AGENTDB_RENEW_INTERVAL` in seconds, else 10 seconds; positive and less than half `lease_ttl` |
 | `holder`                | this worker's lease holder id, `<hostname>-<pid>` by default                                                        |
 
 #### Connection and authentication
@@ -697,11 +752,11 @@ One journal per thread, shared by every partition. Each event carries:
 
 | Event                     | What it records                                                                                                       |
 | ------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `run_started`             | a run began: its task id and channel. A `run_started` with no `run_ended` after it is how an interrupted run is found |
+| `run_started`             | a run began: its optional task id and channel. A `run_started` with no `run_ended` after it is how an interrupted run is found |
 | `run_ended`               | how the run ended: `outcome` (`completed`, `input-required`, `failed`, `canceled`, `rejected`) and `reason`           |
 | `usage`                   | the run's model requests, tokens and tool calls                                                                       |
 | `conversation_item_added` | an item entered the history: a message, a function call, a function call output                                       |
-| `session_item`            | an immutable item revision or ordered list of revision references used by compact session routing |
+| `value`                   | an immutable value a partition's state refers to by key: the session snapshot's item revisions and revision lists |
 | `tool_execution_updated`  | one call's lifecycle: started, a progress update from `ctx.update()`, ended                                           |
 | `error`                   | a failure the runtime recorded                                                                                        |
 

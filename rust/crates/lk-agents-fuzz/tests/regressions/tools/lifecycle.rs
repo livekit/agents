@@ -15,7 +15,7 @@ mod canonical_terminal_tool_result {
         AgentText, Input, Millis, Ref, ToolAnswer, ToolArgs, TurnMode, UserText,
     };
     use lk_agents_fuzz::record::{Detail, Kind};
-    use lk_agents_runtime::storage::session_binding::SessionBinding;
+    use lk_agents_runtime::persistence::session_binding::SessionBinding;
     use lk_agents_voice::events::SessionEvent;
 
     const QUESTION: &str = "Which day?";

@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import signal
 import sys
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from livekit.agents.a2a import AgentClient
 
 from ..resources import STARTUP_SECONDS, Child, child_process, finish_cleanup
 from ..sfu import KEY, SECRET
-from .providers import SITE, Providers
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -25,7 +27,8 @@ if TYPE_CHECKING:
 
 
 class RunningApp:
-    """An ordinary SDK application process; restarting preserves its environment and data."""
+    """An ordinary SDK application process; restarting preserves its environment, data and
+    address."""
 
     def __init__(
         self, module: str, directory: Path, env: dict[str, str], voice: bool, python: str
@@ -63,9 +66,14 @@ class RunningApp:
                     raise RuntimeError(self.child.log.read_text())
                 await asyncio.sleep(0.01)
         self.url = json.loads(marker.read_text())["url"]
+        if self.url:
+            self.env.setdefault("E2E_PUBLIC_PORT", str(urlsplit(self.url).port))
 
     async def stop(self) -> None:
         if self._process is not None:
+            # a paused process wakes to stop
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                self._signal(signal.SIGCONT)
             process, self._process = self._process, None
             await process.__aexit__(None, None, None)
 
@@ -77,6 +85,26 @@ class RunningApp:
     async def restart(self) -> None:
         await self.stop()
         await self.start()
+
+    def pause(self) -> None:
+        """Freeze the whole process group, as a hung host: its sockets stay open, unanswered."""
+        self._signal(signal.SIGSTOP)
+
+    def resume(self) -> None:
+        self._signal(signal.SIGCONT)
+
+    def shut_down(self) -> None:
+        """Begin a clean shutdown, as a deployment's stop does; `exited()` waits for its end."""
+        self._signal(signal.SIGINT)
+
+    async def exited(self, timeout: float) -> None:
+        assert self.child is not None, "the application never started"
+        async with asyncio.timeout(timeout):
+            await self.child.process.wait()
+
+    def _signal(self, sig: signal.Signals) -> None:
+        assert self.child is not None, "the application never started"
+        os.killpg(self.child.process.pid, sig)
 
 
 class E2E:
@@ -94,14 +122,11 @@ class E2E:
         env: Mapping[str, str] | None = None,
         voice: bool = False,
         python: str = sys.executable,
-        path: Path | None = None,
-        providers: Providers | None = None,
         project: bool = False,
     ) -> RunningApp:
-        """Run `module` (importable from `path` when given) in its own process. `providers`
-        replaces its inference models and speech before it is imported. `project` runs it
-        against the configured LiveKit project (`LIVEKIT_URL`, key and secret): its rooms,
-        endpoint routing and AgentDB, instead of the isolated SFU and local credentials."""
+        """Run `module` in its own process. `project` runs it against the configured LiveKit
+        project (`LIVEKIT_URL`, key and secret): its rooms, endpoint routing and AgentDB, instead
+        of the isolated SFU and local credentials."""
         self._apps += 1
         directory = self.directory / f"app-{self._apps}"
         directory.mkdir()
@@ -124,12 +149,6 @@ class E2E:
             child_env.pop(name, None)
         name = "e2e-" + uuid.uuid4().hex
         roots = [str(ROOT / "python/livekit-agents"), str(ROOT)]
-        if path is not None:
-            roots.insert(0, str(path))
-            child_env["E2E_APP_MAIN"] = "1"
-        if providers is not None:
-            roots.insert(0, str(SITE))
-            child_env.update(providers.environment())
         if project:
             child_env["LIVEKIT_URL"] = os.environ["LIVEKIT_URL"]
         else:

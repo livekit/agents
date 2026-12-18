@@ -128,6 +128,36 @@ async fn a_dropped_run_releases_its_lease() {
     assert_eq!(outcome(&thread, "r3").await, Some(RunOutcome::Canceled), "the dropped run ended");
 }
 
+/// A held partition is polled after 100 ms, then 200 ms. The second pause crosses the
+/// 250 ms deadline. Only a transport failure during a poll before that deadline matters.
+#[tokio::test(start_paused = true)]
+async fn a_waiter_stops_polling_a_held_partition_at_its_deadline() {
+    for outage_ms in [50, 150] {
+        let db = database();
+        let owner = Holder::new("a");
+        let (thread, faults) = faulty(&db, &owner).await;
+        let holder = handle(&db).await;
+        let mut held = holder.partition(PARTITION_KEY).open(reject("r1"), &owner).await.unwrap();
+        let lane = thread.partition(PARTITION_KEY);
+        let waiter = Holder::new("b");
+        let timeout = Duration::from_millis(250);
+        let opts = RunOptions { wait_timeout: timeout, ..RunOptions::new("r2", "") };
+        let started = tokio::time::Instant::now();
+        let (result, ()) = tokio::join!(lane.open(opts, &waiter), async {
+            tokio::time::sleep(Duration::from_millis(outage_ms)).await;
+            faults.unreachable_for(Duration::from_secs(1));
+        });
+        let error = result.err().expect("the partition is held");
+        if outage_ms == 50 {
+            assert!(matches!(error, StorageError::Unavailable(_)), "{error}");
+        } else {
+            assert!(matches!(error, StorageError::Rejected { .. }), "{error}");
+            assert_eq!(started.elapsed(), timeout);
+        }
+        held.commit(CommitOptions::default()).await.unwrap();
+    }
+}
+
 /// A waiting acquire notices another worker's release, over another connection, within one
 /// poll pause.
 #[tokio::test(start_paused = true)]
@@ -277,7 +307,7 @@ async fn checkpoint_lost_ack_retries_once_and_abort_keeps_the_committed_prefix()
     let item =
         crate::thread::tests::message("partial", ChatRole::Assistant, "accepted prefix").payload;
     fault.fail_next_commit(WriteFault::LoseAckAfter);
-    run.checkpoint_session(json!({"accepted": 1}), vec![item]).await.unwrap();
+    run.checkpoint(json!({"accepted": 1}), vec![item]).await.unwrap();
     assert_eq!(thread.partition(PARTITION_KEY).history().await.unwrap().len(), 1);
     assert_eq!(
         thread

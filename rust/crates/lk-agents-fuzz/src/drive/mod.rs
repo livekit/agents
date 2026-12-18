@@ -259,6 +259,8 @@ pub struct StorageSetup {
     /// takes answered after the interruption watchdog, and outages, a quarter of which outlast
     /// the lease.
     pub faults: bool,
+    /// No other worker's text turn moves the partition: the history is only the call's own.
+    pub alone: bool,
     /// The database unreachable over `[from, from + len)` ms of the call, as `(from, len)`.
     pub outage: Option<(u64, u64)>,
     /// Writes sent over `[from, from + len)` ms of the call apply, and their answers are lost.
@@ -272,6 +274,9 @@ pub struct StorageSetup {
     pub checkpoint_answer_ms: Option<(u64, u64)>,
     /// Immutable session-content reads answer this long after the query applied.
     pub session_read_answer_ms: Option<u64>,
+    /// Record every write the call's connections applied, with the partition as it left it:
+    /// what a crash right after that write would keep.
+    pub trace_writes: bool,
 }
 
 /// The pre-connect buffer wait the room's legs run with: shorter than the half second of frames

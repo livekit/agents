@@ -1,10 +1,16 @@
 use std::time::{Duration, SystemTime};
 
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use livekit_token::{
     AccessToken, AccessTokenError, AgentDatabaseGrants, AgentThreadGrants, Claims, InferenceGrants,
     ObservabilityGrants, TokenVerifier, VideoGrants,
 };
 use lk_agents_abi::errors::{ApiError, ErrorKind};
+use lk_agents_abi::telemetry::record::JobKey;
+use lk_agents_abi::worker::TokenRefused;
+use serde_json::{Map, Value};
+
+use crate::job_token::{self, INFERENCE_CLAIMS, OBSERVABILITY_CLAIMS};
 
 // Renewal preserves the verified claim document, including future server restrictions.
 
@@ -155,17 +161,43 @@ pub fn database_token(
 
 pub const INFERENCE_TOKEN_TTL: Duration = Duration::from_secs(600);
 
-/// The LiveKit Inference gateway's bearer: identity `agent`, allowed to perform inference.
-pub fn inference_bearer(api_key: &str, api_secret: &str) -> Result<String, ApiError> {
-    inference_bearer_with_ttl(api_key, api_secret, INFERENCE_TOKEN_TTL)
+/// Returns true in token mode: a worker token is set, and no API key and no API secret. With a
+/// key or a secret, the process runs in key mode, even when a worker token is set.
+pub fn token_mode(api_key: &str, api_secret: &str, token: &str) -> bool {
+    !token.is_empty() && api_key.is_empty() && api_secret.is_empty()
 }
 
-/// An inference credential with the connection's requested lifetime.
+/// Returns true when a client with `api_key` and `api_secret` uses job tokens: this process runs
+/// in token mode (`LIVEKIT_TOKEN`) and the client has no key pair of its own.
+pub fn uses_job_token(api_key: &str, api_secret: &str) -> bool {
+    let token = crate::env::server_setting("LIVEKIT_TOKEN").unwrap_or_default();
+    token_mode(api_key, api_secret, &token)
+}
+
+/// Returns the bearer for the LiveKit Inference gateway, with identity `agent` and the grant to
+/// perform inference.
+///
+/// In token mode, this is the current inference token of `job`.
+pub fn inference_bearer(
+    job: Option<&JobKey>,
+    api_key: &str,
+    api_secret: &str,
+) -> Result<String, ApiError> {
+    inference_bearer_with_ttl(job, api_key, api_secret, INFERENCE_TOKEN_TTL)
+}
+
+/// Returns an inference credential with the lifetime that the connection asks for.
+///
+/// In token mode, this is the job's inference token, and the server sets its lifetime.
 pub fn inference_bearer_with_ttl(
+    job: Option<&JobKey>,
     api_key: &str,
     api_secret: &str,
     ttl: Duration,
 ) -> Result<String, ApiError> {
+    if uses_job_token(api_key, api_secret) {
+        return job_token::cached(job, INFERENCE_CLAIMS);
+    }
     if api_key.is_empty() {
         return Err(ApiError::new(
             ErrorKind::Auth,
@@ -192,8 +224,23 @@ pub fn inference_bearer_with_ttl(
         })
 }
 
-/// An observability write credential for a framework upload or host SDK exporter.
-pub fn observability_bearer(api_key: &str, api_secret: &str) -> Result<String, ApiError> {
+/// Returns an observability write credential for a framework upload or a host SDK exporter.
+///
+/// In token mode, this is the current telemetry token of `job`.
+pub fn observability_bearer(
+    job: &JobKey,
+    api_key: &str,
+    api_secret: &str,
+) -> Result<String, ApiError> {
+    if uses_job_token(api_key, api_secret) {
+        return job_token::cached(Some(job), OBSERVABILITY_CLAIMS);
+    }
+    observability_key_bearer(api_key, api_secret)
+}
+
+/// Signs an observability write credential with the key and secret. For an export that belongs
+/// to no job, which has no token in token mode.
+pub fn observability_key_bearer(api_key: &str, api_secret: &str) -> Result<String, ApiError> {
     if api_key.is_empty() || api_secret.is_empty() {
         return Err(ApiError::new(
             ErrorKind::Auth,
@@ -210,6 +257,68 @@ pub fn observability_bearer(api_key: &str, api_secret: &str) -> Result<String, A
                 format!("failed to sign observability credential: {err}"),
             )
         })
+}
+
+/// How long a participant token lives when the caller sets no lifetime.
+pub const PARTICIPANT_TOKEN_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Signs `claims` with the key pair. `claims` is JSON in the form of `CreateJobTokenRequest`:
+/// the payload of an access token, with the identity in `identity`.
+///
+/// The token keeps every field of `claims`, also one that the Rust SDK does not know, such as
+/// `video.canSubscribeMetrics` from the Python SDK. Only `sub` (from `identity`), `iss`, `nbf`
+/// and `exp` are set here.
+pub fn sign_claims(
+    claims: &str,
+    api_key: &str,
+    api_secret: &str,
+    ttl: Duration,
+) -> Result<String, ApiError> {
+    require(api_key, api_secret)?;
+    validate_token_ttl(ttl)?;
+    let invalid =
+        |error: serde_json::Error| ApiError::new(ErrorKind::InvalidRequest, error.to_string());
+    let mut fields: Map<String, Value> = serde_json::from_str(claims).map_err(invalid)?;
+    if let Some(identity) = fields.remove("identity") {
+        fields.insert("sub".into(), identity);
+    }
+    // The SDK signs the typed claims first. That checks them, sets `iss`, `nbf` and `exp`, and
+    // installs the HMAC signer that `jsonwebtoken::encode` needs. The typed claims drop the fields
+    // that the SDK does not know, so the token signs `fields` with the SDK's three.
+    let typed: Claims = serde_json::from_value(Value::Object(fields.clone())).map_err(invalid)?;
+    let checked = AccessToken::with_api_key(api_key, api_secret)
+        .with_ttl(ttl)
+        .with_identity(&typed.sub)
+        .with_grants(typed.video)
+        .to_jwt()
+        .map_err(refused)?;
+    let signer = Claims::from_unverified(&checked).map_err(refused)?;
+    fields.insert("iss".into(), signer.iss.into());
+    fields.insert("nbf".into(), signer.nbf.into());
+    fields.insert("exp".into(), signer.exp.into());
+    let key = EncodingKey::from_secret(api_secret.as_bytes());
+    jsonwebtoken::encode(&Header::new(Algorithm::HS256), &fields, &key)
+        .map_err(|error| refused(error.into()))
+}
+
+/// A token for a participant other than the agent, such as an avatar.
+///
+/// With a key pair, it is signed here and lives `ttl`. Without one, it is a job token of `job`,
+/// which the server issues and gives a lifetime (token mode). For example, an avatar token in
+/// key mode is signed with the key; in token mode it comes from the server for the job.
+pub async fn participant_token(
+    claims: &str,
+    api_key: &str,
+    api_secret: &str,
+    job: Option<&JobKey>,
+    ttl: Duration,
+) -> Result<String, ApiError> {
+    match job {
+        Some(job) if api_key.is_empty() && api_secret.is_empty() => {
+            job_token::token(job, claims).await
+        }
+        _ => sign_claims(claims, api_key, api_secret, ttl),
+    }
 }
 
 /// The join tokens as the host calls them.
@@ -234,6 +343,24 @@ impl lk_agents_abi::worker::JoinTokens for JoinTokens {
         room_join_token(&api_key, &api_secret, &identity, &room, RoomJoinOptions { agent, ttl })
             .map_err(|error| lk_agents_abi::worker::TokenRefused(error.to_string()))
     }
+
+    async fn participant_token(
+        claims: String,
+        api_key: String,
+        api_secret: String,
+        job_id: Option<String>,
+        ttl: Option<f64>,
+    ) -> Result<String, TokenRefused> {
+        let ttl = match ttl {
+            Some(seconds) => Duration::try_from_secs_f64(seconds)
+                .map_err(|_| TokenRefused("ttl must be a nonnegative number".into()))?,
+            None => PARTICIPANT_TOKEN_TTL,
+        };
+        let job = job_id.map(JobKey);
+        participant_token(&claims, &api_key, &api_secret, job.as_ref(), ttl)
+            .await
+            .map_err(|error| TokenRefused(error.message))
+    }
 }
 
 #[cfg(test)]
@@ -243,27 +370,70 @@ mod tests {
 
     #[test]
     fn the_observability_token_only_grants_observability_writes() {
-        let token = observability_bearer("key", "secret").unwrap();
+        let token = observability_bearer(&JobKey("AJ_1".into()), "key", "secret").unwrap();
         let claims = TokenVerifier::with_api_key("key", "secret").verify(&token).unwrap();
         assert!(claims.observability.write);
         assert!(!claims.inference.perform);
         assert!(claims.exp > claims.nbf && claims.exp - claims.nbf <= 6 * 60 * 60);
-        assert!(observability_bearer("", "secret").is_err());
+        assert!(observability_bearer(&JobKey("AJ_1".into()), "", "secret").is_err());
     }
 
     // Catches: a gateway token without the inference grant or the `agent` identity, or one the
     // key pair does not verify.
     #[test]
     fn the_gateway_token_carries_the_inference_grant_and_verifies() {
-        let token = inference_bearer("key", "secret").unwrap();
+        let token = inference_bearer(None, "key", "secret").unwrap();
         let claims = TokenVerifier::with_api_key("key", "secret").verify(&token).unwrap();
         assert_eq!(
             (claims.sub.as_str(), claims.iss.as_str(), claims.inference.perform),
             ("agent", "key", true)
         );
         assert!(claims.exp > claims.nbf && claims.exp - claims.nbf <= 600);
-        assert!(!inference_bearer("", "secret").unwrap_err().retryable);
-        assert!(!inference_bearer("key", "").unwrap_err().retryable);
+        assert!(!inference_bearer(None, "", "secret").unwrap_err().retryable);
+        assert!(!inference_bearer(None, "key", "").unwrap_err().retryable);
+    }
+
+    // Catches a key pair that does not sign a participant token (or loses its identity, kind,
+    // attributes or lifetime), a token signed without a key pair, and a job token asked for while
+    // a key pair is set.
+    #[test]
+    fn a_participant_token_is_signed_with_a_key_pair_and_else_comes_from_the_job() {
+        let claims = r#"{"identity":"avatar","kind":"agent","attributes":{"a":"b"},"video":{"roomJoin":true,"room":"call"}}"#;
+        let job = JobKey("AJ_not_running".into());
+        let ttl = Duration::from_secs(60);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let token = rt.block_on(participant_token(claims, "key", "secret", Some(&job), ttl));
+        let signed = TokenVerifier::with_api_key("key", "secret").verify(&token.unwrap()).unwrap();
+        assert_eq!((signed.sub.as_str(), signed.kind.as_str()), ("avatar", "agent"));
+        assert_eq!((signed.video.room.as_str(), signed.attributes["a"].as_str()), ("call", "b"));
+        assert_eq!(signed.exp - signed.nbf, 60);
+        let no_job = rt.block_on(participant_token(claims, "", "", Some(&job), ttl)).unwrap_err();
+        assert!(no_job.message.contains("token mode"), "{no_job}");
+        assert!(rt.block_on(participant_token(claims, "", "", None, ttl)).is_err());
+        let no_identity = r#"{"video":{"roomJoin":true,"room":"call"}}"#;
+        assert!(sign_claims(no_identity, "key", "secret", ttl).is_err());
+    }
+
+    // Catches a key mode token that drops a claim the Rust SDK does not know, such as the Python
+    // SDK's `video.canManageAgentSession`, or that does not set the signer's fields.
+    #[test]
+    fn a_signed_participant_token_keeps_claims_the_rust_sdk_does_not_know() {
+        let claims = r#"{"identity":"avatar","futureClaim":{"x":1},"video":{"roomJoin":true,"room":"call","canManageAgentSession":true,"canSubscribeMetrics":true}}"#;
+        let ttl = Duration::from_secs(60);
+        let token = sign_claims(claims, "key", "secret", ttl).unwrap();
+        TokenVerifier::with_api_key("key", "secret").verify(&token).unwrap();
+        let payload = jsonwebtoken::dangerous::insecure_decode::<Value>(&token).unwrap().claims;
+        assert_eq!(payload["video"]["canManageAgentSession"], true, "{payload}");
+        assert_eq!(payload["video"]["canSubscribeMetrics"], true, "{payload}");
+        assert_eq!(payload["futureClaim"], serde_json::json!({"x": 1}), "{payload}");
+        assert_eq!(
+            (payload["sub"].as_str(), payload["iss"].as_str()),
+            (Some("avatar"), Some("key"))
+        );
+        assert!(payload.get("identity").is_none(), "{payload}");
+        let (nbf, exp) = (payload["nbf"].as_u64().unwrap(), payload["exp"].as_u64().unwrap());
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        assert!(nbf.abs_diff(now) <= 5 && exp - nbf == 60, "nbf {nbf}, exp {exp}, now {now}");
     }
 
     mod worker {
@@ -405,7 +575,7 @@ mod renewal_regressions {
             )
             .is_err()
         );
-        assert!(inference_bearer_with_ttl("key", "secret", Duration::MAX).is_err());
+        assert!(inference_bearer_with_ttl(None, "key", "secret", Duration::MAX).is_err());
     }
 }
 

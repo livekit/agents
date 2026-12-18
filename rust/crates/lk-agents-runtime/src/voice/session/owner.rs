@@ -311,9 +311,9 @@ impl Inner {
             use lk_agents_abi::storage::session::{
                 PersistedSessionState as _, SessionBinding as _,
             };
-            let view = lk_agents_storage::session_state::SessionState::new(None)?;
+            let view = crate::persistence::session_state::SessionState::new(None)?;
             args.session_sink =
-                Some(Arc::new(lk_agents_storage::session_binding::SessionBinding::new(
+                Some(Arc::new(crate::persistence::session_binding::SessionBinding::new(
                     storage.activation(),
                     view,
                 )?));

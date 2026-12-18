@@ -1,3 +1,4 @@
+use lk_agents_net::job_token::JobToken;
 use serde::{Deserialize, Serialize};
 
 // The parent speaks first, `Hello`; the child answers `ToParent::Ready`. Everything after is
@@ -18,6 +19,8 @@ pub enum ToChild {
     /// Acked with `ShutdownAck`; the job then shuts down with `reason` (the process exits at once
     /// without one).
     Shutdown { reason: String },
+    /// Token mode: the answer to `CreateJobToken`, the token or why there is none.
+    JobToken { request_id: u64, result: Result<JobToken, String> },
 }
 
 /// A job process's messages to the worker.
@@ -42,6 +45,12 @@ pub enum ToParent {
     Exiting {
         reason: String,
     },
+    /// Token mode: asks for a token of the job, which the worker asks the server for. `claims` is
+    /// JSON, the payload of an access token.
+    CreateJobToken {
+        request_id: u64,
+        claims: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -51,6 +60,8 @@ pub struct Hello {
     pub http_proxy: Option<String>,
     /// Silence from the worker past this long means it is gone: the child stops.
     pub health_timeout_ms: Option<u64>,
+    /// The command that started the worker, which the job's runner reads.
+    pub launch: lk_agents_abi::telemetry::runner::Launch,
 }
 
 pub use lk_agents_abi::worker::job::StartJob;

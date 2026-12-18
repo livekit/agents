@@ -201,12 +201,12 @@ pub struct Response {
     pub source: Option<u32>,
 }
 
-use crate::calibration::realtime::{
+use crate::input::calibration::realtime::{
     AUDIO_GAP, AUDIO_MS_PER_CHAR, CANCEL_AFTER_SPEECH_STARTED, CREATED_AFTER_CREATE,
     CREATED_AFTER_STOPPED, DONE_AFTER_CANCEL, DONE_AFTER_LAST_AUDIO, ERROR_AFTER_CLIENT,
     FIRST_AUDIO_AFTER_ITEM, FUNCTION_CALL_SHARE, ITEM_AFTER_CREATED, TRANSCRIPTION_AFTER_COMMITTED,
 };
-pub use crate::calibration::realtime::{
+pub use crate::input::calibration::realtime::{
     SPEECH_STARTED_LAG_SEMANTIC, SPEECH_STARTED_LAG_SERVER, SPEECH_STOPPED_LAG_SEMANTIC,
     SPEECH_STOPPED_LAG_SERVER,
 };
@@ -1035,7 +1035,7 @@ pub fn function_call(id: &str, name: &str) -> ChatItem {
     ChatItem::FunctionCall(FunctionCall {
         id: id.to_owned(),
         call_id: format!("call_{id}"),
-        arguments: "{}".into(),
+        arguments: crate::input::tools::example_arguments(name).unwrap_or("{}").into(),
         name: name.to_owned(),
         created_at: std::time::SystemTime::UNIX_EPOCH,
         extra: Default::default(),

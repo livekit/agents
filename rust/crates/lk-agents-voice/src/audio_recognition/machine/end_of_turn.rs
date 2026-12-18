@@ -278,6 +278,7 @@ impl AudioRecognition {
             | Timer::InterruptionTimeout(_)
             | Timer::ConsecutiveSpeechDelay
             | Timer::PartitionRelease(_)
+            | Timer::HeardSpeechDue(_)
             | Timer::ExpertFollowUp => {}
         }
         eff

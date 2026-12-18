@@ -18,8 +18,8 @@ pub enum JournalEvent {
     ConversationItemAdded {
         item: Box<crate::livekit_protocol::agent::chat_context::ChatItem>,
     },
-    /// An immutable history revision referenced by a compact session checkpoint.
-    SessionItem(Value),
+    /// An immutable value a partition's state refers to by its key.
+    Value(Value),
     ToolExecutionUpdated(ToolExecution),
     Error {
         error: String,
@@ -128,7 +128,7 @@ mod tests {
                 "run_ended",
             ),
             (JournalEvent::Usage(usage), "usage"),
-            (JournalEvent::SessionItem(json!({"id": "item"})), "session_item"),
+            (JournalEvent::Value(json!({"id": "item"})), "value"),
             (
                 JournalEvent::ConversationItemAdded { item: Box::default() },
                 "conversation_item_added",

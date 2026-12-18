@@ -38,6 +38,15 @@ routing state. A frontend task and a backend delegation have separate owners:
 temporarily collecting live input does not silently cancel, transfer, or
 complete an outstanding remote task.
 
+## Relationship to durable tasks (proposed)
+
+A VoiceTask is a bounded live voice interaction, not the proposed `@task` work execution.
+The [task proposal](proposals/a2a-tasks.md) replaces `AsyncToolset` for tracked background work
+and its `.as_tool()` integration, while VoiceTask retains live-agent restoration and speech
+semantics. Neither a voice handoff nor a VoiceTask await becomes a persisted Python stack.
+A durable task can request customer input through the frontend without converting that
+work into a live VoiceTask. These task APIs are pending implementation review.
+
 ## Authoring a custom VoiceTask
 
 Like `TextSession`, `VoiceTask` is not an `Agent`: it contains one.

@@ -96,7 +96,7 @@ impl GatewayLlm {
         let opts = self.options();
         // The host serialized every image onto its item already.
         let images = PreResolved::from_pairs(Vec::<(String, _)>::new());
-        let bearer = opts.auth.bearer()?;
+        let bearer = opts.auth.bearer(cx)?;
         let request = build_request(&opts, cx, &images, chat_ctx, tools, args, &bearer)?;
         let (tx, rx) = mpsc::channel(OBSERVATION_QUEUE);
         Ok(LlmChunks {
@@ -144,7 +144,7 @@ impl lk_agents_abi::llm::inference::InferenceLlm for GatewayLlm {
         let (base_url, auth, strict_tools, body) = match endpoint {
             Some(e) => (
                 e.base_url,
-                Auth::ProviderKey(e.api_key),
+                Auth::ProviderKey { key: e.api_key, vendor: e.provider },
                 e.strict_tool_schema,
                 BodyEncoding { msgpack: e.msgpack_body, gzip: e.gzip_body },
             ),
@@ -198,7 +198,7 @@ impl lk_agents_abi::llm::inference::InferenceLlm for GatewayLlm {
             }
             if let Some(e) = endpoint {
                 opts.base_url = e.base_url;
-                opts.auth = Auth::ProviderKey(e.api_key);
+                opts.auth = Auth::ProviderKey { key: e.api_key, vendor: e.provider };
                 opts.strict_tools = e.strict_tool_schema;
                 opts.body = BodyEncoding { msgpack: e.msgpack_body, gzip: e.gzip_body };
             }
@@ -253,13 +253,9 @@ impl Llm for GatewayLlm {
         lk_agents_abi::ProviderId {
             label: self.label(),
             model: self.model(),
-            provider: match self.options() {
-                LlmOptions { auth: Auth::Gateway { .. }, .. } => "livekit".into(),
-                // the provider's host, as the Python plugins name it
-                LlmOptions { base_url, .. } => url::Url::parse(&base_url)
-                    .ok()
-                    .and_then(|url| url.host_str().map(str::to_owned))
-                    .unwrap_or(base_url),
+            provider: match self.options().auth {
+                Auth::Gateway { .. } => "livekit".into(),
+                Auth::ProviderKey { vendor, .. } => vendor.unwrap_or_else(|| "unknown".into()),
             },
         }
     }
@@ -267,12 +263,12 @@ impl Llm for GatewayLlm {
     /// Opens a connection in the background so the first request finds it pooled.
     fn prewarm(&self, cx: &telemetry::Cx) {
         let opts = self.options();
-        let Ok(bearer) = opts.auth.bearer() else {
+        let Ok(bearer) = opts.auth.bearer(cx) else {
             return;
         };
         let headers = match opts.auth {
             Auth::Gateway { .. } => gateway_headers(cx, None, None, &bearer),
-            Auth::ProviderKey(_) => {
+            Auth::ProviderKey { .. } => {
                 let mut headers = Headers::new();
                 headers.insert("Authorization", format!("Bearer {bearer}"));
                 headers

@@ -75,6 +75,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "annotate-snippets"
+version = "0.12.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0258346f92c78dbc5b336b9a5b27c64447aa10643bc64e651db2edb145361564"
+dependencies = [
+ "anstyle",
+ "memchr",
+ "unicode-width",
+]
+
+[[package]]
 name = "anstyle"
 version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -85,6 +96,12 @@ name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+
+[[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
 name = "asn1-rs"
@@ -274,6 +291,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ad534f4357a5264cce5019c989cf66a4f0dc4e0d1b1d15f8aacec0ff7360273"
 dependencies = [
  "find-msvc-tools",
+ "jobserver",
+ "libc",
  "shlex 2.0.1",
 ]
 
@@ -421,6 +440,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "core_detect"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
 name = "cpp_demangle"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -515,7 +540,7 @@ checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 [[package]]
 name = "device-info"
 version = "0.1.1"
-source = "git+https://github.com/livekit/rust-sdks?rev=53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396#53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396"
+source = "git+https://github.com/livekit/rust-sdks?rev=e354280b0ee38defda765bbdc513cb174644476d#e354280b0ee38defda765bbdc513cb174644476d"
 dependencies = [
  "core-foundation",
  "jni 0.21.1",
@@ -588,6 +613,29 @@ name = "embedded-io"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
+
+[[package]]
+name = "encoding_rs"
+version = "0.8.44"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5"
+dependencies = [
+ "cfg-if",
+ "core_detect",
+ "multiversion_no_op",
+ "rustversion",
+ "scopeguard",
+ "simdutf8",
+]
+
+[[package]]
+name = "encoding_rs_io"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fba3fe847045ecff794b9c138293a80db914678c453ad63fbf0c6a9eb6e00b22"
+dependencies = [
+ "encoding_rs",
+]
 
 [[package]]
 name = "env_filter"
@@ -890,6 +938,16 @@ dependencies = [
  "log",
  "plain",
  "scroll",
+]
+
+[[package]]
+name = "granit-parser"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8"
+dependencies = [
+ "arraydeque",
+ "smallvec",
 ]
 
 [[package]]
@@ -1348,6 +1406,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jobserver"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+dependencies = [
+ "getrandom 0.4.3",
+ "libc",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1447,9 +1515,10 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "livekit-api"
-version = "0.10.2"
-source = "git+https://github.com/livekit/rust-sdks?rev=53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396#53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396"
+version = "0.12.1"
+source = "git+https://github.com/livekit/rust-sdks?rev=e354280b0ee38defda765bbdc513cb174644476d#e354280b0ee38defda765bbdc513cb174644476d"
 dependencies = [
+ "async-trait",
  "chrono",
  "http",
  "livekit-protocol",
@@ -1474,8 +1543,8 @@ dependencies = [
 
 [[package]]
 name = "livekit-common"
-version = "0.1.7"
-source = "git+https://github.com/livekit/rust-sdks?rev=53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396#53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396"
+version = "0.2.2"
+source = "git+https://github.com/livekit/rust-sdks?rev=e354280b0ee38defda765bbdc513cb174644476d#e354280b0ee38defda765bbdc513cb174644476d"
 dependencies = [
  "livekit-protocol",
 ]
@@ -1483,7 +1552,7 @@ dependencies = [
 [[package]]
 name = "livekit-net"
 version = "0.2.0"
-source = "git+https://github.com/livekit/rust-sdks?rev=53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396#53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396"
+source = "git+https://github.com/livekit/rust-sdks?rev=e354280b0ee38defda765bbdc513cb174644476d#e354280b0ee38defda765bbdc513cb174644476d"
 dependencies = [
  "async-trait",
  "flate2",
@@ -1498,8 +1567,8 @@ dependencies = [
 
 [[package]]
 name = "livekit-protocol"
-version = "0.8.3"
-source = "git+https://github.com/livekit/rust-sdks?rev=53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396#53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396"
+version = "0.11.0"
+source = "git+https://github.com/livekit/rust-sdks?rev=e354280b0ee38defda765bbdc513cb174644476d#e354280b0ee38defda765bbdc513cb174644476d"
 dependencies = [
  "pbjson",
  "pbjson-types",
@@ -1509,16 +1578,16 @@ dependencies = [
 
 [[package]]
 name = "livekit-region"
-version = "0.1.1"
-source = "git+https://github.com/livekit/rust-sdks?rev=53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396#53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396"
+version = "0.1.2"
+source = "git+https://github.com/livekit/rust-sdks?rev=e354280b0ee38defda765bbdc513cb174644476d#e354280b0ee38defda765bbdc513cb174644476d"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "livekit-signaling"
-version = "0.2.0"
-source = "git+https://github.com/livekit/rust-sdks?rev=53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396#53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396"
+version = "0.4.1"
+source = "git+https://github.com/livekit/rust-sdks?rev=e354280b0ee38defda765bbdc513cb174644476d#e354280b0ee38defda765bbdc513cb174644476d"
 dependencies = [
  "base64 0.21.7",
  "device-info",
@@ -1541,13 +1610,14 @@ dependencies = [
 
 [[package]]
 name = "livekit-token"
-version = "0.4.1"
-source = "git+https://github.com/livekit/rust-sdks?rev=53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396#53effd0ff3b5f2fb28aa91ba77bd9d6de1cb5396"
+version = "0.6.1"
+source = "git+https://github.com/livekit/rust-sdks?rev=e354280b0ee38defda765bbdc513cb174644476d#e354280b0ee38defda765bbdc513cb174644476d"
 dependencies = [
  "hmac",
  "jsonwebtoken",
  "livekit-protocol",
  "serde",
+ "serde_json",
  "sha2",
  "signature",
  "thiserror 2.0.20",
@@ -1618,6 +1688,8 @@ dependencies = [
  "lk-agents-bindgen",
  "proc-macro2",
  "quote",
+ "serde",
+ "serde-saphyr",
  "serde_json",
  "syn 2.0.119",
  "uuid",
@@ -1820,6 +1892,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "sse-stream",
  "thiserror 2.0.20",
  "tokio",
@@ -1864,6 +1937,7 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tokio-util",
  "url",
+ "zstd",
 ]
 
 [[package]]
@@ -2084,6 +2158,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
+name = "multiversion_no_op"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
+
+[[package]]
 name = "nix"
 version = "0.31.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2094,6 +2174,12 @@ dependencies = [
  "cfg_aliases",
  "libc",
 ]
+
+[[package]]
+name = "nohash-hasher"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "nom"
@@ -3421,6 +3507,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde-saphyr"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
+dependencies = [
+ "annotate-snippets",
+ "base64 0.23.1",
+ "encoding_rs_io",
+ "granit-parser",
+ "nohash-hasher",
+ "num-traits",
+ "serde_core",
+ "smallvec",
+ "zmij",
+]
+
+[[package]]
 name = "serde_core"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4135,6 +4238,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
 name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4840,6 +4949,34 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zstd"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
+]
 
 [[package]]
 name = "zune-core"

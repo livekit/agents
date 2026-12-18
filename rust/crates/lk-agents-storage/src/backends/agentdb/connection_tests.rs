@@ -1,7 +1,7 @@
 use super::*;
 use crate::StorageError;
-use crate::backends::agentdb::rows::{decode_batch, encode_batch};
-use crate::sql::SqlValue;
+use crate::backends::agentdb::rows::{decode_batch, encode_batch, statement};
+use crate::sql::{Row, SqlValue, Statement, StatementResult};
 use std::sync::atomic::AtomicBool;
 use tokio::net::TcpListener;
 
@@ -51,7 +51,7 @@ pub(crate) async fn serve(
             tokio::spawn(async move {
                 let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
                 while let Some(Ok(Message::Binary(b))) = ws.next().await {
-                    let msg = pb::ClientMessage::decode(b.as_ref()).unwrap();
+                    let msg = read_request(b.as_ref());
                     seen.lock().push(msg.clone());
                     if drop_once
                         && matches!(&msg.message, Some(pb::client_message::Message::Exec(s)) if s.sql == "drop")
@@ -66,7 +66,7 @@ pub(crate) async fn serve(
                         } else {
                             resp.request_id = msg.request_id;
                         }
-                        if ws.send(Message::binary(resp.encode_to_vec())).await.is_err() {
+                        if ws.send(Message::binary(answer_frame(&resp))).await.is_err() {
                             break;
                         }
                     }
@@ -78,6 +78,38 @@ pub(crate) async fn serve(
         }
     });
     (url, log)
+}
+
+/// A client frame as the server reads it: a compressed `CompressedRequest`'s kind takes the `zstd`
+/// field's place.
+pub(crate) fn read_request(bytes: &[u8]) -> pb::ClientMessage {
+    use pb::client_message::Message as M;
+    use pb::compressed_request::Message as C;
+    let mut msg = pb::ClientMessage::decode(bytes).unwrap();
+    if let Some(M::Zstd(compressed)) = &msg.message {
+        let body = decompress(compressed).unwrap();
+        msg.message = match pb::CompressedRequest::decode(body.as_slice()).unwrap().message.unwrap()
+        {
+            C::Exec(s) => Some(M::Exec(s)),
+            C::Query(s) => Some(M::Query(s)),
+            C::Batch(b) => Some(M::Batch(b)),
+        };
+    }
+    msg
+}
+
+/// An answer's frame as the server sends it: a row batch of `COMPRESS_AT` bytes or more as its
+/// `request_id` then a compressed `CompressedAnswer` in `zstd`.
+pub(crate) fn answer_frame(resp: &pb::ServerMessage) -> Vec<u8> {
+    let Some(pb::server_message::Message::ColumnBatch(rows)) = &resp.message else {
+        return resp.encode_to_vec();
+    };
+    if resp.encoded_len() < COMPRESS_AT {
+        return resp.encode_to_vec();
+    }
+    let body = pb::CompressedAnswer { column_batch: Some(rows.clone()) }.encode_to_vec();
+    let message = Some(pb::server_message::Message::Zstd(compress(&body).unwrap()));
+    pb::ServerMessage { request_id: resp.request_id, message }.encode_to_vec()
 }
 
 pub(crate) fn reply(m: pb::server_message::Message) -> pb::ServerMessage {
@@ -116,6 +148,12 @@ pub(crate) fn script(m: &pb::ClientMessage) -> Vec<pb::ServerMessage> {
         Some(C::Hello(_)) => vec![error(ErrorCode::NOT_FOUND, "no such database")],
         Some(C::Exec(s)) if s.sql == "boom" => vec![error(ErrorCode::SQL_ERROR, "constraint")],
         Some(C::Exec(s)) if s.sql == "busy" => vec![error(ErrorCode::RETRY, "busy")],
+        // One row of a 64 KiB text: its batch travels compressed.
+        Some(C::Query(s)) if s.sql == "wide" => vec![
+            reply(S::Columns(pb::Columns { names: vec!["t".into()], statement: 0 })),
+            reply(S::ColumnBatch(encode_batch(&[vec![wide_text().into()]], 1))),
+            reply(S::Done(pb::Done { tip: 8, total_rows: 1 })),
+        ],
         Some(C::Exec(_)) => vec![reply(S::ExecResult(pb::ExecResult {
             rows_affected: 1,
             last_insert_id: 9,
@@ -137,6 +175,16 @@ pub(crate) fn script(m: &pb::ClientMessage) -> Vec<pb::ServerMessage> {
                 reply(S::ColumnBatch(b2)),
                 reply(S::Done(pb::Done { tip: 8, total_rows: 2 })),
             ]
+        }
+        // Three row batches of one statement's rows.
+        Some(C::Batch(b)) if b.statements[0].sql == "rows" => {
+            let mut answers =
+                vec![reply(S::Columns(pb::Columns { names: vec!["n".into()], statement: 0 }))];
+            for n in 0..3 {
+                answers.push(reply(S::ColumnBatch(encode_batch(&[vec![SqlValue::Int(n)]], 1))));
+            }
+            answers.push(reply(S::Done(pb::Done { tip: 12, total_rows: 3 })));
+            answers
         }
         Some(C::Batch(b)) => {
             // Statement 0: an exec. Statement 1: rows. Statement 2: a RETURNING with no rows,
@@ -164,6 +212,17 @@ pub(crate) fn script(m: &pb::ClientMessage) -> Vec<pb::ServerMessage> {
         }
         _ => vec![],
     }
+}
+
+/// A blob of `n` random bytes: zstd cannot shrink the frame carrying it.
+pub(crate) fn incompressible(n: usize) -> SqlValue {
+    let mut blob = vec![0; n];
+    rand::fill(blob.as_mut_slice());
+    SqlValue::Blob(blob)
+}
+
+fn wide_text() -> String {
+    "wide ".repeat(13 << 10)
 }
 
 fn st(sql: &'static str, params: Vec<SqlValue>) -> Statement {
@@ -261,6 +320,34 @@ async fn a_batch_answers_per_statement_and_an_empty_returning_is_rows() {
         |m: &pb::ClientMessage| matches!(m.message, Some(pb::client_message::Message::Credit(_)));
     assert_eq!(sent(&log, all_credits), sent(&log, credits), "every credit is for one batch");
     assert_eq!(sent(&log, credits), vec![sent(&log, is_batch)[0]; 2]);
+}
+
+/// A batch's row batches are credited as the read loop takes them, not as its caller polls: a
+/// caller not polled would keep the batch waiting in the server until its deadline.
+#[tokio::test]
+async fn a_batch_is_credited_while_its_caller_is_not_polled() {
+    let (url, log) = serve(script, false).await;
+    let conn = dial(&url, "DB_1").await.unwrap();
+    let stmts = [st("rows", vec![])];
+    let batch = conn.batch(&stmts, conn.deadline());
+    tokio::pin!(batch);
+    // polled until the server read it, then left alone while its rows arrive
+    let credits =
+        |m: &pb::ClientMessage| matches!(m.message, Some(pb::client_message::Message::Credit(_)));
+    while sent(&log, is_batch).is_empty() {
+        assert!((&mut batch).now_or_never().is_none());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    for _ in 0..200 {
+        if sent(&log, credits).len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(sent(&log, credits).len(), 3, "one credit per row batch, its caller idle");
+    let out = batch.await.unwrap();
+    assert_eq!(out.results[0].rows().len(), 3);
+    conn.close();
 }
 
 #[tokio::test]
@@ -509,6 +596,96 @@ async fn a_frame_over_the_limit_is_refused_before_it_is_sent() {
         1,
         "still open"
     );
+    conn.close();
+}
+
+/// Catches: a client that sends a large request plain, or compresses its `Hello`. An exec, query
+/// or batch of `COMPRESS_AT` bytes or more goes as a compressed `CompressedRequest`, its
+/// `request_id` beside it, and reads back as sent; a smaller one goes as it is, and so does a `Hello` however long its token: compressed beside data an attacker
+/// influences, the frame's length would leak it.
+#[test]
+fn a_request_from_a_kib_travels_compressed() {
+    let exec = |sql: String| pb::ClientMessage {
+        request_id: 5,
+        message: Some(pb::client_message::Message::Exec(pb::Statement {
+            sql,
+            ..Default::default()
+        })),
+    };
+    let small = exec("SELECT 1".into());
+    assert_eq!(Conn::encode(&small).unwrap(), small.encode_to_vec());
+
+    use pb::client_message::Message as M;
+    let long = pb::Statement {
+        sql: format!("SELECT '{}'", "a".repeat(COMPRESS_AT)),
+        ..Default::default()
+    };
+    for kind in [
+        M::Exec(long.clone()),
+        M::Query(long.clone()),
+        M::Batch(pb::Batch { statements: vec![long.clone()] }),
+    ] {
+        let large = pb::ClientMessage { request_id: 5, message: Some(kind) };
+        let frame = Conn::encode(&large).unwrap();
+        let outer = pb::ClientMessage::decode(frame.as_slice()).unwrap();
+        assert_eq!(outer.request_id, 5);
+        assert!(matches!(outer.message, Some(M::Zstd(_))));
+        assert!(frame.len() < large.encoded_len() / 4, "{} bytes", frame.len());
+        assert_eq!(read_request(&frame), large);
+    }
+
+    let hello = pb::ClientMessage {
+        request_id: 1,
+        message: Some(pb::client_message::Message::Hello(pb::Hello {
+            token: "t".repeat(2 * COMPRESS_AT),
+            database_id: "DB_1".into(),
+            client_version: CLIENT_VERSION.into(),
+        })),
+    };
+    assert_eq!(Conn::encode(&hello).unwrap(), hello.encode_to_vec());
+}
+
+/// Catches: an answer whose zstd header declares more than a frame, decompressed anyway: a few
+/// hundred bytes claiming megabytes. It is refused before it is decompressed, as is one that
+/// declares no size; a compressed answer within the limit reads as the message sent.
+#[test]
+fn a_compressed_answer_is_bounded_by_the_frame_limit() {
+    let answer = |compressed: Vec<u8>| {
+        let message = Some(pb::server_message::Message::Zstd(compressed));
+        pb::ServerMessage { request_id: 3, message }.encode_to_vec()
+    };
+    let bomb = answer(compress(&vec![0; MAX_FRAME + 1]).unwrap());
+    assert!(bomb.len() < 4 << 10, "{} bytes", bomb.len());
+    assert!(matches!(decode_answer(&bomb), Err(WsdbError::Protocol(_))));
+
+    let mut no_size = CCtx::create();
+    no_size.set_parameter(zstd::zstd_safe::CParameter::ContentSizeFlag(false)).unwrap();
+    let mut compressed = Vec::with_capacity(1 << 10);
+    no_size.compress2(&mut compressed, &[0; 64]).unwrap();
+    assert!(matches!(decode_answer(&answer(compressed)), Err(WsdbError::Protocol(_))));
+
+    let mut rows = reply(pb::server_message::Message::ColumnBatch(encode_batch(
+        &[vec![wide_text().into()]],
+        1,
+    )));
+    rows.request_id = 3;
+    assert_eq!(decode_answer(&answer_frame(&rows)).unwrap(), rows);
+}
+
+/// Catches: a large request or answer that does not cross a real socket: the server reads the
+/// compressed exec, and the client reads the compressed row batch back.
+#[tokio::test]
+async fn large_frames_cross_the_socket_compressed_both_ways() {
+    let (url, log) = serve(script, false).await;
+    let conn = dial(&url, "DB_1").await.unwrap();
+    let text = SqlValue::Text(wide_text());
+    conn.exec(&st("INSERT", vec![text.clone()]), conn.deadline()).await.unwrap();
+    let rows = conn.query_all(&st("wide", vec![]), conn.deadline()).await.unwrap();
+    assert_eq!(rows, vec![vec![text]]);
+    let exec = log.lock().iter().find(|m| is_exec(m)).cloned().unwrap();
+    let Some(pb::client_message::Message::Exec(exec)) = exec.message else { unreachable!() };
+    let sent = exec.params.into_iter().map(|p| p.value).collect::<Vec<_>>();
+    assert_eq!(sent, vec![Some(pb::value::Value::TextValue(wide_text()))]);
     conn.close();
 }
 

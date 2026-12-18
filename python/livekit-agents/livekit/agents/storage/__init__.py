@@ -81,9 +81,9 @@ class AgentDBStorage(Storage):
         api_key, api_secret: The project's key pair, ``LIVEKIT_API_KEY`` and
             ``LIVEKIT_API_SECRET`` when omitted.
         lease_ttl: Lease lifetime; ``LIVEKIT_AGENTDB_LEASE_TTL`` (float seconds) when omitted,
-            else 10 seconds.
+            else 30 seconds.
         renew_interval: Renewal interval; ``LIVEKIT_AGENTDB_RENEW_INTERVAL`` (float seconds)
-            when omitted, else 3 seconds. Must be positive and less than half ``lease_ttl``.
+            when omitted, else 10 seconds. Must be positive and less than half ``lease_ttl``.
         holder: This worker's lease holder id; ``<hostname>-<pid>`` of the process that opens
             threads when omitted.
     """

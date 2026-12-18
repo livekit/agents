@@ -80,9 +80,9 @@ fn waited_on_a_renewing_owner() -> Recording {
 fn waited_on_an_orphan() -> Recording {
     Authored::new()
         .storage(acquire())
-        .later(6_000)
-        .storage(StorageStep::PartitionHeld { idle_ms: 6_000 })
-        .later(5_000)
+        .later(15_000)
+        .storage(StorageStep::PartitionHeld { idle_ms: 15_000 })
+        .later(15_000)
         .storage(acquired())
         .done()
 }

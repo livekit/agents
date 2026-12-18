@@ -12,7 +12,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use lk_agents_fuzz::{
-    boundary,
     drive::{Outcome, PHASES, Policy},
     record::Kind,
     rules::RULES,
@@ -237,6 +236,7 @@ fn campaign(window: &Window) {
     // Runs in which both observers closed a speech: the precondition of a decided turn.
     let mut both_closed = 0;
     let mut heard = 0;
+    let mut tools = lk_agents_fuzz::record::ToolActivity::default();
     // What each input was declared to open, and what it was seen to open.
     let mut declared: BTreeMap<&'static str, BTreeSet<Kind>> = BTreeMap::new();
     let mut observed: BTreeMap<&'static str, BTreeSet<Kind>> = BTreeMap::new();
@@ -249,6 +249,12 @@ fn campaign(window: &Window) {
 
     for (seed, outcome, took) in run_all(window) {
         busiest = busiest.max((outcome.busiest_instant, seed));
+        tools.num_started += outcome.tool_activity.num_started;
+        tools.num_slow += outcome.tool_activity.num_slow;
+        tools.num_with_user_speech += outcome.tool_activity.num_with_user_speech;
+        tools.num_with_agent_speech += outcome.tool_activity.num_with_agent_speech;
+        tools.num_updates += outcome.tool_activity.num_updates;
+        tools.num_ended += outcome.tool_activity.num_ended;
         let kind = format!("{:?}", outcome.ending);
         let kind = kind.split([' ', '{']).next().unwrap_or_default().to_owned();
         endings.entry(kind).or_insert((0, seed)).0 += 1;
@@ -330,6 +336,16 @@ fn campaign(window: &Window) {
     println!("{both_closed} of {seeds} runs with both a VadEnd and an SttFinal");
     // A call where the agent was never heard reaches nothing that happens while it speaks.
     println!("{heard} of {seeds} runs where the person heard the agent");
+    println!(
+        "tools before release: {} started, {} pending >=4s, {} overlapped user speech, \
+         {} overlapped agent speech, {} updates delivered, {} ended",
+        tools.num_started,
+        tools.num_slow,
+        tools.num_with_user_speech,
+        tools.num_with_agent_speech,
+        tools.num_updates,
+        tools.num_ended,
+    );
     println!(
         "{} storage workers died with requests queued",
         lk_agents_fuzz::fakes::worker_deaths()
@@ -443,10 +459,6 @@ fn campaign(window: &Window) {
             println!("{input}\t{}", row.join("\t"));
         }
     }
-    let delivered: BTreeSet<&str> = declared.keys().copied().collect();
-    let opened: BTreeSet<String> =
-        observed.values().flatten().map(|kind| format!("{kind:?}")).collect();
-    boundary::VOICE.report(&delivered, &opened.into_iter().collect::<Vec<_>>());
     assert!(first_found.is_empty(), "findings: {:?}", first_found.keys().collect::<Vec<_>>());
 }
 

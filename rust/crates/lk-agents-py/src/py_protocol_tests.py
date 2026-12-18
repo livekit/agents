@@ -9,7 +9,7 @@ import pytest
 from a2a.types import a2a_pb2 as pb
 from google.protobuf.json_format import MessageToDict
 
-from livekit.agents import Agent, SessionState, TextSession, VoiceSession, persisted
+from livekit.agents import Agent, SessionState, TextSession, VoiceSession, _core, persisted
 from livekit.agents.a2a import AgentClient, RemoteAgent
 from livekit.agents.llm import ChatContext, FunctionToolCall
 from livekit.agents.storage import ContextStore, SQLiteStorage, Thread
@@ -100,7 +100,7 @@ async def test_a_voice_question_is_presented_only_after_its_audio_reaches_the_pe
     if storage is not None:
         thread_id = (await storage.threads.create_thread()).thread_id
         thread = Thread(storage, thread_id, partition_key="desk")
-        activation = await storage.threads._core_context_store(thread_id, "desk")
+        activation = await _core._core_ContextStores(storage.threads).bound(thread_id, "desk")
         store = ContextStore(activation=activation, scope_id="root:desk", thread=thread)
     else:
         store = ContextStore()
@@ -133,11 +133,15 @@ async def test_a_voice_question_is_presented_only_after_its_audio_reaches_the_pe
                 "a failed first frame cannot present a question"
             )
 
+            def presented_from_history() -> bool:
+                presented = presentation_id(app.session)
+                assert presented is None or any(
+                    item.id == presented for item in voice.history.items
+                ), "the question reads presented before the history holds it"
+                return presented is not None
+
             retry.release()
-            await until(
-                lambda: presentation_id(app.session) is not None,
-                "the heard question has no receipt",
-            )
+            await until(presented_from_history, "the heard question has no receipt")
             heard = next(
                 item for item in voice.history.items if item.id == presentation_id(app.session)
             )

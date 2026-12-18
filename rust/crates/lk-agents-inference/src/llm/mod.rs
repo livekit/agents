@@ -85,17 +85,21 @@ pub enum Auth {
     /// carry the job's identification and the provider pin.
     Gateway { api_key: String, api_secret: String },
     /// A provider's own API key, sent as the bearer straight to `base_url`; no LiveKit header.
-    ProviderKey(String),
+    /// `vendor` is the name telemetry gives the endpoint, never read from its URL.
+    ProviderKey { key: String, vendor: Option<String> },
 }
 
 impl Auth {
-    /// The `Authorization` bearer.
-    pub fn bearer(&self) -> Result<String, lk_agents_abi::errors::ApiError> {
+    /// The `Authorization` bearer for a request of the job that `cx` belongs to.
+    pub fn bearer(
+        &self,
+        cx: &lk_agents_abi::telemetry::Cx,
+    ) -> Result<String, lk_agents_abi::errors::ApiError> {
         match self {
             Auth::Gateway { api_key, api_secret } => {
-                lk_agents_net::token::inference_bearer(api_key, api_secret)
+                lk_agents_net::token::inference_bearer(cx.job(), api_key, api_secret)
             }
-            Auth::ProviderKey(key) => Ok(key.clone()),
+            Auth::ProviderKey { key, .. } => Ok(key.clone()),
         }
     }
 }

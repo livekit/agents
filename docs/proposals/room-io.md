@@ -680,8 +680,7 @@ independently of when that engine ships.
 
 ## Validation strategy
 
-The [voice DST boundary](../../rust/crates/lk-agents-fuzz/src/boundary.rs) already
-includes production room executors over fake RTC ports. Existing
+The voice DST already runs production room executors over fake RTC ports. Existing
 [room regressions](../../rust/crates/lk-agents-fuzz/tests/regressions/room/mod.rs)
 exercise production input/output, readiness, publication failure and cleanup.
 Add shared-room composition coverage that runs the real shared owner and

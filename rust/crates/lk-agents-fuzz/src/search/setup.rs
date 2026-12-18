@@ -8,7 +8,7 @@ use crate::{
     },
     fakes::a2a_peer::{CancelReply, PeerEnd, PeerScript},
     fakes::{CaptureFault, UnreportedClear},
-    input::{AGENT_TURNS, DELAYS_MS, NAMES, TurnMode},
+    input::{INSTRUCTIONS, KEYTERM_SETS, TurnMode, USER_TURNS},
 };
 
 // Draw new switches after the existing ones. Replaying an archived campaign still requires
@@ -17,20 +17,29 @@ use crate::{
 /// How often, in a hundred sessions, the pipeline has a recogniser, and has a voice.
 const VOICED: u8 = 90;
 
+// Configuration exploration uses documented defaults and explicit boundary/timeout cases.
+// It does not claim these settings occur at particular frequencies in deployed applications.
+const CONNECT_TIMEOUT_MS: &[u64] = &[10_000, 0, 1, 9_999, 10_001];
+const RETRY_INTERVAL_MS: &[u64] = &[2_000, 0, 1, 1_999, 2_001];
+// A host-hook fixture either has time to answer or expires immediately.
+const HOOK_BOUND_MS: &[u64] = &[10_000, 0, 1];
+
 /// Sample a session to run the case against from the seed's generator alone: every switch a coin,
 /// every three-way switch a die. Nothing carries over from one seed to the next, so a seed
 /// reproduces its run on its own.
 pub fn sample_setup(rng: &mut Rng) -> Setup {
     let names = |rng: &mut Rng| -> Vec<String> {
-        (0..rng.usize(0..4)).map(|_| NAMES[rng.usize(0..NAMES.len())].to_owned()).collect()
+        KEYTERM_SETS[rng.usize(0..KEYTERM_SETS.len())]
+            .iter()
+            .map(|term| (*term).to_owned())
+            .collect()
     };
-    let ms = |rng: &mut Rng| DELAYS_MS[rng.usize(0..DELAYS_MS.len())];
     let turn = match rng.usize(0..3) {
         0 => TurnMode::Default,
         1 => TurnMode::Stt,
         _ => TurnMode::Manual,
     };
-    // A voice agent hears and speaks: a session without a recogniser or a voice is the rare one.
+    // Search favors voiced configurations; this is a coverage policy, not a usage estimate.
     let mut setup = Setup {
         stt: rng.u8(0..100) < VOICED,
         vad: rng.bool(),
@@ -39,13 +48,16 @@ pub fn sample_setup(rng: &mut Rng) -> Setup {
         dynamic_endpointing: rng.bool(),
         turn,
         preemptive: rng.bool(),
-        tools: if rng.bool() { names(rng) } else { vec![] },
+        tools: {
+            let sets = crate::input::tools::TOOL_SETS;
+            sets[rng.usize(0..sets.len())].iter().map(|name| (*name).to_owned()).collect()
+        },
         input_routing: false,
         remote: None,
-        max_tool_steps: rng.bool().then(|| rng.u32(0..4)),
-        instructions: AGENT_TURNS[rng.usize(0..AGENT_TURNS.len())].to_owned(),
-        max_unrecoverable_errors: rng.u32(0..4),
-        hook_bound_ms: rng.bool().then(|| ms(rng)),
+        max_tool_steps: rng.bool().then(|| [3, 0, 1, 2, 4][rng.usize(0..5)]),
+        instructions: INSTRUCTIONS[rng.usize(0..INSTRUCTIONS.len())].to_owned(),
+        max_unrecoverable_errors: [3, 0, 1][rng.usize(0..3)],
+        hook_bound_ms: rng.bool().then(|| HOOK_BOUND_MS[rng.usize(0..HOOK_BOUND_MS.len())]),
         realtime: rng
             .bool()
             .then(|| RealtimeSetup { turn_detection: rng.bool(), ..RealtimeSetup::default() }),
@@ -57,7 +69,7 @@ pub fn sample_setup(rng: &mut Rng) -> Setup {
             delete_room_on_close: rng.bool(),
         }),
         tts: rng.u8(0..100) < VOICED,
-        connect_ms: rng.bool().then(|| ms(rng)),
+        connect_ms: rng.bool().then(|| CONNECT_TIMEOUT_MS[rng.usize(0..CONNECT_TIMEOUT_MS.len())]),
         video: rng.bool(),
         room_camera: false,
         failing_processors: None,
@@ -67,12 +79,18 @@ pub fn sample_setup(rng: &mut Rng) -> Setup {
         output_fault: None,
         unreported_clear: None,
         pausable_output: rng.bool(),
-        speech_gap_ms: rng.bool().then(|| ms(rng)),
-        user_turn_max_words: rng.bool().then(|| rng.u32(1..12)),
-        user_turn_max_ms: rng.bool().then(|| ms(rng)),
+        speech_gap_ms: rng.bool().then(|| [0, 10][rng.usize(0..2)]),
+        user_turn_max_words: rng.bool().then(|| [50, 0, 1, 49, 51][rng.usize(0..5)]),
+        user_turn_max_ms: rng.bool().then(|| {
+            // Exercise a cap at one actual corpus utterance's speaking duration, using the same
+            // measured per-word timing source as the conversation actor.
+            let text = USER_TURNS[rng.usize(0..USER_TURNS.len())];
+            let words = text.split_whitespace().count().max(1) as u64;
+            words * crate::fakes::measured(rng, &crate::fakes::MS_PER_WORD)
+        }),
         // A niche setting: a few cases, most keep automatic turns.
         push_to_talk: rng.u8(0..100) < 3,
-        transcription_timeout_ms: rng.bool().then(|| ms(rng)),
+        transcription_timeout_ms: rng.bool().then(|| [2_000, 0, 1, 1_999, 2_001][rng.usize(0..5)]),
         room_legs: rng.bool().then(|| RoomLegs {
             pre_connect: match rng.usize(0..4) {
                 0 => None,
@@ -114,8 +132,8 @@ pub fn sample_setup(rng: &mut Rng) -> Setup {
     setup.keyterm_detection = (rng.u8(0..100) < 35).then(|| KeytermDetectionSetup {
         stt_takes_keyterms: rng.u8(0..100) < 80,
         turn_interval: rng.u32(0..3),
-        max_keyterms: rng.bool().then(|| rng.usize(0..4)),
-        timeout_ms: rng.bool().then(|| DELAYS_MS[rng.usize(0..DELAYS_MS.len())]),
+        max_keyterms: rng.bool().then_some(setup.keyterms.len()),
+        timeout_ms: rng.bool().then(|| [2_000, 0, 1][rng.usize(0..3)]),
     });
     // The host's camera wins over the room's, as `session.input.video` does.
     setup.room_camera = setup.room_legs.is_some() && rng.u8(0..100) < 40;
@@ -142,10 +160,10 @@ pub fn sample_setup(rng: &mut Rng) -> Setup {
         realtime.duplex = realtime.seed % 100 < 15;
     }
     setup.conn = rng.bool().then(|| ConnSetup {
-        stt: rng.u32(0..4),
-        llm: rng.u32(0..4),
-        tts: rng.u32(0..4),
-        interval_ms: DELAYS_MS[rng.usize(0..DELAYS_MS.len())],
+        stt: [3, 0, 1][rng.usize(0..3)],
+        llm: [3, 0, 1][rng.usize(0..3)],
+        tts: [3, 0, 1][rng.usize(0..3)],
+        interval_ms: RETRY_INTERVAL_MS[rng.usize(0..RETRY_INTERVAL_MS.len())],
     });
     setup.chunked_tts = rng.u8(0..100) < 30;
     setup.avatar_fps = if rng.bool() { 25 } else { 40 };

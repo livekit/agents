@@ -289,6 +289,7 @@ fn accepted(item: ChatItem) -> SessionEvent {
     SessionEvent::ConversationItemAdded {
         item: Box::new(item), agent: "desk".into(), source: Source::HostCtx,
         visibility: Visibility::Both,
+        presents: Vec::new(),
     }
 }
 
@@ -453,12 +454,9 @@ fn queued_snapshot() -> Authored {
         .journal(Step::Core(CoreStep::ConversationCheckpointPrepared { sequence: 7 }))
         .session(accepted(later))
         .storage(StorageStep::ConversationRequested {
-            progress: lk_agents_abi::storage::voice::VoiceConversationProgress {
+            progress: lk_agents_abi::voice::store::VoiceConversationProgress {
                 sequence: 7,
-                agent: "desk".into(),
-                history: lk_agents_abi::storage::voice::VoiceHistory::new(vec![captured]),
-                pending_user_turns: Vec::new(),
-                boundary: lk_agents_abi::storage::voice::VoiceConversationBoundary::UserTurnCompleted,
+                history: lk_agents_abi::voice::store::VoiceHistory::new(vec![captured]),
             },
         })
         .storage(StorageStep::ConversationAnswered { sequence: 7, result: Ok(()) })
@@ -482,12 +480,9 @@ fn delayed_history_callback() -> Authored {
         .journal(Step::Core(CoreStep::ConversationCheckpointPrepared { sequence: 4 }))
         .session(update)
         .storage(StorageStep::ConversationRequested {
-            progress: lk_agents_abi::storage::voice::VoiceConversationProgress {
+            progress: lk_agents_abi::voice::store::VoiceConversationProgress {
                 sequence: 4,
-                agent: "desk".into(),
-                history: lk_agents_abi::storage::voice::VoiceHistory::new(vec![message("edited", false)]),
-                pending_user_turns: Vec::new(),
-                boundary: lk_agents_abi::storage::voice::VoiceConversationBoundary::UserTurnCompleted,
+                history: lk_agents_abi::voice::store::VoiceHistory::new(vec![message("edited", false)]),
             },
         })
         .storage(StorageStep::ConversationAnswered { sequence: 4, result: Ok(()) })
@@ -505,7 +500,7 @@ fn edited_private_context() -> Authored {
     Authored::new()
         .storage(StorageStep::ForeignCommitted { before: Vec::new(), items: vec![message("stored", false)] })
         .journal(Step::Generation(GenerationStep::ChatCtxUpdated {
-            history: lk_agents_abi::storage::voice::VoiceHistory {
+            history: lk_agents_abi::voice::store::VoiceHistory {
                 items: vec![message("private edit", false)],
                 stored: vec![message("stored", false)], revision: (1, 1), ..Default::default()
             },
@@ -584,7 +579,7 @@ fn an_edit_based_on_an_older_read(public: bool) -> Authored {
     story.storage(StorageStep::ForeignCommitted {
         before: vec![original.clone()], items: vec![message("unread foreign edit", false)],
     }).journal(Step::Generation(GenerationStep::ChatCtxUpdated {
-        history: lk_agents_abi::storage::voice::VoiceHistory {
+        history: lk_agents_abi::voice::store::VoiceHistory {
             items: vec![edited.clone()], stored: vec![original], revision: (1, 1), ..Default::default()
         },
     })).session(SessionEvent::HistoryReloaded { items: if public { vec![edited] } else { Vec::new() } })
@@ -625,7 +620,7 @@ fn overlapping_checkpoints() -> Authored {
         .session(accepted(message("revised", false)));
     checkpoint(5, message("revised", false))(second)
         .storage(StorageStep::ConversationCheckpoint {
-            sequence: 4, items: vec![message("captured", false)], pending_user_turns: Vec::new(),
+            sequence: 4, items: vec![message("captured", false)],
         })
         .storage(StorageStep::Answered {
             speech: 1, operation: StorageOperation::Checkpoint, result: Ok(()), delivered: true,

@@ -730,7 +730,7 @@ mod bound_partition_loss_stops_execution {
     fn the_bound_call_closes_instead_of_speaking_after_ownership_is_lost() {
         // The database goes down just after the first turn took the partition, for longer than the
         // lease, while the turn's tool runs: its renewals fail until the lease is lost.
-        let storage = StorageSetup { outage: Some((30, 12_000)), ..StorageSetup::default() };
+        let storage = StorageSetup { outage: Some((30, 32_000)), ..StorageSetup::default() };
         let setup = Setup { storage: Some(storage), ..Setup::default() };
         let say = |chat: u32, segment: u32, said: &str| {
             [
@@ -757,7 +757,7 @@ mod bound_partition_loss_stops_execution {
                 args: ToolArgs("{}".into()),
             },
             Input::LlmEnd { chat: Ref::new(0) },
-            Input::Advance { ms: Millis(12_000) },
+            Input::Advance { ms: Millis(32_000) },
             Input::ToolAnswered {
                 tool: Ref::new(0),
                 answer: ToolAnswer::Value,

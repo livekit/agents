@@ -30,7 +30,7 @@ impl Turn {
             StorageError::Invalid("the native conversation owner ended before opaque output".into())
         })?;
         let snapshot = self.owner_receipt(call, owner.prepare_dialogue(source, messages)).await?;
-        Ok(Completion::DialoguePrepared(lk_agents_storage::session_state::snapshot_value(
+        Ok(Completion::DialoguePrepared(crate::persistence::session_state::snapshot_value(
             snapshot,
         )?))
     }
@@ -54,7 +54,7 @@ impl Turn {
         call: &mut Call,
         future: impl Future<Output = Result<T, StorageError>>,
     ) -> Result<T, StorageError> {
-        let lease = call.run.as_ref().and_then(Run::lease).cloned().ok_or_else(|| {
+        let lease = call.run.as_ref().and_then(|run| run.lease()).cloned().ok_or_else(|| {
             StorageError::Invalid("native dialogue preparation lost its fenced run".into())
         })?;
         let mut future = std::pin::pin!(future);

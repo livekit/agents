@@ -28,9 +28,11 @@ pub use remote::RemoteStep;
 mod resources;
 mod storage;
 pub use storage::{
-    BoundaryOperation, BoundaryOutcome, StorageFault, StorageOperation, StorageStep,
+    BoundaryOperation, BoundaryOutcome, DurableWrite, StorageFault, StorageOperation, StorageStep,
 };
+mod tool_activity;
 mod views;
+pub use tool_activity::ToolActivity;
 
 #[cfg(test)]
 mod tests {

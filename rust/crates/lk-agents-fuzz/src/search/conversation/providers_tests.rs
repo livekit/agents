@@ -145,3 +145,43 @@ fn the_routing_profile_uses_real_inference_to_admit_an_approved_tool_body() {
         assert!(failures.is_empty(), "{failures:?}");
     });
 }
+
+#[test]
+fn conversation_calls_follow_the_tools_advertised_after_an_update() {
+    simulate(async {
+        let setup = Setup { tools: vec!["lookup".into()], ..Setup::default() };
+        let mut talk = Talk::start(setup, 0, 500, Dials::conversation(), Policy::Arrival).await;
+        talk.host.tool_calls = 100;
+        talk.providers.llm_fails = 0;
+        for input in [
+            Input::UpdateTools { tools: vec![crate::fakes::TRACK_DELIVERY_TOOL.into()] },
+            Input::GenerateReply { user_input: None, instructions: None, allow: None },
+            Input::Advance { ms: Millis(100) },
+        ] {
+            talk.run.apply(&input).await;
+        }
+        let chat = talk.run.record.resources(Kind::Chat).last().expect("a model request").nth();
+        let mut num_matching_arguments = 0;
+        for _ in 0..50 {
+            let inputs = talk.answer(chat);
+            let Some(Input::LlmToolCall { name, args, .. }) = inputs.first() else {
+                panic!("a model configured to call an advertised tool must propose a call");
+            };
+            assert_eq!(name, crate::fakes::TRACK_DELIVERY_TOOL);
+            if serde_json::from_str::<serde_json::Value>(&args.0)
+                .unwrap_or_default()
+                .get("tracking_number")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            {
+                num_matching_arguments += 1;
+            }
+        }
+        assert!(
+            num_matching_arguments >= 35,
+            "most calls must carry the fixture's valid arguments"
+        );
+        let outcome = crate::drive::finish(talk.run, talk.outcome).await;
+        assert!(outcome.ok(), "{:#?}", outcome.failures);
+    });
+}

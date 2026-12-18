@@ -4918,10 +4918,10 @@ impl CoreSessionStorage {
     fn voice_store(
         &self,
         py: Python<'_>,
-    ) -> PyResult<::std::option::Option<super::storage::CoreVoiceStore>> {
+    ) -> PyResult<::std::option::Option<super::voice::CoreVoiceStore>> {
         crate::py_calls::check_pid()?;
         let out = py.detach(|| <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::voice_store(&self.0));
-        out.map(|value| ::pyo3::PyResult::Ok(super::storage::CoreVoiceStore(value))).transpose()
+        out.map(|value| ::pyo3::PyResult::Ok(super::voice::CoreVoiceStore(value))).transpose()
     }
 
     #[getter]
@@ -5238,6 +5238,77 @@ inventory::submit! {
         read: |obj| match obj.cast::<SpeechHandle>() {
             Ok(this) => {
                 let native: ::std::sync::Arc<dyn ::lk_agents_abi::voice::speech_handle::Speech> = this.get().0.clone();
+                Ok(crate::py_objects::Taken::Native(::std::boxed::Box::new(native)))
+            }
+            Err(_) => Ok(crate::py_objects::Taken::Other),
+        },
+    }
+}
+
+// Declared in rust/crates/lk-agents-abi/src/voice/store.rs.
+type CoreVoiceStoreImpl =
+    <crate::generated::implementations::Selected as super::Implementations>::VoiceStore;
+
+/// The stable context store and initial snapshot belonging to one live call's partition.
+#[pyclass(frozen, name = "_core_VoiceStore", module = "livekit.agents._core")]
+pub struct CoreVoiceStore(pub(crate) ::std::sync::Arc<CoreVoiceStoreImpl>);
+
+#[pymethods]
+impl CoreVoiceStore {
+    /// `None` preserves the application's explicit constructor history.
+    #[getter]
+    fn initial_history<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
+        crate::py_calls::check_pid()?;
+        let out = py.detach(|| {
+            <CoreVoiceStoreImpl as ::lk_agents_abi::voice::store::VoiceStore>::initial_history(
+                &self.0,
+            )
+        });
+        out.map(|value| {
+            ::pyo3::PyResult::Ok(
+                ::pyo3::types::PyList::new(
+                    py,
+                    value
+                        .into_iter()
+                        .map(|x| crate::generated::records::chat_items::chat_item_to_py(py, x))
+                        .collect::<PyResult<Vec<_>>>()?,
+                )?
+                .into_any(),
+            )
+        })
+        .transpose()
+    }
+
+    #[getter]
+    fn activation(&self, py: Python<'_>) -> PyResult<super::storage::CoreContextActivation> {
+        crate::py_calls::check_pid()?;
+        let out = py.detach(|| {
+            <CoreVoiceStoreImpl as ::lk_agents_abi::voice::store::VoiceStore>::activation(&self.0)
+        });
+        ::pyo3::PyResult::Ok(super::storage::CoreContextActivation(::std::sync::Arc::new(out)))
+    }
+
+    fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let this = ::std::sync::Arc::clone(&self.0);
+        crate::py_calls::future_into_py(py, async move {
+            let () = <CoreVoiceStoreImpl as ::lk_agents_abi::voice::store::VoiceStore>::aclose(&this, )
+                .await.map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+            Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
+        })
+    }
+}
+
+// Wherever the host passes a `::lk_agents_abi::voice::store::VoiceStorage`, an instance of this class is itself.
+inventory::submit! {
+    crate::py_objects::HostNative {
+        trait_id: || ::std::any::TypeId::of::<dyn ::lk_agents_abi::voice::store::VoiceStorage>(),
+        read: |obj| match obj.cast::<CoreVoiceStore>() {
+            Ok(this) => {
+                let native: ::std::sync::Arc<dyn ::lk_agents_abi::voice::store::VoiceStorage> = this.get().0.clone();
                 Ok(crate::py_objects::Taken::Native(::std::boxed::Box::new(native)))
             }
             Err(_) => Ok(crate::py_objects::Taken::Other),
@@ -13401,8 +13472,7 @@ impl ::lk_agents_abi::voice::workflows::warm_transfer::TransferHost for Transfer
     fn connect_human(
         &self,
         cx: &::lk_agents_abi::telemetry::Cx,
-        room_name: ::std::string::String,
-        identity: ::std::string::String,
+        token: ::std::string::String,
     ) -> ::lk_agents_abi::BoxFuture<
         '_,
         ::std::result::Result<
@@ -13411,8 +13481,7 @@ impl ::lk_agents_abi::voice::workflows::warm_transfer::TransferHost for Transfer
         >,
     > {
         let host = ::std::clone::Clone::clone(&self.host);
-        let room_name_arg = room_name;
-        let identity_arg = identity;
+        let token_arg = token;
         let started = ::lk_agents_runtime::host::call(
             &crate::py_calls::Entry,
             "TransferHost._core_connect_human",
@@ -13420,10 +13489,8 @@ impl ::lk_agents_abi::voice::workflows::warm_transfer::TransferHost for Transfer
             &[],
             cx,
             ::std::boxed::Box::new(move |py| {
-                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 2] = [
-                    ::pyo3::IntoPyObjectExt::into_bound_py_any(room_name_arg, py)?,
-                    ::pyo3::IntoPyObjectExt::into_bound_py_any(identity_arg, py)?,
-                ];
+                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 1] =
+                    [::pyo3::IntoPyObjectExt::into_bound_py_any(token_arg, py)?];
                 Ok((
                     host.bind(py)?.getattr("_core_connect_human")?,
                     ::pyo3::types::PyTuple::new(py, args)?,
@@ -13593,6 +13660,41 @@ impl ::lk_agents_abi::voice::workflows::warm_transfer::TransferHost for Transfer
                 },
             ))
             .map_err(|e| {
+                <::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(
+                    py, &e,
+                )
+            })?;
+            Ok(out)
+        })
+    }
+
+    fn job_id(
+        &self,
+    ) -> ::std::result::Result<::std::string::String, ::lk_agents_abi::errors::HostError> {
+        let host = ::std::clone::Clone::clone(&self.host);
+        let out = ::lk_agents_runtime::host::call_now(
+            &crate::py_calls::Entry,
+            ::std::boxed::Box::new(move |py| {
+                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 2] = [
+                    host.bind(py)?.getattr("_job")?.getattr("job")?,
+                    ::pyo3::types::PyString::new(py, "id").into_any(),
+                ];
+                Ok((
+                    py.import("builtins")?.getattr("getattr")?,
+                    ::pyo3::types::PyTuple::new(py, args)?,
+                    None,
+                ))
+            }),
+        );
+        ::pyo3::Python::attach(|py| {
+            let out = match out {
+                Ok(out) => out,
+                Err(e) => {
+                    return Err(<::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(py, &e));
+                }
+            };
+            let o = out.value.bind(py);
+            let out = (o.extract::<::std::string::String>()).map_err(|e| {
                 <::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(
                     py, &e,
                 )

@@ -5,6 +5,23 @@ channels and over time. A text today, a call tomorrow that continues it:
 one thread, one memory. It is the unit everything else is scoped to: the
 history, the state, the tasks, the A2A context.
 
+## Tasks within a conversation (proposed)
+
+A thread can contain conversation with no tasks, or several independent tasks alongside
+ordinary messages. It is not necessary to create a task to save history or execute a
+function tool. The [task proposal](proposals/a2a-tasks.md) replaces the current per-message
+A2A task policy; implementation is pending docs review.
+
+Keep request receipts, execution attempts and logical work separate. Task listings contain
+tracked work rather than one entry per message or call. An input answer continues its
+selected task; a side question leaves pending work intact. A task exposed remotely retains
+its execution identity rather than gaining another transport ID.
+
+Durable work can outlive a call or observer. Retain its state and wakeups independently;
+thread expiry/deletion must not silently erase pending work. Long-running task retention and
+authorized cancellation/deletion must be defined before supporting week-long executions.
+See [durability](proposals/a2a-tasks.md#durability-and-deployment).
+
 ## What it is not
 
 - Not a call. A call is a job: a worker process attached to a room for the

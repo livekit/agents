@@ -6,13 +6,13 @@ use lk_agents_abi::delegation::remote::RemoteAgentState;
 use lk_agents_abi::session::snapshot::SessionSnapshot;
 use lk_agents_abi::storage::context::ContextActivation as _;
 use lk_agents_abi::storage::session::{PersistedSessionState as _, SessionBinding as _};
-use lk_agents_abi::storage::voice::{VoiceHistory, VoiceStorage as _, VoiceStore as _};
 use lk_agents_abi::telemetry::Cx;
 use lk_agents_abi::text_session::SessionStateSink as _;
+use lk_agents_abi::voice::store::{VoiceHistory, VoiceStorage as _, VoiceStore as _};
 use lk_agents_runtime::net::{clock::SimClock, signal};
-use lk_agents_runtime::storage::session_binding::SessionBinding;
-use lk_agents_runtime::storage::session_state::SessionState;
-use lk_agents_runtime::storage::voice::VoiceStore;
+use lk_agents_runtime::persistence::session_binding::SessionBinding;
+use lk_agents_runtime::persistence::session_state::SessionState;
+use lk_agents_runtime::voice::store::VoiceStore;
 use serde_json::json;
 
 use crate::fakes::storage::text::Store;

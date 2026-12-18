@@ -14,6 +14,11 @@ These documents define the intended API and behavior.
 5. [Conversation state](session-state.md) and [delegation](delegation.md): inspect local and remote work and keep the frontend responsive.
 6. Choose [TextSession](text-session.md) for request-scoped text conversations or [VoiceSession](voice-session.md) for a live call.
 
+For the proposed replacement of `AsyncToolset` with `@task`, read
+[tasks and conversational A2A](proposals/a2a-tasks.md). This is a docs-only design awaiting
+approval before implementation. Task-related changes linked from the guides are target
+behavior; current runtime differences are identified explicitly.
+
 For bounded voice interactions, continue with [VoiceTask](voice-tasks.md).
 To expose and call your application, read [server entrypoints](server.md) and
 [clients](clients.md).
@@ -25,7 +30,7 @@ To expose and call your application, read [server entrypoints](server.md) and
 | [agents.md](agents.md) | Agent configuration, RunContext, execution, output contracts, history, lifecycle hooks, and streaming |
 | [tools.md](tools.md) | Tool declaration, toolsets/MCP, approvals, human input, errors and local/remote tool configuration |
 | [models.md](models.md) | Model strings and the inference catalog, realtime options, connection options and pools, the HTTP/WebSocket client, timeouts, errors, retries, provider streams, and the plugin-author contract |
-| [telemetry.md](telemetry.md) | Exporting to your backend, application spans, distributed traces, content and PII, LiveKit Cloud recording, Prometheus, and diagnostics |
+| [telemetry.md](telemetry.md) | Exporting to your backend, application spans, distributed traces, content and PII, LiveKit Cloud recording, and Prometheus |
 | [usage.md](usage.md) | Usage snapshots, token and billing units, accounting scope, measurement availability, and performance metrics |
 | [context.md](context.md) | Runtime dependencies, persisted field declarations, context scopes, and schema evolution |
 | [persistence.md](persistence.md) | Explicit load/save, session binding and snapshots, durability, transactions, and concurrent updates |
@@ -96,6 +101,7 @@ Start with the [execution paths](internals/architecture.md#execution-paths) to f
 | Term | Meaning |
 | --- | --- |
 | Agent | Shared behavior configuration; not a conversation or mutable application state |
+| Task (proposed) | Tracked work declared with `@task`, exposed with `.as_tool()` or started explicitly; independent of a message, run or transport |
 | Run | One input to a completed result or input-required outcome, including model/tool execution |
 | Text session | Request-scoped conversation execution continued through a context store binding |
 | Voice session | A running frontend conversation with audio resources, turn handling, and in-process interaction state |

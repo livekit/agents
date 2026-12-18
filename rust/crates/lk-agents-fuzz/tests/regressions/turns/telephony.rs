@@ -6,7 +6,7 @@ mod dtmf_close {
     };
 
     fn dtmf(input: DtmfInput, key: DtmfKey) -> Input {
-        Input::Dtmf { input, key, digits: Count(0), confirm: false, timeout: Millis(120) }
+        Input::Dtmf { input, key, num_digits: Count(1), confirm: false, timeout: Millis(120) }
     }
 
     // Catches: the collection kept listening until the close's hard edge, so a key pressed while the
@@ -58,7 +58,7 @@ mod dtmf_read_back_realtime {
         let dtmf = |input, key| Input::Dtmf {
             input,
             key,
-            digits: Count(0),
+            num_digits: Count(1),
             confirm: true,
             timeout: Millis(120),
         };
@@ -89,7 +89,7 @@ mod dtmf_debounce_follows_user_state {
         let dtmf = |input| Input::Dtmf {
             input,
             key: DtmfKey::Two,
-            digits: Count(0),
+            num_digits: Count(1),
             confirm: false,
             timeout: Millis(300),
         };

@@ -1,19 +1,19 @@
-//! A bound voice conversation saves pending recognition independently of agent speech.
+//! A bound voice conversation saves accepted turns, never recognition still in progress.
 
 use lk_agents_abi::{ChatItem, Role};
 use lk_agents_fuzz::drive::{Run, Setup, StorageSetup, simulate};
 use lk_agents_fuzz::input::{Input, Millis, Ref, TurnMode, UserText};
-use lk_agents_fuzz::record::{Kind, StorageStep};
+use lk_agents_fuzz::record::{DurableWrite, Kind, StorageStep};
 
-/// Interim updates are durable before any reply starts; accepting the turn replaces its draft
-/// under the same item identity, even when no reply is requested.
+/// Interim words are not written while the person speaks: the first write is the accepted
+/// turn's, saved once even though no reply is requested.
 #[test]
-fn recognition_is_checkpointed_before_a_reply_and_a_silent_turn_is_saved() {
+fn recognition_is_saved_only_once_its_turn_is_accepted() {
     let run = simulate(async {
         let setup = Setup {
             stt: true,
             turn: TurnMode::Manual,
-            storage: Some(StorageSetup::default()),
+            storage: Some(StorageSetup { trace_writes: true, ..StorageSetup::default() }),
             ..Setup::default()
         };
         let mut run = Run::start(&setup, 0, Default::default()).await;
@@ -46,26 +46,23 @@ fn recognition_is_checkpointed_before_a_reply_and_a_silent_turn_is_saved() {
     });
     assert_eq!(run.record.resources(Kind::Chat).count(), 0, "the user turn requested no reply");
     let storage = run.record.host_view().storage();
-    let drafts: Vec<_> = storage
+    let users = |items: &[ChatItem]| {
+        let messages = items.iter().filter_map(ChatItem::as_message);
+        messages.filter(|message| message.role == Role::User).count()
+    };
+    let writes: Vec<_> = storage
         .iter()
         .filter_map(|(_, step)| match step {
-            StorageStep::ConversationCheckpoint { pending_user_turns, .. } => {
-                pending_user_turns.first()
-            }
+            StorageStep::Wrote { write, items, .. } => Some((*write, users(items))),
             _ => None,
         })
+        // Binding the call writes before any turn.
+        .skip_while(|(write, _)| *write != DurableWrite::Acquire)
         .collect();
-    assert!(
-        drafts.iter().any(|message| message.raw_text_content().as_deref() == Some("book")),
-        "the first interim was durable"
-    );
-    let draft = drafts
-        .iter()
-        .find(|message| message.raw_text_content().as_deref() == Some("book a table"))
-        .expect("the later interim replaced it durably");
-    assert!(
-        drafts.iter().all(|message| message.id == draft.id),
-        "interim revisions retained one identity"
+    assert_eq!(
+        writes,
+        [(DurableWrite::Acquire, 0), (DurableWrite::Commit, 1)],
+        "only the accepted turn was written"
     );
     let saved = storage
         .iter()
@@ -80,13 +77,12 @@ fn recognition_is_checkpointed_before_a_reply_and_a_silent_turn_is_saved() {
         .filter_map(ChatItem::as_message)
         .filter(|message| message.role == Role::User)
         .collect();
-    assert_eq!(users.len(), 1, "the draft was not duplicated: {saved:?}");
-    assert_eq!(users[0].id, draft.id);
+    assert_eq!(users.len(), 1, "the turn was saved once: {saved:?}");
     assert_eq!(users[0].raw_text_content().as_deref(), Some("book a table"));
 }
 
 /// A reply finishes while the person is speaking, releasing the storage run. Their final
-/// transcript then opens a new run; its accepted timestamp must replace the older draft.
+/// transcript then opens a new run and is saved with its accepted timestamp.
 #[test]
 fn a_final_user_turn_replaces_its_draft_after_a_reply_releases_storage() {
     use lk_agents_fuzz::input::AgentText;
@@ -149,7 +145,7 @@ fn a_final_user_turn_replaces_its_draft_after_a_reply_releases_storage() {
             _ => None,
         })
         .expect("the accepted user turn was saved");
-    assert_eq!(saved.created_at, accepted.created_at, "a stored draft replaced the final turn");
+    assert_eq!(saved.created_at, accepted.created_at, "the accepted turn was saved as accepted");
     assert_eq!(saved.raw_text_content(), accepted.raw_text_content());
     let (failures, _) = lk_agents_fuzz::check::check_all(&run.record);
     assert!(failures.is_empty(), "{failures:#?}");

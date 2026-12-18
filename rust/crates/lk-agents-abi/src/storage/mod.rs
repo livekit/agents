@@ -7,11 +7,8 @@ pub mod journal;
 mod rows;
 pub mod session;
 pub mod thread;
-pub mod voice;
 
 use std::collections::BTreeMap;
-
-use serde_json::Value;
 
 pub use constants::DEFAULT_PARTITION_KEY;
 pub use rows::*;
@@ -183,19 +180,18 @@ pub trait Storage: Send + Sync + Sized + 'static {
     /// An open thread: the shared engine's handle, bound to a holder.
     #[host(class(name = "Thread"))]
     type Thread: Send + Sync + 'static;
-    #[host(class(name = "_core_ContextActivation"))]
-    type ContextActivation: Send + Sync + 'static;
-
     #[host(class(name = "_core_ThreadServer"))]
     type ThreadServer: Send + Sync + 'static;
 
+    /// The local thread service, which checks its callers with the key pair. `None` without one
+    /// (token mode).
     #[host(await)]
     async fn _core_serve_threads(
         &self,
         api_key: String,
         api_secret: String,
         #[host(default = 0)] port: u16,
-    ) -> Result<Self::ThreadServer, StorageError>;
+    ) -> Result<Option<Self::ThreadServer>, StorageError>;
 
     /// What the hosting process lends the class.
     #[host(env)]
@@ -302,26 +298,6 @@ pub trait Storage: Send + Sync + Sized + 'static {
     /// The existing thread's handle. Takes no lease.
     #[host(await)]
     async fn open(&self, thread_id: String) -> Result<Self::Thread, StorageError>;
-
-    /// A runtime-supplied field store whose explicit saves commit outside a managed turn.
-    #[host(await)]
-    async fn _core_context_store(
-        &self,
-        thread_id: String,
-        partition_key: String,
-    ) -> Result<Self::ContextActivation, StorageError>;
-
-    /// A managed turn's field store over the scopes and routing state its run loaded: saves
-    /// and `transaction()` writes stage for the turn's commit.
-    #[host(await)]
-    async fn _core_turn_store(
-        &self,
-        thread_id: String,
-        partition_key: String,
-        scopes: Vec<context::ContextScope>,
-        #[host(kw, default = None)] routing_state: Option<Value>,
-        #[host(default = false)] read_only: bool,
-    ) -> Result<Self::ContextActivation, StorageError>;
 
     /// Releases backend resources once open handles settled; repeat-safe.
     #[host(await)]

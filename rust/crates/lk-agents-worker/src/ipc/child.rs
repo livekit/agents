@@ -144,6 +144,12 @@ impl ChildChannel {
                 Ok(true)
             }
             ToChild::Hello(_) => Ok(true),
+            ToChild::JobToken { request_id, result } => {
+                if let Some(run) = self.run.get() {
+                    run.job_token_answer(request_id, result);
+                }
+                Ok(true)
+            }
         }
     }
 
@@ -213,6 +219,7 @@ impl lk_agents_abi::worker::ipc_host::IpcClient for ChildChannel {
             }
         });
         lk_agents_net::env::serve_http_proxy(hello.http_proxy.clone());
+        lk_agents_net::env::serve_launch(hello.launch);
         // The host's preloads are ready before readiness.
         let initialized =
             initialize.initialize(hello.http_proxy.clone()).map_err(WorkerError::Host);
