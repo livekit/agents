@@ -135,8 +135,11 @@ class _ScriptParser:
         while m := _SPEAKER_TAG.search(self._buf):
             speaker_id = m["id"]
             if speaker_id is None:
-                # Closing tags are optional and have no effect on speaker selection.
-                self._buf = self._buf[: m.start()] + self._buf[m.end() :]
+                # Closing tags are optional and have no effect on speaker selection,
+                # but they still separate words.
+                before, after = self._buf[: m.start()], self._buf[m.end() :]
+                joined = before[-1:].isspace() or after[:1].isspace()
+                self._buf = before + ("" if joined else " ") + after
                 continue
             self._add(lines, self._buf[: m.start()])
             self._speaker = int(speaker_id)
@@ -426,10 +429,6 @@ class FullDuplexSynthesizeStream(tts.SynthesizeStream):
         super().__init__(tts=tts, conn_options=conn_options)
         self._tts: FullDuplexTTS = tts
         self._opts = replace(tts._opts)
-        self._has_parsed_lines = False
-
-    def _has_synthesizable_text(self) -> bool:
-        return self._has_parsed_lines
 
     async def _parse_lines(self) -> AsyncGenerator[Line, None]:
         parser = _ScriptParser(self._opts.speaker)
@@ -445,7 +444,6 @@ class FullDuplexSynthesizeStream(tts.SynthesizeStream):
             yield line
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
-        self._has_parsed_lines = False
         request_id = utils.shortuuid()
         output_emitter.initialize(
             request_id=request_id,
@@ -465,7 +463,6 @@ class FullDuplexSynthesizeStream(tts.SynthesizeStream):
                     async for line in lines:
                         yield line
 
-                self._has_parsed_lines = True
                 output_emitter.start_segment(segment_id=utils.shortuuid())
                 await self._tts._run_session(
                     self._opts,

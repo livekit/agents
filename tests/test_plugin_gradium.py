@@ -709,6 +709,12 @@ async def test_full_duplex_stream_keeps_listener_reaction_with_its_word(separato
         assert any(pair in text for text in texts)
 
 
+def test_full_duplex_parser_closing_tag_separates_words():
+    parser = full_duplex_tts._ScriptParser(0)
+    assert parser.flush("Hi</speaker>there") == [(0, "Hi there")]
+    assert parser.flush("Hey</speaker> again.") == [(0, "Hey again.")]
+
+
 @pytest.mark.parametrize("literal", ["< 5", "<3"])
 def test_full_duplex_parser_streams_literal_angle_brackets(literal):
     parser = full_duplex_tts._ScriptParser(0)
@@ -767,19 +773,6 @@ async def test_full_duplex_stream_finishes_at_flush_and_new_stream_resets_speake
     assert _sent_lines(first_ws) == [(1, "First.")]
     assert _sent_lines(second_ws) == [(0, "Second.")]
     assert first_ws.sent[-1] == second_ws.sent[-1] == {"type": "end_of_stream"}
-
-
-async def test_full_duplex_stream_skips_scripts_with_only_speaker_tags():
-    tts, session, _ = _make_full_duplex_tts([])
-    opts = APIConnectOptions(max_retry=2, retry_interval=0, timeout=5)
-
-    async with tts.stream(conn_options=opts) as stream:
-        stream.push_text("<speaker ")
-        stream.push_text("id='1'></speaker>")
-        stream.end_input()
-        assert [audio async for audio in stream] == []
-
-    assert session.connects == []
 
 
 async def test_full_duplex_stream_retries_when_dialogue_produces_no_audio():

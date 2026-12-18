@@ -602,10 +602,6 @@ class SynthesizeStream(ABC):
     @abstractmethod
     async def _run(self, output_emitter: AudioEmitter) -> None: ...
 
-    def _has_synthesizable_text(self) -> bool:
-        """Whether the completed attempt had input that should produce audio."""
-        return bool(self._pushed_text.strip())
-
     async def _main_task(self) -> None:
         self._tts_request_span = current_span = trace.get_current_span()
         current_span.set_attributes(
@@ -630,7 +626,7 @@ class SynthesizeStream(ABC):
                 # wait for all audio frames to be pushed & propagate errors
                 await output_emitter.join()
 
-                if self._has_synthesizable_text():
+                if self._pushed_text.strip():
                     if output_emitter.pushed_duration(idx=-1) <= 0.0:
                         raise APIError(f"no audio frames were pushed for text: {self._pushed_text}")
 
