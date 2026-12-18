@@ -20,10 +20,18 @@ See https://voicefinder.io/en/developers/docs for more information.
 """
 
 from .models import TTSModels, TTSSampleRates
-from .tts import TTS, ChunkedStream
+from .tts import TTS, ChunkedStream, PulsarChunkedStream, SynthesizeStream
 from .version import __version__
 
-__all__ = ["TTS", "ChunkedStream", "TTSModels", "TTSSampleRates", "__version__"]
+__all__ = [
+    "TTS",
+    "ChunkedStream",
+    "PulsarChunkedStream",
+    "SynthesizeStream",
+    "TTSModels",
+    "TTSSampleRates",
+    "__version__",
+]
 
 from livekit.agents import Plugin
 
