@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -14,7 +15,7 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
 from livekit import rtc
-from livekit.agents import inference, llm
+from livekit.agents import APIConnectOptions, inference, llm
 from livekit.agents._exceptions import APIStatusError
 from livekit.agents.inference.realtime import gemini_live_duplex as inference_gemini
 from livekit.agents.utils import images
@@ -39,6 +40,9 @@ class _FakeWS:
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
         self.session: inference.GeminiLiveDuplexSession | None = None
+        # what the server sends; nothing unless a test puts it here
+        self.incoming: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
+        self.close_code: int | None = None
 
     async def send_str(self, data: str) -> None:
         event = json.loads(data)
@@ -48,8 +52,8 @@ class _FakeWS:
                 {"event_type": "interaction.created", "interaction_id": "int_test"}
             )
 
-    async def receive(self) -> None:
-        await asyncio.Event().wait()
+    async def receive(self) -> aiohttp.WSMessage:
+        return await self.incoming.get()
 
     async def ping(self) -> None:
         pass
@@ -261,7 +265,7 @@ class _ClosedAfterCreationWS(_FakeWS):
         self.connections = 0
         self.code = code
 
-    async def receive(self) -> aiohttp.WSMessage:  # type: ignore[override]
+    async def receive(self) -> aiohttp.WSMessage:
         if self.connections > 1:
             await asyncio.Event().wait()
         await asyncio.sleep(0.05)
@@ -331,3 +335,109 @@ def test_gpt_live_and_realtime_clients_refuse_the_model() -> None:
         inference.DuplexModel(_MODEL)
     with pytest.raises(ValueError, match="duplex model"):
         inference.RealtimeModel(_MODEL)
+
+
+async def test_the_initial_context_seeds_the_interaction(caplog: pytest.LogCaptureFixture) -> None:
+    http = _FakeHTTPSession()
+    session = _model(http).session()
+    http.ws.session = session
+    chat_ctx = llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content="I'm Zorblax.")
+    chat_ctx.add_message(role="assistant", content="Hi Zorblax.")
+    chat_ctx.insert(llm.FunctionCall(call_id="h1", name="get_weather", arguments='{"city": "a"}'))
+    chat_ctx.insert(
+        llm.FunctionCallOutput(call_id="h1", name="get_weather", output="rain", is_error=False)
+    )
+    # a call without its result is left out
+    chat_ctx.insert(llm.FunctionCall(call_id="h2", name="get_weather", arguments="{}"))
+    with caplog.at_level(logging.WARNING):
+        await session._update_session(instructions="hi", chat_ctx=chat_ctx)
+        await asyncio.sleep(0.001)
+        # after creation, text has no way in
+        await session._append_items([llm.ChatMessage(role="user", content=["late"])])
+
+    create = http.ws.of_type("interaction.create")[0]
+    assert create["input_mode"] == "silent"
+    assert [step["type"] for step in create["input"]] == [
+        "user_input",
+        "model_output",
+        "function_call",
+        "function_result",
+    ]
+    assert create["input"][2]["arguments"] == {"city": "a"}
+    assert "accepts no context" in caplog.text
+    await session.aclose()
+
+
+async def test_a_reconnect_seeds_the_conversation_so_far() -> None:
+    http = _FakeHTTPSession()
+    session = await _start(_model(http), http)
+    calls: list[llm.FunctionCall] = []
+    session.on("function_call", calls.append)
+    for event in (
+        {"event_type": "output.transcript.start", "transcript_id": "m1", "source": "model"},
+        {"event_type": "output.transcript.delta", "transcript_id": "m1", "text": " Nine or two?"},
+        # the caller cuts in and finishes first, but spoke second
+        {"event_type": "output.transcript.start", "transcript_id": "u1", "source": "user"},
+        {"event_type": "output.transcript.delta", "transcript_id": "u1", "text": " Two."},
+        {"event_type": "output.transcript.stop", "transcript_id": "u1"},
+        {"event_type": "output.transcript.stop", "transcript_id": "m1"},
+        {"event_type": "function_call", "call_id": "c1", "name": "get_weather", "arguments": {}},
+    ):
+        session._handle_event(event)
+    output = llm.FunctionCallOutput(
+        call_id=calls[0].call_id, name="get_weather", output="unavailable", is_error=True
+    )
+    await session._append_items([output])
+    assert "input" not in http.ws.of_type("interaction.create")[0]
+
+    http.ws.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1011, ""))
+    await asyncio.sleep(5)
+
+    create = http.ws.of_type("interaction.create")[1]
+    assert create["input_mode"] == "silent"
+    assert create["input"] == [
+        {"type": "model_output", "content": [{"type": "text", "text": "Nine or two?"}]},
+        {"type": "user_input", "content": [{"type": "text", "text": "Two."}]},
+        # a seeded call carries the framework's id, as the new interaction never issued it
+        {"type": "function_call", "id": calls[0].call_id, "name": "get_weather", "arguments": {}},
+        {
+            "type": "function_result",
+            "call_id": calls[0].call_id,
+            "name": "get_weather",
+            "is_error": True,
+            "result": {"result": "unavailable"},
+        },
+    ]
+    await session.aclose()
+
+
+async def test_a_drained_connection_moves_on_without_an_error() -> None:
+    http = _FakeHTTPSession()
+    session = await _start(_model(http), http)
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    session._handle_event({"event_type": "interaction.requires_reconnection"})
+    http.ws.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1000, ""))
+    await asyncio.sleep(0.01)
+    assert len(http.ws.of_type("interaction.create")) == 2
+    assert errors == []
+    await session.aclose()
+
+
+async def test_a_drain_after_a_stable_interaction_resets_the_retries() -> None:
+    http = _FakeHTTPSession()
+    session = await _start(_model(http, conn_options=APIConnectOptions(max_retry=1)), http)
+    session._num_retries = 1  # earlier failures used up every retry
+    status = json.dumps({"event_type": "interaction.status_update", "status": "in_progress"})
+    for _ in range(4):  # a healthy interaction keeps the connection busy past the 10 s mark
+        http.ws.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, status, None))
+        await asyncio.sleep(3)
+    session._handle_event({"event_type": "interaction.requires_reconnection"})
+    http.ws.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1000, ""))
+    await asyncio.sleep(0.01)
+    # the new interaction is lost at once, and still gets its retry
+    http.ws.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1011, ""))
+    await asyncio.sleep(5)
+    assert len(http.ws.of_type("interaction.create")) == 3
+    await session.aclose()
