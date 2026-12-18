@@ -1,0 +1,41 @@
+rust/crates/lk-agents-runtime/src/voice/amd/classifier_tests.rs
+  s_bcc348a70aa2a3::t_ec4bbb92c1ba60 758-768
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_lifecycle_tests.rs
+  s_bcc348a70aa2a3::t_109709672f2f3c 106,116
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_realtime_tests.rs
+  s_bcc348a70aa2a3::t_21295e07a17f9e 34,36,38-41,46,55,86,91,127,144,154,165,175,202,287,1011-1014
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_rule_tests.rs
+  s_bcc348a70aa2a3::t_5fbf171aec6675 892-895
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_tests.rs
+  s_bcc348a70aa2a3::t_7cbdb1b479373f 19,31,36,58,74,83,90,100,119
+docs/proposals/amd-test-coverage.md
+  s_bcc348a70aa2a3::t_cea631a5f9b578 3-4,24-26,30-49,99,281,291-312
+rust/crates/lk-agents-fuzz/tests/regressions/amd/ungated.rs
+  s_bcc348a70aa2a3::t_39f34c9649f60c 1-4,7-12,14,16,21,23,26-59,61-62,65-67,72,74-78,81-106,109,126,147-200
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_ungated_realtime_tests.rs
+  s_bcc348a70aa2a3::t_edb984e0c67b0f 1-320
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/amd_gate_ungated_tests.rs
+  s_bcc348a70aa2a3::t_01a5bfa65fa598 1-5,8-13,15-25,27-80,83-101,104-116,119-140,143-145,147-167,169,171-181,184-185,187-200,203-205,207-230,232-238,241-242,244-248,251-253,255-270,272-279,284-331,333-353
+rust/crates/lk-agents-voice/src/amd/machine/ungated_tests.rs
+  s_bcc348a70aa2a3::t_862a5ae39a3081 1-3,7-8,14-48,66-69,71-156,182-309,334,336-339,341-342,344-351,354-356,358-364
+rust/crates/lk-agents-voice/src/amd/mod.rs
+  s_bcc348a70aa2a3::t_e3fc88ea673501 228-230
+tests/host/test_amd.py
+  s_bcc348a70aa2a3::t_b093eb159cfa6b 52,1918-2586
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c78fbaa2934d85c05c26d7d251de758a92ce3a25",
+  "prompts": {},
+  "sessions": {
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
