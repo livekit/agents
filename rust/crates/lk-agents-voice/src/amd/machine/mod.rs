@@ -1126,3 +1126,7 @@ mod limits_tests;
 #[cfg(test)]
 #[path = "invariants_tests.rs"]
 mod invariants_tests;
+
+#[cfg(test)]
+#[path = "ungated_tests.rs"]
+mod ungated_tests;

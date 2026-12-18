@@ -889,3 +889,7 @@ mod reply;
 // replies and the close.
 #[path = "amd_gate_lifecycle_tests.rs"]
 mod lifecycle;
+
+// An ungated run (`gate_replies=False`): the observer, the session's own rules and detach.
+#[path = "amd_gate_ungated_tests.rs"]
+mod ungated;

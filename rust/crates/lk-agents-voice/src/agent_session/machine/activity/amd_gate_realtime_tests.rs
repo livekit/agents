@@ -1008,3 +1008,7 @@ fn a_false_interruption_over_a_gated_realtime_reply_resumes_it() {
     let handle = driver.activity.speech_scheduler.speech(speech).expect("the reply");
     assert!(!handle.done() && !handle.interrupted(), "the reply plays on");
 }
+
+// An ungated run (`gate_replies=False`) on a realtime model.
+#[path = "amd_gate_ungated_realtime_tests.rs"]
+mod ungated;
