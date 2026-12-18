@@ -1,0 +1,29 @@
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/mod.rs
+  s_bcc348a70aa2a3::t_ec02e607d513f9 15,94-95
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/config.rs
+  s_df6b9ea129ad9d::t_5148abe7311f17 1-110
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f276d2db17005dc87d33d820262a1bae10baba8a",
+  "prompts": {},
+  "sessions": {
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    },
+    "s_df6b9ea129ad9d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "agent-a2998c9a641adff0d",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
