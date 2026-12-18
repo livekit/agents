@@ -372,6 +372,41 @@ async def test_list_tools_follows_pagination_cursors() -> None:
 
 
 @pytest.mark.asyncio
+async def test_list_tools_treats_empty_string_cursor_as_continuation() -> None:
+    """An empty-string next_cursor is a valid opaque MCP cursor; only None terminates."""
+    import mcp.types
+
+    pages: dict[str | None, tuple[list[str], str | None]] = {
+        None: (["first_tool"], ""),
+        "": (["second_tool"], None),
+    }
+
+    class _EmptyCursorClient:
+        def __init__(self) -> None:
+            self.requested_cursors: list[str | None] = []
+
+        async def list_tools(
+            self,
+            *,
+            params: mcp.types.PaginatedRequestParams | None = None,
+        ) -> Any:
+            cursor = params.cursor if params is not None else None
+            self.requested_cursors.append(cursor)
+            names, next_cursor = pages[cursor]
+            result = _FakeListToolsResult(names)
+            result.next_cursor = next_cursor  # type: ignore[attr-defined]
+            return result
+
+    server = _FakeMCPServer()
+    client = _EmptyCursorClient()
+    server._client = client  # type: ignore[assignment]
+
+    tools = await server.list_tools()
+    assert [t.info.name for t in tools] == ["first_tool", "second_tool"]
+    assert client.requested_cursors == [None, ""]
+
+
+@pytest.mark.asyncio
 async def test_list_tools_stops_on_repeated_pagination_cursor() -> None:
     """A misbehaving MCP server repeating a cursor must not cause an infinite loop."""
     import mcp.types

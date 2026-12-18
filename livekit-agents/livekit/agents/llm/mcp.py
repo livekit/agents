@@ -213,7 +213,7 @@ class MCPServer(ABC):
 
             tools.extend(result.tools)
             next_cursor = getattr(result, "next_cursor", None)
-            if not next_cursor:
+            if next_cursor is None:
                 break
             if next_cursor in seen_cursors:
                 logger.warning(
