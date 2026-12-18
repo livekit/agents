@@ -14,14 +14,24 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import os
 import textwrap
 import time
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, overload
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, field_serializer
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    TypeAdapter,
+    field_serializer,
+    field_validator,
+)
 from typing_extensions import TypedDict
 
 from livekit import rtc
@@ -250,25 +260,50 @@ class AudioContent(BaseModel):
 
 
 class VideoContent(BaseModel):
-    """A video the provider reads from its own file store.
+    """A video file, given as a local path or as its encoded bytes.
 
     Only the OpenAI Responses API reads it, on models with video understanding (GPT-6.3
     Astra), and only in user messages of a request that carries the ``openai.tools.VideoRead``
-    tool. Otherwise, and in every other provider format, it is dropped.
+    tool. The plugin uploads it to the Files API the first time it is sent. Otherwise, and in
+    every other provider format, it is dropped.
 
     Example::
 
-        uploaded = await client.files.create(file=open("clip.mp4", "rb"), purpose="user_data")
         chat_ctx.add_message(
-            role="user", content=[VideoContent(video=uploaded.id), "What happens here?"]
+            role="user", content=[VideoContent(video="clip.mp4"), "What happens here?"]
         )
     """
 
     id: str = Field(default_factory=lambda: utils.shortuuid("vid_"))
+    """
+    Unique identifier for the video. Use a new id when replacing the video: a provider that
+    uploads it keeps the upload under this id.
+    """
+
     type: Literal["video_content"] = Field(default="video_content")
 
-    video: str
-    """The provider's id for the uploaded video, e.g. an OpenAI Files API ``file_id``"""
+    video: str | bytes
+    """A path to a local video file, or the encoded video (e.g. MP4) as bytes"""
+
+    mime_type: str | None = None
+    """The video's MIME type, e.g. ``video/mp4``. Guessed from the path when not given"""
+
+    @field_validator("video", mode="before")
+    @classmethod
+    def _parse_video(cls, value: Any) -> Any:
+        if isinstance(value, os.PathLike):
+            return os.fspath(value)
+        if isinstance(value, str) and value.startswith("data:"):
+            # bytes serialized by _serialize_video
+            return base64.b64decode(value.split(",", 1)[1])
+        return value
+
+    @field_serializer("video", when_used="json")
+    def _serialize_video(self, value: str | bytes) -> str:
+        if isinstance(value, str):
+            return value
+        b64 = base64.b64encode(value).decode("ascii")
+        return f"data:{self.mime_type or 'application/octet-stream'};base64,{b64}"
 
 
 class CacheBreakpoint(BaseModel):
@@ -425,7 +460,9 @@ def _fingerprint_default(value: Any) -> Any:
     if isinstance(value, AudioContent):
         return ["audio", value.transcript]
     if isinstance(value, VideoContent):
-        return ["video", value.video]
+        # inline bytes are not hashed, like inline images
+        source = value.video if isinstance(value.video, str) else id(value.video)
+        return ["video", value.id, source, value.mime_type]
     return str(value)
 
 
@@ -826,6 +863,7 @@ class ChatContext:
         *,
         exclude_image: bool = True,
         exclude_audio: bool = True,
+        exclude_video: bool = True,
         exclude_timestamp: bool = True,
         exclude_function_call: bool = False,
         exclude_metrics: bool = False,
@@ -849,6 +887,8 @@ class ChatContext:
                     item.content = [c for c in item.content if not isinstance(c, ImageContent)]
                 if exclude_audio:
                     item.content = [c for c in item.content if not isinstance(c, AudioContent)]
+                if exclude_video:
+                    item.content = [c for c in item.content if not isinstance(c, VideoContent)]
                 # only strip the <expr/> dialect, and only in assistant messages
                 if strip_markup and item.role == "assistant":
                     from ..tts._provider_format import strip_expr_markup
@@ -894,7 +934,7 @@ class ChatContext:
         inject_dummy_user_message: bool = True,
         prompt_cache_breakpoints: bool = False,
         audio_input: bool = False,
-        video_input: bool = False,
+        video_files: Mapping[str, str] | None = None,
     ) -> tuple[list[dict], Literal[None]]: ...
 
     @overload

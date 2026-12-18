@@ -648,12 +648,13 @@ async def test_fallback_recovery_probe_does_not_inherit_llm_request_attributes(
     assert probe.parent is not None and probe.parent == served.parent
 
 
-def test_video_content_is_reported_as_a_file_part() -> None:
+def test_video_content_is_reported_without_its_media() -> None:
     message = llm.ChatMessage(
-        role="user", content=[llm.VideoContent(video="file-abc123"), "What happens?"]
+        role="user",
+        content=[llm.VideoContent(video=b"\x00video", mime_type="video/mp4"), "What happens?"],
     )
 
     assert gen_ai._message_parts(message) == [
-        {"type": "file", "modality": "video", "file_id": "file-abc123"},
+        {"type": "blob", "modality": "video", "content": "", "mime_type": "video/mp4"},
         {"type": "text", "content": "What happens?"},
     ]

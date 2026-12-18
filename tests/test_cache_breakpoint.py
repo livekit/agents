@@ -206,7 +206,7 @@ _AUDIO_PART = {
     "type": "input_audio",
     "audio_url": "data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQIAAAAAAA==",
 }
-_VIDEO = VideoContent(video="file-abc123")
+_VIDEO = VideoContent(video="clip.mp4")
 _VIDEO_PART = {"type": "input_video_reference", "execution": "server", "file_id": "file-abc123"}
 
 
@@ -220,7 +220,7 @@ _VIDEO_PART = {"type": "input_video_reference", "execution": "server", "file_id"
             [IMAGE_PART, IMAGE_PART, _plain("a")],
             [INPUT_IMAGE_PART, INPUT_IMAGE_PART, _plain("a", "input_text")],
         ),
-        # Responses sends these only with audio_input / video_input, Chat Completions never
+        # Responses sends these only with audio_input / video_files, Chat Completions never
         (["a", _AUDIO, "b"], "a\nb", "a\nb"),
         (["a", _VIDEO, "b"], "a\nb", "a\nb"),
         (["", "a"], "a", "a"),
@@ -276,7 +276,7 @@ def test_breakpoint_after_video_tags_the_video_reference(content: list, expected
     # the API takes the marker on the reference, though openai 3.67's type omits it; moving it
     # back to the text would cache a shorter prefix
     messages, _ = _ctx(*content, role="user").to_provider_format(
-        "openai.responses", prompt_cache_breakpoints=True, video_input=True
+        "openai.responses", prompt_cache_breakpoints=True, video_files={_VIDEO.id: "file-abc123"}
     )
     assert messages == [{"role": "user", "content": expected}]
 

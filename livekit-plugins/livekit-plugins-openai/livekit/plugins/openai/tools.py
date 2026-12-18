@@ -70,7 +70,9 @@ class FileSearch(OpenAITool):
 class VideoRead(OpenAITool):
     """Let the model read the videos in the chat context (:class:`livekit.agents.llm.VideoContent`)
 
-    OpenAI reads the uploaded file and returns the answer in the same response. Only models
+    The plugin uploads each video to the Files API the first time it is sent, and deletes the
+    uploads when the LLM is closed. OpenAI reads the uploaded file and returns the answer in
+    the same response. Only models
     with video understanding accept it (GPT-6.3 Astra), and only through the Responses API;
     other models are sent the request without it. Hosted reads can't be combined with function
     tools, so a request carrying both fails before it is sent.

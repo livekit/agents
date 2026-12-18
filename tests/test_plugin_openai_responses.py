@@ -34,6 +34,19 @@ from livekit.plugins.openai.responses.llm import (
 
 pytestmark = pytest.mark.plugin("openai")
 
+_get_files_client = ResponsesLLM._get_files_client
+
+
+@pytest.fixture(autouse=True)
+def fake_files(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """The Files API the plugin uploads videos to; every upload gets file-abc123."""
+    files = MagicMock()
+    files.create = AsyncMock(return_value=MagicMock(id="file-abc123"))
+    files.delete = AsyncMock()
+    client = MagicMock(files=files)
+    monkeypatch.setattr(ResponsesLLM, "_get_files_client", lambda self: client)
+    return files
+
 
 class _FakeWSMsg:
     def __init__(self, data: str) -> None:
@@ -1066,7 +1079,7 @@ async def test_hosted_video_read_is_spoken(caplog: pytest.LogCaptureFixture) -> 
     llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
     llm_model._ws = _ReplayResponsesWS(_stream_frames(items))  # type: ignore[assignment]
     chat_ctx = agents_llm.ChatContext.empty()
-    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-abc123")])
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video=b"video")])
 
     async with llm_model.chat(chat_ctx=chat_ctx, tools=[openai_tools.VideoRead()]) as stream:
         chunks = [c async for c in stream if c.delta]
@@ -1105,7 +1118,7 @@ async def test_video_read_request_and_chained_follow_up() -> None:
     llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
     llm_model._ws = ws  # type: ignore[assignment]
     chat_ctx = agents_llm.ChatContext.empty()
-    video = agents_llm.VideoContent(video="file-abc123")
+    video = agents_llm.VideoContent(video=b"video")
     chat_ctx.add_message(role="user", content=[video, "What does it say?"])
 
     extra = await _video_turn(llm_model, chat_ctx)
@@ -1136,7 +1149,7 @@ async def test_video_follow_up_chains_when_only_the_answer_text_was_saved() -> N
     llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
     llm_model._ws = ws  # type: ignore[assignment]
     chat_ctx = agents_llm.ChatContext.empty()
-    video = agents_llm.VideoContent(video="file-abc123")
+    video = agents_llm.VideoContent(video=b"video")
     chat_ctx.add_message(role="user", content=[video, "What does it say?"])
 
     await _video_turn(llm_model, chat_ctx)
@@ -1164,7 +1177,7 @@ async def test_resent_history_replays_the_video_reads(resend: str) -> None:
     )
     llm_model._ws = ws  # type: ignore[assignment]
     chat_ctx = agents_llm.ChatContext.empty()
-    video = agents_llm.VideoContent(video="file-abc123")
+    video = agents_llm.VideoContent(video=b"video")
     chat_ctx.add_message(role="user", content=[video, "What does it say?"])
 
     extra = await _video_turn(llm_model, chat_ctx)
@@ -1196,7 +1209,7 @@ async def test_resent_history_replays_a_video_read_diagnostic() -> None:
     llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key", store=False)
     llm_model._ws = ws  # type: ignore[assignment]
     chat_ctx = agents_llm.ChatContext.empty()
-    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-abc123")])
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video=b"video")])
 
     extra = await _video_turn(llm_model, chat_ctx)
     chat_ctx.add_message(role="assistant", content="I couldn't read it.", extra=extra)
@@ -1228,7 +1241,7 @@ async def test_replayed_video_reads_keep_only_input_fields() -> None:
     llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
     llm_model._ws = ws  # type: ignore[assignment]
     chat_ctx = agents_llm.ChatContext.empty()
-    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-abc123")])
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video=b"video")])
 
     extra = await _video_turn(llm_model, chat_ctx)
     await llm_model.aclose()
@@ -1267,7 +1280,7 @@ async def test_video_reads_that_cant_be_replayed_are_not_stored(broken) -> None:
     llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
     llm_model._ws = ws  # type: ignore[assignment]
     chat_ctx = agents_llm.ChatContext.empty()
-    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-abc123")])
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video=b"video")])
 
     extra = await _video_turn(llm_model, chat_ctx)
     await llm_model.aclose()
@@ -1286,7 +1299,7 @@ async def test_video_reads_are_not_replayed_without_their_reference() -> None:
     llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key", store=False)
     llm_model._ws = ws  # type: ignore[assignment]
     chat_ctx = agents_llm.ChatContext.empty()
-    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-abc123")])
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video=b"video")])
     extra = await _video_turn(llm_model, chat_ctx)
     chat_ctx.add_message(role="assistant", content="It says HELLO.", extra=extra)
     chat_ctx.add_message(role="user", content="And then?")
@@ -1319,7 +1332,7 @@ async def test_video_is_dropped_from_a_request_without_video_read() -> None:
     llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
     llm_model._ws = ws  # type: ignore[assignment]
     chat_ctx = agents_llm.ChatContext.empty()
-    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-a"), "hi"])
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video=b"video"), "hi"])
 
     async with llm_model.chat(chat_ctx=chat_ctx) as stream:
         async for _ in stream:
@@ -1369,7 +1382,7 @@ async def test_video_read_is_dropped_for_a_model_that_cant_read_video(
     llm_model = ResponsesLLM(model="gpt-4.1", api_key="test-key")
     llm_model._ws = ws  # type: ignore[assignment]
     chat_ctx = agents_llm.ChatContext.empty()
-    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-a"), "hi"])
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video=b"video"), "hi"])
 
     for _ in range(2):
         async with llm_model.chat(
@@ -1401,7 +1414,7 @@ async def test_video_reads_of_a_failed_attempt_are_not_stored() -> None:
     llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
     llm_model._ws = _FlakyWS([])  # type: ignore[assignment]
     chat_ctx = agents_llm.ChatContext.empty()
-    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-abc123")])
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video=b"video")])
 
     extra: dict = {}
     async with llm_model.chat(
@@ -1463,7 +1476,7 @@ async def test_video_read_with_function_tools_fails_before_sending() -> None:
     llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
     llm_model._ws = ws  # type: ignore[assignment]
     chat_ctx = agents_llm.ChatContext.empty()
-    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video="file-a"), "hi"])
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video=b"video"), "hi"])
 
     with pytest.raises(APIError, match="VideoRead can't be combined with function tools"):
         async with llm_model.chat(
@@ -1659,3 +1672,90 @@ async def test_completed_function_call_is_emitted(transport_kind: str, status: s
     assert [(c.name, c.arguments) for c in tool_calls] == [
         ("set_temperature", '{"temperature": 21}')
     ]
+
+
+async def test_a_video_path_is_uploaded_once_and_deleted_on_close(
+    fake_files: MagicMock, tmp_path
+) -> None:  # noqa: ANN001
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    ws = _ScriptedResponsesWS([[_output_message("A cat.")], [_output_message("Yes.")]])
+    llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key", store=False)
+    llm_model._ws = ws  # type: ignore[assignment]
+    chat_ctx = agents_llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video=clip), "hi"])
+
+    extra = await _video_turn(llm_model, chat_ctx)
+    chat_ctx.add_message(role="assistant", content="A cat.", extra=extra)
+    chat_ctx.add_message(role="user", content="Is it moving?")
+    await _video_turn(llm_model, chat_ctx)
+
+    # one upload, named and typed from the path, referenced by both requests
+    fake_files.create.assert_awaited_once_with(
+        file=("clip.mp4", b"\x00\x00\x00\x18ftypmp42", "video/mp4"), purpose="user_data"
+    )
+    for payload in ws.payloads:
+        assert payload["input"][0]["content"][0] == {
+            "type": "input_video_reference",
+            "execution": "server",
+            "file_id": "file-abc123",
+        }
+    fake_files.delete.assert_not_awaited()
+    await llm_model.aclose()
+    fake_files.delete.assert_awaited_once_with("file-abc123")
+
+
+async def test_a_missing_video_file_fails_before_sending(tmp_path) -> None:  # noqa: ANN001
+    ws = _ScriptedResponsesWS([[_output_message("ok")]])
+    llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
+    llm_model._ws = ws  # type: ignore[assignment]
+    chat_ctx = agents_llm.ChatContext.empty()
+    missing = tmp_path / "missing.mp4"
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video=missing), "hi"])
+
+    with pytest.raises(APIError, match="can't read video file") as exc_info:
+        await _video_turn(llm_model, chat_ctx)
+    await llm_model.aclose()
+
+    assert exc_info.value.retryable is False
+    assert ws.payloads == []
+
+
+async def test_an_llm_that_cant_upload_sends_requests_without_the_video(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # e.g. the inference gateway, which shares the engine but has no file store
+    monkeypatch.setattr(responses_engine, "_warned_video_upload", set())
+    monkeypatch.setattr(ResponsesLLM, "_upload_video", None)
+    ws = _ScriptedResponsesWS([[_output_message("ok")]])
+    llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key")
+    llm_model._ws = ws  # type: ignore[assignment]
+    chat_ctx = agents_llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[agents_llm.VideoContent(video=b"video"), "hi"])
+
+    await _video_turn(llm_model, chat_ctx)
+    await llm_model.aclose()
+
+    assert ws.payloads[0]["input"] == [{"role": "user", "content": "hi"}]
+    assert "this LLM can't upload videos; sending requests without them" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("ws_url", "rest_url"),
+    [
+        (None, "https://api.openai.com/v1/"),
+        ("wss://proxy.example/v1/responses", "https://proxy.example/v1/"),
+        ("ws://localhost:8080/v1/responses", "http://localhost:8080/v1/"),
+    ],
+)
+async def test_videos_upload_to_the_rest_base_behind_the_websocket(
+    ws_url: str | None, rest_url: str
+) -> None:
+    kwargs = {"base_url": ws_url} if ws_url else {}
+    llm_model = ResponsesLLM(model="gpt-6.3-astra", api_key="test-key", **kwargs)
+    try:
+        client = _get_files_client(llm_model)
+        assert str(client.base_url) == rest_url
+        assert _get_files_client(llm_model) is client
+    finally:
+        await llm_model.aclose()

@@ -62,6 +62,7 @@ _VIDEO_READ_IDLE_TIMEOUT = 120.0
 
 # models already warned that they were sent a request without VideoRead
 _warned_video_read: set[str] = set()
+_warned_video_upload: set[str] = set()
 
 
 def _without_video_read_choice(extra_kwargs: dict[str, Any], *, has_tools: bool) -> dict[str, Any]:
@@ -420,6 +421,30 @@ class ResponsesLLMStream(llm.LLMStream):
             return max(self._conn_options.timeout, _VIDEO_READ_IDLE_TIMEOUT)
         return self._conn_options.timeout
 
+    async def _upload_videos(self) -> dict[str, str]:
+        """The Files API id of each user video, uploading the ones not uploaded yet."""
+        videos = {
+            c.id: c
+            for item in self._chat_ctx.items
+            if item.type == "message" and item.role == "user"
+            for c in item.content
+            if isinstance(c, llm.VideoContent)
+        }
+        if not videos:
+            return {}
+        upload = getattr(self._llm, "_upload_video", None)
+        if upload is None:
+            # e.g. the inference gateway, which has no file store to upload to
+            if type(self._llm).__name__ not in _warned_video_upload:
+                _warned_video_upload.add(type(self._llm).__name__)
+                logger.warning(
+                    "this LLM can't upload videos; sending requests without them",
+                    extra={"llm": type(self._llm).__name__},
+                )
+            return {}
+        file_ids = await asyncio.gather(*(upload(video) for video in videos.values()))
+        return dict(zip(videos, file_ids, strict=True))
+
     async def _run(self) -> None:
         if self._llm._active_streams > 0:
             self._llm._parallel_generation = True
@@ -481,7 +506,7 @@ class ResponsesLLMStream(llm.LLMStream):
             prompt_cache_breakpoints=self._prompt_cache_breakpoints,
             audio_input=reads_media,
             # a video reference without the tool that reads it is rejected
-            video_input=video_read,
+            video_files=await self._upload_videos() if video_read else None,
         )
         # the phase of an assistant message is not compared: the agent merges a response's
         # messages into one, whose phase may differ from any single one the server holds

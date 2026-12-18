@@ -957,8 +957,14 @@ def _responses_parts(
 ) -> Any:
     chat_ctx = ChatContext.empty()
     chat_ctx.add_message(role=role, content=list(content))  # type: ignore[arg-type]
+    # each video as if uploaded, under the id the tests expect
+    video_files = (
+        {c.id: "file-abc123" for c in content if isinstance(c, VideoContent)}
+        if video_input
+        else None
+    )
     items, _ = chat_ctx.to_provider_format(
-        format="openai.responses", audio_input=audio_input, video_input=video_input
+        format="openai.responses", audio_input=audio_input, video_files=video_files
     )
     return items[0]["content"]
 
@@ -1063,14 +1069,12 @@ def test_responses_audio_is_dropped_without_audio_input() -> None:
 
 
 def test_responses_video_is_dropped_without_video_input() -> None:
-    assert _responses_parts(VideoContent(video="file-abc123"), "hi", video_input=False) == "hi"
+    assert _responses_parts(VideoContent(video="clip.mp4"), "hi", video_input=False) == "hi"
 
 
 @pytest.mark.parametrize("role", ["assistant", "system", "developer"])
 def test_responses_audio_and_video_are_sent_only_in_user_messages(role: str) -> None:
-    content = _responses_parts(
-        _audio([1, 2, 3]), VideoContent(video="file-abc123"), "hi", role=role
-    )
+    content = _responses_parts(_audio([1, 2, 3]), VideoContent(video="clip.mp4"), "hi", role=role)
     assert content == "hi"
 
 
@@ -1088,7 +1092,7 @@ def test_responses_audio_with_mixed_sample_rates_is_dropped_once(
 
 
 def test_responses_video_is_a_hosted_video_reference() -> None:
-    assert _responses_parts(VideoContent(video="file-abc123"), "What happens?") == [
+    assert _responses_parts(VideoContent(video="clip.mp4"), "What happens?") == [
         {"type": "input_video_reference", "execution": "server", "file_id": "file-abc123"},
         {"type": "input_text", "text": "What happens?"},
     ]
@@ -1097,25 +1101,40 @@ def test_responses_video_is_a_hosted_video_reference() -> None:
 @pytest.mark.parametrize("fmt", ["openai", "anthropic", "google", "aws", "mistralai"])
 def test_formats_without_video_input_drop_video_content(fmt: str) -> None:
     chat_ctx = ChatContext.empty()
-    chat_ctx.add_message(role="user", content=[VideoContent(video="file-abc123"), "hi"])
+    chat_ctx.add_message(role="user", content=[VideoContent(video="clip.mp4"), "hi"])
 
     messages, _ = chat_ctx.to_provider_format(format=fmt)
 
-    assert "file-abc123" not in str(messages)
+    assert "clip.mp4" not in str(messages)
     assert "hi" in str(messages)
 
 
 def test_fingerprint_tracks_video_file() -> None:
-    a = ChatMessage(role="user", content=[VideoContent(video="file-a")])
-    b = a.model_copy(update={"content": [VideoContent(video="file-b")]})
+    a = ChatMessage(role="user", content=[VideoContent(video="a.mp4")])
+    b = a.model_copy(update={"content": [VideoContent(video="b.mp4")]})
     assert a._fingerprint() != b._fingerprint()
 
 
-def test_video_content_round_trips_through_dict() -> None:
-    chat_ctx = ChatContext.empty()
-    chat_ctx.add_message(role="user", content=[VideoContent(video="file-abc123"), "hi"])
+def test_video_content_takes_a_path_or_bytes() -> None:
+    from pathlib import Path
 
-    restored = ChatContext.from_dict(chat_ctx.to_dict())
+    assert VideoContent(video=Path("clips") / "a.mp4").video == str(Path("clips") / "a.mp4")
+    assert VideoContent(video=b"\x00\x00\x00\x18ftypmp42").video == b"\x00\x00\x00\x18ftypmp42"
+
+
+def test_video_is_left_out_of_to_dict_by_default() -> None:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[VideoContent(video=b"\xff\x00video"), "hi"])
+
+    assert chat_ctx.to_dict()["items"][0]["content"] == ["hi"]
+
+
+@pytest.mark.parametrize("video", ["clip.mp4", b"\xff\x00video"], ids=["path", "bytes"])
+def test_video_content_round_trips_through_dict(video: str | bytes) -> None:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[VideoContent(video=video), "hi"])
+
+    restored = ChatContext.from_dict(chat_ctx.to_dict(exclude_video=False))
 
     assert restored.items[0].content == chat_ctx.items[0].content  # type: ignore[union-attr]
 
@@ -1126,9 +1145,12 @@ _VIDEO_ITEMS = [
 ]
 
 
+_ANSWERED_VIDEO = VideoContent(video="clip.mp4")
+
+
 def _answered_video_ctx() -> ChatContext:
     chat_ctx = ChatContext.empty()
-    chat_ctx.add_message(role="user", content=[VideoContent(video="file-abc123"), "hi"])
+    chat_ctx.add_message(role="user", content=[_ANSWERED_VIDEO, "hi"])
     chat_ctx.add_message(
         role="assistant",
         content="A cat.",
@@ -1140,7 +1162,8 @@ def _answered_video_ctx() -> ChatContext:
 @pytest.mark.parametrize("video_input", [True, False])
 def test_responses_replays_video_items_ahead_of_their_answer(video_input: bool) -> None:
     items, _ = _answered_video_ctx().to_provider_format(
-        format="openai.responses", video_input=video_input
+        format="openai.responses",
+        video_files={_ANSWERED_VIDEO.id: "file-abc123"} if video_input else None,
     )
     answer = {"role": "assistant", "content": "A cat.", "phase": "final_answer"}
     # a request without video_read rejects the calls as it does the reference

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
 from livekit import rtc
@@ -186,16 +186,16 @@ def _to_responses_media_content(
     media: llm.ImageContent | llm.AudioContent | llm.VideoContent,
     *,
     audio_input: bool,
-    video_input: bool,
+    video_files: Mapping[str, str] | None,
 ) -> dict[str, Any] | None:
     if isinstance(media, llm.ImageContent):
         return _to_responses_image_content(media)
     if isinstance(media, llm.AudioContent):
         return _to_responses_audio_content(media) if audio_input else None
-    if not video_input:
+    if video_files is None or (file_id := video_files.get(media.id)) is None:
         return None
     # a hosted read, matching the server execution of openai.tools.VideoRead
-    return {"type": "input_video_reference", "execution": "server", "file_id": media.video}
+    return {"type": "input_video_reference", "execution": "server", "file_id": file_id}
 
 
 def _to_responses_audio_content(audio: llm.AudioContent) -> dict[str, Any] | None:
@@ -279,17 +279,19 @@ def to_responses_chat_ctx(
     inject_dummy_user_message: bool = True,
     prompt_cache_breakpoints: bool = False,
     audio_input: bool = False,
-    video_input: bool = False,
+    video_files: Mapping[str, str] | None = None,
 ) -> tuple[list[dict], Literal[None]]:
     """Convert to Responses API input items.
 
     ``prompt_cache_breakpoints`` behaves as in :func:`to_chat_ctx`, except that
     assistant messages never carry one. ``audio_input`` sends each user
-    :class:`llm.AudioContent` as ``input_audio`` and ``video_input`` each user
-    :class:`llm.VideoContent` as ``input_video_reference``; without them they are
-    dropped, since a model that can't read them (or a request without the
-    ``video_read`` tool) rejects the part. With ``video_input``, the completed video calls
-    and results of an assistant answer (``extra["openai"]["video_items"]``) go ahead of it.
+    :class:`llm.AudioContent` as ``input_audio``. ``video_files`` maps a
+    :class:`llm.VideoContent` id to the Files API id of its upload; each user video in it
+    is sent as ``input_video_reference``. Audio without ``audio_input`` and videos not in
+    ``video_files`` are dropped, since a model that can't read them (or a request without
+    the ``video_read`` tool) rejects the part. With ``video_files``, the completed video
+    calls and results of an assistant answer (``extra["openai"]["video_items"]``) go ahead
+    of it.
     """
     if not prompt_cache_breakpoints:
         chat_ctx = merge_dynamic_instructions(chat_ctx)
@@ -302,11 +304,13 @@ def to_responses_chat_ctx(
             continue
 
         if group.message:
-            if video_input and group.message.role == "user":
+            if video_files is not None and group.message.role == "user":
                 referenced.update(
-                    c.video for c in group.message.content if isinstance(c, llm.VideoContent)
+                    video_files[c.id]
+                    for c in group.message.content
+                    if isinstance(c, llm.VideoContent) and c.id in video_files
                 )
-            if video_input and group.message.role == "assistant":
+            if video_files is not None and group.message.role == "assistant":
                 # the hosted reads behind this answer; a resent history must carry them
                 items.extend(
                     _with_references(
@@ -317,7 +321,7 @@ def to_responses_chat_ctx(
                 group.message,
                 prompt_cache_breakpoints=prompt_cache_breakpoints,
                 audio_input=audio_input,
-                video_input=video_input,
+                video_files=video_files,
             )
             items.append(msg)
 
@@ -355,7 +359,7 @@ def _to_responses_chat_item(
     *,
     prompt_cache_breakpoints: bool = False,
     audio_input: bool = False,
-    video_input: bool = False,
+    video_files: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     if msg.type == "message":
         # audio and video are input parts, which only a user message takes
@@ -365,7 +369,9 @@ def _to_responses_chat_item(
             # Responses assistant content is output text, which has no prompt_cache_breakpoint
             breakpoints=prompt_cache_breakpoints and msg.role != "assistant",
             to_media=lambda media: _to_responses_media_content(
-                media, audio_input=audio_input and user, video_input=video_input and user
+                media,
+                audio_input=audio_input and user,
+                video_files=video_files if user else None,
             ),
             text_type="input_text",
         )

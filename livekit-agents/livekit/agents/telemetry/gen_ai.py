@@ -185,7 +185,11 @@ def _message_parts(item: ChatItem) -> list[dict[str, Any]]:
                     part["transcript"] = content.transcript
                 parts.append(part)
             elif isinstance(content, VideoContent):
-                parts.append({"type": "file", "modality": "video", "file_id": content.video})
+                # like audio, the media itself never goes on a span
+                video: dict[str, Any] = {"type": "blob", "modality": "video", "content": ""}
+                if content.mime_type:
+                    video["mime_type"] = content.mime_type
+                parts.append(video)
     elif item.type == "function_call":
         parts.append(
             {
