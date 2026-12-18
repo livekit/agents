@@ -20,6 +20,7 @@ from .._generated.session_dispatch import IGNORED_EVENTS, PUBLIC_EVENTS
 from .._generated.session_wire import (
     CloseWire,
     DeleteRoomRequested,
+    DiagnosticWire,
     HostWire,
     ItemAddedWire,
     MetricsCollectedWire,
@@ -446,6 +447,14 @@ def _on_error(self: VoiceSession[Any], wire: SessionErrorWire) -> None:
     self.emit("error", ErrorEvent(error=error, source=source))
 
 
+_DIAGNOSTIC_LEVELS = {"info": logging.INFO, "warning": logging.WARNING, "error": logging.ERROR}
+
+
+def _on_diagnostic(self: VoiceSession[Any], wire: DiagnosticWire) -> None:
+    # a sentence the core decided; its fields are the log record's extras
+    logger.log(_DIAGNOSTIC_LEVELS[wire.level], wire.message, extra=dict(wire.fields))
+
+
 def _on_text_input(self: VoiceSession[Any], wire: TextInputWire) -> None:
     if (callback := self._text_input_cb) is None or self._tasks.closed:
         return
@@ -503,6 +512,7 @@ _HANDLERS: dict[type, Callable[[VoiceSession[Any], Any], None]] = {
     ToolExecutionUpdatedWire: _on_tool_update,
     MetricsCollectedWire: _on_metrics,
     SessionErrorWire: _on_error,
+    DiagnosticWire: _on_diagnostic,
     CloseWire: _on_close,
     TextInputWire: _on_text_input,
     DeleteRoomRequested: _on_delete_room,
