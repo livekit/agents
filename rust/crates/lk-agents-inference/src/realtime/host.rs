@@ -100,7 +100,8 @@ impl Realtime for HostRealtimeModel {
 /// generation, so nothing waits on it.
 #[derive(Clone)]
 struct Failures {
-    events: tokio::sync::mpsc::UnboundedSender<Event>,
+    // The leg outlives the event pump while fallback drains the closed session.
+    events: tokio::sync::mpsc::WeakUnboundedSender<Event>,
     anchor: lk_agents_abi::WallAnchor,
 }
 
@@ -115,7 +116,9 @@ impl Failures {
             req_id,
             code: None,
         };
-        let _ = self.events.send(Event::HostError(error).anchored(Some(self.anchor)));
+        if let Some(events) = self.events.upgrade() {
+            let _ = events.send(Event::HostError(error).anchored(Some(self.anchor)));
+        }
     }
 }
 
@@ -164,7 +167,7 @@ impl HostRealtimeLeg {
             lane,
             requests: Default::default(),
             events: tokio::sync::Mutex::new(events),
-            failures: Failures { events: events_tx.clone(), anchor },
+            failures: Failures { events: events_tx.downgrade(), anchor },
             spawner: Arc::clone(spawner),
             tasks: Default::default(),
             forward: Default::default(),
@@ -293,7 +296,9 @@ impl HostRealtimeLeg {
             }
             Err(error) if asked => {
                 let failed = Event::GenerateReplyFailed(GenerateReplyFailed { req_id, error });
-                let _ = failures.events.send(failed);
+                if let Some(events) = failures.events.upgrade() {
+                    let _ = events.send(failed);
+                }
             }
             Err(_) => {}
         }
