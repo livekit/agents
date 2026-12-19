@@ -23,6 +23,8 @@ class HttpServer:
         return self._port
 
     async def start(self) -> None:
+        if self._runner is not None:
+            raise RuntimeError("HTTP server is already started")
         self._runner = web.AppRunner(self._app)
         await self._runner.setup()
         site = web.TCPSite(self._runner, self._host, self._port)
