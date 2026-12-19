@@ -3,6 +3,8 @@ from collections.abc import Callable
 from typing import Generic, TypeVar
 from urllib.parse import urlencode
 
+from livekit.agents import tokenize
+
 T = TypeVar("T")
 
 
@@ -60,3 +62,17 @@ def _to_deepgram_url(opts: dict, base_url: str, *, websocket: bool) -> str:
     elif not websocket and base_url.startswith("ws"):
         base_url = base_url.replace("ws", "http", 1)
     return f"{base_url}?{urlencode(opts, doseq=True)}"
+
+
+def _format_speak_text(
+    token: str, tokenizer: tokenize.WordTokenizer | tokenize.SentenceTokenizer
+) -> str:
+    """Build the ``Speak`` payload for one token.
+
+    Word tokens are always space-suffixed so the server re-joins them into a phrase.
+    Sentence tokens already carry their own internal spacing, so only add a separator
+    when one is missing.
+    """
+    if isinstance(tokenizer, tokenize.WordTokenizer):
+        return f"{token} "
+    return token if token.endswith(" ") else f"{token} "
