@@ -80,19 +80,35 @@ pub(crate) async fn serve(
     (url, log)
 }
 
+/// A client frame as the server reads it: a compressed `CompressedRequest`'s kind takes the `zstd`
+/// field's place.
 pub(crate) fn read_request(bytes: &[u8]) -> pb::ClientMessage {
-    pb::ClientMessage::decode(bytes).unwrap()
+    use pb::client_message::Message as M;
+    use pb::compressed_request::Message as C;
+    let mut msg = pb::ClientMessage::decode(bytes).unwrap();
+    if let Some(M::Zstd(compressed)) = &msg.message {
+        let body = decompress(compressed).unwrap();
+        msg.message = match pb::CompressedRequest::decode(body.as_slice()).unwrap().message.unwrap()
+        {
+            C::Exec(s) => Some(M::Exec(s)),
+            C::Query(s) => Some(M::Query(s)),
+            C::Batch(b) => Some(M::Batch(b)),
+        };
+    }
+    msg
 }
 
+/// An answer's frame as the server sends it: a row batch of `COMPRESS_AT` bytes or more as its
+/// `request_id` then a compressed `CompressedAnswer` in `zstd`.
 pub(crate) fn answer_frame(resp: &pb::ServerMessage) -> Vec<u8> {
     let Some(pb::server_message::Message::ColumnBatch(rows)) = &resp.message else {
         return resp.encode_to_vec();
     };
-    if resp.encoded_len() < 1024 {
+    if resp.encoded_len() < COMPRESS_AT {
         return resp.encode_to_vec();
     }
     let body = pb::CompressedAnswer { column_batch: Some(rows.clone()) }.encode_to_vec();
-    let message = Some(pb::server_message::Message::Zstd(zstd::bulk::compress(&body, 1).unwrap()));
+    let message = Some(pb::server_message::Message::Zstd(compress(&body).unwrap()));
     pb::ServerMessage { request_id: resp.request_id, message }.encode_to_vec()
 }
 
@@ -584,7 +600,7 @@ async fn a_frame_over_the_limit_is_refused_before_it_is_sent() {
 }
 
 #[test]
-fn requests_stay_uncompressed_regardless_of_size() {
+fn only_opted_in_large_requests_travel_compressed() {
     let exec = |sql: String| pb::ClientMessage {
         request_id: 5,
         message: Some(pb::client_message::Message::Exec(pb::Statement {
@@ -592,30 +608,48 @@ fn requests_stay_uncompressed_regardless_of_size() {
             ..Default::default()
         })),
     };
-    let small = exec("SELECT 1".into());
-    assert_eq!(Conn::encode(&small).unwrap(), small.encode_to_vec());
-
     use pb::client_message::Message as M;
-    let long =
-        pb::Statement { sql: format!("SELECT '{}'", "a".repeat(1024)), ..Default::default() };
+    // Account for the protobuf tags and lengths on both sides of the threshold.
+    let overhead = exec("a".repeat(COMPRESS_AT)).encoded_len() - COMPRESS_AT;
+    let small = exec("a".repeat(COMPRESS_AT - overhead - 1));
+    let threshold = exec("a".repeat(COMPRESS_AT - overhead));
+    assert_eq!(small.encoded_len(), COMPRESS_AT - 1);
+    assert_eq!(threshold.encoded_len(), COMPRESS_AT);
+    assert_eq!(Conn::encode(&small, true).unwrap(), small.encode_to_vec());
+    let frame = Conn::encode(&threshold, true).unwrap();
+    assert!(matches!(
+        pb::ClientMessage::decode(frame.as_slice()).unwrap().message,
+        Some(M::Zstd(_))
+    ));
+
+    let long = pb::Statement {
+        sql: format!("SELECT '{}'", "a".repeat(COMPRESS_AT)),
+        ..Default::default()
+    };
     for kind in [
         M::Exec(long.clone()),
         M::Query(long.clone()),
         M::Batch(pb::Batch { statements: vec![long.clone()] }),
     ] {
         let large = pb::ClientMessage { request_id: 5, message: Some(kind) };
-        assert_eq!(Conn::encode(&large).unwrap(), large.encode_to_vec());
+        assert_eq!(Conn::encode(&large, false).unwrap(), large.encode_to_vec());
+        let frame = Conn::encode(&large, true).unwrap();
+        let outer = pb::ClientMessage::decode(frame.as_slice()).unwrap();
+        assert_eq!(outer.request_id, 5);
+        assert!(matches!(outer.message, Some(M::Zstd(_))));
+        assert!(frame.len() < large.encoded_len() / 4, "{} bytes", frame.len());
+        assert_eq!(read_request(&frame), large);
     }
 
     let hello = pb::ClientMessage {
         request_id: 1,
         message: Some(pb::client_message::Message::Hello(pb::Hello {
-            token: "t".repeat(2048),
+            token: "t".repeat(2 * COMPRESS_AT),
             database_id: "DB_1".into(),
             client_version: CLIENT_VERSION.into(),
         })),
     };
-    assert_eq!(Conn::encode(&hello).unwrap(), hello.encode_to_vec());
+    assert_eq!(Conn::encode(&hello, true).unwrap(), hello.encode_to_vec());
 }
 
 /// Catches: an answer whose zstd header declares more than a frame, decompressed anyway: a few
@@ -627,11 +661,11 @@ fn a_compressed_answer_is_bounded_by_the_frame_limit() {
         let message = Some(pb::server_message::Message::Zstd(compressed));
         pb::ServerMessage { request_id: 3, message }.encode_to_vec()
     };
-    let bomb = answer(zstd::bulk::compress(&vec![0; MAX_FRAME + 1], 1).unwrap());
+    let bomb = answer(compress(&vec![0; MAX_FRAME + 1]).unwrap());
     assert!(bomb.len() < 4 << 10, "{} bytes", bomb.len());
     assert!(matches!(decode_answer(&bomb), Err(WsdbError::Protocol(_))));
 
-    let mut no_size = zstd::zstd_safe::CCtx::create();
+    let mut no_size = CCtx::create();
     no_size.set_parameter(zstd::zstd_safe::CParameter::ContentSizeFlag(false)).unwrap();
     let mut compressed = Vec::with_capacity(1 << 10);
     no_size.compress2(&mut compressed, &[0; 64]).unwrap();
@@ -646,7 +680,7 @@ fn a_compressed_answer_is_bounded_by_the_frame_limit() {
 }
 
 #[tokio::test]
-async fn a_plain_request_can_receive_a_compressed_row_batch() {
+async fn large_requests_can_receive_compressed_row_batches() {
     let (url, log) = serve(script, false).await;
     let conn = dial(&url, "DB_1").await.unwrap();
     let text = SqlValue::Text(wide_text());
