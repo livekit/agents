@@ -514,6 +514,23 @@ async def test_stt_stream_recovery_failure_doesnt_block_main() -> None:
     await fallback.aclose()
 
 
+async def test_fallback_stream_closes_recovering_streams_on_return() -> None:
+    """Normal return from _run() must cancel forward_input_task and close recovery probes."""
+    fallback = FallbackAdapterTester(
+        [_RecoveringFailSTT(), FakeSTT(fake_transcript="hello world")],
+        max_retry_per_stt=0,
+    )
+    try:
+        async with fallback.stream() as stream:
+            stream.end_input()
+            async for _ in stream:
+                pass
+            recovering = list(stream._recovering_streams)
+            assert all(s._task.done() for s in recovering)
+    finally:
+        await fallback.aclose()
+
+
 @pytest.mark.parametrize("supports_flush", [(True, True), (True, False), (False, True)])
 async def test_manual_flush_requires_support_from_every_fallback(supports_flush) -> None:
     instances = [FakeSTT(), FakeSTT()]

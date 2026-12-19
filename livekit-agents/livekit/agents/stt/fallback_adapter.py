@@ -419,70 +419,75 @@ class FallbackRecognizeStream(RecognizeStream):
                 with contextlib.suppress(RuntimeError):
                     main_stream.end_input()
 
-        for i, stt in enumerate(self._fallback_adapter._stt_instances):
-            stt_status = self._fallback_adapter._status[i]
-            if stt_status.available or all_failed:
-                try:
-                    main_stream = stt.stream(
-                        language=self._language,
-                        conn_options=dataclasses.replace(
-                            self._conn_options,
-                            max_retry=self._fallback_adapter._max_retry_per_stt,
-                            timeout=self._fallback_adapter._attempt_timeout,
-                            retry_interval=self._fallback_adapter._retry_interval,
-                        ),
-                    )
-                    self._main_stream = main_stream
-                    main_stream._on_provider_progress = self._mark_provider_progress
-                    _seed(main_stream)
-
-                    if forward_input_task is None or forward_input_task.done():
-                        forward_input_task = asyncio.create_task(_forward_input_task())
-
+        try:
+            for i, stt in enumerate(self._fallback_adapter._stt_instances):
+                stt_status = self._fallback_adapter._status[i]
+                if stt_status.available or all_failed:
                     try:
-                        should_set_active = True
-                        async with main_stream:
-                            async for ev in main_stream:
-                                if should_set_active:
-                                    should_set_active = False
-                                    self._fallback_adapter._active_instance = stt
-                                self._event_ch.send_nowait(ev)
+                        main_stream = stt.stream(
+                            language=self._language,
+                            conn_options=dataclasses.replace(
+                                self._conn_options,
+                                max_retry=self._fallback_adapter._max_retry_per_stt,
+                                timeout=self._fallback_adapter._attempt_timeout,
+                                retry_interval=self._fallback_adapter._retry_interval,
+                            ),
+                        )
+                        self._main_stream = main_stream
+                        main_stream._on_provider_progress = self._mark_provider_progress
+                        _seed(main_stream)
 
-                    except asyncio.TimeoutError:
-                        logger.warning(
-                            "STT timed out; switching to the next model",
-                            extra={"streamed": True, "stt": stt.label},
-                        )
-                        raise
-                    except APIError as e:
-                        logger.warning(
-                            "STT failed; switching to next model",
-                            extra={"streamed": True, "stt": stt.label},
-                            exc_info=e,
-                        )
-                        raise
+                        if forward_input_task is None or forward_input_task.done():
+                            forward_input_task = asyncio.create_task(_forward_input_task())
+
+                        try:
+                            should_set_active = True
+                            async with main_stream:
+                                async for ev in main_stream:
+                                    if should_set_active:
+                                        should_set_active = False
+                                        self._fallback_adapter._active_instance = stt
+                                    self._event_ch.send_nowait(ev)
+
+                        except asyncio.TimeoutError:
+                            logger.warning(
+                                "STT timed out; switching to the next model",
+                                extra={"streamed": True, "stt": stt.label},
+                            )
+                            raise
+                        except APIError as e:
+                            logger.warning(
+                                "STT failed; switching to next model",
+                                extra={"streamed": True, "stt": stt.label},
+                                exc_info=e,
+                            )
+                            raise
+                        except Exception:
+                            logger.exception(
+                                "STT failed; switching to the next model",
+                                extra={"streamed": True, "stt": stt.label},
+                            )
+                            raise
+
+                        return
                     except Exception:
-                        logger.exception(
-                            "STT failed; switching to the next model",
-                            extra={"streamed": True, "stt": stt.label},
-                        )
-                        raise
+                        if stt_status.available:
+                            stt_status.available = False
+                            self._stt.emit(
+                                "stt_availability_changed",
+                                AvailabilityChangedEvent(stt=stt, available=False),
+                            )
 
-                    return
-                except Exception:
-                    if stt_status.available:
-                        stt_status.available = False
-                        self._stt.emit(
-                            "stt_availability_changed",
-                            AvailabilityChangedEvent(stt=stt, available=False),
-                        )
+                self._try_recovery(stt)
+        finally:
+            if forward_input_task is not None:
+                await aio.cancel_and_wait(forward_input_task)
 
-            self._try_recovery(stt)
-
-        if forward_input_task is not None:
-            await aio.cancel_and_wait(forward_input_task)
-
-        await asyncio.gather(*[stream.aclose() for stream in self._recovering_streams])
+            if self._recovering_streams:
+                await asyncio.gather(
+                    *[stream.aclose() for stream in list(self._recovering_streams)],
+                    return_exceptions=True,
+                )
 
         raise APIConnectionError(
             f"all STTs failed ({[stt.label for stt in self._fallback_adapter._stt_instances]}) after {time.time() - start_time} seconds"  # noqa: E501
