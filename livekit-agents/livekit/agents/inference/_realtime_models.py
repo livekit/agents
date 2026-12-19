@@ -26,6 +26,7 @@ XAIRealtimeModels = Literal[
 RimeRealtimeModels = Literal["rime/prism"]
 
 FishAudioRealtimeModels = Literal["fishaudio/realtime-1-mini"]
+MetaRealtimeModels = Literal["meta/muse-realtime-voice-1.0"]
 
 RealtimeModels = (
     OpenAIRealtimeModels
@@ -33,6 +34,7 @@ RealtimeModels = (
     | XAIRealtimeModels
     | RimeRealtimeModels
     | FishAudioRealtimeModels
+    | MetaRealtimeModels
 )
 
 OpenAIDuplexModels = Literal["openai/gpt-live-1"]
@@ -60,6 +62,11 @@ _DUPLEX_MODEL_IDS: frozenset[str] = frozenset(
 )
 _GOOGLE_DUPLEX_MODEL_IDS: frozenset[str] = frozenset(get_args(GoogleDuplexModels))
 _TRANSLATION_MODEL_IDS: frozenset[str] = frozenset(get_args(TranslationModels))
+
+
+def is_meta_realtime_model(model: str) -> bool:
+    """Whether a realtime model string is Meta's, which speaks Meta's protocol, not OpenAI's."""
+    return model.startswith("meta/")
 
 
 def is_realtime_model(model: str) -> bool:

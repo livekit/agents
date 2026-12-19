@@ -50,8 +50,9 @@ def _is_gemini_3_model(model: str) -> bool:
 
 
 def _is_gemini_4_model(model: str) -> bool:
-    """Check if model is Gemini 4 series (e.g. "gemini-4-argon")"""
-    return "gemini-4" in model.lower()
+    """Check if model is Gemini 4 series (e.g. "gemini-4-argon", "gemini-helium")"""
+    model = model.lower()
+    return "gemini-4" in model or "gemini-helium" in model
 
 
 def _is_gemini_3_or_newer(model: str) -> bool:
@@ -72,7 +73,10 @@ def _supports_thinking_level(model: str) -> bool:
 def _supports_xhigh_thinking(model: str) -> bool:
     """Check if model accepts thinking_level "xhigh", its maximum reasoning depth"""
     model = model.lower()
-    return "gemini-4-hydrogen" in model or "gemini-4-neon" in model
+    return any(
+        name in model
+        for name in ("gemini-4-hydrogen", "gemini-4-neon", "gemini-helium", "gemini-4-helium")
+    )
 
 
 def _validate_thinking_level(model: str, level: str | types.ThinkingLevel | None) -> None:
