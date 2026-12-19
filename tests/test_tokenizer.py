@@ -125,6 +125,9 @@ async def test_streamed_sent_tokenizer(tokenizer: tokenize.SentenceTokenizer, ex
 
 
 MULTILINGUAL_SENT_CASES = [
+    ("「元気ですか？」今日は晴れです。", ["「元気ですか？」", "今日は晴れです。"]),
+    ("『出発します。』次は東京です。", ["『出発します。』", "次は東京です。"]),
+    ("「彼は『はい！』」次の質問です。", ["「彼は『はい！』」", "次の質問です。"]),
     # Arabic question mark
     (
         "هل تريد حجز موعد غداً؟ لدينا مواعيد متاحة في الصباح.",
