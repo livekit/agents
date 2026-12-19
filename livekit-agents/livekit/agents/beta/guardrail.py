@@ -276,6 +276,9 @@ class DecisionGuardrail:
         The input is the reply so far, ending with the sentence being checked. Write the
         decisions about its last sentence.
 
+        A tool the LLM calls in the same reply runs once the sentences before the call are
+        allowed. If one of them is blocked, the tool doesn't run.
+
         Args:
             decisions: Evaluated together in one request per sentence.
             input: ``"turn"`` sends the reply so far; ``"history"`` also sends the
@@ -695,12 +698,14 @@ class DecisionGuardrail:
         chat_ctx: llm.ChatContext,
         speech_id: str,
         on_block: Callable[[BlockResponse], Awaitable[None]],
+        on_release: Callable[[str], None] | None = None,
     ) -> AsyncGenerator[str | FlushSentinel, None]:
         """Release the reply text one checked sentence at a time.
 
         Every sentence is checked as soon as it is complete, so later sentences are checked
         while earlier ones are spoken. Sentences are released in order. When one is blocked,
-        nothing from it onwards is released and ``on_block`` is awaited.
+        nothing from it onwards is released and ``on_block`` is awaited. ``on_release`` is
+        called with each part of the text just before it is released.
         """
         # every sentence is checked on its own, however short: the default merges short
         # ones into the next, so a check about the last sentence would skip them
@@ -784,6 +789,8 @@ class DecisionGuardrail:
                     )
                     await on_block(block)
                     return
+                if on_release is not None:
+                    on_release(sentence)
                 yield sentence
         finally:
             await aio.cancel_and_wait(split_task, *checks)

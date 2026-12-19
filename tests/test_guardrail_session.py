@@ -274,6 +274,140 @@ async def test_agent_sentence_block_keeps_allowed_sentences_and_says_the_replace
     assert len(messages) == 3
 
 
+class ScriptedReplyAgent(OrderAgent):
+    """Streams ``reply`` as its first LLM step; a tool name in it is a call to that tool."""
+
+    def __init__(self, *reply: str | FlushSentinel | FunctionToolCall) -> None:
+        super().__init__()
+        self._reply = reply
+
+    async def llm_node(
+        self,
+        chat_ctx: llm.ChatContext,
+        tools: list[llm.Tool],
+        model_settings: ModelSettings,
+    ) -> AsyncIterable[llm.ChatChunk | str | FlushSentinel]:
+        if self.llm_steps:
+            async for chunk in super().llm_node(chat_ctx, tools, model_settings):
+                yield chunk
+            return
+        self.llm_steps.append(("scripted", "auto"))
+        for part in self._reply:
+            if isinstance(part, FunctionToolCall):
+                yield llm.ChatChunk(id="1", delta=llm.ChoiceDelta(tool_calls=[part]))
+            else:
+                yield part
+            await asyncio.sleep(0.05)
+
+
+def _tool_call(name: str, arguments: str = "{}") -> FunctionToolCall:
+    return FunctionToolCall(name=name, arguments=arguments, call_id=f"call_{name}")
+
+
+async def _run_scripted_reply(
+    agent: OrderAgent, *, say: str | None = None, check_delay: float = 0.2
+) -> list[tuple[str, str]]:
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "can I get my money back")
+    actions.add_llm("The money is on its way.", input="refunded")
+    actions.add_llm("It has shipped.", input="shipped")
+
+    def setup(guardrail: DecisionGuardrail) -> None:
+        guardrail.model._delay = check_delay  # type: ignore[attr-defined]
+
+        @guardrail.on_agent_sentence(decisions=FLAG)
+        def during_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse(say=say) if ev.get("flag") else None
+
+    session = _guarded_session(actions, setup, keyword="full refund")
+    await asyncio.wait_for(run_session(session, agent), timeout=SESSION_TIMEOUT)
+    return _history(session)
+
+
+@pytest.mark.parametrize("say", ["Let me check with a colleague.", None])
+async def test_agent_sentence_block_drops_the_tool_calls_after_it(say: str | None) -> None:
+    agent = ScriptedReplyAgent(
+        "Thanks for asking. ",
+        "You will get a full refund today.",
+        _tool_call("start_refund", '{"amount": 100}'),
+    )
+    history = await _run_scripted_reply(agent, say=say)
+
+    assert agent.tool_runs == []
+    assert [(role, text.strip()) for role, text in history] == [
+        ("user", "can I get my money back"),
+        ("assistant", "Thanks for asking."),
+        *([("assistant", say)] if say else []),
+    ]
+
+
+async def test_agent_sentence_block_keeps_the_tool_calls_before_it() -> None:
+    agent = ScriptedReplyAgent(
+        "Let me look that up. ",
+        "One moment please. ",
+        _tool_call("lookup_order"),
+        "You will get a full refund today. ",
+        _tool_call("start_refund", '{"amount": 100}'),
+    )
+    history = await _run_scripted_reply(agent)
+
+    assert agent.tool_runs == [("lookup_order", 0)]
+    assert history[-1] == ("assistant", "It has shipped.")
+
+
+async def test_agent_sentence_block_drops_the_tool_call_after_the_guardrail_closed() -> None:
+    actions = FakeActions()
+    actions.add_tts(5.0, input="Please hold the line.")
+
+    def setup(guardrail: DecisionGuardrail) -> None:
+        guardrail.model._delay = 2.0  # type: ignore[attr-defined]
+
+        @guardrail.on_agent_sentence(decisions=FLAG, timeout=10.0)
+        def during_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse() if ev.get("flag") else None
+
+    session = _guarded_session(actions, setup, keyword="full refund")
+    agent = ScriptedReplyAgent(
+        "You will get a full refund today.", _tool_call("start_refund", '{"amount": 100}')
+    )
+    async with session:
+        await session.start(agent)
+        # the reply is checked while it waits for this speech, and its tools start after it
+        session.say("Please hold the line.")
+        reply = session.generate_reply(user_input="can I get my money back")
+        await asyncio.sleep(1.0)
+        assert session.guardrail is not None
+        await session.guardrail.aclose()
+        await asyncio.wait_for(reply.wait_for_playout(), timeout=SESSION_TIMEOUT)
+        audio_output = session.output.audio
+    await audio_output._synchronizer.aclose()  # type: ignore[union-attr]
+
+    assert agent.tool_runs == []
+
+
+async def test_allowed_agent_sentences_release_the_tool_call() -> None:
+    agent = ScriptedReplyAgent(
+        "Sure, I can do that.", _tool_call("start_refund", '{"amount": 100}')
+    )
+    history = await _run_scripted_reply(agent)
+
+    assert agent.tool_runs == [("start_refund", 100)]
+    assert history[1:] == [
+        ("assistant", "Sure, I can do that."),
+        ("call", 'start_refund({"amount": 100})'),
+        ("output", "refunded"),
+        ("assistant", "The money is on its way."),
+    ]
+
+
+async def test_tool_call_without_text_runs_with_an_agent_sentence_check() -> None:
+    agent = ScriptedReplyAgent(_tool_call("start_refund", '{"amount": 100}'))
+    history = await _run_scripted_reply(agent)
+
+    assert agent.tool_runs == [("start_refund", 100)]
+    assert history[-1] == ("assistant", "The money is on its way.")
+
+
 async def test_agent_turn_sees_each_reply() -> None:
     actions = FakeActions()
     actions.add_user_speech(0.5, 2.5, "hello")
