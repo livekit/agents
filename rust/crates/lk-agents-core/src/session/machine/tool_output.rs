@@ -60,7 +60,10 @@ impl Session {
                 .and_then(|live| live.output_source(&(invocation_id.clone(), call)))
                 .map(|(frame, _)| frame.clone())
                 .ok_or(SayOutcome::Failed)?;
-            let id = self.mint("say");
+            // Providers group assistant items by the prefix before a slash.
+            // Each detached utterance needs its own group within the session.
+            self.state.next_id += 1;
+            let id = format!("say_{}_{}", self.state.next_id, self.state.session_id);
             let at = self.stamp(now);
             Ok((source, call, ChatMessage::text(id, Role::Assistant, text, at)))
         })();

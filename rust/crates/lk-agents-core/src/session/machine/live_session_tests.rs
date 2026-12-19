@@ -484,6 +484,7 @@ fn detached_exact_output_is_minted_recorded_and_committed_under_its_original_sou
             _ => None,
         })
         .unwrap();
+    assert_ne!(exact.id.split('/').next(), Some(driver.session.state.session_id.as_str()));
     let effects = driver.send(SessionEvent::Run {
         invocation_id: owner.clone(),
         event: agent_run::AgentRunEvent::ToolOutputDelivered {
