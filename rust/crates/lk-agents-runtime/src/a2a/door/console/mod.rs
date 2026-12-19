@@ -9,14 +9,15 @@ use lk_agents_abi::errors::{HostError, ProviderError};
 use lk_agents_abi::invoke::Cancellation;
 use lk_agents_abi::{BoxFuture, ChatItem};
 use lk_agents_core::a2a::client::message_to_wire;
-use lk_agents_net::a2a_client::AgentClient;
+use lk_agents_core::a2a::rpc::TaskRef;
+use lk_agents_net::a2a_client::{AgentClient, Reply};
 use lk_agents_storage::shortuuid;
 use lk_agents_voice::remote_session::proto::{
     AgentSessionMessage, SessionRequest, agent_session_message::Message,
 };
 use parking_lot::Mutex;
 use prost::Message as _;
-use session::{Outcome, Session};
+use session::{Input, Outcome, Session};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, OnceLock};
@@ -218,13 +219,13 @@ impl Console {
     }
 
     // Keep reading control requests during a turn. EOF drops the in-flight exchange.
-    async fn wait<T>(&mut self, future: impl Future<Output = T>) -> io::Result<Option<T>> {
+    async fn wait<T>(&mut self, future: impl Future<Output = T>) -> io::Result<T> {
         tokio::pin!(future);
         loop {
             tokio::select! {
-                result = &mut future => return Ok(Some(result)),
+                result = &mut future => return Ok(result),
                 req = self.read() => {
-                    let Some(req) = req? else { return Ok(None) };
+                    let req = req?.ok_or(io::ErrorKind::UnexpectedEof)?;
                     self.session.request(req);
                     self.flush().await?;
                 }
@@ -239,52 +240,68 @@ impl Console {
             self.flush().await?;
             let Some(input) = input else { continue };
             let capture = door.inner.host.capture(input.message_id.clone());
-            let message = message_to_wire(MessageInput::Text(input.text), input.message_id)
-                .map_err(io::Error::other)?;
             let cx = door.inner.tracer.root();
-            let Some(sent) =
-                self.wait(client.send(message, None, input.task_id.as_deref(), None, &cx)).await?
-            else {
-                return Ok(());
-            };
-            let outcome = match sent {
-                Err(e) => Err(e.to_string()),
-                Ok(reply) => {
-                    let result = loop {
-                        let Some(update) = self.wait(reply.next()).await? else { return Ok(()) };
-                        match update {
-                            Ok(Some(update)) => match self.session.update(update) {
-                                None => self.flush().await?,
-                                Some(Outcome::Done(result)) => break result,
-                                Some(Outcome::Cancel { task, error }) => {
-                                    capture.stop.cancel();
-                                    let cancel = client.cancel(task, Some(&error), &cx, None);
-                                    let Some(result) = self.wait(cancel).await? else {
-                                        return Ok(());
-                                    };
-                                    let status = match result {
-                                        Ok(update) if update.state == a2a::TaskState::Canceled => {
-                                            "task canceled"
-                                        }
-                                        _ => "cancellation unconfirmed",
-                                    };
-                                    break Err(format!(
-                                        "{error} ({status}). Check for tool side effects before retrying."
-                                    ));
-                                }
-                            },
-                            Ok(None) => break Err("endpoint closed without a final reply".into()),
-                            Err(e) => break Err(e.to_string()),
-                        }
-                    };
-                    lk_agents_abi::a2a::client::Reply::aclose(&reply).await;
-                    result
-                }
-            };
-            let items = capture.finish();
-            self.session.finish(items, outcome);
+            let outcome = self.run_turn(client, input, &capture.stop, &cx).await?;
+            self.session.finish(capture.finish(), outcome);
             self.flush().await?;
         }
         Ok(())
+    }
+
+    async fn run_turn(
+        &mut self,
+        client: &AgentClient,
+        input: Input,
+        stop: &CancellationToken,
+        cx: &crate::telemetry::Cx,
+    ) -> io::Result<Result<String, String>> {
+        let message = message_to_wire(MessageInput::Text(input.text), input.message_id)
+            .map_err(io::Error::other)?;
+        let send = client.send(message, None, input.task_id.as_deref(), None, cx);
+        let reply = match self.wait(send).await? {
+            Err(e) => return Ok(Err(e.to_string())),
+            Ok(reply) => reply,
+        };
+
+        let result = match self.read_outcome(&reply).await? {
+            Outcome::Done(result) => result,
+            Outcome::Cancel { task, error } => {
+                stop.cancel();
+                Err(self.cancel_turn(client, task, error, cx).await?)
+            }
+        };
+        lk_agents_abi::a2a::client::Reply::aclose(&reply).await;
+        Ok(result)
+    }
+
+    async fn read_outcome(&mut self, reply: &Reply) -> io::Result<Outcome> {
+        loop {
+            let update = match self.wait(reply.next()).await? {
+                Ok(Some(update)) => update,
+                Ok(None) => {
+                    return Ok(Outcome::Done(Err("endpoint closed without a final reply".into())));
+                }
+                Err(e) => return Ok(Outcome::Done(Err(e.to_string()))),
+            };
+            if let Some(outcome) = self.session.update(update) {
+                return Ok(outcome);
+            }
+            self.flush().await?;
+        }
+    }
+
+    async fn cancel_turn(
+        &mut self,
+        client: &AgentClient,
+        task: TaskRef,
+        error: String,
+        cx: &crate::telemetry::Cx,
+    ) -> io::Result<String> {
+        let result = self.wait(client.cancel(task, Some(&error), cx, None)).await?;
+        let status = match result {
+            Ok(update) if update.state == a2a::TaskState::Canceled => "task canceled",
+            _ => "cancellation unconfirmed",
+        };
+        Ok(format!("{error} ({status}). Check for tool side effects before retrying."))
     }
 }

@@ -97,8 +97,51 @@ fn oversized_announcement_fails_only_the_current_request() {
 }
 
 #[test]
-fn disconnect_during_write_is_clean_but_invalid_frames_fail() {
+fn disconnect_during_a_turn_is_clean_but_invalid_frames_fail() {
     use std::io::ErrorKind;
-    assert!(super::super::connected_result(Err(ErrorKind::BrokenPipe.into())).is_ok());
+    for kind in [ErrorKind::BrokenPipe, ErrorKind::UnexpectedEof] {
+        assert!(super::super::connected_result(Err(kind.into())).is_ok());
+    }
     assert!(super::super::connected_result(Err(ErrorKind::InvalidData.into())).is_err());
+}
+
+#[test]
+fn a_turn_keeps_its_messages_when_a_tool_pair_evicts_the_prompt() {
+    for output_size in [100, 600_000] {
+        let mut s = Session::new("desk".into(), Arc::new(RealClock::new()));
+        s.request(input("previous")).unwrap();
+        s.finish(vec![], Ok("earlier".into()));
+
+        let req = proto::SessionRequest {
+            request_id: "current".into(),
+            request: Some(Request::RunInput(proto::session_request::RunInput {
+                text: "x".repeat(500_000),
+            })),
+        };
+        let prompt = s.request(req).unwrap();
+        s.record(Arc::from([
+            Item { item: Some(Kind::FunctionCall(Default::default())) },
+            Item {
+                item: Some(Kind::FunctionCallOutput(proto::FunctionCallOutput {
+                    output: "y".repeat(output_size),
+                    ..Default::default()
+                })),
+            },
+        ]));
+        s.finish(vec![], Ok("done".into()));
+
+        let Some(Response::RunInput(result)) = &last(&s).response else { panic!("missing result") };
+        assert!(last(&s).error.is_none());
+        let Some(Kind::Message(first)) = &result.items[0].item else { panic!("missing prompt") };
+        assert_eq!(first.id, prompt.message_id);
+        if output_size == 100 {
+            assert_eq!(result.items.len(), 4);
+            assert!(matches!(result.items[1].item, Some(Kind::FunctionCall(_))));
+            assert!(matches!(result.items[2].item, Some(Kind::FunctionCallOutput(_))));
+        } else {
+            assert_eq!(result.items.len(), 2);
+            assert!(s.history.omitted);
+        }
+        assert!(matches!(result.items.last().unwrap().item, Some(Kind::Message(_))));
+    }
 }

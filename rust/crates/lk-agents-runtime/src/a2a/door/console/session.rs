@@ -27,6 +27,11 @@ struct History {
     bytes: usize,
     omitted: bool,
 }
+
+fn fitting(frame: Frame) -> Option<Frame> {
+    (frame.encoded_len() <= MAX_MESSAGE_SIZE).then_some(frame)
+}
+
 impl History {
     fn push(&mut self, items: Arc<[Item]>) {
         let bytes =
@@ -41,9 +46,9 @@ impl History {
         }
     }
 
-    fn recent(&self, count: usize, mut budget: usize) -> Vec<Item> {
+    fn recent(&self, num_groups: usize, mut budget: usize) -> Vec<Item> {
         let mut keep = 0;
-        for (size, _) in self.groups.iter().rev().take(count) {
+        for (size, _) in self.groups.iter().rev().take(num_groups) {
             if *size > budget {
                 break;
             }
@@ -54,6 +59,34 @@ impl History {
             .range(self.groups.len() - keep..)
             .flat_map(|(_, items)| items.iter().cloned())
             .collect()
+    }
+
+    fn complete_response(
+        &self,
+        num_groups: usize,
+        reply: impl FnOnce(Vec<Item>) -> Frame,
+    ) -> Option<Frame> {
+        if num_groups > self.groups.len() {
+            return None;
+        }
+        fitting(reply(self.recent(num_groups, MAX_MESSAGE_SIZE)))
+    }
+
+    fn recent_response(
+        &self,
+        reply: impl Fn(Vec<Item>) -> Frame,
+        preview: Option<impl Fn(Vec<Item>) -> Frame>,
+    ) -> Option<Frame> {
+        // Each of the two enclosing protobuf lengths can grow by two bytes.
+        let budget = MAX_MESSAGE_SIZE.saturating_sub(reply(vec![]).encoded_len() + 4);
+        let items = self.recent(usize::MAX, budget);
+        if items.is_empty()
+            && !self.groups.is_empty()
+            && let Some(preview) = preview
+        {
+            return self.latest_preview(preview);
+        }
+        fitting(reply(items))
     }
 
     // An event can fit on its own but exceed a response with its request ID or warning.
@@ -89,15 +122,17 @@ impl History {
                 }
             }
         }
-        let preview = reply(latest);
-        (preview.encoded_len() <= MAX_MESSAGE_SIZE).then_some(preview)
+        fitting(reply(latest))
     }
 }
 
 #[derive(Default)]
 struct Turn {
     request_id: String,
-    groups: usize,
+    // The full response takes this many groups from the end of session history.
+    num_groups: usize,
+    // Large tool pairs may evict this turn's messages from session history.
+    // Keep a bounded, message-only fallback that shares their storage.
     messages: History,
 }
 
@@ -140,6 +175,7 @@ impl Session {
         session.state(proto::AgentState::AsInitializing, proto::AgentState::AsListening);
         session
     }
+
     fn event(&self, event: Event) -> Frame {
         Frame {
             message: Some(Message::Event(proto::AgentSessionEvent {
@@ -171,13 +207,18 @@ impl Session {
             return Err("console message exceeds 1 MiB".into());
         }
         self.outbox.push(event);
-        let group: Arc<[Item]> = Arc::from([item]);
-        self.history.push(group.clone());
-        if let Some(turn) = &mut self.turn {
-            turn.groups += 1;
-            turn.messages.push(group);
-        }
+        self.record(Arc::from([item]));
         Ok(id)
+    }
+
+    fn record(&mut self, group: Arc<[Item]>) {
+        if let Some(turn) = &mut self.turn {
+            turn.num_groups += 1;
+            if matches!(group.as_ref(), [Item { item: Some(Kind::Message(_)) }]) {
+                turn.messages.push(group.clone());
+            }
+        }
+        self.history.push(group);
     }
 
     pub(super) fn request(&mut self, req: proto::SessionRequest) -> Option<Input> {
@@ -236,23 +277,18 @@ impl Session {
                 error,
             )
         };
-        if !self.history.omitted {
-            let frame = reply(self.history.recent(usize::MAX, MAX_MESSAGE_SIZE), None);
-            if frame.encoded_len() <= MAX_MESSAGE_SIZE {
-                return frame;
-            }
+        if !self.history.omitted
+            && let Some(frame) = self
+                .history
+                .complete_response(self.history.groups.len(), |items| reply(items, None))
+        {
+            return frame;
         }
-        let warning = Some("Earlier history omitted.".to_string());
-        // The two enclosing lengths can each grow by two bytes.
-        let budget =
-            MAX_MESSAGE_SIZE.saturating_sub(reply(vec![], warning.clone()).encoded_len() + 4);
-        let items = self.history.recent(usize::MAX, budget);
-        if !items.is_empty() || self.history.groups.is_empty() {
-            return reply(items, warning);
-        }
-
         self.history
-            .latest_preview(|items| reply(items, Some("History truncated.".into())))
+            .recent_response(
+                |items| reply(items, Some("Earlier history omitted.".into())),
+                Some(|items| reply(items, Some("History truncated.".into()))),
+            )
             .unwrap_or_else(|| reply(vec![], Some("History omitted.".into())))
     }
 
@@ -325,13 +361,10 @@ impl Session {
                         continue;
                     }
                     self.outbox.push(frame);
-                    self.history.push(Arc::from([
+                    self.record(Arc::from([
                         Item { item: Some(Kind::FunctionCall(call)) },
                         Item { item: Some(Kind::FunctionCallOutput(output)) },
                     ]));
-                    if let Some(turn) = &mut self.turn {
-                        turn.groups += 1;
-                    }
                 }
                 _ => {}
             }
@@ -355,33 +388,20 @@ impl Session {
                 error.clone(),
             )
         };
-        if turn.groups <= self.history.groups.len() {
-            let frame = reply(self.history.recent(turn.groups, MAX_MESSAGE_SIZE));
-            if frame.encoded_len() <= MAX_MESSAGE_SIZE {
-                self.outbox.push(frame);
-                return;
-            }
-        }
-        let budget = MAX_MESSAGE_SIZE.saturating_sub(reply(vec![]).encoded_len() + 4);
-        let items = turn.messages.recent(usize::MAX, budget);
-        if items.is_empty()
-            && error.is_none()
-            && has_answer
-            && let Some(preview) = turn.messages.latest_preview(reply)
-        {
-            self.outbox.push(preview);
-            return;
-        }
-        let frame = reply(items);
-        self.outbox.push(if frame.encoded_len() <= MAX_MESSAGE_SIZE {
-            frame
-        } else {
-            response(
-                turn.request_id,
-                Some(Response::RunInput(Default::default())),
-                Some("console response exceeds 1 MiB".into()),
-            )
-        });
+        let preview = (has_answer && error.is_none()).then_some(reply);
+        let frame = self
+            .history
+            .complete_response(turn.num_groups, reply)
+            .or_else(|| turn.messages.recent_response(reply, preview))
+            .or_else(|| fitting(reply(vec![])))
+            .unwrap_or_else(|| {
+                response(
+                    turn.request_id,
+                    Some(Response::RunInput(Default::default())),
+                    Some("console response exceeds 1 MiB".into()),
+                )
+            });
+        self.outbox.push(frame);
     }
 }
 
