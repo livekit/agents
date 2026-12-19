@@ -943,7 +943,11 @@ class ChatContext:
             msg_count = 0
             for i in range(len(self.items) - 1, -1, -1):
                 item = self.items[i]
-                if isinstance(item, ChatMessage) and item.role in ("user", "assistant"):
+                if (
+                    isinstance(item, ChatMessage)
+                    and item.role in ("user", "assistant")
+                    and item.extra.get("is_summary") is not True
+                ):
                     msg_count += 1
                     if msg_count >= msg_budget:
                         split_idx = i
@@ -951,6 +955,32 @@ class ChatContext:
             else:
                 # Not enough messages to fill the budget — nothing to summarize
                 return self
+
+            # Do not split a FunctionCall from its FunctionCallOutput across head/tail:
+            # summarizing away the call while keeping its output leaves an orphaned tool
+            # output in the tail. Walk split_idx back to include any matching calls.
+            while split_idx > 0:
+                tail_call_ids = {
+                    it.call_id for it in self.items[split_idx:] if isinstance(it, FunctionCall)
+                }
+                orphan_output_ids = {
+                    it.call_id
+                    for it in self.items[split_idx:]
+                    if isinstance(it, FunctionCallOutput) and it.call_id not in tail_call_ids
+                }
+                if not orphan_output_ids:
+                    break
+                earliest_call = next(
+                    (
+                        i
+                        for i, it in enumerate(self.items[:split_idx])
+                        if isinstance(it, FunctionCall) and it.call_id in orphan_output_ids
+                    ),
+                    None,
+                )
+                if earliest_call is None:
+                    break
+                split_idx = earliest_call
 
         if split_idx == 0:
             return self
