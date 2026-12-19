@@ -59,7 +59,6 @@ services:
       - SPEECHIFY_API_KEY
       - HUME_API_KEY
       - SPITCH_API_KEY
-      - LMNT_API_KEY
       - INWORLD_API_KEY
       - MISTRAL_API_KEY
       - MURF_API_KEY
@@ -80,7 +79,6 @@ services:
       - "websocket.cluster.resemble.ai:172.30.0.10"
       - "users.rime.ai:172.30.0.10"
       - "coda.api.rime.ai:172.30.0.10"
-      - "api.lmnt.com:172.30.0.10"
       - "api.inworld.ai:172.30.0.10"
       - "api.mistralai.com:172.30.0.10"
       - "api.murf.ai:172.30.0.10"
