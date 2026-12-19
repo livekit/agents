@@ -339,3 +339,210 @@ async def test_a_cancelled_call_propagates() -> None:
         await call
 
     assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_list_tools_follows_pagination_cursors() -> None:
+    """MCPServer._list_raw_tools follows next_cursor until exhausted and caches all pages."""
+    import mcp.types
+
+    pages: dict[str | None, tuple[list[str], str | None]] = {
+        None: (["get_weather"], "page-2"),
+        "page-2": (["get_time"], "page-3"),
+        "page-3": (["get_news"], None),
+    }
+
+    class _PagedClient:
+        def __init__(self) -> None:
+            self.requested_cursors: list[str | None] = []
+
+        async def list_tools(
+            self,
+            *,
+            params: mcp.types.PaginatedRequestParams | None = None,
+        ) -> Any:
+            cursor = params.cursor if params is not None else None
+            self.requested_cursors.append(cursor)
+            names, next_cursor = pages[cursor]
+            result = _FakeListToolsResult(names)
+            result.next_cursor = next_cursor  # type: ignore[attr-defined]
+            return result
+
+    server = _FakeMCPServer()
+    client = _PagedClient()
+    server._client = client  # type: ignore[assignment]
+
+    tools = await server.list_tools()
+    assert [t.info.name for t in tools] == ["get_weather", "get_time", "get_news"]
+    assert client.requested_cursors == [None, "page-2", "page-3"]
+
+    # Second call uses cached full list without re-paginating
+    tools_cached = await server.list_tools()
+    assert [t.info.name for t in tools_cached] == ["get_weather", "get_time", "get_news"]
+    assert len(client.requested_cursors) == 3
+
+    # MCPToolset.setup() exposes tools from all pages
+    server.invalidate_cache()
+    ts = MCPToolset(id="paged", mcp_server=server)
+    await ts.setup()
+    assert [t.info.name for t in ts.tools] == ["get_weather", "get_time", "get_news"]
+
+
+@pytest.mark.asyncio
+async def test_list_tools_treats_empty_string_cursor_as_continuation() -> None:
+    """An empty-string next_cursor is a valid opaque MCP cursor; only None terminates."""
+    import mcp.types
+
+    pages: dict[str | None, tuple[list[str], str | None]] = {
+        None: (["first_tool"], ""),
+        "": (["second_tool"], None),
+    }
+
+    class _EmptyCursorClient:
+        def __init__(self) -> None:
+            self.requested_cursors: list[str | None] = []
+
+        async def list_tools(
+            self,
+            *,
+            params: mcp.types.PaginatedRequestParams | None = None,
+        ) -> Any:
+            cursor = params.cursor if params is not None else None
+            self.requested_cursors.append(cursor)
+            names, next_cursor = pages[cursor]
+            result = _FakeListToolsResult(names)
+            result.next_cursor = next_cursor  # type: ignore[attr-defined]
+            return result
+
+    server = _FakeMCPServer()
+    client = _EmptyCursorClient()
+    server._client = client  # type: ignore[assignment]
+
+    tools = await server.list_tools()
+    assert [t.info.name for t in tools] == ["first_tool", "second_tool"]
+    assert client.requested_cursors == [None, ""]
+
+
+@pytest.mark.asyncio
+async def test_list_tools_stops_on_repeated_pagination_cursor() -> None:
+    """A misbehaving MCP server repeating a cursor must not cause an infinite loop."""
+    import mcp.types
+
+    class _LoopingClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def list_tools(
+            self,
+            *,
+            params: mcp.types.PaginatedRequestParams | None = None,
+        ) -> Any:
+            self.calls += 1
+            result = _FakeListToolsResult([f"tool_{self.calls}"])
+            result.next_cursor = "same-cursor"  # type: ignore[attr-defined]
+            return result
+
+    server = _FakeMCPServer()
+    client = _LoopingClient()
+    server._client = client  # type: ignore[assignment]
+
+    tools = await server.list_tools()
+    assert [t.info.name for t in tools] == ["tool_1", "tool_2"]
+    assert client.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_list_tools_does_not_cache_partial_pages_on_error() -> None:
+    """If fetching a subsequent page fails, the cache remains dirty for retry."""
+    import mcp.types
+
+    class _FlakyPagedClient:
+        def __init__(self) -> None:
+            self.failed_once = False
+
+        async def list_tools(
+            self,
+            *,
+            params: mcp.types.PaginatedRequestParams | None = None,
+        ) -> Any:
+            cursor = params.cursor if params is not None else None
+            if cursor is None:
+                result = _FakeListToolsResult(["page1_tool"])
+                result.next_cursor = "page-2"  # type: ignore[attr-defined]
+                return result
+            if not self.failed_once:
+                self.failed_once = True
+                raise RuntimeError("transient page 2 failure")
+            result = _FakeListToolsResult(["page2_tool"])
+            result.next_cursor = None  # type: ignore[attr-defined]
+            return result
+
+    server = _FakeMCPServer()
+    server._client = _FlakyPagedClient()  # type: ignore[assignment]
+
+    with pytest.raises(RuntimeError, match="transient page 2 failure"):
+        await server.list_tools()
+
+    tools = await server.list_tools()
+    assert [t.info.name for t in tools] == ["page1_tool", "page2_tool"]
+
+
+@pytest.mark.asyncio
+async def test_list_tools_pagination_over_real_mcp_session() -> None:
+    """End-to-end check against a real mcp.server.lowlevel.Server with paginated tools/list."""
+    import contextlib
+
+    import anyio
+    import mcp.types as mcp_types
+    from mcp.server.lowlevel import Server
+
+    page_map: dict[str | None, tuple[str, str | None]] = {
+        None: ("get_weather", "page-2"),
+        "page-2": ("get_time", "page-3"),
+        "page-3": ("get_news", None),
+    }
+
+    async def handle_list_tools(ctx: Any, params: Any) -> mcp_types.ListToolsResult:
+        cursor = params.cursor if params else None
+        name, next_cursor = page_map[cursor]
+        tool = mcp_types.Tool(
+            name=name,
+            description=name,
+            input_schema={"type": "object", "properties": {}},
+        )
+        return mcp_types.ListToolsResult(tools=[tool], next_cursor=next_cursor)
+
+    lowlevel_server = Server("paged-test", on_list_tools=handle_list_tools)
+
+    class _InMemoryMCPServer(MCPServer):
+        def __init__(self) -> None:
+            super().__init__(client_session_timeout_seconds=5)
+
+        @contextlib.asynccontextmanager
+        async def client_streams(self):  # type: ignore[no-untyped-def,override]
+            c2s_send, c2s_recv = anyio.create_memory_object_stream[Any](16)
+            s2c_send, s2c_recv = anyio.create_memory_object_stream[Any](16)
+            async with anyio.create_task_group() as tg:
+
+                async def _run_server() -> None:
+                    await lowlevel_server.run(
+                        c2s_recv,
+                        s2c_send,
+                        lowlevel_server.create_initialization_options(),
+                    )
+
+                tg.start_soon(_run_server)
+                try:
+                    yield (s2c_recv, c2s_send)
+                finally:
+                    await c2s_send.aclose()
+                    await s2c_recv.aclose()
+                    tg.cancel_scope.cancel()
+
+    server = _InMemoryMCPServer()
+    await server.initialize()
+    try:
+        tools = await server.list_tools()
+        assert [t.info.name for t in tools] == ["get_weather", "get_time", "get_news"]
+    finally:
+        await server.aclose()
