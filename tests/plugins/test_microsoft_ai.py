@@ -76,7 +76,7 @@ async def microsoft(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[MicrosoftA
                 await socket.send_json({"type": "session.updated"})
             elif event["type"] == "input_audio_buffer.append":
                 pending.extend(base64.b64decode(event["audio"], validate=True))
-                if peer.drop_after_audio:
+                if peer.drop_after_audio and len(peer.connections) == 1:
                     await socket.close(code=1011)
             elif event["type"] == "input_audio_buffer.commit":
                 peer.commits.append(bytes(pending))
@@ -302,19 +302,28 @@ async def test_a_close_before_the_transcript_of_a_commit_is_not_a_clean_end(
                 pass
 
 
-async def test_disconnect_after_audio_reconnects(microsoft: MicrosoftAI) -> None:
-    """A socket lost after audio reconnects, as every streaming STT does."""
+@pytest.mark.parametrize("ended", [False, True])
+async def test_disconnect_after_audio_retries_only_with_open_input(
+    microsoft: MicrosoftAI, ended: bool
+) -> None:
     microsoft.drop_after_audio = True
     instance = _stt(microsoft)
     options = APIConnectOptions(max_retry=3, connect_timeout=0.2, read_timeout=0.2)
 
     async with instance, instance.stream(conn_options=options) as stream:
         stream.push_frame(_audio(817))
-        stream.end_input()
-        async for _ in stream:
-            pass
+        if ended:
+            stream.end_input()
+            with pytest.raises(APIConnectionError):
+                async for _ in stream:
+                    pass
+        else:
+            await until(lambda: len(microsoft.connections) == 2, "the live stream reconnects")
+            stream.end_input()
+            async for _ in stream:
+                pass
 
-    assert len(microsoft.connections) == 2
+    assert len(microsoft.connections) == (1 if ended else 2)
 
 
 SILENT, SPOKEN = b"\0\0" * 800, b"\x00\x40" * 800  # 50 ms frames, quiet and loud
