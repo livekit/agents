@@ -529,6 +529,82 @@ async def test_summarize_skips_when_not_enough_messages():
         assert a.id == b.id
 
 
+@pytest.mark.asyncio
+async def test_summarize_does_not_orphan_function_call_output():
+    ctx = ChatContext()
+    ctx.add_message(role="system", content="System prompt.")
+    ctx.add_message(role="user", content="Hi.")
+    ctx.add_message(role="assistant", content="Hello!")
+    ctx.add_message(role="user", content="Check order 123.")
+    ctx.items.append(FunctionCall(call_id="c1", name="lookup_order", arguments='{"id": 123}'))
+    ctx.add_message(role="assistant", content="One moment while I check that.")
+    ctx.items.append(
+        FunctionCallOutput(
+            call_id="c1", name="lookup_order", output='{"status": "shipped"}', is_error=False
+        )
+    )
+    ctx.add_message(role="assistant", content="Your order has shipped.")
+
+    llm = _FixedSummaryLLM(CANNED_SUMMARY)
+    result = await ctx._summarize(llm, keep_last_turns=1)
+
+    calls = {it.call_id for it in result.items if it.type == "function_call"}
+    outputs = {it.call_id for it in result.items if it.type == "function_call_output"}
+    assert outputs == {"c1"}
+    assert calls == {"c1"}
+
+
+@pytest.mark.asyncio
+async def test_summarize_does_not_split_chained_tool_calls():
+    ctx = ChatContext()
+    ctx.add_message(role="system", content="System prompt.")
+    ctx.add_message(role="user", content="Early question.")
+    ctx.add_message(role="assistant", content="Early answer.")
+    ctx.items.append(FunctionCall(call_id="c1", name="tool_a", arguments="{}"))
+    ctx.items.append(FunctionCall(call_id="c2", name="tool_b", arguments="{}"))
+    ctx.items.append(FunctionCallOutput(call_id="c1", name="tool_a", output="ok1", is_error=False))
+    ctx.add_message(role="assistant", content="Still checking the second one.")
+    ctx.items.append(FunctionCallOutput(call_id="c2", name="tool_b", output="ok2", is_error=False))
+    ctx.add_message(role="assistant", content="Both finished.")
+
+    llm = _FixedSummaryLLM(CANNED_SUMMARY)
+    result = await ctx._summarize(llm, keep_last_turns=1)
+
+    calls = {it.call_id for it in result.items if it.type == "function_call"}
+    outputs = {it.call_id for it in result.items if it.type == "function_call_output"}
+    assert outputs == {"c1", "c2"}
+    assert calls == {"c1", "c2"}
+
+
+@pytest.mark.asyncio
+async def test_summarize_ignores_prior_summary_in_turn_budget():
+    ctx = ChatContext()
+    ctx.add_message(role="system", content="System prompt.")
+    ctx.add_message(role="user", content="Turn 1 user.")
+    ctx.add_message(
+        role="assistant",
+        content="<chat_history_summary>earlier summary</chat_history_summary>",
+        extra={"is_summary": True},
+    )
+    ctx.add_message(role="user", content="Turn 2 user.")
+
+    llm = _FixedSummaryLLM(CANNED_SUMMARY)
+    result = await ctx._summarize(llm, keep_last_turns=1)
+
+    # Prior summary should not count toward the 2-message turn budget, so both real
+    # messages are still within the keep_last_turns=1 budget (no new summary created).
+    summaries = [it for it in result.items if it.type == "message" and it.extra.get("is_summary")]
+    assert len(summaries) == 1
+    real_msgs = [
+        it.text_content
+        for it in result.items
+        if it.type == "message"
+        and it.role in ("user", "assistant")
+        and not it.extra.get("is_summary")
+    ]
+    assert real_msgs == ["Turn 1 user.", "Turn 2 user."]
+
+
 def _make_ctx(*roles: str) -> ChatContext:
     ctx = ChatContext()
     for role in roles:
