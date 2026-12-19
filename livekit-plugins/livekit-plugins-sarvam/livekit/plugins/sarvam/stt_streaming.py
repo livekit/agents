@@ -273,7 +273,9 @@ class STTRealtime(stt.STT):
             mode: Task applied to finals: ``transcribe``, ``translate``, ``verbatim``,
                 ``translit``, or ``codemix``.
             endpointing: ``vad`` for server-side turn detection, or ``manual`` when the
-                caller delimits turns by flushing the stream.
+                caller delimits turns by flushing the stream. With ``manual``, give the
+                ``AgentSession`` a VAD: the STT then reports ``manual_flush``, so the
+                session flushes the stream at each end of speech.
             encoding: Wire encoding: ``linear16``, ``linear32``, ``mulaw``, or ``alaw``.
             sample_rate: Audio sample rate in Hz; ``8000`` or ``16000``.
             prompt: Optional context or terminology hint used to bias decoding.
@@ -307,6 +309,8 @@ class STTRealtime(stt.STT):
                 offline_recognize=False,
                 # framework keyterms (session config + detection) only reach saaras:v4
                 keyterms=model in KEYTERMS_MODELS,
+                # in manual endpointing only a flush ends the turn, so ask the session for one
+                manual_flush=endpointing == "manual",
             )
         )
 
@@ -445,12 +449,29 @@ class STTRealtime(stt.STT):
             if is_given(vad_prefix_padding_ms)
             else self._opts.vad_prefix_padding_ms,
         )
+        previous_endpointing = self._opts.endpointing
+        # A node that opted out of framework flushing flushes the stream itself; remember that
+        # for open streams, whose manual mode outlives the switch, before the capability resets.
+        flush_opt_out = (
+            is_given(endpointing)
+            and previous_endpointing == "manual"
+            and opts.endpointing != "manual"
+            and not self._capabilities.manual_flush
+        )
         self._opts = opts
         # framework keyterms (session config + detection) only reach saaras:v4
         self._capabilities = replace(self._capabilities, keyterms=opts.model in KEYTERMS_MODELS)
+        if is_given(endpointing):
+            # Only an endpointing change moves manual_flush, so a buffering stt_node that
+            # turned it off keeps it off through unrelated updates.
+            self._capabilities = replace(
+                self._capabilities, manual_flush=opts.endpointing == "manual"
+            )
         # Forward the given fields only, so a stream created with a per-stream
         # override (e.g. `stream(language=...)`) keeps it through unrelated updates.
         for stream in self._streams:
+            if is_given(endpointing):
+                stream._manual_flush_opt_out = flush_opt_out
             stream.update_options(
                 language=language,
                 stream_type=stream_type,
@@ -560,6 +581,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
             http_session: aiohttp session used to open the WebSocket.
         """
         super().__init__(stt=stt, conn_options=conn_options, sample_rate=opts.sample_rate)
+        self._realtime_stt = stt
         self._opts = opts
         self._session = http_session
         self._ws: aiohttp.ClientWebSocketResponse | None = None
@@ -570,6 +592,8 @@ class RealtimeSpeechStream(stt.SpeechStream):
         self._utterance_idx: int | None = None
         self._utterance_in_progress = False
         self._active_endpointing = opts.endpointing
+        # set when the STT leaves manual mode with a buffering stt_node having opted out
+        self._manual_flush_opt_out = False
         self._pending_endpointing: RealtimeEndpointing | str | None = None
         self._endpointing_update_acknowledged = False
         self._endpointing_update_sent = False
@@ -600,6 +624,23 @@ class RealtimeSpeechStream(stt.SpeechStream):
     def resolved_config(self) -> dict[str, Any] | None:
         """Return the configuration resolved by Sarvam for this connection."""
         return dict(self._resolved_config) if self._resolved_config is not None else None
+
+    @property
+    def manual_flush(self) -> bool:
+        """Whether the session should flush this stream at the end of each turn.
+
+        An endpointing change reaches an open stream only at the next utterance boundary.
+        Until it lands, a stream still in ``vad`` asks for no flush, since Sarvam would never
+        answer one, and a stream still in manual mode keeps asking, since an open manual
+        utterance ends only on a flush. While the STT itself is in manual mode its capability
+        decides, so a buffering ``stt_node`` that turns ``manual_flush`` off keeps it off. After
+        a switch to ``vad`` that opt-out is remembered until the stream leaves manual mode.
+        """
+        if self._active_endpointing != "manual":
+            return False
+        if self._realtime_stt._opts.endpointing == "manual":
+            return super().manual_flush
+        return not self._manual_flush_opt_out
 
     def update_options(
         self,
