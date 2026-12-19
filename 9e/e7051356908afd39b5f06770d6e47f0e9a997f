@@ -1,0 +1,21 @@
+python/livekit-agents/livekit/agents/llm/utils.py
+  s_0a214bd143ef6b::t_e1d978adfe0944 175-182,195,261
+tests/host/test_tool_regressions.py
+  s_0a214bd143ef6b::t_f5e2a3407a4d8c 28-32,164-180
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9ee7051356908afd39b5f06770d6e47f0e9a997f",
+  "prompts": {},
+  "sessions": {
+    "s_0a214bd143ef6b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29002-e3b0-7241-837a-1803042914e1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
