@@ -38,6 +38,11 @@ from .log import logger
 SLOW_INFERENCE_THRESHOLD = 0.2  # late by 200ms
 
 
+def _validate_deactivation_threshold(threshold: NotGivenOr[float]) -> None:
+    if is_given(threshold) and threshold <= 0:
+        raise ValueError("deactivation_threshold must be greater than 0")
+
+
 @dataclass
 class _VADOptions:
     min_speech_duration: float
@@ -125,8 +130,7 @@ class VAD(agents.vad.VAD):
             )
             prefix_padding_duration = padding_duration
 
-        if is_given(deactivation_threshold) and deactivation_threshold <= 0:
-            raise ValueError("deactivation_threshold must be greater than 0")
+        _validate_deactivation_threshold(deactivation_threshold)
 
         session = onnx_model.new_inference_session(force_cpu, onnx_file_path=onnx_file_path or None)
         opts = _VADOptions(
@@ -198,6 +202,8 @@ class VAD(agents.vad.VAD):
             max_buffered_speech (float): Maximum duration of speech to keep in the buffer (in seconds).
             activation_threshold (float): Threshold to consider a frame as speech.
         """  # noqa: E501
+        _validate_deactivation_threshold(deactivation_threshold)
+
         if is_given(min_speech_duration):
             self._opts.min_speech_duration = min_speech_duration
         if is_given(min_silence_duration):
@@ -262,6 +268,8 @@ class VADStream(agents.vad.VADStream):
             activation_threshold (float): Threshold to consider a frame as speech.
             deactivation_threshold (float): Negative threshold (noise or exit threshold). If model's current state is SPEECH, values BELOW this value are considered as NON-SPEECH.
         """  # noqa: E501
+        _validate_deactivation_threshold(deactivation_threshold)
+
         old_max_buffered_speech = self._opts.max_buffered_speech
 
         if is_given(min_speech_duration):
