@@ -449,30 +449,40 @@ class STT(stt.STT):
         """Create a SpeechEvent from Gladia's transcript data."""
         alternatives = []
 
-        # Process each utterance into a SpeechData object
-        for utterance in utterances:
-            text = utterance.get("text", "").strip()
-            words = utterance.get("words", [])
-            if text:
-                alternatives.append(
-                    stt.SpeechData(
-                        language=LanguageCode(
-                            utterance.get("language", languages[0] if languages else "en")
-                        ),
-                        start_time=utterance.get("start", 0),
-                        end_time=utterance.get("end", 0),
-                        confidence=utterance.get("confidence", 1.0),
-                        text=text,
-                        words=[
-                            TimedString(
-                                text=word.get("word", ""),
-                                start_time=word.get("start", 0),
-                                end_time=word.get("end", 0),
-                            )
-                            for word in words
-                        ],
-                    )
+        # Alternatives are n-best guesses for the same audio, so all utterances
+        # are merged into a single SpeechData instead of one alternative each.
+        kept = [u for u in utterances if u.get("text", "").strip()]
+        if kept:
+            first, last = kept[0], kept[-1]
+            default_language = languages[0] if languages else "en"
+            # With code switching each utterance has its own language. Rank them by
+            # how much text they cover so the dominant one becomes `language`.
+            prevalence: dict[str, int] = {}
+            for u in kept:
+                lang = u.get("language", default_language)
+                prevalence[lang] = prevalence.get(lang, 0) + len(u["text"].strip())
+            ranked = sorted(prevalence, key=lambda lang: prevalence[lang], reverse=True)
+            alternatives.append(
+                stt.SpeechData(
+                    language=LanguageCode(ranked[0]),
+                    source_languages=[LanguageCode(lang) for lang in ranked]
+                    if len(ranked) > 1
+                    else None,
+                    start_time=first.get("start", 0),
+                    end_time=last.get("end", 0),
+                    confidence=sum(u.get("confidence", 1.0) for u in kept) / len(kept),
+                    text=" ".join(u["text"].strip() for u in kept),
+                    words=[
+                        TimedString(
+                            text=word.get("word", ""),
+                            start_time=word.get("start", 0),
+                            end_time=word.get("end", 0),
+                        )
+                        for u in kept
+                        for word in u.get("words", [])
+                    ],
                 )
+            )
 
         if not alternatives:
             alternatives.append(
