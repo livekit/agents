@@ -71,8 +71,7 @@ def _launch(argv: list[str], server: AgentServer) -> int:
 
 def _dispatch(server: AgentServer, args: CliArgs) -> int:
     if isinstance(args, CliArgsConsole):
-        _run_console(server, args.connect_addr, args.record)
-        return 0
+        return _run_console(server, args.connect_addr, args.record, args.endpoint)
     return _run_worker(server, args)
 
 
@@ -277,11 +276,17 @@ def _close_loop(loop: asyncio.AbstractEventLoop, shutdown: _core.Shutdown) -> No
         raise ExceptionGroup("event-loop task cleanup failed", failures)
 
 
-def _run_console(server: AgentServer, connect_addr: str, record: bool) -> None:
-    from .voice._session_bindings import ConsoleCall
-
+def _run_console(
+    server: AgentServer, connect_addr: str, record: bool, endpoint: str | None = None
+) -> int:
     setup_logging("debug", "console")
-    ConsoleCall.addr, ConsoleCall.record = connect_addr, record
+    if endpoint is not None and endpoint not in server._a2a_endpoints:
+        names = ", ".join(sorted(server._a2a_endpoints)) or "(none)"
+        raise CLIError(f"unknown text endpoint {endpoint!r}. Available endpoints: {names}")
+    if endpoint is None:
+        from .voice._session_bindings import ConsoleCall
+
+        ConsoleCall.addr, ConsoleCall.record = connect_addr, record
     server._update_options(ProcessOptions(job_executor_type=JobExecutorType.THREAD))
 
     loop = asyncio.new_event_loop()
@@ -289,9 +294,21 @@ def _run_console(server: AgentServer, connect_addr: str, record: bool) -> None:
 
     shutdown = _core.Shutdown(server._config.shutdown_timeout, 0.0)
 
+    exit_code = 0
+
     async def _call() -> None:
-        # The console is one call: exit once its job ends, or fails.
+        nonlocal exit_code
+        # The console owns one voice job or one endpoint connection.
         try:
+            if endpoint is not None:
+                try:
+                    await server._a2a_endpoints[endpoint]._run_console(
+                        connect_addr, server._config.agent_name
+                    )
+                except Exception as exc:
+                    logger.error("console endpoint %r failed: %s", endpoint, exc, exc_info=exc)
+                    exit_code = 1
+                return
             await server._simulate_job("console-room", agent_identity="console", fake_job=True)
             await server._drain(None)
         finally:
@@ -309,3 +326,5 @@ def _run_console(server: AgentServer, connect_addr: str, record: bool) -> None:
     finally:
         loop.run_until_complete(calls.aclose())
         _close_loop(loop, shutdown)
+
+    return exit_code

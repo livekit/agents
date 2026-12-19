@@ -70,6 +70,9 @@ struct StartArgs {
 struct ConsoleArgs {
     #[arg(long)]
     connect_addr: String,
+    /// Run a named text endpoint instead of a simulated voice job.
+    #[arg(long, conflicts_with = "record", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    endpoint: Option<String>,
     #[arg(long)]
     record: bool,
 }
@@ -132,9 +135,11 @@ pub fn parse_cli(argv: Vec<String>) -> CliParseResult {
                 ..Default::default()
             }),
         },
-        Command::Console(args) => {
-            CliArgs::Console { connect_addr: args.connect_addr, record: args.record }
-        }
+        Command::Console(args) => CliArgs::Console {
+            connect_addr: args.connect_addr,
+            endpoint: args.endpoint,
+            record: args.record,
+        },
     };
     CliParseResult::Parsed { args }
 }
@@ -188,6 +193,19 @@ mod tests {
             parse(&["console", "--connect-addr=localhost:9", "--record"]),
             CliParseResult::Parsed { args: CliArgs::Console { record: true, .. } }
         ));
+    }
+
+    #[test]
+    fn console_selects_one_text_endpoint_without_recording() {
+        assert!(matches!(
+            parse(&["console", "--connect-addr=localhost:9", "--endpoint", "support"]),
+            CliParseResult::Parsed { args: CliArgs::Console { endpoint: Some(name), record: false, .. } } if name == "support"
+        ));
+        for extra in [vec!["--endpoint="], vec!["--endpoint=chat", "--record"]] {
+            let mut args = vec!["console", "--connect-addr=localhost:9"];
+            args.extend(extra);
+            assert!(matches!(parse(&args), CliParseResult::Display { exit_code: 2, .. }));
+        }
     }
 
     // Catches: an alias or another case read as no level, or as the wrong one.
