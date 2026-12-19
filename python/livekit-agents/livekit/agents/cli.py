@@ -161,6 +161,17 @@ class _LineHandler(logging.StreamHandler):  # type: ignore[type-arg]
 _log_config: tuple[LogLevel, LogStyle] | None = None
 
 
+# TODO: Remove this filter once upstream fixes the noisy libwebrtc diagnostics.
+def _show_rtc_log(record: logging.LogRecord) -> bool:
+    # The RTC FFI passes target, line, module and message as logging arguments.
+    args = record.args
+    if record.name != "livekit" or not isinstance(args, tuple) or len(args) != 4:
+        return True
+    if args[0] != "libwebrtc":
+        return True
+    return os.environ.get("LIVEKIT_RTC_DEBUG", "").strip().lower() in ("true", "1")
+
+
 def setup_logging(log_level: LogLevel, style: LogStyle = "json") -> logging.Handler:
     global _log_config
     _log_config = (log_level, style)
@@ -169,6 +180,7 @@ def setup_logging(log_level: LogLevel, style: LogStyle = "json") -> logging.Hand
         reconfigure(errors="backslashreplace")
     encoding = (getattr(sys.stdout, "encoding", None) or "").lower().replace("_", "-")
     handler = _LineHandler()
+    handler.addFilter(_show_rtc_log)
     handler.setFormatter(_LogFormatter(style, ensure_ascii=encoding not in ("utf-8", "utf8")))
     _add_global_log_fields(handler)
     root = logging.getLogger()
