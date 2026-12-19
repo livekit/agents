@@ -116,6 +116,21 @@ class TestLanguageProperties:
         assert LanguageCode("en").region is None
         assert LanguageCode("zh").region is None
 
+    @pytest.mark.parametrize(
+        ("tag", "region", "iso"),
+        [
+            ("es-419", "419", "es-419"),
+            ("spa_Latn_419", "419", "es-419"),
+            ("en-u-ca-gregory", None, "en"),
+            ("en-x-us", None, "en"),
+            ("x-us", None, "x"),
+            ("en-GB-u-ca-gregory", "GB", "en-GB"),
+        ],
+    )
+    def test_region_subtags(self, tag, region, iso):
+        language = LanguageCode(tag)
+        assert (language.region, language.iso) == (region, iso)
+
     def test_iso_property(self):
         assert LanguageCode("en-US").iso == "en-US"
         assert LanguageCode("cmn-Hans-CN").iso == "zh-CN"
