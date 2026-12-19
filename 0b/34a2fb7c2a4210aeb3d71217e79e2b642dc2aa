@@ -1,0 +1,19 @@
+python/livekit-agents/livekit/agents/log.py
+  s_55b7352b5dce9e::t_02fc8d90b2f989 99
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0b34a2fb7c2a4210aeb3d71217e79e2b642dc2aa",
+  "prompts": {},
+  "sessions": {
+    "s_55b7352b5dce9e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28bb3-1b5d-77d0-a019-b2e1ac8b75c1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
