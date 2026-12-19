@@ -646,3 +646,15 @@ async def test_fallback_recovery_probe_does_not_inherit_llm_request_attributes(
     assert "langfuse.observation.prompt.name" not in probe.attributes
     # only the attributes are dropped: the probe still nests beside the turn's attempts
     assert probe.parent is not None and probe.parent == served.parent
+
+
+def test_video_content_is_reported_without_its_media() -> None:
+    message = llm.ChatMessage(
+        role="user",
+        content=[llm.VideoContent(video=b"\x00video", mime_type="video/mp4"), "What happens?"],
+    )
+
+    assert gen_ai._message_parts(message) == [
+        {"type": "blob", "modality": "video", "content": "", "mime_type": "video/mp4"},
+        {"type": "text", "content": "What happens?"},
+    ]

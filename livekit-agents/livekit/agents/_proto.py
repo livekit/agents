@@ -70,7 +70,7 @@ def encode_metrics(metrics: MetricsReport | Mapping[str, Any] | None) -> _pb.Met
 
 def encode_chat_item(item: ChatItem) -> _pb.ChatContext.ChatItem:
     if item.type == "message":
-        from .llm.chat_context import Instructions
+        from .llm.chat_context import Instructions, _without_replay_media
 
         return _pb.ChatContext.ChatItem(
             message=_pb.ChatMessage(
@@ -83,7 +83,7 @@ def encode_chat_item(item: ChatItem) -> _pb.ChatContext.ChatItem:
                 ],
                 interrupted=item.interrupted,
                 transcript_confidence=item.transcript_confidence,
-                extra=_string_map(item.extra),
+                extra=_string_map(_without_replay_media(item.extra)),
                 metrics=encode_metrics(item.metrics),
                 created_at=encode_timestamp(item.created_at),
             )

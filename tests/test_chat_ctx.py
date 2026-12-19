@@ -1,17 +1,22 @@
 import base64
+import io
 import random
 import tracemalloc
+import wave
 from typing import Any
 
 import pytest
 
+from livekit import rtc
 from livekit.agents.llm import (
     AgentHandoff,
+    AudioContent,
     ChatContext,
     ChatMessage,
     FunctionCall,
     FunctionCallOutput,
     ImageContent,
+    VideoContent,
     utils,
 )
 from livekit.agents.llm.chat_context import _ReadOnlyChatContext
@@ -937,3 +942,241 @@ def test_developer_preamble_becomes_the_system_prompt(fmt: str):
     assert len(messages) == 1
     assert messages[0]["role"] == "user"
     assert "You are a helpful assistant." not in str(messages[0])
+
+
+def _audio(samples: list[int], sample_rate: int = 16000) -> AudioContent:
+    pcm = b"".join(x.to_bytes(2, "little", signed=True) for x in samples)
+    frame = rtc.AudioFrame(
+        data=pcm, sample_rate=sample_rate, num_channels=1, samples_per_channel=len(samples)
+    )
+    return AudioContent(frame=[frame])
+
+
+def _responses_parts(
+    *content: Any, role: str = "user", audio_input: bool = True, video_input: bool = True
+) -> Any:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role=role, content=list(content))  # type: ignore[arg-type]
+    # each video as if uploaded, under the id the tests expect
+    video_files = (
+        {c.id: "file-abc123" for c in content if isinstance(c, VideoContent)}
+        if video_input
+        else None
+    )
+    items, _ = chat_ctx.to_provider_format(
+        format="openai.responses", audio_input=audio_input, video_files=video_files
+    )
+    return items[0]["content"]
+
+
+def test_responses_audio_is_sent_as_a_wav_data_url() -> None:
+    audio = _audio([0, 1000, -1000, 32767])
+    (part, _text) = _responses_parts(audio, "What did they say?")
+
+    assert part["type"] == "input_audio"
+    prefix = "data:audio/wav;base64,"
+    assert part["audio_url"].startswith(prefix)
+    with wave.open(io.BytesIO(base64.b64decode(part["audio_url"][len(prefix) :]))) as wav:
+        assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 16000)
+        assert wav.readframes(wav.getnframes()) == bytes(audio.frame[0].data)
+
+
+def test_responses_audio_is_encoded_once_until_its_frames_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+    combine = rtc.combine_audio_frames
+
+    def _counting_combine(frames: Any) -> rtc.AudioFrame:
+        nonlocal calls
+        calls += 1
+        return combine(frames)
+
+    monkeypatch.setattr(rtc, "combine_audio_frames", _counting_combine)
+    audio = _audio([1, 2, 3])
+    first = _responses_parts(audio)
+    assert _responses_parts(audio) == first
+    assert calls == 1
+
+    audio.frame = _audio([4, 5, 6]).frame
+    assert _responses_parts(audio) != first
+    assert calls == 2
+
+
+def test_responses_audio_is_encoded_again_after_its_samples_are_edited_in_place() -> None:
+    pcm = bytearray((1).to_bytes(2, "little") * 3)
+    frame = rtc.AudioFrame(data=pcm, sample_rate=16000, num_channels=1, samples_per_channel=3)
+    audio = AudioContent(frame=[frame])
+    first = _responses_parts(audio)
+    frame.data[0] = 0  # a mutable buffer is written through; the frame objects are unchanged
+
+    part = _responses_parts(audio)[0]
+    assert part != first[0]
+    prefix = "data:audio/wav;base64,"
+    with wave.open(io.BytesIO(base64.b64decode(part["audio_url"][len(prefix) :]))) as wav:
+        assert wav.readframes(wav.getnframes()) == bytes(audio.frame[0].data)
+
+
+def test_responses_audio_is_encoded_again_when_only_its_format_changes() -> None:
+    pcm = (1).to_bytes(2, "little") * 4
+    audio = AudioContent(
+        frame=[
+            rtc.AudioFrame(
+                data=bytearray(pcm), sample_rate=16000, num_channels=1, samples_per_channel=4
+            )
+        ]
+    )
+    _responses_parts(audio)
+    # same writable PCM, another sample rate: the WAV header must follow
+    audio.frame = [
+        rtc.AudioFrame(data=bytearray(pcm), sample_rate=8000, num_channels=1, samples_per_channel=4)
+    ]
+    part = _responses_parts(audio)[0]
+    prefix = "data:audio/wav;base64,"
+    with wave.open(io.BytesIO(base64.b64decode(part["audio_url"][len(prefix) :]))) as wav:
+        assert wav.getframerate() == 8000
+
+
+def test_responses_audio_behind_a_read_only_view_is_encoded_again_after_edits() -> None:
+    buf = bytearray((1).to_bytes(2, "little") * 3)
+    frame = rtc.AudioFrame(
+        data=memoryview(buf).toreadonly(), sample_rate=16000, num_channels=1, samples_per_channel=3
+    )
+    audio = AudioContent(frame=[frame])
+    first = _responses_parts(audio)
+    buf[0] = 0  # the view is read-only, the buffer under it isn't
+    assert _responses_parts(audio) != first
+
+
+def test_responses_audio_keeps_content_order() -> None:
+    parts = _responses_parts("Clip A:", _audio([1]), "Clip B:", _audio([2]), "Which is louder?")
+    assert [p["type"] for p in parts] == [
+        "input_text",
+        "input_audio",
+        "input_text",
+        "input_audio",
+        "input_text",
+    ]
+    assert parts[0]["text"] == "Clip A:"
+
+
+def test_responses_audio_without_frames_is_dropped() -> None:
+    assert _responses_parts(AudioContent(frame=[]), "hi") == "hi"
+
+
+def test_responses_audio_is_dropped_without_audio_input() -> None:
+    assert _responses_parts(_audio([1, 2, 3]), "hi", audio_input=False) == "hi"
+
+
+def test_responses_video_is_dropped_without_video_input() -> None:
+    assert _responses_parts(VideoContent(video="clip.mp4"), "hi", video_input=False) == "hi"
+
+
+@pytest.mark.parametrize("role", ["assistant", "system", "developer"])
+def test_responses_audio_and_video_are_sent_only_in_user_messages(role: str) -> None:
+    content = _responses_parts(_audio([1, 2, 3]), VideoContent(video="clip.mp4"), "hi", role=role)
+    assert content == "hi"
+
+
+def test_responses_audio_with_mixed_sample_rates_is_dropped_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    audio = _audio([1, 2], sample_rate=16000)
+    audio.frame.append(_audio([3, 4], sample_rate=48000).frame[0])
+
+    assert _responses_parts(audio, "hi") == "hi"
+    assert _responses_parts(audio, "hi") == "hi"
+    assert [r.message for r in caplog.records].count(
+        "failed to encode AudioContent; dropping it"
+    ) == 1
+
+
+def test_responses_video_is_a_hosted_video_reference() -> None:
+    assert _responses_parts(VideoContent(video="clip.mp4"), "What happens?") == [
+        {"type": "input_video_reference", "execution": "server", "file_id": "file-abc123"},
+        {"type": "input_text", "text": "What happens?"},
+    ]
+
+
+@pytest.mark.parametrize("fmt", ["openai", "anthropic", "google", "aws", "mistralai"])
+def test_formats_without_video_input_drop_video_content(fmt: str) -> None:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[VideoContent(video="clip.mp4"), "hi"])
+
+    messages, _ = chat_ctx.to_provider_format(format=fmt)
+
+    assert "clip.mp4" not in str(messages)
+    assert "hi" in str(messages)
+
+
+def test_fingerprint_tracks_video_file() -> None:
+    a = ChatMessage(role="user", content=[VideoContent(video="a.mp4")])
+    b = a.model_copy(update={"content": [VideoContent(video="b.mp4")]})
+    assert a._fingerprint() != b._fingerprint()
+
+
+def test_video_content_takes_a_path_or_bytes() -> None:
+    from pathlib import Path
+
+    assert VideoContent(video=Path("clips") / "a.mp4").video == str(Path("clips") / "a.mp4")
+    assert VideoContent(video=b"\x00\x00\x00\x18ftypmp42").video == b"\x00\x00\x00\x18ftypmp42"
+
+
+def test_video_is_left_out_of_to_dict_by_default() -> None:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[VideoContent(video=b"\xff\x00video"), "hi"])
+
+    assert chat_ctx.to_dict()["items"][0]["content"] == ["hi"]
+
+
+@pytest.mark.parametrize("video", ["clip.mp4", b"\xff\x00video"], ids=["path", "bytes"])
+def test_video_content_round_trips_through_dict(video: str | bytes) -> None:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[VideoContent(video=video), "hi"])
+
+    restored = ChatContext.from_dict(chat_ctx.to_dict(exclude_video=False))
+
+    assert restored.items[0].content == chat_ctx.items[0].content  # type: ignore[union-attr]
+
+
+_VIDEO_ITEMS = [
+    {"type": "video_read_call", "id": "vr_1", "call_id": "c1", "status": "completed"},
+    {"type": "video_read_call_output", "call_id": "c1", "status": "completed", "output": "x"},
+]
+
+
+_ANSWERED_VIDEO = VideoContent(video="clip.mp4")
+
+
+def _answered_video_ctx() -> ChatContext:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=[_ANSWERED_VIDEO, "hi"])
+    chat_ctx.add_message(
+        role="assistant",
+        content="A cat.",
+        extra={"openai": {"phase": "final_answer", "video_items": _VIDEO_ITEMS}},
+    )
+    return chat_ctx
+
+
+@pytest.mark.parametrize("video_input", [True, False])
+def test_responses_replays_video_items_ahead_of_their_answer(video_input: bool) -> None:
+    items, _ = _answered_video_ctx().to_provider_format(
+        format="openai.responses",
+        video_files={_ANSWERED_VIDEO.id: "file-abc123"} if video_input else None,
+    )
+    answer = {"role": "assistant", "content": "A cat.", "phase": "final_answer"}
+    # a request without video_read rejects the calls as it does the reference
+    assert items[1:] == ([*_VIDEO_ITEMS, answer] if video_input else [answer])
+
+
+def test_replayed_video_items_are_never_serialized() -> None:
+    # their frames are data URLs, megabytes a read: sent to the provider, never serialized
+    chat_ctx = _answered_video_ctx()
+    expected = {"openai": {"phase": "final_answer"}}
+
+    assert chat_ctx.to_dict()["items"][1]["extra"] == expected
+    assert chat_ctx.to_dict(exclude_image=False)["items"][1]["extra"] == expected
+    assert chat_ctx.items[1].model_dump(mode="json")["extra"] == expected
+    # the stored message keeps them
+    assert chat_ctx.items[1].extra["openai"]["video_items"] == _VIDEO_ITEMS  # type: ignore[union-attr]

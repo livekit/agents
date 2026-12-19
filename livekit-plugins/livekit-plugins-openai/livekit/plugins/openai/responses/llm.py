@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+import asyncio
+import mimetypes
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx2 as httpx
 from yarl import URL
 
 import openai
-from livekit.agents import llm
+from livekit.agents import (
+    APIConnectionError,
+    APIError,
+    APIStatusError,
+    APITimeoutError,
+    llm,
+)
 from livekit.agents.inference.llm import (
     PromptCacheOptions,
     supports_prompt_cache_breakpoints,
@@ -150,6 +159,10 @@ class LLM(llm.LLM):
         self._client = client
         self._owns_client = client is None
         self._ws: _ResponsesWebsocket | None = None
+        # videos uploaded to the Files API, by VideoContent id; deleted on aclose
+        self._video_uploads: dict[str, asyncio.Task[str]] = {}
+        self._files_client: openai.AsyncClient | None = None
+        self._api_key: str | None = api_key if is_given(api_key) else None
         self._stream_idle_timeout = _check_idle_timeout(stream_idle_timeout)
 
         self._active_streams: int = 0
@@ -165,6 +178,7 @@ class LLM(llm.LLM):
                     "OpenAI API key is required, either as argument or set"
                     " OPENAI_API_KEY environment variable"
                 )
+            self._api_key = resolved_api_key
             self._ws = _ResponsesWebsocket(
                 api_key=resolved_api_key,
                 timeout=timeout.connect if timeout is not None else None,
@@ -198,10 +212,89 @@ class LLM(llm.LLM):
 
     async def aclose(self) -> None:
         await super().aclose()
+        await self._delete_uploaded_videos()
         if self._ws:
             await self._ws.aclose()
         if self._owns_client and self._client:
             await self._client.close()
+        if self._files_client is not None:
+            await self._files_client.close()
+
+    async def _upload_video(self, video: llm.VideoContent) -> str:
+        """The Files API id of a video, uploading it the first time it is sent."""
+        task = self._video_uploads.get(video.id)
+        if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
+            task = asyncio.create_task(self._create_video_file(video))
+            self._video_uploads[video.id] = task
+        # shared by every stream sending this video; one stream's cancellation mustn't end it
+        return await asyncio.shield(task)
+
+    async def _create_video_file(self, video: llm.VideoContent) -> str:
+        if isinstance(video.video, bytes):
+            data = video.video
+            mime_type = video.mime_type or "video/mp4"
+            name = "video" + (mimetypes.guess_extension(mime_type) or ".mp4")
+        else:
+            path = Path(video.video)
+            try:
+                data = await asyncio.to_thread(path.read_bytes)
+            except OSError as e:
+                raise APIError(f"can't read video file {path}: {e}", retryable=False) from e
+            name = path.name
+            mime_type = video.mime_type or mimetypes.guess_type(name)[0] or "video/mp4"
+        try:
+            uploaded = await self._get_files_client().files.create(
+                file=(name, data, mime_type), purpose="user_data"
+            )
+        except openai.APITimeoutError:
+            raise APITimeoutError() from None
+        except openai.APIStatusError as e:
+            raise APIStatusError(  # noqa: B904
+                f"uploading video failed: {e.message}",
+                status_code=e.status_code,
+                request_id=e.request_id,
+                body=e.body,
+            )
+        except openai.APIConnectionError as e:
+            raise APIConnectionError() from e
+        logger.debug(
+            "uploaded video to the Files API",
+            extra={"file_id": uploaded.id, "bytes": len(data), "mime_type": mime_type},
+        )
+        return uploaded.id
+
+    def _get_files_client(self) -> openai.AsyncClient:
+        if self._client is not None:
+            return self._client
+        if self._files_client is None:
+            base_url = None
+            if self._ws is not None and URL(self._ws._base_url).host != _OPENAI_HOST:
+                # the REST base that serves the WebSocket, e.g. wss://host/v1/responses
+                ws_url = URL(self._ws._base_url)
+                http_url = ws_url.with_scheme("https" if ws_url.scheme == "wss" else "http")
+                base_url = str(http_url.with_path(http_url.path.removesuffix("/responses")))
+            self._files_client = openai.AsyncClient(
+                api_key=self._api_key, base_url=base_url, max_retries=0
+            )
+        return self._files_client
+
+    async def _delete_uploaded_videos(self) -> None:
+        uploads, self._video_uploads = self._video_uploads, {}
+        file_ids = []
+        for task in uploads.values():
+            if not task.done():
+                task.cancel()
+            elif not task.cancelled() and task.exception() is None:
+                file_ids.append(task.result())
+        if not file_ids:
+            return
+        client = self._get_files_client()
+        results = await asyncio.gather(
+            *(client.files.delete(file_id) for file_id in file_ids), return_exceptions=True
+        )
+        for file_id, result in zip(file_ids, results, strict=True):
+            if isinstance(result, BaseException):
+                logger.warning("failed to delete an uploaded video", extra={"file_id": file_id})
 
     @property
     def model(self) -> str:
