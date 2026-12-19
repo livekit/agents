@@ -123,6 +123,8 @@ def _known_opus_collision(text: str) -> bool:
     return first - second == {"usedtx: 1"} and second - first in (set(), {"stereo: 1"})
 
 
+# TODO: Remove each rule once supported versions of rust-sdks or LiveKit Server
+# include the upstream fix for that diagnostic.
 def _libwebrtc_level(record: logging.LogRecord) -> int:
     # The RTC FFI passes target, line, module and message as separate logging arguments.
     if record.name != "livekit" or record.msg != "%s:%s:%s - %s":
