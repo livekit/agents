@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date, time
 from typing import TYPE_CHECKING
@@ -51,6 +52,22 @@ Handle two-digit years appropriately: '90' likely means 1990, '05' likely means 
 """
 
 
+# a year-first date ("1990-04-03") is unambiguous, so it is removed before scanning
+_YEAR_FIRST_RE = re.compile(r"(?<!\d)\d{4}([/.-])\d{1,2}\1\d{1,2}(?!\d)")
+_NUMBER_RE = re.compile(r"(?<!\d)\d{1,8}(?!\d)")
+
+
+def _numbers_in(text: str) -> set[int]:
+    return {int(n) for n in _NUMBER_RE.findall(_YEAR_FIRST_RE.sub(" ", text))}
+
+
+def _reads_both_ways(user_texts: list[str], month: int, day: int) -> bool:
+    """Whether `month` and `day` both appear as plain numbers in one user message."""
+    if month == day or day > 12:  # only one reading
+        return False
+    return any({month, day} <= _numbers_in(text) for text in user_texts)
+
+
 @dataclass
 class GetDOBResult:
     date_of_birth: date
@@ -92,6 +109,8 @@ class GetDOBTask(AgentTask[GetDOBResult]):
         self._current_dob: date | None = None
         self._current_time: time | None = None
         self._spell_read_back = False
+        # also keeps update_time asking for confirmation
+        self._date_order_unconfirmed = False
 
         super().__init__(
             instructions=Instructions(
@@ -173,6 +192,7 @@ class GetDOBTask(AgentTask[GetDOBResult]):
             )
 
         self._current_dob = dob
+        self._date_order_unconfirmed = _reads_both_ways(self._user_texts(), month, day)
 
         if not self._confirmation_required(ctx):
             if not self.done():
@@ -249,8 +269,10 @@ class GetDOBTask(AgentTask[GetDOBResult]):
                 response = f"The date and time of birth has been updated to {formatted_date} at {formatted_time}"
 
             if self._confirmation_required(ctx):
+                # the date's day/month order is still unconfirmed, so it is read back too
+                read_back = "date and time" if self._date_order_unconfirmed else "time"
                 response += (
-                    "\nRepeat the time back to the user in a natural spoken format.\n"
+                    f"\nRepeat the {read_back} back to the user in a natural spoken format.\n"
                     "Prompt the user for confirmation, do not call `confirm_dob` directly"
                 )
             else:
@@ -306,4 +328,13 @@ class GetDOBTask(AgentTask[GetDOBResult]):
     def _confirmation_required(self, ctx: RunContext) -> bool:
         if is_given(self._require_confirmation):
             return self._require_confirmation
-        return ctx.speech_handle.input_details.modality == "audio"
+        # the model picks one reading of a date like "03/04/1990" without saying so;
+        # confirm it even in text mode instead of storing a day/month swap silently
+        return ctx.speech_handle.input_details.modality == "audio" or self._date_order_unconfirmed
+
+    def _user_texts(self) -> list[str]:
+        return [
+            item.text_content or ""
+            for item in self.chat_ctx.items
+            if item.type == "message" and item.role == "user"
+        ]
