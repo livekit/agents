@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
@@ -142,6 +143,8 @@ class FakeSocket:
         self.url = None
         self.transports = None
         self.pcm_chunks = 0
+        # the Engine.IO client: no read loop, as if the transport stayed open
+        self.eio = SimpleNamespace(read_loop_task=None, ws=None)
         FakeSocket.instances.append(self)
 
     def on(self, event, handler):
@@ -195,6 +198,10 @@ class FakeSocket:
                         {"start": 0.5, "end": 0.9, "text": "How are you?", "completed": True},
                     ]
                 )
+
+    async def call(self, event, data=None, timeout=60):
+        # leave.room asks for the server's acknowledgement
+        self.emitted.append((event, data))
 
     async def disconnect(self):
         self.connected = False

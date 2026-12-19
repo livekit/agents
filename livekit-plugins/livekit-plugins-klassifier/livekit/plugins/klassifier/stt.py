@@ -34,7 +34,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 import aiohttp
-import socketio
+import socketio  # type: ignore[import-untyped]
 
 from livekit import rtc
 from livekit.agents import (
@@ -46,6 +46,7 @@ from livekit.agents import (
     stt,
     utils,
 )
+from livekit.agents.language import LanguageCode
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, is_given
 
@@ -296,7 +297,7 @@ def _transcript_to_event(data: dict[str, Any], language: str) -> stt.SpeechEvent
         request_id=str(data.get("s3_key") or utils.shortuuid()),
         alternatives=[
             stt.SpeechData(
-                language=str(data.get("language") or language),
+                language=LanguageCode(str(data.get("language") or language)),
                 text=text,
                 start_time=_float(segments[0].get("start")) if segments else 0.0,
                 end_time=_float(segments[-1].get("end")) if segments else 0.0,
@@ -378,6 +379,31 @@ def _room_error(data: Any) -> Exception:
     return APIConnectionError(message)
 
 
+def _connect_error(error: Exception) -> Exception:
+    """A refused handshake keeps its HTTP status (401: bad key, final); others are retried."""
+    seen: set[int] = set()
+    cause: BaseException | None = error
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, aiohttp.WSServerHandshakeError):
+            return _status_error(
+                f"Klassifier live transcription refused the connection ({cause.status})",
+                cause.status,
+                cause.message,
+            )
+        cause = cause.__cause__ or cause.__context__
+    return APIConnectionError(f"Klassifier live transcription connect failed: {error}")
+
+
+def _closed_cleanly(sio: socketio.AsyncClient, reason: Any) -> bool:
+    """The server ended the session (Socket.IO disconnect or a normal WebSocket close)."""
+    server_disconnect = getattr(getattr(sio, "reason", None), "SERVER_DISCONNECT", None)
+    if server_disconnect is not None and reason == server_disconnect:
+        return True
+    ws = getattr(getattr(sio, "eio", None), "ws", None)
+    return getattr(ws, "close_code", None) == aiohttp.WSCloseCode.OK
+
+
 class SpeechStream(stt.RecognizeStream):
     def __init__(
         self,
@@ -414,8 +440,7 @@ class SpeechStream(stt.RecognizeStream):
     async def _run(self) -> None:
         while True:
             self._reconnect_event.clear()
-            await self._run_connection()
-            if not self._reconnect_event.is_set():
+            if not await self._run_connection():
                 return
 
     def _offset(self) -> float:
@@ -424,7 +449,7 @@ class SpeechStream(stt.RecognizeStream):
     def _speech_data(self, seg: _Segment, language: str) -> stt.SpeechData:
         offset = self._offset()
         return stt.SpeechData(
-            language=language,
+            language=LanguageCode(language),
             text=seg.text,
             start_time=seg.start + offset,
             end_time=seg.end + offset,
@@ -442,14 +467,13 @@ class SpeechStream(stt.RecognizeStream):
         segments: list[Any],
         language: str,
         request_id: str,
-    ) -> None:
+    ) -> bool:
+        """Emit the new final and interim text; True when a segment was completed."""
         finals, interim = tracker.update(segments)
         if not finals and not interim:
-            return
+            return False
 
-        mark_progress = getattr(self, "_mark_provider_progress", None)
-        if mark_progress is not None:
-            mark_progress()
+        self._mark_provider_progress()
 
         if not self._speaking:
             self._speaking = True
@@ -476,6 +500,7 @@ class SpeechStream(stt.RecognizeStream):
         elif finals:
             self._speaking = False
             self._emit(stt.SpeechEventType.END_OF_SPEECH, request_id, [])
+        return bool(finals)
 
     def _finish_pending(self, tracker: _SegmentTracker, language: str, request_id: str) -> None:
         """The room is left with words still in progress: report them as final."""
@@ -505,31 +530,40 @@ class SpeechStream(stt.RecognizeStream):
         )
         self._usage = 0.0
 
-    async def _run_connection(self) -> None:
+    async def _run_connection(self) -> bool:
+        """One Socket.IO session; True when update_options asks for a new one."""
         opts = replace(self._opts)
         loop = asyncio.get_running_loop()
         sio = socketio.AsyncClient(reconnection=False, logger=False, engineio_logger=False)
         ready = asyncio.Event()
-        failure: asyncio.Future[None] = loop.create_future()
+        # resolves when the session ends: None for a clean server close, else the error
+        ended: asyncio.Future[None] = loop.create_future()
+        input_ended = asyncio.Event()
+        # a segment was completed after the input ended and no words are pending
+        drained = asyncio.Event()
         tracker = _SegmentTracker()
         state: dict[str, Any] = {"closing": False, "room_id": ""}
 
-        def fail(exc: Exception) -> None:
-            if not failure.done():
-                failure.set_exception(exc)
+        def end(exc: Exception | None) -> None:
+            if ended.done():
+                return
+            if exc is None:
+                ended.set_result(None)
+            else:
+                ended.set_exception(exc)
 
         async def on_status(data: Any) -> None:
             status = data.get("status") if isinstance(data, dict) else None
             if status == "ready":
                 ready.set()
             elif status == "error":
-                fail(_room_error(data))
+                end(_room_error(data))
             elif status in ("disconnected", "disconnected_owner") and not state["closing"]:
                 if ready.is_set():
-                    fail(APIConnectionError("Klassifier live transcription room was closed"))
+                    end(APIConnectionError("Klassifier live transcription room was closed"))
 
         async def on_room_error(data: Any) -> None:
-            fail(_room_error(data))
+            end(_room_error(data))
 
         async def on_transcript(data: Any) -> None:
             if not isinstance(data, dict):
@@ -543,13 +577,19 @@ class SpeechStream(stt.RecognizeStream):
             if not isinstance(payload, dict):
                 return
             language = str(payload.get("language") or opts.language)
-            self._handle_segments(
+            completed = self._handle_segments(
                 tracker, payload.get("segments") or [], language, state["room_id"]
             )
+            if completed and input_ended.is_set() and not tracker.interim:
+                drained.set()
 
-        async def on_disconnect(*_: Any) -> None:
-            if not state["closing"]:
-                fail(APIConnectionError("Klassifier live transcription connection closed"))
+        async def on_disconnect(*args: Any) -> None:
+            if state["closing"]:
+                return
+            if _closed_cleanly(sio, args[0] if args else None):
+                end(None)
+            else:
+                end(APIConnectionError("Klassifier live transcription connection lost"))
 
         sio.on("room.status", on_status)
         sio.on("room.error", on_room_error)
@@ -559,12 +599,7 @@ class SpeechStream(stt.RecognizeStream):
         url = f"{self._stream_url}?{urlencode({'apiKey': self._api_key})}"
         try:
             await asyncio.wait_for(
-                sio.connect(
-                    url,
-                    transports=["websocket"],
-                    wait_timeout=max(1, int(self._conn_options.timeout)),
-                ),
-                timeout=self._conn_options.timeout + 1.0,
+                self._connect(sio, url), timeout=self._conn_options.timeout + 1.0
             )
         except asyncio.TimeoutError as e:
             state["closing"] = True
@@ -573,10 +608,8 @@ class SpeechStream(stt.RecognizeStream):
         except socketio.exceptions.ConnectionError as e:
             state["closing"] = True
             await self._leave(sio, "")
-            raise APIConnectionError(f"Klassifier live transcription connect failed: {e}") from e
+            raise _connect_error(e) from e
 
-        sender: asyncio.Task[None] | None = None
-        reconnect_wait: asyncio.Task[bool] | None = None
         try:
             state["room_id"] = room_id = f"solo_{sio.get_sid()}"
             await sio.emit(
@@ -593,50 +626,94 @@ class SpeechStream(stt.RecognizeStream):
             )
 
             ready_wait = asyncio.ensure_future(ready.wait())
+            setup: set[asyncio.Future[Any]] = {ready_wait, ended}
             try:
                 await asyncio.wait(
-                    {ready_wait, failure},
+                    setup,
                     timeout=self._conn_options.timeout,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
             finally:
                 ready_wait.cancel()
-            if failure.done():
-                failure.result()
+            if ended.done():
+                ended.result()
+                raise APIConnectionError("Klassifier live transcription room closed before ready")
             if not ready.is_set():
                 raise APITimeoutError("Klassifier live transcription room did not become ready")
 
-            sender = asyncio.create_task(self._send_audio(sio, room_id))
-            reconnect_wait = asyncio.create_task(self._reconnect_event.wait())
-            await asyncio.wait(
-                {sender, failure, reconnect_wait}, return_when=asyncio.FIRST_COMPLETED
-            )
-            if failure.done():
-                failure.result()
-            if self._reconnect_event.is_set():
-                self._finish_pending(tracker, opts.language, room_id)
-                return
-            sender.result()
+            async def receive() -> None:
+                # The service has no end-of-input acknowledgement: after the input ends, wait
+                # (at most final_timeout) for the words in progress to be completed.
+                async def drain() -> None:
+                    await input_ended.wait()
+                    try:
+                        await asyncio.wait_for(drained.wait(), opts.final_timeout)
+                    except asyncio.TimeoutError:
+                        pass
 
-            # input ended: give the server time to finish the last segment
-            deadline = loop.time() + opts.final_timeout
-            while tracker.interim and not failure.done() and loop.time() < deadline:
-                await asyncio.sleep(0.05)
-            if failure.done():
-                failure.result()
+                drain_task = asyncio.create_task(drain())
+                try:
+                    await asyncio.wait({ended, drain_task}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    drain_task.cancel()
+                    await asyncio.gather(drain_task, return_exceptions=True)
+                if ended.done():
+                    ended.result()
+
+            reconnect = await self._run_connection_tasks(
+                asyncio.create_task(self._send_audio(sio, room_id, input_ended)),
+                asyncio.create_task(receive()),
+                reconnect=self._reconnect_event,
+                require_completion=False,
+            )
             self._finish_pending(tracker, opts.language, room_id)
+            return reconnect
         finally:
             state["closing"] = True
-            for task in (sender, reconnect_wait):
-                if task is not None:
-                    task.cancel()
-            if not failure.done():
-                failure.cancel()
-            elif not failure.cancelled():
-                failure.exception()  # retrieved: a late failure is not an unhandled error
+            if not ended.done():
+                ended.cancel()
+            elif not ended.cancelled():
+                ended.exception()  # retrieved: a late failure is not an unhandled error
             await self._leave(sio, state["room_id"])
 
-    async def _send_audio(self, sio: socketio.AsyncClient, room_id: str) -> None:
+    async def _connect(self, sio: socketio.AsyncClient, url: str) -> None:
+        """Connect; fail as soon as the transport drops during the namespace handshake.
+
+        python-socketio otherwise waits the whole wait_timeout for a connect reply that
+        can no longer arrive.
+        """
+        connect = asyncio.ensure_future(
+            sio.connect(
+                url,
+                transports=["websocket"],
+                wait_timeout=max(1, int(self._conn_options.timeout)),
+            )
+        )
+        try:
+            while not connect.done():
+                # the Engine.IO read loop runs while the transport is open
+                read_loop = getattr(sio.eio, "read_loop_task", None)
+                waits: set[asyncio.Future[Any]] = {connect}
+                if read_loop is not None:
+                    waits.add(read_loop)
+                done, _ = await asyncio.wait(
+                    waits,
+                    timeout=None if read_loop is not None else 0.05,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if read_loop is not None and read_loop in done and not connect.done():
+                    raise socketio.exceptions.ConnectionError(
+                        "the connection closed during the Socket.IO handshake"
+                    )
+            connect.result()
+        finally:
+            if not connect.done():
+                connect.cancel()
+                await asyncio.gather(connect, return_exceptions=True)
+
+    async def _send_audio(
+        self, sio: socketio.AsyncClient, room_id: str, input_ended: asyncio.Event
+    ) -> None:
         bstream = utils.audio.AudioByteStream(
             sample_rate=STT_SAMPLE_RATE, num_channels=1, samples_per_channel=_CHUNK_SAMPLES
         )
@@ -652,6 +729,7 @@ class SpeechStream(stt.RecognizeStream):
         for frame in bstream.flush():
             await self._send_frame(sio, frame)
         self._report_usage(room_id)
+        input_ended.set()
 
     async def _send_frame(self, sio: socketio.AsyncClient, frame: rtc.AudioFrame) -> None:
         # the server cannot parse binary socket.io frames: base64 text only
@@ -663,9 +741,11 @@ class SpeechStream(stt.RecognizeStream):
         self._usage += frame.duration
 
     async def _leave(self, sio: socketio.AsyncClient, room_id: str) -> None:
+        # The acknowledgement of leave.room also confirms that the audio before it arrived.
+        timeout = min(2.0, self._conn_options.final_response_timeout)
         try:
             if room_id and sio.connected:
-                await asyncio.wait_for(sio.emit("leave.room", {"roomId": room_id}), 2.0)
+                await sio.call("leave.room", {"roomId": room_id}, timeout=timeout)
         except Exception as e:  # leaving is best effort
             logger.debug("Klassifier leave.room failed", exc_info=e)
         try:
