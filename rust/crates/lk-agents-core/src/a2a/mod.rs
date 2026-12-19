@@ -163,7 +163,7 @@ pub fn chat_message(role: ChatRole, content: Vec<String>, created_at: f64, id: S
 }
 
 /// Whether a part is a delegation's `chat_ctx` data part: `livekit/kind = chat_ctx` on the part.
-fn is_chat_ctx_part(part: &a2a::Part) -> bool {
+pub(crate) fn is_chat_ctx_part(part: &a2a::Part) -> bool {
     matches!(part.content, a2a::PartContent::Data(_))
         && part.metadata.as_ref().and_then(|m| m.get(KIND_KEY)).and_then(Value::as_str)
             == Some("chat_ctx")

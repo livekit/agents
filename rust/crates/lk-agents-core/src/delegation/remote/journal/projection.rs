@@ -223,8 +223,22 @@ fn task(
     } else {
         false
     };
-    for item in observed.history.iter().flatten().chain(observed.status.message.iter()) {
+    for item in observed.history.iter().flatten() {
         let mut item = item.clone();
+        // Public task history omits the caller's private conversation. Compare the
+        // remaining parts exactly and keep the original send in the journal.
+        if item.role == a2a::Role::User
+            && let Some(sent) = state.messages.get(&item.message_id)
+            && sent.parts.len() > item.parts.len()
+            && sent.parts.iter().filter(|part| !crate::a2a::is_chat_ctx_part(part)).eq(&item.parts)
+        {
+            item.parts.clone_from(&sent.parts);
+        }
+        enrich(&mut item.context_id, Some(observed.context_id.clone()), &item.message_id)?;
+        enrich(&mut item.task_id, Some(observed.id.clone()), &item.message_id)?;
+        message(&mut state.messages, item)?;
+    }
+    if let Some(mut item) = observed.status.message.clone() {
         enrich(&mut item.context_id, Some(observed.context_id.clone()), &item.message_id)?;
         enrich(&mut item.task_id, Some(observed.id.clone()), &item.message_id)?;
         message(&mut state.messages, item)?;
