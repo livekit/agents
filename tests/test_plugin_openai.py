@@ -552,3 +552,120 @@ async def test_realtime_unheard_results_note_keeps_items_only_the_model_has() ->
     (synced,) = session.update_chat_ctx.call_args.args
     assert [i.id for i in synced.items][0] == caller_turn.id
     assert synced.items[-1].text_content == "note"
+
+
+async def _merged_extra(llm: Any, **chat_kwargs: Any) -> dict[str, Any]:
+    stream = llm.chat(chat_ctx=_chat_ctx(), **chat_kwargs)
+    try:
+        return dict(stream._extra_kwargs)
+    finally:
+        await stream.aclose()
+        await llm.aclose()
+
+
+@pytest.mark.parametrize(
+    ("ctor", "per_call"),
+    [
+        ({"temperature": 0.9}, {"temperature": 0.0}),
+        ({"max_completion_tokens": 500}, {"max_completion_tokens": 20}),
+        ({"metadata": {"a": "model"}}, {"metadata": {"a": "call"}}),
+        ({"extra_headers": {"X-Org": "model"}}, {"extra_headers": {"X-Org": "call"}}),
+        ({"reasoning_effort": "low"}, {"reasoning_effort": "high"}),
+        ({"top_p": 0.9}, {"top_p": 0.1}),
+    ],
+    ids=["temperature", "max_completion_tokens", "metadata", "extra_headers", "effort", "top_p"],
+)
+async def test_chat_per_call_extra_kwargs_override_constructor_options(
+    ctor: dict[str, Any], per_call: dict[str, Any]
+) -> None:
+    llm = LLM(model="gpt-4.1", api_key="k", **ctor)
+
+    extra = await _merged_extra(llm, extra_kwargs=per_call)
+
+    for key, value in per_call.items():
+        assert extra[key] == value
+
+
+async def test_chat_constructor_options_apply_without_extra_kwargs() -> None:
+    llm = LLM(model="gpt-4.1", api_key="k", temperature=0.9, max_completion_tokens=500)
+
+    extra = await _merged_extra(llm)
+
+    assert extra["temperature"] == 0.9
+    assert extra["max_completion_tokens"] == 500
+
+
+async def test_chat_explicit_tool_choice_beats_extra_kwargs() -> None:
+    llm = LLM(model="gpt-4.1", api_key="k")
+
+    extra = await _merged_extra(
+        llm, tool_choice="required", extra_kwargs={"tool_choice": "none", "temperature": 0.0}
+    )
+
+    assert extra["tool_choice"] == "required"
+    assert extra["temperature"] == 0.0
+
+
+async def test_chat_reasoning_effort_none_is_forced_with_function_tools() -> None:
+    from livekit.agents import function_tool
+
+    @function_tool
+    async def lookup() -> str:
+        """Look something up."""
+        return "ok"
+
+    llm = LLM(model="gpt-5.6", api_key="k", reasoning_effort="low")
+
+    extra = await _merged_extra(llm, tools=[lookup], extra_kwargs={"reasoning_effort": "high"})
+
+    assert extra["reasoning_effort"] == "none"
+
+
+@pytest.mark.parametrize(
+    ("ctor", "per_call"),
+    [
+        ({"temperature": 0.9}, {"temperature": 0.0}),
+        ({"max_output_tokens": 500}, {"max_output_tokens": 20}),
+        ({"metadata": {"a": "model"}}, {"metadata": {"a": "call"}}),
+        ({"store": True}, {"store": False}),
+        ({"service_tier": "default"}, {"service_tier": "flex"}),
+        ({"verbosity": "high"}, {"text": {"verbosity": "low"}}),
+    ],
+    ids=["temperature", "max_output_tokens", "metadata", "store", "service_tier", "verbosity"],
+)
+async def test_responses_per_call_extra_kwargs_override_constructor_options(
+    ctor: dict[str, Any], per_call: dict[str, Any]
+) -> None:
+    llm = responses.LLM(model="gpt-4.1", api_key="k", use_websocket=False, **ctor)
+
+    extra = await _merged_extra(llm, extra_kwargs=per_call)
+
+    for key, value in per_call.items():
+        assert extra[key] == value
+
+
+async def test_responses_constructor_verbosity_fills_in_per_call_text() -> None:
+    llm = responses.LLM(model="gpt-4.1", api_key="k", use_websocket=False, verbosity="high")
+
+    extra = await _merged_extra(llm, extra_kwargs={"text": {"format": {"type": "text"}}})
+
+    assert extra["text"] == {"verbosity": "high", "format": {"type": "text"}}
+
+
+async def test_responses_constructor_options_apply_without_extra_kwargs() -> None:
+    llm = responses.LLM(
+        model="gpt-4.1", api_key="k", use_websocket=False, temperature=0.9, verbosity="high"
+    )
+
+    extra = await _merged_extra(llm)
+
+    assert extra["temperature"] == 0.9
+    assert extra["text"] == {"verbosity": "high"}
+
+
+async def test_responses_explicit_tool_choice_beats_extra_kwargs() -> None:
+    llm = responses.LLM(model="gpt-4.1", api_key="k", use_websocket=False)
+
+    extra = await _merged_extra(llm, tool_choice="required", extra_kwargs={"tool_choice": "none"})
+
+    assert extra["tool_choice"] == "required"
