@@ -1,0 +1,23 @@
+rust/crates/lk-agents-storage/Cargo.toml
+  s_0a214bd143ef6b::t_ecc1cdfdc3c63f 52
+rust/crates/lk-agents-storage/src/backends/agentdb/connection.rs
+  s_0a214bd143ef6b::t_5a62d1fa9b44fd 18,53-54,992
+rust/crates/lk-agents-storage/src/backends/agentdb/connection_tests.rs
+  s_0a214bd143ef6b::t_5c9a26fc82e93e 84,91,95,587,599-600,607,613,630,634,649
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "83d5f930a8d7233a851b017faabbfbc802aa27a5",
+  "prompts": {},
+  "sessions": {
+    "s_0a214bd143ef6b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29002-e3b0-7241-837a-1803042914e1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
