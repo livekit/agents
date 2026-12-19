@@ -141,6 +141,24 @@ async def test_cancel_does_not_emit_error_or_retry(provider, monkeypatch, draini
 
 
 @pytest.mark.parametrize(
+    "provider",
+    [p for p in PROVIDERS if p.name in {"elevenlabs", "gladia", "inworld", "xai"}],
+    ids=lambda provider: provider.name,
+)
+async def test_close_without_end_input_reports_sent_audio(provider, monkeypatch):
+    async with open_stream(provider, monkeypatch) as (stream, _, server, events, _):
+        segment = make_audio_segments(provider)[0]
+        push_audio(stream, provider, segment)
+        await asyncio.wait_for(server.wait_for_audio(len(segment.audio)), 1)
+    reported = sum(
+        event.recognition_usage.audio_duration
+        for event in events
+        if event.type == stt.SpeechEventType.RECOGNITION_USAGE
+    )
+    assert reported == pytest.approx(len(server.received_audio) / 2 / provider.sample_rate)
+
+
+@pytest.mark.parametrize(
     "provider", [p for p in PROVIDERS if p.drain_quiet_timeout is not None], ids=lambda p: p.name
 )
 async def test_finalized_input_finishes_after_a_short_quiet_window(provider, monkeypatch):
