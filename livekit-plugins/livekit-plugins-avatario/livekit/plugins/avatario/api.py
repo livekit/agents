@@ -131,8 +131,16 @@ class AvatarioAPI:
                             status_code=response.status,
                             body=text,
                         )
-                    data = await response.json()
+                    try:
+                        data = await response.json()
+                    except (ValueError, aiohttp.ContentTypeError) as e:
+                        # Avatario accepted the POST, so asking again can start a second session.
+                        raise APIConnectionError(
+                            "Avatario returned an invalid response", retryable=False
+                        ) from e
                     return cast(dict[str, Any], data)
+            except APIConnectionError:
+                raise
             except APIStatusError as e:
                 last_exc = e
                 if not e.retryable:

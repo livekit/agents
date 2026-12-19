@@ -122,7 +122,15 @@ class LiveAvatarAPI:
                             status_code=response.status,
                             body=text,
                         )
-                    return await response.json()  # type: ignore
+                    try:
+                        return await response.json()  # type: ignore
+                    except (ValueError, aiohttp.ContentTypeError) as e:
+                        # LiveAvatar accepted the POST, so asking again can open a second session.
+                        raise APIConnectionError(
+                            "LiveAvatar returned an invalid response", retryable=False
+                        ) from e
+            except APIConnectionError:
+                raise
             except APIStatusError as e:
                 if not e.retryable or i >= self._conn_options.max_retry - 1:
                     raise
