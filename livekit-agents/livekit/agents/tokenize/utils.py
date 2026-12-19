@@ -28,8 +28,8 @@ def replace_words(
     replacements: dict[str, str],
 ) -> str | AsyncIterable[str]:
     """
-    Replace words in the given (async) text. The replacements are case-insensitive and the
-    replacement will keep the case of the original word.
+    Replace words in the given (async) text. Keys match regardless of case, and each
+    replacement is inserted exactly as written.
     Args:
         text: text to replace words in
         words: dictionary of words to replace
