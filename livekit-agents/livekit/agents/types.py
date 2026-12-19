@@ -169,11 +169,11 @@ class APIConnectOptions:
         if self.max_retry < 0:
             raise ValueError("max_retry must be greater than or equal to 0")
 
-        if self.retry_interval < 0:
-            raise ValueError("retry_interval must be greater than or equal to 0")
+        if math.isnan(self.retry_interval) or self.retry_interval < 0:
+            raise ValueError("retry_interval must be greater than or equal to 0 and not NaN")
 
-        if self.timeout < 0:
-            raise ValueError("timeout must be greater than or equal to 0")
+        if math.isnan(self.timeout) or self.timeout < 0:
+            raise ValueError("timeout must be greater than or equal to 0 and not NaN")
 
         if not math.isfinite(self.final_response_timeout) or self.final_response_timeout <= 0:
             raise ValueError("final_response_timeout must be a finite number greater than 0")
