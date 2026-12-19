@@ -41,6 +41,11 @@ _DEFAULT_SAMPLE_RATE: dict[OutputFormat, int] = {
     "mp3": 32000,
 }
 
+# How the texts of the `error` events that refuse a request start, as captured from the service:
+# "Invalid sample rate ...", "Reference not found", "reference_id must be ...". Fish refuses the
+# same request again, so these are not retried.
+_REFUSED_REQUEST_PREFIXES = ("Invalid ", "Reference ", "reference_id ")
+
 
 @dataclass
 class _TTSOptions:
@@ -604,6 +609,23 @@ class SynthesizeStream(tts.SynthesizeStream):
                             body=str(data),
                         )
                     break
+                elif event == "error":
+                    # Fish ends a session it cannot start or continue with an `error` event, for
+                    # example for a voice that does not exist. No `finish` follows it.
+                    detail = data.get("error")
+                    if not isinstance(detail, str):
+                        detail = ""
+                    raise APIStatusError(
+                        f"Fish Audio TTS reported an error: {detail}"
+                        if detail
+                        else "Fish Audio TTS reported an error",
+                        status_code=-1,
+                        request_id=None,
+                        body=str(data),
+                        # A refused request is not retried. Anything else is, like a dropped
+                        # connection: a concurrency refusal or a failure on Fish's side can pass.
+                        retryable=not detail.startswith(_REFUSED_REQUEST_PREFIXES),
+                    )
                 else:
                     logger.debug("unknown Fish Audio event", extra={"lk.pii.data": data})
 
