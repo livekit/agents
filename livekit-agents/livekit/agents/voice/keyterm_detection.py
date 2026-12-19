@@ -234,6 +234,7 @@ class KeytermDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
         # bound per agent activity (see start/aclose)
         self._stt: STT | None = None
         self._llm: LLM | None = options["llm"] if isinstance(options["llm"], LLM) else None
+        self._owns_llm = False
         self._session: AgentSession | None = None
         self._turn_count = 0
         self._detect_task: asyncio.Task[None] | None = None
@@ -272,15 +273,20 @@ class KeytermDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
             )
             return
 
-        detect_llm = _resolve_detection_llm(self._detection["llm"])
-        if detect_llm is None:
-            logger.warning(
-                "keyterm detection is enabled but no detection LLM is available; skipping"
-            )
-            return
+        if self._llm is None:
+            detect_llm = _resolve_detection_llm(self._detection["llm"])
+            if detect_llm is None:
+                logger.warning(
+                    "keyterm detection is enabled but no detection LLM is available; skipping"
+                )
+                return
+            self._llm = detect_llm
+            self._owns_llm = not isinstance(self._detection["llm"], LLM)
 
-        self._llm = detect_llm
-        detect_llm.on("metrics_collected", self._forward_metrics)
+        if self._session is not None:
+            self._session.off("conversation_item_added", self._on_conversation_item_added)
+        self._llm.off("metrics_collected", self._forward_metrics)
+        self._llm.on("metrics_collected", self._forward_metrics)
         self._session = session
         self._turn_count = 0
         session.on("conversation_item_added", self._on_conversation_item_added)
@@ -303,6 +309,11 @@ class KeytermDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
         if self._detect_task is not None:
             await aio.cancel_and_wait(self._detect_task)
             self._detect_task = None
+        if self._owns_llm and self._llm is not None:
+            owned_llm = self._llm
+            self._llm = None
+            self._owns_llm = False
+            await owned_llm.aclose()
 
     def _forward_metrics(self, ev: LLMMetrics) -> None:
         self.emit("metrics_collected", ev)
