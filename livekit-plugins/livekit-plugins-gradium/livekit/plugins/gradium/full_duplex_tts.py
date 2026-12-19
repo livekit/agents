@@ -60,11 +60,15 @@ DEFAULT_JSON_CONFIG = FullDuplexTTSJsonConfig()
 _SPEAKER_TAG = re.compile(
     r"""<speaker\s+id\s*=\s*(?P<quote>["']?)(?P<id>\d+)(?P=quote)\s*/?>|</speaker\s*>"""
 )
+_EXPR_TAG_START = re.compile(r"<expr(?=[\s/>])")
 # Allow controls to span deltas, but treat an opener as literal text if its
 # closing delimiter doesn't arrive within this many characters of content.
 _MAX_CONTROL_CONTENT = 128
 _SCRIPT_TOKEN = re.compile(
     rf"(?P<reaction>\[\[.{{0,{_MAX_CONTROL_CONTENT}}}?(?:\]\]|\]?\Z))"
+    rf'|(?P<expr_span><expr\b(?=[^>]*type="(?:prosody|spell)")[^>]*(?<!/)>'
+    rf".{{0,{_MAX_CONTROL_CONTENT}}}?"
+    r"(?:</expr\s*>|(?:</expr|</exp|</ex|</e|</|<)?\Z))"
     rf"|<(?=[a-zA-Z/])[^>]{{0,{_MAX_CONTROL_CONTENT}}}(?:>|\Z)"
     rf"|\[(?!\[)[^\]]{{0,{_MAX_CONTROL_CONTENT}}}(?:\]|\Z)"
     rf"|(?P<stress>\*\*.{{0,{_MAX_CONTROL_CONTENT}}}?(?:\*\*|\*?\Z))"
@@ -87,8 +91,9 @@ class _ScriptParser:
     push can still be sent in the same message.
     """
 
-    def __init__(self, speaker: int) -> None:
+    def __init__(self, speaker: int, markup: tts.TTS.Markup) -> None:
         self._speaker = speaker
+        self._markup = markup
         self._buf = ""
 
     def push(self, text: str) -> list[Line]:
@@ -109,12 +114,17 @@ class _ScriptParser:
                 space = space or token
             elif token.lastgroup == "reaction":
                 space = None
-            elif token.lastgroup in ("text", "stress"):
+            elif token.lastgroup in ("text", "stress", "expr_span"):
                 word = token[0]
                 if token.lastgroup == "stress":
                     if not word.endswith("**"):
                         continue
                     word = word[2:-2]
+                elif token.lastgroup == "expr_span":
+                    # The span counts as a word once its closing tag arrives.
+                    if not word.endswith(">"):
+                        continue
+                    word = word.partition(">")[2].rpartition("</expr")[0]
                 if any(char.isalnum() for char in word):
                     if has_word and space is not None:
                         boundary = space
@@ -135,12 +145,15 @@ class _ScriptParser:
         while m := _SPEAKER_TAG.search(self._buf):
             speaker_id = m["id"]
             if speaker_id is None:
-                # Wait for the next chunk to see whether a word follows the tag.
-                if m.end() == len(self._buf) and not final:
-                    break
                 before, after = self._buf[: m.start()], self._buf[m.end() :]
-                # The first asterisk may be the start of a streamed stress marker.
-                starts_word = after[:1].isalnum() or after.startswith("*")
+                # Wait if a word or the rest of an expression tag might arrive next.
+                if not final and "<expr".startswith(after):
+                    break
+                starts_word = (
+                    after[:1].isalnum()
+                    or after.startswith("*")
+                    or _EXPR_TAG_START.match(after) is not None
+                )
                 if before and not before[-1].isspace() and starts_word:
                     before += " "
                 self._buf = before + after
@@ -151,6 +164,7 @@ class _ScriptParser:
         return lines
 
     def _add(self, lines: list[Line], text: str) -> None:
+        text = self._markup.convert(self._markup.normalize(text))
         if text := text.strip():
             lines.append((self._speaker, text))
 
@@ -190,6 +204,10 @@ def _build_json_config(
 
 
 class FullDuplexTTS(tts.TTS):
+    class Markup(tts.TTS.Markup):
+        def _provider_key(self) -> str:
+            return "gradium_full_duplex"
+
     def __init__(
         self,
         *,
@@ -414,7 +432,7 @@ class FullDuplexChunkedStream(tts.ChunkedStream):
             mime_type="audio/pcm",
         )
         lines = utils.aio.Chan[Line]()
-        for line in _ScriptParser(self._opts.speaker).flush(self._input_text):
+        for line in _ScriptParser(self._opts.speaker, self._tts.markup).flush(self._input_text):
             lines.send_nowait(line)
         lines.close()
         try:
@@ -437,7 +455,7 @@ class FullDuplexSynthesizeStream(tts.SynthesizeStream):
         self._opts = replace(tts._opts)
 
     async def _parse_lines(self) -> AsyncGenerator[Line, None]:
-        parser = _ScriptParser(self._opts.speaker)
+        parser = _ScriptParser(self._opts.speaker, self._tts.markup)
         has_input = False
         async for data in self._input_ch:
             if isinstance(data, str):

@@ -117,12 +117,19 @@ such as `[[oh wow]]`, emotions such as `[whispering]` or `[dramatic:1.5]`, `[lau
 [Full-Duplex TTS guide](https://docs.gradium.ai/guides/full-duplex-tts) for how to write lines that
 sound natural.
 
-When using `AgentSession`, keep only the emoji filter to preserve Gradium's `**stress**` markers.
-The default Markdown filter strips the asterisks.
+To let the LLM add emotions, sounds, pauses, and stress with LiveKit's `<expr>` markers, include
+`tts.markup.llm_instructions()` in your agent's instructions. `AgentSession(expressive=True)`
+does not inject these instructions for `FullDuplexTTS`. Gradium converts the markers in both
+`synthesize()` and `stream()`. If your prompt also uses Gradium's native `**stress**`
+markers, keep only the emoji filter so the Markdown filter doesn't strip them.
 
 ```python
-from livekit.agents import AgentSession
+from livekit.agents import Agent, AgentSession
 
+agent = Agent(
+    instructions='Write a dialogue. Start each speaker turn with <speaker id="0"> or '
+    '<speaker id="1">.\n\n' + (tts.markup.llm_instructions() or ""),
+)
 session = AgentSession(tts=tts, tts_text_transforms=["filter_emoji"])
 ```
 

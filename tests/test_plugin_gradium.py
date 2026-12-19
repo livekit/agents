@@ -709,8 +709,72 @@ async def test_full_duplex_stream_keeps_listener_reaction_with_its_word(separato
         assert any(pair in text for text in texts)
 
 
+async def test_full_duplex_lowers_expressive_markup_for_each_speaker():
+    from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT
+
+    script = (
+        '<speaker id="0"><expr type="expression" label="playful"/> That was '
+        '<expr type="prosody" label="emphasis">too loud</expr>[[wow]] today.'
+        '<speaker id="1"><expr type="sound" label="laughter"/> '
+        '<expr type="break" label="500ms"/> Sorry.'
+    )
+    expected = [
+        (0, "[playful] That was **too loud**[[wow]] today."),
+        (1, '[laughter] <break time="0.5s"/> Sorry.'),
+    ]
+    echoed_word = {"type": "text", "text": "**loud**", "start_s": 0.1, "stop_s": 0.4}
+    tts, _, ws = _make_full_duplex_tts([READY, echoed_word, AUDIO, EOS])
+    timed = []
+    async for ev in tts.synthesize(script, conn_options=CONN_OPTS):
+        timed.extend(ev.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, []))
+    assert _sent_lines(ws) == expected
+    assert [(str(word), word.start_time, word.end_time) for word in timed] == [("loud ", 0.1, 0.4)]
+
+    for chunks in [(script,), tuple(script)]:
+        tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+        await _drain_stream(tts, CONN_OPTS, *chunks)
+        lines = _sent_lines(ws)
+        for speaker, text in expected:
+            assert " ".join(line for index, line in lines if index == speaker) == text
+        assert any("**too loud**[[wow]]" in line for _, line in lines)
+
+
+async def test_full_duplex_stream_preserves_emphasis_at_content_limit():
+    words = "a " * 63 + "bc"  # 128 characters
+    script = f'Hi <expr type="prosody" label="emphasis">{words}</expr> done'
+    tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+
+    await _drain_stream(tts, CONN_OPTS, *script)
+
+    assert _sent_lines(ws) == [(0, "Hi"), (0, f"**{words}**"), (0, "done")]
+
+
+def test_full_duplex_ignores_invalid_expr_labels_and_limits_pauses():
+    tts, _, _ = _make_full_duplex_tts([])
+    text = (
+        '<expr type="expression" label="sad:high"/>Hello '
+        '<expr type="sound" label="laughter:2"/>there '
+        '<expr type="break" label="10ms"/> '
+        '<expr type="break" label="3s"/> '
+        '<expr type="break" label="invalid"/>'
+    )
+    assert tts.markup.convert(text).strip() == 'Hello there <break time="0.1s"/> <break time="2s"/>'
+
+
+def test_full_duplex_expr_instructions_respect_sound_steering():
+    tts, _, _ = _make_full_duplex_tts([])
+    instructions = tts.markup.llm_instructions(
+        speech_steering={"nonverbal_sounds": {"laughing": False}}
+    )
+    assert instructions is not None
+    assert "laughter" not in instructions
+    assert '<expr type="sound" label="breath"/>' in instructions
+    assert '<expr type="prosody" label="emphasis">' in instructions
+
+
 def test_full_duplex_parser_closing_tag_separates_words():
-    parser = full_duplex_tts._ScriptParser(0)
+    tts, _, _ = _make_full_duplex_tts([])
+    parser = full_duplex_tts._ScriptParser(0, tts.markup)
     assert parser.flush("Hi</speaker>there") == [(0, "Hi there")]
     assert parser.flush("Hey</speaker> again.") == [(0, "Hey again.")]
 
@@ -721,6 +785,21 @@ def test_full_duplex_parser_closing_tag_separates_words():
         ("Hello</speaker>! Next.", "Hello! Next.", ["Hello!", "Next."]),
         ("Hi</speaker>there", "Hi there", ["Hi", "there"]),
         ("Hi</speaker>**there**", "Hi **there**", ["Hi", "**there**"]),
+        (
+            'Hi</speaker><expr type="prosody" label="emphasis">there</expr>',
+            "Hi **there**",
+            ["Hi", "**there**"],
+        ),
+        (
+            'Hi</speaker><expr type="expression" label="happy"/>there',
+            "Hi [happy]there",
+            ["Hi", "[happy]there"],
+        ),
+        (
+            'A<expr type="prosody" label="emphasis"> big </expr>B',
+            "A **big** B",
+            ["A **big** B"],
+        ),
         ("Hello</speaker>", "Hello", ["Hello"]),
     ],
 )
@@ -738,7 +817,8 @@ async def test_full_duplex_closing_tag_boundaries(script, one_shot_text, streame
 
 @pytest.mark.parametrize("literal", ["< 5", "<3"])
 def test_full_duplex_parser_streams_literal_angle_brackets(literal):
-    parser = full_duplex_tts._ScriptParser(0)
+    tts, _, _ = _make_full_duplex_tts([])
+    parser = full_duplex_tts._ScriptParser(0, tts.markup)
     assert parser.push("If the value is ") == [(0, "If the value")]
     assert parser.push(f"{literal} we stop. Then ") == [(0, f"is {literal} we stop.")]
     assert parser.flush() == [(0, "Then")]
@@ -746,7 +826,8 @@ def test_full_duplex_parser_streams_literal_angle_brackets(literal):
 
 @pytest.mark.parametrize("opener", ["<break ", "[", "[[", "**"])
 def test_full_duplex_parser_recovers_from_unclosed_control(opener):
-    parser = full_duplex_tts._ScriptParser(0)
+    tts, _, _ = _make_full_duplex_tts([])
+    parser = full_duplex_tts._ScriptParser(0, tts.markup)
     assert parser.push(f"Start {opener}") == []
     prose = "More dialogue follows. " * 10
     released = [text for _, text in parser.push(prose)]
