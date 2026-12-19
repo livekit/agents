@@ -503,6 +503,65 @@ async def test_with_azure_keeps_its_connection_between_turns(
     assert len(connections) == expected_connections
 
 
+def test_scaleway_helpers_use_scaleway_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SCW_SECRET_KEY", "test-key")
+    monkeypatch.delenv("SCW_DEFAULT_PROJECT_ID", raising=False)
+    llm = LLM.with_scaleway()
+    stt = STT.with_scaleway()
+    assert str(llm._client.base_url).startswith("https://api.scaleway.ai/v1")
+    assert str(stt._client.base_url).startswith("https://api.scaleway.ai/v1")
+
+
+def test_scaleway_helpers_require_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SCW_SECRET_KEY", raising=False)
+    with pytest.raises(ValueError):
+        LLM.with_scaleway()
+    with pytest.raises(ValueError):
+        STT.with_scaleway()
+
+    monkeypatch.setenv("SCW_SECRET_KEY", "")
+    with pytest.raises(ValueError):
+        LLM.with_scaleway()
+    with pytest.raises(ValueError):
+        STT.with_scaleway()
+
+
+def test_scaleway_helpers_use_project_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SCW_SECRET_KEY", "test-key")
+    monkeypatch.setenv("SCW_DEFAULT_PROJECT_ID", "env-project")
+    project_url = "https://api.scaleway.ai/env-project/v1"
+    assert str(LLM.with_scaleway()._client.base_url).startswith(project_url)
+    assert str(STT.with_scaleway()._client.base_url).startswith(project_url)
+
+    arg_url = "https://api.scaleway.ai/arg-project/v1"
+    assert str(LLM.with_scaleway(project_id="arg-project")._client.base_url).startswith(arg_url)
+    assert str(STT.with_scaleway(project_id="arg-project")._client.base_url).startswith(arg_url)
+
+    custom_url = "https://example.ifr.fr-par.scaleway.com/v1"
+    assert str(LLM.with_scaleway(base_url=custom_url)._client.base_url).startswith(custom_url)
+    assert str(STT.with_scaleway(base_url=custom_url)._client.base_url).startswith(custom_url)
+
+
+def test_scaleway_helpers_reject_project_with_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SCW_SECRET_KEY", raising=False)
+    client = openai.AsyncClient(
+        api_key="test-key", base_url="https://api.scaleway.ai/other-project/v1"
+    )
+
+    assert LLM.with_scaleway(client=client)._client is client
+    assert STT.with_scaleway(client=client)._client is client
+
+    with pytest.raises(ValueError):
+        LLM.with_scaleway(client=client, project_id="my-project")
+    with pytest.raises(ValueError):
+        STT.with_scaleway(client=client, project_id="my-project")
+
+    with pytest.raises(ValueError):
+        LLM.with_scaleway(client=client, base_url="https://api.scaleway.ai/v1")
+    with pytest.raises(ValueError):
+        STT.with_scaleway(client=client, base_url="https://api.scaleway.ai/v1")
+
+
 @pytest.mark.parametrize(
     ("make_stt", "owns_client"),
     [
