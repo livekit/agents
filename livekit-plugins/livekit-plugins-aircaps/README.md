@@ -64,7 +64,8 @@ session = AgentSession(
 - `keyterms`: up to 60 words or phrases to bias recognition toward, each up to 100 characters. The session's own
   keyterms (LiveKit's keyterm management) are added to them, up to 60 in all.
 - `smart_format`: written forms for money, numbers and times (`"$25.50"`). Experimental, English only.
-- `background_suppression`: leave background voices out of the transcript (default `True`).
+- `background_suppression`: set `True` to suppress competing voices or `False` to include them.
+  Omitting it or passing `None` inherits the Live-1 default (off).
 
 `stt.update_options(...)` changes any of them, also for streams already open: end-of-turn settings at once, the
 others with a new session after the current turn.

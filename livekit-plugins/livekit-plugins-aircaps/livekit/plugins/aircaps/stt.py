@@ -52,6 +52,7 @@ from livekit.agents.utils import AudioBuffer, is_given
 
 from .log import logger
 from .models import EndOfTurnMode, STTModels
+from .version import __version__
 
 SAMPLE_RATE = 16000
 """The model takes 16 kHz mono PCM16; other input rates are resampled to it."""
@@ -158,6 +159,11 @@ def clean_keyterms(keyterms: list[str] | None) -> list[str]:
     return terms
 
 
+def _check_suppression(value: bool | None) -> None:
+    if value is not None and not isinstance(value, bool):
+        raise ValueError("background_suppression must be True, False or None")
+
+
 def _check_smart_format(smart_format: bool, language: str) -> None:
     if smart_format and language != "en":
         raise ValueError("smart_format is experimental and English only: use language='en'")
@@ -190,7 +196,7 @@ class STTOptions:
     language: str = "en"
     keyterms: list[str] = field(default_factory=list)
     smart_format: bool = False
-    background_suppression: bool = True
+    background_suppression: bool | None = None
 
     def session_fields(self) -> dict[str, Any]:
         """The language, key-term and formatting fields of a ``start`` message (start only)."""
@@ -199,8 +205,8 @@ class STTOptions:
             fields["keyterms"] = list(self.keyterms)
         if self.smart_format:
             fields["smart_format"] = True
-        if not self.background_suppression:  # on unless turned off
-            fields["background_suppression"] = False
+        if self.background_suppression is not None:
+            fields["background_suppression"] = self.background_suppression
         return fields
 
     def end_of_turn_fields(self) -> dict[str, Any]:
@@ -229,7 +235,7 @@ class STT(stt.STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         keyterms: NotGivenOr[list[str]] = NOT_GIVEN,
         smart_format: bool = False,
-        background_suppression: bool = True,
+        background_suppression: bool | None = None,
         api_key: NotGivenOr[str] = NOT_GIVEN,
         base_url: str = _DEFAULT_BASE_URL,
         http_session: aiohttp.ClientSession | None = None,
@@ -265,7 +271,7 @@ class STT(stt.STT):
             smart_format: Written forms for money, numbers and times in finals ("$25.50").
                 Experimental, English only. Defaults to False.
             background_suppression: Leave background voices (a television, people nearby)
-                out of the transcript. Defaults to True.
+                out of the transcript. None inherits the Live-1 default (off).
             api_key: AirCaps AI API key. Defaults to the ``AIRCAPS_API_KEY`` environment
                 variable.
             base_url: The AirCaps AI API address. Defaults to ``"https://api.aircaps.com"``.
@@ -290,6 +296,7 @@ class STT(stt.STT):
         self._base_url = base_url.rstrip("/")
         session_language = live1_language(language if is_given(language) else "en")
         _check_smart_format(smart_format, session_language)
+        _check_suppression(background_suppression)
         # the user's keyterms (constructor, update_options) and the session's (the framework's
         # keyterm management); streams use them merged
         self._user_keyterms = clean_keyterms(keyterms if is_given(keyterms) else None)
@@ -378,7 +385,7 @@ class STT(stt.STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         keyterms: NotGivenOr[list[str]] = NOT_GIVEN,
         smart_format: NotGivenOr[bool] = NOT_GIVEN,
-        background_suppression: NotGivenOr[bool] = NOT_GIVEN,
+        background_suppression: NotGivenOr[bool | None] = NOT_GIVEN,
     ) -> None:
         """Change settings for new streams and for open ones.
 
@@ -399,7 +406,7 @@ class STT(stt.STT):
                 ``"ko"``, ``"zh"`` or ``"auto"``.
             keyterms: The user's keyterms (merged with the session's), up to 60.
             smart_format: Written forms for money, numbers and times (English only).
-            background_suppression: Leave background voices out of the transcript.
+            background_suppression: Suppress background voices. None resets to the API default.
         """
         session: dict[str, Any] = {}
         if is_given(language):
@@ -407,6 +414,7 @@ class STT(stt.STT):
         if is_given(smart_format):
             session["smart_format"] = smart_format
         if is_given(background_suppression):
+            _check_suppression(background_suppression)
             session["background_suppression"] = background_suppression
         if is_given(keyterms):
             user_keyterms = clean_keyterms(keyterms)
@@ -699,7 +707,11 @@ class SpeechStream(stt.SpeechStream):
         The address is looked up before every session: it is the server with the lowest
         latency that can take a session now, and can differ from one session to the next.
         """
-        headers = {"Authorization": f"Bearer {self._api_key}"}
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "X-AirCaps-Client": "livekit",
+            "X-AirCaps-Client-Version": __version__,
+        }
         try:
             async with self._session.get(
                 f"{self._base_url}/v1/realtime/endpoint",

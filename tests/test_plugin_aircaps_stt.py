@@ -199,9 +199,12 @@ async def test_flush_ends_the_turn() -> None:
     # the address is looked up with the key, and the socket opened with the same key
     assert http.lookups[0]["url"] == "https://api.aircaps.com/v1/realtime/endpoint"
     assert http.lookups[0]["params"] == {"model": "aircaps-live-1", "language": "en"}
-    assert http.lookups[0]["headers"] == {"Authorization": "Bearer test-key"}
+    headers = http.lookups[0]["headers"]
+    assert headers["Authorization"] == "Bearer test-key"
+    assert headers["X-AirCaps-Client"] == "livekit"
+    assert headers["X-AirCaps-Client-Version"] == aircaps.__version__
     assert http.connects[0][0] == _WS_URL
-    assert http.connects[0][1]["headers"] == {"Authorization": "Bearer test-key"}
+    assert http.connects[0][1]["headers"] == headers
 
     assert server.sent("start") == [_START_MESSAGE]
     assert len(server.audio) == 6400  # 0.2 s of 16 kHz 16-bit audio
@@ -365,6 +368,23 @@ async def test_a_keyterm_change_opens_a_new_session_after_the_turn() -> None:
     assert ("final_transcript", "Book a") in _summary(events)
 
 
+@pytest.mark.parametrize("value", [False, None])
+async def test_suppression_change_starts_a_new_session(value: bool | None) -> None:
+    first, second = _FakeServer(), _FakeServer()
+    provider = _stt(_FakeHttp(first, second), background_suppression=True)
+    stream = provider.stream(conn_options=_OPTIONS)
+    await _wait_for(lambda: first.ready)
+    assert first.sent("start") == [{**_START_MESSAGE, "background_suppression": True}]
+    provider.update_options(background_suppression=value)
+    await _wait_for(lambda: second.ready)
+    expected = dict(_START_MESSAGE)
+    if value is not None:
+        expected["background_suppression"] = value
+    assert second.sent("start") == [expected]
+    await stream.aclose()
+    await provider.aclose()
+
+
 async def test_a_new_session_keeps_what_the_old_one_heard() -> None:
     first, second = _FakeServer(), _FakeServer()
     http = _FakeHttp(first, second)
@@ -458,6 +478,7 @@ async def test_smart_format_is_refused_while_a_stream_is_not_english() -> None:
 @pytest.mark.parametrize(
     "options, problem",
     [
+        ({"background_suppression": "false"}, "background_suppression"),
         ({"language": "it"}, "does not transcribe"),
         ({"keyterms": [f"t{i}" for i in range(61)]}, "up to 60"),
         ({"keyterms": ["a\nb"]}, "line break"),
