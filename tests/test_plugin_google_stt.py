@@ -614,6 +614,30 @@ async def test_recognize_response_to_speech_event_words():
     ]
 
 
+async def test_recognize_response_to_speech_event_skips_results_without_alternatives():
+    # a result that carries a language code but no alternatives
+    empty = cloud_speech_v2.SpeechRecognitionResult(language_code="en-US")
+
+    result = _recognize_response_to_speech_event(cloud_speech_v2.RecognizeResponse(results=[empty]))
+    assert result.type == SpeechEventType.FINAL_TRANSCRIPT
+    assert result.alternatives == []
+
+    spoken = cloud_speech_v2.SpeechRecognitionResult(
+        alternatives=[
+            cloud_speech_v2.SpeechRecognitionAlternative(transcript="hi", confidence=0.9)
+        ],
+        language_code="en-US",
+    )
+    for results in ([spoken, empty], [empty, spoken]):
+        result = _recognize_response_to_speech_event(
+            cloud_speech_v2.RecognizeResponse(results=results)
+        )
+        assert len(result.alternatives) == 1
+        assert result.alternatives[0].text == "hi"
+        assert result.alternatives[0].confidence == pytest.approx(0.9)
+        assert result.alternatives[0].language == LanguageCode("en-US")
+
+
 async def test_voice_activity_timeout_defaults(mock_google_adc):
     """Test voice activity timeouts are not set by default."""
     from livekit.agents.types import NOT_GIVEN
