@@ -137,12 +137,9 @@ async def _hung_deletion(ctx: JobContext) -> None:
 async def test_an_unanswered_room_deletion_does_not_hold_the_job_open(
     own_executor: Callable[[_core.JobSupervisor], _core.JobSupervisor],
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A room deletion still unanswered when the entrypoint returns is cancelled at shutdown;
     the job exits cleanly and promptly. https://github.com/livekit/agents/pull/4638"""
-    monkeypatch.setenv("LIVEKIT_API_KEY", "APIregression")
-    monkeypatch.setenv("LIVEKIT_API_SECRET", "regression-secret-regression-secret")
     marker = tmp_path / "deletion"
     hold = asyncio.Event()
 
@@ -158,18 +155,21 @@ async def test_an_unanswered_room_deletion_does_not_hold_the_job_open(
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
     port = runner.addresses[0][1]
-    monkeypatch.setenv("LIVEKIT_URL", f"ws://127.0.0.1:{port}")
+    url = f"ws://127.0.0.1:{port}"
+    env = (
+        ("LIVEKIT_URL", url),
+        ("LIVEKIT_API_KEY", "APIregression"),
+        ("LIVEKIT_API_SECRET", "regression-secret-regression-secret"),
+    )
     try:
-        process = own_executor(
-            job_runner(_hung_deletion, mp_ctx=mp.get_context("spawn"), close_timeout=10)
-        )
+        process = own_executor(job_runner(_hung_deletion, env=env, mp_ctx=mp.get_context("spawn")))
         await process.start()
         await process.initialize()
         info = running_job(
             agent.Job(id="AJ_hung_delete", room=models.Room(name="hung"), metadata=str(marker)),
             fake_job=False,
         )
-        info.url = f"ws://127.0.0.1:{port}"
+        info.url = url
         await process.launch_job(info)
         await process.join()
         assert not process.killed and process.exitcode == 0

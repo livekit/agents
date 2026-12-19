@@ -216,7 +216,11 @@ async def test_the_servers_own_credentials_sign_the_jobs_api_requests(
         num_idle_processes=0,
         listeners={"health": {"port": 0}},
     )
-    server._update_options(ProcessOptions(job_executor_type=executor))
+    # Each process must see this case's environment, even if a previous test started
+    # a forkserver with different credentials or preloads.
+    server._update_options(
+        ProcessOptions(job_executor_type=executor, multiprocessing_context="spawn")
+    )
     server.rtc_session()(_api_job)
     ready = asyncio.Event()
     server._on_started.append(ready.set)
