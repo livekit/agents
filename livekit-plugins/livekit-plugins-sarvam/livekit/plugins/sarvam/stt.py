@@ -50,6 +50,7 @@ from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer
 from livekit.agents.utils.aio.websocket import WebSocketCloseError
+from livekit.agents.utils.audio import calculate_audio_duration
 from livekit.agents.utils.misc import is_given
 
 from ._utils import KEYTERMS_MODELS, merge_keyterms, validate_keyterms
@@ -364,27 +365,6 @@ def _extract_confidence(
             extra={"actual_type": type(value).__name__, "lk.pii.actual_value": value},
         )
     return 1.0
-
-
-def _calculate_audio_duration(
-    buffer: AudioBuffer,
-) -> float:  # TODO: Copied from livekit/agents/utils/audio.py, check if it can be reused
-    """Calculate audio duration from buffer."""
-    try:
-        if isinstance(buffer, list):
-            # Calculate total duration from all frames
-            total_samples = sum(frame.samples_per_channel for frame in buffer)
-            if buffer and total_samples > 0:
-                sample_rate = buffer[0].sample_rate
-                return total_samples / sample_rate
-        elif hasattr(buffer, "duration"):
-            return buffer.duration / 1000.0  # buffer.duration is in ms
-        elif hasattr(buffer, "samples_per_channel") and hasattr(buffer, "sample_rate"):
-            # Single AudioFrame
-            return buffer.samples_per_channel / buffer.sample_rate
-    except Exception as e:
-        logger.warning("failed to calculate audio duration", exc_info=e)
-    return 0.0
 
 
 def _build_websocket_url(base_url: str, opts: SarvamSTTOptions) -> str:
@@ -768,7 +748,7 @@ class STT(stt.STT):
 
                 # If start/end times are still 0, use buffer duration as an estimate for end_time
                 if start_time == 0.0 and end_time == 0.0:
-                    end_time = _calculate_audio_duration(buffer)
+                    end_time = calculate_audio_duration(buffer)
 
                 alternatives = [
                     stt.SpeechData(
