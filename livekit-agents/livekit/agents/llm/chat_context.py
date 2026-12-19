@@ -47,10 +47,10 @@ class Instructions:
         Instructions("You are a helpful assistant.")
 
         # With modality-specific additions
-        Instructions(
+        instr = Instructions(
             "You are a helpful assistant.",
             audio="Keep responses short for voice.",
-            text="Use markdown formatting.",
+            text="Address the user as {name}.",
         )
 
         # With per-call context kept out of the cached prefix
@@ -63,7 +63,7 @@ class Instructions:
 
         instr.render()                              # → common text
         instr.render(modality="audio")               # → common + audio addition
-        instr.render(modality="text", name="Alex")   # → common + text, with {name} filled
+        instr.render(modality="text", data={"name": "Alex"})  # → common + text with {name} filled
 
     ``dynamic`` holds text that changes from call to call, such as the time or the
     caller's number. :meth:`render` appends it after a single newline. The voice pipeline
