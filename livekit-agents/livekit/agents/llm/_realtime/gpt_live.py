@@ -40,7 +40,7 @@ from .gpt_live_types import DecisionEventEnvelope as DecisionEventEnvelope
 
 SAMPLE_RATE = 24000
 NUM_CHANNELS = 1
-DEFAULT_MODEL = "gpt-live-1"
+DEFAULT_MODEL = "gpt-live-1.1"
 DEFAULT_VOICE = "marin"
 DEFAULT_BACKEND_MODEL = "gpt-5.6-luna"
 OPENAI_BASE_URL = "https://api.openai.com/v1"
@@ -210,8 +210,8 @@ class GPTLiveModel(llm.DuplexModel):
     ) -> None:
         """
         Args:
-            model: GPT-Live voice model slug. Ignored on Azure, where ``azure_deployment`` names
-                the model.
+            model: GPT-Live voice model slug. Defaults to ``gpt-live-1.1``. Ignored on Azure,
+                where ``azure_deployment`` names the model.
             voice: Output voice: a name from :data:`GPTLiveVoices`, another supported name, or
                 ``{"id": "voice_..."}`` for an authorized custom voice. Defaults to ``marin``.
                 Immutable after the session starts.
