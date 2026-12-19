@@ -568,6 +568,31 @@ fn direct_contextless_messages_and_several_tasks_are_independent_exchanges() {
 }
 
 #[test]
+fn task_history_can_omit_caller_history_but_cannot_change_the_turn() {
+    let mut state = RemoteAgentState::new("https://booking.test".into());
+    let mut input = send("start", "Book a seat", None);
+    let RemoteInput::Prepare { request: A2ARequest::Send(send), .. } = &mut input else {
+        unreachable!()
+    };
+    let history = crate::a2a::caller_history::CallerHistory::decode(json!({"items":[]})).unwrap();
+    send.message.parts.push(history.to_part().unwrap());
+    dispatched(&mut state, "start", input);
+    let snapshot = |text: &str| {
+        RemoteInput::Response {
+        request_id: "start".into(),
+        response: Box::new(A2AResponse::Stream(serde_json::from_value(json!({
+            "task":{"id":"booking","contextId":"trip","status":{"state":"TASK_STATE_WORKING"},
+                "history":[{"messageId":"message_start","role":"ROLE_USER","parts":[{"text":text}]}]}
+        })).unwrap())),
+    }
+    };
+    apply(&mut state, snapshot("Book a seat")).unwrap();
+    assert_eq!(state.messages["message_start"].parts.len(), 2);
+    assert_eq!(state.messages["message_start"].task_id.as_deref(), Some("booking"));
+    assert!(apply(&mut state, snapshot("Cancel the seat")).is_err());
+}
+
+#[test]
 fn conflicting_peer_content_is_journaled_without_overwriting_accepted_messages() {
     let mut state = RemoteAgentState::new("https://booking.test".into());
     dispatched(&mut state, "start", send("start", "Hello", None));
