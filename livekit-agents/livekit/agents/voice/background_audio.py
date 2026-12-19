@@ -128,6 +128,8 @@ class AudioConfig(NamedTuple):
 # AudioSource.clear_queue() would abruptly cut off ambient sounds.
 # Instead, we remove the sound from the mixer, and it will get removed 400ms later.
 _AUDIO_SOURCE_BUFFER_MS = 400
+_SAMPLE_RATE = 48000
+_NUM_CHANNELS = 1
 _TRACK_NAME = "background_audio"
 
 
@@ -168,9 +170,15 @@ class BackgroundAudioPlayer:
         self._ambient_sound = ambient_sound if is_given(ambient_sound) else None
         self._thinking_sound = thinking_sound if is_given(thinking_sound) else None
 
-        self._audio_source = rtc.AudioSource(48000, 1, queue_size_ms=_AUDIO_SOURCE_BUFFER_MS)
+        self._audio_source = rtc.AudioSource(
+            _SAMPLE_RATE, _NUM_CHANNELS, queue_size_ms=_AUDIO_SOURCE_BUFFER_MS
+        )
         self._audio_mixer = rtc.AudioMixer(
-            48000, 1, blocksize=4800, capacity=1, stream_timeout_ms=stream_timeout_ms
+            _SAMPLE_RATE,
+            _NUM_CHANNELS,
+            blocksize=4800,
+            capacity=1,
+            stream_timeout_ms=stream_timeout_ms,
         )
         self.publication: rtc.LocalTrackPublication | None = None
         self._lock = asyncio.Lock()
@@ -404,7 +412,7 @@ class BackgroundAudioPlayer:
             t = 0  # cumulative samples (per channel) emitted so far
             stop_t: int | None = None  # sample index when stop was requested
             try:
-                async for frame in sound:
+                async for frame in _to_mixer_format(sound):
                     if stopped:
                         break
                     if stop_t is None and fade_out > 0 and play_handle._stop_fut.done():
@@ -502,6 +510,53 @@ class PlayHandle:
     def _mark_playout_done(self) -> None:
         with contextlib.suppress(asyncio.InvalidStateError):
             self._done_fut.set_result(None)
+
+
+async def _to_mixer_format(
+    frames: AsyncIterator[rtc.AudioFrame],
+) -> AsyncGenerator[rtc.AudioFrame, None]:
+    """Convert frames to the mixer's sample rate and channel count.
+
+    The mixer reads raw samples and labels them with its own format, so a frame in any
+    other format would play at the wrong speed and pitch.
+    """
+    resampler: rtc.AudioResampler | None = None
+    resampler_rate = 0
+    async for frame in frames:
+        if frame.num_channels != _NUM_CHANNELS:
+            data = np.frombuffer(frame.data, dtype=np.int16).reshape(-1, frame.num_channels)
+            mono = data.mean(axis=1).astype(np.int16)
+            frame = rtc.AudioFrame(
+                data=mono.tobytes(),
+                sample_rate=frame.sample_rate,
+                num_channels=_NUM_CHANNELS,
+                samples_per_channel=len(mono),
+            )
+
+        if resampler is not None and resampler_rate != frame.sample_rate:
+            # the rate changed: release what the previous resampler still holds
+            for f in resampler.flush():
+                yield f
+            resampler = None
+
+        if frame.sample_rate == _SAMPLE_RATE:
+            yield frame
+            continue
+
+        if resampler is None:
+            resampler = rtc.AudioResampler(
+                input_rate=frame.sample_rate,
+                output_rate=_SAMPLE_RATE,
+                num_channels=_NUM_CHANNELS,
+            )
+            resampler_rate = frame.sample_rate
+
+        for f in resampler.push(frame):
+            yield f
+
+    if resampler is not None:
+        for f in resampler.flush():
+            yield f
 
 
 async def _loop_audio_frames(file_path: str) -> AsyncGenerator[rtc.AudioFrame, None]:
