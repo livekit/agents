@@ -409,11 +409,15 @@ async def test_console_endpoint_completed_tools(
                 "function_call_output",
                 "message",
             ]
-            steps = [
-                m.event.function_tools_executed
-                for m in console.messages
-                if m.event.HasField("function_tools_executed")
+            events = [
+                m.event for m in console.messages if m.event.HasField("function_tools_executed")
             ]
+            steps = [event.function_tools_executed for event in events]
+            for event in events:
+                assert (
+                    event.created_at
+                    == event.function_tools_executed.function_call_outputs[0].created_at
+                )
             assert [c for step in steps for c in step.function_calls] == [
                 items[1].function_call,
                 items[3].function_call,
@@ -444,3 +448,23 @@ async def test_console_endpoint_completed_tools(
         if process.returncode is None:
             process.kill()
             await process.wait()
+
+
+async def test_console_endpoint_connection_failure_exits_nonzero(
+    agent_module: Callable[[str], Path], agent_env: dict[str, str], no_livekit_credentials: None
+) -> None:
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        agent_module(TEXT_AGENT_MODULE),
+        "console",
+        "--connect-addr",
+        "127.0.0.1:0",
+        "--endpoint",
+        "chat",
+        env=agent_env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    output, _ = await process.communicate()
+    assert process.returncode == 1
+    assert b"console endpoint 'chat' failed" in output

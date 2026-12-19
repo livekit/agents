@@ -14,14 +14,11 @@ from livekit.agents import (
     InputRequired,
     RunContext,
     VoiceSession,
-    _console_endpoint,
 )
-from livekit.agents.a2a import A2ASessionContext, Message
+from livekit.agents.a2a import A2ASessionContext
 from livekit.agents.voice import SpeechHandle
 from livekit.agents.voice.room_io import RoomOptions
 from livekit.protocol.agent_pb.agent_session import (
-    AS_LISTENING,
-    AS_THINKING,
     ASSISTANT,
     SessionRequest,
 )
@@ -144,7 +141,7 @@ async def test_endpoint_delivers_tool_announcement_and_final_reply_once(
         return await agent.run(ctx.message)
 
     async with serving(server):
-        session = asyncio.create_task(_console_endpoint.run_endpoint(booking, console.addr, "desk"))
+        session = asyncio.create_task(booking._run_console(console.addr, "desk"))
         try:
             turn = await console.request(
                 SessionRequest(request_id="book", run_input=SessionRequest.RunInput(text="book"))
@@ -199,13 +196,18 @@ async def text_endpoint(
     @server.a2a_session(endpoint="chat", description="Inventory")
     async def chat(ctx: A2ASessionContext) -> object:
         tasks.append(ctx.task_id)
+        text = ctx.message.text_content
+        if text and text.startswith("repeat:"):
+            return "🌍" * int(text.removeprefix("repeat:"))
+        if text and text.startswith("echo:"):
+            return text.removeprefix("echo:")
         if ctx.message.text_content == "ping":
             return "pong"
         routing = FakeLLM([tool_call("route_input_response", candidates=[0], unclear=False)])
         return await agent.run(ctx.message, delegation=DelegationOptions(routing_model=routing))
 
     async with serving(server):
-        session = asyncio.create_task(_console_endpoint.run_endpoint(chat, console.addr, "desk"))
+        session = asyncio.create_task(chat._run_console(console.addr, "desk"))
         try:
             yield tasks
         finally:
@@ -235,58 +237,131 @@ async def test_console_resumes_the_question_and_reports_prior_tools_once(
 
 
 async def test_console_history_omits_whole_tool_pairs_and_keeps_recent_items(
-    console: ConsolePeer, text_endpoint: list[str], monkeypatch: pytest.MonkeyPatch
+    console: ConsolePeer, text_endpoint: list[str]
 ) -> None:
-    reply = await console.request(
+    first = await console.request(
         SessionRequest(request_id="check", run_input=SessionRequest.RunInput(text="check"))
     )
-    items = reply.run_input.items
+    items = first.run_input.items
     assert items[1].function_call.name == "lookup"
     assert items[2].function_call_output.output == "available"
-    # The lookup arguments no longer fit. Its small output would fit alone.
-    with monkeypatch.context() as patch:
-        patch.setattr(_console_endpoint, "_MAX_FRAME", 2048)
-        recent = await console.request(
-            SessionRequest(request_id="short", get_chat_history=SessionRequest.GetChatHistory())
-        )
-        assert "omitted" in recent.error
-        assert list(recent.get_chat_history.items) == items[3:]
-
-    full = await console.request(
-        SessionRequest(request_id="full", get_chat_history=SessionRequest.GetChatHistory())
+    # Leave room for the small output but not its call with 3000 bytes of arguments.
+    prompt = "echo:" + "x" * (512 * 1024 - 1024)
+    answer = await console.request(
+        SessionRequest(request_id="answer", run_input=SessionRequest.RunInput(text=prompt))
     )
-    assert not full.error
-    assert list(full.get_chat_history.items) == list(items)
+    assert not answer.error
+    history = await console.request(
+        SessionRequest(request_id="history", get_chat_history=SessionRequest.GetChatHistory())
+    )
+    assert "omitted" in history.error
+    assert list(history.get_chat_history.items) == [*items[3:], *answer.run_input.items]
 
 
-@pytest.mark.parametrize("failure", [KeyError("missing"), TimeoutError()])
-async def test_console_adapter_failure_answers_the_request_and_accepts_the_next_turn(
-    console: ConsolePeer,
-    text_endpoint: list[str],
-    monkeypatch: pytest.MonkeyPatch,
-    failure: Exception,
+@pytest.mark.parametrize("size", [400_000, 600_000])
+async def test_console_large_success_returns_latest_message(
+    console: ConsolePeer, text_endpoint: list[str], size: int
 ) -> None:
-    async def fail(
-        self: _console_endpoint._EndpointSession, writer: asyncio.StreamWriter, message: Message
-    ) -> str:
-        raise failure
+    text = "x" * size
+    prompt = f"echo:{text}"
+    answer = await console.request(
+        SessionRequest(request_id="large", run_input=SessionRequest.RunInput(text=prompt))
+    )
+    assert not answer.error
+    expected = [text] if size == 600_000 else [prompt, text]
+    assert [item.message.content[0].text for item in answer.run_input.items] == expected
+    assert console.assistant_texts() == [text]
+    assert len(text_endpoint) == 1
 
-    with monkeypatch.context() as patch:
-        patch.setattr(_console_endpoint._EndpointSession, "_send", fail)
-        reply = await console.request(
-            SessionRequest(request_id="failed", run_input=SessionRequest.RunInput(text="first"))
+
+@pytest.mark.parametrize("size", [1_048_460, 1_048_500])
+@pytest.mark.parametrize("request_id", ["say-123", "78e14eb2-17fd-4c64-b514-1559c92e27bd"])
+async def test_turn_and_history_keep_a_near_limit_answer(
+    console: ConsolePeer, text_endpoint: list[str], size: int, request_id: str
+) -> None:
+    text = "🌍" * (size // 4)
+    turn = await console.request(
+        SessionRequest(
+            request_id=request_id, run_input=SessionRequest.RunInput(text=f"repeat:{len(text)}")
         )
-        assert reply.HasField("run_input")
-        assert reply.error == (str(failure) or type(failure).__name__)
-        states = [
-            m.event.agent_state_changed.new_state
-            for m in console.messages
-            if m.event.HasField("agent_state_changed")
-        ]
-        assert states[-2:] == [AS_THINKING, AS_LISTENING]
+    )
+    assert not turn.error
+    assert console.assistant_texts() == [text]
+    (reply,) = turn.run_input.items
+    returned = reply.message.content[0].text
+    if size == 1_048_500 and request_id != "say-123":
+        assert returned.endswith("…")
+        assert text.startswith(returned[:-1]) and len(returned) > len(text) - 100
+    else:
+        assert returned == text
 
+    history = await console.request(
+        SessionRequest(request_id="history-123", get_chat_history=SessionRequest.GetChatHistory())
+    )
+    (latest,) = history.get_chat_history.items
+    assert latest.message.id == reply.message.id
+    answer = latest.message.content[0].text
+    if size == 1_048_460:
+        assert "omitted" in history.error
+        assert answer == text
+    else:
+        assert "truncated" in history.error
+        assert answer.endswith("…")
+        assert text.startswith(answer[:-1]) and len(answer) > len(text) - 100
     retry = await console.request(
-        SessionRequest(request_id="retry", run_input=SessionRequest.RunInput(text="ping"))
+        SessionRequest(request_id="ping", run_input=SessionRequest.RunInput(text="ping"))
     )
     assert not retry.error
-    assert console.assistant_texts() == ["pong"]
+
+
+async def test_oversized_announcement_stops_the_active_tool(
+    console: ConsolePeer, no_livekit_credentials: None
+) -> None:
+    server = AgentServer(agent_name="desk")
+    agent = Agent(instructions="Book.", llm=FakeLLM([tool_call("reserve"), "Booked"]))
+    release = asyncio.Event()
+    stopped = asyncio.Event()
+    reservations = []
+
+    @agent.tool
+    async def reserve(ctx: RunContext) -> str:
+        """Reserve a room."""
+        try:
+            await ctx.say("x" * (1 << 20))
+            await release.wait()
+            reservations.append("booked")
+            return "booked"
+        finally:
+            stopped.set()
+
+    @server.a2a_session(endpoint="booking", description="Reservations")
+    async def booking(ctx: A2ASessionContext) -> object:
+        if ctx.message.text_content == "ping":
+            return "pong"
+        return await agent.run(ctx.message)
+
+    async with serving(server):
+        session = asyncio.create_task(booking._run_console(console.addr, "desk"))
+        try:
+            async with asyncio.timeout(10):
+                answer = await console.request(
+                    SessionRequest(
+                        request_id="book", run_input=SessionRequest.RunInput(text="book")
+                    )
+                )
+                assert "exceeds 1 MiB" in answer.error
+                assert "before retrying" in answer.error
+                release.set()
+                await stopped.wait()
+                retry = await console.request(
+                    SessionRequest(
+                        request_id="ping", run_input=SessionRequest.RunInput(text="ping")
+                    )
+                )
+                assert not retry.error
+                assert console.assistant_texts() == ["pong"]
+                assert not reservations
+        finally:
+            release.set()
+            await console.aclose()
+            await session

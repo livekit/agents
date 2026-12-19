@@ -71,8 +71,7 @@ def _launch(argv: list[str], server: AgentServer) -> int:
 
 def _dispatch(server: AgentServer, args: CliArgs) -> int:
     if isinstance(args, CliArgsConsole):
-        _run_console(server, args.connect_addr, args.record, args.endpoint)
-        return 0
+        return _run_console(server, args.connect_addr, args.record, args.endpoint)
     return _run_worker(server, args)
 
 
@@ -279,7 +278,7 @@ def _close_loop(loop: asyncio.AbstractEventLoop, shutdown: _core.Shutdown) -> No
 
 def _run_console(
     server: AgentServer, connect_addr: str, record: bool, endpoint: str | None = None
-) -> None:
+) -> int:
     setup_logging("debug", "console")
     if endpoint is not None and endpoint not in server._a2a_endpoints:
         names = ", ".join(sorted(server._a2a_endpoints)) or "(none)"
@@ -295,15 +294,20 @@ def _run_console(
 
     shutdown = _core.Shutdown(server._config.shutdown_timeout, 0.0)
 
+    exit_code = 0
+
     async def _call() -> None:
+        nonlocal exit_code
         # The console owns one voice job or one endpoint connection.
         try:
             if endpoint is not None:
-                from ._console_endpoint import run_endpoint
-
-                await run_endpoint(
-                    server._a2a_endpoints[endpoint], connect_addr, server._config.agent_name
-                )
+                try:
+                    await server._a2a_endpoints[endpoint]._run_console(
+                        connect_addr, server._config.agent_name
+                    )
+                except Exception as exc:
+                    logger.error("console endpoint %r failed: %s", endpoint, exc, exc_info=exc)
+                    exit_code = 1
                 return
             await server._simulate_job("console-room", agent_identity="console", fake_job=True)
             await server._drain(None)
@@ -322,3 +326,5 @@ def _run_console(
     finally:
         loop.run_until_complete(calls.aclose())
         _close_loop(loop, shutdown)
+
+    return exit_code

@@ -364,7 +364,6 @@ class A2AEndpoint:
         self.version = version or ""
         self.partition_key = partition_key
         self._storage = storage
-        self._host: _TurnHost | None = None
         self._native: _core._core_A2ADoor | None = None
         self._url: str | None = None
         self._config: ServerConfig | None = None
@@ -382,9 +381,6 @@ class A2AEndpoint:
             raise RuntimeError(f"endpoint {self.name!r} is not attached to a server yet")
         if self._native is None:
             partition_key = self.partition_key
-            self._host = _TurnHost(
-                self.handler, thread=Thread(self._storage, "", partition_key=partition_key)
-            )
             self._native = _core._core_A2ADoor(
                 self._storage._core,
                 DoorConfig(
@@ -398,7 +394,9 @@ class A2AEndpoint:
                     ),
                     options=self.turn_options,
                 ),
-                self._host,
+                _TurnHost(
+                    self.handler, thread=Thread(self._storage, "", partition_key=partition_key)
+                ),
                 server=self._config,
             )
         return self._native
@@ -414,6 +412,9 @@ class A2AEndpoint:
     @url.setter
     def url(self, value: str | None) -> None:
         self._url = value
+
+    async def _run_console(self, connect_addr: str, agent_name: str) -> None:
+        await self._door().run_console(connect_addr, self.delegation_url(), agent_name)
 
     def delegation_url(self) -> str:
         """Where the worker serving this endpoint delegates to it: Cloud, in the worker's own
