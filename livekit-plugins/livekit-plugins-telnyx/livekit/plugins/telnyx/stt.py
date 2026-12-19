@@ -257,6 +257,8 @@ class SpeechStream(stt.RecognizeStream):
             "language": self._language,
             "input_format": "wav",
         }
+        if opts.interim_results:
+            params["interim_results"] = "true"
         query_string = "&".join(f"{k}={v}" for k, v in params.items())
         url = f"{opts.base_url}?{query_string}"
         headers = {"Authorization": f"Bearer {opts.api_key}"}
