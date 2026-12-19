@@ -161,6 +161,62 @@ class TestParsePartFunctionCall:
         assert chunk is None
 
 
+def _sse_llm(monkeypatch: pytest.MonkeyPatch, *responses: list[str]) -> LLM:
+    """An LLM whose requests get these streamed responses in turn, each a list of parts."""
+    httpx = pytest.importorskip("httpx")
+    bodies = [
+        "".join(
+            f'data: {{"candidates":[{{"content":{{"role":"model","parts":[{p}]}}}}]}}\n\n'
+            for p in parts
+        )
+        for parts in responses
+    ]
+
+    async def handle_async_request(self, request):
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=bodies.pop(0).encode()
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_async_request)
+    transport = {"transport": httpx.AsyncHTTPTransport()}
+    return LLM(api_key="test", http_options=types.HttpOptions(async_client_args=transport))
+
+
+def _user_ctx() -> ChatContext:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content="hi")
+    return chat_ctx
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signature_first", [False, True])
+async def test_text_reply_keeps_thought_signature(
+    monkeypatch: pytest.MonkeyPatch, signature_first: bool
+) -> None:
+    parts = ['{"text":"hello"}', '{"text":"","thoughtSignature":"c2ln"}']
+    model = _sse_llm(monkeypatch, parts[::-1] if signature_first else parts)
+
+    async with model.chat(chat_ctx=_user_ctx(), conn_options=APIConnectOptions(max_retry=0)) as s:
+        response = await s.collect()
+
+    assert response.text == "hello"
+    assert response.extra == {"google": {"thought_signature": "c2ln"}}
+
+
+@pytest.mark.asyncio
+async def test_signature_only_attempt_is_retried_and_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = _sse_llm(monkeypatch, ['{"text":"","thoughtSignature":"c2ln"}'], ['{"text":"hello"}'])
+    conn_options = APIConnectOptions(max_retry=1, retry_interval=0)
+
+    async with model.chat(chat_ctx=_user_ctx(), conn_options=conn_options) as s:
+        response = await s.collect()
+
+    assert response.text == "hello"
+    assert not response.extra
+
+
 class TestCachedContentOption:
     """Verify the ``cached_content`` constructor option propagates from
     ``LLM.__init__`` through ``_LLMOptions`` and into the keyword
