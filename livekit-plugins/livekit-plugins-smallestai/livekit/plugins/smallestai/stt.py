@@ -478,11 +478,15 @@ class SpeechStream(stt.SpeechStream):
         vad_events: NotGivenOr[bool] = NOT_GIVEN,
         finalize_on_flush: NotGivenOr[bool] = NOT_GIVEN,
     ) -> None:
+        if is_given(sample_rate) and sample_rate != self._opts.sample_rate:
+            # the base stream resamples input to the rate it was created with
+            logger.warning(
+                "sample_rate is fixed for an active stream, keeping %d Hz", self._opts.sample_rate
+            )
         self._opts = _apply_updates(
             self._opts,
             model=model,
             language=language,
-            sample_rate=sample_rate,
             encoding=encoding,
             format=format,
             itn_normalize=itn_normalize,

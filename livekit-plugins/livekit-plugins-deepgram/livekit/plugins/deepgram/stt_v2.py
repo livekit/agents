@@ -218,7 +218,7 @@ class STTv2(stt.STT):
         stream = SpeechStreamv2(
             stt=self,
             conn_options=conn_options,
-            opts=self._opts,
+            opts=replace(self._opts),
             api_key=self._api_key,
             http_session=self._ensure_session(),
             base_url=self._opts.endpoint_url,
@@ -372,8 +372,11 @@ class SpeechStreamv2(stt.SpeechStream):
     ) -> None:
         if is_given(model):
             self._opts.model = model
-        if is_given(sample_rate):
-            self._opts.sample_rate = sample_rate
+        if is_given(sample_rate) and sample_rate != self._opts.sample_rate:
+            # the base stream resamples input to the rate it was created with
+            logger.warning(
+                "sample_rate is fixed for an active stream, keeping %d Hz", self._opts.sample_rate
+            )
         if is_given(eot_threshold):
             self._opts.eot_threshold = eot_threshold
         if is_given(eot_timeout_ms):
