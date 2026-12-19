@@ -161,6 +161,7 @@ def test_the_websocket_layers_import_no_private_name_from_another_module() -> No
 
 
 SHARED_NAMES = {
+    "Completion",
     "Keepalive",
     "WebSocketMultiplexer",
     "WebSocketPacing",

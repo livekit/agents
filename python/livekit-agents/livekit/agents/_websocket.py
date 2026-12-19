@@ -36,6 +36,7 @@ from .log import logger
 from .types import APIConnectOptions
 
 __all__ = [
+    "Completion",
     "Keepalive",
     "WebSocketMultiplexer",
     "WebSocketPacing",
@@ -282,8 +283,8 @@ class WebSocketProtocol(ABC, Generic[ItemT, InboundT, OutboundT]):
     """How fast frames go: a minimum interval between two, or no faster than the input plays.
     One ``WebSocketPacing`` set on several streams (one the model holds) paces them together."""
     completion: ClassVar[Completion] = "settled"
-    """The documented session completion: settled transcripts, a terminal message reported as
-    ``SessionFinished``, or a clean peer close after it flushes its last responses."""
+    """The documented session completion: settled responses, a terminal message reported as
+    ``SessionFinished``, or a clean peer close after its last response."""
 
     awaits_ready: ClassVar[bool] = False
     """Each connection opens a provider session that says when it is ready: nothing but the
