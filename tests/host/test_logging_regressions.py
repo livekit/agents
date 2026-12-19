@@ -112,3 +112,94 @@ def test_cp1252_console_keeps_unicode_messages_and_exception_text(
         logging.getLogger().removeHandler(handler)
         handler.close()
         output.detach()
+
+
+_OPUS = "{payload_type: 111, codec: {mime_type: audio/opus, parameters: {useinbandfec: 1}}}"
+_DTX = _OPUS.replace("useinbandfec", "usedtx: 1, useinbandfec")
+_COLLISION = (
+    f"A BUNDLE group contains a codec collision between {_DTX} and {_OPUS}. "
+    "All codecs must share the same type."
+)
+_FEEDBACK = "Warning: Inconsistent congestion control feedback types, ignoring all."
+
+
+def _rtc_record(
+    target: str, level: int, detail: str, source: str = "sdp_offer_answer.cc"
+) -> logging.LogRecord:
+    return logging.LogRecord(
+        "livekit",
+        level,
+        "",
+        0,
+        "%s:%s:%s - %s",
+        (target, 67, "module", f"({source}:575): {detail}"),
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("target", "detail", "expected"),
+    [
+        ("libwebrtc", _COLLISION, "WARNING"),
+        ("libwebrtc", "Bundled payload type collision: " + _COLLISION, "WARNING"),
+        ("libwebrtc", _COLLISION.replace(_OPUS, _DTX.replace("usedtx", "stereo")), "WARNING"),
+        ("libwebrtc", _FEEDBACK, "WARNING"),
+        ("libwebrtc", _COLLISION.replace("useinbandfec: 1", "useinbandfec: 0", 1), "ERROR"),
+        ("libwebrtc", "FFmpeg H.264 decoder not found.", "ERROR"),
+        ("livekit", _FEEDBACK, "ERROR"),
+    ],
+)
+def test_cli_libwebrtc_errors(target: str, detail: str, expected: str) -> None:
+    output = io.StringIO()
+    handler = cli._LineHandler()
+    handler.setStream(output)
+    handler.setFormatter(logging.Formatter("%(levelname)s"))
+    record = _rtc_record(target, logging.ERROR, detail)
+    handler.handle(record)
+    assert output.getvalue().strip() == expected
+    assert record.levelname == "ERROR"
+
+
+def test_cli_respects_handler_threshold_after_libwebrtc_downgrade() -> None:
+    output = io.StringIO()
+    handler = cli._LineHandler()
+    handler.setStream(output)
+    handler.setLevel(logging.ERROR)
+    handler.handle(_rtc_record("libwebrtc", logging.ERROR, _FEEDBACK))
+    assert not output.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("source", "detail", "expected"),
+    [
+        ("peer_connection.cc", "Candidate has an unknown component: Cand[:123:2:udp:1:]", "DEBUG"),
+        (
+            "peer_connection.cc",
+            "Candidate has an unknown component: Cand[:123:1:udp:2:]",
+            "WARNING",
+        ),
+        (
+            "webrtc_video_engine.cc",
+            "Factory produced duplicate codecs, ignoring [96:video/VP8]",
+            "DEBUG",
+        ),
+        ("webrtc_video_engine.cc", "Failed to configure codec", "WARNING"),
+    ],
+)
+def test_cli_libwebrtc_warnings(
+    source: str, detail: str, expected: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    output = io.StringIO()
+    handler = cli._LineHandler()
+    handler.setStream(output)
+    handler.setFormatter(logging.Formatter("%(levelname)s"))
+    record = _rtc_record("libwebrtc", logging.WARNING, detail, source)
+    with caplog.at_level(logging.WARNING, logger="livekit"):
+        handler.handle(record)
+        assert output.getvalue().strip() == ("" if expected == "DEBUG" else expected)
+    output.truncate(0)
+    output.seek(0)
+    with caplog.at_level(logging.DEBUG, logger="livekit"):
+        handler.handle(record)
+        assert output.getvalue().strip() == expected
+    assert record.levelno == logging.WARNING

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import math
@@ -24,7 +25,7 @@ from ._generated.cli import (
 from ._generated.worker_options import ProcessOptions
 from .http import client as http_client
 from .job import JobExecutorType
-from .log import _add_global_log_fields, logger
+from .log import _add_global_log_fields, _libwebrtc_level, logger
 from .utils.aio import TaskSet, close_loop
 from .worker import AgentServer
 
@@ -141,6 +142,14 @@ class _LineHandler(logging.StreamHandler):  # type: ignore[type-arg]
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
+            level = _libwebrtc_level(record)
+            if level != record.levelno:
+                if level < self.level or not logging.getLogger(record.name).isEnabledFor(level):
+                    return
+                # Other handlers must still see the original severity.
+                record = copy.copy(record)
+                record.levelno = level
+                record.levelname = logging.getLevelName(level)
             encoding = getattr(self.stream, "encoding", None) or "utf-8"
             line = (self.format(record) + self.terminator).encode(encoding, "backslashreplace")
             try:
