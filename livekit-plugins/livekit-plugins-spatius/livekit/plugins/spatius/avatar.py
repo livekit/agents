@@ -18,17 +18,26 @@ import asyncio
 import json
 import math
 import os
+from collections import deque
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from functools import partial
+from typing import Any, Literal
+from weakref import WeakKeyDictionary
 
 from livekit import api, rtc
 from livekit.agents import (
     NOT_GIVEN,
     AgentSession,
     NotGivenOr,
+    RunContext,
+    ToolError,
+    UserStateChangedEvent,
     get_job_context,
+    llm,
     utils,
 )
+from livekit.agents.voice import SpeechHandle
 from livekit.agents.voice.avatar import (
     AudioSegmentEnd,
     AvatarSession as BaseAvatarSession,
@@ -37,10 +46,14 @@ from livekit.agents.voice.avatar import (
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 from spatius import (
     AudioFormat,
-    AvatarSession as SpatiusSDKSession,
+    AvatarSDKError,
     LiveKitEgressConfig,
+    LiveKitTransportConfig,
     OggOpusEncoderConfig,
-    new_avatar_session,
+    PrismSession,
+    SpectrumSession,
+    new_prism_session,
+    new_spectrum_session,
 )
 
 from .log import logger
@@ -71,6 +84,120 @@ class SpatiusException(Exception):
     """Exception raised for Spatius avatar integration errors."""
 
 
+class _ReplyFrame(rtc.AudioFrame):
+    """First frame of a reply with an explicit expression; shares its PCM buffer."""
+
+    def __init__(self, frame: rtc.AudioFrame, expression: str) -> None:
+        super().__init__(
+            frame.data, frame.sample_rate, frame.num_channels, frame.samples_per_channel
+        )
+        self.expression = expression
+
+
+class _SpectrumAudioOutput(QueueAudioOutput):
+    def __init__(self, session: AgentSession, sample_rate: int) -> None:
+        super().__init__(sample_rate=sample_rate, wait_playback_start=True)
+        self._session = session
+        self._expressions: WeakKeyDictionary[SpeechHandle, str] = WeakKeyDictionary()
+
+    def select_expression(self, speech: SpeechHandle, emotion: str) -> None:
+        if speech.done() or speech.interrupted:
+            raise SpatiusException("This reply has already ended")
+        if self._capturing and self._session.current_speech is speech:
+            raise SpatiusException("This reply's audio has already started")
+        self._expressions[speech] = emotion
+
+    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+        # At capture the scheduler still owns the handle; the forwarder runs independently.
+        if not self._capturing and (speech := self._session.current_speech) is not None:
+            expression = self._expressions.pop(speech, None)
+            if expression is not None and not speech.interrupted:
+                frame = _ReplyFrame(frame, expression)
+        await super().capture_frame(frame)
+
+
+class _SpectrumTurns:
+    """Order detected speech boundaries before reply audio, without interrupting on overlap."""
+
+    def __init__(self, sdk: SpectrumSession, on_error: Callable[[], None]) -> None:
+        self._sdk = sdk
+        self._on_error = on_error
+        self._listening = False
+        # None: no overlap; True/False: overlapping speech is ongoing/already ended.
+        self._overlap: bool | None = None
+        self._boundaries: deque[bool] = deque()
+        self._sender: asyncio.Task[None] | None = None
+        self._playback_stopped = asyncio.Event()
+        self._playback_stopped.set()
+        self._clear_epoch = 0
+        self._sending_segment = False
+        self.sent_segments = 0
+
+    def speech_changed(self, speaking: bool, *, busy: bool) -> None:
+        if speaking and busy:
+            self._overlap = True
+        elif not speaking and self._overlap is not None:
+            self._overlap = False
+        else:
+            self._set_listening(speaking)
+
+    def clearing(self) -> None:
+        self._clear_epoch += 1
+        self._sending_segment = False
+        self._playback_stopped.clear()
+
+    def playback_finished(self, *, interrupted: bool) -> None:
+        self._playback_stopped.set()
+        overlap, self._overlap = self._overlap, None
+        if overlap is True or (overlap is False and interrupted):
+            self._set_listening(True)
+            if not overlap:
+                self._set_listening(False)
+
+    def _set_listening(self, listening: bool) -> None:
+        if listening == self._listening:
+            return
+        self._listening = listening
+        self._boundaries.append(listening)
+        if self._sender is None or self._sender.done():
+            self._sender = asyncio.create_task(self._send_boundaries())
+
+    async def _send_boundaries(self) -> None:
+        try:
+            while self._boundaries:
+                if self._boundaries.popleft():
+                    await self._sdk.user_speak_start()
+                else:
+                    await self._sdk.user_speak_end()
+        except Exception as e:
+            logger.warning(
+                "failed to forward Spatius speech boundary; closing AgentSession", exc_info=e
+            )
+            self._on_error()
+
+    async def before_audio(self, *, end: bool) -> bool:
+        epoch = self._clear_epoch
+        await self._playback_stopped.wait()
+        if epoch != self._clear_epoch:
+            return False
+        # A greeting or scripted reply can start before LiveKit reports speech end.
+        if self._listening:
+            self._overlap = True
+            self._set_listening(False)
+        if self._sender is not None:
+            await asyncio.shield(self._sender)
+        if epoch != self._clear_epoch:
+            return False
+        if not self._sending_segment and not end:
+            self.sent_segments += 1
+        self._sending_segment = not end
+        return True
+
+    async def aclose(self) -> None:
+        if self._sender is not None:
+            await utils.aio.cancel_and_wait(self._sender)
+
+
 class AvatarSession(BaseAvatarSession):
     """A Spatius avatar session.
 
@@ -78,6 +205,10 @@ class AvatarSession(BaseAvatarSession):
     to Spatius motion server, it joins the LiveKit room to publish synchronized
     avatar audio and motion data. The worker reports playback started and finished
     back to the agent over LiveKit RPC.
+
+    Set ``model="spectrum"`` to forward user speech boundaries and select expressions
+    per reply. The default is ``"prism"``. If Spectrum loses its audio transport or
+    cannot confirm an interruption, the plugin shuts down the agent session.
 
     By default the ingress region is resolved automatically through the Spatius
     bootstrap API (``region="auto"``). Pass ``region`` or set the ``SPATIUS_REGION``
@@ -87,6 +218,7 @@ class AvatarSession(BaseAvatarSession):
     def __init__(
         self,
         *,
+        model: Literal["prism", "spectrum"] = "prism",
         api_key: NotGivenOr[str] = NOT_GIVEN,
         app_id: NotGivenOr[str] = NOT_GIVEN,
         avatar_id: NotGivenOr[str] = NOT_GIVEN,
@@ -105,6 +237,9 @@ class AvatarSession(BaseAvatarSession):
     ) -> None:
         super().__init__()
 
+        if model not in ("prism", "spectrum"):
+            raise SpatiusException(f"unsupported avatar model: {model}")
+        self._model = model
         self._api_key = _require(api_key, "SPATIUS_API_KEY", "api_key")
         self._app_id = _require(app_id, "SPATIUS_APP_ID", "app_id")
         self._avatar_id = _require(avatar_id, "SPATIUS_AVATAR_ID", "avatar_id")
@@ -153,7 +288,10 @@ class AvatarSession(BaseAvatarSession):
             else None
         )
 
-        self._spatius_session: SpatiusSDKSession | None = None
+        self._spatius_session: PrismSession | SpectrumSession | None = None
+        self._available_emotions: tuple[str, ...] = ()
+        self._reply_lock = asyncio.Lock()
+        self._turns: _SpectrumTurns | None = None
         self._audio: QueueAudioOutput | None = None
         self._forward_atask: asyncio.Task[None] | None = None
         self._interrupt_atask: asyncio.Task[None] | None = None
@@ -168,6 +306,50 @@ class AvatarSession(BaseAvatarSession):
     @property
     def provider(self) -> str:
         return "spatius"
+
+    @property
+    def available_emotions(self) -> tuple[str, ...]:
+        """Labels reported by the running Spectrum avatar, or an empty tuple otherwise."""
+        return () if self._closed else self._available_emotions
+
+    def set_reply_expression(self, emotion: str, *, speech_handle: SpeechHandle) -> None:
+        """Select an expression for this handle's next audio segment before its first frame."""
+        if self._closed or not isinstance(self._audio, _SpectrumAudioOutput):
+            raise SpatiusException("Reply expressions require a running Spectrum session")
+        if emotion not in self.available_emotions:
+            raise SpatiusException(f"Unsupported emotion; choose from {self.available_emotions}")
+        self._audio.select_expression(speech_handle, emotion)
+
+    def expression_tool(self) -> llm.RawFunctionTool:
+        """Build an opt-in LiveKit tool with this Spectrum avatar's expression vocabulary."""
+        if not self.available_emotions:
+            raise SpatiusException("Start a Spectrum avatar before creating its expression tool")
+
+        @llm.function_tool(
+            raw_schema={
+                "name": "set_reply_expression",
+                "description": "Choose a facial expression before speaking this reply. Skip for the default expression.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "emotion": {"type": "string", "enum": list(self.available_emotions)}
+                    },
+                    "required": ["emotion"],
+                    "additionalProperties": False,
+                },
+            }
+        )
+        async def select(raw_arguments: dict[str, object], context: RunContext) -> str:
+            emotion = raw_arguments.get("emotion")
+            if not isinstance(emotion, str):
+                raise ToolError("Provide one emotion label")
+            try:
+                self.set_reply_expression(emotion, speech_handle=context.speech_handle)
+            except SpatiusException as exc:
+                raise ToolError(str(exc)) from exc
+            return f"Selected {emotion} for this reply. Continue with the spoken answer."
+
+        return select
 
     async def start(
         self,
@@ -246,21 +428,35 @@ class AvatarSession(BaseAvatarSession):
                 .with_grants(grants)
                 .to_jwt()
             )
-        livekit_egress = LiveKitEgressConfig(
-            url=lk_url,
-            api_token=egress_token,
-            room_name=room_name,
-            publisher_id=self._avatar_identity,
-            extra_attributes={
-                ATTRIBUTE_PUBLISH_ON_BEHALF: agent_identity,
-                _LIVEKIT_AGENT_IDENTITY_ATTRIBUTE: agent_identity,
-            },
-            idle_timeout=self._idle_timeout_seconds,
-        )
-
         try:
             await super().start(agent_session, room)
-            self._spatius_session = new_avatar_session(
+            create_session: partial[PrismSession] | partial[SpectrumSession]
+            if self._model == "spectrum":
+                create_session = partial(
+                    new_spectrum_session,
+                    transport=LiveKitTransportConfig(
+                        url=lk_url,
+                        token=egress_token,
+                        agent_identity=agent_identity,
+                        idle_timeout=self._idle_timeout_seconds,
+                    ),
+                )
+            else:
+                create_session = partial(
+                    new_prism_session,
+                    livekit_egress=LiveKitEgressConfig(
+                        url=lk_url,
+                        api_token=egress_token,
+                        room_name=room_name,
+                        publisher_id=self._avatar_identity,
+                        extra_attributes={
+                            **attributes,
+                            _LIVEKIT_AGENT_IDENTITY_ATTRIBUTE: agent_identity,
+                        },
+                        idle_timeout=self._idle_timeout_seconds,
+                    ),
+                )
+            self._spatius_session = create_session(
                 api_key=self._api_key,
                 app_id=self._app_id,
                 avatar_id=self._avatar_id,
@@ -268,7 +464,6 @@ class AvatarSession(BaseAvatarSession):
                 console_endpoint_url=self._console_endpoint_url,
                 ingress_endpoint_url=self._ingress_endpoint_url,
                 expire_at=datetime.now(timezone.utc) + DEFAULT_SESSION_TTL,
-                livekit_egress=livekit_egress,
                 sample_rate=sample_rate,
                 bitrate=self._bitrate,
                 audio_format=self._audio_format,
@@ -280,7 +475,12 @@ class AvatarSession(BaseAvatarSession):
             await self._spatius_session.init()
             await self._spatius_session.start()
 
-            self._audio = QueueAudioOutput(sample_rate=sample_rate, wait_playback_start=True)
+            if isinstance(self._spatius_session, SpectrumSession):
+                detail = await self._spatius_session.get_avatar_detail()  # cached by SDK init()
+                self._available_emotions = detail.available_emotions
+                self._audio = _SpectrumAudioOutput(agent_session, sample_rate)
+            else:
+                self._audio = QueueAudioOutput(sample_rate=sample_rate, wait_playback_start=True)
             await self._audio.start()
             self._audio.on("clear_buffer", self._on_clear_buffer)  # type: ignore[arg-type]
 
@@ -292,6 +492,12 @@ class AvatarSession(BaseAvatarSession):
             )
             agent_session.on("close", self._on_session_close)
 
+            if isinstance(self._spatius_session, SpectrumSession):
+                self._turns = _SpectrumTurns(self._spatius_session, self._on_spatius_close)
+                agent_session.on("user_state_changed", self._on_user_state_changed)
+                if agent_session.user_state == "speaking":
+                    self._turns.speech_changed(True, busy=False)
+
             agent_session.output.replace_audio_tail(self._audio)
             self._forward_atask = asyncio.create_task(
                 self._forward_audio(), name="spatius_avatar_audio_forwarder"
@@ -302,6 +508,8 @@ class AvatarSession(BaseAvatarSession):
         except Exception as e:
             logger.debug("Spatius avatar session startup failed", exc_info=True)
             await self.aclose()
+            if isinstance(e, AvatarSDKError):
+                raise SpatiusException(str(e)) from e
             raise SpatiusException(
                 "Failed to start Spatius avatar session. Check Spatius credentials, LiveKit "
                 "room auth, region/endpoint URLs, and outbound network access. "
@@ -314,7 +522,19 @@ class AvatarSession(BaseAvatarSession):
         audio, spatius = self._audio, self._spatius_session
         try:
             async for item in audio:
-                if isinstance(item, rtc.AudioFrame):
+                if self._turns is not None:
+                    if isinstance(item, AudioSegmentEnd) and item.interrupted:
+                        continue  # the interrupt already ended this request
+                    if not await self._turns.before_audio(end=isinstance(item, AudioSegmentEnd)):
+                        continue  # cleared while waiting for a boundary or playback acknowledgement
+                    if self._aclose_atask is not None or self._closed:
+                        return
+                if isinstance(item, _ReplyFrame) and isinstance(spatius, SpectrumSession):
+                    # An interrupt must not land between opening a reply and its first audio.
+                    async with self._reply_lock:
+                        await spatius.begin_reply(item.expression)
+                        await spatius.send_audio(audio=bytes(item.data), end=False)
+                elif isinstance(item, rtc.AudioFrame):
                     await spatius.send_audio(audio=bytes(item.data), end=False)
                 elif isinstance(item, AudioSegmentEnd):
                     await spatius.send_audio(audio=b"", end=True)
@@ -324,6 +544,16 @@ class AvatarSession(BaseAvatarSession):
             # the ingress connection likely dropped; the SDK on_close callback
             # tears the session down and releases any pending playback
             logger.warning("Spatius avatar audio forwarding stopped", exc_info=True)
+            if self._turns is not None:
+                self._on_spatius_close()  # begin_reply can also fail before sending any audio
+
+    def _on_user_state_changed(self, ev: UserStateChangedEvent) -> None:
+        if self._turns is None or self._audio is None:
+            return
+        if ev.new_state == "speaking" or ev.old_state == "speaking":
+            self._turns.speech_changed(
+                ev.new_state == "speaking", busy=self._audio._pending_playback_count > 0
+            )
 
     def _on_playback_started_rpc(self, data: rtc.RpcInvocationData) -> str:
         if not self._is_avatar_caller(data, "playback-started"):
@@ -355,14 +585,23 @@ class AvatarSession(BaseAvatarSession):
             "Spatius avatar playback finished",
             extra={"playback_position": playback_position, "interrupted": interrupted},
         )
-        # forward every notification to the base AudioOutput, which does the 1:1
-        # segment accounting and ignores extras on its own
-        self._cancel_clear_buffer_timeout()
         if self._audio is not None:
+            if self._turns is not None:
+                if not self._turns.sent_segments:
+                    return "ok"
+                self._turns.sent_segments -= 1
             self._audio.notify_playback_finished(
                 playback_position=max(0.0, playback_position),
                 interrupted=interrupted,
             )
+            if self._turns is not None:
+                if self._clear_buffer_timer is not None:
+                    if self._turns.sent_segments:
+                        return "ok"  # other cleared segments still await their playback RPC
+                    self._turns.playback_finished(interrupted=True)
+                elif not self._audio._pending_playback_count:
+                    self._turns.playback_finished(interrupted=False)
+        self._cancel_clear_buffer_timeout()
         return "ok"
 
     def _is_avatar_caller(self, data: rtc.RpcInvocationData, event: str) -> bool:
@@ -385,6 +624,14 @@ class AvatarSession(BaseAvatarSession):
         if self._audio is None or self._audio._pending_playback_count == 0:
             return
 
+        if self._turns is not None:
+            self._turns.clearing()
+            # No remote playback RPC will arrive for frames discarded before their first send.
+            for _ in range(self._audio._pending_playback_count - self._turns.sent_segments):
+                self._audio.notify_playback_finished(playback_position=0.0, interrupted=True)
+            if not self._turns.sent_segments:
+                self._turns.playback_finished(interrupted=True)
+                return
         if self._spatius_session is not None and (
             self._interrupt_atask is None or self._interrupt_atask.done()
         ):
@@ -399,6 +646,10 @@ class AvatarSession(BaseAvatarSession):
         self._clear_buffer_timer = None
         if self._audio is None or self._audio._pending_playback_count == 0:
             return
+        if self._turns is not None:
+            logger.warning("Spatius did not confirm the interruption; closing AgentSession")
+            self._on_spatius_close()
+            return
         logger.warning("no Spatius playback-finished RPC after interrupt; marking playout done")
         self._audio.notify_playback_finished(playback_position=0.0, interrupted=True)
         self._audio._reset_playback_count()
@@ -412,7 +663,8 @@ class AvatarSession(BaseAvatarSession):
         if self._spatius_session is None:
             return
         try:
-            req_id = await self._spatius_session.interrupt()
+            async with self._reply_lock:
+                req_id = await self._spatius_session.interrupt()
             logger.debug("interrupted Spatius avatar playback", extra={"request_id": req_id})
         except Exception:
             logger.debug("failed to interrupt Spatius avatar", exc_info=True)
@@ -424,6 +676,9 @@ class AvatarSession(BaseAvatarSession):
         if self._closed or self._aclose_atask is not None:
             return
         logger.warning("Spatius avatar session closed unexpectedly")
+        if self._turns is not None and self._agent_session is not None:
+            # Draining would wait for playback RPCs that Spectrum can no longer deliver.
+            self._agent_session.shutdown(drain=False)
         self._aclose_atask = asyncio.create_task(self.aclose())
 
     def _on_session_close(self, _: Any) -> None:
@@ -443,6 +698,9 @@ class AvatarSession(BaseAvatarSession):
             self._audio_format == AudioFormat.OGG_OPUS
             and sample_rate not in SUPPORTED_OPUS_SAMPLE_RATES
         ):
+            if self._sample_rate is None:
+                # LiveKit resamples TTS frames to the audio output's rate.
+                return DEFAULT_SAMPLE_RATE
             supported = ", ".join(str(rate) for rate in sorted(SUPPORTED_OPUS_SAMPLE_RATES))
             raise SpatiusException(
                 f"Ogg Opus encoding supports sample rates: {supported} Hz; got {sample_rate} Hz"
@@ -465,6 +723,8 @@ class AvatarSession(BaseAvatarSession):
 
         if self._agent_session is not None:
             self._agent_session.off("close", self._on_session_close)
+            if self._turns is not None:
+                self._agent_session.off("user_state_changed", self._on_user_state_changed)
 
         self._cancel_clear_buffer_timeout()
         if self._interrupt_atask is not None:
@@ -473,6 +733,9 @@ class AvatarSession(BaseAvatarSession):
         if self._forward_atask is not None:
             await utils.aio.cancel_and_wait(self._forward_atask)
             self._forward_atask = None
+        if self._turns is not None:
+            await self._turns.aclose()
+            self._turns = None
 
         # release any segment still awaiting a playback-finished RPC so that
         # AgentSession.wait_for_playout() cannot hang during teardown
