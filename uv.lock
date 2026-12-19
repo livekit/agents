@@ -75,6 +75,7 @@ members = [
     "livekit-plugins-inworld",
     "livekit-plugins-kalpa",
     "livekit-plugins-keyframe",
+    "livekit-plugins-klassifier",
     "livekit-plugins-krisp",
     "livekit-plugins-langchain",
     "livekit-plugins-lemonslice",
@@ -131,7 +132,10 @@ members = [
     "livekit-plugins-zoom-ai",
 ]
 default-groups = ["dev", "typing"]
-constraints = [{ name = "onnxruntime", marker = "python_full_version < '3.11'", specifier = "<1.24" }]
+constraints = [
+    { name = "onnxruntime", marker = "python_full_version < '3.11'", specifier = "<1.24" },
+    { name = "orjson", specifier = "<0" },
+]
 
 [manifest.dependency-groups]
 dev = [
@@ -3840,6 +3844,33 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [{ name = "livekit-agents", editable = "livekit-agents" }]
+
+[[package]]
+name = "livekit-plugins-klassifier"
+source = { editable = "livekit-plugins/livekit-plugins-klassifier" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "livekit-agents" },
+    { name = "python-socketio", extra = ["asyncio-client"] },
+]
+
+[package.optional-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiohttp", specifier = ">=3.10" },
+    { name = "livekit-agents", editable = "livekit-agents" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
+    { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24" },
+    { name = "python-socketio", extras = ["asyncio-client"], specifier = ">=5.11" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
+]
+provides-extras = ["dev"]
 
 [[package]]
 name = "livekit-plugins-krisp"
