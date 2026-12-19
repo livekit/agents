@@ -1180,3 +1180,46 @@ async def test_completed_function_call_is_emitted(transport_kind: str, status: s
     assert [(c.name, c.arguments) for c in tool_calls] == [
         ("set_temperature", '{"temperature": 21}')
     ]
+
+
+class _GoesQuietWS(_RecordingWS):
+    """Sends the given frames, then never sends another."""
+
+    def __init__(self, frames: list[dict]) -> None:
+        super().__init__({})
+        self._frames = list(frames)
+
+    async def receive(self, timeout: float | None = None) -> _FakeWSMsg:
+        if self._frames:
+            return _FakeWSMsg(json.dumps(self._frames.pop(0)))
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize(
+    ("frames", "where"),
+    [
+        ([], "before the first event (model=gpt-4.1, 0 events"),
+        ([_RESPONSE_CREATED], "after 'response.created' (model=gpt-4.1, 1 events"),
+    ],
+    ids=["silent", "after-created"],
+)
+async def test_ws_idle_timeout_says_where_the_stream_stalled(
+    frames: list[dict], where: str
+) -> None:
+    """The timeout names the last event seen, so a provider that never starts the
+    response reads differently from one that stalls partway."""
+    transport = _make_transport()
+    _use_connections(transport, _GoesQuietWS(frames))
+
+    with pytest.raises(APIConnectionError) as exc_info:
+        async for _ in transport.generate_response(
+            {"type": "response.create", "model": "gpt-4.1"}, receive_timeout=2.0
+        ):
+            pass
+
+    message = str(exc_info.value)
+    assert message.startswith("timed out waiting for a Responses WebSocket event: none for 2.0s ")
+    assert where in message
+    assert "caused by" not in message
