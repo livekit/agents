@@ -114,92 +114,34 @@ def test_cp1252_console_keeps_unicode_messages_and_exception_text(
         output.detach()
 
 
-_OPUS = "{payload_type: 111, codec: {mime_type: audio/opus, parameters: {useinbandfec: 1}}}"
-_DTX = _OPUS.replace("useinbandfec", "usedtx: 1, useinbandfec")
-_COLLISION = (
-    f"A BUNDLE group contains a codec collision between {_DTX} and {_OPUS}. "
-    "All codecs must share the same type."
-)
-_FEEDBACK = "Warning: Inconsistent congestion control feedback types, ignoring all."
-
-
-def _rtc_record(
-    target: str, level: int, detail: str, source: str = "sdp_offer_answer.cc"
-) -> logging.LogRecord:
-    return logging.LogRecord(
-        "livekit",
-        level,
-        "",
-        0,
-        "%s:%s:%s - %s",
-        (target, 67, "module", f"({source}:575): {detail}"),
-        None,
-    )
-
-
-@pytest.mark.parametrize(
-    ("target", "detail", "expected"),
-    [
-        ("libwebrtc", _COLLISION, "WARNING"),
-        ("libwebrtc", "Bundled payload type collision: " + _COLLISION, "WARNING"),
-        ("libwebrtc", _COLLISION.replace(_OPUS, _DTX.replace("usedtx", "stereo")), "WARNING"),
-        ("libwebrtc", _FEEDBACK, "WARNING"),
-        ("libwebrtc", _COLLISION.replace("useinbandfec: 1", "useinbandfec: 0", 1), "ERROR"),
-        ("libwebrtc", "FFmpeg H.264 decoder not found.", "ERROR"),
-        ("livekit", _FEEDBACK, "ERROR"),
-    ],
-)
-def test_cli_libwebrtc_errors(target: str, detail: str, expected: str) -> None:
-    output = io.StringIO()
-    handler = cli._LineHandler()
-    handler.setStream(output)
-    handler.setFormatter(logging.Formatter("%(levelname)s"))
-    record = _rtc_record(target, logging.ERROR, detail)
-    handler.handle(record)
-    assert output.getvalue().strip() == expected
-    assert record.levelname == "ERROR"
-
-
-def test_cli_respects_handler_threshold_after_libwebrtc_downgrade() -> None:
-    output = io.StringIO()
-    handler = cli._LineHandler()
-    handler.setStream(output)
-    handler.setLevel(logging.ERROR)
-    handler.handle(_rtc_record("libwebrtc", logging.ERROR, _FEEDBACK))
-    assert not output.getvalue()
-
-
-@pytest.mark.parametrize(
-    ("source", "detail", "expected"),
-    [
-        ("peer_connection.cc", "Candidate has an unknown component: Cand[:123:2:udp:1:]", "DEBUG"),
-        (
-            "peer_connection.cc",
-            "Candidate has an unknown component: Cand[:123:1:udp:2:]",
-            "WARNING",
-        ),
-        (
-            "webrtc_video_engine.cc",
-            "Factory produced duplicate codecs, ignoring [96:video/VP8]",
-            "DEBUG",
-        ),
-        ("webrtc_video_engine.cc", "Failed to configure codec", "WARNING"),
-    ],
-)
-def test_cli_libwebrtc_warnings(
-    source: str, detail: str, expected: str, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("debug", [None, "false", "0", "1", " True "])
+def test_cli_libwebrtc_logs_require_rtc_debug(
+    debug: str | None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    if debug is None:
+        monkeypatch.delenv("LIVEKIT_RTC_DEBUG", raising=False)
+    else:
+        monkeypatch.setenv("LIVEKIT_RTC_DEBUG", debug)
+
     output = io.StringIO()
-    handler = cli._LineHandler()
-    handler.setStream(output)
-    handler.setFormatter(logging.Formatter("%(levelname)s"))
-    record = _rtc_record("libwebrtc", logging.WARNING, detail, source)
-    with caplog.at_level(logging.WARNING, logger="livekit"):
-        handler.handle(record)
-        assert output.getvalue().strip() == ("" if expected == "DEBUG" else expected)
-    output.truncate(0)
-    output.seek(0)
-    with caplog.at_level(logging.DEBUG, logger="livekit"):
-        handler.handle(record)
-        assert output.getvalue().strip() == expected
-    assert record.levelno == logging.WARNING
+    monkeypatch.setattr(sys, "stdout", output)
+    handler = cli.setup_logging("info", "json")
+    rtc = logging.getLogger("livekit")
+    fmt = "%s:%s:%s - %s"
+    try:
+        rtc.warning(fmt, "libwebrtc", 67, "module", "candidate warning")
+        rtc.error(fmt, "libwebrtc", 67, "module", "codec error")
+        rtc.error(fmt, "livekit_client", 67, "module", "connection error")
+        logging.getLogger("customer").warning(fmt, "libwebrtc", 67, "module", "app warning")
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+
+    lines = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert "connection error" in lines[-2]["message"]
+    assert "app warning" in lines[-1]["message"]
+    expected = ["WARNING", "ERROR"] if debug in ("1", " True ") else []
+    assert [line["level"] for line in lines[:-2]] == expected
+    # Application handlers still receive the original records.
+    assert "candidate warning" in caplog.text
+    assert "codec error" in caplog.text
