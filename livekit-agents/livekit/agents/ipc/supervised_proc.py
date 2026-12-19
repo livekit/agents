@@ -289,7 +289,7 @@ class SupervisedProc(ABC):
 
             if init_res.error:
                 raise RuntimeError(f"process initialization failed: {init_res.error}")
-            else:
+            elif not self._initialize_fut.done():
                 self._initialize_fut.set_result(None)
 
             elapsed_time = time.perf_counter() - start_time
@@ -299,15 +299,17 @@ class SupervisedProc(ABC):
                 extra={**self.logging_extra(), "elapsed_time": round(elapsed_time, 2)},
             )
         except asyncio.TimeoutError:
-            self._initialize_fut.set_exception(
-                asyncio.TimeoutError("process initialization timed out")
-            )
+            if not self._initialize_fut.done():
+                self._initialize_fut.set_exception(
+                    asyncio.TimeoutError("process initialization timed out")
+                )
             await self._send_dump_signal()
             await self._send_kill_signal()
             raise
         except Exception as e:
             # should be channel.ChannelClosed most of the time (or init_res error)
-            self._initialize_fut.set_exception(e)
+            if not self._initialize_fut.done():
+                self._initialize_fut.set_exception(e)
             raise
 
     async def aclose(self) -> None:
