@@ -14,11 +14,11 @@
 
 ## Examples
 
-Select a model to open its recording. **LOCO 1** and **LOCO 2** render in the browser. **HEAD 1** is a research preview. **HOMO 1** shows a presenter speaking and gesturing.
+Select a model to play its recording with sound. **LOCO 1** and **LOCO 2** render in the browser. **HEAD 1** is a research preview. **HOMO 1** shows a presenter speaking and gesturing.
 
 | LOCO 1 | LOCO 2 | HEAD 1 | HOMO 1 |
 | :---: | :---: | :---: | :---: |
-| [![Play LOCO 1](./assets/lam.gif)](./assets/lam.mp4) | [![Play LOCO 2 with the Atrium portrait](./assets/atrium.gif)](./assets/atrium.mp4) | [![Play HEAD 1](./assets/head-1.gif)](https://media.humanlike.co/avatars/demo/head-1-float-03863980.mp4) | [![Play HOMO 1](./assets/homo-1.gif)](https://media.humanlike.co/avatars/demo/homo-1-cap-c09ce822.mp4) |
+| [![Play LOCO 1](./assets/lam.gif)](https://media.humanlike.co/avatars/speak/minas_kontis-5e07967c.mp4) | [![Play LOCO 2 with the Atrium portrait](./assets/atrium.gif)](https://media.humanlike.co/avatars/speak/uika_minas_atrium-99bd490d.mp4) | [![Play HEAD 1](./assets/head-1.gif)](https://media.humanlike.co/avatars/demo/head-1-float-03863980.mp4) | [![Play HOMO 1](./assets/homo-1.gif)](https://media.humanlike.co/avatars/demo/homo-1-cap-c09ce822.mp4) |
 
 <p align="center">
   <a href="https://avatars.humanlike.co/uika-minas-atrium?media=3d"><img src="./assets/interactive-demo.svg" alt="Try interactive 3D demo" width="268" height="48"></a>
@@ -26,7 +26,7 @@ Select a model to open its recording. **LOCO 1** and **LOCO 2** render in the br
 
 **Photorealistic 3D.** In the online demo, select **Speak** to hear a sample. To rotate the head, open [`assets/avatars.html`](./assets/avatars.html) in a browser from your local checkout. Choose LOCO 1 or LOCO 2, select **Play voice** and drag the face. The local viewer needs WebGL 2 and internet access. No API key or LiveKit room is required.
 
-See [model availability](#models) for integration examples.
+See [model availability](#models) for integration examples. The [LOCO 1](./assets/lam.mp4) and [LOCO 2](./assets/atrium.mp4) clips in this repository include the turns shown above.
 
 ## Quickstart
 
@@ -137,7 +137,7 @@ avatar = humanlike.AvatarSession(version=2, avatar_id="uika_minas_webcam")
 
 | [Default](https://avatars.humanlike.co/uika-minas-kontis) | [Webcam](https://avatars.humanlike.co/uika-minas-webcam) |
 | :---: | :---: |
-| [![Play the default LOCO 2 portrait](./assets/uika.gif)](./assets/uika.mp4) | [![Play the Webcam portrait](./assets/webcam.gif)](./assets/webcam.mp4) |
+| [![Play the default LOCO 2 portrait](./assets/uika.gif)](https://media.humanlike.co/avatars/speak/uika_minas_kontis-5a10140b.mp4) | [![Play the Webcam portrait](./assets/webcam.gif)](https://media.humanlike.co/avatars/speak/uika_minas_webcam-bb5c235a.mp4) |
 
 Pass `uika_minas_kontis` for Default or `uika_minas_webcam` for Webcam. The [Atrium portrait](https://avatars.humanlike.co/uika-minas-atrium) in the LOCO example uses `uika_minas_atrium`. Browse the [avatar gallery](https://avatars.humanlike.co/) for more examples.
 
