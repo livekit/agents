@@ -96,6 +96,7 @@ def _add_global_log_fields(handler: logging.Handler) -> None:
         handler.addFilter(_global_log_fields_filter)
 
 
+# TODO: Remove these rules as the upstream fixes land.
 _COMPONENT_2 = re.compile(r"Candidate has an unknown component: Cand\[[^:]*:[^:]*:2:")
 _COLLISION = "A BUNDLE group contains a codec collision between "
 _FEEDBACK = "Warning: Inconsistent congestion control feedback types, ignoring all."
@@ -123,7 +124,6 @@ def _known_opus_collision(text: str) -> bool:
     return first - second == {"usedtx: 1"} and second - first in (set(), {"stereo: 1"})
 
 
-# TODO: Remove these rules as the upstream fixes land.
 def _libwebrtc_level(record: logging.LogRecord) -> int:
     # The RTC FFI passes target, line, module and message as separate logging arguments.
     if record.name != "livekit" or record.msg != "%s:%s:%s - %s":
