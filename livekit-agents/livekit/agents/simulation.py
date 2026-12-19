@@ -28,8 +28,18 @@ __all__ = [
     "SimulationMode",
     "ScenarioUserdata",
     "SimulationVerdict",
+    "SimulationAssertion",
     "SimulationContext",
 ]
+
+
+@dataclass(frozen=True)
+class SimulationAssertion:
+    """Bounded JSON-safe local assertion record."""
+
+    check_id: str
+    success: bool
+    details_json: str
 
 
 @dataclass
@@ -61,6 +71,7 @@ class SimulationContext:
         self._run: proto.SimulationRun | None = None
         self._simulator_verdict: SimulationVerdict | None = None
         self._user_verdict: SimulationVerdict | None = None
+        self._assertions: list[SimulationAssertion] = []
 
     @property
     def scenario(self) -> proto.Scenario:
@@ -135,6 +146,26 @@ class SimulationContext:
             return {}
         data: ScenarioUserdata = json.loads(self._scenario.userdata)
         return data
+
+    @property
+    def assertions(self) -> tuple[SimulationAssertion, ...]:
+        """Local assertion records; not sent to the simulation service."""
+        return tuple(self._assertions)
+
+    def record_assertion(
+        self, check_id: str, success: bool, *, details: dict[str, Any] | None = None,
+        reason: str = "",
+    ) -> None:
+        """Record an application check; successful checks never undo a veto."""
+        if not check_id or len(check_id) > 128 or len(self._assertions) >= 100:
+            raise ValueError("invalid check ID or assertion limit reached")
+        payload = json.dumps(details if details is not None else {}, allow_nan=False,
+                             sort_keys=True)
+        if len(payload.encode("utf-8")) > 4096:
+            raise ValueError("assertion details exceed 4096 bytes")
+        self._assertions.append(SimulationAssertion(check_id, success, payload))
+        if not success:
+            self.fail(reason or check_id)
 
     def fail(self, reason: str = "") -> None:
         """Veto this run from your own checks (e.g. final DB state diverged).
