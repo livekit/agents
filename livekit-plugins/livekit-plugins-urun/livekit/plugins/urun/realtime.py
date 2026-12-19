@@ -28,8 +28,10 @@ WebSocket protocol:
 - ``session.update`` carrying the agent's ``instructions``, its function
   ``tools``, ``tool_choice`` and ``output_modalities: ["audio"]`` (the
   agent's replies are spoken), sent when the agent configures the session
-  and again first thing on every reconnect. A session with no instructions
-  and no tools sends none and keeps the endpoint's default behavior;
+  and again first thing on every reconnect. The server merges each update
+  into the session, so once configured every update carries all three
+  fields, ``null`` instructions and an empty tool list included. A session
+  never configured sends none and keeps the endpoint's default behavior;
 - continuous ``input_audio_buffer.append`` of 24 kHz mono PCM16, silence
   included — the server runs its own VAD and never asks the client to
   commit or clear;
@@ -68,8 +70,11 @@ LiveKit adapter capabilities:
   turn itself (``auto_tool_reply_generation=True``).
 - **Instructions and tools sync**: ``update_instructions`` and
   ``update_tools`` send a ``session.update``; ``update_chat_ctx`` sends
-  only the outputs of the server's open function calls — the server owns
-  the rest of the conversation.
+  the outputs of the server's open function calls and new user text
+  messages, which the server answers as typed turns. The server owns the
+  rest of the conversation: the history an agent starts with stays local.
+- **Reply instructions**: the server starts its own replies, so
+  ``generate_reply(instructions=...)`` fails with ``RealtimeError``.
 """
 
 from __future__ import annotations
@@ -297,8 +302,15 @@ class RealtimeSession(llm.RealtimeSession):
         self._tools = llm.ToolContext.empty()
         self._tool_choice: llm.ToolChoice | None = None
         self._instructions: str | None = None
+        # set once a session.update went out: from then on every update
+        # carries every field, since the server merges updates and an
+        # omitted field keeps its old value
+        self._configured = False
         # call ids of server function calls whose output has not been sent
         self._open_calls: set[str] = set()
+        # ids of the caller turns the server transcribed: the session puts
+        # them in the chat context, and they are not typed turns to send back
+        self._server_user_items: set[str] = set()
         # a reconnect replays the session configuration before anything else
         self._connections = 0
         # set once the server listens on the current connection
@@ -342,8 +354,9 @@ class RealtimeSession(llm.RealtimeSession):
         """Return once the server has started this session and applied its
         configuration: its ``session.updated``, or its ``session.created``
         when there was nothing to configure. The server may queue a new
-        session first, and caller audio sent before then is not heard. A
-        reconnect waits again."""
+        session first; it buffers the audio sent while queued, up to a
+        bounded backlog, and replays it once the session starts. A reconnect
+        waits again."""
         await self._ready.wait()
 
     # -- context sync --------------------------------------------------------
@@ -362,7 +375,10 @@ class RealtimeSession(llm.RealtimeSession):
         if utils.is_given(tools):
             self._tools = llm.ToolContext(tools)
         if utils.is_given(chat_ctx):
-            await self.update_chat_ctx(chat_ctx)
+            # the history the agent starts with stays local: the server
+            # session starts its own conversation, and a user message sent
+            # to it is a new turn it answers
+            self._chat_ctx = chat_ctx.copy()
         self._send_session_update()
 
     async def update_instructions(self, instructions: str) -> None:
@@ -370,8 +386,10 @@ class RealtimeSession(llm.RealtimeSession):
         self._send_session_update()
 
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
-        # the server keeps its own conversation; the only items it needs from
-        # the client are the outputs of the function calls it made
+        # the server keeps its own conversation; it takes from the client the
+        # outputs of the function calls it made and new user text messages,
+        # each a typed turn it answers like speech
+        known = {item.id for item in self._chat_ctx.items} | self._server_user_items
         for item in chat_ctx.items:
             if item.type == "function_call_output" and item.call_id in self._open_calls:
                 self._open_calls.discard(item.call_id)
@@ -382,6 +400,22 @@ class RealtimeSession(llm.RealtimeSession):
                             "type": "function_call_output",
                             "call_id": item.call_id,
                             "output": item.output,
+                        },
+                    }
+                )
+            elif (
+                item.type == "message"
+                and item.role == "user"
+                and item.id not in known
+                and (text := item.text_content)
+            ):
+                self.send_event(
+                    {
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": text}],
                         },
                     }
                 )
@@ -398,23 +432,30 @@ class RealtimeSession(llm.RealtimeSession):
 
     def _session_update_event(self) -> dict | None:
         """The session's configuration as one ``session.update``, or ``None``
-        when there is nothing to configure (the endpoint's defaults hold)."""
-        session: dict = {}
-        if self._instructions:
-            session["instructions"] = self._instructions
+        while the session was never configured and there is nothing to
+        configure (the endpoint's defaults hold).
+
+        The server merges each update into the session, so a configured
+        session sends every field: ``null`` instructions and an empty tool
+        list reset what an earlier update set."""
         tools = _tool_schemas(self._tools.flatten())
-        if tools:
-            session["tools"] = tools
-        if not session:
+        if not self._configured and not self._instructions and not tools:
             return None
-        if isinstance(self._tool_choice, str) and self._tool_choice in _TOOL_CHOICES:
-            session["tool_choice"] = self._tool_choice
+        session: dict = {
+            "type": "realtime",
+            "instructions": self._instructions or None,
+            "tools": tools,
+        }
+        tool_choice = "auto" if self._tool_choice is None else self._tool_choice
+        if isinstance(tool_choice, str) and tool_choice in _TOOL_CHOICES:
+            session["tool_choice"] = tool_choice
         session["output_modalities"] = ["audio"]
-        return {"type": "session.update", "session": {"type": "realtime", **session}}
+        return {"type": "session.update", "session": session}
 
     def _send_session_update(self) -> None:
         event = self._session_update_event()
         if event is not None:
+            self._configured = True
             self.send_event(event)
 
     # -- audio in -----------------------------------------------------------
@@ -430,13 +471,14 @@ class RealtimeSession(llm.RealtimeSession):
                 )
 
     def _resample_audio(self, frame: rtc.AudioFrame) -> list[rtc.AudioFrame]:
+        # the resampler keeps the channel count, so a stereo input is mixed
+        # down first
+        frame = utils.audio.downmix_to_mono(frame)
         if self._input_resampler:
             if frame.sample_rate != self._input_resampler._input_rate:
                 self._input_resampler = None
 
-        if self._input_resampler is None and (
-            frame.sample_rate != SAMPLE_RATE or frame.num_channels != NUM_CHANNELS
-        ):
+        if self._input_resampler is None and frame.sample_rate != SAMPLE_RATE:
             self._input_resampler = rtc.AudioResampler(
                 input_rate=frame.sample_rate,
                 output_rate=SAMPLE_RATE,
@@ -466,6 +508,18 @@ class RealtimeSession(llm.RealtimeSession):
         tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN,
         tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN,
     ) -> asyncio.Future[GenerationCreatedEvent]:
+        if utils.is_given(instructions) and instructions:
+            # the server starts its replies on its own and takes no
+            # per-reply configuration; dropping the instructions would
+            # answer something other than what was asked
+            refused: asyncio.Future[GenerationCreatedEvent] = asyncio.Future()
+            refused.set_exception(
+                llm.RealtimeError(
+                    "uRun realtime voice takes no per-reply instructions; "
+                    "set the agent's instructions instead"
+                )
+            )
+            return refused
         event_id = utils.shortuuid("response_create_")
         fut: asyncio.Future[GenerationCreatedEvent] = asyncio.Future()
         self._generate_reply_futures[event_id] = fut
@@ -508,6 +562,19 @@ class RealtimeSession(llm.RealtimeSession):
         self._closing = True
         self._close_current_generation("session closed")
         self._msg_ch.close()
+        # the queued events drain first, within the same bound as the close
+        # handshake: a peer that stops reading without closing would hold a
+        # send forever, and the shutdown with it
+        timeout = self._opts.conn_options.timeout
+        done, _ = await asyncio.wait({self._main_atask}, timeout=timeout)
+        if not done:
+            unsent = self._msg_ch.qsize() + (self._pending_send is not None)
+            await utils.aio.cancel_and_wait(self._main_atask)
+            self._discard_pending()
+            raise APIConnectionError(
+                f"uRun realtime voice stopped taking events; closed with {unsent} "
+                f"queued events unsent after {timeout}s"
+            )
         await self._main_atask
 
     def _close_current_generation(self, reason: str | None = None) -> None:
@@ -580,6 +647,9 @@ class RealtimeSession(llm.RealtimeSession):
                 self._emit_error(e, recoverable=False)
                 raise
         # the send channel is closed (aclose): drain cleanly
+        self._discard_pending()
+
+    def _discard_pending(self) -> None:
         self._close_current_generation("session closed")
         for fut in self._generate_reply_futures.values():
             if not fut.done():
@@ -929,6 +999,7 @@ class RealtimeSession(llm.RealtimeSession):
         ).strip()
         if not isinstance(item_id, str) or not transcript:
             return
+        self._server_user_items.add(item_id)
         self.emit(
             "input_audio_transcription_completed",
             InputTranscriptionCompleted(item_id=item_id, transcript=transcript, is_final=True),

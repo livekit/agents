@@ -17,7 +17,9 @@ that accepts microphone audio and streams a scripted reply:
   never a ``speech_started``;
 - a function-call turn ends its response with a ``function_call`` output
   item, waits for the client's ``function_call_output`` and then speaks
-  its reply in a new server-initiated response.
+  its reply in a new server-initiated response;
+- a typed user message (``conversation.item.create`` with ``input_text``)
+  fires the next scripted reply, as speech does.
 
 The tests check the audio delivered to the session's output, the transcript
 in its history, and closure of the WebSocket and generation streams.
@@ -129,6 +131,8 @@ class FakeVoiceHub:
         self.appended: list[bytes] = []
         self.replies: list[str] = []
         self.function_calls: list[dict] = []
+        self.typed: list[str] = []
+        """Text of the typed user turns the client sent."""
         self.ws_closed = False
         self.conn_closed: dict[int, bool] = {}
         """Handler finished for connection index — its socket is done."""
@@ -231,6 +235,16 @@ class FakeVoiceHub:
                 turn = awaiting_output[1]
                 awaiting_output = None
                 await self._fire_turn(ws, {**turn, "function_call": None})
+                continue
+            if (
+                event.get("type") == "conversation.item.create"
+                and item.get("type") == "message"
+                and item.get("role") == "user"
+            ):
+                # a typed turn: the engine answers it like speech
+                self.typed.append(item["content"][0]["text"])
+                if turns:
+                    await self._fire_turn(ws, turns.popleft())
                 continue
             if event.get("type") != "input_audio_buffer.append":
                 continue
@@ -681,6 +695,8 @@ async def test_native_turn_and_closure(hub: FakeVoiceHub) -> None:
         "session": {
             "type": "realtime",
             "instructions": INSTRUCTIONS,
+            "tools": [],
+            "tool_choice": "auto",
             "output_modalities": ["audio"],
         },
     }, hub.wire[0]
@@ -779,7 +795,7 @@ async def test_context_sync_sends_only_the_session_configuration(hub: FakeVoiceH
         await session.update_chat_ctx(llm.ChatContext.empty())
         await session.update_tools([])
         await session.update_instructions("")
-        session.update_options(tool_choice="auto")
+        session.update_options(tool_choice="none")
         # the instructions configure the session, with the stored tool_choice
         await session.update_instructions(INSTRUCTIONS)
         # a choice the voice agent cannot honor is not sent
@@ -798,10 +814,11 @@ async def test_context_sync_sends_only_the_session_configuration(hub: FakeVoiceH
         configured = {
             "type": "realtime",
             "instructions": INSTRUCTIONS,
+            "tools": [],
             "output_modalities": ["audio"],
         }
         assert hub.wire == [
-            {"type": "session.update", "session": {**configured, "tool_choice": "auto"}},
+            {"type": "session.update", "session": {**configured, "tool_choice": "none"}},
             {"type": "session.update", "session": configured},
             {"type": "input_audio_buffer.append", "audio": hub.wire[-1].get("audio")},
         ], hub.wire
@@ -809,6 +826,44 @@ async def test_context_sync_sends_only_the_session_configuration(hub: FakeVoiceH
         await session.aclose()
         await model.aclose()
     assert hub.ws_closed
+
+
+@pytest.mark.asyncio
+async def test_cleared_settings_are_reset_on_the_server(hub: FakeVoiceHub) -> None:
+    """The server merges each session.update into the session, so clearing
+    the instructions, the tools or the tool choice sends an explicit reset:
+    null instructions, an empty tool list and the default tool choice."""
+
+    @function_tool
+    async def get_weather(city: str) -> str:
+        """Look up the current weather for a city.
+
+        Args:
+            city: The city name.
+        """
+        return f"Sunny in {city}"
+
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url)
+    session = model.session()
+    try:
+        await session.update_instructions(INSTRUCTIONS)
+        await session.update_tools([get_weather])
+        session.update_options(tool_choice="none")
+        await session.update_tools([])
+        await session.update_instructions("")
+        session.update_options(tool_choice=None)
+        for _ in range(100):
+            if len(hub.wire) >= 6:
+                break
+            await asyncio.sleep(0.01)
+
+        sent = [event["session"] for event in hub.wire]
+        assert [s["tool_choice"] for s in sent] == ["auto", "auto", "none", "none", "none", "auto"]
+        assert [len(s["tools"]) for s in sent] == [0, 1, 1, 0, 0, 0]
+        assert [s["instructions"] for s in sent] == [INSTRUCTIONS] * 4 + [None, None]
+    finally:
+        await session.aclose()
+        await model.aclose()
 
 
 @pytest.mark.asyncio
@@ -940,6 +995,8 @@ async def test_drops_after_established_connections_are_retried(hub: FakeVoiceHub
             "session": {
                 "type": "realtime",
                 "instructions": INSTRUCTIONS,
+                "tools": [],
+                "tool_choice": "auto",
                 "output_modalities": ["audio"],
             },
         }, (conn_index, hub.wire_by_conn[conn_index][:2])
@@ -1194,6 +1251,153 @@ async def test_an_event_pulled_for_send_is_replayed_on_the_reconnect(
         await model.aclose()
 
 
+@pytest.mark.asyncio
+async def test_aclose_is_bounded_when_the_server_stops_reading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A peer that stops reading without closing holds a send forever:
+    aclose() gives the queued events the connection timeout to drain, then
+    closes the connection, fails the pending replies and reports the loss."""
+    stalled = asyncio.Event()
+
+    class _StalledSocket:
+        async def send_str(self, data: str) -> None:
+            stalled.set()
+            await asyncio.get_running_loop().create_future()  # backpressure forever
+
+        async def receive(self):
+            await asyncio.get_running_loop().create_future()  # never resolves
+
+        async def close(self) -> None:
+            await asyncio.get_running_loop().create_future()  # no close handshake
+
+    async def _fake_create_ws_conn(self) -> _StalledSocket:
+        return _StalledSocket()
+
+    monkeypatch.setattr(RealtimeSession, "_create_ws_conn", _fake_create_ws_conn)
+
+    options = APIConnectOptions(max_retry=1, retry_interval=0.2, timeout=1.0)
+    model = RealtimeModel(api_key="test-urun-key", conn_options=options)
+    session = model.session()
+    try:
+        session.push_audio(rtc.AudioFrame(b"\x00\x00" * 480, REPLY_SAMPLE_RATE, 1, 480))
+        reply = session.generate_reply()
+        await asyncio.wait_for(stalled.wait(), timeout=5)
+
+        with pytest.raises(APIConnectionError, match="unsent"):
+            await asyncio.wait_for(session.aclose(), timeout=5)
+        assert session._main_atask.done()
+        with pytest.raises(llm.RealtimeError, match="closed"):
+            await reply
+    finally:
+        await model.aclose()
+
+
+@pytest.mark.asyncio
+async def test_typed_user_input_is_answered_as_a_turn(hub: FakeVoiceHub) -> None:
+    """A typed user message reaches the server as an input_text item, which
+    the server answers like speech. The history the agent starts with and the
+    caller turns the server transcribed are not sent back."""
+    hub.turns = [
+        {
+            "speech_seconds": 1.0,
+            "heard": "Which platform?",
+            "transcript": "Platform seven.",
+            "reply_seconds": 0.5,
+        },
+        {"transcript": "At nine.", "reply_seconds": 0.5},
+    ]
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url)
+    mic = QueuedAudioInput()
+    sink = CapturingSink()
+    session = AgentSession(llm=model)
+    session.input.audio = mic
+    session.output.audio = sink
+    rec = Recorder(session)
+
+    history = llm.ChatContext.empty()
+    history.add_message(role="user", content="An earlier question.")
+    history.add_message(role="assistant", content="An earlier answer.")
+    agent = Agent(instructions=INSTRUCTIONS, chat_ctx=history)
+    await session.start(agent=agent)
+
+    # a spoken turn, then the whole chat context synced back: its history
+    # and the server's own transcript of the caller stay off the wire
+    turn = hub.turns[0]
+    await _feed_turn(mic, speech_seconds=turn["speech_seconds"], lead_silence=0.3, tail_silence=0.6)
+    await rec.wait("assistant_items", 1, timeout=30.0)
+    await rec.wait("playouts", 1, timeout=30.0)
+    await agent.update_chat_ctx(agent.chat_ctx.copy())
+
+    # a typed turn: the server answers it like speech
+    session.generate_reply(user_input="When does it leave?")
+    await rec.wait("assistant_items", 2, timeout=30.0)
+    await rec.wait("playouts", 2, timeout=30.0)
+
+    mic.end()
+    await session.aclose()
+    await model.aclose()
+
+    items = [e["item"] for e in hub.wire if e["type"] == "conversation.item.create"]
+    assert items == [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "When does it leave?"}],
+        }
+    ], items
+    assert hub.typed == ["When does it leave?"], hub.typed
+    assert rec.assistant_items == ["Platform seven.", "At nine."], rec.assistant_items
+    assert rec.errors == [], rec.errors
+
+
+@pytest.mark.asyncio
+async def test_reply_instructions_are_refused_and_nothing_is_sent(hub: FakeVoiceHub) -> None:
+    """The server starts its replies on its own and takes no per-reply
+    configuration, so generate_reply(instructions=...) fails at once."""
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url)
+    session = model.session()
+    try:
+        await asyncio.wait_for(session.wait_until_ready(), timeout=5)
+        with pytest.raises(llm.RealtimeError, match="instructions"):
+            await session.generate_reply(instructions="Greet the caller.")
+        session.push_audio(rtc.AudioFrame(b"\x00\x00" * 480, REPLY_SAMPLE_RATE, 1, 480))
+        for _ in range(100):
+            if hub.wire:
+                break
+            await asyncio.sleep(0.01)
+        assert [e["type"] for e in hub.wire] == ["input_audio_buffer.append"], hub.wire
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sample_rate", [REPLY_SAMPLE_RATE, INPUT_SAMPLE_RATE])
+async def test_stereo_input_is_mixed_down_to_mono(hub: FakeVoiceHub, sample_rate: int) -> None:
+    """A stereo input becomes 24 kHz mono, at the session's rate or resampled
+    to it: 200 ms of input is at most 200 ms of appended audio."""
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url)
+    session = model.session()
+    try:
+        samples = sample_rate // 50  # 20 ms per channel
+        frame_pcm = struct.pack("<hh", 1000, 3000) * samples
+        out: list[rtc.AudioFrame] = []
+        for _ in range(10):
+            out.extend(session._resample_audio(rtc.AudioFrame(frame_pcm, sample_rate, 2, samples)))
+
+        assert all(f.num_channels == 1 and f.sample_rate == REPLY_SAMPLE_RATE for f in out)
+        total = sum(f.samples_per_channel for f in out)
+        expected = REPLY_SAMPLE_RATE // 5
+        assert expected * 0.8 <= total <= expected, total
+        if sample_rate == REPLY_SAMPLE_RATE:
+            # the channels averaged, sample for sample
+            assert b"".join(f.data.tobytes() for f in out) == struct.pack("<h", 2000) * expected
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
 class _SessionDouble(SimpleNamespace):
     """A session shaped like the real one, with its handlers bound to this
     instance — the transcript events are unit-tested without a socket."""
@@ -1315,6 +1519,7 @@ async def test_a_configured_session_is_ready_on_session_updated_not_session_crea
             _instructions=instructions,
             _tools=llm.ToolContext.empty(),
             _tool_choice=None,
+            _configured=False,
         )
 
     configured, bare = _session(INSTRUCTIONS), _session(None)
