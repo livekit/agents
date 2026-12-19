@@ -9,7 +9,7 @@ import pytest
 
 from livekit.agents import APIConnectOptions, APIStatusError
 from livekit.agents.llm import ChatContext, ToolChoice, function_tool
-from livekit.plugins.anthropic import LLM
+from livekit.plugins.anthropic import LLM, AnthropicTool
 
 pytestmark = pytest.mark.unit
 
@@ -316,6 +316,81 @@ async def test_tool_calls_emitted_when_the_turn_ends_normally() -> None:
         ("call_1", '{"city": "Paris"}'),
         ("call_2", '{"city": "Rome"}'),
     ]
+
+
+async def test_server_tool_use_input_is_not_taken_for_a_tool_call() -> None:
+    class WebSearch(AnthropicTool):
+        def __init__(self) -> None:
+            super().__init__(id="web_search")
+
+        def to_dict(self) -> dict[str, Any]:
+            return {"type": "web_search_20250305", "name": "web_search", "max_uses": 1}
+
+    def text_block(index: int, text: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {"type": "text", "text": ""},
+            },
+            {
+                "type": "content_block_delta",
+                "index": index,
+                "delta": {"type": "text_delta", "text": text},
+            },
+            {"type": "content_block_stop", "index": index},
+        ]
+
+    server_tool_use = [
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "server_tool_use",
+                "id": "srvtoolu_1",
+                "name": "web_search",
+                "input": {},
+            },
+        },
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": '{"query": "weather paris"}'},
+        },
+        {"type": "content_block_stop", "index": 1},
+    ]
+    search_result = [
+        {
+            "type": "content_block_start",
+            "index": 2,
+            "content_block": {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [],
+            },
+        },
+        {"type": "content_block_stop", "index": 2},
+    ]
+    body = _tool_use_body(
+        "end_turn",
+        text_block(0, "Let me look that up."),
+        server_tool_use,
+        search_result,
+        text_block(3, " It is sunny in Paris."),
+    )
+
+    response = (
+        await _streaming_llm(body)
+        .chat(
+            chat_ctx=ChatContext(),
+            tools=[WebSearch()],
+            conn_options=APIConnectOptions(max_retry=0),
+        )
+        .collect()
+    )
+
+    assert response.text == "Let me look that up. It is sunny in Paris."
+    assert response.tool_calls == []
 
 
 async def test_tool_call_cut_off_by_max_tokens_raises_instead_of_running() -> None:
