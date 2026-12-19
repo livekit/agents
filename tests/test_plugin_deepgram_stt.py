@@ -236,6 +236,166 @@ def test_flux_turn_resumed_reaches_the_pipeline_as_an_interim():
     ]
 
 
+async def test_flux_versioned_model_is_sent_unchanged():
+    from livekit.plugins.deepgram.stt_v2 import SpeechStreamv2
+
+    stream = _make_flux_stream()
+    stream._opts.model = "flux-general-multi-v1.5"
+    assert SpeechStreamv2._live_config(stream)["model"] == "flux-general-multi-v1.5"
+
+
+async def test_flux_switching_model_version_reconnects():
+    from livekit.plugins.deepgram.stt_v2 import SpeechStreamv2
+
+    ws = _FakeWS()
+    stream = _make_flux_stream(ws=ws)
+    SpeechStreamv2.update_options(stream, model="flux-general-en-v1.5")
+
+    # the version is fixed per connection, so pinning one means a fresh socket
+    assert stream._opts.model == "flux-general-en-v1.5"
+    assert stream._reconnect_event.is_set()
+    assert ws.sent == []
+
+
+class _RecordingChannel:
+    def __init__(self) -> None:
+        self.events: list = []
+
+    def send_nowait(self, event) -> None:
+        self.events.append(event)
+
+
+def _flux_event_stream():
+    stream = _make_flux_stream()
+    stream._request_id = ""
+    stream._speaking = False
+    stream._event_ch = _RecordingChannel()
+    return stream
+
+
+async def test_flux_connected_logs_resolved_model_version(caplog):
+    import logging
+
+    from livekit.plugins.deepgram.stt_v2 import SpeechStreamv2
+
+    stream = _flux_event_stream()
+    with caplog.at_level(logging.INFO, logger="livekit.plugins.deepgram"):
+        SpeechStreamv2._process_stream_event(
+            stream,
+            {
+                "type": "Connected",
+                "request_id": "ad12514a-0d38-4f7e-8fba-cce10d8f174c",
+                "sequence_id": 0,
+                "model_info": [
+                    {"uuid": "3f0e1c6a-6a7e-4a3b-9b0e-1e2f3a4b5c6d", "name": "flux-general-en-v1.0"}
+                ],
+            },
+        )
+
+    # a bare alias is the default, so this is the only place the served version shows
+    assert "model 'flux-general-en' served by flux-general-en-v1.0" in caplog.text
+    assert stream._request_id == "ad12514a-0d38-4f7e-8fba-cce10d8f174c"
+    assert stream._event_ch.events == []
+
+
+async def test_flux_connected_without_model_info_is_quiet(caplog):
+    import logging
+
+    from livekit.plugins.deepgram.stt_v2 import SpeechStreamv2
+
+    stream = _flux_event_stream()
+    with caplog.at_level(logging.INFO, logger="livekit.plugins.deepgram"):
+        # model_info is optional: servers without versioning support omit it
+        SpeechStreamv2._process_stream_event(
+            stream, {"type": "Connected", "request_id": "r1", "sequence_id": 0}
+        )
+
+    assert caplog.text == ""
+    assert stream._event_ch.events == []
+
+
+async def test_flux_handshake_400_names_the_model_and_is_not_retried():
+    import aiohttp
+    from multidict import CIMultiDict, CIMultiDictProxy
+    from yarl import URL
+
+    from livekit.agents import APIStatusError
+    from livekit.plugins.deepgram.stt_v2 import SpeechStreamv2
+
+    url = URL("wss://api.deepgram.com/v2/listen?model=flux-general-en-v1")
+    headers = CIMultiDictProxy(CIMultiDict({"Authorization": "Token secret-api-key"}))
+
+    class _RejectingSession:
+        closed = False
+
+        async def ws_connect(self, url_: str, **kwargs):
+            raise aiohttp.WSServerHandshakeError(
+                aiohttp.RequestInfo(url, "GET", headers, url),
+                (),
+                status=400,
+                message="Invalid response status",
+            )
+
+    stream = _make_flux_stream()
+    stream._opts.model = "flux-general-en-v1"
+    stream._session = _RejectingSession()
+    stream._api_key = "secret-api-key"
+    stream._conn_options = SimpleNamespace(timeout=5.0)
+    stream._live_config = SpeechStreamv2._live_config.__get__(stream)
+
+    with pytest.raises(APIStatusError) as exc_info:
+        await SpeechStreamv2._connect_ws(stream)
+
+    err = exc_info.value
+    assert err.status_code == 400
+    assert err.retryable is False
+    assert "'flux-general-en-v1'" in err.message
+    # the handshake error carries the request headers; none of it may leak (#6739)
+    assert "secret-api-key" not in repr(err)
+    assert err.__cause__ is None and err.__suppress_context__
+
+
+@pytest.mark.parametrize("model", ["flux-general-en", "flux-general-multi"])
+async def test_flux_handshake_400_on_bare_model_keeps_server_message(model):
+    import aiohttp
+    from multidict import CIMultiDict, CIMultiDictProxy
+    from yarl import URL
+
+    from livekit.agents import APIStatusError
+    from livekit.plugins.deepgram.stt_v2 import SpeechStreamv2
+
+    # e.g. an unsupported language_hint code: the model name is fine, so the
+    # error must not point the user at it
+    url = URL(f"wss://api.deepgram.com/v2/listen?model={model}")
+    headers = CIMultiDictProxy(CIMultiDict({"Authorization": "Token secret-api-key"}))
+
+    class _RejectingSession:
+        closed = False
+
+        async def ws_connect(self, url_: str, **kwargs):
+            raise aiohttp.WSServerHandshakeError(
+                aiohttp.RequestInfo(url, "GET", headers, url),
+                (),
+                status=400,
+                message="Invalid response status",
+            )
+
+    stream = _make_flux_stream(language_hint=["xx"])
+    stream._opts.model = model
+    stream._session = _RejectingSession()
+    stream._api_key = "secret-api-key"
+    stream._conn_options = SimpleNamespace(timeout=5.0)
+    stream._live_config = SpeechStreamv2._live_config.__get__(stream)
+
+    with pytest.raises(APIStatusError) as exc_info:
+        await SpeechStreamv2._connect_ws(stream)
+
+    err = exc_info.value
+    assert err.status_code == 400
+    assert err.message == "Invalid response status"
+    assert "secret-api-key" not in repr(err)
+
+
 class _LiveWS:
     """Records what the send loop writes. receive() parks so recv_task stays alive."""
 
@@ -928,13 +1088,14 @@ def _v1_stt_and_http_session(**kwargs):
     return stt, session
 
 
-async def test_flux_keeps_the_language_hint_its_model_cannot_send(caplog):
+@pytest.mark.parametrize("model", ["flux-general-en", "flux-general-en-v1.5"])
+async def test_flux_keeps_the_language_hint_its_model_cannot_send(model, caplog):
     # Deepgram answers a hint on any model but flux-general-multi with a 400, so it stays
     # off the wire — and stays on the options, so a later model switch can send it.
     from livekit.plugins.deepgram.stt_v2 import SpeechStreamv2
 
     with caplog.at_level(logging.WARNING):
-        stt, stream, session = _v2_stt_and_stream(model="flux-general-en", language_hint=["en"])
+        stt, stream, session = _v2_stt_and_stream(model=model, language_hint=["en"])
     await _wait_until(lambda: len(session.urls) == 1)
     try:
         assert "language_hint" not in SpeechStreamv2._live_config(stream)
@@ -968,9 +1129,12 @@ async def test_flux_unsent_language_hint_never_reaches_a_configure_frame(caplog)
         await stt.aclose()
 
 
-async def test_flux_multilingual_model_still_sends_the_language_hint(caplog):
+@pytest.mark.parametrize(
+    "model", ["flux-general-multi", "flux-general-multi-v1.0", "flux-general-multi-v1.5"]
+)
+async def test_flux_multilingual_model_still_sends_the_language_hint(model, caplog):
     caplog.set_level(logging.WARNING)
-    stt, stream, session = _v2_stt_and_stream(model="flux-general-multi", language_hint=["en"])
+    stt, stream, session = _v2_stt_and_stream(model=model, language_hint=["en"])
     await _wait_until(lambda: len(session.urls) == 1)
     try:
         assert session.last_params()["language_hint"] == ["en"]
