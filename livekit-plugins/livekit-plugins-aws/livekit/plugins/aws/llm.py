@@ -417,7 +417,6 @@ class LLMStream(llm.LLMStream):
                         self._event_ch.send_nowait(chat_chunk)
 
                 if self._truncated_error is not None:
-                    # a retry would hit the same limit
                     raise APIStatusError(
                         self._truncated_error, request_id=request_id, retryable=False
                     )

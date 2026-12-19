@@ -293,18 +293,22 @@ _LOOKUP = [
     {"contentBlockDelta": {"delta": {"toolUse": {"input": '{"id": 1}'}}}},
     {"contentBlockStop": {}},
 ]
-_WEATHER_CUT = [
-    {"contentBlockStart": {"start": {"toolUse": {"toolUseId": "t2", "name": "get_weather"}}}},
-    {"contentBlockDelta": {"delta": {"toolUse": {"input": '{"city": "San Fr'}}}},
-    {"contentBlockStop": {}},
-]
+
+
+def _weather_cut(tool_input: str) -> list[dict]:
+    return [
+        {"contentBlockStart": {"start": {"toolUse": {"toolUseId": "t2", "name": "get_weather"}}}},
+        {"contentBlockDelta": {"delta": {"toolUse": {"input": tool_input}}}},
+        {"contentBlockStop": {}},
+    ]
 
 
 @pytest.mark.parametrize(
     ("blocks", "calls"),
     [
-        pytest.param(_WEATHER_CUT, [], id="cut"),
-        pytest.param([*_LOOKUP, *_WEATHER_CUT], ["lookup"], id="second-call-cut"),
+        pytest.param(_weather_cut('{"city": "San Fr'), [], id="cut-partial-input"),
+        pytest.param(_weather_cut(""), [], id="cut-empty-input"),
+        pytest.param([*_LOOKUP, *_weather_cut("")], ["lookup"], id="second-call-cut"),
     ],
 )
 async def test_tool_call_cut_off_by_max_tokens_raises_instead_of_running(
