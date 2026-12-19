@@ -28,6 +28,10 @@ class Interval:
             self._last_sleep = 0
 
     async def tick(self) -> int:
+        """Wait for the next tick. Concurrent calls are not supported."""
+        if self._fut is not None:
+            raise RuntimeError("Interval.tick is already in progress")
+
         loop = asyncio.get_event_loop()
 
         if self._last_sleep:
@@ -38,6 +42,8 @@ class Interval:
                 await self._fut
             finally:
                 self._handler.cancel()
+                self._handler = None
+                self._fut = None
             self._i += 1
 
         self._last_sleep = loop.time()
