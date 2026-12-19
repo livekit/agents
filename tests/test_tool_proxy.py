@@ -336,3 +336,80 @@ class TestToolProxyToolset:
             _mock_ctx(), {"name": "weather_tool", "parameters": {"city": "Paris"}}
         )
         assert "sunny in Paris" in str(result)
+
+    async def test_setup_reload_refreshes_wrapped_mcp_toolset_and_callable_tools(self):
+        """setup(reload=True) reloads wrapped MCPToolset so both tool_search and call_tool see updates."""
+        from typing import Any
+
+        import mcp.types
+
+        from livekit.agents.llm.mcp import MCPServer, MCPToolset
+
+        class _FakeDesc:
+            def __init__(self, name: str, description: str, param: str) -> None:
+                self.name = name
+                self.description = description
+                self.input_schema: dict[str, Any] = {
+                    "type": "object",
+                    "properties": {param: {"type": "string", "description": param}},
+                    "required": [param],
+                }
+                self.meta = None
+
+        class _FakeListResult:
+            def __init__(self, tools: list[_FakeDesc]) -> None:
+                self.tools = tools
+
+        class _DynamicClient:
+            def __init__(self, specs: list[tuple[str, str, str]]) -> None:
+                self.specs = specs
+
+            async def list_tools(self) -> _FakeListResult:
+                return _FakeListResult([_FakeDesc(n, d, p) for n, d, p in self.specs])
+
+            async def call_tool(
+                self, name: str, arguments: dict[str, Any], progress_callback: Any = None
+            ) -> mcp.types.CallToolResult:
+                return mcp.types.CallToolResult(
+                    content=[mcp.types.TextContent(type="text", text=f"{name}:{arguments}")],
+                    isError=False,
+                )
+
+        class _DynamicMCPServer(MCPServer):
+            def __init__(self, specs: list[tuple[str, str, str]]) -> None:
+                super().__init__(client_session_timeout_seconds=5)
+                self.fake_client = _DynamicClient(specs)
+                self._client = self.fake_client  # type: ignore[assignment]
+
+            def client_streams(self):  # type: ignore[no-untyped-def]
+                raise NotImplementedError
+
+        server = _DynamicMCPServer([("get_weather", "Get weather for city", "city")])
+        mcp_ts = MCPToolset(id="mcp", mcp_server=server)
+        proxy = ToolProxyToolset(id="proxy", tools=[mcp_ts])
+        await proxy.setup()
+
+        initial = await proxy._handle_call(
+            _mock_ctx(), {"name": "get_weather", "parameters": {"city": "Rome"}}
+        )
+        assert "Rome" in initial
+
+        # Server replaces get_weather with lookup_stock
+        server.fake_client.specs = [("lookup_stock", "Look up stock ticker", "symbol")]
+        await proxy.setup(reload=True)
+
+        schemas = [
+            json.loads(line)
+            for line in (await proxy._handle_search({"query": "stock"})).split("\n")
+        ]
+        assert [s["name"] for s in schemas] == ["lookup_stock"]
+
+        updated = await proxy._handle_call(
+            _mock_ctx(), {"name": "lookup_stock", "parameters": {"symbol": "LK"}}
+        )
+        assert "LK" in updated
+
+        with pytest.raises(ToolError, match="unknown tool 'get_weather'"):
+            await proxy._handle_call(
+                _mock_ctx(), {"name": "get_weather", "parameters": {"city": "Rome"}}
+            )
