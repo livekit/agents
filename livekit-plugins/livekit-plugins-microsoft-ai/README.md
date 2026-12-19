@@ -215,8 +215,8 @@ continues forwarding all input audio and requires caller-managed commits.
 `aclose()` cancels immediately without committing or exposing buffered events.
 Batch `recognize()` is unsupported and `offline_recognize=False`.
 
-`APIConnectOptions.timeout` bounds connection, handshake, writes and
-finalization. `max_retry` is a finite connection-only retry budget: after any
+`APIConnectOptions.timeout` bounds connection, handshake, and writes;
+`final_response_timeout` bounds finalization. `max_retry` is a finite connection-only retry budget: after any
 audio is consumed, a disconnect/error is surfaced without replay or hidden
 reconnection. Reopening the stream is the caller's decision. Input is bounded
 by `max_buffered_audio` (default 5 seconds) and 1,024 queued entries; overflow

@@ -156,11 +156,11 @@ What Prisma v3.0 adds, and what the plugin does with it:
   of a turn) the plugin sends a `commit` message so the server finalises the utterance
   immediately instead of waiting for its own silence detection. `commit` is also sent when the
   audio input ends, and the stream then keeps receiving until every committed utterance has been
-  answered (a transcript or an error), however long the server takes, up to the connection
-  timeout (`APIConnectOptions.timeout`). Only audio louder than the noise floor is waited for:
+  answered (a transcript or an error), however long the server takes, up to the final-response
+  timeout (`APIConnectOptions.final_response_timeout`). Only audio louder than the noise floor is waited for:
   a final chunk of silence, or speech the server already finalised on its own, is never
   answered, so the stream finishes at once. If audio that looks like speech never gets a reply,
-  the stream finishes once the timeout elapses.
+  the stream finishes once the final-response timeout elapses.
 - Each stream emits `START_OF_SPEECH`, then `FINAL_TRANSCRIPT`, then `END_OF_SPEECH`. The API
   sends one final transcript per utterance and no interim results. `END_OF_SPEECH` is therefore
   emitted right after the final transcript, which matters only with `turn_detection="stt"`.
