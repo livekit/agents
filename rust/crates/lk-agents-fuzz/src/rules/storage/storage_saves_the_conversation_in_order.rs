@@ -18,8 +18,8 @@ impl Rule for StorageSavesTheConversationInOrder {
     const CONTRACT: Contract = Contract {
         id: "storage_saves_the_conversation_in_order",
         guarantee: "Persisted conversation items have unique IDs. The call's saved items retain their relative conversation order, including when foreign items share the partition or a fault leaves only a saved subset. Tool outputs remain with their call group even when they arrive after a newer turn.",
-        examples: &[a_reloaded_call_keeps_its_late_output, saved_as_held, saved_short, tools_updated_while_they_ran, output_landed_late, shared_with_another_writer, fault_kept_a_prefix],
-        counterexamples: &[a_reloaded_call_does_not_excuse_misplaced_output, handoff_saved_late, output_saved_after_the_next_turn, foreign_item_hides_reordering, duplicate_saved_item],
+        examples: &[routing_separates_calls, a_reloaded_call_keeps_its_late_output, saved_as_held, saved_short, tools_updated_while_they_ran, output_landed_late, shared_with_another_writer, fault_kept_a_prefix],
+        counterexamples: &[routing_does_not_merge_calls, a_reloaded_call_does_not_excuse_misplaced_output, handoff_saved_late, output_saved_after_the_next_turn, foreign_item_hides_reordering, duplicate_saved_item],
         probe: None,
     };
 
@@ -50,8 +50,23 @@ impl Rule for StorageSavesTheConversationInOrder {
 fn conversation(r: &Recording) -> Vec<ChatItem> {
     let mut held: Vec<ChatItem> = Vec::new();
     let through = super::storage_preserves_item_payloads::durable_through(r);
+    let mut submissions = r.host_view().storage().iter().peekable();
     for (at, event) in super::storage_preserves_item_payloads::history_events(r) {
         if through.is_some_and(|through| at > through) { break; }
+        // Model-only routing notes separate tool groups but have no public
+        // ConversationItemAdded event. Restore those boundaries from the submitted
+        // snapshot, before saved_kind filters private messages from the comparison.
+        while let Some((_, step)) = submissions.next_if(|(when, _)| *when < at) {
+            let StorageStep::HistorySubmitted { history, .. } = step else { continue };
+            for note in history.iter().filter(|item| matches!(item,
+                ChatItem::Message(m) if m.role == Role::System && m.id.starts_with("input_route/")
+            )) {
+                if !held.iter().any(|item| item.id() == note.id()) {
+                    let pos = held.iter().rposition(|item| item.created_at() <= note.created_at());
+                    held.insert(pos.map_or(0, |i| i + 1), note.clone());
+                }
+            }
+        }
         if let SessionEvent::HistoryReloaded { items } = event {
             // The host replaces its ledger on a reload, including calls restored from a
             // checkpoint before their late outputs arrive. The oracle must do the same.
@@ -262,4 +277,27 @@ fn a_reloaded_call_keeps_its_late_output() -> Recording {
 
 fn a_reloaded_call_does_not_excuse_misplaced_output() -> Recording {
     reloaded_call().storage(saved(&["restored", "newer", "late"])).done()
+}
+
+fn routed_calls() -> Authored {
+    let note = ChatMessage::text("input_route/note", Role::System, "route", at(150));
+    let earlier = FunctionCall {
+        id: "earlier".into(), call_id: "c2".into(), name: "check".into(),
+        arguments: "{}".into(), created_at: at(125), extra: Default::default(), group_id: None,
+    };
+    cut_call()
+        .storage(StorageStep::HistorySubmitted {
+            speech: 1, sequence: 1, history: vec![ChatItem::Message(note)],
+        })
+        .session(added(ChatItem::FunctionCallOutput(FunctionCallOutput::new("output", "c1", "done", false, at(200)))))
+        .session(added(ChatItem::FunctionCall(earlier)))
+        .session(added(ChatItem::FunctionCallOutput(FunctionCallOutput::new("result", "c2", "done", false, at(125)))))
+}
+
+fn routing_separates_calls() -> Recording {
+    routed_calls().storage(saved(&["earlier", "result", "call", "output"])).done()
+}
+
+fn routing_does_not_merge_calls() -> Recording {
+    routed_calls().storage(saved(&["earlier", "call", "output", "result"])).done()
 }
