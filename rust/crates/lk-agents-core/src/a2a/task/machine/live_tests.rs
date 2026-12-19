@@ -232,3 +232,37 @@ fn a_live_continuation_is_announced_as_the_task_it_names() {
 
     assert_eq!(accepted, Some(Operation::Accepted("task_asked".into())));
 }
+
+#[test]
+fn live_poll_skips_rows_already_picked_up_before_the_first_commit() {
+    use lk_agents_abi::storage::thread::RoutedInbox;
+
+    let mut machine = machine();
+    admit(&mut machine, "task_A");
+    let row = RoutedInbox {
+        row: InboxRow {
+            id: 1,
+            partition_key: "desk".into(),
+            task_id: "task_A".into(),
+            message_id: "initial".into(),
+            message: machine.message.to_a2a(),
+            received_at_ms: 0,
+        },
+        endpoint: None,
+    };
+    machine.rows = vec![row.row.clone()];
+    assert!(matches!(
+        machine.accept_live_inbox(vec![row.clone()]).unwrap(),
+        Some(Operation::LiveWait { .. })
+    ));
+
+    let mut next = row.clone();
+    next.row.id = 2;
+    next.row.task_id = "task_B".into();
+    next.row.message_id = "second".into();
+    next.row.message.message_id = "second".into();
+    assert_eq!(
+        machine.accept_live_inbox(vec![row, next]).unwrap(),
+        Some(Operation::Pickup("task_B".into()))
+    );
+}

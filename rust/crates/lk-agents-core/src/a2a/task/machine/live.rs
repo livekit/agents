@@ -248,8 +248,13 @@ impl TaskMachine {
 
     fn accept_live_inbox(
         &mut self,
-        rows: Vec<lk_agents_abi::storage::thread::RoutedInbox>,
+        mut rows: Vec<lk_agents_abi::storage::thread::RoutedInbox>,
     ) -> Result<Option<Operation>, Finish> {
+        // Until the first commit, storage still returns the rows this run picked up.
+        // Picking up a working row again would fail our own task as worker-lost.
+        if let Some(last) = self.rows.last() {
+            rows.retain(|entry| entry.row.id > last.id);
+        }
         let rows = self.next_drain(rows);
         if rows.is_empty() {
             if self.live.turns.is_empty() {

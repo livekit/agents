@@ -77,7 +77,6 @@ async def test_a12_a_live_backend_that_crashed_after_its_progress_settles_the_ta
     flights = delegation.backend("flights", inbox="live")
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
-        # progress first: a live turn held without it fails worker-lost on its own
         await flight.update("Searching flights to Lisbon.")
         assert await call.hear() == "Searching flights to Lisbon."
 
