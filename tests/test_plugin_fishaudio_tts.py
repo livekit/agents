@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Callable
 
 import aiohttp
@@ -14,7 +15,7 @@ from livekit.agents.types import NOT_GIVEN
 
 from .stt_reconnect import FakeWebSocket
 
-pytestmark = [pytest.mark.unit, pytest.mark.virtual_time, pytest.mark.no_concurrent]
+pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
 
 
 def test_default_model_is_s3_pro():
@@ -372,50 +373,45 @@ async def _collect(stream) -> list:
     return await asyncio.wait_for(collect(), timeout=2)
 
 
-@pytest.fixture
-async def fish():
+@contextlib.asynccontextmanager
+async def _fish(*scripts):
+    """A TTS on a fake server, with the error events it emits."""
     from livekit.plugins.fishaudio import TTS
 
-    made = []
-
-    def make(*scripts):
-        server = FishServer(*scripts)
-        tts = TTS(api_key="test-key", output_format="pcm", http_session=server)
-        errors = []
-        tts.on("error", errors.append)
-        made.append(tts)
-        return tts, server, errors
-
-    yield make
-    for tts in made:
+    server = FishServer(*scripts)
+    tts = TTS(api_key="test-key", output_format="pcm", http_session=server)
+    errors = []
+    tts.on("error", errors.append)
+    try:
+        yield tts, server, errors
+    finally:
         await tts.aclose()
 
 
-async def test_error_event_fails_the_stream(fish):
+async def test_error_event_fails_the_stream():
     """An `error` event that refuses the request fails the turn at once, with Fish's text."""
     frame = {"event": "error", "error": "Reference not found"}
-    tts, server, errors = fish(_answers_start_with(frame), _speaks)
+    async with _fish(_answers_start_with(frame), _speaks) as (tts, server, errors):
+        stream = tts.stream()
+        stream.push_text("Hello there.")
+        stream.end_input()
+        with pytest.raises(APIStatusError) as exc_info:
+            await _collect(stream)
 
-    stream = tts.stream()
-    stream.push_text("Hello there.")
-    stream.end_input()
-    with pytest.raises(APIStatusError) as exc_info:
-        await _collect(stream)
+        error = exc_info.value
+        assert error.message == "Fish Audio TTS reported an error: Reference not found"
+        assert error.retryable is False
+        assert error.status_code == -1
+        assert error.body == str(frame)
+        assert len(server.sockets) == 1
+        assert [(e.error, e.recoverable) for e in errors] == [(error, False)]
 
-    error = exc_info.value
-    assert error.message == "Fish Audio TTS reported an error: Reference not found"
-    assert error.retryable is False
-    assert error.status_code == -1
-    assert error.body == str(frame)
-    assert len(server.sockets) == 1
-    assert [(e.error, e.recoverable) for e in errors] == [(error, False)]
-
-    # the socket Fish failed is not reused by the next turn
-    stream = tts.stream()
-    stream.push_text("Hello again.")
-    stream.end_input()
-    assert await _collect(stream)
-    assert len(server.sockets) == 2
+        # the socket Fish failed is not reused by the next turn
+        stream = tts.stream()
+        stream.push_text("Hello again.")
+        stream.end_input()
+        assert await _collect(stream)
+        assert len(server.sockets) == 2
 
 
 @pytest.mark.parametrize(
@@ -428,38 +424,36 @@ async def test_error_event_fails_the_stream(fish):
     ],
     ids=["invalid option", "invalid reference audio", "malformed voice id"],
 )
-async def test_refused_request_is_not_retried(fish, text):
+async def test_refused_request_is_not_retried(text):
     """Fish refuses the same request again, so a refusal is not retried."""
-    tts, server, _ = fish(_answers_start_with({"event": "error", "error": text}), _speaks)
+    refusal = _answers_start_with({"event": "error", "error": text})
+    async with _fish(refusal, _speaks) as (tts, server, _):
+        stream = tts.stream()
+        stream.push_text("Hello there.")
+        stream.end_input()
+        with pytest.raises(APIStatusError) as exc_info:
+            await _collect(stream)
 
-    stream = tts.stream()
-    stream.push_text("Hello there.")
-    stream.end_input()
-    with pytest.raises(APIStatusError) as exc_info:
-        await _collect(stream)
-
-    assert exc_info.value.message == f"Fish Audio TTS reported an error: {text}"
-    assert exc_info.value.retryable is False
-    assert len(server.sockets) == 1
+        assert exc_info.value.message == f"Fish Audio TTS reported an error: {text}"
+        assert exc_info.value.retryable is False
+        assert len(server.sockets) == 1
 
 
-async def test_error_event_fails_a_stream_that_is_still_receiving_text(fish):
+async def test_error_event_fails_a_stream_that_is_still_receiving_text():
     """The turn fails on the `error` event even though more text could still be pushed."""
-    tts, server, errors = fish(
-        _answers_start_with({"event": "error", "error": "Reference not found"})
-    )
+    refusal = _answers_start_with({"event": "error", "error": "Reference not found"})
+    async with _fish(refusal) as (tts, server, errors):
+        stream = tts.stream()
+        stream.push_text("Hello there.")
+        with pytest.raises(APIStatusError) as exc_info:
+            await _collect(stream)
 
-    stream = tts.stream()
-    stream.push_text("Hello there.")
-    with pytest.raises(APIStatusError) as exc_info:
-        await _collect(stream)
-
-    assert exc_info.value.message == "Fish Audio TTS reported an error: Reference not found"
-    assert len(server.sockets) == 1
-    assert [e.recoverable for e in errors] == [False]
+        assert exc_info.value.message == "Fish Audio TTS reported an error: Reference not found"
+        assert len(server.sockets) == 1
+        assert [e.recoverable for e in errors] == [False]
 
 
-async def test_error_event_after_audio_fails_the_stream(fish):
+async def test_error_event_after_audio_fails_the_stream():
     """An `error` event that follows audio still fails the turn."""
 
     def speaks_then_fails(ws: FishSocket, event: str) -> None:
@@ -467,17 +461,17 @@ async def test_error_event_after_audio_fails_the_stream(fish):
             ws.respond({"event": "audio", "audio": _PCM_100MS})
             ws.respond({"event": "error", "error": "Failed to decode message"})
 
-    tts, server, errors = fish(speaks_then_fails)
+    async with _fish(speaks_then_fails) as (tts, server, errors):
+        stream = tts.stream()
+        stream.push_text("Hello there.")
+        stream.end_input()
+        with pytest.raises(APIStatusError) as exc_info:
+            await _collect(stream)
 
-    stream = tts.stream()
-    stream.push_text("Hello there.")
-    stream.end_input()
-    with pytest.raises(APIStatusError) as exc_info:
-        await _collect(stream)
-
-    assert exc_info.value.message == "Fish Audio TTS reported an error: Failed to decode message"
-    assert len(server.sockets) == 1
-    assert [e.recoverable for e in errors] == [False]
+        message = "Fish Audio TTS reported an error: Failed to decode message"
+        assert exc_info.value.message == message
+        assert len(server.sockets) == 1
+        assert [e.recoverable for e in errors] == [False]
 
 
 @pytest.mark.parametrize(
@@ -499,19 +493,19 @@ async def test_error_event_after_audio_fails_the_stream(fish):
     ],
     ids=["concurrency refusal", "other text", "no text", "text is not a string"],
 )
-async def test_other_error_events_are_retried(fish, frame, then_closes, message):
+async def test_other_error_events_are_retried(frame, then_closes, message):
     """An `error` event that is not a refused request is retried, like a dropped connection."""
-    tts, server, errors = fish(_answers_start_with(frame, then_closes=then_closes), _speaks)
+    failure = _answers_start_with(frame, then_closes=then_closes)
+    async with _fish(failure, _speaks) as (tts, server, errors):
+        stream = tts.stream()
+        stream.push_text("Hello there.")
+        stream.end_input()
+        assert await _collect(stream)
 
-    stream = tts.stream()
-    stream.push_text("Hello there.")
-    stream.end_input()
-    assert await _collect(stream)
-
-    assert len(server.sockets) == 2
-    assert [(e.error.message, e.error.retryable, e.recoverable) for e in errors] == [
-        (message, True, True)
-    ]
+        assert len(server.sockets) == 2
+        assert [(e.error.message, e.error.retryable, e.recoverable) for e in errors] == [
+            (message, True, True)
+        ]
 
 
 def TTS_opts(**overrides):
