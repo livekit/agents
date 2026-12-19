@@ -80,35 +80,19 @@ pub(crate) async fn serve(
     (url, log)
 }
 
-/// A client frame as the server reads it: a compressed `CompressedRequest`'s kind takes the `zstd`
-/// field's place.
 pub(crate) fn read_request(bytes: &[u8]) -> pb::ClientMessage {
-    use pb::client_message::Message as M;
-    use pb::compressed_request::Message as C;
-    let mut msg = pb::ClientMessage::decode(bytes).unwrap();
-    if let Some(M::Zstd(compressed)) = &msg.message {
-        let body = decompress(compressed).unwrap();
-        msg.message = match pb::CompressedRequest::decode(body.as_slice()).unwrap().message.unwrap()
-        {
-            C::Exec(s) => Some(M::Exec(s)),
-            C::Query(s) => Some(M::Query(s)),
-            C::Batch(b) => Some(M::Batch(b)),
-        };
-    }
-    msg
+    pb::ClientMessage::decode(bytes).unwrap()
 }
 
-/// An answer's frame as the server sends it: a row batch of `COMPRESS_AT` bytes or more as its
-/// `request_id` then a compressed `CompressedAnswer` in `zstd`.
 pub(crate) fn answer_frame(resp: &pb::ServerMessage) -> Vec<u8> {
     let Some(pb::server_message::Message::ColumnBatch(rows)) = &resp.message else {
         return resp.encode_to_vec();
     };
-    if resp.encoded_len() < COMPRESS_AT {
+    if resp.encoded_len() < 1024 {
         return resp.encode_to_vec();
     }
     let body = pb::CompressedAnswer { column_batch: Some(rows.clone()) }.encode_to_vec();
-    let message = Some(pb::server_message::Message::Zstd(compress(&body).unwrap()));
+    let message = Some(pb::server_message::Message::Zstd(zstd::bulk::compress(&body, 1).unwrap()));
     pb::ServerMessage { request_id: resp.request_id, message }.encode_to_vec()
 }
 
@@ -599,12 +583,8 @@ async fn a_frame_over_the_limit_is_refused_before_it_is_sent() {
     conn.close();
 }
 
-/// Catches: a client that sends a large request plain, or compresses its `Hello`. An exec, query
-/// or batch of `COMPRESS_AT` bytes or more goes as a compressed `CompressedRequest`, its
-/// `request_id` beside it, and reads back as sent; a smaller one goes as it is, and so does a `Hello` however long its token: compressed beside data an attacker
-/// influences, the frame's length would leak it.
 #[test]
-fn a_request_from_a_kib_travels_compressed() {
+fn requests_stay_uncompressed_regardless_of_size() {
     let exec = |sql: String| pb::ClientMessage {
         request_id: 5,
         message: Some(pb::client_message::Message::Exec(pb::Statement {
@@ -616,28 +596,21 @@ fn a_request_from_a_kib_travels_compressed() {
     assert_eq!(Conn::encode(&small).unwrap(), small.encode_to_vec());
 
     use pb::client_message::Message as M;
-    let long = pb::Statement {
-        sql: format!("SELECT '{}'", "a".repeat(COMPRESS_AT)),
-        ..Default::default()
-    };
+    let long =
+        pb::Statement { sql: format!("SELECT '{}'", "a".repeat(1024)), ..Default::default() };
     for kind in [
         M::Exec(long.clone()),
         M::Query(long.clone()),
         M::Batch(pb::Batch { statements: vec![long.clone()] }),
     ] {
         let large = pb::ClientMessage { request_id: 5, message: Some(kind) };
-        let frame = Conn::encode(&large).unwrap();
-        let outer = pb::ClientMessage::decode(frame.as_slice()).unwrap();
-        assert_eq!(outer.request_id, 5);
-        assert!(matches!(outer.message, Some(M::Zstd(_))));
-        assert!(frame.len() < large.encoded_len() / 4, "{} bytes", frame.len());
-        assert_eq!(read_request(&frame), large);
+        assert_eq!(Conn::encode(&large).unwrap(), large.encode_to_vec());
     }
 
     let hello = pb::ClientMessage {
         request_id: 1,
         message: Some(pb::client_message::Message::Hello(pb::Hello {
-            token: "t".repeat(2 * COMPRESS_AT),
+            token: "t".repeat(2048),
             database_id: "DB_1".into(),
             client_version: CLIENT_VERSION.into(),
         })),
@@ -654,11 +627,11 @@ fn a_compressed_answer_is_bounded_by_the_frame_limit() {
         let message = Some(pb::server_message::Message::Zstd(compressed));
         pb::ServerMessage { request_id: 3, message }.encode_to_vec()
     };
-    let bomb = answer(compress(&vec![0; MAX_FRAME + 1]).unwrap());
+    let bomb = answer(zstd::bulk::compress(&vec![0; MAX_FRAME + 1], 1).unwrap());
     assert!(bomb.len() < 4 << 10, "{} bytes", bomb.len());
     assert!(matches!(decode_answer(&bomb), Err(WsdbError::Protocol(_))));
 
-    let mut no_size = CCtx::create();
+    let mut no_size = zstd::zstd_safe::CCtx::create();
     no_size.set_parameter(zstd::zstd_safe::CParameter::ContentSizeFlag(false)).unwrap();
     let mut compressed = Vec::with_capacity(1 << 10);
     no_size.compress2(&mut compressed, &[0; 64]).unwrap();
@@ -672,10 +645,8 @@ fn a_compressed_answer_is_bounded_by_the_frame_limit() {
     assert_eq!(decode_answer(&answer_frame(&rows)).unwrap(), rows);
 }
 
-/// Catches: a large request or answer that does not cross a real socket: the server reads the
-/// compressed exec, and the client reads the compressed row batch back.
 #[tokio::test]
-async fn large_frames_cross_the_socket_compressed_both_ways() {
+async fn a_plain_request_can_receive_a_compressed_row_batch() {
     let (url, log) = serve(script, false).await;
     let conn = dial(&url, "DB_1").await.unwrap();
     let text = SqlValue::Text(wide_text());

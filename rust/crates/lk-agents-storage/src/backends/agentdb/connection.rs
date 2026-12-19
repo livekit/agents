@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use prost::Message as _;
 use tokio::sync::{mpsc, oneshot};
 use wire as pb;
-use zstd::zstd_safe::{CCtx, DCtx};
+use zstd::zstd_safe::DCtx;
 
 use super::TokenMinter;
 use crate::deadline::REQUEST_WAIT;
@@ -50,9 +50,8 @@ use lk_agents_abi::storage::thread::{RETRY_MAX_BACKOFF, RETRY_MIN_BACKOFF};
 // is cancelled. A batch's window is its whole result, which the read loop credits as it queues
 // it, so a caller slow to read never stalls the server. Outgoing frames queue for the socket's
 // writer, which sends them in order; a request's caller waits until its own frame is sent, a
-// credit or cancel is queued and forgotten. An exec, query or batch, or a row batch, of
-// `COMPRESS_AT` bytes or more travels zstd-compressed: a `CompressedRequest` or `CompressedAnswer` in
-// the oneof's `zstd`, beside its `request_id`. Nothing else is, the `Hello` never.
+// credit or cancel is queued and forgotten. Requests stay uncompressed for compatibility with
+// servers that do not recognize the zstd request field. Responses may be compressed.
 
 type WsRead = futures_util::stream::SplitStream<RawWebSocket>;
 type WsSink = futures_util::stream::SplitSink<RawWebSocket, Message>;
@@ -144,16 +143,7 @@ pub const MAX_FRAME: usize = 16 << 20;
 /// The most bytes of results the server holds for a batch (agent-db's `max_batch_result_bytes`).
 const MAX_BATCH_RESULT_BYTES: usize = 64 << 20;
 
-/// The smallest message, serialized, sent compressed: below it zstd's frame and CPU outweigh what
-/// it saves.
-const COMPRESS_AT: usize = 1 << 10;
-
-/// zstd's fastest level, as the server compresses its answers.
-const ZSTD_LEVEL: i32 = 1;
-
 thread_local! {
-    /// Each thread's zstd contexts, reused across frames.
-    static COMPRESSOR: RefCell<CCtx<'static>> = RefCell::new(CCtx::create());
     static DECOMPRESSOR: RefCell<DCtx<'static>> = RefCell::new(DCtx::create());
 }
 
@@ -172,32 +162,6 @@ fn decode_answer(bytes: &[u8]) -> Result<pb::ServerMessage, WsdbError> {
         .ok_or_else(|| WsdbError::Protocol("a compressed answer carries no row batch".into()))?;
     resp.message = Some(pb::server_message::Message::ColumnBatch(rows));
     Ok(resp)
-}
-
-/// A request's `CompressedRequest` serialization when it is a kind that may travel compressed:
-/// an exec, query or batch. The `Hello` never is: it carries the token, which compressed beside
-/// data an attacker influences would leak through the frame's length (CRIME). Each kind is encoded
-/// in place under its `CompressedRequest` field, so a large statement is not copied.
-fn compressed_request(message: &pb::client_message::Message, size: usize) -> Option<Vec<u8>> {
-    use pb::client_message::Message as M;
-    use prost::encoding::message::encode;
-    let mut body = Vec::with_capacity(size);
-    match message {
-        M::Exec(statement) => encode(1, statement, &mut body),
-        M::Query(statement) => encode(2, statement, &mut body),
-        M::Batch(batch) => encode(3, batch, &mut body),
-        _ => return None,
-    }
-    Some(body)
-}
-
-/// `body` zstd-compressed at `ZSTD_LEVEL`, its size in the zstd header.
-fn compress(body: &[u8]) -> Result<Vec<u8>, WsdbError> {
-    let mut compressed = Vec::with_capacity(zstd::zstd_safe::compress_bound(body.len()));
-    COMPRESSOR
-        .with_borrow_mut(|c| c.compress(&mut compressed, body, ZSTD_LEVEL))
-        .map_err(|code| WsdbError::Protocol(zstd::zstd_safe::get_error_name(code).into()))?;
-    Ok(compressed)
 }
 
 /// What `compressed` decompresses to, refused before it is decompressed when the size its zstd
@@ -1020,20 +984,12 @@ impl Conn {
         }
     }
 
-    /// The frame's bytes for the socket writer, refused when over the server's limit: an exec,
-    /// query or batch of `COMPRESS_AT` bytes or more as its `request_id` then a compressed
-    /// `CompressedRequest` in `zstd`.
     fn encode(frame: &pb::ClientMessage) -> Result<Vec<u8>, WsdbError> {
         let size = frame.encoded_len();
         if size > MAX_FRAME {
             return Err(WsdbError::TooLarge(size));
         }
-        let body = frame.message.as_ref().filter(|_| size >= COMPRESS_AT);
-        let Some(body) = body.and_then(|m| compressed_request(m, size)) else {
-            return Ok(frame.encode_to_vec());
-        };
-        let message = Some(pb::client_message::Message::Zstd(compress(&body)?));
-        Ok(pb::ClientMessage { request_id: frame.request_id, message }.encode_to_vec())
+        Ok(frame.encode_to_vec())
     }
 
     /// The writer for request `request_id`'s frame: its socket's, while that is the live one.
