@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="268" height="48" viewBox="0 0 268 48" role="img" aria-labelledby="name">
+  <title id="name">Try interactive 3D demo</title>
+  <defs>
+    <linearGradient id="blue" x1="0" x2="1" y1="0" y2="1">
+      <stop stop-color="#2563eb"/><stop offset="1" stop-color="#1547c9"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="267" height="47" rx="12" fill="url(#blue)" stroke="#4074e5"/>
+  <g fill="none" stroke="#fff" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M28 13.5 37 19v10l-9 5.5-9-5.5V19ZM19 19l9 5 9-5m-9 5v10.5"/>
+    <path d="M234 24h14m-6-6 6 6-6 6"/>
+  </g>
+  <text x="134" y="29.2" fill="#fff" text-anchor="middle" font-family="Inter, -apple-system, Helvetica, Arial, sans-serif" font-weight="600" font-size="15">Try interactive 3D demo</text>
+</svg>
