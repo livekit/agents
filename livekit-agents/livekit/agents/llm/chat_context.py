@@ -973,9 +973,8 @@ class ChatContext:
                 earliest_call = next(
                     (
                         i
-                        for i in range(split_idx)
-                        if isinstance(self.items[i], FunctionCall)
-                        and self.items[i].call_id in orphan_output_ids
+                        for i, it in enumerate(self.items[:split_idx])
+                        if isinstance(it, FunctionCall) and it.call_id in orphan_output_ids
                     ),
                     None,
                 )
