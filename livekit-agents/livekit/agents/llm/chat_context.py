@@ -308,6 +308,10 @@ class MetricsReport(TypedDict, total=False):
     llm_node_ttft: float
     """Time taken for the `llm_node` to return the first token
 
+    The first token is the first chunk with text or a tool call. LLM plugins send a tool
+    call once its arguments are complete, so on a turn that starts with a tool call this
+    includes the time to generate the whole call.
+
     Assistant `ChatMessage` only
     """
 
