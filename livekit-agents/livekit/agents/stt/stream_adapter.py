@@ -35,6 +35,9 @@ class StreamAdapter(STT):
 
         # TODO(theomonnom): The segment_id needs to be populated!
         self._stt.on("metrics_collected", self._on_metrics_collected)
+        # the wrapped STT already emits metrics with its own label, model/provider and usage,
+        # which we forward above; don't emit a duplicate measurement from the adapter itself
+        self._recognize_metrics_needed = False
 
     @property
     def wrapped_stt(self) -> STT:
@@ -53,6 +56,21 @@ class StreamAdapter(STT):
 
     def _push_conversation_item(self, item: ConversationItemAddedEvent) -> None:
         self._stt._push_conversation_item(item)
+
+    async def recognize(
+        self,
+        buffer: utils.AudioBuffer,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+    ) -> SpeechEvent:
+        try:
+            return await self._stt.recognize(
+                buffer=buffer, language=language, conn_options=conn_options
+            )
+        except Exception as e:
+            self._emit_error(e, recoverable=False)
+            raise
 
     async def _recognize_impl(
         self,
