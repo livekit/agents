@@ -200,6 +200,8 @@ pub enum Detail {
         tools: Vec<String>,
         /// Count observed in an input classifier's actual prompt, without retaining dialogue.
         input_candidates: Option<usize>,
+        /// The question a pending presentation must voice before it can settle.
+        question: Option<String>,
     },
     Tool {
         invocation_id: String,

@@ -40,7 +40,21 @@ impl Run {
         for (kind, make) in each {
             let live = self.record.live().of(kind).into_iter();
             let hung = |nth: &u32| kind == Kind::Hook && self.hung_hooks.contains(nth);
-            out.extend(live.filter(|nth| !hung(nth)).map(make));
+            for nth in live.filter(|nth| !hung(nth)) {
+                // Ending a question with silence makes the session offer it again.
+                // Give an unanswered prompt words before ending the model stream.
+                if kind == Kind::Chat
+                    && let Some(Detail::Chat { question: Some(text), .. }) =
+                        self.record.resource(kind, nth).map(|r| r.detail())
+                    && !self.record.applied().iter().any(|a| {
+                        a.accepted
+                            && matches!(&a.input, Input::LlmText { chat, .. } if chat.nth == nth)
+                    })
+                {
+                    out.push(Input::LlmText { chat: Ref::new(nth), text: AgentText(text.clone()) });
+                }
+                out.push(make(nth));
+            }
         }
         // A synthesis the case held is let through. One it never held waits on the driver to end
         // its input, which a release cannot do (seed 7788: behind a speech held for the person).

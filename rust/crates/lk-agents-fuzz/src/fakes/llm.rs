@@ -80,6 +80,7 @@ impl Llm for FakeLlm {
                     speech: None,
                     tools: request.tools.iter().map(|t| t.name.clone()).collect(),
                     input_candidates: input_candidates(request),
+                    question: pending_question(request),
                 },
                 Control::Chat(sender),
             );
@@ -94,6 +95,24 @@ impl Llm for FakeLlm {
             }) as LlmStream)
         })
     }
+}
+
+/// A single prompt carries the question directly. A grouped prompt carries a
+/// JSON list of questions and private task identifiers. Speak only the questions.
+fn pending_question(request: &ChatRequest) -> Option<String> {
+    let msg = request.chat_ctx.items.last()?.as_message()?;
+    if msg.role != lk_agents_abi::Role::System {
+        return None;
+    }
+    let text = msg.raw_text_content()?;
+    if let Some(question) = text.strip_prefix(lk_agents_abi::llm::tool_executor::ASK_IN_OWN_WORDS) {
+        return Some(question.to_owned());
+    }
+    let grouped = text.strip_prefix("Ask the person these questions together")?;
+    let questions: Vec<serde_json::Value> =
+        serde_json::from_str(&grouped[grouped.find('[')?..]).ok()?;
+    let words: Vec<_> = questions.iter().filter_map(|q| q["question"].as_str()).collect();
+    (!words.is_empty()).then(|| words.join(" "))
 }
 
 /// Observe only the classifier's offered shape. Verdicts remain scripted wire content and
