@@ -752,8 +752,7 @@ class JobContext:
         Add a callback to be called when the job is shutting down.
         Optionally the callback can take a single argument, the shutdown reason.
         """
-        min_args_num = 2 if inspect.ismethod(callback) else 1
-        if callback.__code__.co_argcount >= min_args_num:
+        if _takes_positional_arg(callback):
             self._shutdown_callbacks.append(callback)  # type: ignore
         else:
 
@@ -761,8 +760,8 @@ class JobContext:
                 await callback()  # type: ignore
 
             # the job_shutdown trace labels callbacks by name and tells framework ones by module
-            wrapper.__name__ = getattr(callback, "__name__", wrapper.__name__)
-            wrapper.__qualname__ = getattr(callback, "__qualname__", wrapper.__qualname__)
+            wrapper.__name__ = _callable_name(callback)
+            wrapper.__qualname__ = _callable_name(callback, qualified=True)
             wrapper.__module__ = getattr(callback, "__module__", wrapper.__module__)
             self._shutdown_callbacks.append(wrapper)
 
@@ -1092,7 +1091,7 @@ class JobContext:
                     "participant rejoined before its previous task completed",
                     extra={"participant_identity": p.identity},
                 )
-            task_name = f"part-entry-{p.identity}-{coro.__name__}"
+            task_name = f"part-entry-{p.identity}-{_callable_name(coro)}"
             task = asyncio.create_task(coro(self, p), name=task_name)
             self._participant_tasks[(p.identity, coro)] = task
 
@@ -1104,7 +1103,10 @@ class JobContext:
                     logger.error(
                         "participant entrypoint failed",
                         exc_info=exc,
-                        extra={"entrypoint": coro.__name__, "participant_identity": p.identity},
+                        extra={
+                            "entrypoint": _callable_name(coro),
+                            "participant_identity": p.identity,
+                        },
                     )
 
             task.add_done_callback(_on_done)
@@ -1131,6 +1133,44 @@ class JobContext:
         if redaction_enabled or (options and options.get("redaction", False)):
             metadata[ATTRIBUTE_REDACTION_ENABLED] = True
         return metadata or None
+
+
+def _takes_positional_arg(fnc: Callable[..., Any]) -> bool:
+    """Whether ``fnc`` accepts a positional argument, e.g. the shutdown reason.
+
+    Read from the signature rather than ``__code__``: a ``functools.partial`` or a
+    callable object has no ``__code__``, and the signature already leaves out a bound
+    method's ``self`` and the arguments a partial has filled in. Prefer an explicit
+    wrapper signature. For a partial of a variadic forwarding wrapper, inspect the
+    wrapped signature with the partial's arguments still bound.
+    """
+    positional = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    try:
+        params = inspect.signature(fnc, follow_wrapped=False).parameters.values()
+        if (
+            isinstance(fnc, functools.partial)
+            and hasattr(fnc.func, "__wrapped__")
+            and any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
+            and not any(
+                p.kind in positional
+                for p in inspect.signature(fnc.func, follow_wrapped=False).parameters.values()
+            )
+        ):
+            # Rebuild the partial so decorator metadata on it cannot hide its bindings.
+            bound = functools.partial(fnc.func, *fnc.args, **(fnc.keywords or {}))
+            params = inspect.signature(bound).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.kind in positional for p in params)
+
+
+def _callable_name(fnc: Callable[..., Any], *, qualified: bool = False) -> str:
+    while isinstance(fnc, functools.partial):
+        fnc = fnc.func
+    if qualified and isinstance(name := getattr(fnc, "__qualname__", None), str):
+        return name
+    name = getattr(fnc, "__name__", None)
+    return name if isinstance(name, str) else type(fnc).__qualname__
 
 
 def _apply_auto_subscribe_opts(room: rtc.Room, auto_subscribe: AutoSubscribe) -> None:
