@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import aiohttp
@@ -84,8 +84,8 @@ _XAI_DEFAULT_TURN_DETECTION = ServerVad(
 @dataclass
 class _InferenceOptions:
     provider: str | None
-    api_key: str
-    api_secret: str
+    api_key: str = field(repr=False)
+    api_secret: str = field(repr=False)
     is_xai: bool = False
     is_fish: bool = False
 

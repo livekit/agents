@@ -177,12 +177,12 @@ class _LiveOptions:
     delegation_recovery: llm.DelegationDetectionOptions | None
     resend_unheard_results: bool
     service_tier: types.ServiceTier | None
-    api_key: str | None
+    api_key: str | None = field(repr=False)
     base_url: str
     conn_options: APIConnectOptions
     max_session_duration: float | None
     is_azure: bool
-    entra_token: str | None
+    entra_token: str | None = field(repr=False)
 
 
 class GPTLiveModel(llm.DuplexModel):
