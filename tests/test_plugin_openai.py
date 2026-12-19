@@ -124,6 +124,19 @@ async def test_chat_wire_carries_breakpoint_and_cache_options_for_gpt_5_6() -> N
     assert body["prompt_cache_options"] == {"ttl": "30m"}
 
 
+@pytest.mark.parametrize("store", [True, False])
+async def test_chat_wire_carries_store(store: bool) -> None:
+    body = await _chat_wire_body("gpt-4.1", store=store)
+
+    assert body["store"] is store
+
+
+async def test_chat_wire_omits_store_when_not_given() -> None:
+    body = await _chat_wire_body("gpt-4.1")
+
+    assert "store" not in body
+
+
 async def test_chat_wire_omits_breakpoint_for_gpt_4_1() -> None:
     body = await _chat_wire_body("gpt-4.1")
 
