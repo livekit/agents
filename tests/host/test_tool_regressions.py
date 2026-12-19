@@ -25,7 +25,11 @@ from livekit.agents import (
     llm,
 )
 from livekit.agents.llm import ChatContext, Tool, ToolContext
-from livekit.agents.llm.utils import to_openai_response_format
+from livekit.agents.llm.utils import (
+    bind_function_arguments,
+    to_openai_response_format,
+    validated_arguments,
+)
 from livekit.agents.types import FlushSentinel
 from tests.fakes import FakeLLM, last_input, tool_call
 
@@ -155,6 +159,23 @@ async def test_tool_exceptions_keep_feedback_control_flow_and_internal_details_s
         else:
             assert "internal-secret" not in output.output
             assert any(r.exc_info and r.exc_info[1] is failure for r in caplog.records)
+
+
+def test_tool_preserves_resolved_local_annotations_during_validation_and_binding() -> None:
+    class Address(BaseModel):
+        city: str
+
+    def find(address: Address, unit: str) -> str:
+        """Find an address."""
+        return f"{address.city} {unit}"
+
+    # The local class cannot be resolved from the module globals.
+    find.__annotations__["address"] = Address
+    tool = function_tool(find)
+    fields = validated_arguments(tool, {"address": {"city": "Dublin"}, "unit": "B"})
+    assert isinstance(fields["address"], Address)
+    args, kwargs = bind_function_arguments(tool, fields, None)
+    assert tool(*args, **kwargs) == "Dublin B"
 
 
 async def test_tool_schema_preserves_parameter_docs_constraints_and_annotated_metadata() -> None:

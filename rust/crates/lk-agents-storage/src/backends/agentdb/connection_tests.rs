@@ -599,12 +599,8 @@ async fn a_frame_over_the_limit_is_refused_before_it_is_sent() {
     conn.close();
 }
 
-/// Catches: a client that sends a large request plain, or compresses its `Hello`. An exec, query
-/// or batch of `COMPRESS_AT` bytes or more goes as a compressed `CompressedRequest`, its
-/// `request_id` beside it, and reads back as sent; a smaller one goes as it is, and so does a `Hello` however long its token: compressed beside data an attacker
-/// influences, the frame's length would leak it.
 #[test]
-fn a_request_from_a_kib_travels_compressed() {
+fn only_opted_in_large_requests_travel_compressed() {
     let exec = |sql: String| pb::ClientMessage {
         request_id: 5,
         message: Some(pb::client_message::Message::Exec(pb::Statement {
@@ -612,10 +608,20 @@ fn a_request_from_a_kib_travels_compressed() {
             ..Default::default()
         })),
     };
-    let small = exec("SELECT 1".into());
-    assert_eq!(Conn::encode(&small).unwrap(), small.encode_to_vec());
-
     use pb::client_message::Message as M;
+    // Account for the protobuf tags and lengths on both sides of the threshold.
+    let overhead = exec("a".repeat(COMPRESS_AT)).encoded_len() - COMPRESS_AT;
+    let small = exec("a".repeat(COMPRESS_AT - overhead - 1));
+    let threshold = exec("a".repeat(COMPRESS_AT - overhead));
+    assert_eq!(small.encoded_len(), COMPRESS_AT - 1);
+    assert_eq!(threshold.encoded_len(), COMPRESS_AT);
+    assert_eq!(Conn::encode(&small, true).unwrap(), small.encode_to_vec());
+    let frame = Conn::encode(&threshold, true).unwrap();
+    assert!(matches!(
+        pb::ClientMessage::decode(frame.as_slice()).unwrap().message,
+        Some(M::Zstd(_))
+    ));
+
     let long = pb::Statement {
         sql: format!("SELECT '{}'", "a".repeat(COMPRESS_AT)),
         ..Default::default()
@@ -626,7 +632,8 @@ fn a_request_from_a_kib_travels_compressed() {
         M::Batch(pb::Batch { statements: vec![long.clone()] }),
     ] {
         let large = pb::ClientMessage { request_id: 5, message: Some(kind) };
-        let frame = Conn::encode(&large).unwrap();
+        assert_eq!(Conn::encode(&large, false).unwrap(), large.encode_to_vec());
+        let frame = Conn::encode(&large, true).unwrap();
         let outer = pb::ClientMessage::decode(frame.as_slice()).unwrap();
         assert_eq!(outer.request_id, 5);
         assert!(matches!(outer.message, Some(M::Zstd(_))));
@@ -642,7 +649,7 @@ fn a_request_from_a_kib_travels_compressed() {
             client_version: CLIENT_VERSION.into(),
         })),
     };
-    assert_eq!(Conn::encode(&hello).unwrap(), hello.encode_to_vec());
+    assert_eq!(Conn::encode(&hello, true).unwrap(), hello.encode_to_vec());
 }
 
 /// Catches: an answer whose zstd header declares more than a frame, decompressed anyway: a few
@@ -672,10 +679,8 @@ fn a_compressed_answer_is_bounded_by_the_frame_limit() {
     assert_eq!(decode_answer(&answer_frame(&rows)).unwrap(), rows);
 }
 
-/// Catches: a large request or answer that does not cross a real socket: the server reads the
-/// compressed exec, and the client reads the compressed row batch back.
 #[tokio::test]
-async fn large_frames_cross_the_socket_compressed_both_ways() {
+async fn large_requests_can_receive_compressed_row_batches() {
     let (url, log) = serve(script, false).await;
     let conn = dial(&url, "DB_1").await.unwrap();
     let text = SqlValue::Text(wide_text());

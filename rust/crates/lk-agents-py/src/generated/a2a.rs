@@ -551,6 +551,34 @@ impl CoreA2ADoor {
         ::pyo3::PyResult::Ok(out)
     }
 
+    /// Serve one local text console connection until the debugger disconnects.
+    #[pyo3(signature = (connect_addr, endpoint_url, agent_name))]
+    fn run_console<'py>(
+        &self,
+        py: Python<'py>,
+        connect_addr: ::std::string::String,
+        endpoint_url: ::std::string::String,
+        agent_name: ::std::string::String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let this = ::std::sync::Arc::clone(&self.0);
+        crate::py_calls::future_into_py(py, async move {
+            let () = <CoreA2ADoorImpl as ::lk_agents_abi::a2a::door::A2ADoor>::run_console(
+                &this,
+                connect_addr,
+                endpoint_url,
+                agent_name,
+            )
+            .await
+            .map_err(|e: ::lk_agents_abi::errors::HostError| {
+                <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(
+                    &e,
+                )
+            })?;
+            Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
+        })
+    }
+
     fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let this = ::std::sync::Arc::clone(&self.0);
