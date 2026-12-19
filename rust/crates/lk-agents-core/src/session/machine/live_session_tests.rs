@@ -54,6 +54,10 @@ fn a_live_tool_keeps_its_original_result_while_an_independent_turn_completes() {
         message: "Checking availability.".into(),
         silent: false,
     });
+    assert!(driver.request().1.items.iter().any(|item| matches!(item,
+        ChatItem::FunctionCallOutput(output)
+            if output.output.contains("The tool `book` has updated, message: Checking availability.")
+                && output.output.contains("The task is still running"))));
     driver.reply("I'm checking availability.", &[]);
     let (first, original, working) = last_turn(&driver);
     assert_eq!(original.task_ids, ["AST_booking"]);
