@@ -16,6 +16,7 @@ from livekit.agents.llm import (
     FunctionToolCall,
     LLMError,
     LLMStream,
+    RecoveryBackoff,
     Tool,
 )
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
@@ -448,7 +449,7 @@ async def test_sticky_retries_from_primary_when_all_models_are_unavailable() -> 
 async def test_sticky_keeps_model_that_succeeds_after_all_models_failed() -> None:
     primary = _ScriptedLLM("primary", [APITimeoutError()] * 3 + ["recovery"])
     fallback = _ScriptedLLM("fallback", [APITimeoutError()] * 2)
-    adapter = FallbackAdapter([primary, fallback], sticky=True)
+    adapter = FallbackAdapter([primary, fallback], sticky=True, recovery_backoff=None)
     try:
         with pytest.raises(APIConnectionError):
             await adapter.chat(chat_ctx=ChatContext.empty()).collect()
@@ -571,7 +572,7 @@ async def test_sticky_older_success_replaces_failed_newer_selection(newer_recove
     last = _ScriptedLLM(
         "last", ["last", APITimeoutError(), "recovery" if newer_recovers else APITimeoutError()]
     )
-    adapter = FallbackAdapter([primary, middle, last], sticky=True)
+    adapter = FallbackAdapter([primary, middle, last], sticky=True, recovery_backoff=None)
     finish = asyncio.Event()
     try:
         response = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
@@ -728,3 +729,165 @@ async def test_prewarm_forwards_event_loop() -> None:
     finally:
         supplied_loop.close()
         await fallback_adapter.aclose()
+
+
+async def test_recovery_backoff_skips_probes_until_elapsed_and_resets() -> None:
+    primary = _ScriptedLLM(
+        "primary",
+        [
+            APITimeoutError(),  # turn 1 fails
+            APITimeoutError(),  # probe 1 fails -> failures=1, next=1.0s
+            APITimeoutError(),  # probe 2 fails -> failures=2, next=2.0s
+            "recovered",  # probe 3 succeeds -> reset
+        ],
+    )
+    fallback = _ScriptedLLM("fallback", [])
+    adapter = FallbackAdapter(
+        [primary, fallback],
+        recovery_backoff=RecoveryBackoff(initial=1.0, max=4.0, multiplier=2.0, jitter=0.0),
+    )
+    try:
+        # Turn 1: primary fails, fallback answers, immediate probe 1 fails.
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        await _wait_for_recovery(adapter)
+        assert not adapter._status[0].available
+        assert adapter._status[0].failures == 1
+        assert primary.requests == 2
+
+        # Before 1.0s elapses: no new recovery probe.
+        await asyncio.sleep(0.5)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        assert primary.requests == 2
+
+        # After 1.0s elapses: probe 2 runs and fails -> backoff doubles to 2.0s.
+        await asyncio.sleep(0.6)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        await _wait_for_recovery(adapter)
+        assert adapter._status[0].failures == 2
+        assert primary.requests == 3
+
+        # Before 2.0s elapses: still skipped.
+        await asyncio.sleep(1.5)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        assert primary.requests == 3
+
+        # After 2.0s elapses: probe 3 succeeds and resets backoff state.
+        await asyncio.sleep(0.6)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        await _wait_for_recovery(adapter)
+        assert adapter._status[0].available
+        assert adapter._status[0].failures == 0
+        assert adapter._status[0].next_check_at == 0.0
+        assert primary.requests == 4
+
+        # Next turn goes directly to primary.
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "primary"
+        assert primary.requests == 5
+    finally:
+        await _close_retry_adapter(adapter)
+
+
+async def test_recovery_backoff_disabled_probes_every_turn() -> None:
+    primary = _ScriptedLLM(
+        "primary",
+        [APITimeoutError(), APITimeoutError(), APITimeoutError(), "recovered"],
+    )
+    fallback = _ScriptedLLM("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], recovery_backoff=None)
+    try:
+        for expected_requests in (2, 3, 4):
+            res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+            assert res.text == "fallback"
+            await _wait_for_recovery(adapter)
+            assert primary.requests == expected_requests
+        assert adapter._status[0].available
+    finally:
+        await _close_retry_adapter(adapter)
+
+
+async def test_recovery_backoff_honors_retry_after() -> None:
+    err = APIStatusError("rate limited", status_code=429)
+    err.retry_after = 5.0  # type: ignore[attr-defined]
+    primary = _ScriptedLLM("primary", [err, "recovered"])
+    fallback = _ScriptedLLM("fallback", [])
+    adapter = FallbackAdapter(
+        [primary, fallback],
+        recovery_backoff=RecoveryBackoff(initial=1.0, max=30.0, multiplier=2.0, jitter=0.0),
+    )
+    try:
+        # Turn 1 fails with retry_after=5.0 -> initial probe is deferred.
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        assert primary.requests == 1
+
+        # At +2.0s (past initial=1.0, before retry_after=5.0): still skipped.
+        await asyncio.sleep(2.0)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        assert primary.requests == 1
+
+        # Past +5.0s: recovery probe runs and recovers.
+        await asyncio.sleep(3.1)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        await _wait_for_recovery(adapter)
+        assert adapter._status[0].available
+        assert primary.requests == 2
+    finally:
+        await _close_retry_adapter(adapter)
+
+
+async def test_recovery_backoff_does_not_stall_when_all_unavailable() -> None:
+    primary = _ScriptedLLM(
+        "primary",
+        [APITimeoutError(), APITimeoutError(), "recovered"],
+    )
+    fallback = _ScriptedLLM(
+        "fallback",
+        [APITimeoutError(), APITimeoutError(), APITimeoutError()],
+    )
+    adapter = FallbackAdapter(
+        [primary, fallback],
+        recovery_backoff=RecoveryBackoff(initial=60.0, max=60.0, multiplier=2.0, jitter=0.0),
+    )
+    try:
+        with pytest.raises(APIConnectionError):
+            await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        await _wait_for_recovery(adapter)
+        assert adapter._status[0].failures == 1
+        assert adapter._status[1].failures == 1
+
+        # Even inside the 60s backoff window, all-unavailable tries providers anyway.
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "recovered"
+        assert adapter._status[0].failures == 0
+        assert adapter._status[0].next_check_at == 0.0
+    finally:
+        await _close_retry_adapter(adapter)
+
+
+def test_recovery_backoff_validation() -> None:
+    with pytest.raises(ValueError, match="initial"):
+        RecoveryBackoff(initial=-1.0)
+    with pytest.raises(ValueError, match="max"):
+        RecoveryBackoff(max=-1.0)
+    with pytest.raises(ValueError, match="multiplier"):
+        RecoveryBackoff(multiplier=0.5)
+    with pytest.raises(ValueError, match="jitter"):
+        RecoveryBackoff(jitter=1.5)
+
+
+def test_recovery_backoff_saturates_after_prolonged_failures() -> None:
+    backoff = RecoveryBackoff(initial=1.0, max=30.0, multiplier=2.0, jitter=0.0)
+    assert backoff.delay(1025) == 30.0
+    assert backoff.delay(10_000) == 30.0
+
+    assert RecoveryBackoff(initial=0.0, max=30.0, multiplier=2.0, jitter=0.0).delay(1025) == 0.0
+    assert RecoveryBackoff(initial=2.0, max=0.0, multiplier=2.0, jitter=0.0).delay(1025) == 0.0
+    assert RecoveryBackoff(initial=2.0, max=30.0, multiplier=1.0, jitter=0.0).delay(1025) == 2.0
