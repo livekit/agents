@@ -29,8 +29,13 @@ from livekit.agents import (
     stt,
     utils,
 )
-from livekit.agents.types import NOT_GIVEN
+from livekit.agents.types import NOT_GIVEN, TimedString
 
+from .._stt_languages import (
+    accepts_language_hints,
+    effective_language_hints,
+    normalize_language_hints,
+)
 from ..constants import (
     API_AUTH_HEADER,
     API_VERSION,
@@ -81,6 +86,22 @@ if TYPE_CHECKING:
         type: Literal["turn.start"]
         request_id: str
 
+    class STTWord(TypedDict):
+        """A word with timestamps in seconds from the first audio on the connection.
+
+        Sent by models that return word timestamps, such as ``ink-preview``.
+        """
+
+        word: str
+        start: float
+        end: float
+
+    class STTDetectedLanguage(TypedDict):
+        """A detected language. Lists are sorted by confidence, highest first."""
+
+        language: str
+        confidence: NotRequired[float]
+
     class STTTurnUpdateEvent(TypedDict):
         """Fires repeatedly as the model transcribes the current user turn.
 
@@ -90,6 +111,7 @@ if TYPE_CHECKING:
             type: Event discriminator.
             transcript: Cumulative text for the current turn, i.e. the full text transcribed
                 so far in this turn, not a delta.
+            words: Words in the turn so far, for models that return word timestamps.
             request_id: Unique identifier for this connection. Does not change between turns.
 
         See also:
@@ -98,6 +120,7 @@ if TYPE_CHECKING:
 
         type: Literal["turn.update"]
         transcript: str
+        words: NotRequired[list[STTWord]]
         request_id: str
 
     class STTTurnEagerEndEvent(TypedDict):
@@ -109,6 +132,8 @@ if TYPE_CHECKING:
             type: Event discriminator.
             transcript: Cumulative text for the current turn, i.e. the full text transcribed
                 so far in this turn, not a delta.
+            words: Every word in the turn, for models that return word timestamps.
+            languages: Detected languages, for models that detect languages.
             request_id: Unique identifier for this connection. Does not change between turns.
 
         See also:
@@ -117,6 +142,8 @@ if TYPE_CHECKING:
 
         type: Literal["turn.eager_end"]
         transcript: str
+        words: NotRequired[list[STTWord]]
+        languages: NotRequired[list[STTDetectedLanguage]]
         request_id: str
 
     class STTTurnResumeEvent(TypedDict):
@@ -142,6 +169,8 @@ if TYPE_CHECKING:
             type: Event discriminator.
             transcript: Cumulative text for the current turn, i.e. the full text transcribed
                 so far in this turn, not a delta.
+            words: Every word in the turn, for models that return word timestamps.
+            languages: Detected languages, for models that detect languages.
             request_id: Unique identifier for this connection. Does not change between turns.
 
         See also:
@@ -150,6 +179,8 @@ if TYPE_CHECKING:
 
         type: Literal["turn.end"]
         transcript: str
+        words: NotRequired[list[STTWord]]
+        languages: NotRequired[list[STTDetectedLanguage]]
         request_id: str
 
     class STTErrorEvent(TypedDict):
@@ -158,7 +189,9 @@ if TYPE_CHECKING:
         Attributes:
             type: Event discriminator.
             error_code: Stable code identifying the error.
-            status_code: HTTP-style status code; values >= 500 are treated as retryable.
+            status_code: HTTP-style status code. Before ``connected``, the connection was
+                rejected. After it, 400 means a message such as a configuration update was
+                rejected and the session continues; other codes end the session.
             title: Short human-readable error title.
             message: Detailed human-readable error message.
             doc_url: URL to documentation describing this error.
@@ -199,6 +232,13 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
     This implementation ignores :meth:`flush`.
     Final transcripts are emitted when the STT model detects :class:`~stt.SpeechEventType.END_OF_SPEECH`.
 
+    Transcripts carry the model's top detected language in :attr:`stt.SpeechData.language` and
+    every detected language in :attr:`stt.SpeechData.source_languages`, when the model detects
+    languages. Otherwise they carry the configured language, or ``multi`` on ``ink-preview`` and
+    ``en`` on other models.
+    Detection can be wrong on short utterances and right after the caller switches languages,
+    even with language hints.
+
     See also:
         - [API Reference](https://docs.cartesia.ai/api-reference/stt/turns/websocket)
         - [Compare STT Endpoints](https://docs.cartesia.ai/use-the-api/compare-stt-endpoints)
@@ -216,7 +256,8 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
         api_key: str,
         ws_base_url: str,
         session: aiohttp.ClientSession,
-        language: LanguageCode,
+        language: LanguageCode | None,
+        language_hint: list[str] | None = None,
         turn_start_threshold: NotGivenOr[float] = NOT_GIVEN,
         turn_eager_end_threshold: NotGivenOr[float] = NOT_GIVEN,
         turn_end_threshold: NotGivenOr[float] = NOT_GIVEN,
@@ -231,6 +272,7 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
         self._api_key = api_key
         self._ws_base_url = ws_base_url
         self._session = session
+        # the developer's language; None when they did not set one
         self._language = language
         self._turn_start_threshold = turn_start_threshold
         self._turn_eager_end_threshold = turn_eager_end_threshold
@@ -243,8 +285,48 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
         self._drain_started = asyncio.Event()
         # cumulative transcript for the current turn; used to re-emit on turn.resume
         self._current_transcript = ""
+        self._current_words: list[TimedString] = []
+
+        # Language hints. The plugin keeps what the developer requested; Cartesia does not
+        # acknowledge a successful update, so it cannot know which hints a connection holds
+        # after a rejection.
+        # - _language_hint: the developer's explicit list, or None when not given.
+        # - _language_hints: the requested hints; the next connection sends them in its URL.
+        # - _language_hints_dirty: the open connection has not been sent _language_hints yet.
+        # Each connection runs one hint sender that wakes on _language_hints_changed.
+        self._accepts_language_hints = accepts_language_hints(str(model))
+        self._language_hint = language_hint
+        self._language_hint_warned = False
+        self._language_hints = effective_language_hints(
+            model=str(model), language_hint=language_hint, language=language
+        )
+        self._language_hints_dirty = False
+        self._language_hints_changed = asyncio.Event()
+        self._connected = False
+        self._connected_event = asyncio.Event()
 
     async def _run(self) -> None:
+        async def language_hint_task(ws: aiohttp.ClientWebSocketResponse) -> None:
+            # one sender per connection: it never waits on an earlier connection, and the
+            # connection coordinator cancels it at teardown
+            await self._connected_event.wait()
+            while True:
+                if self._language_hints_dirty:
+                    # updates made during a send are combined into the next message
+                    self._language_hints_dirty = False
+                    language_hints = list(self._language_hints)
+                    try:
+                        await ws.send_str(
+                            json.dumps({"type": "config", "language_hints": language_hints})
+                        )
+                    except Exception:
+                        # likely closing; the next connection sends the latest hints in its
+                        # URL, and an explicit update can retry on this one
+                        logger.debug("failed to send language hints to Cartesia STT", exc_info=True)
+                    continue
+                self._language_hints_changed.clear()
+                await self._language_hints_changed.wait()
+
         async def keepalive_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             try:
                 while not self._drain_started.is_set():
@@ -330,8 +412,11 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
         # and hides an early close on the new connection from the coordinator.
         self._speaking = False
         self._current_transcript = ""
+        self._current_words = []
         self._speech_duration = 0.0
         self._drain_started.clear()
+        self._connected = False
+        self._connected_event.clear()
 
         ws: aiohttp.ClientWebSocketResponse | None = None
 
@@ -341,7 +426,10 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
                 await self._run_connection_tasks(
                     asyncio.create_task(send_task(ws)),
                     asyncio.create_task(recv_task(ws)),
-                    background=[asyncio.create_task(keepalive_task(ws))],
+                    background=[
+                        asyncio.create_task(keepalive_task(ws)),
+                        asyncio.create_task(language_hint_task(ws)),
+                    ],
                     drain_started=self._drain_started,
                 )
             finally:
@@ -354,14 +442,19 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
                     if not self._event_ch.closed:
                         if self._current_transcript:
                             self._send_transcript_event(
-                                stt.SpeechEventType.FINAL_TRANSCRIPT, self._current_transcript
+                                stt.SpeechEventType.FINAL_TRANSCRIPT,
+                                self._current_transcript,
+                                words=self._current_words,
                             )
                         self._event_ch.send_nowait(
                             stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH)
                         )
                     self._speaking = False
                     self._current_transcript = ""
+                    self._current_words = []
         finally:
+            self._connected = False
+            self._connected_event.clear()
             if ws is not None:
                 await ws.close()
 
@@ -382,6 +475,11 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
             params.append(("turn_end_timeout_ms", str(self._turn_end_timeout_ms)))
         if utils.is_given(self._keyterm):
             params.extend(("keyterm", term) for term in self._keyterm)
+        language_hints = list(self._language_hints)
+        # the URL carries the requested hints; an update during the connect is sent after
+        # `connected`
+        self._language_hints_dirty = False
+        params.extend(("language_hint", code) for code in language_hints)
 
         ws_url = f"{self._ws_base_url}/stt/turns/websocket?{urlencode(params)}"
 
@@ -418,13 +516,69 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
             ) from None
         return ws
 
-    def _send_transcript_event(self, event_type: stt.SpeechEventType, transcript: str) -> None:
+    def _fallback_language(self) -> LanguageCode:
+        """Label for transcripts that carry no detected language."""
+        if self._language is not None:
+            return self._language
+        # ink-preview transcribes many languages; other models keep the historical English
+        # label, so pinned and future models don't change behavior on upgrade
+        return LanguageCode("multi") if self._model == "ink-preview" else LanguageCode("en")
+
+    def _parse_words(
+        self, data: STTTurnUpdateEvent | STTTurnEagerEndEvent | STTTurnEndEvent
+    ) -> list[TimedString]:
+        words = data.get("words") or []
+        offset = self.start_time_offset
+        return [
+            TimedString(
+                text=word.get("word", ""),
+                start_time=word.get("start", 0) + offset,
+                end_time=word.get("end", 0) + offset,
+                start_time_offset=offset,
+            )
+            for word in words
+        ]
+
+    def _send_transcript_event(
+        self,
+        event_type: stt.SpeechEventType,
+        transcript: str,
+        *,
+        words: list[TimedString] | None = None,
+        detected_languages: list[STTDetectedLanguage] | None = None,
+    ) -> stt.SpeechData | None:
         if self._event_ch.closed:
-            return
+            return None
+
+        language = self._fallback_language()
+        source_languages: list[LanguageCode] | None = None
+        if not transcript:
+            # never label an empty turn with a detected language: LiveKit records the
+            # language of the first transcript even when it is empty
+            language = self._language or LanguageCode("multi")
+        else:
+            codes = [
+                LanguageCode(entry["language"])
+                for entry in detected_languages or []
+                if entry.get("language")
+            ]
+            if codes:
+                language = codes[0]
+                source_languages = codes
+
+        start_time = 0.0
+        end_time = 0.0
+        if words:
+            start_time = float(words[0].start_time) if utils.is_given(words[0].start_time) else 0.0
+            end_time = float(words[-1].end_time) if utils.is_given(words[-1].end_time) else 0.0
 
         speech_data = stt.SpeechData(
             text=transcript,
-            language=self._language,
+            language=language,
+            start_time=start_time,
+            end_time=end_time,
+            words=list(words) if words else None,
+            source_languages=source_languages,
         )
         self._event_ch.send_nowait(
             stt.SpeechEvent(
@@ -433,6 +587,7 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
                 alternatives=[speech_data],
             )
         )
+        return speech_data
 
     def _send_recognition_usage_event(self) -> None:
         if self._speech_duration > 0 and not self._event_ch.closed:
@@ -452,6 +607,9 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
             self._request_id = request_id
 
         if data["type"] == "connected":
+            self._connected = True
+            # starts this connection's hint sender, which sends hints changed while connecting
+            self._connected_event.set()
             return
 
         if data["type"] == "turn.start":
@@ -459,6 +617,7 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
                 return
             self._speaking = True
             self._current_transcript = ""
+            self._current_words = []
             if not self._event_ch.closed:
                 self._event_ch.send_nowait(
                     stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH)
@@ -476,7 +635,10 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
             if self._current_transcript == transcript:
                 return
             self._current_transcript = transcript
-            self._send_transcript_event(stt.SpeechEventType.INTERIM_TRANSCRIPT, transcript)
+            self._current_words = self._parse_words(data)
+            self._send_transcript_event(
+                stt.SpeechEventType.INTERIM_TRANSCRIPT, transcript, words=self._current_words
+            )
             return
 
         if data["type"] == "turn.eager_end":
@@ -486,7 +648,13 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
             if not transcript:
                 return
             self._current_transcript = transcript
-            self._send_transcript_event(stt.SpeechEventType.PREFLIGHT_TRANSCRIPT, transcript)
+            self._current_words = self._parse_words(data) or self._current_words
+            self._send_transcript_event(
+                stt.SpeechEventType.PREFLIGHT_TRANSCRIPT,
+                transcript,
+                words=self._current_words,
+                detected_languages=data.get("languages"),
+            )
             return
 
         if data["type"] == "turn.resume":
@@ -496,7 +664,9 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
             if not self._speaking or not self._current_transcript:
                 return
             self._send_transcript_event(
-                stt.SpeechEventType.INTERIM_TRANSCRIPT, self._current_transcript
+                stt.SpeechEventType.INTERIM_TRANSCRIPT,
+                self._current_transcript,
+                words=self._current_words,
             )
             return
 
@@ -504,23 +674,55 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
             if not self._speaking:
                 return
             transcript = data["transcript"] or self._current_transcript
+            words = self._parse_words(data) or self._current_words
 
             self._send_recognition_usage_event()
-            self._send_transcript_event(stt.SpeechEventType.FINAL_TRANSCRIPT, transcript)
+            speech_data = self._send_transcript_event(
+                stt.SpeechEventType.FINAL_TRANSCRIPT,
+                transcript,
+                words=words,
+                detected_languages=data.get("languages"),
+            )
             if not self._event_ch.closed:
-                self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH))
+                # word timings bound the speech; the turn itself can include silence
+                end_alternatives = (
+                    [speech_data] if speech_data is not None and speech_data.end_time > 0 else []
+                )
+                self._event_ch.send_nowait(
+                    stt.SpeechEvent(
+                        type=stt.SpeechEventType.END_OF_SPEECH, alternatives=end_alternatives
+                    )
+                )
 
             self._speaking = False
             self._current_transcript = ""
+            self._current_words = []
             return
 
         if data["type"] == "error":
             message = data.get("message") or data.get("title") or "unknown error from cartesia"
             status_code = data.get("status_code") or 500
-            logger.warning("cartesia sent an error", extra={"lk.pii.data": data})
-            if status_code >= 500:
-                raise APIConnectionError(message=message, retryable=True)
-            return
+            if self._connected and status_code == 400:
+                # a rejected message, such as a configuration update. The server keeps its
+                # previous settings and the session continues. Successful updates are not
+                # acknowledged, so the requested hints stay as they are.
+                logger.warning(
+                    "Cartesia STT rejected a message; the session continues",
+                    extra={
+                        "status_code": status_code,
+                        "error_code": data.get("error_code"),
+                        "lk.pii.data": data,
+                    },
+                )
+                return
+            # before `connected`, the server rejected the connection; after it, any other
+            # status ends the session. Retry follows the status code.
+            raise APIStatusError(
+                message=message,
+                status_code=status_code,
+                request_id=self._request_id or None,
+                body=None,
+            )
 
         logger.warning("received unexpected message from Cartesia STT", extra={"lk.pii.data": data})
 
@@ -529,18 +731,64 @@ class AutoFinalizeRecognizeStream(CartesiaRecognizeStream):
         *,
         language: NotGivenOr[STTLanguages | str] = NOT_GIVEN,
         model: NotGivenOr[str] = NOT_GIVEN,
+        language_hint: NotGivenOr[list[str]] = NOT_GIVEN,
     ) -> None:
-        """Change Cartesia STT options.
+        """Change Cartesia STT options for this stream without reconnecting.
+
+        Hint updates are sent right away, in order; rapid updates can be combined into one.
+        Cartesia does not acknowledge a successful update. A rejected one logs a warning and
+        the connection keeps its previous hints, while this stream keeps the requested hints:
+        a reconnect sends them in its URL. Passing ``language_hint`` sends it even when it
+        matches the current hints, so a rejected update can be retried.
 
         Args:
-            language: Changes the language emitted in :class:`~stt.SpeechData`.
-                Ink 2 does not have multi-lingual support yet and only works with English.
+            language: Changes the fallback language in :class:`~stt.SpeechData`. On models
+                that accept language hints, it is also sent as a hint unless
+                ``language_hint`` was given.
             model: Deprecated. This is a no-op. Construct a new STT instance to change the model.
+            language_hint: Replaces the language hints; ``[]`` clears them. Ignored, with a
+                warning, on ``ink-2``.
+
+        Raises:
+            ValueError: If ``language_hint`` is invalid. Nothing changes.
         """
+        normalized_language_hint = (
+            normalize_language_hints(language_hint, model=str(self._model))
+            if utils.is_given(language_hint)
+            else None
+        )
+
+        if utils.is_given(model) and model != self._model:
+            # not changing the model and reconnecting since that is likely unexpected behavior
+            logger.warning(
+                "Cartesia STT update_options() ignores the model kwarg. Construct a new STT instance to change the model"
+            )
+
         if utils.is_given(language):
             self._language = LanguageCode(language)
 
-        # not changing the model and reconnecting since that is likely unexpected behavior
-        logger.warning(
-            "Cartesia STT model does not support live option updates", extra={"model": self._model}
+        if normalized_language_hint is not None:
+            if self._accepts_language_hints:
+                self._language_hint = normalized_language_hint
+            elif normalized_language_hint and not self._language_hint_warned:
+                self._language_hint_warned = True
+                logger.warning(
+                    "Cartesia STT model does not accept language hints; ignoring language_hint",
+                    extra={
+                        "model": self._model,
+                        "hint": "use model='ink-preview' to send language hints",
+                    },
+                )
+
+        language_hints = effective_language_hints(
+            model=str(self._model), language_hint=self._language_hint, language=self._language
         )
+        # an explicit language_hint is sent even if unchanged, so a rejected update can be
+        # retried
+        resend = normalized_language_hint is not None and self._accepts_language_hints
+        if resend or language_hints != self._language_hints:
+            self._language_hints = language_hints
+            # the open connection's hint sender picks this up; if none is open, the next
+            # connection sends the hints in its URL
+            self._language_hints_dirty = True
+            self._language_hints_changed.set()
