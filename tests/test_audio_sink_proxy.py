@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from unittest.mock import patch
 
 import pytest
 
 from livekit import rtc
+from livekit.agents import Agent, AgentSession
 from livekit.agents.voice.io import (
     AgentOutput,
     AudioOutput,
@@ -14,8 +16,9 @@ from livekit.agents.voice.io import (
     PlaybackProgressedEvent,
     _AudioSinkProxy,
 )
+from livekit.agents.voice.transcription.synchronizer import TranscriptSynchronizer
 
-from .fake_io import FakeAudioOutput
+from .fake_io import FakeAudioOutput, FakeTextOutput
 
 pytestmark = pytest.mark.unit
 
@@ -644,3 +647,121 @@ def test_swap_while_detached_does_not_fire_lifecycle_hooks() -> None:
 
     assert sink_a.detached_calls == 0
     assert sink_b.attached_calls == 0
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("swaps", [1, 2, 3])
+@pytest.mark.parametrize("swap_after_flush", [False, True])
+async def test_swap_after_last_frame_finishes_at_the_detached_playhead(
+    swaps: int, swap_after_flush: bool
+) -> None:
+    wrapper = _PassthroughWrapper(next_in_chain=_ReportingSink(played=0.4))
+    output = _make_agent_output()
+    output.audio = wrapper
+    received: list[PlaybackFinishedEvent] = []
+    wrapper.on("playback_finished", received.append)
+
+    await wrapper.capture_frame(_silence(1.0))
+    for _ in range(swaps):
+        output.replace_audio_tail(FakeAudioOutput())
+    assert received == []
+    wrapper.flush()
+    wrapper.flush()
+    if swap_after_flush:
+        output.replace_audio_tail(FakeAudioOutput())
+
+    event = await asyncio.wait_for(wrapper.wait_for_playout(), 1.0)
+    assert event.interrupted
+    assert event.playback_position == pytest.approx(0.4)
+    assert len(received) == 1
+
+    await wrapper.capture_frame(_silence(0.02))
+    wrapper.flush()
+    event = await asyncio.wait_for(wrapper.wait_for_playout(), 1.0)
+    assert not event.interrupted
+    assert event.playback_position == pytest.approx(0.02)
+    assert len(received) == 2
+
+
+@pytest.mark.virtual_time
+async def test_swap_completion_does_not_finish_the_next_segment() -> None:
+    wrapper = _PassthroughWrapper(next_in_chain=_ReportingSink(played=0.4))
+    output = _make_agent_output()
+    output.audio = wrapper
+    received: list[PlaybackFinishedEvent] = []
+    wrapper.on("playback_finished", received.append)
+    await wrapper.capture_frame(_silence(1.0))
+    new = _TrackingSink()
+    output.replace_audio_tail(new)
+    wrapper.flush()
+    await wrapper.capture_frame(_silence(0.02))
+    wrapper.flush()
+    await asyncio.sleep(0)
+    assert len(received) == 1
+    assert wrapper._pending_playback_count == 1
+    new.on_playback_finished(playback_position=0.02, interrupted=False)
+    event = await asyncio.wait_for(wrapper.wait_for_playout(), 1.0)
+    assert not event.interrupted
+    assert len(received) == 2
+
+
+@pytest.mark.virtual_time
+async def test_swap_during_capture_waits_for_transcription_flush() -> None:
+    output = _make_agent_output()
+
+    class SwappingSink(_ReportingSink):
+        async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+            await super().capture_frame(frame)
+            output.replace_audio_tail(FakeAudioOutput())
+
+    sync = TranscriptSynchronizer(
+        next_in_chain_audio=SwappingSink(played=0.0),
+        next_in_chain_text=FakeTextOutput(),
+    )
+    audio, text = sync.audio_output, sync.text_output
+    output.audio = audio
+    audio.on_attached()
+    text.on_attached()
+    try:
+        await text.capture_text("Hello.")
+        await audio.capture_frame(_silence(1.0))
+        await asyncio.sleep(0)
+        assert audio._pending_playback_count == 1
+        text.flush()
+        audio.flush()
+        event = await asyncio.wait_for(audio.wait_for_playout(), 1.0)
+        assert event.interrupted
+        assert event.playback_position == 0.0
+        assert event.synchronized_transcript == ""
+        await sync.barrier()
+        assert not sync._impl.audio_input_ended
+    finally:
+        await sync.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_session_speech_finishes_after_swap_on_the_last_audio_frame() -> None:
+    session = AgentSession()
+    session.output.audio = _PassthroughWrapper(next_in_chain=FakeAudioOutput())
+    await session.start(Agent(instructions="Read the supplied text."), record=False)
+
+    async def audio() -> AsyncIterator[rtc.AudioFrame]:
+        yield _silence(0.02)
+        session.output.replace_audio_tail(FakeAudioOutput())
+
+    try:
+        speech = session.say("Hello.", audio=audio())
+        await asyncio.wait_for(speech.wait_for_playout(), 1.0)
+        assert session.agent_state == "listening"
+        assert session.output.audio._pending_playback_count == 0
+
+        async def next_audio() -> AsyncIterator[rtc.AudioFrame]:
+            yield _silence(0.02)
+
+        speech = session.say("Goodbye.", audio=next_audio())
+        await asyncio.wait_for(speech.wait_for_playout(), 1.0)
+        assert session.agent_state == "listening"
+    finally:
+        if session.output.audio._pending_playback_count:
+            session.output.audio.on_playback_finished(playback_position=0, interrupted=True)
+        await session.aclose()
