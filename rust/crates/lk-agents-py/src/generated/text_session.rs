@@ -172,7 +172,7 @@ impl TextSessionRunner {
         silent: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| {
+        let call = crate::py_calls::detach_in_entry(py, || {
             <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::progress(
                 &self.0,
                 &invocation_id,
@@ -199,7 +199,19 @@ impl TextSessionRunner {
         message: ::std::string::String,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::say(&self.0, &invocation_id, operation, message)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || {
+            <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::say(
+                &self.0,
+                &invocation_id,
+                operation,
+                message,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::ProviderError| {
+            <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         crate::py_calls::future_into_py(py, async move {
             let out = call.await;
             Python::attach(|py| {
@@ -415,7 +427,7 @@ impl CoreLocalInteraction {
         silent: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| {
+        let call = crate::py_calls::detach_in_entry(py, || {
             <CoreLocalInteractionImpl as ::lk_agents_abi::text_session::LocalInteraction>::progress(
                 &self.0,
                 &invocation_id,
@@ -442,7 +454,19 @@ impl CoreLocalInteraction {
         message: ::std::string::String,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| <CoreLocalInteractionImpl as ::lk_agents_abi::text_session::LocalInteraction>::say(&self.0, &invocation_id, operation, message)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || {
+            <CoreLocalInteractionImpl as ::lk_agents_abi::text_session::LocalInteraction>::say(
+                &self.0,
+                &invocation_id,
+                operation,
+                message,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::ProviderError| {
+            <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         crate::py_calls::future_into_py(py, async move {
             let out = call.await;
             Python::attach(|py| {

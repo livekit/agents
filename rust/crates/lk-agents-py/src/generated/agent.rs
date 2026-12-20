@@ -444,7 +444,7 @@ impl CoreRunResources {
     /// the native owner retains every operation until it settles.
     fn open<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::open(&self.0, )).map_err(|e: ::lk_agents_abi::agent::resources::ResourceError| <::lk_agents_abi::agent::resources::ResourceError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::open(&self.0, )).map_err(|e: ::lk_agents_abi::agent::resources::ResourceError| <::lk_agents_abi::agent::resources::ResourceError as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let () = call.await.map_err(|e: ::lk_agents_abi::agent::resources::ResourceError| <::lk_agents_abi::agent::resources::ResourceError as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
@@ -507,7 +507,7 @@ impl CoreRunResources {
     /// One owned cleanup; cancelled or repeated waiters can rejoin it.
     fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| {
+        let call = crate::py_calls::detach_in_entry(py, || {
             <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::aclose(
                 &self.0,
             )
@@ -522,7 +522,7 @@ impl CoreRunResources {
     /// cleanup failure. Cleanup failures remain logged by the native owner.
     fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| {
+        let call = crate::py_calls::detach_in_entry(py, || {
             <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::rollback(
                 &self.0,
             )
@@ -668,7 +668,7 @@ impl AgentRunner {
         silent: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| {
+        let call = crate::py_calls::detach_in_entry(py, || {
             <AgentRunnerImpl as ::lk_agents_abi::agent::run::AgentRunner>::progress(
                 &self.0,
                 &invocation_id,
@@ -695,7 +695,19 @@ impl AgentRunner {
         message: ::std::string::String,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| <AgentRunnerImpl as ::lk_agents_abi::agent::run::AgentRunner>::say(&self.0, &invocation_id, operation, message)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || {
+            <AgentRunnerImpl as ::lk_agents_abi::agent::run::AgentRunner>::say(
+                &self.0,
+                &invocation_id,
+                operation,
+                message,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::ProviderError| {
+            <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         crate::py_calls::future_into_py(py, async move {
             let out = call.await;
             Python::attach(|py| {
@@ -811,7 +823,7 @@ impl CoreRunStream {
         consumer: RunStreamResultConsumerInput,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| {
+        let call = crate::py_calls::detach_in_entry(py, || {
             <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::result(
                 &self.0, consumer,
             )
@@ -837,7 +849,7 @@ impl CoreRunStream {
 
     fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| {
+        let call = crate::py_calls::detach_in_entry(py, || {
             <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::aclose(&self.0)
         });
         crate::py_calls::future_into_py(py, async move {
@@ -848,7 +860,7 @@ impl CoreRunStream {
 
     fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| {
+        let call = crate::py_calls::detach_in_entry(py, || {
             <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::rollback(&self.0)
         });
         crate::py_calls::future_into_py(py, async move {
