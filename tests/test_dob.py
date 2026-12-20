@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, time
 
 import pytest
 
@@ -30,3 +30,86 @@ async def test_dob_four_digit_year_unchanged() -> None:
 
     await task._update_dob_impl(2001, 12, 31, ctx=None)  # type: ignore[arg-type]
     assert task._current_dob == date(2001, 12, 31)
+
+
+@pytest.mark.asyncio
+async def test_dob_include_time_waits_for_time_without_confirmation() -> None:
+    task = beta.workflows.GetDOBTask(include_time=True, require_confirmation=False)
+    update_dob = next(t for t in task.tools if t.id == "update_dob")
+    update_time = next(t for t in task.tools if t.id == "update_time")
+
+    result: beta.workflows.GetDOBResult | None = None
+    orig_complete = task.complete
+
+    def capture(value: object) -> None:
+        nonlocal result
+        assert isinstance(value, beta.workflows.GetDOBResult)
+        result = value
+        orig_complete(value)
+
+    task.complete = capture  # type: ignore[method-assign]
+    reply = await update_dob(year=1990, month=5, day=15, ctx=None)  # type: ignore[arg-type]
+    assert not task.done()
+    assert reply is not None
+    assert "skip_time" in {t.id for t in task.tools}
+
+    await update_time(hour=15, minute=0, ctx=None)  # type: ignore[arg-type]
+    assert task.done()
+    assert result == beta.workflows.GetDOBResult(
+        date_of_birth=date(1990, 5, 15),
+        time_of_birth=time(15, 0),
+    )
+
+
+@pytest.mark.asyncio
+async def test_dob_include_time_can_skip_time_without_confirmation() -> None:
+    task = beta.workflows.GetDOBTask(include_time=True, require_confirmation=False)
+    update_dob = next(t for t in task.tools if t.id == "update_dob")
+
+    result: beta.workflows.GetDOBResult | None = None
+    orig_complete = task.complete
+
+    def capture(value: object) -> None:
+        nonlocal result
+        assert isinstance(value, beta.workflows.GetDOBResult)
+        result = value
+        orig_complete(value)
+
+    task.complete = capture  # type: ignore[method-assign]
+    await update_dob(year=1990, month=5, day=15, ctx=None)  # type: ignore[arg-type]
+    assert not task.done()
+    skip_time = next(t for t in task.tools if t.id == "skip_time")
+
+    await skip_time()
+    assert task.done()
+    assert result == beta.workflows.GetDOBResult(
+        date_of_birth=date(1990, 5, 15),
+        time_of_birth=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_dob_include_time_completes_when_time_given_first() -> None:
+    task = beta.workflows.GetDOBTask(include_time=True, require_confirmation=False)
+    update_dob = next(t for t in task.tools if t.id == "update_dob")
+    update_time = next(t for t in task.tools if t.id == "update_time")
+
+    result: beta.workflows.GetDOBResult | None = None
+    orig_complete = task.complete
+
+    def capture(value: object) -> None:
+        nonlocal result
+        assert isinstance(value, beta.workflows.GetDOBResult)
+        result = value
+        orig_complete(value)
+
+    task.complete = capture  # type: ignore[method-assign]
+    await update_time(hour=8, minute=30, ctx=None)  # type: ignore[arg-type]
+    assert not task.done()
+
+    await update_dob(year=1990, month=5, day=15, ctx=None)  # type: ignore[arg-type]
+    assert task.done()
+    assert result == beta.workflows.GetDOBResult(
+        date_of_birth=date(1990, 5, 15),
+        time_of_birth=time(8, 30),
+    )

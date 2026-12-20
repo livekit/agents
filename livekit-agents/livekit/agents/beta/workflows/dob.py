@@ -175,6 +175,19 @@ class GetDOBTask(AgentTask[GetDOBResult]):
         self._current_dob = dob
 
         if not self._confirmation_required(ctx):
+            if self._include_time and self._current_time is None:
+                skip_time_tool = self._build_skip_time_tool()
+                current_tools = [t for t in self.tools if t.id != "skip_time"]
+                current_tools.append(skip_time_tool)
+                await self.update_tools(current_tools)
+                formatted_date = dob.strftime("%B %d, %Y")
+                return (
+                    f"The date of birth has been updated to {formatted_date}.\n"
+                    "Ask the user for their time of birth if they know it. "
+                    "If they provide it, call `update_time`. "
+                    "If they don't know it or decline to share it, call `skip_time`."
+                )
+
             if not self.done():
                 self.complete(
                     GetDOBResult(
@@ -261,6 +274,27 @@ class GetDOBTask(AgentTask[GetDOBResult]):
             return response
 
         return update_time
+
+    def _build_skip_time_tool(self) -> llm.FunctionTool:
+        # Injected only after update_dob records a date when include_time=True
+        # and confirmation is disabled, so the task can finish without a time
+        # when the user does not know it.
+        @function_tool()
+        async def skip_time() -> str | None:
+            """Finish capturing the date of birth when the user does not know or declines to share their time of birth."""
+            if self._current_dob is None:
+                return "No date of birth was provided yet, ask the user to provide it."
+
+            if not self.done():
+                self.complete(
+                    GetDOBResult(
+                        date_of_birth=self._current_dob,
+                        time_of_birth=self._current_time,
+                    )
+                )
+            return None
+
+        return skip_time
 
     def _build_confirm_tool(self, *, dob: date | None) -> llm.FunctionTool:
         # confirm tool is only injected after update_dob/update_time is called,
