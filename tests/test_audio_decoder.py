@@ -458,3 +458,70 @@ async def test_aborted_read_does_not_signal_end_of_input(monkeypatch: pytest.Mon
 
     assert pushes, "the reader never ran, so the abort was never exercised"
     assert ends == []
+
+
+def _ulaw_to_linear(byte: int) -> int:
+    """ITU-T G.711 mu-law expansion of one byte."""
+    u = ~byte & 0xFF
+    sample = (((u & 0x0F) << 3) + 0x84) << ((u >> 4) & 0x07)
+    sample -= 0x84
+    return -sample if u & 0x80 else sample
+
+
+def _alaw_to_linear(byte: int) -> int:
+    """ITU-T G.711 A-law expansion of one byte."""
+    a = byte ^ 0x55
+    exponent = (a >> 4) & 0x07
+    sample = ((a & 0x0F) << 4) + 8
+    if exponent:
+        sample = (sample + 0x100) << (exponent - 1)
+    return sample if a & 0x80 else -sample
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mime_type, expand",
+    [
+        ("audio/basic", _ulaw_to_linear),
+        ("audio/PCMU", _ulaw_to_linear),
+        ("audio/x-mulaw", _ulaw_to_linear),
+        ("audio/ulaw", _ulaw_to_linear),
+        ("audio/PCMA", _alaw_to_linear),
+        ("audio/alaw", _alaw_to_linear),
+    ],
+)
+async def test_g711_decoder(mime_type, expand):
+    """Headerless G.711, as telephony TTS sends it, decodes to the standard linear samples."""
+    sample_rate = 8000
+    encoded = bytes(range(256)) * 40  # every code, 1.28 s
+
+    decoder = AudioStreamDecoder(sample_rate=sample_rate, num_channels=1, format=mime_type)
+    for i in range(0, len(encoded), 160):  # 20 ms packets
+        decoder.push(encoded[i : i + 160])
+    decoder.end_input()
+
+    pcm = bytearray()
+    async for frame in decoder:
+        assert frame.sample_rate == sample_rate
+        assert frame.num_channels == 1
+        pcm += bytes(frame.data)
+    await decoder.aclose()
+
+    decoded = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+    assert list(decoded) == [expand(b) for b in encoded]
+
+
+@pytest.mark.asyncio
+async def test_g711_decoder_reads_the_declared_rate():
+    """G.711 carries no rate, so it is read at the rate the TTS declared."""
+    decoder = AudioStreamDecoder(sample_rate=16000, num_channels=1, format="audio/x-mulaw")
+    decoder.push(b"\xff" * 16000)  # 1 s of silence at 16 kHz
+    decoder.end_input()
+
+    total_samples = 0
+    async for frame in decoder:
+        assert frame.sample_rate == 16000
+        total_samples += frame.samples_per_channel
+    await decoder.aclose()
+
+    assert total_samples == 16000
