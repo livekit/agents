@@ -405,3 +405,18 @@ def test_rejected_speed_update_preserves_tts_options(monkeypatch):
     assert _to_cartesia_options(tts._opts, streaming=True) == original_options
     assert tts._opts.api_version == original_version
     invalidate.assert_not_called()
+
+
+def test_model_switch_to_sonic_3_validates_existing_speed():
+    from livekit.plugins.cartesia import TTS
+    from livekit.plugins.cartesia.tts import _to_cartesia_options
+
+    # sonic-2 accepts a non-numeric speed, so it is sitting in the config.
+    tts = TTS(api_key=SECRET_API_KEY, model="sonic-2", speed="fast")
+    original_options = _to_cartesia_options(tts._opts, streaming=True)
+
+    with pytest.raises(ValueError, match="speed must be a number for sonic-3"):
+        tts.update_options(model="sonic-3")
+
+    assert tts._opts.model == "sonic-2"
+    assert _to_cartesia_options(tts._opts, streaming=True) == original_options

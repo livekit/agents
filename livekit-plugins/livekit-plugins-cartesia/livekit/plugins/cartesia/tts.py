@@ -300,7 +300,18 @@ class TTS(tts.TTS):
         if is_given(api_version):
             opts.api_version = api_version
 
-        if speed or emotion or volume or pronunciation_dict_id:
+        # Validate whenever a field the checks look at actually changed, not only
+        # when speed/emotion/volume were passed: switching model to sonic-3 alone
+        # can leave a speed that sonic-3 rejects, which then goes out in the payload.
+        checked_fields = (
+            "model",
+            "api_version",
+            "speed",
+            "emotion",
+            "volume",
+            "pronunciation_dict_id",
+        )
+        if any(getattr(opts, name) != getattr(self._opts, name) for name in checked_fields):
             self._check_generation_config(opts)
 
         api_version_changed = opts.api_version != self._opts.api_version
