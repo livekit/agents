@@ -595,6 +595,9 @@ class TTS(tts.TTS):
         except aiohttp.WSServerHandshakeError as e:
             # Keep the status, so a rejected key or request is not retried. The cause is
             # dropped because its repr carries the request headers, with the API key.
+            if e.status == 499:
+                # the base class ends a stream without an error on 499, as a local cancellation
+                raise APIConnectionError("Sarvam TTS WebSocket handshake failed (499)") from None
             raise create_api_error_from_http(
                 "Sarvam TTS WebSocket handshake failed", status=e.status
             ) from None
