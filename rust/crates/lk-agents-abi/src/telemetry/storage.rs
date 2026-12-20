@@ -50,8 +50,7 @@ pub enum StorageOutcome {
     Capacity,
     /// A failure the server owns, its timeouts included.
     Server,
-    /// No answer said: the connection was lost or the wait ran out, or a code this build does not
-    /// know.
+    /// No answer said: the connection was lost or the wait ran out.
     Unknown,
 }
 

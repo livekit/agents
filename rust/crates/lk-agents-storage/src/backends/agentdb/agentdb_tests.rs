@@ -284,6 +284,16 @@ async fn cloud_task_views_preserve_every_state_and_label_presence_and_refuse_inv
     peer.close().await;
 }
 
+/// Catches: a write refused `database_full` (2005) read as a code this build does not know, so it
+/// failed `Uncertain` and was resolved as if it may have committed. Nothing applied: it is final.
+#[test]
+fn a_sent_write_answered_database_full_is_refused() {
+    let code = ErrorCode::DATABASE_FULL;
+    let err: StorageError =
+        WriteError::Sent(WsdbError::Server { code, message: code.to_string() }).into();
+    assert!(matches!(err, StorageError::Invalid(_)), "{err:?}");
+}
+
 /// A writer panic answers `internal` after the write may have applied, and a newer server may send
 /// a code this build does not know: either leaves a sent write `Uncertain`, resolved by its key,
 /// never a refusal that would drop a write that committed.
