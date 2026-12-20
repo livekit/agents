@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.10.0, <3.15"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -118,8 +118,8 @@ members = [
     "livekit-plugins-stepfun",
     "livekit-plugins-synthesia",
     "livekit-plugins-tavus",
-    "livekit-plugins-telnyx",
     "livekit-plugins-thegrid",
+    "livekit-plugins-telnyx",
     "livekit-plugins-thunderphone",
     "livekit-plugins-turn-detector",
     "livekit-plugins-typecast",
@@ -131,10 +131,8 @@ members = [
     "livekit-plugins-xai",
     "livekit-plugins-zoom-ai",
 ]
-constraints = [
-    { name = "onnxruntime", marker = "python_full_version < '3.11'", specifier = "<1.24" },
-    { name = "orjson", specifier = "<0" },
-]
+default-groups = ["dev", "typing"]
+constraints = [{ name = "onnxruntime", marker = "python_full_version < '3.11'", specifier = "<1.24" }]
 
 [manifest.dependency-groups]
 dev = [
