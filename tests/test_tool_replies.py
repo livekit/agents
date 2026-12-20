@@ -705,6 +705,96 @@ async def test_session_scoped_reply_follows_handoff(caplog: pytest.LogCaptureFix
     assert "link sent" in _tool_outputs(current)
 
 
+@function_tool
+async def transfer_after_update(ctx: RunContext) -> Agent:
+    """Transfer to the second agent after some work."""
+    await ctx.update("please hold on")
+    await asyncio.sleep(TOOL_WORK)
+    return _Second()
+
+
+async def _run_transfer_after_update(
+    agent: Agent,
+    caplog: pytest.LogCaptureFixture,
+    *,
+    session_tools: list[AsyncToolset] | None = None,
+    extra_calls: list[FunctionToolCall] | None = None,
+) -> AgentSession:
+    calls = [
+        FunctionToolCall(
+            name="transfer_after_update", arguments="{}", call_id="call_transfer_after_update"
+        ),
+        *(extra_calls or []),
+    ]
+    fake_llm = FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(
+                input="go", content="one moment", ttft=0.1, duration=0.1, tool_calls=calls
+            ),
+        ]
+    )
+    sess = AgentSession(llm=fake_llm, tools=session_tools or [])
+    await sess.start(agent)
+    with caplog.at_level(logging.DEBUG, logger="livekit.agents"):
+        await asyncio.wait_for(sess.run(user_input="go"), timeout=5.0)
+        await asyncio.sleep(TOOL_WORK * 4)
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert not errors, errors
+    return sess
+
+
+async def test_async_tool_hands_off_after_update(caplog: pytest.LogCaptureFixture) -> None:
+    """Returning an Agent after ctx.update() should still switch agents."""
+    first = Agent(instructions="first agent", tools=[transfer_after_update])
+    sess = await _run_transfer_after_update(first, caplog)
+    try:
+        assert isinstance(sess.current_agent, _Second)
+    finally:
+        await sess.aclose()
+
+
+async def test_session_scoped_async_tool_hands_off_after_update(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Same as above, but for an AsyncToolset tool (the case from #5936)."""
+    toolset = AsyncToolset(id="transfer", tools=[transfer_after_update])
+    sess = await _run_transfer_after_update(
+        _First(with_send_link=False), caplog, session_tools=[toolset]
+    )
+    try:
+        assert isinstance(sess.current_agent, _Second)
+    finally:
+        await sess.aclose()
+
+
+async def test_async_tool_handoff_skipped_after_agent_changed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """If another tool already switched agents, the late handoff shouldn't override it."""
+
+    class _Third(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="third agent")
+
+    class _Starter(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="starter agent", tools=[transfer_after_update])
+
+        @function_tool
+        async def handoff(self) -> Agent:
+            """Hand off to the third agent."""
+            await asyncio.sleep(0.05)
+            return _Third()
+
+    extra = [FunctionToolCall(name="handoff", arguments="{}", call_id="call_handoff")]
+    sess = await _run_transfer_after_update(_Starter(), caplog, extra_calls=extra)
+    try:
+        assert isinstance(sess.current_agent, _Third)
+        assert any("skipping its handoff" in r.getMessage() for r in caplog.records)
+    finally:
+        await sess.aclose()
+
+
 async def test_session_scoped_reply_is_dropped_on_close() -> None:
     """A session-scoped reply still pending at close is dropped, and the close completes."""
     calls = [FunctionToolCall(name="send_link", arguments="{}", call_id="call_send_link")]

@@ -426,24 +426,18 @@ class _ToolExecutor:
             # every final return, None included, goes through the coalescer as a synthetic
             # output, so the model never waits on a result that won't come
             final = run_ctx._make_update_output(output, call_id_suffix="_final")
-            if final.agent_task is not None:
-                # the first update already answered dispatch, so a returned handoff cannot apply
-                logger.error(
-                    "tool returned an agent after sending a progress update; ignoring the handoff",
-                    extra={
-                        "call_id": call_id,
-                        "function": fnc_name,
-                        "hint": "return an Agent without calling ctx.update() first",
-                    },
-                )
-                output = ToolError("the agent handoff did not happen")
-                final = run_ctx._make_update_output(output, call_id_suffix="_final")
+            new_agent = final.agent_task
 
             pair = (final.fnc_call, final.fnc_call_out)
             run_ctx._updates.append(pair)
             # a return is a result to act on, unlike a report, so the reply that phrases it
             # is as free to call something as the reply to an ordinary tool would be
             await self._enqueue_reply(run_ctx, [pair[0], pair[1]], tool_choice=None)
+
+            if new_agent is not None:
+                # dispatch already moved on after the first update, so it won't see
+                # this agent. do the handoff ourselves.
+                await self._handoff_after_update(run_ctx, new_agent)
             return output
 
         exe_task = asyncio.create_task(_execute_tool(), name=f"tool_exec_{fnc_name}")
@@ -559,6 +553,47 @@ class _ToolExecutor:
         """Cancel cancellable tools, await the rest. Reply delivery is left running;
         ``_deliver_reply`` drops itself when its target activity closes."""
         await self.cancel_all(cancellable_only=True)
+
+    async def _handoff_after_update(self, ctx: RunContext, agent: Agent) -> None:
+        """Switch to ``agent`` for a tool that returned it after calling ``ctx.update()``.
+
+        We wait until the session is idle first, so whatever the update said gets to
+        finish playing. If the tool belongs to an agent that's no longer active (say
+        another tool already handed off), we leave things as they are.
+        """
+        from .agent_activity import ActivityClosedError
+
+        session = ctx.session
+        extra = {"call_id": ctx.function_call.call_id, "function": ctx.function_call.name}
+
+        def _owner_gone() -> bool:
+            # session-scoped tools (AsyncToolset) have no owner and can hand off from anywhere
+            owner = self._owning_activity
+            return owner is not None and (
+                owner is not session._activity or owner._new_turns_blocked
+            )
+
+        def _skip() -> None:
+            logger.warning(
+                "agent changed before the tool returned; skipping its handoff", extra=extra
+            )
+
+        # bail early so we don't sit waiting on an agent that's on its way out
+        if _owner_gone():
+            _skip()
+            return
+
+        try:
+            async with ctx.foreground():
+                # check again, since a handoff can start while we wait
+                if _owner_gone():
+                    _skip()
+                    return
+                session.update_agent(agent)
+        except ActivityClosedError:
+            logger.debug("session closing; skipping the tool's handoff", extra=extra)
+        except RuntimeError:
+            logger.exception("agent handoff from tool failed", extra=extra)
 
     async def _enqueue_reply(
         self,
