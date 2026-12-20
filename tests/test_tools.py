@@ -17,6 +17,7 @@ from pydantic import (
     ValidationError,
 )
 from pydantic.dataclasses import dataclass as pydantic_dataclass
+from typing_extensions import TypeAliasType
 
 from livekit.agents import Agent
 from livekit.agents.llm import (
@@ -1021,6 +1022,28 @@ class _RecursiveDataclassNode:
     next: Annotated["_RecursiveDataclassNode", Field(description="next dc node")] | None = None
 
 
+_OPENAI_STRICT_FORBIDDEN_KEYWORDS = frozenset(
+    {
+        "allOf",
+        "oneOf",
+        "not",
+        "if",
+        "then",
+        "else",
+        "dependentRequired",
+        "dependentSchemas",
+        "dependencies",
+        "patternProperties",
+        "propertyNames",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "default",
+        "title",
+        "discriminator",
+    }
+)
+
+
 def _assert_valid_strict_schema(schema: dict[str, Any]) -> None:
     """Assert OpenAI strict JSON Schema invariants and JSON serializability."""
     # Must serialize with zero Python reference cycles.
@@ -1040,10 +1063,8 @@ def _assert_valid_strict_schema(schema: dict[str, Any]) -> None:
                 assert isinstance(ref, str)
                 target = resolve_ref(root=schema, ref=ref)
                 assert isinstance(target, dict), f"$ref target missing at {path}: {ref}"
-            assert "oneOf" not in node, f"oneOf not allowed at {path}: {node}"
-            assert "default" not in node, f"default not allowed at {path}: {node}"
-            assert "title" not in node, f"title not allowed at {path}: {node}"
-            assert "discriminator" not in node, f"discriminator not allowed at {path}: {node}"
+            for forbidden in _OPENAI_STRICT_FORBIDDEN_KEYWORDS:
+                assert forbidden not in node, f"{forbidden} not allowed at {path}: {node}"
             assert node != {}, f"empty schema not allowed at {path}"
 
             typ = node.get("type")
@@ -1410,10 +1431,56 @@ class TestRecursiveStrictJsonSchema:
         validator = jsonschema.Draft202012Validator(strict)
         validator.validate({"name": "a", "next": None})
 
-    @pytest.mark.parametrize("union_key", ["anyOf", "oneOf"])
-    def test_recursive_ref_with_union_sibling_preserves_constraints(self, union_key: str):
-        # A recursive `$ref` paired with an `anyOf`/`oneOf` sibling requires values to
-        # satisfy BOTH the referenced definition and one of the union alternatives.
+    @pytest.mark.parametrize(
+        ("sibling_constraints", "null_sentinel"),
+        [
+            (
+                {
+                    "description": "allowed child node",
+                    "anyOf": [
+                        {"properties": {"label": {"const": "leaf_a"}}},
+                        {"properties": {"label": {"const": "leaf_b"}}},
+                    ],
+                },
+                False,
+            ),
+            (
+                {
+                    "oneOf": [
+                        {"properties": {"label": {"const": "leaf_a"}}},
+                        {"properties": {"label": {"const": "leaf_b"}}},
+                    ],
+                },
+                False,
+            ),
+            (
+                {
+                    "allOf": [
+                        {"properties": {"label": {"const": "leaf_a"}}},
+                        {"required": ["label"]},
+                    ],
+                },
+                False,
+            ),
+            (
+                {
+                    "default": None,
+                    "anyOf": [
+                        {"properties": {"label": {"const": "leaf_a"}}},
+                        {"properties": {"label": {"const": "leaf_b"}}},
+                    ],
+                },
+                True,
+            ),
+            ({"properties": {"label": {"const": "leaf_a"}}}, False),
+        ],
+        ids=["anyOf", "oneOf", "allOf", "anyOf-with-default", "direct-properties"],
+    )
+    def test_recursive_ref_with_constraining_siblings_raises_instead_of_emitting_allof(
+        self, sibling_constraints: dict[str, Any], null_sentinel: bool
+    ):
+        # OpenAI strict mode forbids both `$ref` siblings and `allOf`, so intersecting a
+        # recursive `$ref` with constraining siblings must fail loudly rather than emit `allOf`.
         raw: dict[str, Any] = {
             "$defs": {
                 "Tree": {
@@ -1422,14 +1489,7 @@ class TestRecursiveStrictJsonSchema:
                         "label": {"type": "string"},
                         "children": {
                             "type": "array",
-                            "items": {
-                                "$ref": "#/$defs/Tree",
-                                "description": "allowed child node",
-                                union_key: [
-                                    {"properties": {"label": {"const": "leaf_a"}}},
-                                    {"properties": {"label": {"const": "leaf_b"}}},
-                                ],
-                            },
+                            "items": {"$ref": "#/$defs/Tree", **sibling_constraints},
                         },
                     },
                     "required": ["label", "children"],
@@ -1437,137 +1497,191 @@ class TestRecursiveStrictJsonSchema:
             },
             "$ref": "#/$defs/Tree",
         }
-        strict = _ensure_strict_json_schema(
-            raw, path=(), root=raw, null_sentinel_for_defaults=False
-        )
-        _assert_valid_strict_schema(strict)
-        items = strict["properties"]["children"]["items"]
-        assert items["description"] == "allowed child node"
-        assert "allOf" in items
-
-        validator = jsonschema.Draft202012Validator(strict)
-        # Valid child satisfying both Tree and one of the union alternatives
-        validator.validate(
-            {
-                "label": "root",
-                "children": [
-                    {"label": "leaf_a", "children": []},
-                    {"label": "leaf_b", "children": []},
-                ],
-            }
-        )
-        # Matches Tree, but rejected by all original union alternatives
-        with pytest.raises(jsonschema.ValidationError):
-            validator.validate(
-                {
-                    "label": "root",
-                    "children": [{"label": "forbidden", "children": []}],
-                }
-            )
-        # Matches union alternative, but fails Tree (missing required `children`)
-        with pytest.raises(jsonschema.ValidationError):
-            validator.validate(
-                {
-                    "label": "root",
-                    "children": [{"label": "leaf_a"}],
-                }
+        with pytest.raises(ValueError, match="allOf"):
+            _ensure_strict_json_schema(
+                raw, path=(), root=raw, null_sentinel_for_defaults=null_sentinel
             )
 
-        # Idempotent under re-normalization
-        again_input = copy.deepcopy(strict)
-        again = _ensure_strict_json_schema(
-            again_input, path=(), root=again_input, null_sentinel_for_defaults=False
-        )
-        assert again == strict
+    def test_defaulted_tool_field_preserves_stricter_bounds_across_ref_merge(self):
+        ShortStr = TypeAliasType("ShortStr", Annotated[str, Field(max_length=3)])
+        LongStr = TypeAliasType("LongStr", Annotated[str, Field(max_length=10)])
 
-    def test_recursive_ref_with_anyof_and_existing_allof_preserves_all_constraints(self):
+        @function_tool
+        async def tag_item(
+            ref_stricter: Annotated[ShortStr, Field(json_schema_extra={"maxLength": 5})] = "ok",
+            sib_stricter: Annotated[LongStr, Field(json_schema_extra={"maxLength": 4})] = "ok",
+        ) -> str:
+            """Tag an item."""
+            return f"{ref_stricter}:{sib_stricter}"
+
+        params = build_strict_openai_schema(tag_item)["function"]["parameters"]
+        _assert_valid_strict_schema(params)
+        assert params["properties"]["ref_stricter"]["maxLength"] == 3
+        assert params["properties"]["sib_stricter"]["maxLength"] == 4
+        assert _json_schema_allows_null(params["properties"]["ref_stricter"], root=params)
+        assert _json_schema_allows_null(params["properties"]["sib_stricter"], root=params)
+
+        validator = jsonschema.Draft202012Validator(params)
+        validator.validate({"ref_stricter": None, "sib_stricter": None})
+        validator.validate({"ref_stricter": "abc", "sib_stricter": "abcd"})
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate({"ref_stricter": "abcd", "sib_stricter": "ok"})
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate({"ref_stricter": "ok", "sib_stricter": "abcde"})
+
+        # Decode pipeline matches the wire schema: null uses defaults, "abcd" fails pydantic.
+        args, _ = prepare_function_arguments(
+            fnc=tag_item, json_arguments='{"ref_stricter": null, "sib_stricter": null}'
+        )
+        assert args == ("ok", "ok")
+        with pytest.raises(ToolError):
+            prepare_function_arguments(
+                fnc=tag_item, json_arguments='{"ref_stricter": "abcd", "sib_stricter": "ok"}'
+            )
+
+    @pytest.mark.parametrize("null_sentinel", [False, True])
+    def test_ref_merge_intersects_bounds_types_and_enums(self, null_sentinel: bool):
         raw: dict[str, Any] = {
             "$defs": {
-                "Tree": {
+                "StrB": {"type": "string", "minLength": 2, "maxLength": 4},
+                "NumInc": {"type": "number", "minimum": 1, "maximum": 10},
+                "NumExc": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 10},
+                "ArrB": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "minItems": 2,
+                    "maxItems": 4,
+                },
+                "ObjB": {
                     "type": "object",
-                    "properties": {
-                        "label": {"type": "string"},
-                        "tag": {"type": "string"},
-                        "children": {
-                            "type": "array",
-                            "items": {
-                                "$ref": "#/$defs/Tree",
-                                "anyOf": [
-                                    {"properties": {"label": {"const": "a"}}},
-                                    {"properties": {"label": {"const": "b"}}},
-                                ],
-                                "allOf": [
-                                    {"properties": {"tag": {"const": "ok"}}},
-                                    {"required": ["tag"]},
-                                ],
-                            },
-                        },
-                    },
-                    "required": ["label", "tag", "children"],
-                }
+                    "properties": {"a": {"type": "integer"}},
+                    "minProperties": 1,
+                    "maxProperties": 3,
+                },
+                "IntEnum": {"type": "integer", "enum": [1, 2, 3]},
+                "StrEnum": {"type": "string", "enum": ["a", "bb", "cccc"]},
+                "ConstOne": {"const": 1},
             },
-            "$ref": "#/$defs/Tree",
+            "type": "object",
+            "properties": {
+                "s": {"$ref": "#/$defs/StrB", "minLength": 1, "maxLength": 8, "default": "ab"},
+                "n_tie": {
+                    "$ref": "#/$defs/NumInc",
+                    "exclusiveMinimum": 1,
+                    "exclusiveMaximum": 10,
+                    "default": 5,
+                },
+                "n_inc_tighter": {
+                    "$ref": "#/$defs/NumExc",
+                    "minimum": 2,
+                    "maximum": 5,
+                    "default": 3,
+                },
+                "n_narrow_int": {"$ref": "#/$defs/NumInc", "type": "integer", "default": 5},
+                "arr": {"$ref": "#/$defs/ArrB", "minItems": 1, "maxItems": 9, "default": [1, 2]},
+                "obj": {
+                    "$ref": "#/$defs/ObjB",
+                    "minProperties": 0,
+                    "maxProperties": 9,
+                    "default": {"a": 1},
+                },
+                "bool_not_int": {"$ref": "#/$defs/IntEnum", "enum": [True, 2]},
+                "filtered_enum": {"$ref": "#/$defs/StrEnum", "maxLength": 2, "default": "a"},
+                "int_float_const": {"$ref": "#/$defs/ConstOne", "const": 1.0},
+                "constrained_anyof": {
+                    "type": "string",
+                    "default": "ok",
+                    "anyOf": [{"minLength": 2}, {"const": "x"}],
+                },
+            },
         }
         strict = _ensure_strict_json_schema(
-            raw, path=(), root=raw, null_sentinel_for_defaults=False
+            raw, path=(), root=raw, null_sentinel_for_defaults=null_sentinel
         )
         _assert_valid_strict_schema(strict)
+        p = strict["properties"]
+
+        assert (p["s"]["minLength"], p["s"]["maxLength"]) == (2, 4)
+        assert p["n_tie"]["exclusiveMinimum"] == 1 and "minimum" not in p["n_tie"]
+        assert p["n_tie"]["exclusiveMaximum"] == 10 and "maximum" not in p["n_tie"]
+        assert p["n_inc_tighter"]["minimum"] == 2 and "exclusiveMinimum" not in p["n_inc_tighter"]
+        assert p["n_inc_tighter"]["maximum"] == 5 and "exclusiveMaximum" not in p["n_inc_tighter"]
+        assert p["n_narrow_int"]["type"] == (["integer", "null"] if null_sentinel else "integer")
+        assert (p["arr"]["minItems"], p["arr"]["maxItems"]) == (2, 4)
+        assert (p["obj"]["minProperties"], p["obj"]["maxProperties"]) == (1, 3)
+        # True != 1 in JSON Schema, so only 2 survives intersection.
+        assert p["bool_not_int"]["enum"] == [2]
+        assert p["filtered_enum"]["enum"] == (["a", "bb", None] if null_sentinel else ["a", "bb"])
+        assert p["int_float_const"]["const"] in (1, 1.0)
+
         validator = jsonschema.Draft202012Validator(strict)
-        # Valid child satisfies Tree, anyOf, and existing allOf
-        validator.validate(
-            {
-                "label": "root",
-                "tag": "ok",
-                "children": [{"label": "a", "tag": "ok", "children": []}],
-            }
-        )
-        # Fails when `label` violates anyOf
+        valid: dict[str, Any] = {
+            "s": "ab",
+            "n_tie": 5,
+            "n_inc_tighter": 5,
+            "n_narrow_int": 5,
+            "arr": [1, 2],
+            "obj": {"a": 1},
+            "bool_not_int": 2,
+            "filtered_enum": "a",
+            "int_float_const": 1,
+            "constrained_anyof": "ok",
+        }
+        validator.validate(valid)
         with pytest.raises(jsonschema.ValidationError):
-            validator.validate(
-                {
-                    "label": "root",
-                    "tag": "ok",
-                    "children": [{"label": "bad", "tag": "ok", "children": []}],
-                }
-            )
-        # Fails when `tag` violates existing allOf
+            validator.validate({**valid, "n_tie": 10})
         with pytest.raises(jsonschema.ValidationError):
+            validator.validate({**valid, "n_tie": 1})
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate({**valid, "constrained_anyof": "a"})
+        if null_sentinel:
             validator.validate(
-                {
-                    "label": "root",
-                    "tag": "ok",
-                    "children": [{"label": "a", "tag": "bad", "children": []}],
-                }
+                {**valid, "s": None, "constrained_anyof": None, "filtered_enum": None}
             )
 
-    def test_recursive_ref_with_anyof_and_default_null_sentinel(self):
+    @pytest.mark.parametrize(
+        ("def_schema", "sibling"),
+        [
+            ({"type": "string", "maxLength": 3}, {"minLength": 5}),
+            ({"type": "number", "exclusiveMinimum": 5}, {"maximum": 5}),
+            ({"type": "integer", "exclusiveMinimum": 5}, {"exclusiveMaximum": 6}),
+            ({"type": "string"}, {"type": "integer"}),
+            ({"type": "string", "enum": ["a", "b"]}, {"enum": ["c", "d"]}),
+            ({"const": "a"}, {"const": "b"}),
+            ({"const": True}, {"const": 1}),
+            ({"const": None}, {"type": "string"}),
+            ({"type": "string", "const": "hello"}, {"maxLength": 3}),
+            ({"type": "string", "pattern": "^[a-z]+$"}, {"pattern": "^a.*$"}),
+            ({"type": "string", "format": "email"}, {"format": "uuid"}),
+            ({"type": "integer", "multipleOf": 2}, {"multipleOf": 3}),
+            ({"type": "string", "maxLength": 3}, {"maxLength": True}),
+        ],
+        ids=[
+            "min-gt-max-length",
+            "exclusive-min-eq-max",
+            "empty-int-interval",
+            "disjoint-types",
+            "disjoint-enums",
+            "conflicting-const",
+            "bool-vs-int-const",
+            "null-const-vs-string",
+            "const-violates-max-length",
+            "conflicting-pattern",
+            "conflicting-format",
+            "conflicting-multiple-of",
+            "bool-max-length",
+        ],
+    )
+    def test_ref_merge_conflicting_constraints_raise(
+        self, def_schema: dict[str, Any], sibling: dict[str, Any]
+    ):
         raw: dict[str, Any] = {
-            "$defs": {
-                "Tree": {
-                    "type": "object",
-                    "properties": {
-                        "label": {"type": "string"},
-                        "child": {
-                            "$ref": "#/$defs/Tree",
-                            "default": None,
-                            "anyOf": [
-                                {"properties": {"label": {"const": "a"}}},
-                                {"properties": {"label": {"const": "b"}}},
-                            ],
-                        },
-                    },
-                    "required": ["label"],
-                }
-            },
-            "$ref": "#/$defs/Tree",
+            "$defs": {"Target": def_schema},
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/Target", **sibling}},
         }
-        strict = _ensure_strict_json_schema(raw, path=(), root=raw, null_sentinel_for_defaults=True)
-        _assert_valid_strict_schema(strict)
-        validator = jsonschema.Draft202012Validator(strict)
-        validator.validate({"label": "root", "child": None})
-        validator.validate({"label": "root", "child": {"label": "a", "child": None}})
-        with pytest.raises(jsonschema.ValidationError):
-            validator.validate({"label": "root", "child": {"label": "bad", "child": None}})
+        with pytest.raises(ValueError):
+            _ensure_strict_json_schema(raw, path=(), root=raw, null_sentinel_for_defaults=True)
 
 
 class _SentinelChildModel(BaseModel):
