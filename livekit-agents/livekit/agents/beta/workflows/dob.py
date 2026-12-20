@@ -81,6 +81,10 @@ class GetDOBTask(AgentTask[GetDOBResult]):
                 "The time is optional - if the user doesn't know it, proceed without it.\n"
             )
         )
+        if include_time and require_confirmation is not True:
+            time_instructions += (
+                "Call `decline_time_capture` when the user doesn't know their time of birth.\n"
+            )
         confirmation_instructions = (
             "Call `confirm_dob` after the user confirmed the date of birth is correct."
         )
@@ -91,6 +95,7 @@ class GetDOBTask(AgentTask[GetDOBResult]):
         self._require_explicit_ask = require_explicit_ask
         self._current_dob: date | None = None
         self._current_time: time | None = None
+        self._time_declined = False
         self._spell_read_back = False
 
         super().__init__(
@@ -124,6 +129,8 @@ class GetDOBTask(AgentTask[GetDOBResult]):
 
         if include_time:
             self._tools.append(self._build_update_time_tool())
+            if require_confirmation is not True:
+                self._tools.append(self._build_decline_time_tool())
 
     async def on_enter(self) -> None:
         prompt = "Ask the user to provide their date of birth."
@@ -175,6 +182,14 @@ class GetDOBTask(AgentTask[GetDOBResult]):
         self._current_dob = dob
 
         if not self._confirmation_required(ctx):
+            if self._include_time and self._current_time is None and not self._time_declined:
+                return (
+                    f"The date of birth has been updated to {dob.strftime('%B %d, %Y')}\n"
+                    "The time of birth is still missing. Call `update_time` if the user already "
+                    "provided it, otherwise ask for it. Call `decline_time_capture` if the user "
+                    "doesn't know it."
+                )
+
             if not self.done():
                 self.complete(
                     GetDOBResult(
@@ -261,6 +276,38 @@ class GetDOBTask(AgentTask[GetDOBResult]):
             return response
 
         return update_time
+
+    def _build_decline_time_tool(self) -> llm.FunctionTool:
+        @function_tool(flags=ToolFlag.IGNORE_ON_ENTER)
+        async def decline_time_capture(ctx: RunContext) -> str | None:
+            """Call when the user doesn't know or doesn't want to provide their time of birth.
+            The date of birth is still captured."""
+            self._time_declined = True
+
+            if self._current_dob is None:
+                return "The date of birth has not been provided yet, ask the user to provide it."
+
+            if self._confirmation_required(ctx):
+                # the date may have been typed, before any confirmation was required
+                confirm_tool = self._build_confirm_tool(dob=self._current_dob)
+                current_tools = [t for t in self.tools if t.id != "confirm_dob"]
+                current_tools.append(confirm_tool)
+                await self.update_tools(current_tools)
+                return (
+                    "Repeat the date of birth back to the user in a natural spoken format.\n"
+                    "Prompt the user for confirmation, do not call `confirm_dob` directly"
+                )
+
+            if not self.done():
+                self.complete(
+                    GetDOBResult(
+                        date_of_birth=self._current_dob,
+                        time_of_birth=self._current_time,
+                    )
+                )
+            return None
+
+        return decline_time_capture
 
     def _build_confirm_tool(self, *, dob: date | None) -> llm.FunctionTool:
         # confirm tool is only injected after update_dob/update_time is called,
