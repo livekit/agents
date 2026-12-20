@@ -151,6 +151,7 @@ class _GeminiJsonSchema:
 
     def simplify(self) -> dict[str, Any] | None:
         self._simplify(self.schema, refs_stack=())
+        self._describe_number_enums(self.schema)
         # If the schema is an OBJECT with no properties, return None.
         if self.schema.get("type") == types.Type.OBJECT and not self.schema.get("properties"):
             return None
@@ -195,8 +196,17 @@ class _GeminiJsonSchema:
             schema.update(schema_def)
             return
 
-        if "enum" in schema and "type" not in schema:
-            schema["type"] = self._infer_type(schema["enum"][0])
+        if enum := schema.get("enum"):
+            values = [v for v in enum if v is not None]
+            if values and len(values) < len(enum):
+                # Literal["a", None] lists null as a value, Gemini takes it as a flag
+                schema["enum"] = values
+                schema["nullable"] = True
+
+            if "type" not in schema:
+                # one float makes the whole enum a number
+                sample = next((v for v in values if isinstance(v, float)), schema["enum"][0])
+                schema["type"] = self._infer_type(sample)
 
         # Convert type value to Gemini format
         if "type" in schema and schema["type"] != "null":
@@ -231,6 +241,8 @@ class _GeminiJsonSchema:
                     schema["nullable"] = True
                 else:
                     schema["any_of"] = mapped_any_of
+                    if has_null:
+                        schema["nullable"] = True
 
         type_ = schema.get("type")
 
@@ -238,6 +250,26 @@ class _GeminiJsonSchema:
             self._object(schema, refs_stack)
         elif type_ == types.Type.ARRAY:
             self._array(schema, refs_stack)
+
+    def _describe_number_enums(self, node: Any) -> None:
+        """Move the values of number enums into the description, Gemini only has string enums.
+
+        Sending them as strings would let the model answer "1", which Literal[1, 2] rejects.
+        This runs after `_simplify` so that the hint is added to the description a field ends
+        up with, instead of replacing it when a `$ref` or an optional type is merged.
+        """
+        if isinstance(node, list):
+            for item in node:
+                self._describe_number_enums(item)
+        elif isinstance(node, dict):
+            values = node.get("enum")
+            if isinstance(values, list) and values and all(type(v) in (int, float) for v in values):
+                del node["enum"]
+                hint = f"Allowed values: {', '.join(map(str, values))}"
+                description = node.get("description")
+                node["description"] = f"{description}\n{hint}" if description else hint
+            for child in node.values():
+                self._describe_number_enums(child)
 
     def _infer_type(self, value: Any) -> str:
         if isinstance(value, int):

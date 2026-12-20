@@ -1,9 +1,10 @@
 import datetime
-from typing import Literal
+from enum import IntEnum
+from typing import Any, Literal
 
 import pytest
 from google.genai import types
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, create_model
 
 from livekit.agents import llm
 from livekit.agents.llm import function_tool
@@ -399,6 +400,72 @@ async def test_const_becomes_a_single_value_enum():
     types.FunctionDeclaration.model_validate(
         {"name": "run", "description": "", "parameters": params}
     )
+
+
+class Priority(IntEnum):
+    LOW = 1
+    HIGH = 2
+
+
+def _integer(description: str, **extra: Any) -> dict:
+    return {"type": types.Type.INTEGER, "description": description, **extra}
+
+
+# Gemini only has string enums, so the values of a number enum go into the description
+@pytest.mark.parametrize(
+    ("annotation", "expected"),
+    [
+        (Literal[1, 2], _integer("Allowed values: 1, 2")),
+        (Literal[3], _integer("Allowed values: 3")),
+        (Priority, _integer("Allowed values: 1, 2")),
+        (Literal[1, None], _integer("Allowed values: 1", nullable=True)),
+        (Literal[1, 2] | None, _integer("Allowed values: 1, 2", nullable=True)),
+        (Literal[None, "a"], {"type": types.Type.STRING, "enum": ["a"], "nullable": True}),
+    ],
+)
+async def test_enum_is_valid_for_gemini(annotation: Any, expected: dict):
+    # both fields share the $defs entry of Priority, which is then simplified twice
+    model = create_model("Rating", value=(annotation, ...), other=(annotation, ...))
+    schema = utils.to_response_format(model)
+    assert schema["properties"] == {"value": expected, "other": expected}
+    types.Schema.model_validate(schema)
+
+
+@pytest.mark.parametrize("annotation", [Literal[1, 2], Literal[1, 2] | None, Priority])
+async def test_number_enum_keeps_the_field_description(annotation: Any):
+    model = create_model("Rating", value=(annotation, Field(description="How urgent it is")))
+    schema = utils.to_response_format(model)
+    assert schema["properties"]["value"]["description"] == "How urgent it is\nAllowed values: 1, 2"
+
+
+# the second schema has no type, so it is inferred from all the values
+@pytest.mark.parametrize("speed", [{"type": "number", "enum": [1, 0.5]}, {"enum": [1, 0.5]}])
+async def test_float_enum_is_valid_for_gemini(speed: dict):
+    params = utils._GeminiJsonSchema({"type": "object", "properties": {"speed": speed}}).simplify()
+    assert params["properties"]["speed"] == {
+        "type": types.Type.NUMBER,
+        "description": "Allowed values: 1, 0.5",
+    }
+
+
+async def test_integer_literal_tool_argument_on_live_api():
+    @function_tool
+    async def rate(stars: Literal[1, 2, 3]) -> None:
+        """Rate the call."""
+
+    [tool], _ = utils.create_tools_config(llm.ToolContext([rate]), use_parameters_json_schema=False)
+    stars = tool.function_declarations[0].parameters.properties["stars"]
+    assert (stars.type, stars.description) == (types.Type.INTEGER, "Allowed values: 1, 2, 3")
+
+
+async def test_union_with_several_types_stays_nullable():
+    class Model(BaseModel):
+        value: int | str | None
+
+    schema = types.Schema.model_validate(utils.to_response_format(Model))
+    value = schema.properties["value"]
+    assert [s.type for s in value.any_of] == [types.Type.INTEGER, types.Type.STRING]
+    assert value.nullable is True
 
 
 def _raw_tool(name: str, parameters: dict) -> llm.RawFunctionTool:
