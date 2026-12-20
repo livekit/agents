@@ -787,12 +787,56 @@ async def test_async_tool_handoff_skipped_after_agent_changed(
             return _Third()
 
     extra = [FunctionToolCall(name="handoff", arguments="{}", call_id="call_handoff")]
-    sess = await _run_transfer_after_update(_Starter(), caplog, extra_calls=extra)
+    starter = _Starter()
+    sess = await _run_transfer_after_update(starter, caplog, extra_calls=extra)
     try:
         assert isinstance(sess.current_agent, _Third)
         assert any("skipping its handoff" in r.getMessage() for r in caplog.records)
+        # the model should be told the transfer didn't happen
+        [final] = _outputs(starter.chat_ctx, "call_transfer_after_update_final")
+        assert final.is_error
+        assert "did not happen" in final.output
     finally:
         await sess.aclose()
+
+
+async def test_handoff_skipped_when_interrupt_released_the_tool() -> None:
+    """A transfer the user interrupted shouldn't happen just because the tool finished later."""
+    tool_started = asyncio.Event()
+
+    class ToolAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="test")
+
+        @function_tool
+        async def lookup(self) -> Agent:
+            """Transfer after a slow lookup."""
+            tool_started.set()
+            await asyncio.sleep(TOOL_DURATION)
+            return _Second()
+
+    model = FakeRealtimeModel(capabilities=fake_capabilities())
+    agent = ToolAgent()
+
+    async with AgentSession(llm=model) as session:
+        session.output.audio = FakeAudioOutput(can_pause=True)
+        await session.start(agent)
+        rt_session = model.active_session
+
+        handle = session.generate_reply()
+        while not rt_session._reply_futs:
+            await asyncio.sleep(0)
+        _start_realtime_tool_reply(rt_session, with_message=True)
+
+        await asyncio.wait_for(tool_started.wait(), timeout=5)
+        handle.interrupt(force=True)
+        await asyncio.sleep(INTERRUPTION_TIMEOUT + 0.5)
+        await asyncio.sleep(TOOL_DURATION)
+
+        assert session.current_agent is agent
+        [final] = _outputs(rt_session.chat_ctx, "1_final")
+        assert final.is_error
+        assert "interrupted" in final.output
 
 
 async def test_session_scoped_reply_is_dropped_on_close() -> None:
