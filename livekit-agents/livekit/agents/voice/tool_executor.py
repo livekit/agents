@@ -263,7 +263,6 @@ class _RunningTask:
 
 @dataclass
 class _PendingUpdate:
-    ctx: RunContext
     items: list[ChatItem]
     target: Agent  # agent that received the eager chat_ctx insert
     tool_choice: ToolChoice | None
@@ -586,16 +585,27 @@ class _ToolExecutor:
         if not any(item.type == "function_call_output" and item.reply_required for item in items):
             return
 
+        self._schedule_reply(ctx.session, items, target=target, tool_choice=tool_choice)
+
+    def _schedule_reply(
+        self,
+        session: AgentSession,
+        items: list[ChatItem],
+        *,
+        target: Agent,
+        tool_choice: ToolChoice | None,
+    ) -> None:
+        """Queue a deferred reply to ``items``, already in ``target``'s chat context."""
         self._pending_updates.append(
-            _PendingUpdate(ctx=ctx, items=items, target=target, tool_choice=tool_choice)
+            _PendingUpdate(items=items, target=target, tool_choice=tool_choice)
         )
 
         if self._reply_task is None or self._reply_task.done():
             self._reply_task = asyncio.create_task(
-                self._deliver_reply(ctx.session), name="tool_executor_deliver_reply"
+                self._deliver_reply(session), name="tool_executor_deliver_reply"
             )
             # let an active RunResult wait for the deferred reply to land
-            run_state = ctx.session._global_run_state
+            run_state = session._global_run_state
             if run_state is not None:
                 run_state._watch_handle(self._reply_task)
 
@@ -676,7 +686,11 @@ class _ToolExecutor:
                 "agent handoff happened while tool waiting for reply delivering",
                 extra={
                     "tools": [
-                        u.ctx.function_call.name for u in updates if u.target is not target_agent
+                        item.name
+                        for u in updates
+                        if u.target is not target_agent
+                        for item in u.items
+                        if item.type == "function_call"
                     ],
                 },
             )

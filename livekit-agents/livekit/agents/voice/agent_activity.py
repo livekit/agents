@@ -5115,6 +5115,15 @@ class AgentActivity(RecognitionHooks):
                 self._schedule_speech(
                     speech_handle, SpeechHandle.SPEECH_PRIORITY_NORMAL, force=True
                 )
+            elif needs_reply and speech_handle.done():
+                # the interruption timeout gave up on this turn while its tools ran: answer
+                # the results the way a late async tool result is answered
+                self._tool_executor._schedule_reply(
+                    self._session,
+                    [*new_calls, *new_fnc_outputs],
+                    target=self._agent,
+                    tool_choice="none" if max_steps_reached else None,
+                )
 
         if not chain_continues:
             self._session._unanswered_user_metrics = None

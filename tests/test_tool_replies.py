@@ -454,6 +454,68 @@ async def test_interrupt_timeout_releases_the_running_pipeline_tool() -> None:
     assert "order 42 shipped" in final.output
 
 
+@pytest.mark.parametrize(
+    ("tool_delay", "cancel_reply", "replies_with_result"),
+    [
+        # returns while the user turn still waits: that turn's reply carries the result
+        (4.0, False, 1),
+        # returns after the user turn stopped waiting: a deferred reply carries it
+        (INTERRUPTION_TIMEOUT * 2 + 2, False, 1),
+        # a hook that cancels the tool reply keeps it silent
+        (INTERRUPTION_TIMEOUT * 2 + 2, True, 0),
+    ],
+)
+async def test_user_turn_during_tool_wait_keeps_the_tool_reply(
+    tool_delay: float, cancel_reply: bool, replies_with_result: int
+) -> None:
+    """A tool result that outlives the user turn's interruption wait still gets one reply."""
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "Look up my order")
+    actions.add_llm(
+        content="Let me check.",
+        tool_calls=[FunctionToolCall(name="lookup_order", arguments="{}", call_id="1")],
+    )
+    actions.add_tts(1.0)
+    actions.add_user_speech(5.0, 6.0, "Thanks, I'll wait.")
+    actions.add_llm("Sure.")
+    actions.add_tts(0.5)
+
+    class SlowToolAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="test")
+
+        @function_tool
+        async def lookup_order(self) -> str:
+            """Look up the order."""
+            await asyncio.sleep(tool_delay)
+            return "order 42 shipped"
+
+    session = create_session(actions)
+    requests: list[llm.ChatContext] = []
+    model = session.llm
+    assert isinstance(model, FakeLLM)
+    chat = model.chat
+
+    def _record(*, chat_ctx: llm.ChatContext, **kwargs: Any) -> llm.LLMStream:
+        requests.append(chat_ctx.copy())
+        return chat(chat_ctx=chat_ctx, **kwargs)
+
+    model.chat = _record  # type: ignore[method-assign]
+    if cancel_reply:
+        session.on("function_tools_executed", lambda ev: ev.cancel_tool_reply())
+
+    await asyncio.wait_for(
+        run_session(session, SlowToolAgent(), drain_delay=tool_delay + 5), timeout=60
+    )
+
+    with_result = [
+        request
+        for request in requests
+        if any(out.output == "order 42 shipped" for out in _outputs(request, "1"))
+    ]
+    assert len(with_result) == replies_with_result
+
+
 # --- running tool placeholders in the LLM context -----------------------------------
 
 
