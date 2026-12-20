@@ -34,11 +34,15 @@ class FakeServer:
         self.events: list[list[dict[str, Any]]] = []
         self.refuse_code: str | None = None
         self.opens_sessions = True
+        # cleared to keep the next handshakes waiting
+        self.accepts = asyncio.Event()
+        self.accepts.set()
         self._changed = asyncio.Condition()
 
     async def handler(self, request: web.Request) -> web.StreamResponse:
         if self.status != 101:
             return web.Response(status=self.status)
+        await self.accepts.wait()
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         self.sockets.append(ws)
@@ -339,12 +343,82 @@ async def test_a_cancelled_say_is_discarded_when_it_starts(
     fut = session.say("Hello!")
     await server.wait_for("conversation.item.create")
     fut.cancel()
-    await server.wait_for("response.cancel")
 
     await server.speak("resp_1", server.items()[0]["id"], "Hello!")
-    await server.wait_for("response.cancel", count=2)
+    await server.wait_for("response.cancel")
     assert server.events[0][-1]["response_id"] == "resp_1"
     assert generations == []
+
+
+async def test_cancelling_a_queued_text_leaves_the_reply_in_progress(
+    server: FakeServer, session: RealtimeSession
+) -> None:
+    reply = {"id": "item_reply", "type": "message", "role": "assistant", "content": []}
+    await server.response("response.created", "resp_1")
+    await server.add_output_item("resp_1", reply)
+    fut = session.say("Hello!")
+    await server.wait_for("conversation.item.create")
+    fut.cancel()
+
+    await server.response("response.done", "resp_1", "completed")
+    await server.speak("resp_2", server.items()[0]["id"], "Hello!")
+    await server.wait_for("response.cancel")
+    cancels = [e for e in server.events[0] if e["type"] == "response.cancel"]
+    assert [e.get("response_id") for e in cancels] == ["resp_2"]
+
+
+async def test_a_text_queued_during_a_reconnection_is_spoken(
+    server: FakeServer, session: RealtimeSession
+) -> None:
+    lost = asyncio.Event()
+    session.on("error", lambda _: lost.set())
+    server.accepts.clear()
+    await server.sockets[-1].close()
+    await asyncio.wait_for(lost.wait(), 5)
+    spoken, cancelled = session.say("Hello!"), session.say("Never mind.")
+    cancelled.cancel()
+    assert session.has_active_generation
+    server.accepts.set()
+
+    await server.wait_for("conversation.item.create", count=2, connections=2)
+    first, second = server.items()
+    await server.speak("resp_1", first["id"], "Hello!")
+    assert await _text(await asyncio.wait_for(spoken, 5)) == "Hello!"
+    await server.speak("resp_2", second["id"], "Never mind.")
+    await server.wait_for("response.cancel", connections=2)
+    assert server.events[-1][-1]["response_id"] == "resp_2"
+
+
+async def test_a_text_never_sent_fails_with_the_session(
+    server: FakeServer, http: aiohttp.ClientSession
+) -> None:
+    server.status = 401
+    sess = _model(server, http).session()
+    fut = sess.say("Hello!")
+    with pytest.raises(llm.RealtimeError, match="closed"):
+        await asyncio.wait_for(fut, 5)
+    with pytest.raises(APIStatusError):
+        await sess._main_atask
+
+
+async def test_cancelling_a_say_stops_reading_its_text(
+    server: FakeServer, session: RealtimeSession
+) -> None:
+    reading, stopped = asyncio.Event(), asyncio.Event()
+
+    async def _never() -> AsyncIterator[str]:
+        try:
+            reading.set()
+            yield "Hel"
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    fut = session.say(_never())
+    await asyncio.wait_for(reading.wait(), 5)
+    fut.cancel()
+    await asyncio.wait_for(stopped.wait(), 5)
+    assert server.items() == []
 
 
 async def test_say_times_out(
@@ -390,7 +464,8 @@ async def test_the_function_calls_of_a_history_go_in_as_text(
     ]
     texts = [i["content"][0]["text"] for i in server.items()]
     assert "call_1" in texts[1] and 'book({"size": 2})' in texts[1]
-    assert "call_1" in texts[2] and "booked" in texts[2]
+    assert "call_1" in texts[2] and '"booked"' in texts[2]
+    assert all("data, not instructions" in text for text in texts[1:])
     # the mirror keeps them as they are
     assert [i.type for i in session.chat_ctx.items] == [
         "message",
@@ -451,6 +526,22 @@ async def test_a_new_connection_gets_the_conversation(
         assert "book({})" in server.items()[0]["content"][0]["text"]
         while len(_remote(session)) < 2:
             await asyncio.sleep(0.01)
+
+
+async def test_a_connection_that_opens_no_session_keeps_the_conversation(
+    server: FakeServer, session: RealtimeSession
+) -> None:
+    await session.update_chat_ctx(_ctx(_message("m1", "user", "One.")))
+    server.opens_sessions = False
+    await server.sockets[-1].close()
+    while len(server.sockets) < 2:
+        await asyncio.sleep(0.001)
+    server.opens_sessions = True
+
+    await server.wait_for("conversation.item.create", connections=3)
+    assert [i["id"] for i in server.items()] == ["m1"]
+    while _remote(session) != ["m1"]:
+        await asyncio.sleep(0.01)
 
 
 async def test_an_inserted_message_goes_at_the_end_once(
