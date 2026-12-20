@@ -248,8 +248,10 @@ class _InworldConnection:
                 extra={"request_id": request_id, ATTR_LK_ERROR: str(e) or type(e).__name__},
             )
             error: APIError = APIConnectionError()
-            if isinstance(e, aiohttp.WSServerHandshakeError):
-                # keep the status, so a rejected key or request is not retried
+            if isinstance(e, aiohttp.WSServerHandshakeError) and e.status != 499:
+                # Keep the status, so a rejected key or request is not retried. 499 stays a
+                # connection error: the base class ends a stream without an error on it, as a
+                # local cancellation.
                 error = create_api_error_from_http(
                     "Inworld TTS WebSocket handshake failed", status=e.status
                 )
