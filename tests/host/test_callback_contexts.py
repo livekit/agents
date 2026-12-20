@@ -55,6 +55,7 @@ from tests.fakes import (
     FakeVAD,
     Hang,
     tool_call,
+    until,
 )
 
 from .a2a_door import message_send
@@ -117,6 +118,20 @@ def test_a_duplex_model_built_with_no_running_loop_opens_in_the_starts_context()
     asyncio.run(start())
 
     assert len(model.sessions) == 1
+
+
+def test_a_handoff_to_an_agent_built_with_no_running_loop_opens_its_duplex_model() -> None:
+    """An agent built with no running loop, as at import, takes the call it is handed."""
+    model = FakeDuplex()
+    second = Agent(instructions="Book.", llm=model)
+
+    async def hand_off() -> None:
+        async with VoiceSession() as session:
+            await session.start(Agent(instructions="Help.", llm=FakeDuplex()))
+            session.update_agent(second)
+            await until(lambda: model.sessions, "the second agent's model never opened")
+
+    asyncio.run(hand_off())
 
 
 async def test_a_node_generator_is_pulled_in_the_context_its_node_ran_in() -> None:
