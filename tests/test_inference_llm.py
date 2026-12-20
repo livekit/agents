@@ -276,6 +276,25 @@ async def test_usage_is_reported(usage: dict, expected: dict) -> None:
     assert {k: getattr(usages[0], k) for k in expected} == expected
 
 
+async def test_streamed_refusal_reaches_the_caller() -> None:
+    # OpenAI structured outputs: content stays null and the reply streams as delta.refusal
+    body = (
+        _chunk({"role": "assistant", "content": None, "refusal": ""})
+        + _chunk({"refusal": "I'm sorry, "})
+        + _chunk({"refusal": "I can't help with that."})
+        + _STOP
+        + _USAGE
+        + _DONE
+    )
+    model = openai_plugin.LLM(model="m", client=_client(lambda _: _sse_response(body)))
+
+    async with model.chat(chat_ctx=_ctx()) as stream:
+        text = "".join([chunk.delta.content or "" async for chunk in stream if chunk.delta])
+    await model.aclose()
+
+    assert text == "I'm sorry, I can't help with that."
+
+
 # ---------------------------------------------------------------------------
 # reasoning option: sent as chat-completions reasoning_effort, nothing when unset
 # ---------------------------------------------------------------------------
