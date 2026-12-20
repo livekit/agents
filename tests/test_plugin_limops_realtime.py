@@ -544,6 +544,23 @@ async def test_a_connection_that_opens_no_session_keeps_the_conversation(
         await asyncio.sleep(0.01)
 
 
+async def test_a_message_refused_on_a_new_connection_can_be_sent_again(
+    server: FakeServer, session: RealtimeSession
+) -> None:
+    chat_ctx = _ctx(_message("m1", "user", "One."))
+    await session.update_chat_ctx(chat_ctx)
+    refused = asyncio.Event()
+    session.on("error", lambda _: refused.set() if len(server.sockets) == 2 else None)
+    server.refuse_code = "invalid_value"
+    await server.sockets[-1].close()
+    await asyncio.wait_for(refused.wait(), 5)
+    assert session.chat_ctx.items == []
+
+    server.refuse_code = None
+    await session.update_chat_ctx(chat_ctx)
+    assert _remote(session) == ["m1"]
+
+
 async def test_a_conversation_cleared_between_connections_stays_cleared(
     server: FakeServer, session: RealtimeSession
 ) -> None:

@@ -180,6 +180,8 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         # the items sent again to a new connection that it hasn't confirmed, by item id. The base
         # class empties its mirror of the conversation as it sends them.
         self._replayed_items: dict[str, llm.ChatItem] = {}
+        # their item ids, by the id of the event that sent them
+        self._replay_event_ids: dict[str, str] = {}
         super().__init__(realtime_model, turn_detection_disabled=turn_detection_disabled)
         # the next chat context events are the replay of a new connection
         self._replay_next = False
@@ -197,6 +199,10 @@ class RealtimeSession(openai.realtime.RealtimeSession):
     def _on_server_event(self, event: dict[str, Any]) -> None:
         if event["type"] == "session.created":
             self._unopened_connections = 0
+        elif event["type"] == "error":
+            # a refused item isn't in the conversation
+            if item_id := self._replay_event_ids.pop(event["error"].get("event_id"), None):
+                self._replayed_items.pop(item_id, None)
 
     async def _main_task(self) -> None:
         try:
@@ -373,7 +379,8 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         replay, self._replay_next = self._replay_next, False
         remote_items = {} if replay else {item.id: item for item in self.chat_ctx.items}
         if replay:
-            self._replayed_items = {item.id: item for item in chat_ctx.items}
+            self._replayed_items = {}
+            self._replay_event_ids = {}
         new_ids = {item.id for item in chat_ctx.items}
         events: list[ConversationItemCreateEvent | ConversationItemDeleteEvent] = [
             _delete_event(item_id) for item_id in remote_items if item_id not in new_ids
@@ -400,11 +407,15 @@ class RealtimeSession(openai.realtime.RealtimeSession):
                 events.append(_delete_event(item.id))
             if item.type == "message" and not item.content:
                 continue
+            event_id = utils.shortuuid("chat_ctx_create_")
+            if replay:
+                self._replayed_items[item.id] = item
+                self._replay_event_ids[event_id] = item.id
             events.append(
                 ConversationItemCreateEvent(
                     type="conversation.item.create",
                     item=livekit_item_to_openai_item(item),
-                    event_id=utils.shortuuid("chat_ctx_create_"),
+                    event_id=event_id,
                 )
             )
         return events
