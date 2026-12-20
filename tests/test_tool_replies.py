@@ -516,6 +516,56 @@ async def test_user_turn_during_tool_wait_keeps_the_tool_reply(
     assert len(with_result) == replies_with_result
 
 
+@pytest.mark.parametrize(("progress", "tool_choice"), [(False, "auto"), (True, "none")])
+async def test_late_tool_reply_keeps_the_tool_choice(progress: bool, tool_choice: str) -> None:
+    """The deferred reply to a late result asks for the tool choice the tool reply would."""
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "Look up my order")
+    actions.add_llm(
+        content="Let me check.",
+        tool_calls=[FunctionToolCall(name="lookup_order", arguments="{}", call_id="1")],
+    )
+    actions.add_tts(1.0)
+    actions.add_user_speech(5.0, 6.0, "Thanks, I'll wait.")
+    actions.add_llm("Sure.")
+    actions.add_tts(0.5)
+    tool_delay = INTERRUPTION_TIMEOUT * 2 + 2
+    returned_at: list[float] = []
+
+    class SlowToolAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="test")
+
+        @function_tool
+        async def lookup_order(self, ctx: RunContext) -> str:
+            """Look up the order."""
+            await asyncio.sleep(tool_delay)
+            returned_at.append(time.monotonic())
+            if progress:
+                await ctx.update("still checking the warehouse")
+                await asyncio.sleep(3)
+            return "order 42 shipped"
+
+    session = create_session(actions)
+    requests: list[tuple[float, Any]] = []
+    model = session.llm
+    assert isinstance(model, FakeLLM)
+    chat = model.chat
+
+    def _record(*, chat_ctx: llm.ChatContext, **kwargs: Any) -> llm.LLMStream:
+        requests.append((time.monotonic(), kwargs.get("tool_choice")))
+        return chat(chat_ctx=chat_ctx, **kwargs)
+
+    model.chat = _record  # type: ignore[method-assign]
+
+    await asyncio.wait_for(
+        run_session(session, SlowToolAgent(), drain_delay=tool_delay + 8), timeout=60
+    )
+
+    [late_reply, *_] = [choice for at, choice in requests if at >= returned_at[0]]
+    assert late_reply == tool_choice
+
+
 # --- running tool placeholders in the LLM context -----------------------------------
 
 
