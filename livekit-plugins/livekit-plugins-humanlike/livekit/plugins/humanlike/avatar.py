@@ -17,146 +17,224 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from datetime import datetime, timedelta, timezone
-from typing import Any
+import re
+from collections.abc import Sequence
+from datetime import datetime, timezone
+from typing import Any, Literal
 
 import aiohttp
 
-from livekit import api, rtc
+from livekit import rtc
 from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
-    NOT_GIVEN,
+    Agent,
     AgentSession,
     APIConnectOptions,
-    NotGivenOr,
+    APIStatusError,
     get_job_context,
     utils,
 )
-from livekit.agents.types import ATTRIBUTE_PUBLISH_ON_BEHALF
-from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
+from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession
 
+from ._participant import VideoParticipant
+from ._photo import PHOTO_MODEL, photo_url
+from ._rooms import LOCO_MODEL, RoomsBridge, video_runtime
 from .api import DEFAULT_API_URL, HumanlikeAPI, HumanlikeException
 from .log import logger
 
-DEFAULT_MODEL = "humanlike/homo-1"
-SAMPLE_RATE = 24000
-DEFAULT_START_TIMEOUT = 180.0
-DEFAULT_JOIN_TIMEOUT = 60.0
 ATTRIBUTE_RENDER = "humanlike.avatar.render"
-"""Participant attribute on the agent that carries what a client-rendered model draws."""
-
-_AVATAR_IDENTITY = "humanlike-avatar-agent"
-_AVATAR_NAME = "Humanlike Avatar"
-_TOKEN_TTL = timedelta(hours=6)
-# A capped session (HOMO 1 stops at 570 s) is renewed this long before its cap.
-_RENEW_BEFORE_S = 45.0
-_MIN_RENEW_DELAY_S = 30.0
+RenderMode = Literal["auto", "video", "client"]
+_INTERNAL = "humanlike/loco-0"
 
 
-def _to_ws_url(url: str) -> str:
-    """LiveKit Cloud injects an https:// URL on deployed agents; the avatar connects over ws(s)."""
-    if url.startswith("https://"):
-        return "wss://" + url[len("https://") :]
-    if url.startswith("http://"):
-        return "ws://" + url[len("http://") :]
-    return url
+_TTS_PROVIDERS = {"Azure TTS": "azure", "Cartesia": "cartesia", "ElevenLabs": "elevenlabs"}
 
 
-class AvatarSession(BaseAvatarSession):
-    """A Humanlike realtime avatar for a LiveKit voice agent.
+def _languages(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if (
+        not isinstance(value, Sequence)
+        or isinstance(value, str)
+        or not 1 <= len(value) <= 12
+        or any(
+            not isinstance(tag, str)
+            or not re.fullmatch(r"[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8}){0,3}", tag)
+            for tag in value
+        )
+    ):
+        raise HumanlikeException(
+            "Pass languages as a list of language codes, such as ['en', 'el-GR']"
+        )
+    return tuple(value)
 
-    ``model`` picks the avatar model by its public id. Humanlike's own models are
-    ``humanlike/homo-1`` (the default, rendered on a GPU and published as video) and
-    ``humanlike/homo-0`` (rendered in the viewer's browser or app, see
-    :data:`ATTRIBUTE_RENDER`). The same API key also starts the other vendors' models
-    Humanlike resells, such as ``anam/cara-4``.
 
-    Call ``start()`` before ``AgentSession.start()``. The API key falls back to the
-    ``HUMANLIKE_API_KEY`` environment variable.
+def _prompt(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip() or len(value) > 4000:
+        raise HumanlikeException("system_prompt must contain 1 to 4000 characters")
+    return value.strip()
+
+
+def _voice_id(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value):
+        raise HumanlikeException("Invalid TTS voice ID")
+    return value
+
+
+def _configure_voice(
+    session: AgentSession,
+    provider: str | None,
+    voice_id: str | None,
+    saved: object,
+    languages: tuple[str, ...],
+) -> None:
+    """Apply voice settings only to the caller's matching TTS before it starts."""
+    if voice_id is None and saved is None and provider is None and len(languages) != 1:
+        return
+    if voice_id is None and saved is not None:
+        if not isinstance(saved, dict) or saved.get("provider") not in _TTS_PROVIDERS.values():
+            raise HumanlikeException("Invalid Studio voice provider")
+        if provider and provider != saved["provider"]:
+            raise HumanlikeException("To change a saved voice provider, also supply voice_id")
+        provider = saved["provider"]
+        voice_id = _voice_id(saved.get("id"))
+    tts = getattr(session, "tts", None)
+    actual = _TTS_PROVIDERS.get(getattr(tts, "provider", ""))
+    update = getattr(tts, "update_options", None)
+    if provider is not None and actual != provider:
+        raise HumanlikeException(
+            f"Expected {provider} as the AgentSession TTS provider. Configure a matching TTS "
+            "or set use_saved_voice=False and omit voice overrides."
+        )
+    if voice_id is None and (len(languages) != 1 or actual is None):
+        return
+    if actual is None or not callable(update):
+        raise HumanlikeException("Configure an Azure, Cartesia or ElevenLabs TTS on AgentSession")
+    options = {}
+    if voice_id:
+        options["voice_id" if actual == "elevenlabs" else "voice"] = voice_id
+    if len(languages) == 1:
+        tag = languages[0]
+        options["language"] = tag if actual == "azure" else tag.split("-")[0].lower()
+    update(**options)
+
+
+def _instructions(agent: Agent, prompt: str | None, languages: tuple[str, ...]) -> str | None:
+    if not prompt and not languages:
+        return None
+    if not isinstance(agent.instructions, str):
+        raise HumanlikeException("Use plain text Agent instructions to apply avatar settings")
+    parts = [agent.instructions]
+    if prompt:
+        parts.append(prompt)
+    if languages:
+        parts.append(
+            "Reply in " + languages[0] + "."
+            if len(languages) == 1
+            else f"Match the caller's language from {', '.join(languages)}. Otherwise reply in {languages[0]}."
+        )
+    return "\n\n".join(filter(None, parts))
+
+
+class AvatarSession(BaseAvatarSession[None]):
+    """Add a Humanlike avatar to a LiveKit voice agent.
+
+    A catalog or Studio ID selects its own head. Omit the ID for the default head.
+    An HTTPS image_url selects HOMO 1 and publishes synchronized video and audio.
+    For a Studio ID, select a LOCO head in Studio. An explicit voice_id overrides its
+    saved voice on the existing AgentSession TTS. Use a separate TTS instance per job.
+    Connect the room before calling start. The agent must be allowed to update its
+    own participant attributes. In video mode a linked participant publishes
+    camera and microphone tracks. Client mode uses the agent's usual audio.
     """
 
     def __init__(
         self,
         *,
-        model: NotGivenOr[str] = NOT_GIVEN,
-        avatar_id: NotGivenOr[str] = NOT_GIVEN,
-        image_url: NotGivenOr[str] = NOT_GIVEN,
-        options: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
-        fallback: NotGivenOr[list[str]] = NOT_GIVEN,
-        max_session_seconds: NotGivenOr[int] = NOT_GIVEN,
-        api_url: NotGivenOr[str] = NOT_GIVEN,
-        api_key: NotGivenOr[str] = NOT_GIVEN,
-        avatar_participant_identity: NotGivenOr[str] = NOT_GIVEN,
-        avatar_participant_name: NotGivenOr[str] = NOT_GIVEN,
-        start_timeout: float = DEFAULT_START_TIMEOUT,
-        join_timeout: float = DEFAULT_JOIN_TIMEOUT,
+        avatar_id: str | None = None,
+        image_url: str | None = None,
+        avatar_provider: str = "humanlike",
+        model: str | None = None,
+        render: RenderMode = "auto",
+        voice_provider: str | None = None,
+        voice_id: str | None = None,
+        languages: Sequence[str] | None = None,
+        system_prompt: str | None = None,
+        use_saved_voice: bool = True,
+        use_saved_instructions: bool = True,
+        api_key: str | None = None,
+        api_url: str | None = None,
+        start_timeout: float = 30.0,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
         http_session: aiohttp.ClientSession | None = None,
     ) -> None:
-        """
-        Args:
-            model: Public model id, e.g. ``humanlike/homo-1`` (default) or ``anam/cara-4``.
-            avatar_id: The avatar (face or persona) to use, for models that take one.
-            image_url: A photo to animate, for models that take one.
-            options: Model-specific options, checked by the API against the model's schema.
-            fallback: Model ids to try, in order, if ``model`` cannot start.
-            max_session_seconds: End the avatar after this long.
-            api_url: Defaults to ``HUMANLIKE_API_URL`` or ``https://api.humanlike.co``.
-            api_key: Defaults to ``HUMANLIKE_API_KEY``. Use a secret key, never a publishable one.
-            avatar_participant_identity: The identity the avatar joins under. Must be unique
-                per concurrent avatar in a room.
-            avatar_participant_name: The display name the avatar joins under.
-            start_timeout: How long the start request may take, cold GPU boot included.
-            join_timeout: How long to wait for the avatar's video once the API answered.
-            conn_options: Retry settings for API requests.
-            http_session: An aiohttp session to use outside a job context.
-        """
         super().__init__()
-        key = api_key if utils.is_given(api_key) else os.getenv("HUMANLIKE_API_KEY")
-        if not key:
-            raise HumanlikeException("HUMANLIKE_API_KEY must be set, or pass api_key")
-        if key.startswith("hk_pub_"):
-            raise HumanlikeException(
-                "a publishable key (hk_pub_...) cannot start avatars; use a secret key"
-            )
-        self._api_key = key
-        self._api_url = (
-            api_url if utils.is_given(api_url) else os.getenv("HUMANLIKE_API_URL")
-        ) or DEFAULT_API_URL
-
-        self._model = model if utils.is_given(model) else DEFAULT_MODEL
-        self._avatar_id = avatar_id
-        self._image_url = image_url
-        self._options = options
-        self._fallback = fallback
-        self._max_session_seconds = max_session_seconds
-        self._avatar_identity = (
-            avatar_participant_identity
-            if utils.is_given(avatar_participant_identity)
-            else _AVATAR_IDENTITY
-        )
-        self._avatar_name = (
-            avatar_participant_name if utils.is_given(avatar_participant_name) else _AVATAR_NAME
-        )
+        key = api_key if api_key is not None else os.getenv("HUMANLIKE_API_KEY")
+        if not key or not key.strip():
+            raise HumanlikeException("Set HUMANLIKE_API_KEY or pass api_key")
+        if key.strip().startswith("hk_pub_"):
+            raise HumanlikeException("Use a secret key with avatars:write, not a publishable key")
+        if avatar_provider != self.provider:
+            raise HumanlikeException("This plugin supports avatar_provider='humanlike' only")
+        if image_url is not None and avatar_id is not None:
+            raise HumanlikeException("Choose image_url or avatar_id")
+        self._auto_model = model is None
+        if render not in ("auto", "video", "client"):
+            raise HumanlikeException("render must be auto, video or client")
+        self._requested_render = render
+        if model is None:
+            model = PHOTO_MODEL if image_url is not None else LOCO_MODEL
+        if model not in (LOCO_MODEL, _INTERNAL, PHOTO_MODEL):
+            raise HumanlikeException("Expected humanlike/loco-1 or humanlike/homo-1")
+        if image_url is not None and model != PHOTO_MODEL:
+            raise HumanlikeException("Omit model for image_url. LOCO 1 needs a prepared head.")
+        self._image_url = photo_url(image_url) if image_url is not None else None
+        if model == PHOTO_MODEL and render == "client":
+            raise HumanlikeException("HOMO 1 requires video rendering")
+        if model == _INTERNAL and render == "video":
+            raise HumanlikeException("This model requires client rendering")
+        self._bridge: RoomsBridge | None = None
+        self._participant: VideoParticipant | None = None
+        self._marker: str | None = None
+        if avatar_id is not None and (not isinstance(avatar_id, str) or not avatar_id.strip()):
+            raise HumanlikeException("avatar_id cannot be empty")
+        if voice_provider is not None and voice_provider not in _TTS_PROVIDERS.values():
+            raise HumanlikeException("voice_provider must be azure, cartesia or elevenlabs")
+        self._voice_provider = voice_provider
+        self._voice_id = _voice_id(voice_id) if voice_id is not None else None
+        self._languages = _languages(languages)
+        self._system_prompt = _prompt(system_prompt)
+        self._use_saved_voice = use_saved_voice
+        self._use_saved_instructions = use_saved_instructions
+        self._api_key = key.strip()
+        self._api_url = api_url or os.getenv("HUMANLIKE_API_URL") or DEFAULT_API_URL
+        self._model = model
+        self._avatar_id = avatar_id.strip() if avatar_id else None
+        if (
+            model == PHOTO_MODEL
+            and not self._image_url
+            and not (self._avatar_id and self._avatar_id.startswith("av_"))
+        ):
+            raise HumanlikeException("HOMO 1 needs image_url or a saved Studio avatar_id")
         self._start_timeout = start_timeout
-        self._join_timeout = join_timeout
         self._conn_options = conn_options
         self._http_session = http_session
-
         self._client: HumanlikeAPI | None = None
         self._session_id: str | None = None
-        self._model_id: str | None = None
         self._render: dict[str, Any] | None = None
-        self._livekit: tuple[str, str, str] | None = None
-        self._avatar_sid: str | None = None
-        self._renew_task: asyncio.Task[None] | None = None
-        self._end_task: asyncio.Task[None] | None = None
-        self._renewing = False
+        self._lock = asyncio.Lock()
         self._closed = False
+        self._expiry: asyncio.TimerHandle | None = None
+        self._closing: asyncio.Task[None] | None = None
 
     @property
     def avatar_identity(self) -> str:
-        return self._avatar_identity
+        """Identity to subscribe to while the session is active."""
+        if self._room and self._participant:
+            return self._participant.identity
+        return self._room.local_participant.identity if self._room else ""
 
     @property
     def provider(self) -> str:
@@ -164,287 +242,349 @@ class AvatarSession(BaseAvatarSession):
 
     @property
     def session_id(self) -> str | None:
-        """The Humanlike session id, once started. Quote it when contacting support."""
+        """The active session ID for support and usage tracking."""
         return self._session_id
 
     @property
-    def model(self) -> str | None:
-        """The model that started. Differs from the one asked for when a fallback started."""
-        return self._model_id
+    def model(self) -> str:
+        """Model ID selected for this session."""
+        return self._model
+
+    @property
+    def render_mode(self) -> Literal["client", "video"] | None:
+        """Resolved delivery mode of the active session."""
+        if self._room is None:
+            return None
+        return "video" if self._participant else "client"
 
     @property
     def render(self) -> dict[str, Any] | None:
-        """What a client-rendered model (``humanlike/homo-0``) draws; ``None`` for video models."""
+        """The active client render description, if any."""
         return self._render
 
-    async def start(
-        self,
-        agent_session: AgentSession,
-        room: rtc.Room,
-        *,
-        livekit_url: NotGivenOr[str] = NOT_GIVEN,
-        livekit_api_key: NotGivenOr[str] = NOT_GIVEN,
-        livekit_api_secret: NotGivenOr[str] = NOT_GIVEN,
-    ) -> None:
-        url = livekit_url if utils.is_given(livekit_url) else os.getenv("LIVEKIT_URL")
-        lk_key = (
-            livekit_api_key if utils.is_given(livekit_api_key) else os.getenv("LIVEKIT_API_KEY")
-        )
-        lk_secret = (
-            livekit_api_secret
-            if utils.is_given(livekit_api_secret)
-            else os.getenv("LIVEKIT_API_SECRET")
-        )
-        if not url or not lk_key or not lk_secret:
-            raise HumanlikeException(
-                "livekit_url, livekit_api_key and livekit_api_secret must be set "
-                "by arguments or environment variables"
-            )
-        self._livekit = (_to_ws_url(url), lk_key, lk_secret)
+    def _client_render(self, view: dict[str, Any], sid: str, studio: bool) -> dict[str, Any]:
+        render = view.get("render")
+        if (
+            not isinstance(render, dict)
+            or render.get("session") != sid
+            or render.get("renderer") != "loco-1"
+            or render.get("v") != 1
+        ):
+            raise HumanlikeException("Invalid Humanlike render response")
+        head = render.get("head")
+        if head is not None and (
+            not isinstance(head, dict)
+            or type(head.get("version")) is not int
+            or head["version"] not in (1, 2)
+        ):
+            raise HumanlikeException("Unexpected LOCO 1 head version")
+        if self._avatar_id is not None:
+            asset = head or render.get("avatar")
+            if studio:
+                if (
+                    view.get("avatar_id") != self._avatar_id
+                    or not isinstance(head, dict)
+                    or not isinstance(head.get("id"), str)
+                    or not head["id"]
+                ):
+                    raise HumanlikeException("Unexpected Studio avatar ID or missing head")
+            elif not isinstance(asset, dict) or asset.get("id") != self._avatar_id:
+                raise HumanlikeException("Unexpected Humanlike avatar ID")
+        return render
 
-        await super().start(agent_session, room)
-        self._client = HumanlikeAPI(
-            self._api_key,
-            self._api_url,
-            session=self._http_session or utils.http_context.http_session(),
-            conn_options=self._conn_options,
-        )
+    async def _select_mode(self, client: HumanlikeAPI, studio: bool) -> Literal["video", "client"]:
+        if self._requested_render != "auto":
+            return self._requested_render
+        if self._model == _INTERNAL:
+            return "client"
+        if self._avatar_id and not studio:
+            entry = await client.catalog_avatar(self._avatar_id, timeout=self._start_timeout)
+            modes = entry.get("render_modes")
+            if entry.get("model") not in (LOCO_MODEL, _INTERNAL) or not isinstance(modes, list):
+                raise HumanlikeException("Invalid Humanlike avatar capabilities")
+            if self._auto_model:
+                self._model = entry["model"]
+            elif self._model != entry["model"]:
+                raise HumanlikeException("The selected model does not match the avatar ID")
+            if "video" not in modes:
+                if "client" not in modes:
+                    raise HumanlikeException("No supported render mode for this avatar")
+                return "client"
+        return "video"
 
+    async def _create_session(
+        self, client: HumanlikeAPI, mode: Literal["video", "client"], studio: bool
+    ) -> tuple[dict[str, Any], Literal["video", "client"]]:
+        body: dict[str, Any] = {
+            "model": self._model,
+            "render": mode,
+            "transport": {"type": "rooms" if mode == "video" else "external"},
+        }
+        if self._image_url is not None:
+            body["avatar"] = {"image_url": self._image_url}
+        elif self._avatar_id is not None:
+            body["avatar"] = {"id": self._avatar_id}
         try:
-            logger.debug("starting avatar session", extra={"model": self._model})
-            view = await self._client.create_session(
-                self._session_request(room), timeout=self._start_timeout
-            )
-            self._session_id = view.get("id")
-            self._model_id = view.get("model")
-            audio_in = view.get("audio_in")
-
-            if audio_in == "livekit-datastream":
-                room.on("participant_connected", self._on_participant_connected)
-                room.on("participant_disconnected", self._on_participant_disconnected)
-                agent_session.output.replace_audio_tail(
-                    DataStreamAudioOutput(
-                        room,
-                        destination_identity=self._avatar_identity,
-                        sample_rate=int(view.get("sample_rate") or SAMPLE_RATE),
-                        # hold the agent's speech until the avatar's video is up
-                        wait_remote_track=rtc.TrackKind.KIND_VIDEO,
-                    )
-                )
-                await self.wait_for_join(timeout=self._join_timeout)
-            elif audio_in == "none":
-                # Rendered by the client: the agent keeps its own audio track and
-                # publishes what to draw. No avatar participant joins.
-                self._render = view.get("render") or {}
-                await room.local_participant.set_attributes(
-                    {ATTRIBUTE_RENDER: json.dumps(self._render, separators=(",", ":"))}
-                )
+            return await client.create_session(body, timeout=self._start_timeout), mode
+        except APIStatusError as exc:
+            # Studio profiles are private and absent from the shared catalog. Only
+            # these explicit pre-billing validation errors permit a different request.
+            if not (
+                studio and self._model == LOCO_MODEL and mode == "video" and exc.status_code == 422
+            ):
+                raise
+            try:
+                error = json.loads(exc.body).get("error") if isinstance(exc.body, str) else None
+            except (ValueError, AttributeError):
+                error = None
+            code = error.get("code") if isinstance(error, dict) else None
+            if code == "missing_head" and self._auto_model:
+                self._model = PHOTO_MODEL
+                body = {**body, "model": PHOTO_MODEL}
+            elif code == "render_unsupported" and self._requested_render == "auto":
+                mode = "client"
+                body = {**body, "render": mode, "transport": {"type": "external"}}
             else:
-                raise HumanlikeException(
-                    f"model {self._model_id!r} needs audio input {audio_in!r}, which this "
-                    "plugin version does not support; upgrade livekit-plugins-humanlike"
-                )
-        except asyncio.TimeoutError as e:
-            await self.aclose()
-            raise HumanlikeException(f"avatar did not join within {self._join_timeout:.0f}s") from e
-        except BaseException:
-            await self.aclose()
-            raise
+                raise
+        return await client.create_session(body, timeout=self._start_timeout), mode
 
-        expires_at = view.get("expires_at")
-        if expires_at and self._render is None:
-            self._renew_task = asyncio.create_task(self._renew_loop(expires_at))
+    async def _connect_video(
+        self,
+        http: aiohttp.ClientSession,
+        session: AgentSession[Any],
+        token: str,
+        transport: Any,
+    ) -> None:
+        if not isinstance(transport, dict) or transport.get("type") != "rooms":
+            raise HumanlikeException("Expected a Humanlike Rooms video session")
+        assert self._participant is not None
+        await self._participant.connect(token)
+        self._bridge = RoomsBridge(http, self._participant.room, session, self._expire, self._model)
+        await self._bridge.connect(transport)
+
+    async def start(
+        self, agent_session: AgentSession[Any], room: rtc.Room, *, agent: Agent | None = None
+    ) -> None:
+        """Pass agent to append trusted Studio or inline instructions before session.start."""
+        if agent is None and (self._languages or self._system_prompt):
+            raise HumanlikeException("Pass agent=agent to start() for languages or system_prompt")
+        async with self._lock:
+            if self._closed or self._client:
+                raise HumanlikeException("Use a new AvatarSession for each start")
+            if not room.isconnected():
+                raise HumanlikeException("Connect the LiveKit room before starting the avatar")
+            if room.local_participant.attributes.get(ATTRIBUTE_RENDER):
+                raise HumanlikeException("This participant already has an avatar")
+            studio = bool(self._avatar_id and self._avatar_id.startswith("av_"))
+            http = self._http_session or utils.http_context.http_session()
+            self._client = HumanlikeAPI(
+                self._api_key,
+                self._api_url,
+                session=http,
+                conn_options=self._conn_options,
+            )
+            try:
+                mode = await self._select_mode(self._client, studio)
+                if mode == "video":
+                    video_runtime()
+                    if self._voice_provider is not None or self._voice_id is not None:
+                        actual = _TTS_PROVIDERS.get(getattr(agent_session.tts, "provider", ""))
+                        if not actual or (self._voice_provider and self._voice_provider != actual):
+                            raise HumanlikeException(
+                                "Configure a matching TTS provider before starting video"
+                            )
+                    if agent_session.output.audio is not None:
+                        raise HumanlikeException("Start video before configuring audio output")
+                    self._participant = VideoParticipant(room, self._expire)
+                    token = await asyncio.wait_for(self._participant.token(), self._start_timeout)
+                view, mode = await self._create_session(self._client, mode, studio)
+                sid = view.get("id")
+                if not isinstance(sid, str) or not re.fullmatch(r"as_[A-Za-z0-9_-]+", sid):
+                    raise HumanlikeException("Missing or invalid Humanlike session ID")
+                self._session_id = sid
+                if (
+                    view.get("status") != "active"
+                    or view.get("model") != self._model
+                    or view.get("render_mode") != mode
+                ):
+                    raise HumanlikeException("Invalid Humanlike render response")
+                if mode == "video":
+                    if self._avatar_id and view.get("avatar_id") != self._avatar_id:
+                        raise HumanlikeException("Unexpected Humanlike avatar ID")
+                    assert self._participant is not None
+                    render = {
+                        "renderer": "video",
+                        "v": 1,
+                        "session": sid,
+                        "participant": self._participant.identity,
+                    }
+                else:
+                    self._participant = None  # A Studio head can be client-only.
+                    render = self._client_render(view, sid, studio)
+                try:
+                    expires = datetime.fromisoformat(view["max_ends_at"].replace("Z", "+00:00"))
+                    delay = (expires - datetime.now(timezone.utc)).total_seconds()
+                except (KeyError, AttributeError, ValueError, TypeError) as exc:
+                    raise HumanlikeException("Invalid Humanlike session expiry") from exc
+                if mode == "video":
+                    if delay <= 0:
+                        raise HumanlikeException("The Humanlike session has expired")
+                    # Announce the binding first so a slow renderer never adds a second
+                    # person to an existing viewer’s gallery while it warms up.
+                    await self._set_marker(room, render)
+                    try:
+                        await asyncio.wait_for(
+                            self._connect_video(http, agent_session, token, view.get("transport")),
+                            timeout=min(self._start_timeout, delay),
+                        )
+                    except asyncio.TimeoutError:
+                        raise HumanlikeException("Timed out connecting avatar video") from None
+                    except HumanlikeException:
+                        raise
+                    except Exception:
+                        raise HumanlikeException(
+                            "Could not connect the avatar video and audio tracks"
+                        ) from None
+                    delay = (expires - datetime.now(timezone.utc)).total_seconds()
+                    if delay <= 0 or self._closing:
+                        raise HumanlikeException("The avatar disconnected during startup")
+                audio = view.get("audio")
+                saved = (
+                    audio.get("voice")
+                    if studio and self._use_saved_voice and isinstance(audio, dict)
+                    else None
+                )
+                # Studio prompts never modify a caller's agent unless it is explicitly supplied.
+                preferences = (
+                    view.get("agent")
+                    if studio and agent is not None and self._use_saved_instructions
+                    else None
+                )
+                if preferences is not None and not isinstance(preferences, dict):
+                    raise HumanlikeException("Invalid Studio agent settings")
+                preferences = preferences or {}
+                languages = self._languages or _languages(preferences.get("languages"))
+                prompt = self._system_prompt or _prompt(preferences.get("system_prompt"))
+                instructions = (
+                    _instructions(agent, prompt, languages) if agent is not None else None
+                )
+                _configure_voice(
+                    agent_session, self._voice_provider, self._voice_id, saved, languages
+                )
+                if agent is not None and instructions is not None:
+                    await agent.update_instructions(instructions)
+                if mode == "client":
+                    self._render = render
+                    await self._set_marker(room, render)
+                ctx = get_job_context(required=False)
+                if ctx is not None:
+                    ctx.add_shutdown_callback(self.aclose)
+                self._expiry = asyncio.get_running_loop().call_later(max(0, delay), self._expire)
+            except BaseException:
+                await self._close()
+                raise
+
+    async def _set_marker(self, room: rtc.Room, render: dict[str, Any]) -> None:
+        # Only the public description or worker identity belongs in the room.
+        self._room = room
+        self._marker = json.dumps(render, separators=(",", ":"))
+        await room.local_participant.set_attributes({ATTRIBUTE_RENDER: self._marker})
+
+    def _expire(self) -> None:
+        if not self._closed and self._closing is None:
+            self._closing = asyncio.create_task(self.aclose())
 
     async def wait_for_join(self, *, timeout: float | None = 30.0) -> None:
-        if self._render is not None:
-            return  # client-rendered: no avatar participant joins
-        await super().wait_for_join(timeout=timeout)
-
-    def _agent_identity(self, room: rtc.Room) -> str:
-        # Inside a job the room may still be connecting when start() runs, so the job
-        # context is the reliable source of the agent's identity.
-        job_ctx = get_job_context(required=False)
-        identity = (
-            job_ctx.local_participant_identity
-            if job_ctx is not None
-            else room.local_participant.identity
-        )
-        if not identity:
-            raise HumanlikeException(
-                "the room's local participant has no identity; connect the room first"
-            )
-        return identity
-
-    def _transport(self, room: rtc.Room) -> dict[str, Any]:
-        """Where the avatar joins. It gets a token for one participant in one room, never
-        the LiveKit API secret."""
-        assert self._livekit is not None
-        url, lk_key, lk_secret = self._livekit
-        agent_identity = self._agent_identity(room)
-        token = (
-            api.AccessToken(lk_key, lk_secret)
-            .with_kind("agent")
-            .with_identity(self._avatar_identity)
-            .with_name(self._avatar_name)
-            .with_grants(
-                api.VideoGrants(
-                    room_join=True,
-                    room=room.name,
-                    can_publish=True,
-                    can_subscribe=True,
-                    can_publish_data=True,
-                )
-            )
-            # the avatar publishes audio and video on behalf of the agent
-            .with_attributes({ATTRIBUTE_PUBLISH_ON_BEHALF: agent_identity})
-            .with_ttl(_TOKEN_TTL)
-            .to_jwt()
-        )
-        return {
-            "type": "livekit",
-            "url": url,
-            "room_name": room.name,
-            "token": token,
-            "identity": self._avatar_identity,
-            "agent_identity": agent_identity,
-        }
-
-    def _session_request(self, room: rtc.Room) -> dict[str, Any]:
-        body: dict[str, Any] = {"model": self._model, "transport": self._transport(room)}
-        avatar: dict[str, str] = {}
-        if utils.is_given(self._avatar_id):
-            avatar["id"] = self._avatar_id
-        if utils.is_given(self._image_url):
-            avatar["image_url"] = self._image_url
-        if avatar:
-            body["avatar"] = avatar
-        if utils.is_given(self._options):
-            body["options"] = self._options
-        if utils.is_given(self._fallback):
-            body["fallback"] = list(self._fallback)
-        if utils.is_given(self._max_session_seconds):
-            body["max_session_seconds"] = self._max_session_seconds
-        return body
-
-    def _on_participant_connected(self, participant: rtc.RemoteParticipant) -> None:
-        if participant.identity == self._avatar_identity:
-            self._avatar_sid = participant.sid
-
-    def _on_participant_disconnected(self, participant: rtc.RemoteParticipant) -> None:
-        if participant.identity != self._avatar_identity or self._closed or self._renewing:
-            return
-        if self._avatar_sid is not None and participant.sid != self._avatar_sid:
-            return  # the predecessor of a renewed avatar
-        if self._room is not None and not self._room.isconnected():
-            return  # the room is closing; aclose() ends the session
-        logger.warning("avatar left the room unexpectedly", extra={"session_id": self._session_id})
-        # stop billing now rather than at the session's cap
-        if self._end_task is None:
-            self._end_task = asyncio.create_task(self._end_session())
-
-    async def _renew_loop(self, expires_at: str) -> None:
-        """Start a successor before the session's cap. It joins with the same identity, so
-        LiveKit replaces the old participant and the agent's audio keeps flowing; the
-        predecessor is ended once the successor has joined."""
-        assert self._client is not None and self._room is not None
-        room = self._room
-        while expires_at and not self._closed:
-            ends = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
-            remaining = (ends - datetime.now(timezone.utc)).total_seconds()
-            await asyncio.sleep(max(_MIN_RENEW_DELAY_S, remaining - _RENEW_BEFORE_S))
-            previous = self._session_id
-            if self._closed or previous is None or self._end_task is not None:
-                return
-
-            current = room.remote_participants.get(self._avatar_identity)
-            joined = _ParticipantJoin(
-                room, self._avatar_identity, replacing=current.sid if current else None
-            )
-            successor: dict[str, Any] = {}
-            self._renewing = True
-            try:
-                successor = await self._client.renew_session(
-                    previous, {"transport": self._transport(room)}, timeout=self._start_timeout
-                )
-                await joined.wait(self._join_timeout)
-            except Exception:
-                logger.warning(
-                    "avatar renewal failed; the avatar stops at its cap",
-                    extra={"session_id": previous},
-                    exc_info=True,
-                )
-                if successor.get("id"):
-                    await self._end_quietly(successor["id"])
-                return
-            finally:
-                joined.close()
-                self._renewing = False
-
-            self._session_id = successor.get("id")
-            expires_at = successor.get("expires_at") or ""
-            logger.debug(
-                "avatar session renewed",
-                extra={"previous": previous, "session_id": self._session_id},
-            )
-            await self._end_quietly(previous)
-
-    async def _end_quietly(self, session_id: str) -> None:
-        if self._client is None:
-            return
-        try:
-            await self._client.end_session(session_id)
-        except Exception:
-            logger.debug("ending avatar session failed", extra={"session_id": session_id})
-
-    async def _end_session(self) -> None:
-        session_id, self._session_id = self._session_id, None
-        if session_id is not None:
-            await self._end_quietly(session_id)
+        """start already waits for both publications in video mode."""
+        return
 
     async def aclose(self) -> None:
-        """End the avatar, which stops its billing. Safe to call more than once."""
-        if self._closed:
-            return
+        """Clear the attribute and stop metering. Safe to call repeatedly."""
+        async with self._lock:
+            await self._close()
+
+    async def _close(self) -> None:
         self._closed = True
-        if self._renew_task is not None:
-            await utils.aio.cancel_and_wait(self._renew_task)
-            self._renew_task = None
-        if self._end_task is not None:
-            await asyncio.gather(self._end_task, return_exceptions=True)
-            self._end_task = None
-        if self._room is not None:
-            self._room.off("participant_connected", self._on_participant_connected)
-            self._room.off("participant_disconnected", self._on_participant_disconnected)
-        await self._end_session()
-        await super().aclose()
+        if self._expiry:
+            self._expiry.cancel()
+        room, self._room = self._room, None
+        self._render = None
+        marker, self._marker = self._marker, None
+        # Keep the association visible until the worker has left the room.
+        try:
+            if self._bridge:
+                try:
+                    await self._bridge.aclose()
+                except Exception:
+                    logger.warning("Failed to close Humanlike media")
+                self._bridge = None
+            if self._participant:
+                try:
+                    await self._participant.aclose()
+                except Exception:
+                    logger.warning("Failed to disconnect the Humanlike participant")
+                self._participant = None
+        finally:
+            try:
+                if room and room.isconnected():
+                    current = room.local_participant.attributes.get(ATTRIBUTE_RENDER)
+                    if not current or current == marker:
+                        await room.local_participant.set_attributes({ATTRIBUTE_RENDER: ""})
+            except Exception:
+                logger.warning("Failed to clear the Humanlike avatar attribute", exc_info=True)
+            finally:
+                if self._client and self._session_id:
+                    try:
+                        await self._client.end_session(self._session_id)
+                        self._session_id = None
+                    except Exception:
+                        logger.warning("Failed to end the Humanlike session", exc_info=True)
 
 
-class _ParticipantJoin:
-    """Resolves when ``identity`` joins as a different participant than ``replacing``.
+async def start_avatar(
+    session: AgentSession[Any],
+    source: str | None = None,
+    *,
+    room: rtc.Room | None = None,
+    agent: Agent | None = None,
+    avatar_id: str | None = None,
+    image_url: str | None = None,
+    render: RenderMode = "auto",
+    voice_id: str | None = None,
+    voice_provider: str | None = None,
+    languages: Sequence[str] | None = None,
+    system_prompt: str | None = None,
+    **options: Any,
+) -> AvatarSession:
+    """Start the default avatar, a saved or catalog ID, or an HTTPS portrait.
 
-    Armed before the successor is requested so a fast join is not missed. Waiting for
-    the identity alone would return the old participant at once.
+    Inside a LiveKit job the room and shutdown callback are automatic.
+    Keep the returned session to close it early or when running outside a job.
     """
+    if source is not None:
+        if avatar_id is not None or image_url is not None:
+            raise HumanlikeException("Pass only one of source, avatar_id or image_url")
+        if not isinstance(source, str):
+            raise HumanlikeException("Pass an avatar ID or an HTTPS photo URL")
+        source = source.strip()
+        if source.startswith("https://"):
+            image_url = source
+        elif re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", source):
+            avatar_id = source
+        else:
+            raise HumanlikeException("Pass an avatar ID or an HTTPS photo URL")
 
-    def __init__(self, room: rtc.Room, identity: str, *, replacing: str | None) -> None:
-        self._room = room
-        self._identity = identity
-        self._replacing = replacing
-        self._joined: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        room.on("participant_connected", self._on_connected)
-
-    def _on_connected(self, participant: rtc.RemoteParticipant) -> None:
-        if (
-            participant.identity == self._identity
-            and participant.sid != self._replacing
-            and not self._joined.done()
-        ):
-            self._joined.set_result(None)
-
-    async def wait(self, timeout: float) -> None:
-        await asyncio.wait_for(asyncio.shield(self._joined), timeout)
-
-    def close(self) -> None:
-        self._room.off("participant_connected", self._on_connected)
-        if not self._joined.done():
-            self._joined.cancel()
+    avatar = AvatarSession(
+        avatar_id=avatar_id,
+        image_url=image_url,
+        render=render,
+        voice_id=voice_id,
+        voice_provider=voice_provider,
+        languages=languages,
+        system_prompt=system_prompt,
+        **options,
+    )
+    if room is None:
+        room = get_job_context().room
+    await avatar.start(session, room=room, agent=agent)
+    return avatar

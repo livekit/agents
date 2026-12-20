@@ -36,16 +36,11 @@ SESSIONS_PATH = "/v1/avatar/sessions"
 
 
 class HumanlikeException(Exception):
-    """A configuration error, raised before any request is sent."""
+    """A configuration error or an invalid response from Humanlike."""
 
 
 class HumanlikeAPI:
-    """Client for the Humanlike avatar session API.
-
-    ``POST /v1/avatar/sessions`` starts an avatar, ``POST /v1/avatar/sessions/{id}/renew``
-    starts the successor of a capped session and ``DELETE /v1/avatar/sessions/{id}``
-    ends one, which stops its billing.
-    """
+    """Start and end metered Humanlike avatar sessions."""
 
     def __init__(
         self,
@@ -60,24 +55,21 @@ class HumanlikeAPI:
         self._session = session
         self._conn_options = conn_options
 
+    async def catalog_avatar(self, avatar_id: str, *, timeout: float) -> dict[str, Any]:
+        """Resolve public IDs with the same workspace permissions as session creation."""
+        catalog = await self._request("GET", "/v1/avatar/avatars", timeout=timeout)
+        entries = catalog.get("data")
+        if not isinstance(entries, list):
+            raise HumanlikeException("Invalid Humanlike avatar catalog")
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("id") == avatar_id:
+                return entry
+        raise HumanlikeException("Unknown or unavailable Humanlike avatar ID")
+
     async def create_session(self, payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
-        """Start an avatar. Answers once the avatar backend is up, which can take a cold
-        GPU boot, so ``timeout`` covers the whole request."""
         return await self._request(
             "POST",
             SESSIONS_PATH,
-            body=payload,
-            timeout=timeout,
-            idempotency_key=str(uuid.uuid4()),
-        )
-
-    async def renew_session(
-        self, session_id: str, payload: dict[str, Any], *, timeout: float
-    ) -> dict[str, Any]:
-        """Start the successor of a capped session; it joins with the same identity."""
-        return await self._request(
-            "POST",
-            f"{SESSIONS_PATH}/{session_id}/renew",
             body=payload,
             timeout=timeout,
             idempotency_key=str(uuid.uuid4()),
@@ -114,11 +106,12 @@ class HumanlikeAPI:
                     url,
                     headers=headers,
                     json=body,
+                    allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(
                         total=timeout, sock_connect=self._conn_options.timeout
                     ),
                 ) as response:
-                    if not response.ok:
+                    if not 200 <= response.status < 300:
                         text = await response.text()
                         raise APIStatusError(
                             _error_message(response.status, text),

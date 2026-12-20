@@ -25,6 +25,10 @@ classifiers = [
 ]
 dependencies = ["livekit-agents>=1.8.9"]
 
+[project.optional-dependencies]
+video = ["aiortc>=1.14,<2"]
+photo = ["aiortc>=1.14,<2"]
+
 [project.urls]
 Documentation = "https://docs.livekit.io"
 Website = "https://livekit.io/"
@@ -37,7 +41,17 @@ path = "livekit/plugins/humanlike/version.py"
 packages = ["livekit"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/livekit"]
+include = [
+    "/livekit",
+    "/README.md",
+    "/assets/avatars.html",
+    "/assets/humanlike-avatars.webp",
+    "/assets/interactive-demo.svg",
+    "/assets/head-1-take-55.*",
+    "/assets/homo-1-portrait.*",
+    "/assets/loco-1-studio.*",
+    "/assets/room-*.webp",
+]
 
 [tool.uv]
 exclude-newer = "7 days"

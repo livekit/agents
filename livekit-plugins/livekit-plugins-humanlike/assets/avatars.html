@@ -25,7 +25,7 @@
   #stage[data-mode="video"] { background:#080e1b }
   #screen, #screen>* { width:100%; height:100%; position:absolute; inset:0; border:0 }
   #screen { z-index:-1 }
-  #screen iframe { pointer-events:none; color-scheme:normal }
+  #screen iframe { pointer-events:none; color-scheme:normal; height:129%; top:-4% }
   #stage[data-mode="loading"] iframe { opacity:0 }
   #stage[data-mode="loading"] img { opacity:.64 }
   #screen video { object-fit:contain; background:#080e1b }
@@ -39,21 +39,29 @@
   #motion input { accent-color:#fff; width:42%; min-width:50px; margin:0; cursor:ew-resize }
   #motion span { white-space:nowrap; min-width:34px; font-variant-numeric:tabular-nums }
   [hidden] { display:none!important }
-  aside { min-width:0; padding:24px; display:flex; flex-direction:column; gap:16px }
+  aside { min-width:0; padding:22px; display:flex; flex-direction:column; gap:14px }
   .row { display:flex; justify-content:space-between; align-items:center; gap:8px }
   h2 { font-size:22px; line-height:1.25; letter-spacing:-.6px; margin:0 }
   #kind { font-size:12px; color:var(--muted); font-weight:550 }
-  #portraits { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px }
+  #portraits { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px }
   #portraits button { font-size:13px; font-weight:520; color:var(--muted) }
-  #portraits img { width:100%; aspect-ratio:4/5; display:block; object-fit:cover; border-radius:9px; margin-bottom:7px; background:#101015 }
+  #portraits img { width:100%; aspect-ratio:1.15; display:block; object-fit:cover; object-position:50% 42%; border-radius:9px; margin-bottom:7px; background:#101015 }
   #portraits button[aria-pressed=true] img { outline:2px solid var(--blue); outline-offset:2px }
-  #portraits button[aria-pressed=true], #other button[aria-pressed=true] { color:var(--blue) }
-  #other { display:flex; gap:8px; align-items:center; border-top:1px solid var(--edge); padding-top:14px }
-  #other button, #swap { display:inline-flex; gap:7px; align-items:center; justify-content:center; font-size:13px; font-weight:560; border-radius:9px; padding:9px 13px; border:1px solid var(--edge); flex:1 }
-  #other button[aria-pressed=true] { border-color:currentColor; background:var(--soft) }
+  #portraits button[aria-pressed=true] { color:var(--blue) }
+  #places { display:grid; gap:9px; border-top:1px solid var(--edge); padding-top:14px }
+  #places > strong { font-size:13px; font-weight:600 }
+  #rooms { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px }
+  #rooms button { font-size:12px; font-weight:550; color:var(--muted) }
+  #rooms span { display:block; border-radius:8px; aspect-ratio:1.85; background:var(--photo) center / cover; margin-bottom:6px; box-shadow:inset 0 0 0 1px #0001 }
+  #rooms button[aria-pressed=true] { color:var(--blue) }
+  #rooms button[aria-pressed=true] span { outline:2px solid currentColor; outline-offset:2px }
+  #stage::before { content:""; position:absolute; inset:-4%; z-index:-2; background:var(--photo) var(--offset,50%) center/cover no-repeat; filter:blur(5px) brightness(var(--light,.90)) saturate(var(--color,.85)) }
+  #stage::after { content:""; position:absolute; inset:0; z-index:-2; background:radial-gradient(ellipse at 50% 40%,transparent 35%,#040c203d 100%) }
+  #stage[data-mode="video"]::before, #stage[data-mode="video"]::after { display:none }
+  @media(min-width:671px) { #portraits img { max-height:106px } }
   #portraits button {white-space:nowrap;letter-spacing:-.25px}
   @media(max-width:390px){#portraits button[data-model]{font-size:10.5px}}
-  #description { color:var(--muted); font-size:14px; margin:0; min-height:2.9em }
+  #description { color:var(--muted); font-size:14px; margin:0; min-height:2.65em }
   #sample { margin-block:auto; display:grid; gap:10px }
   code { font:12px/1.55 ui-monospace,Menlo,monospace; color:var(--ink); overflow-wrap:anywhere; white-space:pre-wrap; display:block; border-radius:9px; background:var(--soft); padding:12px }
   #swap { background:#2559dc; color:white; border:0; width:100%; padding:11px 10px; font-size:14px; flex:none }
@@ -71,7 +79,6 @@
     #stage { min-height:0; height:clamp(235px,92vw,390px) }
     aside { padding:17px; gap:13px }
     #motion { gap:8px; padding-inline:12px }
-    #other button { padding:9px 4px }
     #portraits { gap:9px }
     #portraits button { font-size:12px }
     h2 { font-size:20px }
@@ -110,10 +117,14 @@
       </div>
       <a id="direct" target="_blank" rel="noopener noreferrer">Open video in a new tab ↗</a>
     </div>
-    <div id="other" role="group" aria-label="LOCO 2 portraits" hidden>
-      <button data-key="1">Default</button>
-      <button data-key="2">Atrium</button>
-      <button data-key="3">Webcam</button>
+    <div id="places">
+      <strong>Background</strong>
+      <div id="rooms" role="group" aria-label="Room background">
+        <button data-room="studio"><span></span>Studio</button>
+        <button data-room="garden"><span></span>Garden</button>
+        <button data-room="loft"><span></span>Loft</button>
+        <button data-room="blue"><span></span>Blue</button>
+      </div>
     </div>
   </aside>
 </section>
@@ -124,18 +135,12 @@
   if (self !== top) document.documentElement.classList.add('embed');
   const $ = id => document.getElementById(id);
   const base = 'https://media.humanlike.co/avatars/';
-  const faces = [
-    ['lam', 'minas_kontis', '11c78f98', '107a1e73', '5e07967c'],
-    ['uika', 'uika_minas_kontis', '3eca38eb', '0231495c', '5a10140b'],
-    ['atrium', 'uika_minas_atrium', '56b1fe8c', '1fabb617', '99bd490d'],
-    ['webcam', 'uika_minas_webcam', '9c127f1f', 'b8d55d0d', 'bb5c235a']
-  ];
   const videos = {
-    head: ['HEAD 1', 'Research preview', 'head-1-float-03863980',
-      'A recorded talking head. HEAD 1 is a research model and does not accept live sessions.',
+    head: ['HEAD 1', 'Research preview', 'https://media.humanlike.co/founderlike/take-55.mp4?v=0525041d',
+      'FounderLike Take 55. This research demo is a recording. Live sessions are unavailable.',
       'humanlike/head-1\n422 model_unavailable'],
-    homo: ['HOMO 1', 'Humanlike Rooms', 'homo-1-cap-c09ce822',
-      'A recorded presenter with hand gestures. For a live Rooms session, provide a head-and-shoulders photo.',
+    homo: ['HOMO 1', 'Humanlike Rooms', null,
+      'A short recording of the AI avatar speaking. For a live Rooms session, provide a head-and-shoulders photo.',
       '{"model": "humanlike/homo-1",\n "avatar": {"image_url": "https://humanlike.co/homo-1/andreas-input-still.jpg"}}']
   };
   const screenBox = $('screen'), stage = $('stage'), range = document.querySelector('input');
@@ -188,25 +193,43 @@
     sample.play().catch(failed);
   };
   const files = self === top ? './' : './assets/';
-  const portraits = faces.map(([, id, , still]) => {
-    const img = new Image();
-    img.alt = '';
-    img.src = base + 'previews/' + id + '-' + still + '.webp';
-    return img;
-  });
-  let loco2 = '2';
-  const cards = [['0', 'LOCO 1'], ['loco2', 'LOCO 2'], ['head', 'HEAD 1'], ['homo', 'HOMO 1']];
+  const samples = {loco: 'loco-1-studio', head: 'head-1-take-55', homo: 'homo-1-portrait'};
+  const portrait = new Image();
+  portrait.src = files + samples.loco + '.gif';
+  const rooms = {
+    garden: ['room-garden.webp', '32%', '.92', '.89'],
+    loft: ['room-loft.webp', '33%', '.92', '.9'],
+    studio: ['room-studio.webp', '50%', '.81', '.63'],
+    blue: [null, '50%', '1', '1']
+  };
+  const choices = [...$('rooms').children];
+  const photo = room => rooms[room][0] ? 'url("' + files + rooms[room][0] + '")' :
+    'radial-gradient(ellipse at 50% 40%,#23437e,#060d20 80%)';
+  function chooseRoom(room) {
+    if (!Object.hasOwn(rooms, room)) room = 'studio';
+    const [, offset, light, color] = rooms[room];
+    stage.dataset.room = room;
+    stage.style.setProperty('--photo', photo(room));
+    stage.style.setProperty('--offset', offset);
+    stage.style.setProperty('--light', light);
+    stage.style.setProperty('--color', color);
+    for (const b of choices) b.setAttribute('aria-pressed', b.dataset.room === room);
+  }
+  for (const b of choices) {
+    b.style.setProperty('--photo', photo(b.dataset.room));
+    b.onclick = () => chooseRoom(b.dataset.room);
+  }
+  chooseRoom(location.hash.slice(1));
+  const cards = [['loco', 'LOCO 1'], ['head', 'HEAD 1'], ['homo', 'HOMO 1']];
   for (const [model, label] of cards) {
     const b = document.createElement('button'), img = new Image();
     b.dataset.model = model;
     img.alt = '';
-    img.src = videos[model] ? files + model + '-1.gif' : portraits[model === '0' ? 0 : loco2].src;
+    img.src = videos[model] ? files + samples[model] + '.gif' : portrait.src;
     b.append(img, label);
-    b.onclick = () => select(model === 'loco2' ? loco2 : model);
+    b.onclick = () => select(model);
     $('portraits').append(b);
   }
-  const choices = [...document.querySelectorAll('#other button')];
-  for (const b of choices) b.onclick = () => select(b.dataset.key);
 
   function clear(mode) {
     cancelWatchdog?.();
@@ -214,6 +237,7 @@
     $('voice').hidden = true;
     orbit = drag = null;
     stage.dataset.mode = mode;
+    $('places').hidden = mode !== 'model' && mode !== 'loading';
     stage.removeAttribute('tabindex');
     $('motion').hidden = $('status').hidden = true;
     $('close').hidden = mode !== 'loading';
@@ -228,42 +252,31 @@
   function select(index) {
     if (key === index && stage.dataset.mode === 'model') return;
     key = index;
-    const model = videos[key] || key === '0' ? key : 'loco2';
-    if (model === 'loco2') {
-      loco2 = key;
-      document.querySelector('[data-model="loco2"] img').src = portraits[key].src;
-    }
-    $('other').hidden = model !== 'loco2';
-    for (const b of $('portraits').children) b.setAttribute('aria-pressed', b.dataset.model === model);
-    for (const b of choices) b.setAttribute('aria-pressed', b.dataset.key === key);
+    for (const b of $('portraits').children) b.setAttribute('aria-pressed', b.dataset.model === key);
     if (videos[key]) {
       const [name, kind, file, description, code] = videos[key];
       asset = null;
-      fallback = base + 'demo/' + file + '.mp4';
-      clip = self === top ? fallback : files + key + '-1.mp4';
+      fallback = file;
+      clip = self === top && fallback ? fallback : files + samples[key] + '.mp4';
       $('name').textContent = name;
       $('kind').textContent = kind;
       $('description').textContent = description;
       $('example').textContent = code;
       return play();
     }
-    const [label, id, zip, , speech] = faces[key];
-    asset = base + 'loco-1/' + id + '-' + zip + '.zip';
-    fallback = base + 'speak/' + id + '-' + speech + '.mp4';
-    clip = files + label + '.mp4';
-    const lam = key === '0';
-    $('name').textContent = lam ? 'LOCO 1' : 'LOCO 2';
-    $('kind').textContent = lam ? 'LiveKit · v1' : 'LiveKit · v2';
-    $('description').textContent = lam
-      ? 'The default LiveKit model. Drag to turn the head while it speaks, or watch the recorded video.'
-      : 'Drag to turn the head while it speaks. Choose another portrait below to compare the same angle.';
-    $('example').textContent = 'humanlike.AvatarSession(\n    version=' + (lam ? 1 : 2) + ',\n    avatar_id="' + id + '"\n)';
+    asset = base + 'loco-1/minas_kontis-11c78f98.zip';
+    fallback = base + 'speak/minas_kontis-5e07967c.mp4';
+    clip = files + samples.loco + '.mp4';
+    $('name').textContent = 'LOCO 1';
+    $('kind').textContent = 'LiveKit';
+    $('description').textContent = 'Drag to rotate. Try a different background while the avatar speaks.';
+    $('example').textContent = 'humanlike.AvatarSession(\n    avatar_id="minas_kontis"\n)';
     load3D(true);
   }
 
   function poster(message) {
     clear('poster');
-    const img = portraits[key].cloneNode();
+    const img = portrait.cloneNode();
     img.alt = 'Portrait of Minas';
     screenBox.append(img);
     $('load').querySelector('span').textContent = message ? 'Retry 3D' : 'Rotate in 3D';
@@ -277,11 +290,19 @@
     v.setAttribute('aria-label', $('name').textContent + ' video sample');
     v.controls = v.playsInline = true;
     v.preload = 'metadata';
+    if (key === 'head') {
+      const captions = document.createElement('track');
+      captions.kind = 'captions';
+      captions.label = 'English';
+      captions.srclang = 'en';
+      captions.src = files + samples.head + '.vtt';
+      v.append(captions);
+    }
     v.src = clip;
     $('direct').href = clip;
     v.onerror = () => {
       if (!v.isConnected) return;
-      if (v.src !== fallback) {
+      if (fallback && v.src !== fallback) {
         $('direct').href = fallback;
         v.src = fallback;
         v.play().catch(() => {});
@@ -335,7 +356,7 @@
     frame.setAttribute('aria-hidden', 'true');
     $('status').hidden = false;
     $('status').textContent = 'Loading 3D portrait…';
-    const cover = portraits[key].cloneNode();
+    const cover = portrait.cloneNode();
     screenBox.append(cover);
     const progress = fraction => {
       if (!frame.isConnected) return;
@@ -364,13 +385,14 @@
     watch();
     frame.onload = async () => {
       try {
-        const render = await frame.contentWindow.start(asset, progress, key === '2' ? 1.63 : 1.61, expression);
+        const render = await frame.contentWindow.start(asset, progress, 1.61, expression);
         if (!frame.isConnected) return;
         cancelWatchdog?.();
         cover.remove();
         orbit = render;
         pose(keepPose ? yaw : 0, keepPose ? pitch : 0);
         stage.dataset.mode = 'model';
+        $('places').hidden = false;
         stage.tabIndex = 0;
         $('motion').hidden = false;
         $('voice').hidden = !weights;
@@ -412,7 +434,7 @@
   $('load').onclick = () => load3D();
   $('close').onclick = () => { poster(); $('load').focus({preventScroll:true}); };
   $('swap').onclick = () => stage.dataset.mode === 'video' ? load3D() : play();
-  select('2');
+  select('loco');
 </script>
 </body>
 </html>

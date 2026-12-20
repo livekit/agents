@@ -12,20 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Humanlike plugin for LiveKit Agents
-
-Realtime avatars from Humanlike: its own HOMO models, and other vendors' avatars
-through the same API key.
-
-See https://docs.livekit.io/agents/models/avatar/plugins/humanlike/ for more information.
-"""
+"""Humanlike avatars for LiveKit Agents."""
 
 from .api import HumanlikeException
-from .avatar import ATTRIBUTE_RENDER, AvatarSession
+from .avatar import ATTRIBUTE_RENDER, AvatarSession, start_avatar
 from .version import __version__
 
 __all__ = [
     "AvatarSession",
+    "start_avatar",
     "HumanlikeException",
     "ATTRIBUTE_RENDER",
     "__version__",
