@@ -363,7 +363,15 @@ class FallbackRecognizeStream(RecognizeStream):
         self._language = language
         self._fallback_adapter = stt
         self._recovering_streams: list[RecognizeStream] = []
+        self._recovering_close_tasks: dict[RecognizeStream, asyncio.Task[None]] = {}
         self._main_stream: RecognizeStream | None = None
+
+    async def _close_recovering_stream(self, stream: RecognizeStream) -> None:
+        close_task = self._recovering_close_tasks.get(stream)
+        if close_task is None:
+            close_task = asyncio.create_task(stream.aclose())
+            self._recovering_close_tasks[stream] = close_task
+        await asyncio.shield(close_task)
 
     @property
     def manual_flush(self) -> bool:
@@ -485,7 +493,10 @@ class FallbackRecognizeStream(RecognizeStream):
 
             if self._recovering_streams:
                 await asyncio.gather(
-                    *[stream.aclose() for stream in list(self._recovering_streams)],
+                    *[
+                        self._close_recovering_stream(stream)
+                        for stream in list(self._recovering_streams)
+                    ],
                     return_exceptions=True,
                 )
 
@@ -511,7 +522,7 @@ class FallbackRecognizeStream(RecognizeStream):
             async def _recover_stt_task() -> None:
                 try:
                     nb_transcript = 0
-                    async with stream:
+                    try:
                         async for ev in stream:
                             if ev.type == SpeechEventType.FINAL_TRANSCRIPT:
                                 if not ev.alternatives or not ev.alternatives[0].text:
@@ -519,6 +530,8 @@ class FallbackRecognizeStream(RecognizeStream):
 
                                 nb_transcript += 1
                                 break
+                    finally:
+                        await self._close_recovering_stream(stream)
 
                     if nb_transcript == 0:
                         return
@@ -546,8 +559,12 @@ class FallbackRecognizeStream(RecognizeStream):
                     )
                     raise
 
+            def _on_recovery_done(_: asyncio.Task[None]) -> None:
+                self._recovering_streams.remove(stream)
+                self._recovering_close_tasks.pop(stream, None)
+
             stt_status.recovering_stream_task = task = asyncio.create_task(_recover_stt_task())
-            task.add_done_callback(lambda _: self._recovering_streams.remove(stream))
+            task.add_done_callback(_on_recovery_done)
 
     async def _metrics_monitor_task(self, event_aiter: AsyncIterable[SpeechEvent]) -> None:
         async for _ in event_aiter:
