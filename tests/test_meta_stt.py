@@ -11,10 +11,11 @@ import pytest
 
 from livekit import rtc
 from livekit.agents import APIConnectOptions, APIError, APIStatusError, stt
+from livekit.agents.utils.aio.websocket import WebSocketCloseError
 from livekit.plugins import meta
 from livekit.plugins.meta import stt as meta_stt
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
 
 _TEST_OPTIONS = APIConnectOptions(max_retry=0, retry_interval=0.0, timeout=1.0)
 _CLOSE_AFTER_END = object()
@@ -145,7 +146,7 @@ def _frame(data: bytes, *, sample_rate: int = 24_000, num_channels: int = 1) -> 
 async def _wait_until(predicate: Callable[[], bool], *, timeout: float = 1.0) -> None:
     async with asyncio.timeout(timeout):
         while not predicate():
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.001)
 
 
 async def _collect(
@@ -394,24 +395,19 @@ async def test_flush_sends_tail_without_ending_and_audio_can_continue() -> None:
     await provider.aclose()
 
 
-async def test_rejects_stereo_after_input_is_consumed_without_retry() -> None:
+async def test_sends_stereo_input_as_mono_wire_audio() -> None:
     websocket = _websocket()
-    session = _FakeSession([websocket, _websocket()])
-    provider = meta.STT(api_key="test-key", http_session=cast(aiohttp.ClientSession, session))
-    stream = provider.stream(
-        conn_options=APIConnectOptions(max_retry=1, retry_interval=0.0, timeout=1.0)
+    provider = meta.STT(
+        api_key="test-key", http_session=cast(aiohttp.ClientSession, _FakeSession([websocket]))
     )
+    stream = provider.stream(conn_options=_TEST_OPTIONS)
     stream.push_frame(_frame(b"\0" * 7680, num_channels=2))
     stream.end_input()
+    async for _ in stream:
+        pass
 
-    with pytest.raises(APIError, match="mono audio") as exc_info:
-        async for _ in stream:
-            pass
-
-    assert exc_info.value.retryable is False
-    assert len(session.connect_calls) == 1
+    assert sum(map(len, websocket.sent_bytes)) == 3840
     await stream.aclose()
-    await provider.aclose()
 
 
 async def test_absolute_pacing_accounts_for_send_time(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -455,7 +451,7 @@ async def test_absolute_pacing_accounts_for_send_time(monkeypatch: pytest.Monkey
     event_sink = _EventSink()
     stream._input_ch = cast(Any, input_items())
     stream._audio_consumed = False
-    stream._end_stream_sent = False
+    stream._drain_started = asyncio.Event()
     stream._first_frame_at = None
     stream._session_id = "session-1"
     stream._event_ch = cast(Any, event_sink)
@@ -508,7 +504,7 @@ async def test_audio_queued_while_connecting_is_not_paced_late(
     stream = object.__new__(meta.SpeechStream)
     stream._input_ch = cast(Any, input_items())
     stream._audio_consumed = False
-    stream._end_stream_sent = False
+    stream._drain_started = asyncio.Event()
     # the first frame was pushed 240 ms ago, i.e. the connection took 240 ms
     stream._first_frame_at = 0.0
     clock.now = 0.24
@@ -553,7 +549,7 @@ async def test_idle_time_before_first_frame_does_not_allow_a_burst(
     stream = object.__new__(meta.SpeechStream)
     stream._input_ch = cast(Any, input_items())
     stream._audio_consumed = False
-    stream._end_stream_sent = False
+    stream._drain_started = asyncio.Event()
     # connected long ago, the first audio only arrives now
     stream._first_frame_at = 10.0
     monkeypatch.setattr(meta_stt.asyncio, "get_running_loop", lambda: clock)
@@ -592,7 +588,7 @@ async def test_first_frame_pushed_after_sender_started_anchors_pacing(
     clock = _Clock()
     stream = object.__new__(meta.SpeechStream)
     stream._audio_consumed = False
-    stream._end_stream_sent = False
+    stream._drain_started = asyncio.Event()
     stream._first_frame_at = None
 
     async def input_items() -> AsyncIterator[rtc.AudioFrame]:
@@ -715,7 +711,7 @@ async def test_normal_turn_deduplicates_partials_final_and_end_then_evicts_state
         {"type": "transcript", "transcript": "hel"},
         {"type": "transcript", "turnId": 1, "transcript": "hel"},
         {"type": "transcript", "turnId": 1, "transcript": "hello"},
-        {"type": "speechEnd", "turnId": 1},
+        {"type": "speechEnd", "turnId": 1, "audioProcessedMs": 1500},
         {"type": "speechEnd", "turnId": 1},
         {"type": "speechComplete", "turnId": 1, "transcript": "hello there"},
         {"type": "speechComplete", "turnId": 1, "transcript": "duplicate"},
@@ -740,6 +736,10 @@ async def test_normal_turn_deduplicates_partials_final_and_end_then_evicts_state
     assert list(stream._completed_turn_order) == ["1"]
     final = _speech_events(collected)[-2]
     assert final.alternatives[0].language == ""
+    endpoint = _speech_events(collected)[-1]
+    # audioProcessedMs is the processing position, not an acoustic boundary.
+    assert endpoint.alternatives == []
+    assert endpoint.speech_end_time is None
     await provider.aclose()
 
 
@@ -968,22 +968,6 @@ async def test_pre_audio_connection_failure_retries_without_losing_input() -> No
     await provider.aclose()
 
 
-async def test_normal_close_during_handshake_retries() -> None:
-    first = _FakeWebSocket([_close_message(1000)])
-    second = _websocket()
-    session = _FakeSession([first, second])
-    provider = meta.STT(api_key="test-key", http_session=cast(aiohttp.ClientSession, session))
-
-    events, _ = await _collect(
-        provider,
-        conn_options=APIConnectOptions(max_retry=1, retry_interval=0.0, timeout=1.0),
-    )
-
-    assert events == []
-    assert len(session.connect_calls) == 2
-    await provider.aclose()
-
-
 async def test_invalid_request_close_during_handshake_is_not_retried() -> None:
     first = _FakeWebSocket([_close_message(1008, "unsafe close reason")])
     session = _FakeSession([first, _websocket()])
@@ -993,11 +977,11 @@ async def test_invalid_request_close_during_handshake_is_not_retried() -> None:
     )
     stream.end_input()
 
-    with pytest.raises(APIStatusError) as exc_info:
+    with pytest.raises(WebSocketCloseError) as exc_info:
         async for _ in stream:
             pass
 
-    assert exc_info.value.status_code == 1008
+    assert exc_info.value.close_code == 1008
     assert exc_info.value.retryable is False
     assert "unsafe close reason" not in str(exc_info.value)
     assert len(session.connect_calls) == 1
@@ -1005,8 +989,8 @@ async def test_invalid_request_close_during_handshake_is_not_retried() -> None:
     await provider.aclose()
 
 
-@pytest.mark.parametrize("close_code", [1011, 1013])
-async def test_transient_close_during_handshake_retries(close_code: int) -> None:
+@pytest.mark.parametrize("close_code", [1000, 1011, 1013])
+async def test_close_during_handshake_retries(close_code: int) -> None:
     first = _FakeWebSocket([_close_message(close_code, "unsafe close reason")])
     second = _websocket()
     session = _FakeSession([first, second])
@@ -1022,35 +1006,23 @@ async def test_transient_close_during_handshake_retries(close_code: int) -> None
     await provider.aclose()
 
 
-async def test_empty_input_retry_sends_end_stream_on_every_attempt() -> None:
+async def test_exhausted_input_is_not_retried_after_end_stream() -> None:
     first = _FakeWebSocket([_text_message({"sessionId": "session-1"}), _CLOSE_1011_AFTER_END])
     second = _websocket()
     session = _FakeSession([first, second])
     provider = meta.STT(api_key="test-key", http_session=cast(aiohttp.ClientSession, session))
-
-    events, _ = await _collect(
-        provider,
-        conn_options=APIConnectOptions(max_retry=1, retry_interval=0.0, timeout=1.0),
-    )
-
-    assert events == []
-    assert len(session.connect_calls) == 2
-    for websocket in (first, second):
-        assert [json.loads(message).get("type") for message in websocket.sent_text].count(
+    try:
+        with pytest.raises(APIError):
+            await _collect(
+                provider,
+                conn_options=APIConnectOptions(max_retry=1, retry_interval=0.0, timeout=1.0),
+            )
+        assert len(session.connect_calls) == 1
+        assert [json.loads(message).get("type") for message in first.sent_text].count(
             "endStream"
         ) == 1
-    await provider.aclose()
-
-
-async def test_normal_close_before_audio_is_retryable() -> None:
-    error = meta_stt._close_error(
-        1000,
-        phase="stream",
-        retryable_on_normal_close=True,
-    )
-
-    assert error.status_code == 1000
-    assert error.retryable is True
+    finally:
+        await provider.aclose()
 
 
 @pytest.mark.parametrize("close_code", [1000, 1011, 1013])

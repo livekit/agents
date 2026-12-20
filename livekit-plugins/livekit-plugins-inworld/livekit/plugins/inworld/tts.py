@@ -36,6 +36,7 @@ from livekit.agents._exceptions import (
     APIStatusError,
     APITimeoutError,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -52,7 +53,7 @@ USER_AGENT = f"livekit-agents-py/{__version__}"
 
 DEFAULT_BIT_RATE = 64000
 DEFAULT_ENCODING: Encoding = "PCM"
-DEFAULT_MODEL = "inworld-tts-1.5-max"
+DEFAULT_MODEL = "inworld-tts-2"
 DEFAULT_SAMPLE_RATE = 24000
 DEFAULT_URL = "https://api.inworld.ai/"
 DEFAULT_WS_URL = "wss://api.inworld.ai/"
@@ -63,7 +64,7 @@ DEFAULT_BUFFER_CHAR_THRESHOLD = 250
 DEFAULT_MAX_BUFFER_DELAY_MS = 3000
 NUM_CHANNELS = 1
 
-TTSModels = Literal["inworld-tts-2", "inworld-tts-1.5-max"]
+TTSModels = Literal["inworld-tts-2", "inworld-tts-2-flash", "inworld-tts-1.5-max"]
 Encoding = Literal["LINEAR16", "PCM", "MP3", "OGG_OPUS", "FLAC"]
 TimestampType = Literal["TIMESTAMP_TYPE_UNSPECIFIED", "WORD", "CHARACTER"]
 _TextNormalizationStr = Literal["APPLY_TEXT_NORMALIZATION_UNSPECIFIED", "ON", "OFF"]
@@ -241,14 +242,14 @@ class _InworldConnection:
             )
         except Exception as e:
             logger.warning(
-                "Failed to connect to Inworld TTS WebSocket",
-                extra={"request_id": request_id, "error": str(e) or type(e).__name__},
+                "failed to connect to Inworld TTS WebSocket",
+                extra={"request_id": request_id, ATTR_LK_ERROR: str(e) or type(e).__name__},
             )
             await self._handle_connection_error(APIConnectionError())
             return
 
         logger.debug(
-            "Established Inworld TTS WebSocket connection",
+            "established Inworld TTS WebSocket connection",
             extra={"request_id": request_id},
         )
 
@@ -277,14 +278,14 @@ class _InworldConnection:
         try:
             self._outbound_queue.put_nowait(_SendTextMsg(context_id=context_id, text=text))
         except asyncio.QueueFull:
-            logger.warning("Outbound queue full, dropping text")
+            logger.warning("outbound queue full, dropping text")
 
     def flush_context(self, context_id: str) -> None:
         """Queue a flush message for a context."""
         try:
             self._outbound_queue.put_nowait(_FlushContextMsg(context_id=context_id))
         except asyncio.QueueFull:
-            logger.warning("Outbound queue full, dropping flush")
+            logger.warning("outbound queue full, dropping flush")
 
     def _release_context(self, context_id: str) -> None:
         self._contexts.pop(context_id, None)
@@ -302,7 +303,7 @@ class _InworldConnection:
         try:
             self._outbound_queue.put_nowait(_CloseContextMsg(context_id=context_id, cancel=cancel))
         except asyncio.QueueFull:
-            logger.warning("Outbound queue full, dropping close")
+            logger.warning("outbound queue full, dropping close")
 
     async def _send_loop(self) -> None:
         """Process outbound messages to WebSocket."""
@@ -399,10 +400,10 @@ class _InworldConnection:
                 # Check for errors that are not associated with a context
                 if err_obj := data.get("error"):
                     logger.warning(
-                        "Received error from Inworld",
+                        "received error from Inworld",
                         extra={
                             "error_code": err_obj.get("code", 0),
-                            "error_message": err_obj.get("message", "Unknown error"),
+                            ATTR_LK_ERROR: err_obj.get("message"),
                         },
                     )
                     continue
@@ -418,11 +419,11 @@ class _InworldConnection:
                     error_msg = status.get("message", "Unknown error")
                     error = APIError(f"Inworld error: {error_msg}")
                     logger.warning(
-                        "Received error from Inworld",
+                        "received error from Inworld",
                         extra={
                             "context_id": context_id,
                             "error_code": status.get("code"),
-                            "error_message": error_msg,
+                            ATTR_LK_ERROR: error_msg,
                             "context_state": ctx.state.value if ctx else "unknown",
                             "context_known": ctx is not None,
                         },
@@ -439,7 +440,7 @@ class _InworldConnection:
                 if "contextCreated" in result:
                     ctx.state = _ContextState.ACTIVE
                     logger.info(
-                        "Context created confirmed by server",
+                        "context created confirmed by server",
                         extra={"context_id": context_id},
                     )
                     continue
@@ -457,7 +458,7 @@ class _InworldConnection:
                                 raw_starts = word_align.get("wordStartTimeSeconds", [])
                                 raw_ends = word_align.get("wordEndTimeSeconds", [])
                                 logger.debug(
-                                    "Raw timestamps from server",
+                                    "raw timestamps from server",
                                     extra={
                                         "context_id": context_id,
                                         "cumulative_offset": ctx.cumulative_time,
@@ -477,7 +478,7 @@ class _InworldConnection:
                                     ctx.generation_end_time = last_ts.end_time
 
                                 logger.debug(
-                                    "Adjusted timestamps (with cumulative offset)",
+                                    "adjusted timestamps (with cumulative offset)",
                                     extra={
                                         "context_id": context_id,
                                         "lk.pii.words": [str(ts) for ts in timed_strings],
@@ -555,7 +556,10 @@ class _InworldConnection:
             try:
                 await self._ws.close()
             except Exception as e:
-                logger.debug("Error closing Inworld TTS WebSocket", extra={"error": str(e)})
+                logger.debug(
+                    "failed to close Inworld TTS WebSocket",
+                    extra={ATTR_LK_ERROR: str(e), ATTR_ERROR_TYPE: type(e).__name__},
+                )
 
     async def aclose(self) -> None:
         """Close the connection and all contexts."""
@@ -616,7 +620,7 @@ class TTS(tts.TTS):
             api_key (str, optional): The Inworld API key.
                 If not provided, it will be read from the INWORLD_API_KEY environment variable.
             voice (str, optional): The voice to use. Defaults to "Ashley".
-            model (str, optional): The Inworld model to use. Defaults to "inworld-tts-1.5-max".
+            model (str, optional): The Inworld model to use. Defaults to "inworld-tts-2".
             encoding (str, optional): The encoding to use. Defaults to "PCM".
             bit_rate (int, optional): Bits per second of the audio. Defaults to 64000.
             sample_rate (int, optional): The audio sample rate in Hz. Defaults to 24000.
@@ -1093,7 +1097,14 @@ class SynthesizeStream(tts.SynthesizeStream):
         except APIError:
             raise
         except Exception as e:
-            logger.error("Inworld stream error", extra={"context_id": context_id, "error": e})
+            logger.error(
+                "Inworld stream error",
+                extra={
+                    "context_id": context_id,
+                    ATTR_LK_ERROR: str(e),
+                    ATTR_ERROR_TYPE: type(e).__name__,
+                },
+            )
             connection.close_context(context_id, cancel=True)
             raise APIConnectionError() from e
         finally:

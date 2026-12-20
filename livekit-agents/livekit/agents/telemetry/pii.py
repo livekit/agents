@@ -79,26 +79,51 @@ def is_pii_attribute(key: str) -> bool:
     return key.startswith(trace_types.ATTR_GEN_AI_PROMPT_VARIABLE)
 
 
+def _filter_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return filter_attributes(value)
+    if isinstance(value, tuple):
+        return tuple(_filter_value(item) for item in value)
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return [_filter_value(item) for item in value]
+    return value
+
+
+def _value_contains_pii(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        return _contains_pii(value)
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return any(_value_contains_pii(item) for item in value)
+    return False
+
+
 def filter_attributes(attributes: Mapping[str, Any] | None) -> dict[str, Any]:
     if not attributes:
         return {}
 
     redacted: dict[str, Any] = {}
     for key, value in attributes.items():
-        if is_pii_attribute(key):
-            continue
-        if key == trace_types.ATTR_EXCEPTION_TRACE:
-            continue
-        if key == trace_types.ATTR_EXCEPTION_MESSAGE:
-            # `error.type` still names the class; only the free-form message goes
-            redacted[key] = REDACTED_EXCEPTION_MESSAGE
-            continue
-        redacted[key] = value
+        if isinstance(key, str):
+            if is_pii_attribute(key):
+                continue
+            if key == trace_types.ATTR_EXCEPTION_TRACE:
+                continue
+            if key == trace_types.ATTR_EXCEPTION_MESSAGE:
+                # `error.type` still names the class; only the free-form message goes
+                redacted[key] = REDACTED_EXCEPTION_MESSAGE
+                continue
+        redacted[key] = _filter_value(value)
     return redacted
 
 
 def _contains_pii(attributes: Mapping[str, Any] | None) -> bool:
-    return any(is_pii_attribute(k) or k in _REDACTED_EXCEPTION_ATTRIBUTES for k in attributes or ())
+    if not attributes:
+        return False
+    return any(
+        (isinstance(k, str) and (is_pii_attribute(k) or k in _REDACTED_EXCEPTION_ATTRIBUTES))
+        or _value_contains_pii(v)
+        for k, v in attributes.items()
+    )
 
 
 _RAW_ATTRIBUTES = "_lk_raw_attributes"
@@ -140,22 +165,23 @@ class _PIIFilteringSpanProcessor(SpanProcessor):
 
         events = span.events
         filtered_events = _filter_events(events)
-        if not _contains_pii(attributes) and filtered_events is None:
+        status = span.status
+        redact_status = status.status_code is StatusCode.ERROR and bool(status.description)
+        if not _contains_pii(attributes) and filtered_events is None and not redact_status:
             return
 
         if not project_redaction:
             # LiveKit Cloud still receives what the project allows
             setattr(span, _RAW_ATTRIBUTES, dict(attributes or {}))
             setattr(span, _RAW_EVENTS, tuple(events))
-            setattr(span, _RAW_STATUS, span.status)
+            setattr(span, _RAW_STATUS, status)
 
         # rebind rather than mutate: the snapshot's BoundedAttributes is shared with the
         # live span, and is immutable once the span has ended
         span._attributes = filter_attributes(attributes)
         if filtered_events is not None:
             span._events = filtered_events
-        # record_exception also puts the message in the span status
-        if span.status.status_code is StatusCode.ERROR and span.status.description:
+        if redact_status:
             span._status = Status(StatusCode.ERROR, REDACTED_EXCEPTION_MESSAGE)
 
     def shutdown(self) -> None:

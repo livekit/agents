@@ -277,7 +277,7 @@ class RealtimeSession(openai.realtime.RealtimeSession):
 
     def _handle_function_call(self, item: RealtimeConversationItemFunctionCall) -> None:
         if not self._tools.get_function_tool(item.name):
-            logger.warning(f"unknown function tool: {item.name}, ignoring")
+            logger.warning("ignored an unknown xAI function tool", extra={"tool_name": item.name})
             return
         super()._handle_function_call(item)
 

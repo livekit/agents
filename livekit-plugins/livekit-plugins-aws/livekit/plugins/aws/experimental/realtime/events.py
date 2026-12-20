@@ -357,7 +357,7 @@ class SonicEventBuilder:
             # Nova Sonic rejects history that starts with ASSISTANT.
             # Strip leading assistant messages (e.g. orphaned greetings from handoff).
             if merged and merged[0][0] == "ASSISTANT":
-                logger.debug("Stripping leading ASSISTANT message from history events")
+                logger.debug("stripping leading ASSISTANT message from history events")
                 merged.pop(0)
 
             for role, text in merged:
@@ -564,7 +564,10 @@ class SonicEventBuilder:
             tool_configuration = ToolConfiguration.model_validate(tool_configuration)
 
         for tool in tool_configuration.tools:
-            logger.debug(f"TOOL JSON SCHEMA: {tool.toolSpec.inputSchema}")
+            logger.debug(
+                "prepared Nova Sonic tool schema",
+                extra={"lk.pii.tool_schema": tool.toolSpec.inputSchema},
+            )
 
         tool_objects = list(tool_configuration.tools)
         event = Event(
