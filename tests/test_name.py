@@ -23,10 +23,24 @@ def _result(task: beta.workflows.GetNameTask) -> beta.workflows.GetNameResult:
     return task._AgentTask__fut.result()  # type: ignore[attr-defined, no-any-return]
 
 
-async def test_name_without_a_middle_name_completes_when_one_is_collected() -> None:
+def _confirm_name(task: beta.workflows.GetNameTask) -> Any:
+    return next(t for t in task.tools if t.id == "confirm_name")
+
+
+async def test_name_without_a_middle_name_asks_for_one_before_completing() -> None:
+    task = beta.workflows.GetNameTask(middle_name=True, last_name=True)
+
+    reply = await task._update_name_impl(_ctx("text"), first_name="Priya", last_name="Sharma")
+
+    assert not task.done()
+    assert reply is not None and "middle name" in reply and "confirm_name" in reply
+
+
+async def test_name_completes_without_a_middle_name_when_the_user_has_none() -> None:
     task = beta.workflows.GetNameTask(middle_name=True, last_name=True)
 
     await task._update_name_impl(_ctx("text"), first_name="Priya", last_name="Sharma")
+    await _confirm_name(task)()
 
     assert task.done()
     assert _result(task) == beta.workflows.GetNameResult(
@@ -34,7 +48,20 @@ async def test_name_without_a_middle_name_completes_when_one_is_collected() -> N
     )
 
 
-async def test_name_with_a_middle_name_keeps_it() -> None:
+async def test_name_completes_with_a_middle_name_given_after_the_first_update() -> None:
+    task = beta.workflows.GetNameTask(middle_name=True)
+    ctx = _ctx("text")
+
+    await task._update_name_impl(ctx, first_name="Priya")
+    assert not task.done()
+
+    await task._update_name_impl(ctx, first_name="Priya", middle_name="Devi")
+
+    assert task.done()
+    assert _result(task) == beta.workflows.GetNameResult(first_name="Priya", middle_name="Devi")
+
+
+async def test_name_with_a_middle_name_completes_right_away() -> None:
     task = beta.workflows.GetNameTask(middle_name=True, last_name=True)
 
     await task._update_name_impl(
@@ -46,6 +73,16 @@ async def test_name_with_a_middle_name_keeps_it() -> None:
     )
 
 
+async def test_name_without_a_middle_name_completes_without_one_when_not_collected() -> None:
+    task = beta.workflows.GetNameTask(last_name=True)
+
+    await task._update_name_impl(_ctx("text"), first_name="Priya", last_name="Sharma")
+
+    assert _result(task) == beta.workflows.GetNameResult(
+        first_name="Priya", middle_name=None, last_name="Sharma"
+    )
+
+
 async def test_name_without_a_middle_name_is_read_back_and_confirmed() -> None:
     task = beta.workflows.GetNameTask(middle_name=True, last_name=True)
 
@@ -53,9 +90,9 @@ async def test_name_without_a_middle_name_is_read_back_and_confirmed() -> None:
 
     assert not task.done()
     assert reply is not None and "updated to Priya Sharma\n" in reply
+    assert "middle name" in reply
 
-    confirm_name = next(t for t in task.tools if t.id == "confirm_name")
-    await confirm_name()
+    await _confirm_name(task)()
 
     assert _result(task) == beta.workflows.GetNameResult(
         first_name="Priya", middle_name=None, last_name="Sharma"
