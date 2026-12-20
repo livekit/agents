@@ -41,9 +41,13 @@ def split_sentences(
     # (also Arabic "؟", Urdu "۔" and the Devanagari/Bengali dandas "।" "॥")
     # a run like "?!" or "!!!" ends one sentence; the lookbehind starts a match
     # only at the start of a run, so a long run is not rescanned from every position
-    text = re.sub(r"(?<![.!?。！？؟۔।॥])([.!?。！？؟۔।॥]+)([\"”」』]+)", "\\1\\2<stop>", text)
+    # A straight quote can open the next sentence, so consume at most one.
+    # Directional closers can nest and be followed by outer punctuation (e.g. ？」.).
+    marks = ".!?。！？؟۔।॥"
     text = re.sub(
-        r"(?<![.!?。！？؟۔।॥])([.!?。！？؟۔।॥]+)(?![\"”」』.!?。！？؟۔।॥])", "\\1<stop>", text
+        rf'(?<![{marks}])[{marks}]+(?:"|[”」』][”」』{marks}]*)?',
+        r"\g<0><stop>",
+        text,
     )
     text = text.replace("\n", "\n<stop>")
 

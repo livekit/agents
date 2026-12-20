@@ -26,16 +26,10 @@ def _split_sentences(
 
     _, offsets = blingfire.text_to_sentences_with_offsets(text)
 
-    # BlingFire can end a sentence just before a closing CJK quotation mark.
-    def sentence_end(end: int) -> int:
-        while end < len(text) and text[end] in "」』":
-            end += 1
-        return end
-
     # blingfire doesn't treat the danda ("।", "॥") used by Hindi, Bengali, etc. or bare
     # line breaks (e.g. unpunctuated lists) as sentence terminators, so include both
     ends = sorted(
-        {sentence_end(end) for _, end in offsets}
+        {end for _, end in offsets}
         | {m.end() for m in _DANDA_BOUNDARY_RE.finditer(text)}
         | {m.end() for m in _NEWLINE_BOUNDARY_RE.finditer(text)}
     )
@@ -44,6 +38,13 @@ def _split_sentences(
     start = 0
 
     for end in ends:
+        if end <= start:
+            continue
+        # BlingFire can split before a corner quote. Keep nested closers and
+        # any outer sentence punctuation with the quoted text.
+        if end < len(text) and text[end] in "」』":
+            while end < len(text) and text[end] in "」』”.!?。！？؟۔।॥":
+                end += 1
         raw_sentence = text[start:end]
         sentence = re.sub(r"\s*\n+\s*", " ", raw_sentence).strip()
         if not sentence or len(sentence) < min_sentence_len:

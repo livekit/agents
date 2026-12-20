@@ -128,6 +128,17 @@ MULTILINGUAL_SENT_CASES = [
     ("「元気ですか？」今日は晴れです。", ["「元気ですか？」", "今日は晴れです。"]),
     ("『出発します。』次は東京です。", ["『出発します。』", "次は東京です。"]),
     ("「彼は『はい！』」次の質問です。", ["「彼は『はい！』」", "次の質問です。"]),
+    (
+        "My favorite song is 「あの日のことを今でも覚えていますか？」. I listen to it every day.",
+        [
+            "My favorite song is 「あの日のことを今でも覚えていますか？」.",
+            "I listen to it every day.",
+        ],
+    ),
+    (
+        "“She asked me in Japanese, 「本当にそうなんですか？」” The interpreter waited.",
+        ["“She asked me in Japanese, 「本当にそうなんですか？」”", "The interpreter waited."],
+    ),
     # Arabic question mark
     (
         "هل تريد حجز موعد غداً؟ لدينا مواعيد متاحة في الصباح.",
@@ -174,6 +185,13 @@ def test_sent_tokenizer_terminator_runs(
     tokenizer: tokenize.SentenceTokenizer, text: str, expected: list[str]
 ):
     assert tokenizer.tokenize(text=text) == expected
+
+
+def test_basic_sent_tokenizer_preserves_adjacent_dialogue():
+    tokenizer = basic.SentenceTokenizer(min_sentence_len=1)
+    first = '"The delivery will arrive tomorrow morning!"'
+    second = '"Can you confirm the address?"'
+    assert tokenizer.tokenize(first + second) == [first, second]
 
 
 def test_basic_sent_tokenizer_keeps_terminator_runs_unspaced():
