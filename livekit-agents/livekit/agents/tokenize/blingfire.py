@@ -44,6 +44,8 @@ def _split_sentences(
         # any outer sentence punctuation with the quoted text.
         if end < len(text) and text[end] in "」』":
             while end < len(text) and text[end] in "」』”.!?。！？؟۔।॥":
+                if tokenizer._LEADING_DOT.match(text, end):
+                    break
                 end += 1
         raw_sentence = text[start:end]
         sentence = re.sub(r"\s*\n+\s*", " ", raw_sentence).strip()

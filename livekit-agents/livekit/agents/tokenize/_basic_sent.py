@@ -1,5 +1,7 @@
 import re
 
+from . import tokenizer
+
 
 # rule based segmentation based on https://stackoverflow.com/a/31505798, works surprisingly well
 def split_sentences(
@@ -19,6 +21,7 @@ def split_sentences(
 
     # fmt: off
     text = re.sub(prefixes,"\\1<prd>", text)
+    text = tokenizer._LEADING_DOT.sub("<prd>", text)
     text = re.sub(websites,"<prd>\\1", text)
     # a number can hold several dot-separated groups ("1.2.3", "192.168.1.1"), and
     # re.sub skips overlapping matches, so protect every inner dot by lookaround

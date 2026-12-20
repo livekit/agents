@@ -139,6 +139,11 @@ MULTILINGUAL_SENT_CASES = [
         "“She asked me in Japanese, 「本当にそうなんですか？」” The interpreter waited.",
         ["“She asked me in Japanese, 「本当にそうなんですか？」”", "The interpreter waited."],
     ),
+    (
+        "彼は「結局どの開発環境が一番使いやすいですか？」.NETについて詳しく説明します。",
+        ["彼は「結局どの開発環境が一番使いやすいですか？」", ".NETについて詳しく説明します。"],
+    ),
+    ("『時間は？』.5 seconds.", ["『時間は？』", ".5 seconds."]),
     # Arabic question mark
     (
         "هل تريد حجز موعد غداً؟ لدينا مواعيد متاحة في الصباح.",
@@ -200,6 +205,18 @@ def test_basic_sent_tokenizer_keeps_terminator_runs_unspaced():
     assert basic.SentenceTokenizer().tokenize(text=text) == [
         "That is amazing!!! I cannot believe it happened today."
     ]
+
+
+@pytest.mark.parametrize("factory", [basic.SentenceTokenizer, blingfire.SentenceTokenizer])
+async def test_streamed_sent_tokenizer_keeps_leading_dot_after_quote(factory):
+    first = "彼は「どれを使いますか？」"
+    second = ".NETについて詳しく説明します。"
+    stream = factory(min_sentence_len=1).stream()
+    for char in first + second:
+        stream.push_text(char)
+    stream.end_input()
+    assert [event.token async for event in stream] == [first, second]
+    await stream.aclose()
 
 
 async def test_streamed_sent_tokenizer_emits_hindi_before_end_of_input():
