@@ -544,6 +544,30 @@ async def test_a_connection_that_opens_no_session_keeps_the_conversation(
         await asyncio.sleep(0.01)
 
 
+async def test_a_conversation_cleared_between_connections_stays_cleared(
+    server: FakeServer, session: RealtimeSession
+) -> None:
+    await session.update_chat_ctx(_ctx(_message("m1", "user", "One.")))
+    failed = asyncio.Event()
+
+    def _on_error(ev: llm.RealtimeModelError) -> None:
+        if isinstance(ev.error, APIConnectionError) and len(server.sockets) == 2:
+            failed.set()
+
+    session.on("error", _on_error)
+    server.opens_sessions = False
+    await server.sockets[-1].close()
+    while len(server.sockets) < 2:
+        await asyncio.sleep(0.001)
+    server.opens_sessions = True
+    await asyncio.wait_for(failed.wait(), 5)
+
+    assert [item.id for item in session.chat_ctx.items] == ["m1"]
+    await session.update_chat_ctx(_ctx())
+    assert server.sent_types() == ["conversation.item.create", "conversation.item.delete"]
+    assert _remote(session) == []
+
+
 async def test_an_inserted_message_goes_at_the_end_once(
     server: FakeServer, session: RealtimeSession
 ) -> None:

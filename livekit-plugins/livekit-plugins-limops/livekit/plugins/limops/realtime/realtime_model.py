@@ -177,9 +177,12 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         self._image_warned = False
         # connections in a row that ended before the API opened a session
         self._unopened_connections = 0
-        # the conversation to replay until a connection opens a session
-        self._replay_chat_ctx = llm.remote_chat_context.RemoteChatContext()
+        # the items sent again to a new connection that it hasn't confirmed, by item id. The base
+        # class empties its mirror of the conversation as it sends them.
+        self._replayed_items: dict[str, llm.ChatItem] = {}
         super().__init__(realtime_model, turn_detection_disabled=turn_detection_disabled)
+        # the next chat context events are the replay of a new connection
+        self._replay_next = False
         self.on("openai_client_event_queued", self._on_client_event)
         self.on("openai_server_event_received", self._on_server_event)
 
@@ -189,6 +192,7 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         self._say_event_ids.clear()
         self._held_response_created = None
         self._connection_call_ids.clear()
+        self._replay_next = True
 
     def _on_server_event(self, event: dict[str, Any]) -> None:
         if event["type"] == "session.created":
@@ -206,8 +210,6 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         # The API accepts the connection before it opens the session. The base class starts its
         # retries over at each connection, so those that end without a session are counted here.
         if failed := self._unopened_connections:
-            # the replay emptied the mirror of the conversation, and nothing confirmed it
-            self._remote_chat_ctx = self._replay_chat_ctx
             conn_options = self._opts.conn_options
             if failed > conn_options.max_retry:
                 raise APIConnectionError(
@@ -215,8 +217,6 @@ class RealtimeSession(openai.realtime.RealtimeSession):
                     retryable=False,
                 )
             await asyncio.sleep(conn_options._interval_for_retry(failed))
-        else:
-            self._replay_chat_ctx = self._remote_chat_ctx
         try:
             ws_conn = await super()._create_ws_conn()
             self._unopened_connections += 1
@@ -356,12 +356,24 @@ class RealtimeSession(openai.realtime.RealtimeSession):
 
     # -- conversation
 
+    @property
+    def chat_ctx(self) -> llm.ChatContext:
+        chat_ctx = super().chat_ctx
+        confirmed = {item.id for item in chat_ctx.items}
+        chat_ctx.items.extend(
+            item for item_id, item in self._replayed_items.items() if item_id not in confirmed
+        )
+        return chat_ctx
+
     def _create_update_chat_ctx_events(
         self, chat_ctx: llm.ChatContext
     ) -> list[ConversationItemCreateEvent | ConversationItemDeleteEvent]:
         # The API puts every new item at the end of the conversation, so an item is in its place
         # wherever it is: only what is missing, extra or changed makes an event.
-        remote_items = {item.id: item for item in self._remote_chat_ctx.to_chat_ctx().items}
+        replay, self._replay_next = self._replay_next, False
+        remote_items = {} if replay else {item.id: item for item in self.chat_ctx.items}
+        if replay:
+            self._replayed_items = {item.id: item for item in chat_ctx.items}
         new_ids = {item.id for item in chat_ctx.items}
         events: list[ConversationItemCreateEvent | ConversationItemDeleteEvent] = [
             _delete_event(item_id) for item_id in remote_items if item_id not in new_ids
@@ -438,6 +450,7 @@ class RealtimeSession(openai.realtime.RealtimeSession):
 
     def _handle_conversion_item_added(self, event: ConversationItemAdded) -> None:
         assert event.item.id is not None, "item.id is None"
+        self._replayed_items.pop(event.item.id, None)
         if item := self._function_items_as_text.pop(_shorten_id(event.item.id), None):
             # keep the function call in the mirror of the conversation, which a new connection
             # replays
