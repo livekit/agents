@@ -827,7 +827,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         return super().on(event, callback)
 
     def emit(self, event: EventTypes, arg: AgentEvent) -> None:
-        self._recorded_events.append(arg)
+        # Reports already include per-turn metrics and cumulative model usage.
+        if event not in ("metrics_collected", "session_usage_updated"):
+            self._recorded_events.append(arg)
         super().emit(event, arg)
 
     @property
@@ -2651,7 +2653,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         return self._vad
 
     @property
-    def interruption_detection(self) -> NotGivenOr[Literal["adaptive", "vad"]]:
+    def interruption_detection(
+        self,
+    ) -> NotGivenOr[Literal["adaptive", "vad"] | inference.InterruptionDetector]:
         return self._interruption_detection
 
     # -- User changed input/output streams/sinks --

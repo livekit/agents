@@ -36,7 +36,12 @@ from ..types import (
     NotGivenOr,
 )
 from ..utils import is_given, resolve_env_int
-from ._realtime_models import is_duplex_model, is_realtime_model, is_translation_model
+from ._realtime_models import (
+    is_duplex_model,
+    is_google_duplex_model,
+    is_realtime_model,
+    is_translation_model,
+)
 from ._utils import (
     HEADER_INFERENCE_PROVIDER,
     InferenceClass,
@@ -185,6 +190,7 @@ _MIN_REASONING_EFFORT: dict[str, ReasoningEffort] = {
     "gpt-6-sol": "none",
     "gpt-6.1-sol": "low",
     "gpt-6.1-terra": "none",
+    "gpt-6.3-astra": "low",
     "gpt-5": "minimal",
     "gpt-5-mini": "minimal",
     "gpt-5-nano": "minimal",
@@ -318,6 +324,7 @@ OpenAIModels = Literal[
     "openai/gpt-6-sol",
     "openai/gpt-6.1-sol",
     "openai/gpt-6.1-terra",
+    "openai/gpt-6.3-astra",
     "openai/chat-latest",
     "openai/gpt-oss-120b",
 ]
@@ -326,6 +333,7 @@ GoogleModels = Literal[
     "google/gemini-4-argon",
     "google/gemini-4-hydrogen",
     "google/gemini-4-neon",
+    "google/gemini-helium",
     "google/gemini-3.1-pro",
     "google/gemini-3-flash",
     "google/gemini-3.1-flash-lite",
@@ -360,6 +368,7 @@ XAIModels = Literal[
 MetaModels = Literal[
     "meta/muse-spark-1.3",
     "meta/muse-wonder-1.0",
+    "meta/muse-ember-1.1",
 ]
 
 LLMModels = (
@@ -890,8 +899,9 @@ class LLMStream(llm.LLMStream):
 def llm_from_model_string(model: str) -> llm.LLM | llm.RealtimeModel | llm.DuplexModel:
     """Create the inference model a ``llm=`` string names.
 
-    Duplex model strings resolve to :class:`livekit.agents.inference.DuplexModel`,
-    realtime (speech-to-speech) model strings to
+    Gemini Live Duplex model strings resolve to
+    :class:`livekit.agents.inference.GeminiLiveDuplexModel`, other duplex model strings to
+    :class:`livekit.agents.inference.DuplexModel`, realtime (speech-to-speech) model strings to
     :class:`livekit.agents.inference.RealtimeModel`, every other string to
     :class:`livekit.agents.inference.LLM`.
 
@@ -901,6 +911,12 @@ def llm_from_model_string(model: str) -> llm.LLM | llm.RealtimeModel | llm.Duple
     """
     if is_translation_model(model):
         raise ValueError(f"{model} is a translation model; use inference.TranslationModel")
+
+    if is_google_duplex_model(model):
+        # imported lazily: the realtime package imports this module
+        from .realtime import GeminiLiveDuplexModel
+
+        return GeminiLiveDuplexModel.from_model_string(model)
 
     if is_duplex_model(model):
         # imported lazily: the realtime package imports this module

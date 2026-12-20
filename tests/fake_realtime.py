@@ -11,6 +11,7 @@ from livekit.agents.llm import (
     ChatContext,
     FunctionCall,
     GenerationCreatedEvent,
+    InputTranscriptionCompleted,
     MessageGeneration,
     RealtimeCapabilities,
     RealtimeModel,
@@ -73,6 +74,7 @@ class FakeRealtimeSession(RealtimeSession):
         self.aclose_error: Exception | None = None
         # a provider that only learns its usage as the connection drains reports it here
         self.closing_metrics: RealtimeModelMetrics | None = None
+        self.closing_transcript: InputTranscriptionCompleted | None = None
         # test hook to fail bring-up (raised from update_chat_ctx during _update_session)
         self.update_error: Exception | None = None
 
@@ -155,6 +157,8 @@ class FakeRealtimeSession(RealtimeSession):
             raise self.aclose_error
         if self.closing_metrics is not None:
             self.emit("metrics_collected", self.closing_metrics)
+        if self.closing_transcript is not None:
+            self.emit("input_audio_transcription_completed", self.closing_transcript)
         self.closed = True
 
     # --- test helpers -------------------------------------------------------

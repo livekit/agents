@@ -552,6 +552,11 @@ class _ChunkedStreamFromStream(ChunkedStream):
 
         output_emitter.flush()
 
+    async def _metrics_monitor_task(self, event_aiter: AsyncIterable[SynthesizedAudio]) -> None:
+        # the inner stream reports this request's usage
+        async for _ in event_aiter:
+            pass
+
 
 class SynthesizeStream(ABC):
     _tts_request_span_name: ClassVar[str] = "tts_request"
@@ -769,6 +774,13 @@ class SynthesizeStream(ABC):
 
             if ev.is_final:
                 _emit_metrics()
+
+        # the stream ended before the final audio of the pushed text
+        if self._started_time and self._mtc_text:
+            self._mtc_pending_texts.append(self._mtc_text)
+            self._mtc_text = ""
+        if self._mtc_pending_texts:
+            _emit_metrics()
 
     def push_text(self, token: str) -> None:
         """Push some text to be synthesized"""

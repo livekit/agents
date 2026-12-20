@@ -41,6 +41,7 @@ from livekit.agents.llm import (
     FunctionToolCall,
     InputTranscriptionCompleted,
     RawFunctionTool,
+    RealtimeModelFallbackAdapter,
     ToolFlag,
     Toolset,
     ToolsetError,
@@ -59,7 +60,7 @@ from livekit.agents.voice.tool_executor import UPDATE_TEMPLATE
 from livekit.agents.voice.turn import _StreamingTurnDetector
 
 from .fake_llm import FakeLLM
-from .fake_realtime import FakeRealtimeModel
+from .fake_realtime import FakeRealtimeModel, fake_capabilities
 from .fake_session import FakeActions, create_session, run_session
 from .fake_vad import FakeVAD
 
@@ -2597,6 +2598,9 @@ class _TestRecognitionHooks:
         if ev.is_interruption:
             self.interruptions.append(ev)
 
+    def on_interruption_error(self, error: inference.InterruptionDetectionError) -> None:
+        raise AssertionError("Unexpected interruption detector error") from error.error
+
     def on_backchannel_confirmed(self) -> None:
         pass
 
@@ -2954,6 +2958,41 @@ async def test_runtime_endpointing_opts_survive_handoff() -> None:
         await session.aclose()
 
 
+async def test_session_close_during_a_handoff_runs_on_exit_once() -> None:
+    exit_started = asyncio.Event()
+    release_exit = asyncio.Event()
+    exits = 0
+
+    class DepartingAgent(Agent):
+        async def on_exit(self) -> None:
+            nonlocal exits
+            exits += 1
+            exit_started.set()
+            await release_exit.wait()
+
+    async with AgentSession(llm=FakeLLM()) as session:
+        await session.start(DepartingAgent(instructions="old agent"))
+        session.update_agent(Agent(instructions="new agent"))
+        handoff = session._update_activity_atask
+        assert handoff is not None
+
+        async def close_during_handoff() -> None:
+            await exit_started.wait()
+            # set() doesn't yield, so this drain queues before the handoff's close.
+            # The drain inside session.aclose() then queues behind that close.
+            release_exit.set()
+            await session.drain()
+            await session.aclose()
+
+        try:
+            await asyncio.wait_for(close_during_handoff(), timeout=SESSION_TIMEOUT)
+        finally:
+            release_exit.set()
+            await asyncio.wait_for(handoff, timeout=SESSION_TIMEOUT)
+
+    assert exits == 1
+
+
 class FlushMultiSegmentAgent(Agent):
     """Agent whose llm_node flushes the reply into two segments via FlushSentinel."""
 
@@ -3041,3 +3080,44 @@ async def test_a_failed_start_closes_what_it_opened_and_keeps_the_callers_io() -
         await session.start(Agent(instructions="hi"))
     assert model.active_session.closed
     assert session.input.audio is audio_input
+
+
+def _user_lines(chat_ctx: ChatContext) -> list[str | None]:
+    return [
+        item.text_content
+        for item in chat_ctx.items
+        if item.type == "message" and item.role == "user"
+    ]
+
+
+async def test_a_turn_still_open_when_the_session_closes_is_kept_in_the_history() -> None:
+    model = FakeRealtimeModel(capabilities=fake_capabilities(audio_output=False))
+
+    async with AgentSession(llm=model) as session:
+        await session.start(Agent(instructions="test"))
+        model.active_session.closing_transcript = InputTranscriptionCompleted(
+            item_id="item_open_at_close",
+            transcript="thank you, take care",
+            is_final=True,
+        )
+
+    assert _user_lines(session.history) == ["thank you, take care"]
+
+
+async def test_a_turn_still_open_when_the_model_is_swapped_reaches_the_next_model() -> None:
+    primary = FakeRealtimeModel(capabilities=fake_capabilities(audio_output=False))
+    backup = FakeRealtimeModel(capabilities=fake_capabilities(audio_output=False))
+    adapter = RealtimeModelFallbackAdapter([primary, backup])
+
+    async with AgentSession(llm=adapter) as session:
+        await session.start(Agent(instructions="test"))
+        primary.active_session.closing_transcript = InputTranscriptionCompleted(
+            item_id="item_open_at_swap",
+            transcript="thank you, take care",
+            is_final=True,
+        )
+
+        await adapter.restart_session(switch_model=True)
+
+        assert _user_lines(session.history) == ["thank you, take care"]
+        assert _user_lines(backup.active_session.chat_ctx) == ["thank you, take care"]
