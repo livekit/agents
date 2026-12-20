@@ -32,6 +32,16 @@ def _ascii_digits(value: str) -> str:
     return "".join(c for c in value if c in _ASCII_DIGITS)
 
 
+def _has_non_ascii_number(value: str) -> bool:
+    """Whether ``value`` carries a digit outside ASCII ("４", "²").
+
+    ``str.isnumeric()`` is true for those, and ``int()`` reads most of them, so filtering
+    them out would drop a digit of the card number and hand on a shorter number that can
+    still pass Luhn. Rejecting the input asks the user for the digits again instead.
+    """
+    return any(char.isnumeric() and char not in _ASCII_DIGITS for char in value)
+
+
 _CARD_NUMBER_BASE_INSTRUCTIONS = """
 You are a single step in a broader process of collecting credit card information.
 You are solely responsible for collecting the credit card number.
@@ -236,6 +246,9 @@ class GetCardNumberTask(AgentTask[GetCardNumberResult]):
         return update_card_number
 
     async def _update_card_number_impl(self, context: RunContext, card_number: str) -> str | None:
+        if _has_non_ascii_number(card_number):
+            return "The card number is not valid, ask the user to repeat their card number."
+
         card_number = _ascii_digits(card_number)
         if len(card_number) < 13 or len(card_number) > 19:
             return (
@@ -275,6 +288,8 @@ class GetCardNumberTask(AgentTask[GetCardNumberResult]):
             Args:
                 repeated_card_number (str): The card number repeated by the user as a string
             """
+            if _has_non_ascii_number(repeated_card_number):
+                return "The repeated card number does not match, ask the user to try again."
             repeated_card_number = _ascii_digits(repeated_card_number)
             if repeated_card_number != card_number:
                 return "The repeated card number does not match, ask the user to try again."
