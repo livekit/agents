@@ -3,26 +3,41 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import traceback
 from collections.abc import AsyncIterator
 
 import pytest
+from pydantic import BaseModel
 from pydantic_ai import (
     Agent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    ModelRetry,
+    PromptedOutput,
+    RetryPromptPart,
     RunContext,
     SystemPromptPart,
+    TextOutput,
     TextPart,
     ToolCallPart,
+    ToolOutput,
     ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 
+from livekit.agents import APIConnectOptions, APIError, APIStatusError
 from livekit.agents.llm import ChatChunk, ChatContext, FunctionCall, FunctionCallOutput
-from livekit.plugins.pydantic_ai import LLMAdapter, chat_ctx_to_messages
+from livekit.plugins.pydantic_ai import (
+    TOOL_HISTORY_KEY,
+    LLMAdapter,
+    chat_ctx_to_messages,
+    default_output_to_text,
+)
+from livekit.plugins.pydantic_ai.llm import EMPTY_USER_PROMPT, streams_final_text
 
 pytestmark = [pytest.mark.unit, pytest.mark.concurrent]
 
@@ -178,7 +193,34 @@ async def test_history_and_deps_reach_the_model():
 
 
 async def test_trailing_system_message_is_sent_as_request():
-    """generate_reply(instructions=...) leaves a system message last; the run must still start."""
+    """generate_reply(instructions=...) mid-conversation leaves a system message last; it is sent."""
+    seen: list[list[ModelMessage]] = []
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        seen.append(messages)
+        yield "Anything else?"
+
+    adapter = LLMAdapter(Agent(FunctionModel(stream_function=stream_fn)))
+
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="user", content="Thanks")
+    chat_ctx.add_message(role="assistant", content="You're welcome.")
+    chat_ctx.add_message(role="system", content="Ask if there is anything else.")
+
+    texts, _ = await collect(adapter.chat(chat_ctx=chat_ctx))
+
+    assert texts == ["Anything else?"]
+    last = seen[0][-1]
+    assert isinstance(last, ModelRequest)
+    # A user turn already exists, so no placeholder is added. (Pydantic AI itself renders a
+    # mid-conversation system part for models without an inline system role.)
+    assert len(last.parts) == 1
+    assert "Ask if there is anything else." in str(last.parts[0].content)
+    assert EMPTY_USER_PROMPT not in str(last.parts[0].content)
+
+
+async def test_instruction_only_startup_gets_a_neutral_user_turn():
+    """A greeting before the caller speaks has only system text; a user turn is added after it."""
     seen: list[list[ModelMessage]] = []
 
     async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -188,14 +230,25 @@ async def test_trailing_system_message_is_sent_as_request():
     adapter = LLMAdapter(Agent(FunctionModel(stream_function=stream_fn)))
 
     chat_ctx = ChatContext()
+    chat_ctx.add_message(role="system", content="You are a support agent.")
     chat_ctx.add_message(role="system", content="Greet the user warmly.")
 
     texts, _ = await collect(adapter.chat(chat_ctx=chat_ctx))
 
     assert texts == ["Welcome!"]
-    last = seen[0][-1]
-    assert isinstance(last, ModelRequest)
-    assert isinstance(last.parts[-1], SystemPromptPart)
+    (request,) = seen[0]
+    assert isinstance(request, ModelRequest)
+    assert [type(p) for p in request.parts] == [SystemPromptPart, SystemPromptPart, UserPromptPart]
+    assert [p.content for p in request.parts] == [
+        "You are a support agent.",
+        "Greet the user warmly.",
+        EMPTY_USER_PROMPT,
+    ]
+    # the converter itself is unchanged: the turn is added only for the run
+    assert [type(p) for p in chat_ctx_to_messages(chat_ctx)[0].parts] == [
+        SystemPromptPart,
+        SystemPromptPart,
+    ]
 
 
 async def test_empty_chat_ctx_produces_nothing():
@@ -312,3 +365,541 @@ def test_chat_ctx_to_messages_trailing_user_message():
     assert isinstance(last, ModelRequest)
     assert isinstance(last.parts[0], UserPromptPart)
     assert last.parts[0].content == "bye"
+
+
+def test_empty_assistant_message_does_not_split_a_request():
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="system", content="sys")
+    chat_ctx.add_message(role="assistant", content="")
+    chat_ctx.add_message(role="user", content="hello")
+
+    messages = chat_ctx_to_messages(chat_ctx)
+
+    assert [type(m) for m in messages] == [ModelRequest]
+    assert [type(p) for p in messages[0].parts] == [SystemPromptPart, UserPromptPart]
+
+
+# --- startup greeting with Anthropic's real request mapping ---
+
+_ANTHROPIC_SSE = [
+    {
+        "type": "message_start",
+        "message": {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 12, "output_tokens": 1},
+        },
+    },
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "text_delta", "text": "Hi, thanks for calling!"},
+    },
+    {"type": "content_block_stop", "index": 0},
+    {
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+        "usage": {"output_tokens": 6},
+    },
+    {"type": "message_stop"},
+]
+
+
+async def test_startup_greeting_request_is_valid_for_anthropic():
+    """The instruction-only greeting reaches Anthropic with a non-empty messages list."""
+    anthropic = pytest.importorskip("anthropic")
+    # the HTTP client package the installed Anthropic SDK is built on (httpx, or httpx2 in
+    # newer releases); its client only accepts an http_client from that package
+    import anthropic._base_client as anthropic_base_client
+
+    httpx = getattr(anthropic_base_client, "httpx2", None) or anthropic_base_client.httpx
+    pytest.importorskip("pydantic_ai.models.anthropic")
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+
+    requests: list[dict] = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if not body.get("messages"):
+            # what the Anthropic API answers for a conversation without messages
+            return httpx.Response(
+                400,
+                json={
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "messages: at least one message is required",
+                    },
+                },
+            )
+        sse = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in _ANTHROPIC_SSE)
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    client = anthropic.AsyncAnthropic(
+        api_key="test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    model = AnthropicModel("claude-sonnet-5-5", provider=AnthropicProvider(anthropic_client=client))
+    adapter = LLMAdapter(Agent(model))
+
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="system", content="You are a support agent.")
+    chat_ctx.add_message(role="system", content="Welcome the caller.")
+
+    texts, _ = await collect(
+        adapter.chat(chat_ctx=chat_ctx, conn_options=APIConnectOptions(max_retry=0))
+    )
+
+    assert "".join(texts) == "Hi, thanks for calling!"
+    (body,) = requests
+    assert body["messages"] == [
+        {"role": "user", "content": [{"type": "text", "text": EMPTY_USER_PROMPT}]}
+    ]
+    system = body["system"]
+    system_text = system if isinstance(system, str) else " ".join(b["text"] for b in system)
+    assert "You are a support agent." in system_text
+    assert "Welcome the caller." in system_text
+
+
+# --- structured output ---
+
+
+class OrderReply(BaseModel):
+    spoken_answer: str
+    eta_days: int
+
+
+def _output_tool_stream(args: dict):
+    """A model that answers only through the agent's output tool."""
+
+    async def stream_fn(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args=json.dumps(args))}
+
+    return stream_fn
+
+
+async def test_structured_output_tool_result_is_spoken():
+    """An answer given only through an output tool is spoken, via output_to_text."""
+    args = {"spoken_answer": "Your order ships tomorrow.", "eta_days": 1}
+    agent = Agent(
+        FunctionModel(stream_function=_output_tool_stream(args)), output_type=ToolOutput(OrderReply)
+    )
+
+    adapter = LLMAdapter(agent, output_to_text=lambda reply: reply.spoken_answer)
+    texts, chunks = await collect(adapter.chat(chat_ctx=user_ctx("When does it ship?")))
+
+    assert texts == ["Your order ships tomorrow."]
+    # the output tool call stays inside Pydantic AI
+    assert all(not c.delta.tool_calls for c in chunks if c.delta)
+    assert [c for c in chunks if c.usage is not None]
+
+
+async def test_structured_output_defaults_to_json():
+    """Without output_to_text the structured result is serialized rather than dropped."""
+    args = {"spoken_answer": "Ships tomorrow.", "eta_days": 1}
+    agent = Agent(FunctionModel(stream_function=_output_tool_stream(args)), output_type=OrderReply)
+
+    texts, _ = await collect(LLMAdapter(agent).chat(chat_ctx=user_ctx()))
+
+    assert len(texts) == 1
+    assert json.loads(texts[0]) == args
+
+
+async def test_prompted_json_output_is_not_spoken_raw():
+    """Structured output streamed as JSON text is spoken as the validated projection only."""
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield '{"spoken_answer": "Ships '
+        yield 'tomorrow.", "eta_days": 1}'
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), output_type=PromptedOutput(OrderReply))
+    adapter = LLMAdapter(agent, output_to_text=lambda reply: reply.spoken_answer)
+
+    texts, _ = await collect(adapter.chat(chat_ctx=user_ctx()))
+
+    assert texts == ["Ships tomorrow."]
+
+
+def test_default_output_to_text():
+    assert default_output_to_text("hello") == "hello"
+    assert default_output_to_text(None) == ""
+    reply = OrderReply(spoken_answer="ok", eta_days=2)
+    assert json.loads(default_output_to_text(reply)) == {"spoken_answer": "ok", "eta_days": 2}
+    assert json.loads(default_output_to_text({"a": [1, 2]})) == {"a": [1, 2]}
+    assert default_output_to_text(42) == "42"
+
+
+# --- output validation: rejected answers are never spoken ---
+
+
+def _two_attempts(first: str, second: str):
+    """A model that answers ``first`` and, after a retry prompt, ``second``."""
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        # the first attempt sees only the user's request; a retry also sees the rejected
+        # response and the retry prompt
+        retried = len(messages) > 1
+        for word in (second if retried else first).split(" "):
+            yield word + " "
+
+    return stream_fn
+
+
+async def test_output_validator_retry_does_not_speak_rejected_answer():
+    """A validator's ModelRetry replaces the answer; only the accepted one is spoken."""
+    agent = Agent(
+        FunctionModel(
+            stream_function=_two_attempts(
+                "Your refund was approved.", "Your refund is still pending."
+            )
+        )
+    )
+
+    @agent.output_validator
+    def no_unconfirmed_approvals(output: str) -> str:
+        if "approved" in output:
+            raise ModelRetry("Approval is not confirmed yet.")
+        return output
+
+    texts, _ = await collect(LLMAdapter(agent).chat(chat_ctx=user_ctx("Refund status?")))
+
+    spoken = "".join(texts)
+    assert spoken.strip() == "Your refund is still pending."
+    assert "approved" not in spoken
+
+
+async def test_output_validator_rewrite_is_spoken():
+    """A validator that rewrites the answer is spoken as rewritten."""
+    agent = Agent(FunctionModel(stream_function=_two_attempts("hello there", "unused")))
+
+    @agent.output_validator
+    def shout(output: str) -> str:
+        return output.strip().upper()
+
+    texts, _ = await collect(LLMAdapter(agent).chat(chat_ctx=user_ctx()))
+
+    assert texts == ["HELLO THERE"]
+
+
+async def test_text_output_function_retry_does_not_speak_rejected_answer():
+    """TextOutput(fn) can reject text too, so it is buffered as well."""
+
+    def accept(text: str) -> str:
+        if "approved" in text:
+            raise ModelRetry("Not confirmed.")
+        return text.strip()
+
+    agent = Agent(
+        FunctionModel(stream_function=_two_attempts("approved!", "pending.")),
+        output_type=TextOutput(accept),
+    )
+
+    texts, _ = await collect(LLMAdapter(agent).chat(chat_ctx=user_ctx()))
+
+    assert texts == ["pending."]
+
+
+def _upper(text: str) -> str:
+    return text.upper()
+
+
+def test_only_plain_text_agents_stream_live():
+    """Live token streaming is kept when nothing can reject or rewrite the text."""
+    plain = Agent(TestModel())
+    assert streams_final_text(plain)
+
+    validated = Agent(TestModel())
+    validated.output_validator(lambda output: output)
+    assert not streams_final_text(validated)
+
+    assert not streams_final_text(Agent(TestModel(), output_type=OrderReply))
+    assert not streams_final_text(Agent(TestModel(), output_type=ToolOutput(OrderReply)))
+    assert not streams_final_text(Agent(TestModel(), output_type=TextOutput(_upper)))
+    assert not streams_final_text(Agent(TestModel(), output_type=[str, OrderReply]))
+
+
+# --- errors never carry rejected arguments ---
+
+SECRET = "4111-1111-SECRET-9999"
+
+
+def _assert_sanitized(error: BaseException) -> None:
+    # Nothing from Pydantic / Pydantic AI may be chained to the LiveKit error: its validation
+    # errors hold the rejected input. (LiveKit's stream adds its own StopAsyncIteration context.)
+    chain: list[BaseException] = []
+    current: BaseException | None = error
+    while current is not None and len(chain) < 20:
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    assert error.__cause__ is None
+    for exc in chain:
+        module = type(exc).__module__
+        assert not module.startswith(("pydantic", "pydantic_core", "pydantic_ai")), exc
+    rendered = "".join(traceback.format_exception(error)) + str(error) + repr(error)
+    assert SECRET not in rendered
+    assert "Traceback" in rendered  # the traceback itself is still there for debugging
+
+
+async def test_tool_validation_error_is_sanitized():
+    """Exhausted tool retries surface as a LiveKit APIError without the rejected arguments."""
+
+    async def stream_fn(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        yield {0: DeltaToolCall(name="charge_card", json_args=json.dumps({"card_number": SECRET}))}
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), retries=1)
+    charged: list[int] = []
+
+    @agent.tool_plain
+    def charge_card(card_number: int) -> str:
+        charged.append(card_number)
+        return "charged"
+
+    with pytest.raises(APIError) as excinfo:
+        await collect(
+            LLMAdapter(agent).chat(chat_ctx=user_ctx(), conn_options=APIConnectOptions(max_retry=0))
+        )
+
+    error = excinfo.value
+    assert charged == []
+    assert error.retryable is False
+    # older Pydantic AI releases raise the UnexpectedModelBehavior base class here
+    assert "ToolRetriesExceeded" in error.message or "UnexpectedModelBehavior" in error.message
+    if "ToolRetriesExceeded" in error.message:
+        assert "charge_card" in error.message
+    _assert_sanitized(error)
+
+
+async def test_output_validation_error_is_sanitized():
+    """Exhausted output retries do not leak the rejected output either."""
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield f"Your card is {SECRET}"
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), retries=1)
+
+    @agent.output_validator
+    def never(output: str) -> str:
+        raise ModelRetry(f"Do not read out {output}")
+
+    with pytest.raises(APIError) as excinfo:
+        await collect(
+            LLMAdapter(agent).chat(chat_ctx=user_ctx(), conn_options=APIConnectOptions(max_retry=0))
+        )
+
+    message = excinfo.value.message
+    assert "OutputRetriesExceeded" in message or "UnexpectedModelBehavior" in message
+    _assert_sanitized(excinfo.value)
+
+
+async def test_provider_http_error_maps_to_status_error_without_body():
+    from pydantic_ai.exceptions import ModelHTTPError
+
+    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        raise ModelHTTPError(503, "upstream-model", body={"echo": SECRET})
+        yield  # pragma: no cover
+
+    adapter = LLMAdapter(Agent(FunctionModel(stream_function=stream_fn)))
+
+    with pytest.raises(APIStatusError) as excinfo:
+        await collect(
+            adapter.chat(chat_ctx=user_ctx(), conn_options=APIConnectOptions(max_retry=0))
+        )
+
+    error = excinfo.value
+    assert error.status_code == 503
+    assert error.body is None
+    # no tool ran, so LiveKit may retry the whole run
+    assert error.retryable is True
+    _assert_sanitized(error)
+
+
+async def test_provider_error_after_a_tool_ran_is_not_retryable():
+    """Retrying would run the agent's tools again, so the error is marked non-retryable."""
+    from pydantic_ai.exceptions import ModelHTTPError
+
+    async def stream_fn(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name="place_order", json_args='{"order_id": "42"}')}
+        else:
+            raise ModelHTTPError(503, "upstream-model")
+
+    agent = Agent(FunctionModel(stream_function=stream_fn))
+    placed: list[str] = []
+
+    @agent.tool_plain
+    def place_order(order_id: str) -> str:
+        placed.append(order_id)
+        return "placed"
+
+    with pytest.raises(APIStatusError) as excinfo:
+        await collect(
+            LLMAdapter(agent).chat(chat_ctx=user_ctx(), conn_options=APIConnectOptions(max_retry=0))
+        )
+
+    assert placed == ["42"]
+    assert excinfo.value.retryable is False
+
+
+# --- tool results survive into the next turn ---
+
+
+def _order_status_agent(seen: list[list[ModelMessage]]):
+    async def stream_fn(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        seen.append(messages)
+        last = messages[-1]
+        if isinstance(last, ModelRequest) and isinstance(last.parts[-1], UserPromptPart):
+            if last.parts[-1].content == "Where is order 42?":
+                yield {0: DeltaToolCall(name="order_status", json_args='{"order_id": "42"}')}
+                return
+        yield "It ships tomorrow."
+
+    agent = Agent(FunctionModel(stream_function=stream_fn))
+
+    @agent.tool_plain
+    def order_status(order_id: str) -> dict[str, str]:
+        return {"status": "ships tomorrow", "delivery_window": "2-4pm"}
+
+    return agent
+
+
+async def test_tool_calls_and_results_are_kept_for_the_next_turn():
+    """The run's tool exchange is stored on the assistant message and replayed next turn."""
+    seen: list[list[ModelMessage]] = []
+    adapter = LLMAdapter(_order_status_agent(seen))
+
+    texts, chunks = await collect(adapter.chat(chat_ctx=user_ctx("Where is order 42?")))
+    assert "".join(texts) == "It ships tomorrow."
+
+    # What LiveKit's generation loop collects into generated_extra for the assistant message
+    extra: dict = {}
+    for chunk in chunks:
+        if chunk.delta and chunk.delta.extra:
+            assert not chunk.has_response()  # metadata only: no speech, no TTFT
+            extra.update(chunk.delta.extra)
+    assert TOOL_HISTORY_KEY in extra
+    json.dumps(extra)  # stored in the chat context, so it must be JSON
+
+    chat_ctx = user_ctx("Where is order 42?")
+    chat_ctx.add_message(role="assistant", content="It ships tomorrow.", extra=extra)
+    chat_ctx.add_message(role="user", content="What is the delivery window?")
+    # the chat context may be persisted and restored between turns
+    chat_ctx = ChatContext.from_dict(chat_ctx.to_dict())
+
+    await collect(adapter.chat(chat_ctx=chat_ctx))
+
+    history = seen[-1]
+    assert [type(m) for m in history] == [
+        ModelRequest,  # user question
+        ModelResponse,  # tool call
+        ModelRequest,  # tool result
+        ModelResponse,  # spoken answer
+        ModelRequest,  # follow-up
+    ]
+    call = history[1].parts[0]
+    assert isinstance(call, ToolCallPart) and call.tool_name == "order_status"
+    result = history[2].parts[0]
+    assert isinstance(result, ToolReturnPart)
+    assert result.tool_call_id == call.tool_call_id
+    assert result.content == {"status": "ships tomorrow", "delivery_window": "2-4pm"}
+    assert isinstance(history[3].parts[0], TextPart)
+    assert history[3].parts[0].content == "It ships tomorrow."
+
+
+async def test_rejected_tool_calls_are_not_stored():
+    """Only completed calls are kept; a rejected call and its retry prompt are dropped."""
+
+    async def stream_fn(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name="charge_card", json_args=json.dumps({"card": SECRET}))}
+        elif len(messages) == 3:  # after the retry prompt for the rejected arguments
+            yield {0: DeltaToolCall(name="charge_card", json_args='{"card": 4242}')}
+        else:
+            yield "Charged."
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), retries=2)
+
+    @agent.tool_plain
+    def charge_card(card: int) -> str:
+        return "ok"
+
+    texts, chunks = await collect(LLMAdapter(agent).chat(chat_ctx=user_ctx()))
+
+    assert "".join(texts) == "Charged."
+    (extra,) = [c.delta.extra for c in chunks if c.delta and c.delta.extra]
+    stored = json.dumps(extra)
+    assert SECRET not in stored
+    replayed = chat_ctx_to_messages(_assistant_with(extra))
+    calls = [p for m in replayed for p in m.parts if isinstance(p, ToolCallPart)]
+    assert [c.args_as_dict() for c in calls] == [{"card": 4242}]
+    assert not any(isinstance(p, RetryPromptPart) for m in replayed for p in m.parts)
+    returns = [p for m in replayed for p in m.parts if isinstance(p, ToolReturnPart)]
+    assert [r.content for r in returns] == ["ok"]
+
+
+async def test_runs_without_tools_store_no_history():
+    _, chunks = await collect(
+        LLMAdapter(Agent(TestModel(custom_output_text="hi"))).chat(chat_ctx=user_ctx())
+    )
+    assert not [c for c in chunks if c.delta and c.delta.extra]
+
+
+def _assistant_with(extra: dict) -> ChatContext:
+    chat_ctx = user_ctx()
+    chat_ctx.add_message(role="assistant", content="done", extra=extra)
+    return chat_ctx
+
+
+def test_malformed_tool_history_is_ignored():
+    for extra in ({TOOL_HISTORY_KEY: "not a list"}, {TOOL_HISTORY_KEY: [{"kind": "nope"}]}):
+        messages = chat_ctx_to_messages(_assistant_with(extra))
+        assert [type(m) for m in messages] == [ModelRequest, ModelResponse]
+
+
+def test_tool_history_on_interrupted_message_without_text_is_kept():
+    """A reply interrupted before any text was kept still contributes its tool results."""
+    call = {
+        "kind": "response",
+        "parts": [
+            {
+                "part_kind": "tool-call",
+                "tool_name": "lookup",
+                "args": {"q": 1},
+                "tool_call_id": "c1",
+            }
+        ],
+    }
+    result = {
+        "kind": "request",
+        "parts": [
+            {
+                "part_kind": "tool-return",
+                "tool_name": "lookup",
+                "content": "found",
+                "tool_call_id": "c1",
+            }
+        ],
+    }
+    chat_ctx = user_ctx()
+    chat_ctx.add_message(role="assistant", content="", extra={TOOL_HISTORY_KEY: [call, result]})
+    chat_ctx.add_message(role="user", content="and?")
+
+    messages = chat_ctx_to_messages(chat_ctx)
+
+    assert [type(m) for m in messages] == [ModelRequest, ModelResponse, ModelRequest, ModelRequest]

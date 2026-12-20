@@ -50,13 +50,73 @@ async def entrypoint(ctx: JobContext):
   `ModelMessage` history and runs the agent with `run_stream_events()`. Because the history is
   rebuilt from LiveKit's chat context each time, interruptions and other edits LiveKit makes to
   the conversation are reflected automatically.
-- Text output is streamed to LiveKit as it is generated. Token usage from the run is reported
-  as LiveKit LLM metrics.
 - Tool calls are executed by Pydantic AI. The `tools` registered on the LiveKit `Agent` are not
-  sent to the model; define them on the Pydantic AI agent instead.
+  sent to the model; define them on the Pydantic AI agent instead. The calls and results of a run
+  are stored on the assistant message LiveKit records for that reply (under
+  `pydantic_ai.TOOL_HISTORY_KEY` in its `extra`), and are put back into the history on later
+  turns, so follow-up questions can use facts the spoken answer left out. Only calls that
+  completed are kept; rejected calls (whose retry prompt holds the invalid arguments) are not.
 - The LiveKit `Agent` instructions are forwarded as a system prompt. Pydantic AI
   `system_prompt`s are only added by Pydantic AI when the history is empty, so prefer
   `instructions=` on the Pydantic AI agent for prompts that must apply on every turn.
+- A reply requested before the caller has said anything (`generate_reply(instructions=...)` on
+  entry) has only system text. Providers such as Anthropic reject a request without a user turn,
+  so the adapter adds a neutral `(empty)` user turn after the instructions, as LiveKit's
+  Anthropic plugin does.
+- Token usage from the run is reported as LiveKit LLM metrics.
+
+### Streaming, output validation and structured output
+
+Text is streamed to LiveKit as it is generated when it is the agent's final answer as-is: plain
+`str` output with no output validators and no `TextOutput` function. That keeps
+time-to-first-token low.
+
+When the answer can still be rejected or rewritten (an `@agent.output_validator` or an output
+function that may raise `ModelRetry`), or when the agent returns structured output
+(`output_type=MyModel`, `ToolOutput`, `NativeOutput`, `PromptedOutput`), the adapter waits for
+the validated result and speaks it then. A rejected attempt is never spoken.
+
+Structured results are serialized to JSON by default. Pass `output_to_text` to choose what the
+caller hears:
+
+```python
+class OrderReply(BaseModel):
+    spoken_answer: str
+    eta_days: int
+
+
+order_agent = PydanticAgent("anthropic:claude-sonnet-5-5", output_type=ToolOutput(OrderReply))
+
+llm = pydantic_ai.LLMAdapter(order_agent, output_to_text=lambda reply: reply.spoken_answer)
+```
+
+### Errors
+
+Errors from the Pydantic AI run are raised as LiveKit errors (`APIStatusError` for provider HTTP
+errors, `APIConnectionError` for other provider failures, `APIError` otherwise). They name the
+error type, status and retry counts only: messages, bodies and chained exceptions are dropped,
+because Pydantic AI validation errors can contain the model's rejected tool arguments, and
+LiveKit logs the traceback. A failed run is only retried by LiveKit while none of the agent's
+tools has run yet, since a retry runs the whole agent again.
+
+### Preemptive generation and tools with side effects
+
+LiveKit can start generating a reply before the user's turn is confirmed (preemptive
+generation, on by default) and discard it if the user keeps talking. LiveKit's own tools only
+run once the reply is confirmed, but Pydantic AI runs the agent's tools while it generates the
+reply, so a tool can run for a reply that is later discarded. If the Pydantic AI agent has tools
+with side effects (placing orders, sending messages), disable preemptive generation:
+
+```python
+from livekit.agents import AgentSession, TurnHandlingOptions
+
+session = AgentSession(
+    turn_handling=TurnHandlingOptions(preemptive_generation={"enabled": False}),
+    ...
+)
+```
+
+or keep those tools idempotent. Read-only tools are not affected.
 
 ### Dependencies and model settings
 

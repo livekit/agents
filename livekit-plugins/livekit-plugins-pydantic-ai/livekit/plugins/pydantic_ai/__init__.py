@@ -14,10 +14,23 @@
 
 """Pydantic AI plugin for LiveKit Agents."""
 
-from .llm import LLMAdapter, PydanticAIStream, chat_ctx_to_messages
+from .llm import (
+    TOOL_HISTORY_KEY,
+    LLMAdapter,
+    PydanticAIStream,
+    chat_ctx_to_messages,
+    default_output_to_text,
+)
 from .version import __version__
 
-__all__ = ["__version__", "LLMAdapter", "PydanticAIStream", "chat_ctx_to_messages"]
+__all__ = [
+    "__version__",
+    "LLMAdapter",
+    "PydanticAIStream",
+    "TOOL_HISTORY_KEY",
+    "chat_ctx_to_messages",
+    "default_output_to_text",
+]
 
 from livekit.agents import Plugin
 

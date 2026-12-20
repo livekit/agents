@@ -32,6 +32,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import mimetypes
 import os
 import time
 from dataclasses import dataclass, field, replace
@@ -214,7 +215,7 @@ class _Qwen3Backend:
             extra_config=dict(extra_config or {}),
         )
 
-        self._ref_audio_b64: str | None = None
+        self._ref_audio_data_url: str | None = None
         self._warm: _WarmSocket | None = None
         self._warm_lock = asyncio.Lock()
         self._keepalive_task: asyncio.Task[None] | None = None
@@ -253,14 +254,16 @@ class _Qwen3Backend:
         ref = self._opts.ref_audio
         if not ref or ref.startswith(("http://", "https://")):
             return ref
-        if self._ref_audio_b64 is None:
+        if self._ref_audio_data_url is None:
             if not os.path.isfile(ref):
                 logger.error("reference audio is neither a supported URL nor a file")
                 self._opts.ref_audio = None
                 return None
+            media_type = mimetypes.guess_type(ref)[0] or "application/octet-stream"
             with open(ref, "rb") as f:
-                self._ref_audio_b64 = base64.b64encode(f.read()).decode()
-        return self._ref_audio_b64
+                encoded_audio = base64.b64encode(f.read()).decode("ascii")
+            self._ref_audio_data_url = f"data:{media_type};base64,{encoded_audio}"
+        return self._ref_audio_data_url
 
     def _build_session_config(self) -> dict[str, Any]:
         """Doubles as the identity of the config applied to a parked socket.
@@ -318,7 +321,7 @@ class _Qwen3Backend:
 
         ws = await self._ensure_session().ws_connect(
             self._model_endpoint,
-            headers={"Authorization": f"Api-Key {self._api_key}"},
+            headers={"Authorization": f"Bearer {self._api_key}"},
             max_msg_size=_WS_MAX_MSG_SIZE,
             compress=0,
         )
@@ -667,7 +670,7 @@ async def _control(model_endpoint: str, api_key: str | None, message: dict) -> d
     async with aiohttp.ClientSession() as session:
         async with session.ws_connect(
             model_endpoint,
-            headers={"Authorization": f"Api-Key {api_key}"},
+            headers={"Authorization": f"Bearer {api_key}"},
             max_msg_size=_WS_MAX_MSG_SIZE,
         ) as ws:
             await ws.send_str(json.dumps(message))
