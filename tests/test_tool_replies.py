@@ -800,6 +800,51 @@ async def test_async_tool_handoff_skipped_after_agent_changed(
         await sess.aclose()
 
 
+@function_tool
+async def transfer_with_message(ctx: RunContext) -> tuple[Agent, str]:
+    """Transfer to the second agent with a message."""
+    await ctx.update("please hold on")
+    await asyncio.sleep(TOOL_WORK)
+    return _Second(), "I found your account"
+
+
+async def test_handoff_waits_for_the_tool_reply(caplog: pytest.LogCaptureFixture) -> None:
+    """A message returned with the agent is saved and spoken before the switch."""
+    calls = [
+        FunctionToolCall(
+            name="transfer_with_message", arguments="{}", call_id="call_transfer_with_message"
+        )
+    ]
+    fake_llm = FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(
+                input="go", content="one moment", ttft=0.1, duration=0.1, tool_calls=calls
+            ),
+            FakeLLMResponse(input="", content="found it", ttft=0.1, duration=0.2),
+        ]
+    )
+    first = Agent(instructions="first agent", tools=[transfer_with_message])
+    async with AgentSession(llm=fake_llm) as sess:
+        speakers = _track_speakers(sess)
+        await sess.start(first)
+        with caplog.at_level(logging.DEBUG, logger="livekit.agents"):
+            await asyncio.wait_for(sess.run(user_input="go"), timeout=5.0)
+            await asyncio.sleep(TOOL_WORK * 4)
+
+        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+        assert not errors, errors
+        assert isinstance(sess.current_agent, _Second)
+        # the user turn, then the reply to the message, both by the first agent
+        assert speakers == ["Agent", "Agent"]
+        assert not any("owning activity closed" in r.getMessage() for r in caplog.records)
+        [final] = _outputs(first.chat_ctx, "call_transfer_with_message_final")
+        assert "I found your account" in final.output
+        assert any(
+            i.type == "function_call_output" and "I found your account" in i.output
+            for i in sess.history.items
+        )
+
+
 async def test_handoff_skipped_when_interrupt_released_the_tool() -> None:
     """A transfer the user interrupted shouldn't happen just because the tool finished later."""
     tool_started = asyncio.Event()
