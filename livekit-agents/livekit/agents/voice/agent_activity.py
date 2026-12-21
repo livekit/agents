@@ -3411,10 +3411,12 @@ class AgentActivity(RecognitionHooks):
                 eager.task.cancel()
             _end_user_turn_span(info)
 
-    def _say_guardrail_replacement(self, text: str) -> SpeechHandle | None:
+    def _say_guardrail_replacement(
+        self, text: str, *, allow_interruptions: NotGivenOr[bool] = NOT_GIVEN
+    ) -> SpeechHandle | None:
         """Say a guardrail's replacement for a blocked reply, if the session can speak it."""
         try:
-            return self._session.say(text)
+            return self._session.say(text, allow_interruptions=allow_interruptions)
         except RuntimeError:
             # e.g. a realtime model without a TTS or a native say(): the block still holds
             logger.warning(
@@ -4900,7 +4902,14 @@ class AgentActivity(RecognitionHooks):
         ):
             # before the handle is done, so a session.run() still waiting on it collects
             # the replacement. Skipped if the user cut in: the agent answers them instead
-            replacement = self._say_guardrail_replacement(sentence_block.say)
+            replacement = self._say_guardrail_replacement(
+                sentence_block.say,
+                allow_interruptions=(
+                    speech_handle.allow_interruptions
+                    if sentence_block.wait_for_playout
+                    else NOT_GIVEN
+                ),
+            )
 
         if not speech_handle.interrupted and len(tool_output.output) > 0:
             self._session._update_agent_state("thinking")
@@ -4930,6 +4939,16 @@ class AgentActivity(RecognitionHooks):
             and sentence_block.wait_for_playout
         ):
             await speech_handle.wait_if_not_interrupted([replacement._done_fut])
+            # The scheduler sees only the replacement. Keep interruption of either
+            # handle from leaving audio or a tool follow-up running on the other.
+            if speech_handle.interrupted:
+                await replacement.interrupt(
+                    force=True, source=speech_handle._interrupt_source or "programmatic"
+                )
+            elif replacement.interrupted:
+                speech_handle.interrupt(
+                    force=True, source=replacement._interrupt_source or "programmatic"
+                )
 
         if speech_handle.interrupted:
             timeout_cancel: asyncio.CancelledError | None = None

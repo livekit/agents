@@ -289,7 +289,19 @@ async def test_agent_turn_sees_each_reply() -> None:
     assert seen == ["Sorry for the wait, how can I help?"]
 
 
-@pytest.mark.parametrize("case", ["allowed", "default", "wait", "interrupt", "cancel_waiter"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "allowed",
+        "default",
+        "wait",
+        "interrupt",
+        "interrupt_tool",
+        "interrupt_reply",
+        "protected",
+        "cancel_waiter",
+    ],
+)
 async def test_generate_reply_waits_for_sentence_replacement(case: str) -> None:
     from .fake_io import FakeAudioOutput
     from .fake_llm import FakeLLM, FakeLLMResponse
@@ -310,8 +322,17 @@ async def test_generate_reply_waits_for_sentence_replacement(case: str) -> None:
     audio = ManualOutput()
     allowed = "Thanks for asking about that order."
     content = allowed if case == "allowed" else allowed + " You will get a full refund today."
+    tool_calls = (
+        [FunctionToolCall(name="lookup_order", arguments="{}", call_id="call_1")]
+        if case == "interrupt_tool"
+        else []
+    )
     model = FakeLLM(
-        fake_responses=[FakeLLMResponse(input="help", content=content, ttft=0, duration=0)]
+        fake_responses=[
+            FakeLLMResponse(
+                input="help", content=content, ttft=0, duration=0, tool_calls=tool_calls
+            )
+        ]
     )
     tts = FakeTTS(fake_audio_duration=0.2)
     async with AgentSession(llm=model, tts=tts) as session:
@@ -326,8 +347,9 @@ async def test_generate_reply_waits_for_sentence_replacement(case: str) -> None:
                 return BlockResponse(say="Let me check.", wait_for_playout=True)
             return BlockResponse(say="Let me check.")
 
-        await session.start(Agent(instructions="Help with orders."))
-        reply = session.generate_reply(user_input="help")
+        agent = OrderAgent()
+        await session.start(agent)
+        reply = session.generate_reply(user_input="help", allow_interruptions=case != "protected")
         waiter = asyncio.ensure_future(reply)
         await asyncio.wait_for(playing.wait(), timeout=5)
         assert session.current_speech is reply
@@ -351,16 +373,30 @@ async def test_generate_reply_waits_for_sentence_replacement(case: str) -> None:
             assert not reply.done() and not replacement.done()
             waiter = asyncio.ensure_future(reply)
 
-        if case == "interrupt":
-            await session.interrupt()
+        if case in ("interrupt", "interrupt_tool"):
+            if case == "interrupt_tool":
+                assert agent.tool_runs == [("lookup_order", 0)]
+            await asyncio.wait_for(session.interrupt(), timeout=5)
             assert replacement.interrupted
+        elif case in ("interrupt_reply", "protected"):
+            if case == "protected":
+                assert not replacement.allow_interruptions
+                with pytest.raises(RuntimeError):
+                    reply.interrupt()
+            await asyncio.wait_for(reply.interrupt(force=case == "protected"), timeout=5)
+            assert replacement.interrupted and replacement.done()
         else:
             audio.finish()
         assert await asyncio.wait_for(waiter, timeout=5) is reply
         if case == "default":
             await asyncio.wait_for(replacement, timeout=5)
         assert replacement.done()
-        if case != "interrupt":
+        if case == "interrupt_tool":
+            assert len(agent.llm_steps) == 1
+            assert ("output", "shipped") in _history(session)
+        if case in ("interrupt", "interrupt_tool", "interrupt_reply", "protected"):
+            assert reply.interrupted
+        else:
             assert _history(session)[-1][1].strip() == "Let me check."
 
 
