@@ -24,7 +24,11 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
+from urllib.request import (  # type: ignore[attr-defined]
+    getproxies_environment,
+    proxy_bypass_environment,
+)
 
 import aiohttp
 import httpx
@@ -38,6 +42,7 @@ from livekit.agents import (
     APIError,
     APIStatusError,
     APITimeoutError,
+    job,
     stt as lk_stt,
     utils,
 )
@@ -54,6 +59,19 @@ MULTISPEAKER_STREAMING_MODELS = frozenset(
     }
 )
 _NON_RETRYABLE_CLOSE_CODES = frozenset({1002, 1003, 1007, 1008, 1009, 1010, 4002})
+
+
+def _websocket_proxy(url: str) -> str | None:
+    # The shared session already applies the worker's proxy, including explicit opt-out.
+    ctx = job.get_job_context(required=False)
+    if ctx is not None and not ctx.proc.http_proxy_from_env:
+        return None
+    target = urlsplit(url)
+    proxies = getproxies_environment()
+    proxy = proxies.get(target.scheme)
+    if not proxy or proxy_bypass_environment(target.netloc, proxies):
+        return None
+    return proxy
 
 
 class SpeechEventType(str, Enum):
@@ -432,7 +450,9 @@ class RecognizeStream(lk_stt.RecognizeStream):
         headers = {"Authorization": f"Bearer {self._trelis_stt.api_key}"}
         try:
             ws = await asyncio.wait_for(
-                session.ws_connect(url, headers=headers, autoping=False),
+                session.ws_connect(
+                    url, headers=headers, autoping=False, proxy=_websocket_proxy(url)
+                ),
                 timeout=self._conn_options.timeout,
             )
         except aiohttp.WSServerHandshakeError as exc:
