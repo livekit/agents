@@ -1,0 +1,21 @@
+rust/crates/lk-agents-net/src/task.rs
+  s_ddb6310d5963d0::t_8b3e8e4b34beaa 681-684
+rust/crates/lk-agents-net/src/export/otlp/otlp_tests.rs
+  s_ddb6310d5963d0::t_8b3e8e4b34beaa 537-557
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "21e086b40504f9d6a7dc6d490c57a3af9d47374d",
+  "prompts": {},
+  "sessions": {
+    "s_ddb6310d5963d0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ac5d400d-496d-41db-91dc-bf5abf37f2f1",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
