@@ -156,6 +156,12 @@ struct Selection {
 }
 
 impl Inner {
+    /// The thread the session's storage resolved, over the one a caller runs in.
+    fn log_scope(&self) -> crate::net::task::LogScope {
+        let thread = self.startup.get().and_then(|startup| startup.storage.resolved_thread());
+        crate::net::task::LogScope::new(thread, None)
+    }
+
     /// Reports and avatar item events share the running session's recording timeline.
     fn wall(&self) -> std::time::SystemTime {
         self.session.get().map_or_else(|| self.env.clock.wall(), |session| session.time.wall())
@@ -240,10 +246,12 @@ impl Inner {
         if let CloseOwner::Close { wait_start } = action {
             let inner = self.clone();
             let closed = self.close_tx.lock().take();
+            // A caller in another thread closes the session: its cleanup logs in its own.
+            let scope = self.log_scope();
             self.tasks.spawn(
                 spawner.as_ref(),
                 "session cleanup",
-                Box::pin(async move {
+                crate::net::task::in_log_scope(scope, async move {
                     if wait_start && opened(&inner.opened).await.is_err() {
                         return; // Failed startup already performed cleanup.
                     }
@@ -684,13 +692,15 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
         let installed = session.update_agent(frame)?;
         let id = self.0.select(Some(agent));
         let inner = self.0.clone();
-        self.0.tasks.spawn(spawner.as_ref(), "agent selection", async move {
+        let selection = async move {
             match installed.await {
                 // Either answer leaves the session's own agent current: the new one, or the one
                 // a refused handoff kept.
                 true | false => inner.selected(id),
             }
-        });
+        };
+        let selection = crate::net::task::in_log_scope(self.0.log_scope(), selection);
+        self.0.tasks.spawn(spawner.as_ref(), "agent selection", selection);
         Ok(())
     }
 
