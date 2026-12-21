@@ -9,7 +9,9 @@ import json
 import time
 from collections.abc import AsyncIterator, Callable
 from typing import Any
+from unittest.mock import AsyncMock
 
+import aiohttp
 import httpx
 import pytest
 from websockets.asyncio.server import ServerConnection, serve
@@ -62,6 +64,11 @@ class _FakeWebSocket:
             for item in self._script:
                 await self._incoming.put(json.dumps(item))
             await self._incoming.put(None)
+
+    send_bytes = send_str = send
+
+    async def receive(self) -> aiohttp.WSMessage:
+        return aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, await anext(self), "")
 
     async def close(self) -> None:
         self.closed = True
@@ -136,7 +143,7 @@ def test_stt_inheritance_url_and_event_mapping() -> None:
     assert ev_final.text == "Check my balance."
 
 
-async def test_stt_recognize_stream_lifecycle() -> None:
+async def test_stt_recognize_stream_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_ws = _FakeWebSocket(
         [
             {"type": "connected", "request_id": "req_stream_1"},
@@ -147,22 +154,9 @@ async def test_stt_recognize_stream_lifecycle() -> None:
             {"type": "done", "audio_s": 0.2},
         ]
     )
-    connect_calls: list[tuple[str, dict[str, str]]] = []
-
     stt = STT(api_key="tk_live_test", language="en", turn_detection="manual")
-
-    async def fake_connect(
-        url: str,
-        headers: dict[str, str],
-        *,
-        timeout: float,
-        liveness_timeout: float | None = None,
-    ) -> _FakeWebSocket:
-        del timeout, liveness_timeout
-        connect_calls.append((url, headers))
-        return fake_ws
-
-    stt._connect_ws = fake_connect  # type: ignore[method-assign]
+    connect = AsyncMock(return_value=fake_ws)
+    monkeypatch.setattr(aiohttp.ClientSession, "ws_connect", connect)
 
     stream = stt.stream(conn_options=APIConnectOptions(max_retry=0))
     assert isinstance(stream, RecognizeStream)
@@ -175,8 +169,9 @@ async def test_stt_recognize_stream_lifecycle() -> None:
     events = [ev async for ev in stream]
     await stream.aclose()
 
-    assert len(connect_calls) == 1
-    assert connect_calls[0][1]["Authorization"] == "Bearer tk_live_test"
+    connect.assert_awaited_once()
+    assert connect.await_args.kwargs["headers"]["Authorization"] == "Bearer tk_live_test"
+    assert connect.await_args.kwargs["autoping"] is False
     assert "finalize" in fake_ws.sent
     assert "done" in fake_ws.sent
     assert fake_ws.closed is True
@@ -199,7 +194,7 @@ async def test_stt_recognize_stream_lifecycle() -> None:
     assert events[5].recognition_usage.audio_duration == pytest.approx(0.2)
 
 
-async def test_stt_sync_recognize_and_legacy_stream_pcm16() -> None:
+async def test_stt_sync_recognize_and_legacy_stream_pcm16(monkeypatch: pytest.MonkeyPatch) -> None:
     captured_path: list[str] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -237,17 +232,7 @@ async def test_stt_sync_recognize_and_legacy_stream_pcm16() -> None:
         ]
     )
 
-    async def fake_connect(
-        url: str,
-        headers: dict[str, str],
-        *,
-        timeout: float,
-        liveness_timeout: float | None = None,
-    ) -> _FakeWebSocket:
-        del url, headers, timeout, liveness_timeout
-        return fake_ws
-
-    stt._connect_ws = fake_connect  # type: ignore[method-assign]
+    monkeypatch.setattr("livekit.plugins.trelis.stt.ws_connect", AsyncMock(return_value=fake_ws))
 
     async def _frames() -> AsyncIterator[bytes]:
         yield b"\x00\x01" * 160
@@ -261,7 +246,9 @@ async def test_stt_sync_recognize_and_legacy_stream_pcm16() -> None:
     await http.aclose()
 
 
-async def test_stt_stream_pcm16_emits_before_input_ends_and_supports_base_url_free_http() -> None:
+async def test_stt_stream_pcm16_emits_before_input_ends_and_supports_base_url_free_http(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     seen_urls: list[str] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -300,17 +287,9 @@ async def test_stt_stream_pcm16_emits_before_input_ends_and_supports_base_url_fr
                 raise StopAsyncIteration
             return item
 
-    async def fake_connect(
-        url: str,
-        headers: dict[str, str],
-        *,
-        timeout: float,
-        liveness_timeout: float | None = None,
-    ) -> _LiveFakeWS:
-        del url, headers, timeout, liveness_timeout
-        return _LiveFakeWS()
-
-    stt._connect_ws = fake_connect  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        "livekit.plugins.trelis.stt.ws_connect", AsyncMock(return_value=_LiveFakeWS())
+    )
 
     async def _live_frames() -> AsyncIterator[bytes]:
         yield b"\x00\x01" * 160
@@ -323,6 +302,57 @@ async def test_stt_stream_pcm16_emits_before_input_ends_and_supports_base_url_fr
             assert item.text == "live partial"
             release_input.set()
     assert got == [SpeechEventType.INTERIM_TRANSCRIPT, SpeechEventType.END_OF_SPEECH]
+
+
+@pytest.mark.virtual_time
+async def test_stt_pcm_input_failure_between_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    stt = STT(api_key="test-key")
+    ws = _FakeWebSocket([])
+    monkeypatch.setattr("livekit.plugins.trelis.stt.ws_connect", AsyncMock(return_value=ws))
+    release = asyncio.Event()
+    failed = asyncio.Event()
+
+    async def frames() -> AsyncIterator[bytes]:
+        yield b"\x00\x01"
+        ws._incoming.put_nowait(json.dumps({"type": "turn.update", "text": "hello"}))
+        await release.wait()
+        failed.set()
+        raise OSError("microphone disconnected")
+
+    events = stt.stream_pcm16(frames())
+    assert (await anext(events)).text == "hello"
+    release.set()
+    await failed.wait()
+    with pytest.raises(OSError, match="microphone disconnected"):
+        await asyncio.wait_for(anext(events), 1)
+    assert ws.closed
+
+
+@pytest.mark.virtual_time
+async def test_stt_transcripts_keep_connection_alive_without_pongs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = _FakeWebSocket([{"type": "done"}])
+    ping = AsyncMock()
+    monkeypatch.setattr(ws, "ping", ping, raising=False)
+    monkeypatch.setattr(aiohttp.ClientSession, "ws_connect", AsyncMock(return_value=ws))
+    stt = STT(api_key="test-key")
+    options = APIConnectOptions(max_retry=0, liveness_timeout=6)
+    async with stt.stream(conn_options=options) as stream:
+        stream.push_frame(_pcm_frame())
+        # No pong arrives. Each transcript comes after the idle probe but before
+        # six seconds of silence, including one beyond the original deadline.
+        for text in ("one", "two", "three"):
+            await asyncio.sleep(3)
+            ws._incoming.put_nowait(json.dumps({"type": "turn.update", "text": text}))
+        stream.end_input()
+        events = [event async for event in stream]
+    assert ping.await_count == 3
+    assert [event.alternatives[0].text for event in events if event.alternatives] == [
+        "one",
+        "two",
+        "three",
+    ]
 
 
 def test_tts_model_aware_sample_rates_and_request_body() -> None:
