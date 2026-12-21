@@ -2131,6 +2131,15 @@ class AgentActivity(RecognitionHooks):
     ) -> list[SpeechHandle]:
         interrupted_speeches: list[SpeechHandle] = []
         for speech in self._background_speeches:
+            # A queued replacement may be behind protected speech. Let the queue
+            # determine whether it can be interrupted.
+            replacement = speech._playout_replacement
+            if (
+                replacement is not None
+                and replacement is not self._current_speech
+                and not replacement.done()
+            ):
+                continue
             if force or speech.allow_interruptions:
                 interrupted_speeches.append(speech.interrupt(force=force, source=source))
 
@@ -2182,6 +2191,15 @@ class AgentActivity(RecognitionHooks):
 
             interrupted_speeches.append(speech)
 
+        # Wait for the original reply to commit tool results even if its replacement
+        # was interrupted before it reached the front of the queue.
+        interrupted_speeches.extend(
+            reply
+            for reply in self._background_speeches
+            if reply._playout_replacement is not None
+            and reply._playout_replacement in interrupted_speeches
+            and reply not in interrupted_speeches
+        )
         if not interrupted_speeches:
             future.set_result(None)
         else:
@@ -3424,6 +3442,30 @@ class AgentActivity(RecognitionHooks):
                 exc_info=True,
             )
             return None
+
+    async def _wait_for_replacement(self, reply: SpeechHandle, replacement: SpeechHandle) -> None:
+        """Keep the reply interruptible while the scheduler plays its replacement.
+
+        On interruption, let the caller commit tool results before joining audio cleanup.
+        """
+        reply._playout_replacement = replacement
+        self._background_speeches.add(reply)
+        try:
+            await asyncio.wait(
+                [
+                    replacement._done_fut,
+                    replacement._interrupt_fut,
+                    reply._interrupt_fut,
+                ],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if reply.interrupted:
+                replacement.interrupt(force=True, source=reply._interrupt_source or "programmatic")
+            elif replacement.interrupted:
+                reply.interrupt(force=True, source=replacement._interrupt_source or "programmatic")
+        finally:
+            self._background_speeches.discard(reply)
+            reply._playout_replacement = None
 
     async def _user_turn_completed_impl(
         self,
@@ -4902,14 +4944,12 @@ class AgentActivity(RecognitionHooks):
         ):
             # before the handle is done, so a session.run() still waiting on it collects
             # the replacement. Skipped if the user cut in: the agent answers them instead
-            replacement = self._say_guardrail_replacement(
-                sentence_block.say,
-                allow_interruptions=(
-                    speech_handle.allow_interruptions
-                    if sentence_block.wait_for_playout
-                    else NOT_GIVEN
-                ),
-            )
+            if sentence_block.wait_for_playout:
+                replacement = self._say_guardrail_replacement(
+                    sentence_block.say, allow_interruptions=speech_handle.allow_interruptions
+                )
+            else:
+                self._say_guardrail_replacement(sentence_block.say)
 
         if not speech_handle.interrupted and len(tool_output.output) > 0:
             self._session._update_agent_state("thinking")
@@ -4932,23 +4972,9 @@ class AgentActivity(RecognitionHooks):
 
         speech_handle._mark_generation_done()  # mark the playout done before waiting for the tool execution  # noqa: E501
 
-        # Release the scheduler above so the replacement can start before we wait for it.
-        if (
-            replacement is not None
-            and sentence_block is not None
-            and sentence_block.wait_for_playout
-        ):
-            await speech_handle.wait_if_not_interrupted([replacement._done_fut])
-            # The scheduler sees only the replacement. Keep interruption of either
-            # handle from leaving audio or a tool follow-up running on the other.
-            if speech_handle.interrupted:
-                await replacement.interrupt(
-                    force=True, source=speech_handle._interrupt_source or "programmatic"
-                )
-            elif replacement.interrupted:
-                speech_handle.interrupt(
-                    force=True, source=replacement._interrupt_source or "programmatic"
-                )
+        if replacement is not None:
+            # The scheduler must be free to play the replacement before we wait for it.
+            await self._wait_for_replacement(speech_handle, replacement)
 
         if speech_handle.interrupted:
             timeout_cancel: asyncio.CancelledError | None = None
@@ -4981,6 +5007,9 @@ class AgentActivity(RecognitionHooks):
                 self._session._tool_items_added(interrupted_tool_messages)
             if timeout_cancel is not None:
                 raise timeout_cancel
+            # Commit completed tools before waiting for a slow audio sink to acknowledge stop.
+            if replacement is not None:
+                await replacement
             return
 
         # wait for the tool execution to complete
@@ -6167,6 +6196,7 @@ class AgentActivity(RecognitionHooks):
 
     def _disallow_interruptions(self, speech_handle: SpeechHandle) -> None:
         speech_handle.allow_interruptions = False
+        speech_handle = speech_handle._playout_replacement or speech_handle
         paused_speech = self._paused_speech
         if paused_speech is None or paused_speech.handle is not speech_handle:
             return
