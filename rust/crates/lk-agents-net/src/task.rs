@@ -120,11 +120,46 @@ pub fn in_host_context<F: Future + Send + 'static>(
     Box::pin(HOST_CONTEXT.scope(context, fut))
 }
 
-/// `fut` in the current task's host context, for a task spawned with it.
-pub fn inherit<F: Future + Send + 'static>(fut: F) -> BoxFuture<'static, F::Output> {
-    match host_context() {
-        Some(context) => in_host_context(context, fut),
+tokio::task_local! {
+    /// The conversation thread of the operation this task runs, or descends from: `lk.thread_id`
+    /// on its log lines, which carry no `telemetry::Cx`.
+    static LOG_THREAD: Arc<str>;
+}
+
+/// The conversation thread of the operation driving this task, if an entry set one.
+pub fn log_thread() -> Option<Arc<str>> {
+    LOG_THREAD.try_with(Clone::clone).ok()
+}
+
+/// `fut` with its log lines, and those of every task it spawns on a [`TokioSpawner`], in
+/// `thread`; `None` keeps the thread of the task that polls it.
+pub fn in_log_thread<F: Future + Send + 'static>(
+    thread: Option<&str>,
+    fut: F,
+) -> BoxFuture<'static, F::Output> {
+    match thread {
+        Some(thread) => Box::pin(LOG_THREAD.scope(Arc::from(thread), fut)),
         None => Box::pin(fut),
+    }
+}
+
+/// `start`, a synchronous call, with the tasks it spawns on a [`TokioSpawner`] in `thread`.
+pub fn starting_in_log_thread<T>(thread: Option<&str>, start: impl FnOnce() -> T) -> T {
+    match thread {
+        Some(thread) => LOG_THREAD.sync_scope(Arc::from(thread), start),
+        None => start(),
+    }
+}
+
+/// `fut` in the current task's host context and log thread, for a task spawned with them.
+pub fn inherit<F: Future + Send + 'static>(fut: F) -> BoxFuture<'static, F::Output> {
+    match (host_context(), log_thread()) {
+        (Some(context), Some(thread)) => {
+            Box::pin(HOST_CONTEXT.scope(context, LOG_THREAD.scope(thread, fut)))
+        }
+        (Some(context), None) => in_host_context(context, fut),
+        (None, Some(thread)) => Box::pin(LOG_THREAD.scope(thread, fut)),
+        (None, None) => Box::pin(fut),
     }
 }
 
@@ -581,6 +616,28 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::oneshot;
+
+    // Catches: a spawned task losing its operation's log thread, or keeping it past its scope.
+    #[tokio::test]
+    async fn a_spawned_task_inherits_the_log_thread_of_the_task_or_call_that_spawned_it() {
+        let spawner = TokioSpawner::current();
+        let spawned = |spawner: TokioSpawner| async move {
+            spawner
+                .spawn(async {
+                    tokio::task::yield_now().await;
+                    log_thread()
+                })
+                .await
+                .unwrap()
+        };
+        let from_task = in_log_thread(Some("AT_task"), spawned(spawner.clone())).await;
+        assert_eq!(from_task.as_deref(), Some("AT_task"));
+        let from_call =
+            starting_in_log_thread(Some("AT_call"), || spawner.spawn(async { log_thread() }));
+        assert_eq!(from_call.await.unwrap().as_deref(), Some("AT_call"));
+        assert_eq!(spawned(spawner).await, None);
+        assert_eq!(log_thread(), None);
+    }
 
     #[tokio::test]
     async fn closing_task_admission_refuses_future_work_and_settles_admitted_work() {

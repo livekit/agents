@@ -82,13 +82,15 @@ pub trait HostEntry: Send + Sync + 'static {
     type Value: Send + 'static;
     type Error: Send + 'static;
 
-    /// Runs `call` in a copy of `context` with `span` as its current span: resolves to its value,
-    /// or to what the awaitable it returned resolved to. Dropping the future cancels the host
-    /// side, which still settles.
+    /// Runs `call` in a copy of `context` with `span` as its current span and `thread` as its
+    /// conversation thread (`None` keeps the context's own): resolves to its value, or to what
+    /// the awaitable it returned resolved to. Dropping the future cancels the host side, which
+    /// still settles.
     fn enter(
         &self,
         context: &HostRef,
         span: Option<SpanContext>,
+        thread: Option<&str>,
         call: Self::Call,
     ) -> BoxFuture<'static, Result<Self::Value, Self::Error>>;
 
@@ -97,6 +99,7 @@ pub trait HostEntry: Send + Sync + 'static {
         &self,
         context: &HostRef,
         span: Option<SpanContext>,
+        thread: Option<&str>,
         call: Self::Call,
         cancel: Arc<dyn Cancellation>,
     ) -> BoxFuture<'static, Result<Self::Value, Self::Error>>;
