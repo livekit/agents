@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Humanlike Avatars</title>
+<style>
+  :root { color-scheme:light dark; --ink:#101828; --muted:#526178; --paper:#fff; --edge:#dae2ef; --blue:#2458dc; --soft:#f4f7fc }
+  * { box-sizing:border-box }
+  body { margin:0; color:var(--ink); background:var(--soft); font:15px/1.45 system-ui,sans-serif }
+  main { max-width:956px; width:100%; margin:auto; padding:24px }
+  header { display:flex; gap:9px; align-items:center; font-size:21px; letter-spacing:-.7px; margin-bottom:18px }
+  header svg { width:32px; height:32px }
+  .embed body { background:transparent }
+  .embed main { padding:0 }
+  .embed header { display:none }
+  section { display:grid; grid-template-columns:1.04fr 1fr; overflow:hidden; background:var(--paper); border:1px solid var(--edge); border-radius:18px }
+  button { font:inherit; border:0; background:none; padding:0; color:inherit; cursor:pointer }
+  button:focus-visible, #stage:focus-visible { outline:3px solid #6ba5ff; outline-offset:3px }
+  button:hover { filter:brightness(1.13) }
+  #stage { position:relative; isolation:isolate; display:grid; place-items:center; min-height:400px; overflow:hidden; background:radial-gradient(ellipse at 50% 34%,#294579 0%,#12264e 38%,#080f20 79%); color:white; user-select:none; -webkit-user-select:none }
+  #stage:focus-visible { outline-offset:-4px }
+  #stage[data-mode="model"] { cursor:grab; touch-action:none }
+  #stage[data-mode="model"]:active { cursor:grabbing }
+  #stage[data-mode="video"] { background:#080e1b }
+  #screen, #screen>* { width:100%; height:100%; position:absolute; inset:0; border:0 }
+  #screen { z-index:-1 }
+  #screen iframe { pointer-events:none; color-scheme:normal; height:129%; top:-4% }
+  #stage[data-mode="loading"] iframe { opacity:0 }
+  #stage[data-mode="loading"] img { opacity:.64 }
+  #screen video { object-fit:contain; background:#080e1b }
+  #screen img { object-fit:cover; background:#101015; pointer-events:none }
+  #status { position:absolute; top:14px; left:14px; padding:5px 10px; background:#03081299; border:1px solid #ffffff24; border-radius:99px; font-size:12px; font-weight:550; font-variant-numeric:tabular-nums }
+  #close { position:absolute; top:12px; right:12px; border-radius:50%; font-size:21px; width:34px; height:34px; background:#03081299; border:1px solid #ffffff24 }
+  #motion { align-items:center; display:flex; justify-content:space-between; gap:12px; position:absolute; left:0; right:0; bottom:0; padding:42px 18px 16px; background:linear-gradient(transparent,#070f22e8); font-size:13px }
+  #motion button, #load { display:flex; gap:7px; align-items:center; border-radius:99px; background:#142442cf; padding:8px 13px; font-weight:550; border:1px solid #ffffff38 }
+  #load { position:absolute; bottom:24px; padding:11px 20px; backdrop-filter:blur(16px); background:#102550df; box-shadow:0 6px 26px #0003 }
+  #load svg, #motion svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round }
+  #motion input { accent-color:#fff; width:42%; min-width:50px; margin:0; cursor:ew-resize }
+  #motion span { white-space:nowrap; min-width:34px; font-variant-numeric:tabular-nums }
+  [hidden] { display:none!important }
+  aside { min-width:0; padding:22px; display:flex; flex-direction:column; gap:14px }
+  .row { display:flex; justify-content:space-between; align-items:center; gap:8px }
+  h2 { font-size:22px; line-height:1.25; letter-spacing:-.6px; margin:0 }
+  #kind { font-size:12px; color:var(--muted); font-weight:550 }
+  #portraits { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px }
+  #portraits button { font-size:13px; font-weight:520; color:var(--muted) }
+  #portraits img { width:100%; aspect-ratio:1.15; display:block; object-fit:cover; object-position:50% 42%; border-radius:9px; margin-bottom:7px; background:#101015 }
+  #portraits button[aria-pressed=true] img { outline:2px solid var(--blue); outline-offset:2px }
+  #portraits button[aria-pressed=true] { color:var(--blue) }
+  #places { display:grid; gap:9px; border-top:1px solid var(--edge); padding-top:14px }
+  #places > strong { font-size:13px; font-weight:600 }
+  #rooms { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px }
+  #rooms button { font-size:12px; font-weight:550; color:var(--muted) }
+  #rooms span { display:block; border-radius:8px; aspect-ratio:1.85; background:var(--photo) center / cover; margin-bottom:6px; box-shadow:inset 0 0 0 1px #0001 }
+  #rooms button[aria-pressed=true] { color:var(--blue) }
+  #rooms button[aria-pressed=true] span { outline:2px solid currentColor; outline-offset:2px }
+  #stage::before { content:""; position:absolute; inset:-4%; z-index:-2; background:var(--photo) var(--offset,50%) center/cover no-repeat; filter:blur(5px) brightness(var(--light,.90)) saturate(var(--color,.85)) }
+  #stage::after { content:""; position:absolute; inset:0; z-index:-2; background:radial-gradient(ellipse at 50% 40%,transparent 35%,#040c203d 100%) }
+  #stage[data-mode="video"]::before, #stage[data-mode="video"]::after { display:none }
+  @media(min-width:671px) { #portraits img { max-height:106px } }
+  #portraits button {white-space:nowrap;letter-spacing:-.25px}
+  @media(max-width:390px){#portraits button[data-model]{font-size:10.5px}}
+  #description { color:var(--muted); font-size:14px; margin:0; min-height:2.65em }
+  #sample { margin-block:auto; display:grid; gap:10px }
+  code { font:12px/1.55 ui-monospace,Menlo,monospace; color:var(--ink); overflow-wrap:anywhere; white-space:pre-wrap; display:block; border-radius:9px; background:var(--soft); padding:12px }
+  #swap { background:#2559dc; color:white; border:0; width:100%; padding:11px 10px; font-size:14px; flex:none }
+  #actions { display:flex; gap:8px; align-items:stretch }
+  #actions button { flex:1; width:auto; font-size:14px; font-weight:550; border-radius:9px; padding:11px 6px }
+  #voice { background:#2559dc; color:white }
+  #voice:not([hidden]) + #swap { color:var(--ink); background:var(--soft); border:1px solid var(--edge) }
+  #direct { color:var(--blue); text-underline-offset:3px; font-weight:550; font-size:13px }
+  @media(prefers-color-scheme:dark) {
+    :root { --ink:#eef3ff; --muted:#a9b5ca; --paper:#101724; --edge:#303c50; --blue:#88b5ff; --soft:#070e1b }
+  }
+  @media(max-width:670px) {
+    section { grid-template-columns:1fr }
+    main { padding:12px }
+    #stage { min-height:0; height:clamp(235px,92vw,390px) }
+    aside { padding:17px; gap:13px }
+    #motion { gap:8px; padding-inline:12px }
+    #portraits { gap:9px }
+    #portraits button { font-size:12px }
+    h2 { font-size:20px }
+    #kind { font-size:11px }
+    #sample { gap:8px }
+  }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" fill="#2559dc" rx="8"/><g fill="#fff"><circle cx="12" cy="12" r="3.3"/><circle cx="21" cy="12" r="3.3"/><path d="M6 22a6 6 0 0 1 12 0v1H6zm13.8 1v-1a8 8 0 0 0-2-5.3A6 6 0 0 1 27 22v1z"/></g></svg>
+  <span><strong>Humanlike</strong> Avatars</span>
+</header>
+<section aria-label="Avatar examples">
+  <div id="stage" aria-label="Avatar preview">
+    <div id="screen"></div>
+    <div id="status" role="status" hidden></div>
+    <button id="close" aria-label="Close 3D view" title="Close 3D view" hidden>×</button>
+    <button id="load"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 7 9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10"/></svg><span>Rotate in 3D</span></button>
+    <div id="motion" hidden>
+      <span id="angle">0°</span>
+      <input type="range" min="-38" max="38" value="0" aria-label="Rotate the face horizontally">
+      <button id="reset"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3.3 10a9 9 0 1 1 1 7"/></svg>Reset</button>
+    </div>
+  </div>
+  <aside>
+    <div class="row"><h2 id="name">LOCO 1</h2><span id="kind">LiveKit</span></div>
+    <div id="portraits" role="group" aria-label="Choose a model"></div>
+    <div id="sample" aria-live="polite">
+      <p id="description"></p>
+      <code id="example"></code>
+      <div id="actions">
+        <button id="voice" hidden>Play voice</button>
+        <button id="swap">Watch video</button>
+      </div>
+      <a id="direct" target="_blank" rel="noopener noreferrer">Open video in a new tab ↗</a>
+    </div>
+    <div id="places">
+      <strong>Background</strong>
+      <div id="rooms" role="group" aria-label="Room background">
+        <button data-room="studio"><span></span>Studio</button>
+        <button data-room="garden"><span></span>Garden</button>
+        <button data-room="loft"><span></span>Loft</button>
+        <button data-room="blue"><span></span>Blue</button>
+      </div>
+    </div>
+  </aside>
+</section>
+</main>
+<!-- Shared 30 fps facial expressions for the recorded sample. Quantized unsigned bytes, gzip. -->
+<script type="application/json" id="expression-track">{"columns":["cheekPuff","cheekSquintLeft","cheekSquintRight","eyeBlinkLeft","eyeBlinkRight","eyeWideRight","jawOpen","mouthClose","mouthDimpleLeft","mouthDimpleRight","mouthFrownLeft","mouthFrownRight","mouthFunnel","mouthLeft","mouthLowerDownLeft","mouthLowerDownRight","mouthPressLeft","mouthPressRight","mouthPucker","mouthRight","mouthRollLower","mouthRollUpper","mouthShrugLower","mouthShrugUpper","mouthSmileLeft","mouthSmileRight","mouthStretchLeft","mouthStretchRight","mouthUpperUpLeft","mouthUpperUpRight","noseSneerLeft","noseSneerRight"],"fps":30,"frames":222,"weights":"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"}</script>
+<script>
+  if (self !== top) document.documentElement.classList.add('embed');
+  const $ = id => document.getElementById(id);
+  const base = 'https://media.humanlike.co/avatars/';
+  const videos = {
+    head: ['HEAD 1', 'Research preview', 'https://media.humanlike.co/founderlike/take-55.mp4?v=0525041d',
+      'FounderLike Take 55. This research demo is a recording. Live sessions are unavailable.',
+      'humanlike/head-1\n422 model_unavailable'],
+    homo: ['HOMO 1', 'Humanlike Rooms', null,
+      'A short recording of the AI avatar speaking. For a live Rooms session, provide a head-and-shoulders photo.',
+      '{"model": "humanlike/homo-1",\n "avatar": {"image_url": "https://humanlike.co/homo-1/andreas-input-still.jpg"}}']
+  };
+  const screenBox = $('screen'), stage = $('stage'), range = document.querySelector('input');
+  let key, clip, fallback, asset, yaw = 0, pitch = 0, drag, orbit, cancelWatchdog, audio;
+  const track = JSON.parse($('expression-track').textContent);
+  const packed = Uint8Array.from(atob(track.weights), c => c.charCodeAt(0));
+  let weights;
+  if ('DecompressionStream' in window) {
+    const stream = new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip'));
+    new Response(stream).arrayBuffer().then(bytes => {
+      weights = new Uint8Array(bytes);
+      if (stage.dataset.mode === 'model') $('voice').hidden = false;
+    }).catch(() => { /* The videos include the same voice sample. */ });
+  }
+
+  function expression() {
+    const values = {};
+    const t = audio && !audio.ended ? Math.min(track.frames - 1, audio.currentTime * track.fps) : 0;
+    const index = Math.floor(t), mix = t - index;
+    const stride = track.columns.length;
+    for (let j = 0; j < stride; ++j) {
+      const current = index * stride + j;
+      const next = Math.min(index + 1, track.frames - 1) * stride + j;
+      values[track.columns[j]] = weights && t ? (weights[current] * (1-mix) + weights[next] * mix) / 255 : 0;
+    }
+    return values;
+  }
+
+  function stopVoice() {
+    audio?.pause();
+    audio = null;
+    $('voice').textContent = 'Play voice';
+  }
+  $('voice').onclick = () => {
+    if (audio) return stopVoice();
+    const sample = audio = new Audio(clip);
+    $('voice').textContent = 'Stop voice';
+    sample.onended = () => { if (audio === sample) stopVoice(); };
+    const failed = () => {
+      if (audio !== sample) return;
+      if (sample.src !== fallback) {
+        sample.src = fallback;
+        sample.play().catch(failed);
+      } else {
+        stopVoice();
+        $('status').hidden = false;
+        $('status').textContent = 'Voice unavailable. Try the video.';
+      }
+    };
+    sample.play().catch(failed);
+  };
+  const files = self === top ? './' : './assets/';
+  const samples = {loco: 'loco-1-studio', head: 'head-1-take-55', homo: 'homo-1-portrait'};
+  const portrait = new Image();
+  portrait.src = files + samples.loco + '.gif';
+  const rooms = {
+    garden: ['room-garden.webp', '32%', '.92', '.89'],
+    loft: ['room-loft.webp', '33%', '.92', '.9'],
+    studio: ['room-studio.webp', '50%', '.81', '.63'],
+    blue: [null, '50%', '1', '1']
+  };
+  const choices = [...$('rooms').children];
+  const photo = room => rooms[room][0] ? 'url("' + files + rooms[room][0] + '")' :
+    'radial-gradient(ellipse at 50% 40%,#23437e,#060d20 80%)';
+  function chooseRoom(room) {
+    if (!Object.hasOwn(rooms, room)) room = 'studio';
+    const [, offset, light, color] = rooms[room];
+    stage.dataset.room = room;
+    stage.style.setProperty('--photo', photo(room));
+    stage.style.setProperty('--offset', offset);
+    stage.style.setProperty('--light', light);
+    stage.style.setProperty('--color', color);
+    for (const b of choices) b.setAttribute('aria-pressed', b.dataset.room === room);
+  }
+  for (const b of choices) {
+    b.style.setProperty('--photo', photo(b.dataset.room));
+    b.onclick = () => chooseRoom(b.dataset.room);
+  }
+  chooseRoom(location.hash.slice(1));
+  const cards = [['loco', 'LOCO 1'], ['head', 'HEAD 1'], ['homo', 'HOMO 1']];
+  for (const [model, label] of cards) {
+    const b = document.createElement('button'), img = new Image();
+    b.dataset.model = model;
+    img.alt = '';
+    img.src = videos[model] ? files + samples[model] + '.gif' : portrait.src;
+    b.append(img, label);
+    b.onclick = () => select(model);
+    $('portraits').append(b);
+  }
+
+  function clear(mode) {
+    cancelWatchdog?.();
+    stopVoice();
+    $('voice').hidden = true;
+    orbit = drag = null;
+    stage.dataset.mode = mode;
+    $('places').hidden = mode !== 'model' && mode !== 'loading';
+    stage.removeAttribute('tabindex');
+    $('motion').hidden = $('status').hidden = true;
+    $('close').hidden = mode !== 'loading';
+    $('load').hidden = mode !== 'poster';
+    $('swap').hidden = !asset;
+    $('swap').textContent = mode === 'video' ? 'Rotate in 3D' : 'Watch video';
+    $('direct').hidden = mode !== 'video';
+    screenBox.querySelector('video')?.pause();
+    screenBox.replaceChildren();
+  }
+
+  function select(index) {
+    if (key === index && stage.dataset.mode === 'model') return;
+    key = index;
+    for (const b of $('portraits').children) b.setAttribute('aria-pressed', b.dataset.model === key);
+    if (videos[key]) {
+      const [name, kind, file, description, code] = videos[key];
+      asset = null;
+      fallback = file;
+      clip = self === top && fallback ? fallback : files + samples[key] + '.mp4';
+      $('name').textContent = name;
+      $('kind').textContent = kind;
+      $('description').textContent = description;
+      $('example').textContent = code;
+      return play();
+    }
+    asset = base + 'loco-1/minas_kontis-11c78f98.zip';
+    fallback = base + 'speak/minas_kontis-5e07967c.mp4';
+    clip = files + samples.loco + '.mp4';
+    $('name').textContent = 'LOCO 1';
+    $('kind').textContent = 'LiveKit';
+    $('description').textContent = 'Drag to rotate. Try a different background while the avatar speaks.';
+    $('example').textContent = 'humanlike.AvatarSession(\n    avatar_id="minas_kontis"\n)';
+    load3D(true);
+  }
+
+  function poster(message) {
+    clear('poster');
+    const img = portrait.cloneNode();
+    img.alt = 'Portrait of Minas';
+    screenBox.append(img);
+    $('load').querySelector('span').textContent = message ? 'Retry 3D' : 'Rotate in 3D';
+    $('status').hidden = !message;
+    $('status').textContent = message || '';
+  }
+
+  function play() {
+    clear('video');
+    const v = document.createElement('video');
+    v.setAttribute('aria-label', $('name').textContent + ' video sample');
+    v.controls = v.playsInline = true;
+    v.preload = 'metadata';
+    if (key === 'head') {
+      const captions = document.createElement('track');
+      captions.kind = 'captions';
+      captions.label = 'English';
+      captions.srclang = 'en';
+      captions.src = files + samples.head + '.vtt';
+      v.append(captions);
+    }
+    v.src = clip;
+    $('direct').href = clip;
+    v.onerror = () => {
+      if (!v.isConnected) return;
+      if (fallback && v.src !== fallback) {
+        $('direct').href = fallback;
+        v.src = fallback;
+        v.play().catch(() => {});
+        return;
+      }
+      $('status').hidden = false;
+      $('status').textContent = 'Video unavailable. Check your connection.';
+    };
+    screenBox.append(v);
+    v.play().catch(() => { /* The native play control remains available. */ });
+  }
+
+  function pose(x, y) {
+    yaw = Math.round(Math.max(-38, Math.min(38, x)));
+    pitch = Math.round(Math.max(-11, Math.min(11, y)));
+    range.value = yaw;
+    $('angle').textContent = yaw + '°';
+    orbit?.(yaw, pitch);
+  }
+  range.oninput = () => pose(Number(range.value), pitch);
+  $('reset').onclick = () => pose(0, 0);
+  stage.onpointerdown = e => {
+    if (!orbit || e.button !== 0 || !e.isPrimary || e.target.closest('#motion, button')) return;
+    stage.setPointerCapture(e.pointerId);
+    drag = {x:e.clientX, y:e.clientY, yaw, pitch, id:e.pointerId};
+  };
+  stage.onpointermove = e => {
+    if (drag?.id !== e.pointerId) return;
+    pose(drag.yaw + (drag.x - e.clientX) * 112 / stage.clientWidth,
+         drag.pitch + (e.clientY - drag.y) * 64 / stage.clientHeight);
+  };
+  stage.onlostpointercapture = () => { drag = null; };
+  stage.onpointerup = stage.onpointercancel = e => { if (drag?.id === e.pointerId) drag = null; };
+  stage.onkeydown = e => {
+    if (e.key === 'Escape' && !$('close').hidden) return $('close').click();
+    if (e.target !== stage || !orbit) return;
+    const offsets = {ArrowLeft:[4,0], ArrowRight:[-4,0], ArrowUp:[0,3], ArrowDown:[0,-3]};
+    if (e.key === 'Home') pose(0,0);
+    else if (offsets[e.key]) pose(yaw + offsets[e.key][0], pitch + offsets[e.key][1]);
+    else return;
+    e.preventDefault();
+  };
+
+  // Each viewer owns its canvas, sorting worker and animation loop. Removing its frame
+  // releases the entire renderer when the reader switches faces, including during load.
+  function load3D(keepPose = false) {
+    clear('loading');
+    const frame = document.createElement('iframe');
+    frame.title = '3D avatar';
+    frame.tabIndex = -1;
+    frame.setAttribute('aria-hidden', 'true');
+    $('status').hidden = false;
+    $('status').textContent = 'Loading 3D portrait…';
+    const cover = portrait.cloneNode();
+    screenBox.append(cover);
+    const progress = fraction => {
+      if (!frame.isConnected) return;
+      $('status').textContent = fraction < 1 ? 'Loading 3D · ' + Math.round(fraction * 100) + '%' : 'Preparing 3D view…';
+    };
+    const fail = () => { if (frame.isConnected) poster('3D requires WebGL 2 and a connection.'); };
+    // Safari pauses animation frames in hidden tabs. Only count visible loading time.
+    let remaining = 45000, started, timer;
+    function watch() {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+        remaining -= performance.now() - started;
+      }
+      if (!document.hidden) {
+        started = performance.now();
+        timer = setTimeout(fail, Math.max(0, remaining));
+      }
+    }
+    cancelWatchdog = () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', watch);
+      cancelWatchdog = null;
+    };
+    document.addEventListener('visibilitychange', watch);
+    watch();
+    frame.onload = async () => {
+      try {
+        const render = await frame.contentWindow.start(asset, progress, 1.61, expression);
+        if (!frame.isConnected) return;
+        cancelWatchdog?.();
+        cover.remove();
+        orbit = render;
+        pose(keepPose ? yaw : 0, keepPose ? pitch : 0);
+        stage.dataset.mode = 'model';
+        $('places').hidden = false;
+        stage.tabIndex = 0;
+        $('motion').hidden = false;
+        $('voice').hidden = !weights;
+        $('status').textContent = 'Drag to rotate';
+      } catch { fail(); }
+    };
+    frame.srcdoc = '<!doctype html><style>html,body{height:100%;margin:0;overflow:hidden;background:transparent}canvas{display:block;width:100%;height:100%}</style>' +
+      '<body><script>window.start=' + drawHead.toString() + '<\/script>';
+    screenBox.append(frame);
+  }
+
+  async function drawHead(url, progress, center, expression) {
+    const {GaussianSplatRenderer, SceneRevealMode} = await import('https://cdn.jsdelivr.net/npm/gaussian-splat-renderer-for-lam@0.0.9-alpha.2/+esm');
+    let ready;
+    const shown = new Promise(resolve => { ready = resolve; });
+    const instance = await GaussianSplatRenderer.getInstance(document.body, url, {
+      downloadProgress: progress,
+      getChatState: () => 'Idle', getExpressionData: expression,
+      loadProgress: amount => { if (amount >= 1) ready(); }
+    });
+    if (!instance) throw new Error('Renderer unavailable');
+    // Reveal the complete face at once instead of progressively fading in individual splats.
+    instance.viewer.sceneRevealMode = SceneRevealMode.Instant;
+    await shown;
+    const camera = instance.getCamera();
+    const position = (yaw, pitch) => {
+      const a = yaw * Math.PI / 180, b = (pitch + 5) * Math.PI / 180;
+      const radius = 0.515;
+      camera.position.set(radius * Math.cos(b) * Math.sin(a), center + radius * Math.sin(b),
+                          radius * Math.cos(b) * Math.cos(a));
+      camera.lookAt(0, center, 0);
+      camera.updateMatrixWorld();
+      instance.viewer.renderNextFrame = true;
+    };
+    position(0, 0);
+    if (!document.hidden) await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    return position;
+  }
+  $('load').onclick = () => load3D();
+  $('close').onclick = () => { poster(); $('load').focus({preventScroll:true}); };
+  $('swap').onclick = () => stage.dataset.mode === 'video' ? load3D() : play();
+  select('loco');
+</script>
+</body>
+</html>
