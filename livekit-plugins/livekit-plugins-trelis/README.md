@@ -1,6 +1,6 @@
 # Trelis plugin for LiveKit Agents
 
-Official LiveKit Agents plugin for **[Trelis Speech API](https://trelis.com/api/)** (`https://api.trelis.com`), providing Streaming STT, Streaming TTS, Conversational LLM configuration, and the unified Realtime Voice Agent with strict Zero Data Retention.
+Official LiveKit Agents plugin for **[Trelis Speech API](https://trelis.com/api/)** (`https://api.trelis.com`), providing Streaming STT, Streaming TTS, and Voice Agent (cascaded) with strict Zero Data Retention.
 
 > Get an API key with instant no-card sandbox credits at **[console.trelis.com](https://console.trelis.com)**. Live rate card: [api.trelis.com/v1/pricing](https://api.trelis.com/v1/pricing).
 
@@ -15,12 +15,6 @@ Or install the plugin package directly:
 
 ```bash
 pip install livekit-plugins-trelis
-```
-
-For Conversational Gemma (`trelis.create_llm()`), also install `livekit-plugins-openai`:
-
-```bash
-pip install "livekit-agents[openai]"
 ```
 
 ## Streaming STT
@@ -69,25 +63,11 @@ tts = trelis.TTS(
 )
 ```
 
-## Conversational Gemma LLM
+## Voice Agent (cascaded)
 
-`trelis.create_llm()` configures `livekit.plugins.openai.LLM` against `https://api.trelis.com/v1` with `gemma-4-e4b-conversational`:
+> This is an English-only preview (`cascade`, latest `cascade-1`) of the cascaded voice agent. The [voice agent guide](https://trelis.com/api/voice-agent/) has the price, the voices and the data terms.
 
-```python
-from livekit.plugins import trelis
-
-llm = trelis.create_llm(model="gemma-4-e4b-conversational", temperature=0.7)
-```
-
-## Running the STT + LLM + TTS Example
-
-See [`examples/stt_tts_agent.py`](https://github.com/TrelisResearch/trelis-sdk/blob/main/plugins/livekit-plugins-trelis/examples/stt_tts_agent.py) for a complete runnable voice agent combining `trelis.STT`, `trelis.create_llm()`, and `trelis.TTS`.
-
-## Voice Agent (preview)
-
-> This is a preview (`cascade`, latest `cascade-1`), in English only. The [voice agent guide](https://trelis.com/api/voice-agent/) has the price, the voices and the data terms.
-
-`trelis.realtime.RealtimeModel` targets `model="cascade"` and exposes a whole voice agent in one model: it listens, decides when the caller has finished, answers, calls your tools and speaks. It stops as soon as the caller interrupts. It replaces the STT, LLM and TTS, and it needs no turn detection. Leave `vad` unset too, because a second detector holds back the agent's voice.
+`trelis.realtime.RealtimeModel` targets `model="cascade"` and exposes Trelis's cascaded voice agent in one realtime model: it listens, decides when the caller has finished, answers, calls your tools and speaks. It stops as soon as the caller interrupts. It replaces separate STT, LLM and TTS plugins in your `AgentSession`, and it needs no turn detection. Leave `vad` unset too, because a second detector holds back the agent's voice.
 
 ```python
 from livekit.agents import (

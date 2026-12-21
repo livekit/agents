@@ -14,14 +14,13 @@
 
 """Trelis Speech API plugin for LiveKit Agents.
 
-Provides Streaming STT, Streaming TTS, Conversational LLM configuration,
-and the unified speech-to-speech Voice Agent over ``https://api.trelis.com``.
+Provides Streaming STT, Streaming TTS, and Voice Agent (cascaded)
+over ``https://api.trelis.com``.
 
 See https://trelis.com/api/ for API documentation.
 """
 
 from . import realtime
-from .llm import ConversationalGemmaConfig, create_llm
 from .stt import (
     STT,
     RecognizeStream,
@@ -36,12 +35,10 @@ __all__ = [
     "STT",
     "TTS",
     "ChunkedStream",
-    "ConversationalGemmaConfig",
     "RecognizeStream",
     "SpeechEvent",
     "SpeechEventType",
     "__version__",
-    "create_llm",
     "default_sample_rate_for_model",
     "map_trelis_asr_event",
     "realtime",
