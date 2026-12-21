@@ -108,7 +108,10 @@ class GetEmailTask(AgentTask[GetEmailResult]):
         return update_email_address
 
     async def _update_email_impl(self, email: str, ctx: RunContext) -> str | None:
-        email = email.strip().replace("\u2019", "'")
+        email = email.strip()
+        if ctx.speech_handle.input_details.modality == "audio":
+            # transcripts may render the spoken apostrophe as a typographic one
+            email = email.replace("\u2019", "'")
 
         if not re.match(EMAIL_REGEX, email):
             raise ToolError(f"Invalid email address provided: {email}")
@@ -174,7 +177,10 @@ class GetEmailTask(AgentTask[GetEmailResult]):
         return ctx.speech_handle.input_details.modality == "audio"
 
 
-EMAIL_REGEX = r"^[A-Za-z0-9_'][A-Za-z0-9._%+'\-]*@(?:[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$"
+EMAIL_REGEX = (
+    r"^[A-Za-z0-9_'][A-Za-z0-9_%+'\-]*(?:\.[A-Za-z0-9_%+'\-]+)*"
+    r"@(?:[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$"
+)
 
 # A lone symbol between spaced-out letters reads to TTS as punctuation (a "." is a
 # sentence pause), so every symbol EMAIL_REGEX allows is spelled as its spoken word.

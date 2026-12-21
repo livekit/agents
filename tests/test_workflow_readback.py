@@ -206,12 +206,22 @@ async def test_email_accepts_rfc_local_part_symbols(address: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_email_typographic_apostrophe_is_normalized() -> None:
+async def test_email_typographic_apostrophe_is_normalized_for_audio() -> None:
     task = beta.workflows.GetEmailTask(require_confirmation=False)
 
-    await task._update_email_impl("o\u2019brien@example.ie", _text_ctx())
+    await task._update_email_impl("o\u2019brien@example.ie", _audio_ctx())
 
     assert task._AgentTask__fut.result().email_address == "o'brien@example.ie"
+
+
+@pytest.mark.asyncio
+async def test_email_typographic_apostrophe_is_not_rewritten_for_text() -> None:
+    task = beta.workflows.GetEmailTask(require_confirmation=False)
+
+    with pytest.raises(ToolError):
+        await task._update_email_impl("o\u2019brien@example.ie", _text_ctx())
+
+    assert not task.done()
 
 
 @pytest.mark.asyncio
@@ -244,6 +254,10 @@ async def test_email_spelling_speaks_apostrophe_as_a_word() -> None:
         "-alice@example.com",
         'alice"@example.com',
         "alice@example..com",
+        "_ops..team@example.com",
+        "o'brien.@example.ie",
+        "a..b@example.com",
+        "a.@example.com",
     ],
 )
 async def test_email_rejects_invalid(address: str) -> None:
