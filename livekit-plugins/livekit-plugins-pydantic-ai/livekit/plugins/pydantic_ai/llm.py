@@ -19,6 +19,7 @@ import dataclasses
 from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any, Generic, TypeGuard
+from weakref import WeakKeyDictionary
 
 import pydantic_core
 from pydantic import BaseModel, ValidationError
@@ -32,7 +33,8 @@ from livekit.agents.types import (
     APIConnectOptions,
     NotGivenOr,
 )
-from livekit.agents.voice.agent_activity import _SpeechHandleContextVar
+from livekit.agents.voice.agent_activity import _AgentActivityContextVar, _SpeechHandleContextVar
+from livekit.agents.voice.agent_session import AgentSession
 from livekit.agents.voice.speech_handle import SpeechHandle
 from pydantic_ai import (
     AgentRunResultEvent,
@@ -156,7 +158,18 @@ class LLMAdapter(llm.LLM, Generic[AgentDepsT]):
         self._deps = deps
         self._model_settings = model_settings
         self._output_to_text = output_to_text or default_output_to_text
-        self._unsaved_tool_history = _UnsavedToolHistory()
+        # One adapter can serve several sessions: what a session's tools returned must only ever
+        # reach that session's requests.
+        self._unsaved_tool_history: WeakKeyDictionary[AgentSession[Any], _UnsavedToolHistory] = (
+            WeakKeyDictionary()
+        )
+
+    def _session_tool_history(self) -> _UnsavedToolHistory | None:
+        """The unsaved tool history of the current session, or None outside a session."""
+        activity = _AgentActivityContextVar.get(None)
+        if activity is None:
+            return None
+        return self._unsaved_tool_history.setdefault(activity.session, _UnsavedToolHistory())
 
     @property
     def model(self) -> str:
@@ -226,13 +239,17 @@ class PydanticAIStream(llm.LLMStream, Generic[AgentDepsT]):
         self._deps = deps
         self._model_settings = model_settings
         self._output_to_text = output_to_text
-        self._unsaved_tool_history = llm._unsaved_tool_history
+        # None outside an AgentSession: the caller owns the chat context there, and gets the tool
+        # history in the ``extra`` of the stream's chunks
+        self._unsaved_tool_history = llm._session_tool_history()
         # The reply this stream generates, when it runs inside an AgentSession. It is not
         # scheduled yet when LiveKit generates it preemptively and may still discard it.
         self._speech_handle = _SpeechHandleContextVar.get(None)
 
     async def _run(self) -> None:
-        chat_ctx = self._unsaved_tool_history.restore(self._chat_ctx)
+        chat_ctx = self._chat_ctx
+        if self._unsaved_tool_history is not None:
+            chat_ctx = self._unsaved_tool_history.restore(chat_ctx)
         history = chat_ctx_to_messages(chat_ctx)
         if not history:
             return
@@ -319,7 +336,7 @@ class PydanticAIStream(llm.LLMStream, Generic[AgentDepsT]):
                     delta=llm.ChoiceDelta(role="assistant", extra={TOOL_HISTORY_KEY: tool_history}),
                 )
             )
-            if not text_sent:
+            if not text_sent and self._unsaved_tool_history is not None:
                 # LiveKit only records a reply that produced text, so it would drop these
                 self._unsaved_tool_history.add(self._chat_ctx, tool_history)
 
@@ -388,14 +405,14 @@ class _WaitForScheduledReply(AbstractCapability[Any]):
 
 
 class _UnsavedToolHistory:
-    """Tool exchanges of replies LiveKit did not record, put back into later requests.
+    """Tool exchanges of one session's replies LiveKit did not record, for its later requests.
 
     LiveKit records the assistant message (and the tool history in its ``extra``) only for a
     reply that produced text, so a run whose output was turned into ``""`` would lose its tool
-    calls and results. They are kept here instead, anchored to the last items of the request
-    the run answered, and added back as an assistant message without text right after the
-    anchor on later turns. An entry is dropped once the chat context holds its calls (LiveKit
-    recorded them after all) and the oldest entries are dropped beyond ``max_entries``.
+    calls and results. They are kept here instead, anchored to the last conversation items of
+    the request the run answered, and added back as an assistant message without text right
+    after the anchor on later turns. An entry is dropped once the chat context holds its calls
+    (LiveKit recorded them after all) and the oldest entries are dropped beyond ``max_entries``.
     """
 
     _ANCHOR_CANDIDATES = 8
@@ -408,11 +425,11 @@ class _UnsavedToolHistory:
         self._next_key = 0
 
     def add(self, request: ChatContext, tool_history: list[Any]) -> None:
-        # the trailing items can be request-only (a note on unheard results, the instructions
-        # of generate_reply), so the newest item that is still there next turn is the anchor
-        anchors = tuple(item.id for item in reversed(request.items[-self._ANCHOR_CANDIDATES :]))
-        if not anchors:
-            return
+        # The trailing items can be request-only, so the newest item that is still there next turn
+        # is the anchor. Instructions are never one: LiveKit re-inserts some of them on every turn
+        # under a fixed id (the expressive markup guide), after the caller's newest message.
+        conversation = [item for item in request.items if not _is_instructions(item)]
+        anchors = tuple(item.id for item in reversed(conversation[-self._ANCHOR_CANDIDATES :]))
         self._entries[self._next_key] = (anchors, tool_history, _tool_call_ids(tool_history))
         self._next_key += 1
         while len(self._entries) > self._max_entries:
@@ -428,25 +445,34 @@ class _UnsavedToolHistory:
         present = {item.id for item in chat_ctx.items}
 
         restored: dict[str, list[ChatMessage]] = {}  # anchor id -> messages to add after it
+        opening: list[ChatMessage] = []  # of replies given before the conversation had any item
         for key, (anchors, tool_history, call_ids) in list(self._entries.items()):
             if call_ids & recorded:
                 del self._entries[key]
                 continue
-            anchor = next((a for a in anchors if a in present), None)
-            if anchor is not None:
-                restored.setdefault(anchor, []).append(
-                    ChatMessage(
-                        role="assistant", content=[], extra={TOOL_HISTORY_KEY: tool_history}
-                    )
-                )
-        if not restored:
+            message = ChatMessage(
+                role="assistant", content=[], extra={TOOL_HISTORY_KEY: tool_history}
+            )
+            if not anchors:
+                opening.append(message)
+            elif (anchor := next((a for a in anchors if a in present), None)) is not None:
+                restored.setdefault(anchor, []).append(message)
+        if not restored and not opening:
             return chat_ctx
 
         items: list[ChatItem] = []
         for item in chat_ctx.items:
+            if opening and not _is_instructions(item):
+                items.extend(opening)
+                opening = []
             items.append(item)
             items.extend(restored.get(item.id, ()))
+        items.extend(opening)
         return ChatContext(items)
+
+
+def _is_instructions(item: ChatItem) -> bool:
+    return item.type == "message" and item.role in ("system", "developer")
 
 
 def _tool_call_ids(tool_history: Any) -> frozenset[str]:

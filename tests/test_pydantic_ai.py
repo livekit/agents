@@ -958,6 +958,90 @@ async def test_tool_history_of_a_reply_without_text_reaches_the_next_turn():
     )
 
 
+async def test_silent_tool_history_stays_before_the_next_question_with_a_markup_guide():
+    """The expressive markup guide follows the newest question under an id reused every turn."""
+    from livekit.agents import Agent as LiveKitAgent, AgentSession
+    from livekit.agents.voice.generation import update_expressive_instructions
+
+    class ExpressiveAgent(LiveKitAgent):
+        def llm_node(self, chat_ctx, tools, model_settings):
+            # what AgentActivity does for a TTS with a markup dialect
+            update_expressive_instructions(chat_ctx, text="Use [laugh] sparingly.")
+            return LiveKitAgent.default.llm_node(self, chat_ctx, tools, model_settings)
+
+    seen: list[list[ModelMessage]] = []
+
+    async def stream_fn(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        seen.append(messages)
+        if any(getattr(p, "content", None) == "Where is order 42?" for p in messages[-1].parts):
+            yield {0: DeltaToolCall(name="order_status", json_args='{"order_id": "42"}')}
+        else:
+            yield "It ships tomorrow."
+
+    agent = Agent(FunctionModel(stream_function=stream_fn))
+
+    @agent.tool_plain
+    def order_status(order_id: str) -> str:
+        return "ships tomorrow"
+
+    @agent.output_validator
+    def accept(output: str) -> str:
+        return output  # makes the adapter wait for output_to_text instead of streaming
+
+    adapter = LLMAdapter(agent, output_to_text=lambda output: "")
+    async with AgentSession(llm=adapter) as session:
+        await session.start(ExpressiveAgent(instructions="Be brief."), session_host=False)
+        await asyncio.wait_for(session.run(user_input="Where is order 42?"), timeout=5)
+        await asyncio.wait_for(session.run(user_input="What about order 43?"), timeout=5)
+
+    parts = [part for message in seen[-1] for part in message.parts]
+    results = [p for p in parts if isinstance(p, ToolReturnPart)]
+    assert len(results) == 1
+    assert (
+        parts.index(_prompt_part(parts, "Where is order 42?"))
+        < parts.index(results[0])
+        < parts.index(_prompt_part(parts, "What about order 43?"))
+    )
+
+
+async def test_silent_tool_history_does_not_reach_another_session():
+    """Sessions sharing an adapter share item ids: the instructions and a common chat_ctx."""
+    from livekit.agents import Agent as LiveKitAgent, AgentSession
+
+    seen: list[list[ModelMessage]] = []
+    adapter = LLMAdapter(_silent_order_status_agent(seen), output_to_text=lambda output: "")
+    common = user_ctx("Hello")
+
+    async with AgentSession(llm=adapter) as first, AgentSession(llm=adapter) as second:
+        for session in (first, second):
+            await session.start(
+                LiveKitAgent(instructions="Be brief.", chat_ctx=common), session_host=False
+            )
+        await asyncio.wait_for(first.run(user_input="Where is order 42?"), timeout=5)
+        seen.clear()
+        await asyncio.wait_for(second.run(user_input="Anything about me?"), timeout=5)
+        second_parts = [part for message in seen[-1] for part in message.parts]
+        seen.clear()
+        await asyncio.wait_for(first.run(user_input="And the window?"), timeout=5)
+        first_parts = [part for message in seen[-1] for part in message.parts]
+
+    assert not [p for p in second_parts if isinstance(p, (ToolCallPart, ToolReturnPart))]
+    # the session the tool ran for still has it
+    assert len([p for p in first_parts if isinstance(p, ToolReturnPart)]) == 1
+
+
+def _silent_order_status_agent(seen: list[list[ModelMessage]]) -> Agent:
+    agent = _order_status_agent(seen)
+
+    @agent.output_validator
+    def accept(output: str) -> str:
+        return output  # makes the adapter wait for output_to_text instead of streaming
+
+    return agent
+
+
 def _prompt_part(parts: list, content: str) -> UserPromptPart:
     return next(p for p in parts if isinstance(p, UserPromptPart) and p.content == content)
 
@@ -1151,3 +1235,21 @@ async def test_output_function_of_a_discarded_preemptive_reply_never_runs():
 
     assert placed == []
     assert texts == []
+
+
+def test_unsaved_tool_history_of_an_opening_reply_follows_the_instructions():
+    """A reply given before the conversation had any item stays ahead of the first question."""
+    from livekit.plugins.pydantic_ai.llm import _UnsavedToolHistory
+
+    request = ChatContext()
+    request.add_message(role="system", content="Be brief.")
+    unsaved = _UnsavedToolHistory()
+    unsaved.add(request, [{"kind": "response", "parts": []}])
+
+    later = request.copy()
+    later.add_message(role="user", content="question")
+    assert [getattr(i, "role", None) for i in unsaved.restore(later).items] == [
+        "system",
+        "assistant",
+        "user",
+    ]

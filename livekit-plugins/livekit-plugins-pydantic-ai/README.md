@@ -61,9 +61,10 @@ async def entrypoint(ctx: JobContext):
 - LiveKit records an assistant message only for a reply that produced text. When nothing is
   spoken for a run that called tools (for example `output_to_text` returned `""`), the adapter
   keeps that run's tool calls and results itself and adds them back after the request they
-  answered on later turns, without any assistant text. They are kept in the adapter's memory
-  (the 64 most recent such runs), not in the chat context, so they are not carried over when the
-  chat context is serialized or handed to an agent with a different `LLMAdapter`.
+  answered on later turns, without any assistant text. They are kept in the adapter's memory,
+  separately for each `AgentSession` (the 64 most recent such runs), not in the chat context, so
+  they are not carried over when the chat context is serialized or handed to an agent with a
+  different `LLMAdapter`.
 - The LiveKit `Agent` instructions are forwarded as a system prompt. Pydantic AI
   `system_prompt`s are only added by Pydantic AI when the history is empty, so prefer
   `instructions=` on the Pydantic AI agent for prompts that must apply on every turn.
