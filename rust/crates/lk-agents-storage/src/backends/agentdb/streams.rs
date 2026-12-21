@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lk_agents_abi::Clock;
+use lk_agents_abi::storage::Unacknowledged;
 
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use serde_json::Value;
@@ -52,28 +53,29 @@ impl TaskStreams {
         Self { base: base.into().trim_end_matches('/').to_owned(), minter, http, clock }
     }
 
-    /// `request`'s answer, its head and body, unless `limit` passes first on the clock.
+    /// `request`'s answer, its head and body, unless `limit` passes first on the clock. A `write`
+    /// that fails once sent may have applied: it is `Uncertain`.
     async fn exchange(
         &self,
         request: RequestBuilder,
         limit: Duration,
         task_id: &str,
+        write: bool,
     ) -> Result<Answer, StorageError> {
         let exchange = async {
-            let response = send(request).await?;
+            let response = send(request, write).await?;
             let status = response.status();
             let next = header(&response, NEXT_OFFSET);
             let closed = header(&response, CLOSED).is_some_and(|v| v.eq_ignore_ascii_case("true"));
             let body = if status == StatusCode::NO_CONTENT {
                 Vec::new()
             } else {
-                answered(response, task_id).await?
+                answered(response, task_id, write).await?
             };
             Ok(Answer { status, next, closed, body })
         };
         lk_agents_abi::timeout(&*self.clock, limit, exchange).await.unwrap_or_else(|_| {
-            let why = format!("stream {task_id}: no answer within {limit:?}");
-            Err(StorageError::Unavailable(Unapplied::local(why)))
+            Err(lost(write, format!("stream {task_id}: no answer within {limit:?}")))
         })
     }
 
@@ -104,7 +106,7 @@ impl TaskStreams {
         }
         let request = self.request(Method::GET, task_id, &token).query(&query);
         let Answer { status, next, closed, body } =
-            self.exchange(request, READ_TIMEOUT, task_id).await?;
+            self.exchange(request, READ_TIMEOUT, task_id, false).await?;
         let next = next.unwrap_or_else(|| offset.to_owned());
         if status == StatusCode::NO_CONTENT {
             return Ok(StreamBatch { records: Vec::new(), next, closed });
@@ -189,7 +191,7 @@ impl StreamWriter {
         if close {
             request = request.header(CLOSED, "true");
         }
-        let next = self.streams.exchange(request, WRITE_TIMEOUT, &self.task_id).await?.next;
+        let next = self.streams.exchange(request, WRITE_TIMEOUT, &self.task_id, true).await?.next;
         self.seq += 1;
         let next = next.unwrap_or_default();
         cursors(&next, records.len()).ok_or_else(|| {
@@ -207,7 +209,7 @@ impl StreamWriter {
             .request(Method::PUT, &self.task_id, token)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(THREAD, &self.thread_id);
-        self.streams.exchange(request, WRITE_TIMEOUT, &self.task_id).await?;
+        self.streams.exchange(request, WRITE_TIMEOUT, &self.task_id, true).await?;
         self.created = true;
         Ok(())
     }
@@ -233,21 +235,32 @@ struct Answer {
     body: Vec<u8>,
 }
 
-async fn send(request: RequestBuilder) -> Result<Response, StorageError> {
+/// The answer's head. A request that never connected was not sent.
+async fn send(request: RequestBuilder, write: bool) -> Result<Response, StorageError> {
     request.send().await.map_err(|e| {
-        StorageError::Unavailable(Unapplied::local(format!(
-            "stream request: {}",
-            lk_agents_net::http::error_chain(&e)
-        )))
+        let why = format!("stream request: {}", lk_agents_net::http::error_chain(&e));
+        if e.is_connect() || e.is_builder() {
+            StorageError::Unavailable(Unapplied::local(why))
+        } else {
+            lost(write, why)
+        }
     })
 }
 
+/// A failure after the request was sent: a write's may have applied.
+fn lost(write: bool, why: String) -> StorageError {
+    if write {
+        StorageError::Uncertain(Unacknowledged::sent(why))
+    } else {
+        StorageError::Unavailable(Unapplied::local(why))
+    }
+}
+
 /// The body of a successful answer, else the error its status means.
-async fn answered(response: Response, task_id: &str) -> Result<Vec<u8>, StorageError> {
+async fn answered(response: Response, task_id: &str, write: bool) -> Result<Vec<u8>, StorageError> {
     let status = response.status();
-    let body = response.bytes().await.map_err(|e| {
-        StorageError::Unavailable(Unapplied::local(format!("stream {task_id} answer: {e}")))
-    })?;
+    let body =
+        response.bytes().await.map_err(|e| lost(write, format!("stream {task_id} answer: {e}")))?;
     if status.is_success() {
         return Ok(body.to_vec());
     }
@@ -256,6 +269,7 @@ async fn answered(response: Response, task_id: &str) -> Result<Vec<u8>, StorageE
         StatusCode::NOT_FOUND => StorageError::NotFound(why),
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => StorageError::Unauthorized(why),
         StatusCode::BAD_REQUEST | StatusCode::CONFLICT => StorageError::Invalid(why),
+        _ if status.is_server_error() => lost(write, why),
         _ => StorageError::Unavailable(Unapplied::local(why)),
     })
 }

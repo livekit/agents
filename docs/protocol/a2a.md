@@ -120,7 +120,7 @@ Timer/external-event waits are execution scheduling facts, not additional A2A st
 | `GetTask`, `tasks/get` | an actual task, with `historyLength`; Message-only exchanges have none |
 | `ListTasks`, `tasks/list` | tracked work for `contextId`, filtered by status and paged by `pageSize` / `pageToken` |
 | `CancelTask`, `tasks/cancel` | explicit cancellation through the execution owner; terminal tasks are not cancelable |
-| `SubscribeToTask`, `tasks/resubscribe` | with durable streams, the task's events after a cursor, then live ones until its terminal status; otherwise unsupported |
+| `SubscribeToTask`, `tasks/resubscribe` | with durable streams, the task's events after a cursor, then live ones until its terminal status or a question; otherwise unsupported |
 
 Task methods currently need LiveKit's additional `contextId` beside `id`. A stock client
 that sends only an ID gets `TaskNotFoundError`. This addressing restriction remains separate
@@ -150,8 +150,11 @@ task's stream before it is sent, and its SSE `id:` is its cursor. Cloud storage 
 on agentstore; local storage keeps it in the directory's `streams.sqlite`, which deleting the
 thread clears.
 `SubscribeToTask` with `id`, `contextId` and `offset` (or `Last-Event-ID`) replays the events
-after that cursor, then follows the task until its terminal status; without a cursor it starts
-at the task's first event. The caller needs read on the thread. An event the stream failed to
+after that cursor, then follows the task until its terminal status, or until it waits on a
+question with nothing after it; without a cursor it starts at the task's first event. A question
+leaves the stream open, so after the answer a replay goes on with the answer's turn. A resent
+message is answered from its task and adds nothing to the stream. The caller needs read on the
+thread. An event the stream failed to
 keep is still sent, without an `id:`, and the stream is closed there, so a reader never resumes
 across a gap. A task can also end without its stream closing, when it is canceled or its worker
 is lost. Either way the subscription ends with the task's stored status, without an `id:`; a

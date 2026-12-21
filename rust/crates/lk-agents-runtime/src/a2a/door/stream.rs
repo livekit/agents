@@ -35,6 +35,10 @@ pub struct Publisher {
 struct Shared {
     publication: Publication,
     observer: Option<Sender>,
+    /// The message was received for a turn of its own, so its events go in the task's stream. A
+    /// resent message's answer is the original's, already kept there: it goes only to its
+    /// observer.
+    kept: bool,
 }
 
 /// An event waiting for its stream: its observer gets it once it is kept.
@@ -76,6 +80,7 @@ impl Publisher {
         let shared = Arc::new(Mutex::new(Shared {
             publication: Publication::new(shortuuid("art_")),
             observer: sender,
+            kept: false,
         }));
         let writer = streams.and_then(|(streams, spawner, owner)| {
             let (writer, queue) = mpsc::unbounded_channel();
@@ -124,15 +129,15 @@ impl Publisher {
         }
     }
 
-    /// Hands `queued` to the stream's writer, or straight to the observer without one.
+    /// Hands `queued` to the stream's writer, or straight to the observer when it is not kept.
     fn queue(&self, shared: &mut Shared, queued: Queued) {
         let queued = match &self.writer {
-            Some(writer) => match writer.send(queued) {
+            Some(writer) if shared.kept => match writer.send(queued) {
                 Ok(()) => return,
                 // The writer's set was cancelled: the event is sent without a cursor.
                 Err(mpsc::error::SendError(queued)) => queued,
             },
-            None => queued,
+            _ => queued,
         };
         let taken = deliver(shared, &self.request_id, queued.event, None, queued.exact);
         if let Some(sent) = queued.sent {
@@ -152,6 +157,7 @@ impl Publisher {
     /// The message's task is durable, before admission waits or application work.
     pub async fn accepted(&self, task: &TaskRow) {
         let task_id = self.continuing.as_deref().unwrap_or(&task.task_id);
+        self.shared.lock().kept = true;
         self.publish(task_id, false, false, |publication| {
             publication.announce(task_id, &self.context, unix_now_ms()).into_iter().collect()
         })

@@ -814,6 +814,45 @@ async fn a_burst_is_kept_in_order_with_contiguous_cursors() {
     store.close().await;
 }
 
+/// A question leaves the stream open for its answer: a subscription ends at it while the task
+/// waits, and once answered, a replay passes it and follows the answer's turn to its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_ends_at_a_question_and_a_replay_follows_its_answer() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(AskingHost));
+    let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    assert_eq!(state(&asked.last().unwrap().1), Some("TASK_STATE_INPUT_REQUIRED"));
+    let task = asked[0].1["task"].clone();
+    let reference = json!({"id": task["id"], "contextId": task["contextId"]});
+    assert_eq!(frames(&door, "SubscribeToTask", reference.clone()).await, asked);
+    let answered = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "answer", "contextId": task["contextId"], "taskId": task["id"], "role": "ROLE_USER", "parts": [{"text": "Ada"}]}})).await;
+    assert_eq!(state(&answered.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
+    let replay = frames(&door, "SubscribeToTask", reference).await;
+    assert_eq!(replay, [asked, answered].concat());
+    door.aclose().await;
+    store.close().await;
+}
+
+/// A resent message is answered from its task without a turn, and its answer is not kept again:
+/// the stream of a task that waits on a question, still open, holds the original's events once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resent_message_does_not_write_its_task_stream_again() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(AskingHost));
+    let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    assert_eq!(state(&asked.last().unwrap().1), Some("TASK_STATE_INPUT_REQUIRED"));
+    let task = asked[0].1["task"].clone();
+    let resent = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "contextId": task["contextId"], "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    assert_eq!(resent[0].1["task"]["id"], task["id"]);
+    assert!(resent.iter().all(|(cursor, _)| cursor.is_none()), "{resent:?}");
+    let replay =
+        frames(&door, "SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]}))
+            .await;
+    assert_eq!(replay, asked);
+    door.aclose().await;
+    store.close().await;
+}
+
 lk_agents_storage::contract!(
     create_requires_write_before_allocating_a_thread,
     live_streams_have_no_replay_cursor_and_subscriptions_are_unsupported,
