@@ -20,11 +20,13 @@ use lk_agents_abi::telemetry::spans::common::{self, SdkResource, SessionFlags};
 use super::config::{CloudRecording, ProcessIdentity, SessionIdentity};
 
 /// Sets each key, replacing a producer's value: the stamp is the one place identity is written.
-/// A record's own `lk.thread_id` stays: its `Cx` resolved it, and the job's is the fallback.
+/// A record's own `lk.thread_id` and `lk.channel` stay: its `Cx` decided them, and the job's are
+/// the fallback.
 pub(crate) fn stamp(attributes: &mut KeyValues, stamp: &KeyValues) {
     for (key, value) in stamp {
         match attributes.iter_mut().find(|(k, _)| k == key) {
-            Some(_) if key == common::log_keys::THREAD_ID => {}
+            Some(_)
+                if [common::log_keys::THREAD_ID, common::log_keys::CHANNEL].contains(&&**key) => {}
             Some(slot) => slot.1 = value.clone(),
             None => attributes.push((key.clone(), value.clone())),
         }
@@ -46,12 +48,16 @@ fn identity(process: &ProcessIdentity, job: &SessionIdentity) -> common::Session
 }
 
 /// What the application destination stamps on a job's spans, before its content policy: the
-/// job's identity and its thread, which stays off resources.
+/// job's identity, and its thread and channel, which stay off resources.
 pub(crate) fn app_stamp(process: &ProcessIdentity, job: &SessionIdentity) -> KeyValues {
     let mut out = KeyValues::new();
     identity(process, job).write(&mut out);
-    if let Some(thread) = &job.thread_id {
-        out.push((Cow::Borrowed(common::log_keys::THREAD_ID), Value::String(thread.clone())));
+    for (key, value) in
+        [(common::log_keys::THREAD_ID, &job.thread_id), (common::log_keys::CHANNEL, &job.channel)]
+    {
+        if let Some(value) = value {
+            out.push((Cow::Borrowed(key), Value::String(value.clone())));
+        }
     }
     out
 }

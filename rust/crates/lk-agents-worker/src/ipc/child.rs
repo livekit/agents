@@ -162,7 +162,9 @@ impl ChildChannel {
         if self.run.get().is_some() {
             return Err(running());
         }
-        let run: Arc<dyn Any + Send + Sync> = host.start_job(&telemetry::Cx::NONE, job).await?;
+        // A dispatched job is a call: on the voice channel before its thread resolves.
+        let dispatched = telemetry::Cx::NONE.with_channel(Some(telemetry::VOICE_CHANNEL));
+        let run: Arc<dyn Any + Send + Sync> = host.start_job(&dispatched, job).await?;
         let run = run
             .downcast::<JobRun>()
             .map_err(|_| WorkerError::Failed("the runner started a foreign JobRun".into()))?;

@@ -364,13 +364,15 @@ impl Handler {
         let cancel = Arc::new(Cancellation::default());
         let signal = cancel.clone();
         let admitted = turn.clone();
-        let call = Box::pin(async move {
+        // The handler's own scope: its channel can differ from the turn's first message's.
+        let scope = crate::net::task::LogScope::of(&cx);
+        let call = Box::pin(crate::net::task::in_log_scope(scope, async move {
             let result = host.handle(&cx, &ctx, turn, signal).await;
             // Unawaited exact outputs were still enqueued by this callback. Read them before
             // its final output, including admissions waiting for bounded report capacity.
             admitted.wait_output_admissions().await;
             result
-        });
+        }));
         Self {
             call: Some(call),
             output: None,

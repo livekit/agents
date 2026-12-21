@@ -164,9 +164,9 @@ class _ContextLogFieldsFilter(logging.Filter):
                 if ctx != self.job_ctx:
                     return True
 
-        # The job's thread also covers the core's lines, which its own thread forwards.
+        # The job's thread and channel also cover the core's lines, which its own thread forwards.
         thread = self.job_ctx._thread
-        _add_thread(record, thread.id if thread is not None else None)
+        _add_thread(record, thread.id if thread is not None else None, "voice")
 
         for key, value in self.job_ctx._log_fields.items():
             if not hasattr(record, key):

@@ -288,6 +288,7 @@ impl Inner {
                         task_id: message.task_id.clone().unwrap_or_default(),
                     },
                 );
+                span.set_channel(&lk_agents_core::a2a::policy::channel_of(&message));
                 let call = TurnCall { host_context, span: &mut span };
                 let sent =
                     self.send(id, &principal, message, history_length, streaming, &sender, call);

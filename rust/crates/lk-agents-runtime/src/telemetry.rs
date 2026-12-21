@@ -41,6 +41,7 @@ pub(crate) use lk_agents_abi::telemetry::spans::agent_turn::{
     TtsNodeEnd,
 };
 pub(crate) use lk_agents_abi::telemetry::spans::common::{GenAiOperation, OutputType, ToolType};
+pub(crate) use lk_agents_abi::telemetry::spans::common::{TEXT_CHANNEL, VOICE_CHANNEL};
 pub(crate) use lk_agents_abi::telemetry::spans::inference::{
     RealtimeResponse, RealtimeUsage, RequestSpan, TtsRequestRun, UtcInstant,
 };

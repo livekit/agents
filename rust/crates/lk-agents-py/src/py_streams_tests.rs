@@ -117,8 +117,7 @@ async fn a_returned_stream_nobody_took_is_closed() {
     let tracked = Python::attach(|py| g.bind(py).getattr("open_tracked").unwrap().unbind());
     let mut entered = StreamCall.enter(
         &context,
-        None,
-        None,
+        &lk_agents_abi::telemetry::Cx::NONE,
         Box::new(move |py| Ok((tracked.bind(py).clone(), pyo3::types::PyTuple::empty(py), None))),
     );
     // Started on its loop by the first poll, returned meanwhile, then abandoned unread.

@@ -77,27 +77,26 @@ def _context(span: SpanContext) -> otel_context.Context:
 
 
 # The log scope of the running code: its conversation thread, once its entry (a call, a run, an
-# A2A turn) resolved one, and its job's id. The core sets it where it enters a host call and
+# A2A turn) resolved one, the channel its request arrived on, and its job's id. The core sets it where it enters a host call and
 # reads it at every `_core` entry.
-_log_scope = contextvars.ContextVar[tuple[str | None, str | None]](
-    "lk_log_scope", default=(None, None)
+_log_scope = contextvars.ContextVar[tuple[str | None, str | None, str | None]](
+    "lk_log_scope", default=(None, None, None)
 )
 _current_log_scope = _log_scope.get
 
 
-def _thread() -> str | None:
-    return _log_scope.get()[0]
-
-
 def _activate(
-    span: SpanContext | None, thread: str | None = None, job_id: str | None = None
+    span: SpanContext | None,
+    thread: str | None = None,
+    channel: str | None = None,
+    job_id: str | None = None,
 ) -> None:
     # Never detached or reset: the copied context it runs in ends with the host call.
     if span is not None:
         otel_context.attach(_context(span))
-    if thread is not None or job_id is not None:
+    if thread is not None or channel is not None or job_id is not None:
         current = _log_scope.get()
-        _log_scope.set((thread or current[0], job_id or current[1]))
+        _log_scope.set((thread or current[0], channel or current[1], job_id or current[2]))
 
 
 def _current() -> SpanContext:
@@ -112,8 +111,11 @@ def _job_id() -> str | None:
 
 
 def _set_thread(span: trace.Span) -> None:
-    if (thread := _thread()) is not None:
+    thread, channel, _ = _log_scope.get()
+    if thread is not None:
         span.set_attribute(semconv.LK_THREAD_ID, thread)
+    if channel is not None:
+        span.set_attribute(semconv.LK_CHANNEL, channel)
 
 
 class _Span(_facades._Span):

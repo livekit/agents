@@ -75,16 +75,23 @@ logging.setLoggerClass(_logger_class)
 _deployed_region = os.environ.get("LIVEKIT_REGION_NAME") or None
 
 
-def _add_thread(record: logging.LogRecord, fallback: str | None = None) -> None:
-    # `lk.thread_id` is the SDK's: the running code's thread replaces a caller's value. Without
-    # one (a line of the core, forwarded from its own thread with the thread it was logged in),
-    # `fallback` fills only a missing value.
-    from .telemetry import _thread
+def _add_thread(
+    record: logging.LogRecord, fallback: str | None = None, channel: str | None = None
+) -> None:
+    # `lk.thread_id` and `lk.channel` are the SDK's: the running code's value replaces a
+    # caller's. Without one (a line of the core, forwarded from its own thread with the fields it
+    # was logged with), the fallback fills only a missing value.
+    from .telemetry import _log_scope
 
-    if (thread := _thread()) is not None:
-        record.__dict__[semconv.LK_THREAD_ID] = thread
-    elif fallback is not None:
-        record.__dict__.setdefault(semconv.LK_THREAD_ID, fallback)
+    scope = _log_scope.get()
+    for key, value, default in (
+        (semconv.LK_THREAD_ID, scope[0], fallback),
+        (semconv.LK_CHANNEL, scope[1], channel),
+    ):
+        if value is not None:
+            record.__dict__[key] = value
+        elif default is not None:
+            record.__dict__.setdefault(key, default)
 
 
 class _GlobalLogFieldsFilter(logging.Filter):

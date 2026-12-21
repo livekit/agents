@@ -7,6 +7,7 @@ pub(crate) use lk_agents_abi::telemetry::instruments::{
     WorkerProcessReadyDuration,
 };
 pub(crate) use lk_agents_abi::telemetry::record::JobKey;
+pub(crate) use lk_agents_abi::telemetry::spans::common::VOICE_CHANNEL;
 use lk_agents_abi::telemetry::spans::job::{
     EntrypointStarted, JobAccepted, JobAssigned, JobReceived, JobStartedOnServer, ProcessAssigned,
 };
@@ -114,6 +115,7 @@ pub(crate) fn start_job(
                 room_name: known(&room.name),
                 agent_name: known(&job.agent_name),
                 thread_id: thread.and_then(known),
+                channel: Some(VOICE_CHANNEL.into()),
             },
         );
     }
@@ -129,6 +131,7 @@ pub(crate) fn start_job(
     );
     let parent = start.traceparent.as_deref().and_then(SpanContext::parse_traceparent);
     let cx = tracer.root().continuing(parent).with_job(Some(key.clone())).with_thread(thread);
+    let cx = cx.with_channel(Some(VOICE_CHANNEL));
     let started = tracer.now_nanos() as f64 / 1e9;
     let f = &start.info;
     let decl = JobEntrypoint {
@@ -194,6 +197,7 @@ mod tests {
         assert_eq!(traced.span.cx().conversation(), Some("AT_1"));
         let traced = start_job(&tracer, None, &start, None);
         assert_eq!(traced.span.cx().thread(), None);
+        assert_eq!(traced.span.cx().channel(), Some("voice"), "a call without a thread");
         assert_eq!(traced.span.cx().conversation(), None);
     }
 
