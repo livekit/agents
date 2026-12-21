@@ -118,7 +118,7 @@ async def entrypoint(ctx: JobContext):
         # this example shows LiveKit Inference, a unified API to access different models via LiveKit Cloud
         stt=inference.STT("assemblyai/assemblyai-stt-3-7-realtime-agent"),
         llm=inference.LLM("google/gemma-4-31b-it"),  # low-latency gemma, hosted on LiveKit
-        tts=inference.TTS("fishaudio/s2.1-pro", voice="fa4c9eb3dccc4806b382b40d61c6b10a"),
+        tts=inference.TTS("fishaudio/s3-pro", voice="fa4c9eb3dccc4806b382b40d61c6b10a"),
         turn_handling=TurnHandlingOptions(turn_detection=inference.TurnDetector()),
         # to use OpenAI GPT-Live, a speech-to-speech model, instead of the pipeline above,
         # remove stt, tts, and turn_handling, and set:

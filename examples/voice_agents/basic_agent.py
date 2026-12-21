@@ -72,9 +72,10 @@ class Assistant(Agent):
                 # Tools
 
                 - Use available tools as needed, or upon user request.
-                - Collect required inputs first. Perform actions silently if the runtime expects it.
-                - Speak outcomes clearly. If an action fails, say so once, propose a fallback, or ask how to proceed.
+                - Collect required inputs from the user before you call a tool.
+                - Don't say an action is complete until a tool result confirms it. If an action fails, say so once, propose a fallback, or ask how to proceed.
                 - When tools return structured data, summarize it to the user in a way that is easy to understand, and don't directly recite identifiers or other technical details.
+                - If a tool returns an argument error, the action did not run. Correct the arguments and call the tool again. If a required fact is missing, ask the user for it instead of making one up.
 
                 # Guardrails
 
@@ -135,7 +136,7 @@ async def my_agent(ctx: JobContext) -> None:
         # Text-to-speech (TTS) is your agent's voice, turning the LLM's text into speech that the user can hear
         # See all available models as well as voice selections at https://docs.livekit.io/agents/models/tts/
         tts=inference.TTS(
-            model="fishaudio/s2.1-pro",
+            model="fishaudio/s3-pro",
             voice="fa4c9eb3dccc4806b382b40d61c6b10a",
             # If the primary model fails, LiveKit Inference tries these models in order
             # See more at https://docs.livekit.io/agents/logic/fallback-strategies/
@@ -147,7 +148,7 @@ async def my_agent(ctx: JobContext) -> None:
             # semantic understanding with acoustic cues (intonation, pitch, rhythm) for state-of-the-art accuracy.
             # AgentSession supplies the required VAD automatically.
             # See more at https://docs.livekit.io/agents/build/turns
-            turn_detection=inference.TurnDetector(),
+            turn_detection=inference.TurnDetector(version="v1"),
             # Adaptive interruptions use the turn detector to tell a real interruption from a
             # backchannel like "mhm" or "right", so the agent keeps talking through the latter.
             # This model is on by default on LiveKit Cloud and in dev mode. To use the model elsewhere,
