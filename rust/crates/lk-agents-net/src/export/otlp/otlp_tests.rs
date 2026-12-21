@@ -366,7 +366,7 @@ fn only_span(request: &Received) -> super::proto::trace::v1::Span {
 // Catches: the job's thread replacing the one a span's own context resolved (a run on a store
 // bound to another thread), on either destination.
 #[tokio::test]
-async fn a_spans_own_thread_wins_over_its_jobs_on_both_destinations() {
+async fn the_resolved_run_thread_wins_over_the_job_on_both_destinations() {
     let (cloud_url, mut cloud_rx) = endpoint(ok).await;
     let (app_url, mut app_rx) = endpoint(ok).await;
     let exporter = exporter(Limits::default());

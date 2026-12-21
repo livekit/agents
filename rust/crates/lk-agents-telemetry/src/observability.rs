@@ -298,6 +298,11 @@ impl<D: SpanDecl> ScopedSpan<D> {
         &self.cx
     }
 
+    /// The span and its children in `thread`, which its work resolved after it opened.
+    pub fn set_thread(&mut self, thread: &str) {
+        self.cx = self.cx.clone().with_thread(Some(thread));
+    }
+
     /// Ends the span; `None`: dropped without `end`, cancelled.
     fn finish(&self, outcome: Option<&dyn SpanEnd<D>>) {
         let Some(mut open) = self.open.lock().take() else { return };

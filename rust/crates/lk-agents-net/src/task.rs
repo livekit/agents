@@ -136,12 +136,9 @@ impl LogScope {
     }
 
     /// This scope inside the current task's: a field it leaves unset keeps the outer value.
-    /// `None` when that names nothing.
-    fn nested(self) -> Option<LogScope> {
+    fn nested(self) -> LogScope {
         let outer = log_scope().unwrap_or_default();
-        let scope =
-            LogScope { thread: self.thread.or(outer.thread), job_id: self.job_id.or(outer.job_id) };
-        (scope != LogScope::default()).then_some(scope)
+        LogScope { thread: self.thread.or(outer.thread), job_id: self.job_id.or(outer.job_id) }
     }
 }
 
@@ -152,27 +149,18 @@ tokio::task_local! {
 
 /// The log scope of the operation driving this task, if an entry set one.
 pub fn log_scope() -> Option<LogScope> {
-    LOG_SCOPE.try_with(Clone::clone).ok()
+    LOG_SCOPE.try_with(Clone::clone).ok().filter(|scope| *scope != LogScope::default())
 }
 
 /// `fut` with its log lines, and those of every task it spawns on a [`TokioSpawner`], in `scope`
 /// nested in the calling task's.
-pub fn in_log_scope<F: Future + Send + 'static>(
-    scope: LogScope,
-    fut: F,
-) -> BoxFuture<'static, F::Output> {
-    match scope.nested() {
-        Some(scope) => Box::pin(LOG_SCOPE.scope(scope, fut)),
-        None => Box::pin(fut),
-    }
+pub fn in_log_scope<F: Future>(scope: LogScope, fut: F) -> impl Future<Output = F::Output> {
+    LOG_SCOPE.scope(scope.nested(), fut)
 }
 
 /// `start`, a synchronous call, with the tasks it spawns on a [`TokioSpawner`] in `scope`.
 pub fn starting_in_log_scope<T>(scope: LogScope, start: impl FnOnce() -> T) -> T {
-    match scope.nested() {
-        Some(scope) => LOG_SCOPE.sync_scope(scope, start),
-        None => start(),
-    }
+    LOG_SCOPE.sync_scope(scope.nested(), start)
 }
 
 /// `fut` in the current task's host context and log scope, for a task spawned with them.
