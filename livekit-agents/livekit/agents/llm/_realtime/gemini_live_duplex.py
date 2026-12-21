@@ -92,8 +92,9 @@ _MAX_INLINED_SCHEMA_DEPTH = 64
 # the model's own silence: digital zeros at connect, then noise up to this RMS between turns.
 # An adaptive gate would learn the zeros as its floor and never close on the noise.
 _OUTPUT_SILENCE_RMS = 0.0007
-# events for the interaction a dropped connection carried; the next one never issued them
-_STALE_ON_RECONNECT = frozenset({"input.audio.append", "input.video.append"})
+# events for the interaction a dropped connection carried: the next one never heard that input,
+# and is created with the tools an update carried
+_STALE_ON_RECONNECT = frozenset({"input.audio.append", "input.video.append", "interaction.update"})
 
 DEFAULT_IMAGE_ENCODE_OPTIONS = images.EncodeOptions(
     format="JPEG",
@@ -145,9 +146,9 @@ class GeminiLiveDuplexModel(llm.DuplexModel):
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
         """
-        Instructions, voice and tools are fixed once the session starts. The model takes no text
-        mid-session: the conversation so far is seeded when an interaction is created, and the
-        model greets the caller only if its instructions say to.
+        Instructions, voice and provider tools are fixed once the session starts; function tools
+        can change. The model takes no text mid-session: the conversation so far is seeded when an
+        interaction is created, and the model greets the caller only if its instructions say to.
 
         Args:
             model: Model name, sent as ``models/<model>``.
@@ -167,9 +168,13 @@ class GeminiLiveDuplexModel(llm.DuplexModel):
                 user_transcription=True,
                 # the bundled reasoning model speaks the result of a call on its own
                 auto_tool_reply_generation=True,
+                # the reasoning model waits on the result, so it goes out as soon as the tool
+                # returns rather than after the filler that carried the call
+                eager_tool_outputs=True,
                 mutable_chat_context=False,
                 mutable_instructions=False,
-                mutable_tools=False,
+                # function tools can change mid-session; Google Search and instructions cannot
+                mutable_tools=True,
             )
         )
         if is_given(language) and LanguageCode(language) != LanguageCode(_SUPPORTED_LANGUAGE):
@@ -247,7 +252,7 @@ class GeminiLiveDuplexSession(
             INPUT_SAMPLE_RATE, NUM_CHANNELS, samples_per_channel=_KEEPALIVE_SAMPLES
         )
 
-        # interaction.create carries the whole configuration; nothing changes after it
+        # interaction.create carries the whole configuration; only function tools change after it
         self._create_sent = False
         self._created_fut: asyncio.Future[None] = asyncio.Future()
         self._interaction_id: str | None = None
@@ -270,8 +275,6 @@ class GeminiLiveDuplexSession(
         # the framework's call_id of each queued result, by the interaction's
         self._result_lk_ids: dict[str, str] = {}
         self._tools_warned = False
-        # the tools interaction.create carried, as compared by _update_tools
-        self._sent_tools: set[str] = set()
         # the conversation so far, seeded into every interaction this session creates
         self._history = llm.ChatContext.empty()
         # the server announced it will close the connection; that close is no failure
@@ -311,7 +314,6 @@ class GeminiLiveDuplexSession(
         if steps := _input_steps(self._history):
             event["input"] = steps
             event["input_mode"] = "silent"
-        self._sent_tools = _tool_set(tools)
 
         generation_config: dict[str, Any] = {}
         if self._opts.voice or self._opts.language:
@@ -984,18 +986,19 @@ class GeminiLiveDuplexSession(
 
     async def _update_tools(self, tools: list[llm.Tool]) -> None:
         new_tools = llm.ToolContext(tools)
-        # compared as sent, so a changed schema or provider tool counts too
-        if self._create_sent and (
-            _tool_set(
-                _build_tools(
-                    new_tools.flatten(), warn=False, provider_tool=self._provider_tool_schema
+        if self._create_sent and new_tools != self._tools:
+            # the server refuses to add or remove a hosted tool mid-session
+            if {t.id for t in new_tools.provider_tools} != {
+                t.id for t in self._tools.provider_tools
+            }:
+                raise llm.RealtimeError(
+                    "Gemini Live Duplex hosted tools such as Google Search are immutable after "
+                    "the interaction starts; only function tools can change"
                 )
+            tools_wire = _build_tools(
+                new_tools.flatten(), warn=False, provider_tool=self._provider_tool_schema
             )
-            != self._sent_tools
-        ):
-            raise llm.RealtimeError(
-                "Gemini Live Duplex tools are immutable after the interaction starts"
-            )
+            self.send_event({"event_type": "interaction.update", "tools": tools_wire})
         self._tools = new_tools
 
     async def _append_items(self, items: list[llm.ChatItem]) -> None:
@@ -1136,11 +1139,6 @@ def _input_steps(chat_ctx: llm.ChatContext) -> list[dict[str, Any]]:
                 }
             )
     return steps
-
-
-def _tool_set(tools: list[dict[str, Any]]) -> set[str]:
-    """The tools as sent, in any order."""
-    return {json.dumps(t, sort_keys=True) for t in tools}
 
 
 _SCHEMA_DEFS = ("$defs", "definitions")
