@@ -1,0 +1,45 @@
+rust/crates/lk-agents-abi/src/voice/room_owner.rs
+  s_bcc348a70aa2a3::t_82c929b1841749 16-17,20
+rust/crates/lk-agents-abi/src/worker/ipc_host.rs
+  s_bcc348a70aa2a3::t_ce3266e36e5fb8 361-364
+rust/crates/lk-agents-fuzz/tests/regressions/room/participant.rs
+  s_bcc348a70aa2a3::t_5a83691b258038 56-82
+rust/crates/lk-agents-runtime/src/room_io/owner.rs
+  s_bcc348a70aa2a3::t_303eb0994b56c2 29,354-355,469-471,478
+rust/crates/lk-agents-runtime/src/voice/mod.rs
+  s_bcc348a70aa2a3::t_a781bf43719885 253,323-335
+rust/crates/lk-agents-runtime/src/voice/session/builder.rs
+  s_bcc348a70aa2a3::t_ec47da1f8a0904 45-46,182-183,272,519
+rust/crates/lk-agents-runtime/src/voice/session/mod.rs
+  s_bcc348a70aa2a3::t_b7e0ec128639dc 318,343
+rust/crates/lk-agents-runtime/src/voice/session/session_tests.rs
+  s_bcc348a70aa2a3::t_77dd0053c7a1d6 741
+rust/crates/lk-agents-voice/src/agent_session/machine/activity/spans_tests.rs
+  s_bcc348a70aa2a3::t_d3c5466a007003 283
+rust/crates/lk-agents-voice/src/agent_session/room.rs
+  s_bcc348a70aa2a3::t_76afefdbb94ffa 119
+rust/crates/lk-agents-voice/src/room_io/machine/attachment.rs
+  s_bcc348a70aa2a3::t_c93ffefac847c0 78-82,88
+rust/crates/lk-agents-worker/src/ipc/job_run.rs
+  s_bcc348a70aa2a3::t_3fec77f2e805ab 123-125,131-133,152-156,264-265,271-275,277
+rust/crates/lk-agents-worker/src/ipc/job_run_tests.rs
+  s_bcc348a70aa2a3::t_4d7fa091fb9210 749-784
+rust/crates/lk-agents-worker/src/worker/jobs_thread_tests.rs
+  s_bcc348a70aa2a3::t_4be3c9eb00130b 118
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "40bec112d840493df6dc07f972f061d4690179f0",
+  "prompts": {},
+  "sessions": {
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
