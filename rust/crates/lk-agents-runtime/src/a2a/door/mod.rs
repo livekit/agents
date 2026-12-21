@@ -27,7 +27,6 @@ use lk_agents_storage::thread::db::TaskQuery;
 use lk_agents_storage::thread::schema::TaskRow;
 use lk_agents_storage::{Thread, shortuuid};
 use parking_lot::Mutex as BudgetMutex;
-use serde::Deserialize as _;
 use std::any::Any;
 use std::sync::Arc;
 use stream::Sender;
@@ -37,6 +36,9 @@ use tokio_util::sync::CancellationToken;
 // Dropping a response's observer leaves accepted work owned by the door.
 
 const RESPONSE_CAPACITY: usize = 64;
+/// How long a terminal task's open stream is watched for its turn's last events before a
+/// subscription ends with the stored status.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What a sent message's turn runs its handler in.
 struct TurnCall {
@@ -352,7 +354,9 @@ impl Inner {
     /// it without closing the stream, and a stream that failed a write is closed early. A question
     /// leaves it open for the answer's turn. So a read that waits out its long-poll with nothing
     /// new, or ends at a question, looks at the task, and a subscription that ends without having
-    /// sent the status it ends at sends the task's status as stored, without a cursor.
+    /// sent the status it ends at sends the task's status as stored, without a cursor. A turn
+    /// stores its terminal status before its last events reach the stream, so a terminal task
+    /// whose stream is open ends the subscription only once [`SETTLE`] passes with nothing new.
     async fn subscribe(
         &self,
         id: JsonRpcId,
@@ -396,7 +400,7 @@ impl Inner {
             };
             let idle = batch.records.is_empty();
             for (cursor, record) in batch.records {
-                (ended, asked) = match status_state(&record) {
+                (ended, asked) = match stream::status_state(&record) {
                     Some(state) if state.is_terminal() => (true, false),
                     Some(a2a::TaskState::InputRequired | a2a::TaskState::AuthRequired) => {
                         (true, true)
@@ -405,27 +409,32 @@ impl Inner {
                 };
                 sender.send(Ok(wire::success(id.clone(), record, Some(&cursor)))).await;
             }
+            offset = batch.next;
             let row = if batch.closed || idle || asked {
                 self.task_row(principal, task).await?
             } else {
                 None
             };
-            let terminal = row.as_ref().is_some_and(|row| row.status.is_terminal());
-            // A question ends the subscription once nothing follows it: an earlier question,
+            let stored = row.as_ref().map(|row| row.status);
+            let terminal = stored.is_some_and(TaskState::is_terminal);
+            let questioned = stored == Some(TaskState::InputRequired);
+            // A terminal or waiting task ends the subscription once nothing follows in the
+            // stream: its last events may still be on their way, and an earlier question,
             // replayed, is followed by its answer's turn.
-            let waiting = !batch.closed
-                && !terminal
-                && row.as_ref().is_some_and(|row| row.status == TaskState::InputRequired)
-                && (idle
-                    || streams
-                        .read(&task.id, &batch.next, false)
-                        .await
-                        .is_ok_and(|after| after.records.is_empty()));
-            if batch.closed || terminal || waiting {
+            let settled = batch.closed
+                || !(terminal || questioned)
+                || self.settled(&streams, &task.id, &offset, terminal).await;
+            if batch.closed || ((terminal || questioned) && settled) {
                 // Whether the last event sent was the status it ends at.
-                let told = if waiting { asked } else { ended && !asked };
+                let told = if terminal {
+                    ended && !asked
+                } else if questioned {
+                    asked
+                } else {
+                    ended
+                };
                 if let Some(row) = row.filter(|_| !told) {
-                    let last = if terminal || waiting {
+                    let last = if terminal || questioned {
                         wire::final_status(&row, &task.context_id)
                     } else {
                         a2a::StreamResponse::Task(wire::task(&row, &task.context_id, Some(0), true))
@@ -434,7 +443,36 @@ impl Inner {
                 }
                 return Ok(());
             }
-            offset = batch.next;
+        }
+    }
+
+    /// Whether `task_id`'s stream has nothing after `offset`: now, for a question; for a
+    /// terminal task, through [`SETTLE`], so a turn's last events reach it first. A read that
+    /// fails is not settled: the next long-poll reports its error.
+    async fn settled(
+        &self,
+        streams: &task_streams::TaskStreams,
+        task_id: &str,
+        offset: &str,
+        terminal: bool,
+    ) -> bool {
+        let after = if terminal {
+            match lk_agents_abi::timeout(&*self.clock, SETTLE, streams.read(task_id, offset, true))
+                .await
+            {
+                Ok(after) => after,
+                // Nothing came within it.
+                Err(_) => return true,
+            }
+        } else {
+            streams.read(task_id, offset, false).await
+        };
+        match after {
+            Ok(after) => after.records.is_empty() && !after.closed,
+            Err(error) => {
+                log::debug!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream look-ahead failed");
+                false
+            }
         }
     }
 
@@ -565,9 +603,12 @@ impl Inner {
             context.clone(),
             continuing,
             streaming.then_some(sender.clone()),
-            streams
-                .zip(spawner.as_deref())
-                .map(|(streams, spawner)| (streams, spawner, &self.owner)),
+            streams.zip(spawner.as_deref()).map(|(streams, spawner)| stream::Keeping {
+                streams,
+                spawner,
+                owner: &self.owner,
+                clock: self.clock.clone(),
+            }),
         ));
         let turn = Turn {
             server: self.server.clone(),
@@ -597,14 +638,6 @@ impl Inner {
             }
             Err(error) => Err(error.into()),
         }
-    }
-}
-
-/// The state `record` reports, when it is a status update.
-fn status_state(record: &serde_json::Value) -> Option<a2a::TaskState> {
-    match a2a::StreamResponse::deserialize(record) {
-        Ok(a2a::StreamResponse::StatusUpdate(update)) => Some(update.status.state),
-        _ => None,
     }
 }
 

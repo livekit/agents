@@ -74,6 +74,9 @@ impl TaskStreams {
             };
             Ok(Answer { status, next, closed, body })
         };
+        // A write dropped mid-request by the deadline is left Uncertain, and its stream is closed
+        // after it: an append carries its producer's sequence, so agentstore applies it once even
+        // when it did arrive, and no later append of that producer is attempted.
         lk_agents_abi::timeout(&*self.clock, limit, exchange).await.unwrap_or_else(|_| {
             Err(lost(write, format!("stream {task_id}: no answer within {limit:?}")))
         })

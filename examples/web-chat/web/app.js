@@ -101,8 +101,13 @@ class Answer {
     if (parts && !this.text) this.bubble.textContent = parts.map((p) => p.text ?? "").join("");
   }
 
-  // Applies every event of `res` until it ends. Throws when the connection drops.
+  // Applies every event of `res` until it ends. Throws when the connection drops, and when the
+  // agent answers with a JSON-RPC error instead of an event stream (a refused subscription).
   async read(res) {
+    if (!res.headers.get("Content-Type")?.startsWith("text/event-stream")) {
+      const { error } = await res.json();
+      throw Object.assign(new Error(error?.message ?? "no answer stream"), { rpc: true });
+    }
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = "";
     let id = null;
@@ -145,6 +150,8 @@ class Answer {
         await (attempt === 0 && res ? this.read(res) : this.resume());
         break;
       } catch (err) {
+        // Refused: resuming again would be refused too.
+        if (err.rpc) delete localStorage.pending;
         if (err.rpc || !this.task || attempt >= 5) throw err;
         this.bubble.classList.add("pending");
         await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));

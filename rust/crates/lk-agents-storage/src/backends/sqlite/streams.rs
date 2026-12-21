@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lk_agents_abi::Clock;
-use lk_agents_net::signal::{self, Cell, Producer};
+use lk_agents_net::signal::Shared;
 use serde_json::Value;
 
 use crate::sql::{Bind, Cells, Statement, statement};
@@ -97,8 +97,7 @@ pub struct LocalStreams {
     conn: Arc<FileConnection>,
     clock: Arc<dyn Clock>,
     /// Counts the appends, closes and deletes made in this process; its readers wake on each.
-    appended: Arc<Producer<u64>>,
-    changes: Cell<u64>,
+    appended: Arc<Shared<u64>>,
 }
 
 impl std::fmt::Debug for LocalStreams {
@@ -113,8 +112,7 @@ impl LocalStreams {
         let clock = workers.clock().clone();
         let conn = FileConnection::open(directory.join("streams.sqlite"), true, workers).await?;
         conn.batch(SCHEMA.into_iter().map(Statement::ddl).collect()).await?;
-        let (appended, changes) = signal::signal(0);
-        Ok(Self { conn: Arc::new(conn), clock, appended: Arc::new(appended), changes })
+        Ok(Self { conn: Arc::new(conn), clock, appended: Arc::new(Shared::new(0)) })
     }
 
     /// One publisher's writer of `task_id`'s stream, which belongs to `thread_id`.
@@ -139,7 +137,7 @@ impl LocalStreams {
         let until = self.clock.now().saturating_add(LIVE_WAIT);
         loop {
             // Taken before reading, so an append between the read and the wait wakes it.
-            let seen = self.changes.get();
+            let seen = self.appended.with(|n| *n);
 
             // `closed` first: when it is set, every record is already there.
             let closed = self.closed(task_id).await?;
@@ -163,7 +161,7 @@ impl LocalStreams {
             }
             let poll = self.clock.wait_until(now.saturating_add(POLL).min(until));
             tokio::select! {
-                () = self.changes.until(move |n| *n != seen) => {}
+                () = self.appended.wait_until(move |n| (*n != seen).then_some(())) => {}
                 () = poll => {}
             }
         }

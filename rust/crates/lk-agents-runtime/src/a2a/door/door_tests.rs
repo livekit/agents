@@ -853,6 +853,62 @@ async fn a_resent_message_does_not_write_its_task_stream_again() {
     store.close().await;
 }
 
+/// A continuation keeps nothing on a stream that does not end at its question, as after a lost
+/// write whose close failed too: it closes the stream there, and a replay stops at the gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_continuation_does_not_append_across_an_open_gap() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(AskingHost));
+    let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = asked[0].1["task"].clone();
+    let (id, context) = (task["id"].as_str().unwrap(), task["contextId"].as_str().unwrap());
+    // A record after the question stands for a stream that lost the question and stayed open.
+    let streams = store.namespace.task_streams().await.unwrap().unwrap();
+    let stray = json!({"task": task});
+    streams
+        .writer(id, context, shortuuid("prd_"))
+        .append(std::slice::from_ref(&stray), false)
+        .await
+        .unwrap();
+    let answered = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "answer", "contextId": context, "taskId": id, "role": "ROLE_USER", "parts": [{"text": "Ada"}]}})).await;
+    assert!(answered.iter().all(|(cursor, _)| cursor.is_none()), "{answered:?}");
+    assert_eq!(state(&answered.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
+    let replay = frames(&door, "SubscribeToTask", json!({"id": id, "contextId": context})).await;
+    let (kept, last) = replay.split_at(replay.len() - 1);
+    assert_eq!(kept.len(), asked.len() + 1);
+    assert_eq!(kept[..asked.len()], asked[..]);
+    assert_eq!(kept[asked.len()].1, stray);
+    assert_eq!(last[0].0, None);
+    assert_eq!(state(&last[0].1), Some("TASK_STATE_COMPLETED"));
+    door.aclose().await;
+    store.close().await;
+}
+
+/// A batch kept while an append was in flight reaches an observer that reads, if slowly: it is
+/// sent as the observer makes room, never detached for arriving at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_batch_waits_for_a_slow_reader_instead_of_detaching_it() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(BurstHost));
+    let response = door
+        .dispatch(body("SendStreamingMessage", json!({"message": {"messageId": "go", "role": "ROLE_USER", "parts": [{"text": "go"}]}})), principal(true), None, None, None, None, None)
+        .await;
+    let mut results = Vec::new();
+    let read = async {
+        while let Some(frame) = response.next().await.unwrap() {
+            let envelope: JsonRpcResponse = serde_json::from_str(&frame.json).unwrap();
+            assert!(envelope.error.is_none(), "{:?}", envelope.error);
+            results.push(serde_json::to_value(envelope.result.unwrap()).unwrap());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), read).await.expect("the response ends");
+    assert!(results.len() > 100);
+    assert_eq!(state(results.last().unwrap()), Some("TASK_STATE_COMPLETED"));
+    door.aclose().await;
+    store.close().await;
+}
+
 lk_agents_storage::contract!(
     create_requires_write_before_allocating_a_thread,
     live_streams_have_no_replay_cursor_and_subscriptions_are_unsupported,

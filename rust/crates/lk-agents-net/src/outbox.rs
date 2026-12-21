@@ -52,6 +52,12 @@ impl<T> Outbox<T> {
         self.0.try_send(value).is_ok()
     }
 
+    /// Until the queue has room for `n` values: `false` once the receiver left. Cancel-safe.
+    pub async fn room(&self, n: usize) -> bool {
+        // The permits return the room as they drop.
+        self.0.reserve_many(n).await.is_ok()
+    }
+
     /// The receiver left.
     pub fn is_closed(&self) -> bool {
         self.0.is_closed()
