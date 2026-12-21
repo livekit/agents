@@ -144,6 +144,8 @@ pub struct Cx {
     current: Option<Current>,
     job: Option<JobKey>,
     conversation: Option<Arc<str>>,
+    /// The conversation thread the work under this context belongs to, set once at its entry.
+    thread: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy)]
@@ -157,7 +159,8 @@ struct Current {
 impl Cx {
     /// No span: a host call made under it runs with no current span, and spans opened under it
     /// record nothing.
-    pub const NONE: Cx = Cx { recorder: None, current: None, job: None, conversation: None };
+    pub const NONE: Cx =
+        Cx { recorder: None, current: None, job: None, conversation: None, thread: None };
 
     /// A context with no current span, outside any job, recording to `recorder`.
     pub fn root(recorder: Arc<dyn Recorder>) -> Cx {
@@ -200,8 +203,23 @@ impl Cx {
         self.job.as_ref()
     }
 
+    /// `gen_ai.conversation.id`: the thread, else the fallback `with_conversation` set.
     pub fn conversation(&self) -> Option<&str> {
-        self.conversation.as_deref()
+        self.thread().or(self.conversation.as_deref())
+    }
+
+    /// The resolved conversation thread: `lk.thread_id` on this context's spans and logs.
+    pub fn thread(&self) -> Option<&str> {
+        self.thread.as_deref()
+    }
+
+    /// The same context in `thread`, which an entry (a call, a run, an A2A turn) resolved; `None`
+    /// keeps the thread the context already has.
+    pub fn with_thread(mut self, thread: Option<&str>) -> Cx {
+        if let Some(thread) = thread.filter(|id| !id.is_empty()) {
+            self.thread = Some(Arc::from(thread));
+        }
+        self
     }
 
     /// The same context, recording for `job`.
