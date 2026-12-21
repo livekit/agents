@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
+import json
 import logging
 import sys
 import types
@@ -16,11 +18,12 @@ import pytest
 from aiohttp import web
 
 from livekit import api
-from livekit.agents import Agent, JobContext, Plugin, VoiceSession, _core
+from livekit.agents import Agent, JobContext, Plugin, VoiceSession, _core, cli
 from livekit.agents.beta import EndCallTool, ToolCalledEvent
 from livekit.agents.http import client as http
 from livekit.agents.ipc import load_preload_modules
 from livekit.agents.job import get_job_context
+from livekit.agents.storage import Storage
 from livekit.agents.voice import CloseEvent
 from livekit.protocol import agent, models
 from tests.fakes import FakeLLM, tool_call
@@ -28,6 +31,45 @@ from tests.fakes import FakeLLM, tool_call
 from .conftest import RunJob
 
 KEY, SECRET = "server-key", "server-secret-at-least-32-bytes-long"
+
+
+@pytest.mark.parametrize("resolved", [True, False])
+async def test_job_logs_carry_only_the_resolved_thread(
+    run_job: RunJob,
+    thread_storage: Storage,
+    caplog: pytest.LogCaptureFixture,
+    resolved: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A job's log lines carry `lk.thread_id` once its thread resolved, over a caller's own
+    value for that key, and the SDK adds none for a thread that did not resolve."""
+    thread_id = (
+        (await thread_storage.threads.create_thread()).thread_id if resolved else "AT_missing"
+    )
+
+    async def entrypoint(ctx: JobContext) -> None:
+        logging.getLogger("app").warning("plain")
+        logging.getLogger("app").warning("inside job", extra={"lk.thread_id": "AT_requested"})
+        ctx.shutdown("done")
+
+    job = agent.Job(id="AJ_logs", room=models.Room(name="logs"), thread_id=thread_id)
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    handler = cli.setup_logging("info", "json")
+    try:
+        await run_job(entrypoint, job, storage=thread_storage)
+        logging.getLogger("app").warning("outside job")
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+    [logged] = [json.loads(line) for line in output.getvalue().splitlines() if "plain" in line]
+    assert "thread_id" not in logged
+    assert logged.get("lk.thread_id") == (thread_id if resolved else None)
+    plain, inside, outside = [r for r in caplog.records if r.name == "app"]
+    assert getattr(plain, "lk.thread_id", None) == (thread_id if resolved else None)
+    # The SDK owns the key once it has a thread; without one it leaves a caller's value alone.
+    assert getattr(inside, "lk.thread_id") == (thread_id if resolved else "AT_requested")
+    assert not hasattr(outside, "lk.thread_id")
 
 
 @pytest.fixture

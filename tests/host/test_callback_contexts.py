@@ -8,6 +8,7 @@ import base64
 import contextvars
 import gzip
 import json
+import logging
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
@@ -35,6 +36,7 @@ from livekit.agents import (
     SessionState,
     TextSession,
     VoiceSession,
+    _core,
     llm,
     persisted,
     telemetry,
@@ -54,6 +56,7 @@ from tests.fakes import (
     FakeVAD,
     Hang,
     tool_call,
+    until,
 )
 
 from .a2a_door import message_send
@@ -176,6 +179,7 @@ class Booking:
 
 async def test_a_calls_tools_get_the_sessions_context_object_and_thread(
     thread_storage: Storage,
+    collector: Collector,
 ) -> None:
     """A `VoiceSession`'s tools receive its very `context` object and its thread."""
     thread_id = (await thread_storage.threads.create_thread()).thread_id
@@ -187,7 +191,8 @@ async def test_a_calls_tools_get_the_sessions_context_object_and_thread(
     async def note(ctx: RunContext[Booking]) -> str:
         """Note the booking."""
         assert ctx.thread is not None
-        seen.append((ctx.context, ctx.thread.id))
+        with collector.tracer.start_as_current_span("app.note"):
+            seen.append((ctx.context, ctx.thread.id))
         return "noted"
 
     model = FakeLLM([tool_call("note"), "ok"])
@@ -199,6 +204,10 @@ async def test_a_calls_tools_get_the_sessions_context_object_and_thread(
     [(context, seen_thread)] = seen
     assert context is booking
     assert seen_thread == thread_id
+    await collector.exported("agent_session", "agent_turn", "function_tool", "app.note")
+    for span in collector.spans.values():
+        # A thread handle alone opens no partition, so no thread resolved.
+        assert "lk.thread_id" not in {a["key"] for a in span.get("attributes", [])}, span["name"]
 
 
 async def test_a_child_agent_shares_its_parents_context_object() -> None:
@@ -896,3 +905,148 @@ async def test_framework_shutdown_leaves_the_applications_tracer_provider_open(
     labels = [{a["key"]: a["value"] for a in span.get("attributes", [])} for span in jobs]
     assert len(jobs) == 2
     assert all(label["customer.label"]["stringValue"] == "kept" for label in labels)
+
+
+# -- a call's thread: on its spans and log lines once resolved, omitted before and without one
+
+
+class BrokenInput(FakeAudioInput):
+    """An audio input whose first read fails, which the core reports with a warning of its own."""
+
+    async def __anext__(self) -> rtc.AudioFrame:
+        raise RuntimeError("input probe")
+
+
+def _thread_of(span: OtlpSpan) -> str | None:
+    fields = {a["key"]: a["value"] for a in span.get("attributes", [])}
+    return fields["lk.thread_id"]["stringValue"] if "lk.thread_id" in fields else None
+
+
+@pytest.mark.parametrize("resolved", [True, False])
+async def test_a_jobs_spans_and_logs_carry_its_thread_once_resolved(
+    collector: Collector,
+    run_job: RunJob,
+    thread_storage: Storage,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    resolved: bool,
+) -> None:
+    """Everything under a call inherits the job's thread: the entrypoint, the session it starts
+    and that session's tools. What ran before the thread resolved carries none."""
+    from livekit.agents.ipc import child
+
+    logger = logging.getLogger("test.job_thread")
+    thread_id = (await thread_storage.threads.create_thread()).thread_id
+
+    async def resolve(
+        storage: Storage, job: agent_proto.Job, *, partition_key: str
+    ) -> Thread | None:
+        assert job.thread_id == "AT_requested"
+        logger.warning("resolving")
+        with collector.tracer.start_as_current_span("app.resolving"):
+            return Thread(storage, thread_id, partition_key=partition_key) if resolved else None
+
+    async def entrypoint(ctx: JobContext) -> None:
+        with collector.tracer.start_as_current_span("app.running"):
+            logger.warning("running")
+        agent = Agent(name="desk", instructions="Help.")
+
+        @agent.tool
+        async def hello() -> str:
+            """Say hello."""
+            with collector.tracer.start_as_current_span("app.hello"):
+                logger.warning("in tool")
+            return "hello"
+
+        async with VoiceSession(llm=FakeLLM([tool_call("hello"), "ok"])) as session:
+            await session.start(agent)
+            await session.generate_reply(user_input="go")
+        ctx.shutdown("done")
+
+    monkeypatch.setattr(child, "_call_thread", resolve)
+    job = agent_proto.Job(id="AJ_resolved", thread_id="AT_requested", agent_name="desk")
+    await run_job(entrypoint, job, storage=thread_storage)
+
+    before, running, in_tool = [r for r in caplog.records if r.name == logger.name]
+    expected = thread_id if resolved else None
+    assert not hasattr(before, "lk.thread_id")
+    assert getattr(running, "lk.thread_id", None) == expected
+    assert getattr(in_tool, "lk.thread_id", None) == expected
+    await collector.exported(
+        "app.resolving",
+        "job_entrypoint",
+        "app.running",
+        "agent_session",
+        "agent_turn",
+        "llm_node",
+        "function_tool",
+        "app.hello",
+    )
+    for span in collector.spans.values():
+        if span["name"] == "app.resolving":
+            assert _thread_of(span) is None
+        else:
+            assert _thread_of(span) == expected, span["name"]
+
+
+@pytest.mark.parametrize("bound", [True, False])
+async def test_a_native_warning_carries_the_thread_the_sessions_storage_resolved(
+    thread_storage: Storage, caplog: pytest.LogCaptureFixture, bound: bool
+) -> None:
+    """A warning the core logs from one of the session's tasks, forwarded from the core's own
+    thread, carries the thread the session's start resolved; a thread handle alone resolves
+    none."""
+    thread_id = (await thread_storage.threads.create_thread()).thread_id
+    thread = Thread(thread_storage, thread_id, partition_key="desk")
+    store = None
+    if bound:
+        activation = await _core._core_ContextStores(thread_storage.threads).bound(
+            thread_id, "desk"
+        )
+        store = ContextStore(activation=activation, thread=thread)
+    async with VoiceSession(
+        vad=FakeVAD(),
+        stt=FakeSTT(["x"]),
+        llm=FakeLLM(["ok"]),
+        tts=FakeTTS(),
+        aec_warmup_duration=None,
+        thread=thread,
+        context=store.bind() if store else None,
+    ) as session:
+        session.input.audio = BrokenInput()
+        session.output.audio = FakeAudioOutput()
+        await session.start(Agent(instructions="Help."))
+        await until(lambda: "audio input failed" in caplog.text, "missing native warning")
+    if store:
+        store._close()
+    record = next(r for r in caplog.records if "audio input failed" in r.getMessage())
+    assert getattr(record, "lk.thread_id", None) == (thread_id if bound else None)
+
+
+async def test_a_native_warning_from_a_synchronously_started_task_carries_the_jobs_thread(
+    run_job: RunJob, thread_storage: Storage, caplog: pytest.LogCaptureFixture
+) -> None:
+    """`VoiceSession.start` spawns the session's startup before the awaitable it returns is
+    polled, so its tasks start outside any awaited `_core` future. A warning one of them logs
+    still carries the job's thread. The job's log filter cannot add it: it skips the lines the
+    core's own thread forwards for a job that shares its process."""
+    thread_id = (await thread_storage.threads.create_thread()).thread_id
+
+    async def entrypoint(ctx: JobContext) -> None:
+        async with VoiceSession(
+            vad=FakeVAD(),
+            stt=FakeSTT(["x"]),
+            llm=FakeLLM(["ok"]),
+            tts=FakeTTS(),
+            aec_warmup_duration=None,
+        ) as session:
+            session.input.audio = BrokenInput()
+            session.output.audio = FakeAudioOutput()
+            await session.start(Agent(instructions="Help."))
+            await until(lambda: "audio input failed" in caplog.text, "missing native warning")
+        ctx.shutdown("done")
+
+    job = agent_proto.Job(id="AJ_native", thread_id=thread_id)
+    await run_job(entrypoint, job, storage=thread_storage)
+    record = next(r for r in caplog.records if "audio input failed" in r.getMessage())
+    assert getattr(record, "lk.thread_id", None) == thread_id
