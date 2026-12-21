@@ -1,0 +1,23 @@
+docs/internals/telemetry.md
+  s_bcc348a70aa2a3::t_a1a2a9907f9fe7 283
+python/livekit-agents/livekit/agents/job.py
+  s_bcc348a70aa2a3::t_9528910e4406c3 45,169-173
+python/livekit-agents/livekit/agents/log.py
+  s_bcc348a70aa2a3::t_5c480af39b037b 78-82,89-92,96-97,106
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b356ea01168e2b0511efa442c161796c789a17d7",
+  "prompts": {},
+  "sessions": {
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
