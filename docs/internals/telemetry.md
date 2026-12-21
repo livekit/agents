@@ -280,7 +280,7 @@ installs both at one site (`with_thread` and `in_log_scope`). The scope's job id
 | --- | --- |
 | Spans | `cx.thread()` (`EverySpan`); an application span from the context variable at its start |
 | Cloud measurements, and a job's records that carry none | the job's thread in the exporter's `SessionIdentity`, stamped with the job fields and never on a resource; a record's own thread wins |
-| Python log lines | `log._add_thread`: the context variable replaces a caller's value; without one, the job's log filter fills a missing value with the job's thread |
+| Python log lines | `log._add_log_scope`: the context variable replaces a caller's value; without one, the job's log filter fills a missing value with the job's thread |
 | Rust log lines | `py_logging` stamps the line's log scope (`lk.thread_id`, `job_id`) before it queues the line; a key-value the line carries itself wins |
 
 **A host call names its span.** Every Rust → Python call goes through
