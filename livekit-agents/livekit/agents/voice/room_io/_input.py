@@ -4,6 +4,7 @@ import asyncio
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Iterable
+from contextlib import aclosing
 from typing import Any, Generic, TypeVar, cast
 
 import numpy as np
@@ -17,6 +18,7 @@ from ...log import logger
 from ...telemetry import trace_types, tracer
 from ...utils import aio, log_exceptions
 from ...utils.audio import downmix_to_mono, silence_frame
+from ...vad import VAD, VADEvent, VADEventType
 from ..io import AudioInput, VideoInput
 from ._pre_connect_audio import PreConnectAudioHandler
 from .types import NoiseCancellationParams, NoiseCancellationSelector
@@ -388,6 +390,7 @@ class _ParticipantAudioInputStream(_ParticipantInputStream[rtc.AudioFrame], Audi
         self._noise_cancellation = noise_cancellation
         self._pre_connect_audio_handler = pre_connect_audio_handler
         self._pre_connect_audio_publications: set[tuple[str, str]] = set()
+        self._capture_ch: aio.Chan[rtc.AudioFrame] | None = None
         self._apm: rtc.AudioProcessingModule | None = None
         if auto_gain_control:
             self._apm = rtc.AudioProcessingModule(auto_gain_control=True)
@@ -396,6 +399,78 @@ class _ParticipantAudioInputStream(_ParticipantInputStream[rtc.AudioFrame], Audi
     def _process_frame(self, frame: rtc.AudioFrame) -> None:
         if self._apm is not None:
             self._apm.process_stream(frame)
+
+        # A superseded forwarder can still be draining its track.
+        if self._capture_ch is not None and asyncio.current_task() is self._forward_atask:
+            self._capture_ch.send_nowait(frame)
+
+    def _stop_capture(self) -> None:
+        if self._capture_ch is not None:
+            self._capture_ch.close()
+            self._capture_ch = None
+
+    @override
+    def _close_stream(self) -> None:
+        self._stop_capture()
+        super()._close_stream()
+
+    @override
+    def on_detached(self) -> None:
+        self._stop_capture()
+        super().on_detached()
+
+    async def capture_user_utterance(self, *, vad: VAD, timeout: float) -> VADEvent | None:
+        """Run a separate detector on live frames from the current track only."""
+        forward = self._forward_atask
+        if (
+            self._closed
+            or not self._attached
+            or self._stream is None
+            or forward is None
+            or forward.done()
+        ):
+            return None
+        if self._capture_ch is not None:
+            raise RuntimeError("already capturing a user utterance")
+
+        detector = vad.stream()
+        frames = self._capture_ch = aio.Chan[rtc.AudioFrame]()
+
+        async def feed() -> None:
+            async for frame in frames:
+                if frames.closed:
+                    return
+                detector.push_frame(frame)
+
+        async def read() -> VADEvent | None:
+            async for event in detector:
+                if event.type == VADEventType.END_OF_SPEECH:
+                    return event if event.frames else None
+            return None
+
+        try:
+            async with aclosing(detector):
+                sender = asyncio.create_task(feed())
+                reader = asyncio.create_task(read())
+                try:
+                    done, _ = await asyncio.wait(
+                        (sender, reader, forward),
+                        timeout=timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    await aio.cancel_and_wait(sender, reader)
+
+            if sender in done:
+                sender.result()
+            result = reader.result() if reader in done else None
+            # A detach or replacement can race with the last VAD event, even during cleanup.
+            if frames.closed or self._closed or forward.done():
+                return None
+            return result
+        finally:
+            if self._capture_ch is frames:
+                self._stop_capture()
 
     @override
     def _create_stream(self, track: rtc.Track, participant: rtc.Participant) -> rtc.AudioStream:
