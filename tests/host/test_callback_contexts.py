@@ -1603,3 +1603,60 @@ async def test_standalone_text_has_a_channel_without_a_resolved_thread(
     for span in collector.spans.values():
         assert _thread_of(span) is None
         assert _channel_of(span) == "chat", span["name"]
+
+
+async def test_a_jobs_channel_is_the_one_its_dispatch_names(
+    collector: Collector,
+    run_job: RunJob,
+    thread_storage: Storage,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A job whose dispatch names the phone channel reports `phone`, not a call's default
+    `voice`: before its thread resolves, in its own code, on a line the core logs, on its spans
+    and on a run it starts."""
+    from livekit.agents.ipc import child
+    from livekit.agents.log import _GlobalLogFieldsFilter
+
+    logger = logging.getLogger("test.job_channel")
+
+    async def resolve(
+        storage: Storage, job: agent_proto.Job, *, partition_key: str
+    ) -> Thread | None:
+        logger.warning("resolving")
+        return None
+
+    async def entrypoint(ctx: JobContext) -> None:
+        logger.warning("running")
+        await Agent(name="desk", instructions="Help.", llm=FakeLLM(["ok"])).run("go")
+        async with VoiceSession(
+            vad=FakeVAD(),
+            stt=FakeSTT(["x"]),
+            llm=FakeLLM(["ok"]),
+            tts=FakeTTS(),
+            aec_warmup_duration=None,
+        ) as session:
+            session.input.audio = BrokenInput()
+            session.output.audio = FakeAudioOutput()
+            await session.start(Agent(instructions="Help."))
+            await until(lambda: "audio input failed" in caplog.text, "missing native warning")
+        ctx.shutdown("done")
+
+    monkeypatch.setattr(child, "_call_thread", resolve)
+    # `Job.thread_session_channel = TSC_PHONE` (field 16, value 3), which the core reads; the
+    # Python protocol package in use has no name for the field yet and keeps it as it is.
+    phone = bytes([16 << 3 & 0x7F | 0x80, 16 << 3 >> 7, 3])
+    job = agent_proto.Job.FromString(agent_proto.Job(id="AJ_phone").SerializeToString() + phone)
+    log_filter = _GlobalLogFieldsFilter()
+    caplog.handler.addFilter(log_filter)
+    try:
+        await run_job(entrypoint, job, storage=thread_storage)
+    finally:
+        caplog.handler.removeFilter(log_filter)
+
+    before, running = [r for r in caplog.records if r.name == logger.name]
+    native = next(r for r in caplog.records if "audio input failed" in r.getMessage())
+    assert [getattr(r, "lk.channel", None) for r in (before, running, native)] == ["phone"] * 3
+    await collector.exported("job_entrypoint", "agent_session", "agent_run")
+    for span in collector.spans.values():
+        assert _channel_of(span) == "phone", span["name"]

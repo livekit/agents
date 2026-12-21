@@ -7,7 +7,6 @@ pub(crate) use lk_agents_abi::telemetry::instruments::{
     WorkerProcessReadyDuration,
 };
 pub(crate) use lk_agents_abi::telemetry::record::JobKey;
-pub(crate) use lk_agents_abi::telemetry::spans::common::VOICE_CHANNEL;
 use lk_agents_abi::telemetry::spans::job::{
     EntrypointStarted, JobAccepted, JobAssigned, JobReceived, JobStartedOnServer, ProcessAssigned,
 };
@@ -103,6 +102,8 @@ pub(crate) fn start_job(
     let job = &start.info.job;
     let room = job.room.clone().unwrap_or_default();
     let key = JobKey(job.id.clone());
+    // The call's channel: its dispatch's, else `voice`.
+    let channel = lk_agents_abi::worker::job::job_channel(job);
     if let Some(exporter) = exporter() {
         if let Some(cloud) = cloud {
             exporter.configure_cloud(cloud.clone());
@@ -115,7 +116,7 @@ pub(crate) fn start_job(
                 room_name: known(&room.name),
                 agent_name: known(&job.agent_name),
                 thread_id: thread.and_then(known),
-                channel: Some(VOICE_CHANNEL.into()),
+                channel: Some(channel.clone()),
             },
         );
     }
@@ -131,7 +132,7 @@ pub(crate) fn start_job(
     );
     let parent = start.traceparent.as_deref().and_then(SpanContext::parse_traceparent);
     let cx = tracer.root().continuing(parent).with_job(Some(key.clone())).with_thread(thread);
-    let cx = cx.with_channel(Some(VOICE_CHANNEL));
+    let cx = cx.with_channel(Some(&channel));
     let started = tracer.now_nanos() as f64 / 1e9;
     let f = &start.info;
     let decl = JobEntrypoint {
@@ -198,6 +199,10 @@ mod tests {
         let traced = start_job(&tracer, None, &start, None);
         assert_eq!(traced.span.cx().thread(), None);
         assert_eq!(traced.span.cx().channel(), Some("voice"), "a call without a thread");
+        start.info.job.thread_session_channel =
+            livekit_protocol::ThreadSessionChannel::TscPhone as i32;
+        let traced = start_job(&tracer, None, &start, None);
+        assert_eq!(traced.span.cx().channel(), Some("phone"), "the dispatch's channel");
         assert_eq!(traced.span.cx().conversation(), None);
     }
 

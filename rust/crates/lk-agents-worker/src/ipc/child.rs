@@ -162,8 +162,9 @@ impl ChildChannel {
         if self.run.get().is_some() {
             return Err(running());
         }
-        // A dispatched job is a call: on the voice channel before its thread resolves.
-        let dispatched = telemetry::Cx::NONE.with_channel(Some(telemetry::VOICE_CHANNEL));
+        // A dispatched job is on its dispatch's channel before its thread resolves.
+        let channel = lk_agents_abi::worker::job::job_channel(&job.info.job);
+        let dispatched = telemetry::Cx::NONE.with_channel(Some(&channel));
         let run: Arc<dyn Any + Send + Sync> = host.start_job(&dispatched, job).await?;
         let run = run
             .downcast::<JobRun>()

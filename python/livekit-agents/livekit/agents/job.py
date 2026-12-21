@@ -169,7 +169,7 @@ class _ContextLogFieldsFilter(logging.Filter):
         _add_log_scope(
             record,
             fallback_thread=thread.id if thread is not None else None,
-            fallback_channel="voice",
+            fallback_channel=self.job_ctx._channel,
         )
 
         for key, value in self.job_ctx._log_fields.items():
@@ -210,6 +210,8 @@ class JobContext:
         self._handlers_with_filter: list[logging.Handler] = []
 
         self._thread: Thread | None = None
+        # The channel the core decided for the job as it started: its dispatch's, else `voice`.
+        self._channel: str | None = None
         self._store: ContextStore | None = None
 
         self._simulation_end_fnc: Callable[[SimulationContext], Any] | None = None

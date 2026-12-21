@@ -131,6 +131,21 @@ pub fn job_thread(job: &Job) -> Option<&str> {
     Some(job.thread_id.as_str()).filter(|id| !id.is_empty())
 }
 
+/// The channel a job's dispatch names, by its name in telemetry (`phone` for `TSC_PHONE`); none
+/// when the dispatch names none or one this build does not know.
+pub fn dispatch_channel(job: &Job) -> Option<String> {
+    use livekit_protocol::ThreadSessionChannel as Channel;
+    let channel = Channel::try_from(job.thread_session_channel).ok()?;
+    let name = channel.as_str_name().strip_prefix("TSC_")?;
+    (channel != Channel::TscUnspecified).then(|| name.to_ascii_lowercase())
+}
+
+/// The channel of a job's telemetry, decided once as the job starts: the dispatch's, else `voice`.
+pub fn job_channel(job: &Job) -> String {
+    dispatch_channel(job)
+        .unwrap_or_else(|| crate::telemetry::spans::common::VOICE_CHANNEL.to_owned())
+}
+
 /// The job as its protobuf bytes on the job process channel.
 #[cfg(feature = "serde")]
 mod proto_bytes {
@@ -202,4 +217,32 @@ pub enum ShutdownCause {
 pub struct Simulation {
     pub run_id: Option<String>,
     pub job_id: Option<String>,
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+    use livekit_protocol::ThreadSessionChannel as Channel;
+
+    // Catches: a dispatch's channel reported under another name, an unspecified or unknown one
+    // reported as anything but a call's `voice`.
+    #[test]
+    fn a_jobs_channel_is_its_dispatchs_by_name_else_voice() {
+        let channel_of = |number: i32| {
+            let job = Job { thread_session_channel: number, ..Default::default() };
+            (dispatch_channel(&job), job_channel(&job))
+        };
+        for (channel, name) in [
+            (Channel::TscVoice, "voice"),
+            (Channel::TscChat, "chat"),
+            (Channel::TscPhone, "phone"),
+            (Channel::TscSms, "sms"),
+            (Channel::TscEmail, "email"),
+            (Channel::TscA2a, "a2a"),
+        ] {
+            assert_eq!(channel_of(channel as i32), (Some(name.to_owned()), name.to_owned()));
+        }
+        assert_eq!(channel_of(Channel::TscUnspecified as i32), (None, "voice".to_owned()));
+        assert_eq!(channel_of(9_999), (None, "voice".to_owned()), "a number this build lacks");
+    }
 }

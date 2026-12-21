@@ -537,7 +537,7 @@ async fn cloud_metrics_omit_the_thread_of_a_job_without_one() {
 // Catches: the exporter assuming every recording belongs to a voice call.
 #[tokio::test]
 async fn cloud_metrics_use_only_the_recording_channel() {
-    for channel in [Some("sms"), None] {
+    for channel in [Some("phone"), None] {
         let (url, mut rx) = endpoint(ok).await;
         let exporter = exporter(Limits::default());
         exporter.configure_cloud(cloud(&url));

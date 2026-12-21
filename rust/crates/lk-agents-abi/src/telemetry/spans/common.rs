@@ -30,7 +30,7 @@ pub struct SessionIdentity {
     pub deployment_id: Option<String>,
 }
 
-/// `lk.channel` of a call.
+/// `lk.channel` of a call whose dispatch names none.
 pub const VOICE_CHANNEL: &str = "voice";
 /// `lk.channel` of a text run no request started.
 pub const CHAT_CHANNEL: &str = "chat";
@@ -71,8 +71,9 @@ pub struct EverySpan {
     /// The resolved conversation thread; omitted before it resolves and when none exists.
     #[attr(log_keys::THREAD_ID)]
     pub thread_id: Option<String>,
-    /// The channel the request arrived on: `voice`, `chat`, `delegation`, `a2a` or the one an
-    /// A2A message names.
+    /// The channel the request arrived on: a call's is its dispatch's (`voice`, `chat`, `phone`,
+    /// `sms`, `email`, `a2a`), else `voice`; `chat` for a run no request started; `delegation`,
+    /// `a2a` or the one an A2A message names.
     #[attr(log_keys::CHANNEL)]
     pub channel: Option<String>,
     /// On a recorded failure.

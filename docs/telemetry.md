@@ -323,7 +323,7 @@ thread:
 
 | Source | `lk.channel` |
 | --- | --- |
-| Call | `voice` |
+| Call | the channel its dispatch names (`voice`, `chat`, `phone`, `sms`, `email`, `a2a`), else `voice` |
 | Text run that no request started | `chat` |
 | A2A delegation | `delegation` |
 | A2A message | the non-empty string it names (`sms`, `whatsapp`, `email`, or your own) |

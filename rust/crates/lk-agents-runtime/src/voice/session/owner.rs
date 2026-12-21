@@ -602,9 +602,10 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
                     None => (None, Default::default()),
                 };
                 let trace = self.0.env.tracer.root().continuing(cx.span()).with_job(job);
-                // The session's entry: a call is on the voice channel, whoever starts it.
-                let trace =
-                    trace.with_thread(cx.thread()).with_channel(Some(telemetry::VOICE_CHANNEL));
+                // The session's entry: on its caller's channel (the job's, from its dispatch),
+                // and on the voice channel when it has none to inherit.
+                let channel = cx.channel().unwrap_or(telemetry::VOICE_CHANNEL);
+                let trace = trace.with_thread(cx.thread()).with_channel(Some(channel));
                 // Reserved here: the room connects and toolsets set up under them before the
                 // driver opens them.
                 let cx = &trace;

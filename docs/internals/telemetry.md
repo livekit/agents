@@ -265,7 +265,7 @@ the two fields separately. Each entry decides it once:
 
 | Entry | Channel | Decided in |
 | --- | --- | --- |
-| Call | `voice` | `ipc/child.rs` (the dispatch, before the thread resolves), `ipc/telemetry.rs::start_job`, `SessionOwner::start` |
+| Call | the dispatch's channel (`Job.thread_session_channel`: `voice`, `chat`, `phone`, `sms`, `email`, `a2a`), else `voice` | `worker::job::job_channel`, once as the job starts: `ipc/child.rs` (before the thread resolves) and `ipc/telemetry.rs::start_job`. `SessionOwner::start` keeps its caller's and uses `voice` when it has none. Python keeps the value the core activated (`JobContext._channel`) for its log filter's fallback |
 | Text run | the caller's, else `chat` | `RunResources::run_cx`, at `run_stream` |
 | A2A turn | `policy::channel_of` its message: `delegation` first, then the name it gives, else `a2a` | `Turn::run_message`; the door sets it on `a2a_request` |
 | A2A handler | its batch's last message's; a live handler's own message's | `Turn`, where it opens the handler |
