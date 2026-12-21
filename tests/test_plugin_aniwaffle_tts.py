@@ -1,0 +1,450 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+from collections.abc import AsyncIterator
+from typing import Any, cast
+from unittest.mock import AsyncMock, Mock
+
+import aiohttp
+import pytest
+
+from livekit.agents import (
+    APIConnectionError,
+    APIConnectOptions,
+    APIError,
+    APIStatusError,
+    APITimeoutError,
+)
+from livekit.agents.tts import SynthesizedAudio
+from livekit.plugins import aniwaffle
+from livekit.plugins.aniwaffle.tts import _MarkupFilter
+
+pytestmark = pytest.mark.unit
+
+NO_RETRY = APIConnectOptions(max_retry=0, timeout=2.0)
+
+
+class FakeAniwaffle:
+    """In-memory aiohttp session. A stop produces 60 ms of PCM or a scripted API error."""
+
+    def __init__(
+        self,
+        *,
+        error: dict[str, Any] | None = None,
+        handshake_status: int | None = None,
+    ) -> None:
+        self.error = error
+        self.handshake_status = handshake_status
+        self.events: list[dict[str, Any]] = []
+        self.pcm = b"\x01\x00" * 24000
+        self.bodies: list[dict[str, Any]] = []
+        self.text_ready = asyncio.Event()
+        self.closed = 0
+        self.timeout_before_stop = False
+        self.timeout_after_stop = False
+        self.timeout_seen = asyncio.Event()
+        self.disconnect = False
+        self.audio_overrides: dict[str, Any] = {}
+        self.headers = {
+            "Content-Type": "audio/pcm;rate=24000;channels=1",
+            "X-Audio-Format": "pcm_24000",
+            "X-Audio-Channels": "1",
+            "X-Request-Id": "rq_1",
+        }
+
+    async def ws_connect(
+        self, url: str, *, headers: dict[str, str], **kwargs: object
+    ) -> FakeSocket:
+        assert url == "wss://aniwaffle.com/v1/tts/stream"
+        assert headers["Authorization"] == "Bearer test-key"
+        if self.handshake_status:
+            raise aiohttp.WSServerHandshakeError(Mock(), (), status=self.handshake_status)
+        return FakeSocket(self)
+
+    @contextlib.asynccontextmanager
+    async def post(
+        self, url: str, *, headers: dict[str, str], json: dict[str, Any], **kwargs: object
+    ) -> AsyncIterator[Mock]:
+        assert url == "https://aniwaffle.com/v1/tts"
+        assert headers["Authorization"] == "Bearer test-key"
+        assert kwargs["allow_redirects"] is False
+        self.bodies.append(json)
+
+        async def chunks() -> AsyncIterator[tuple[bytes, bool]]:
+            yield self.pcm, True
+
+        response = Mock(
+            status=400 if self.error else 200,
+            headers=self.headers,
+            content_type=self.headers["Content-Type"].split(";")[0],
+        )
+        response.json = AsyncMock(return_value={"request_id": "rq_1", **(self.error or {})})
+        response.content.iter_chunks = chunks
+        yield response
+
+    def texts(self) -> list[str]:
+        return [e.get("text", "|") for e in self.events if e["event"] in ("text", "flush")]
+
+
+class FakeSocket:
+    close_code = 1000
+
+    def __init__(self, api: FakeAniwaffle) -> None:
+        self.api = api
+        self.inbox: asyncio.Queue[aiohttp.WSMessage | None] = asyncio.Queue()
+        self.request: dict[str, Any] = {}
+
+    async def __aenter__(self) -> FakeSocket:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        self.api.closed += 1
+
+    def emit(self, event: str, **data: Any) -> None:
+        payload = json.dumps({"event": event, "request_id": "rq_1", **data})
+        self.inbox.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, payload, ""))
+
+    async def send_json(self, event: dict[str, Any]) -> None:
+        self.api.events.append(event)
+        if event["event"] == "start":
+            self.request = event["request"]
+        elif event["event"] == "text":
+            self.api.text_ready.set()
+        elif event["event"] == "stop":
+            if self.api.timeout_after_stop:
+                self.inbox.put_nowait(None)
+            elif self.api.disconnect:
+                self.inbox.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1000, ""))
+            elif self.api.error:
+                self.emit("error", **self.api.error)
+            else:
+                fmt = self.request["output_format"]
+                channels = 2 if "stereo" in self.request["model"] else 1
+                size = int(fmt.split("_")[1]) // 50 * channels
+                data: dict[str, Any] = {
+                    "format": fmt,
+                    "audio": base64.b64encode(b"\x01\x00" * size).decode(),
+                }
+                if channels == 2:
+                    data["channels"] = 2
+                data.update(self.api.audio_overrides)
+                for seq in range(1, 4):
+                    self.emit("audio", seq=seq, **data)
+                self.emit("usage", usage={"chars": 1})
+                self.emit("finish", reason="stop")
+
+    async def receive(self, *, timeout: float) -> aiohttp.WSMessage:
+        assert timeout == NO_RETRY.timeout
+        if self.api.timeout_before_stop and not self.api.timeout_seen.is_set():
+            self.api.timeout_seen.set()
+            raise asyncio.TimeoutError
+        msg = await self.inbox.get()
+        if msg is None:
+            raise asyncio.TimeoutError
+        return msg
+
+
+@contextlib.asynccontextmanager
+async def serve(fake: FakeAniwaffle, **kwargs: Any) -> AsyncIterator[aniwaffle.TTS]:
+    tts = aniwaffle.TTS(
+        api_key="test-key", http_session=cast(aiohttp.ClientSession, fake), **kwargs
+    )
+    try:
+        yield tts
+    finally:
+        await tts.aclose()
+
+
+async def _speak(
+    tts: aniwaffle.TTS, *chunks: str, conn_options: APIConnectOptions = NO_RETRY
+) -> list[SynthesizedAudio]:
+    stream = tts.stream(conn_options=conn_options)
+    for chunk in chunks:
+        stream.push_text(chunk)
+    stream.end_input()
+    async with stream:
+        return [ev async for ev in stream]
+
+
+async def test_stream_flushes_at_sentence_ends_outside_spans() -> None:
+    fake = FakeAniwaffle()
+    async with serve(fake) as tts:
+        chunks = ["<hap", "py>やった！", "本当に", "ありがとう。", "</happy>", "また明日ね。"]
+        frames = await _speak(tts, *chunks)
+    assert sum(ev.frame.duration for ev in frames) == pytest.approx(0.06)
+    assert fake.events[0] == {
+        "event": "start",
+        "request": {
+            "voice_id": "builtin_voice_062",
+            "model": "waffle:0.1-flash-preview",
+            "output_format": "pcm_24000",
+        },
+    }
+    # the span stays open across its two sentences, so the only flush is after it closes
+    assert fake.texts() == [
+        "<happy>やった！",
+        "本当に",
+        "ありがとう。",
+        "</happy>",
+        "|",
+        "また明日ね。",
+    ]
+    assert fake.events[-1] == {"event": "stop"}
+
+
+async def test_stream_closes_spans_left_open() -> None:
+    fake = FakeAniwaffle()
+    async with serve(fake) as tts:
+        await _speak(tts, "Sure. <whispering>It's a ", "secret. Don't tell")
+    assert "".join(t for t in fake.texts() if t != "|") == (
+        "Sure. <whispering>It's a secret. Don't tell</whispering>"
+    )
+    assert fake.texts().count("|") == 1  # only after "Sure. "
+
+
+async def test_empty_reply_is_silent_and_sends_no_stop() -> None:
+    fake = FakeAniwaffle()
+    async with serve(fake) as tts:
+        assert await _speak(tts) == []
+    assert fake.events == [{"event": "start", "request": fake.events[0]["request"]}]
+
+
+async def test_interruption_closes_the_socket_without_stop() -> None:
+    fake = FakeAniwaffle()
+    async with serve(fake) as tts:
+        stream = tts.stream(conn_options=NO_RETRY)
+        stream.push_text("Half a sentence that")
+        await fake.text_ready.wait()
+        await stream.aclose()
+        assert fake.closed == 1
+    # text reaches the API as it arrives; closing the socket ends the request ungenerated
+    assert fake.texts() == ["Half a sentence that"]
+    assert {"event": "stop"} not in fake.events
+
+
+async def test_stereo_model_returns_two_channels() -> None:
+    fake = FakeAniwaffle()
+    async with serve(fake, model="waffle:0.1-stereo-preview", sample_rate=48000) as tts:
+        assert tts.num_channels == 2
+        frames = await _speak(tts, "<left:near>こっちだよ。</left:near>")
+    assert {ev.frame.num_channels for ev in frames} == {2}
+    assert fake.texts() == ["<left:near>こっちだよ。</left:near>"]
+
+
+async def test_timeout_counts_from_the_stop() -> None:
+    fake = FakeAniwaffle()
+    fake.timeout_before_stop = True
+    async with serve(fake) as tts:
+        stream = tts.stream(conn_options=NO_RETRY)
+        stream.push_text("A reply from a slow LLM.")
+        await fake.timeout_seen.wait()
+        stream.end_input()
+        async with stream:
+            assert [ev async for ev in stream]
+
+        fake.timeout_after_stop = True
+        with pytest.raises(APITimeoutError):
+            await _speak(tts, "Hello there.")
+
+
+async def test_disconnect_before_finish() -> None:
+    fake = FakeAniwaffle()
+    fake.disconnect = True
+    async with serve(fake) as tts:
+        with pytest.raises(APIConnectionError):
+            await _speak(tts, "Hello.")
+    assert fake.closed == 1
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"channels": 2},
+        {"format": "pcm_48000"},
+        {"format": None},
+        {"audio": "***"},
+        {"audio": ""},
+        {"audio": "AQ=="},
+    ],
+)
+async def test_rejects_malformed_stream_audio(override: dict[str, Any]) -> None:
+    fake = FakeAniwaffle()
+    fake.audio_overrides.update(override)
+    async with serve(fake) as tts:
+        with pytest.raises(APIError) as exc:
+            await _speak(tts, "Hello.")
+    assert not exc.value.retryable
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "retryable"),
+    [
+        ({"code": "invalid_request", "retryable": False, "detail": "Bad tag."}, 400, False),
+        ({"code": "rate_limited", "retryable": True, "retry_after_s": 2}, 429, True),
+        ({"code": "provider_unavailable", "retryable": True}, 500, True),
+    ],
+)
+async def test_stream_errors_map_to_status(error: dict, status: int, retryable: bool) -> None:
+    fake = FakeAniwaffle(error=error)
+    async with serve(fake) as tts:
+        with pytest.raises(APIStatusError) as exc:
+            await _speak(tts, "Hello there.")
+    assert (exc.value.status_code, exc.value.retryable) == (status, retryable)
+    assert (exc.value.body, exc.value.request_id) == (error["code"], "rq_1")
+    if "detail" in error:
+        assert error["detail"] not in str(exc.value)
+
+
+async def test_rejected_key_fails_the_handshake() -> None:
+    fake = FakeAniwaffle(handshake_status=401)
+    async with serve(fake) as tts:
+        with pytest.raises(APIStatusError) as exc:
+            await _speak(tts, "Hello there.")
+    assert (exc.value.status_code, exc.value.retryable) == (401, False)
+
+
+async def test_synthesize_posts_filtered_text() -> None:
+    fake = FakeAniwaffle()
+    async with serve(fake, voice="my_voice", model="waffle:0.1-flash-preview") as tts:
+        frame = await tts.synthesize("[笑] <happy>Hi!", conn_options=NO_RETRY).collect()
+        fake.error = {"code": "invalid_voice", "retryable": False}
+        with pytest.raises(APIStatusError) as exc:
+            await tts.synthesize("Hello.", conn_options=NO_RETRY).collect()
+    assert frame.duration == 1.0
+    assert bytes(frame.data) == b"\x01\x00" * 24000
+    assert fake.bodies[0] == {
+        "text": " <happy>Hi!</happy>",
+        "voice_id": "my_voice",
+        "model": "waffle:0.1-flash-preview",
+        "output_format": "pcm_24000",
+    }
+    assert (exc.value.status_code, exc.value.body) == (400, "invalid_voice")
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Content-Type": "application/json"},
+        {"Content-Type": "audio/pcm;rate=44100"},
+        {"Content-Type": "audio/pcm;channels=2"},
+        {"X-Audio-Format": "pcm_48000"},
+        {"X-Audio-Channels": "2"},
+    ],
+)
+async def test_rejects_inconsistent_pcm_headers(headers: dict[str, str]) -> None:
+    fake = FakeAniwaffle()
+    fake.headers.update(headers)
+    async with serve(fake) as tts:
+        with pytest.raises(APIError) as exc:
+            await tts.synthesize("Hello.", conn_options=NO_RETRY).collect()
+    assert not exc.value.retryable
+
+
+@pytest.mark.parametrize("pcm", [b"", b"\x01"])
+async def test_invalid_pcm_length(pcm: bytes) -> None:
+    fake = FakeAniwaffle()
+    fake.pcm = pcm
+    async with serve(fake) as tts:
+        with pytest.raises(APIError) as exc:
+            await tts.synthesize("Hello.", conn_options=NO_RETRY).collect()
+    assert not exc.value.retryable
+
+
+def test_environment_key_is_limited_to_official_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ANIWAFFLE_API_KEY", raising=False)
+    with pytest.raises(ValueError):
+        aniwaffle.TTS()
+    monkeypatch.setenv("ANIWAFFLE_API_KEY", "environment-placeholder")
+    for url in ("https://aniwaffle.com", "https://jp.aniwaffle.com/"):
+        client = aniwaffle.TTS(base_url=url)
+        assert "environment-placeholder" not in repr(client._opts)
+    for url in ("https://custom.invalid", "http://127.0.0.1:9889"):
+        with pytest.raises(ValueError):
+            aniwaffle.TTS(base_url=url)
+        client = aniwaffle.TTS(base_url=url, api_key="local-only")
+        assert "local-only" not in repr(client._opts)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://aniwaffle.com",
+        "https://local@custom.invalid",
+        "https://custom.invalid?test=1",
+        "https://custom.invalid#test",
+        "file:///voice",
+    ],
+)
+def test_rejects_invalid_base_urls(url: str) -> None:
+    with pytest.raises(ValueError):
+        aniwaffle.TTS(base_url=url, api_key="test-key")
+
+
+@pytest.mark.parametrize(
+    ("text", "stereo", "expected"),
+    [
+        # Waffle tags are kept, other markup is removed
+        (
+            "<happy>Hi</happy> [laughing] [笑]<think>ok</think>",
+            False,
+            "<happy>Hi</happy> [laughing] ok",
+        ),
+        ("[face:joy]<Whispering>Psst</Whispering>", False, "<whispering>Psst</whispering>"),
+        ('<expr type="expression" label="happy"/>Hi<happy/>', False, "Hi"),
+        # literal markup characters are escaped
+        ("1 < 2 \\ [", False, "1 \\< 2 \\\\ \\["),
+        # out-of-order nesting drops the inner span, stray closers are dropped
+        ("<whispering><happy>a</happy></whispering>", False, "<whispering>a</whispering>"),
+        ("<happy><sad>a</sad></happy>b</sad>", False, "<happy>a</happy>b"),
+        # closing an outer span closes the spans inside it; open spans are closed at the end
+        (
+            "<happy><whispering>a</happy> <sad>b",
+            False,
+            "<happy><whispering>a</whispering></happy> <sad>b</sad>",
+        ),
+        # position spans need Waffle Stereo
+        ("<left:near>a</left:near>", False, "a"),
+        (
+            "<left:near><happy>a</happy></left:near>",
+            True,
+            "<left:near><happy>a</happy></left:near>",
+        ),
+    ],
+)
+def test_markup_filter(text: str, stereo: bool, expected: str) -> None:
+    markup = _MarkupFilter(stereo=stereo)
+    assert "".join(markup.push(text)) + markup.end() == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "parts"),
+    [
+        ("Hi. How are you? Fine", ["Hi. ", "How are you? ", "Fine"]),
+        ("It costs 3.5 dollars.", ["It costs 3.5 dollars."]),
+        ("「やった！」って。次", ["「やった！」って。", "次"]),
+        ("<sad>だめ。むり。</sad>うん", ["<sad>だめ。むり。</sad>", "うん"]),
+    ],
+)
+def test_markup_filter_splits_at_sentence_ends(text: str, parts: list[str]) -> None:
+    assert _MarkupFilter(stereo=False).push(text) == parts
+
+
+@pytest.mark.parametrize(
+    ("text", "streamed"),
+    [
+        # a tag split across chunks is held back until it is complete
+        ("<happy>だよ。</happy>次", "<happy>だよ。</happy>|次"),
+        # a "<" or "[" that cannot start a tag goes out at once, so the flush is not delayed
+        ("1 < 2 だよ。次", "1 \\< 2 だよ。|次"),
+        ("<3 だよ。次", "\\<3 だよ。|次"),
+        ("[ " + "あ" * 32 + "。次", "\\[ " + "あ" * 32 + "。|次"),
+    ],
+)
+def test_markup_filter_streams_in_chunks(text: str, streamed: str) -> None:
+    markup = _MarkupFilter(stereo=False)
+    chunks = [text[i : i + 3] for i in range(0, len(text), 3)]
+    assert "".join("|".join(markup.push(chunk)) for chunk in chunks) == streamed
+    assert markup.end() == ""

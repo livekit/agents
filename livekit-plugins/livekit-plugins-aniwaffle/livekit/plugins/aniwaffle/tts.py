@@ -1,0 +1,525 @@
+# Copyright 2026 LiveKit, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import json
+import os
+import re
+import weakref
+from dataclasses import dataclass, field, replace
+from typing import Any
+from urllib.parse import urlsplit
+
+import aiohttp
+
+from livekit.agents import (
+    APIConnectionError,
+    APIConnectOptions,
+    APIError,
+    APIStatusError,
+    APITimeoutError,
+    tts,
+    utils,
+)
+from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
+from livekit.agents.utils import is_given
+
+from .models import TTSModels, TTSSampleRates
+
+BASE_URL = "https://aniwaffle.com"
+DEFAULT_VOICE = "builtin_voice_062"  # Nagi
+DEFAULT_MODEL = "waffle:0.1-flash-preview"  # Waffle Mono Flash
+# POST /v1/tts answers once the whole utterance is generated
+HTTP_READ_TIMEOUT = 60.0
+
+# HTTP status for each error code, as documented at https://aniwaffle.com/docs/errors
+_ERROR_STATUS = {
+    "invalid_request": 400,
+    "invalid_voice": 400,
+    "unsupported_output_format": 400,
+    "unauthorized": 401,
+    "api_key_disabled": 401,
+    "insufficient_credit": 402,
+    "capability_disabled": 403,
+    "organization_suspended": 403,
+    "rate_limited": 429,
+}
+
+
+@dataclass
+class _TTSOptions:
+    voice: str
+    model: TTSModels | str
+    sample_rate: int
+    api_key: str = field(repr=False)
+    base_url: str
+
+    @property
+    def num_channels(self) -> int:
+        return _num_channels(self.model)
+
+    def request(self) -> dict[str, Any]:
+        return {
+            "voice_id": self.voice,
+            "model": self.model,
+            "output_format": f"pcm_{self.sample_rate}",
+        }
+
+
+def _num_channels(model: str) -> int:
+    # Waffle Stereo returns two interleaved channels, the other models one
+    return 2 if "stereo" in model else 1
+
+
+class TTS(tts.TTS):
+    def __init__(
+        self,
+        *,
+        voice: str = DEFAULT_VOICE,
+        model: TTSModels | str = DEFAULT_MODEL,
+        sample_rate: TTSSampleRates = 24000,
+        api_key: str | None = None,
+        base_url: str = BASE_URL,
+        http_session: aiohttp.ClientSession | None = None,
+    ) -> None:
+        """
+        Create a new instance of Aniwaffle TTS.
+
+        Text may carry Waffle tags such as ``<happy>...</happy>``, ``<whispering>...</whispering>``
+        or ``[laughing]``. Other markup is removed before synthesis, and spans left open at the
+        end of the text are closed.
+
+        Args:
+            voice (str): Voice ID, from `GET /v1/voices`. Defaults to the built-in voice Nagi.
+            model (TTSModels | str): Waffle model. Defaults to "waffle:0.1-flash-preview" (Waffle Mono Flash).
+                "waffle:0.1-stereo-preview" returns two-channel audio and accepts position tags.
+            sample_rate (TTSSampleRates): Output sample rate in Hz: 24000, 44100 or 48000.
+                Defaults to 24000.
+            api_key (str): Aniwaffle API key. Defaults to the ANIWAFFLE_API_KEY environment
+                variable.
+            base_url (str): HTTPS API base URL. Custom endpoints require an explicit key.
+                HTTP is only supported on loopback for local testing.
+            http_session (aiohttp.ClientSession): Optional aiohttp session to use for requests.
+        """
+        if sample_rate not in (24000, 44100, 48000):
+            raise ValueError("Aniwaffle sample_rate must be 24000, 44100 or 48000.")
+
+        super().__init__(
+            capabilities=tts.TTSCapabilities(streaming=True),
+            sample_rate=sample_rate,
+            num_channels=_num_channels(model),
+        )
+
+        base_url = base_url.rstrip("/")
+        endpoint = urlsplit(base_url)
+        local = endpoint.hostname in {"127.0.0.1", "localhost", "::1"}
+        if (
+            not endpoint.hostname
+            or endpoint.username is not None
+            or endpoint.password is not None
+            or endpoint.query
+            or endpoint.fragment
+            or (endpoint.scheme != "https" and not (local and endpoint.scheme == "http"))
+        ):
+            raise ValueError("Aniwaffle requires HTTPS or a loopback HTTP endpoint.")
+        if not api_key and base_url in (BASE_URL, "https://jp.aniwaffle.com"):
+            api_key = os.environ.get("ANIWAFFLE_API_KEY")
+        if not api_key:
+            raise ValueError(
+                "Aniwaffle API key required. Provide api_key explicitly for custom endpoints."
+            )
+
+        self._opts = _TTSOptions(
+            voice=voice,
+            model=model,
+            sample_rate=sample_rate,
+            api_key=api_key,
+            base_url=base_url,
+        )
+        self._session = http_session
+        self._streams = weakref.WeakSet[SynthesizeStream]()
+
+    @property
+    def model(self) -> str:
+        return self._opts.model
+
+    @property
+    def provider(self) -> str:
+        return "Aniwaffle"
+
+    def _ensure_session(self) -> aiohttp.ClientSession:
+        if not self._session:
+            self._session = utils.http_context.http_session()
+        return self._session
+
+    def update_options(
+        self,
+        *,
+        voice: NotGivenOr[str] = NOT_GIVEN,
+        model: NotGivenOr[TTSModels | str] = NOT_GIVEN,
+    ) -> None:
+        """
+        Update the voice or model. Replies already being synthesized keep the old ones.
+
+        Args:
+            voice (str): Voice ID, from `GET /v1/voices`.
+            model (TTSModels | str): Waffle model.
+        """
+        if is_given(voice):
+            self._opts.voice = voice
+        if is_given(model):
+            self._opts.model = model
+            self._num_channels = _num_channels(model)
+
+    def synthesize(
+        self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+    ) -> ChunkedStream:
+        return ChunkedStream(tts=self, input_text=text, conn_options=conn_options)
+
+    def stream(
+        self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+    ) -> SynthesizeStream:
+        stream = SynthesizeStream(tts=self, conn_options=conn_options)
+        self._streams.add(stream)
+        return stream
+
+    async def aclose(self) -> None:
+        for stream in list(self._streams):
+            await stream.aclose()
+        self._streams.clear()
+
+
+class ChunkedStream(tts.ChunkedStream):
+    """Synthesizes the whole text with one `POST /v1/tts`, which returns raw PCM."""
+
+    def __init__(self, *, tts: TTS, input_text: str, conn_options: APIConnectOptions) -> None:
+        super().__init__(tts=tts, input_text=input_text, conn_options=conn_options)
+        self._tts: TTS = tts
+        self._opts = replace(tts._opts)
+
+    async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        output_emitter.initialize(
+            request_id=utils.shortuuid(),
+            sample_rate=self._opts.sample_rate,
+            num_channels=self._opts.num_channels,
+            mime_type="audio/pcm",
+        )
+        markup = _MarkupFilter(stereo=self._opts.num_channels == 2)
+        text = "".join(markup.push(self._input_text)) + markup.end()
+        if not text.strip():
+            return  # the API rejects blank text, and there is nothing to say
+
+        try:
+            async with self._tts._ensure_session().post(
+                f"{self._opts.base_url}/v1/tts",
+                headers={"Authorization": f"Bearer {self._opts.api_key}"},
+                json={"text": text, **self._opts.request()},
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(
+                    sock_connect=self._conn_options.timeout, sock_read=HTTP_READ_TIMEOUT
+                ),
+            ) as resp:
+                if resp.status != 200:
+                    try:
+                        error = await resp.json(content_type=None)
+                    except Exception:
+                        error = {}
+                    raise _status_error(error, status=resp.status)
+
+                mime = aiohttp.helpers.parse_mimetype(resp.headers.get("Content-Type", ""))
+                expected_rate = str(self._opts.sample_rate)
+                expected_channels = str(self._opts.num_channels)
+                if (
+                    (mime.type, mime.subtype) != ("audio", "pcm")
+                    or mime.parameters.get("rate", expected_rate) != expected_rate
+                    or mime.parameters.get("channels", expected_channels) != expected_channels
+                    or resp.headers.get("X-Audio-Format", "pcm_" + expected_rate)
+                    != "pcm_" + expected_rate
+                    or resp.headers.get("X-Audio-Channels", expected_channels) != expected_channels
+                ):
+                    raise APIError("Unexpected Aniwaffle PCM format", retryable=False)
+                output_emitter._note_provider_request_id(resp.headers.get("X-Request-Id", ""))
+                size = 0
+                async for data, _ in resp.content.iter_chunks():
+                    size += len(data)
+                    output_emitter.push(data)
+                if size == 0 or size % (2 * self._opts.num_channels):
+                    raise APIError("Invalid Aniwaffle PCM length", retryable=False)
+                # ChunkedStream ends input on return. An extra flush adds a 10 ms silent marker.
+        except asyncio.TimeoutError:
+            raise APITimeoutError() from None
+        except APIError:
+            raise
+        except Exception as e:
+            raise APIConnectionError() from e
+
+
+class SynthesizeStream(tts.SynthesizeStream):
+    """Streams one reply over a `WSS /v1/tts/stream` connection, which carries one request.
+    Text is forwarded as it arrives and flushed at sentence ends outside any tag span, so audio
+    starts while the reply is still being written."""
+
+    def __init__(self, *, tts: TTS, conn_options: APIConnectOptions) -> None:
+        super().__init__(tts=tts, conn_options=conn_options)
+        self._tts: TTS = tts
+        self._opts = replace(tts._opts)
+
+    async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        request_id = utils.shortuuid()
+        output_emitter.initialize(
+            request_id=request_id,
+            sample_rate=self._opts.sample_rate,
+            num_channels=self._opts.num_channels,
+            mime_type="audio/pcm",
+            stream=True,
+        )
+        output_emitter.start_segment(segment_id=request_id)
+
+        url = f"{self._opts.base_url.replace('http', 'ws', 1)}/v1/tts/stream"
+        try:
+            # connect before the first text arrives, so the handshake overlaps the LLM
+            ws = await asyncio.wait_for(
+                self._tts._ensure_session().ws_connect(
+                    url, headers={"Authorization": f"Bearer {self._opts.api_key}"}
+                ),
+                self._conn_options.timeout,
+            )
+            async with ws:  # closing the socket early stops generation
+                await self._run_ws(ws, output_emitter)
+        except asyncio.TimeoutError:
+            raise APITimeoutError() from None
+        except aiohttp.WSServerHandshakeError as e:
+            raise APIStatusError(e.message, status_code=e.status) from None
+        except APIError:
+            raise
+        except Exception as e:
+            raise APIConnectionError() from e
+
+        output_emitter.end_segment()
+
+    async def _run_ws(
+        self, ws: aiohttp.ClientWebSocketResponse, output_emitter: tts.AudioEmitter
+    ) -> None:
+        markup = _MarkupFilter(stereo=self._opts.num_channels == 2)
+        stopped = False
+
+        async def _send_task() -> bool:
+            """Forward the reply's text and return whether there was any."""
+            nonlocal stopped
+            await ws.send_json({"event": "start", "request": self._opts.request()})
+            sent = False
+            async for data in self._input_ch:
+                if isinstance(data, self._FlushSentinel):
+                    break  # a stream carries one segment
+                for i, text in enumerate(markup.push(data)):
+                    if i:
+                        await ws.send_json({"event": "flush"})
+                    if text:
+                        self._mark_started()
+                        sent = True
+                        await ws.send_json({"event": "text", "text": text})
+
+            text = markup.end()
+            if text:
+                sent = True
+                await ws.send_json({"event": "text", "text": text})
+            if sent:
+                await ws.send_json({"event": "stop"})
+                stopped = True
+            return sent
+
+        async def _recv_task() -> None:
+            while True:
+                try:
+                    msg = await ws.receive(timeout=self._conn_options.timeout)
+                except asyncio.TimeoutError:
+                    if stopped:
+                        raise
+                    continue  # waiting for the LLM, not for the API
+
+                if msg.type in (
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.ERROR,
+                    aiohttp.WSMsgType.CLOSED,
+                    aiohttp.WSMsgType.CLOSING,
+                ):
+                    raise APIConnectionError(
+                        f"Aniwaffle connection closed unexpectedly (code {ws.close_code})"
+                    )
+                if msg.type != aiohttp.WSMsgType.TEXT:
+                    continue
+
+                event = json.loads(msg.data)
+                output_emitter._note_provider_request_id(event.get("request_id") or "")
+                if event["event"] == "audio":
+                    if event.get("channels", 1) != self._opts.num_channels:
+                        raise APIError(
+                            f"Aniwaffle sent {event.get('channels', 1)}-channel audio, "
+                            f"expected {self._opts.num_channels}",
+                            retryable=False,
+                        )
+                    if event.get("format") != f"pcm_{self._opts.sample_rate}":
+                        raise APIError("Unexpected Aniwaffle PCM format", retryable=False)
+                    try:
+                        pcm = base64.b64decode(event["audio"], validate=True)
+                    except (binascii.Error, ValueError, TypeError, KeyError):
+                        raise APIError("Invalid Aniwaffle audio data", retryable=False) from None
+                    if not pcm or len(pcm) % (2 * self._opts.num_channels):
+                        raise APIError("Invalid Aniwaffle PCM length", retryable=False)
+                    output_emitter.push(pcm)
+                elif event["event"] == "finish":
+                    return
+                elif event["event"] == "error":
+                    raise _status_error(event)
+
+        send = asyncio.create_task(_send_task())
+        recv = asyncio.create_task(_recv_task())
+        try:
+            await asyncio.wait((send, recv), return_when=asyncio.FIRST_COMPLETED)
+            # an empty reply ends here; send.result() re-raises a failed send
+            if recv.done() or send.result():
+                await recv
+        finally:
+            await utils.aio.gracefully_cancel(send, recv)
+
+
+def _status_error(error: dict[str, Any], *, status: int | None = None) -> APIStatusError:
+    code = error.get("code") or "unknown_error"
+    return APIStatusError(
+        f"Aniwaffle error: {code}",
+        status_code=status or _ERROR_STATUS.get(code, 500),
+        request_id=error.get("request_id"),
+        body=code,
+        retryable=error.get("retryable"),
+    )
+
+
+# Waffle tags (https://aniwaffle.com/docs/emotion-tags). Spans nest position, then emotion,
+# then delivery, so the rank of a span is its depth in that order.
+_SPAN_RANKS = {
+    **dict.fromkeys(
+        ("happy", "sad", "angry", "afraid", "disgusted", "surprised", "embarrassed"), 1
+    ),
+    **dict.fromkeys(("whispering", "shouting"), 2),
+}
+_POSITION_RANKS = dict.fromkeys(("center", "left:near", "left:far", "right:near", "right:far"), 0)
+_SOUNDS = frozenset(
+    ("sighing", "gasping", "sniffing", "laughing", "groaning", "crying", "coughing")
+)
+# anything tag-shaped: <name ...>, </name>, <name/> or [text]
+_MARKUP_RE = re.compile(r"<(/?)([^\W\d_][\w:-]*)(?:\s[^<>\n]{0,64})?/?>|\[([^\[\]\n]{1,32})\]")
+# the start of a tag that may still be arriving, cut off at the end of the text
+_PARTIAL_RE = re.compile(r"</?(?:[^\W\d_][\w:-]*(?:\s[^<>\n]{0,64})?/?)?|\[[^\[\]\n]{0,32}")
+# Waffle reads these as markup unless escaped
+_ESCAPES = {"\\": "\\\\", "<": "\\<", "[": "\\["}
+_SENTENCE_ENDS = frozenset("。！？!?…♪\n")
+# closing quotes and brackets: a sentence end before one counts only if a space follows,
+# so 「やった！」って。 stays one sentence
+_CLOSERS = frozenset("」』）)】\"'”’")
+
+
+class _MarkupFilter:
+    """Makes LLM text safe to send to Waffle, which rejects (and so does not speak) text with
+    unknown tags, unclosed spans or spans nested out of order.
+
+    Waffle tags are kept, other tag-shaped markup is removed, a span that would nest out of
+    order is dropped, and literal markup characters are escaped. The text comes back split at
+    sentence ends outside any span, where a stream can flush.
+    """
+
+    def __init__(self, *, stereo: bool) -> None:
+        self._ranks = {**_SPAN_RANKS, **_POSITION_RANKS} if stereo else _SPAN_RANKS
+        self._open: list[str] = []
+        self._pending = ""  # a tag that may still be arriving
+        self._end = 0  # 2 at a sentence end, 1 where a following space would make one
+
+    def push(self, text: str) -> list[str]:
+        """Filter the next piece of text. Returns what can be sent now, split where a flush
+        may go between the parts."""
+        text = self._pending + text
+        self._pending = ""
+        # hold back a tag that may still be arriving; a "<" or "[" that cannot start one
+        # (as in "1 < 2") is text and goes out now
+        for cut in sorted((text.rfind("<"), text.rfind("["))):
+            if cut >= 0 and len(text) - cut <= 66 and _PARTIAL_RE.fullmatch(text, cut):
+                text, self._pending = text[:cut], text[cut:]
+                break
+
+        parts = [""]
+        pos = 0
+        for match in _MARKUP_RE.finditer(text):
+            self._text(text[pos : match.start()], parts)
+            self._tag(match, parts)
+            pos = match.end()
+        self._text(text[pos:], parts)
+        return parts
+
+    def end(self) -> str:
+        """Return the rest of the text, closing the spans still open."""
+        pending, self._pending = self._pending, ""
+        parts = self.push(pending)
+        if self._pending:  # an unfinished tag is text
+            self._text(self._pending, parts)
+            self._pending = ""
+        closing = "".join(f"</{name}>" for name in reversed(self._open))
+        self._open.clear()
+        return "".join(parts) + closing
+
+    def _split(self, parts: list[str]) -> None:
+        """Start a new part if the text so far ends a sentence outside any span."""
+        if self._end == 2 and not self._open:
+            parts.append("")
+        self._end = 0
+
+    def _text(self, text: str, parts: list[str]) -> None:
+        for ch in text:
+            if ch in _SENTENCE_ENDS:
+                self._end = 2
+            elif ch == ".":
+                self._end = max(self._end, 1)  # a sentence end only if a space follows
+            elif ch in _CLOSERS:
+                self._end = min(self._end, 1)
+            elif ch.isspace():
+                if self._end == 1:
+                    self._end = 2
+            else:
+                self._split(parts)
+            parts[-1] += _ESCAPES.get(ch, ch)
+
+    def _tag(self, match: re.Match[str], parts: list[str]) -> None:
+        closing, name, sound = match.group(1), match.group(2), match.group(3)
+        if sound is not None:
+            sound = sound.strip().lower()
+            if sound in _SOUNDS:
+                self._split(parts)
+                parts[-1] += f"[{sound}]"
+            return
+
+        name = name.lower()
+        rank = self._ranks.get(name)
+        if rank is None or match.group(0).endswith("/>"):
+            return
+        if closing:
+            if name in self._open:
+                while (top := self._open.pop()) != name:
+                    parts[-1] += f"</{top}>"
+                parts[-1] += f"</{name}>"
+        elif not self._open or self._ranks[self._open[-1]] < rank:
+            self._split(parts)
+            self._open.append(name)
+            parts[-1] += f"<{name}>"
