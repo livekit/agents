@@ -540,7 +540,9 @@ fn copy_in_span<'py>(
     scope: &LogScope,
 ) -> PyResult<Bound<'py, PyAny>> {
     let ctx = access::Context::copy(ctx)?.call0()?;
-    if span.is_some() || *scope != LogScope::default() {
+    // A call under no span and no thread (`Cx::NONE`, per item) activates nothing: its copy
+    // keeps the scope it was captured in.
+    if span.is_some() || scope.thread.is_some() {
         let activate = telemetry_hook(py, &ACTIVATE, access::TelemetryModule::_activate)?;
         let span = span
             .map(|span| crate::generated::records::telemetry::span_context_to_py(py, span))
