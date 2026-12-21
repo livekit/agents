@@ -1,44 +1,31 @@
 # BytePlus TTS plugin for LiveKit Agents
 
-Support for [BytePlus Voice](https://docs.byteplus.com/en/docs/byteplusvoice/texttospeechv2)
-text-to-speech services in LiveKit Agents.
-
-See the
-[BytePlus unidirectional TTS documentation](https://docs.byteplus.com/en/docs/byteplusvoice/unidirectional_tts_http)
-and [BytePlus Voice List](https://docs.byteplus.com/en/docs/byteplusvoice/voicelist).
-The [LiveKit BytePlus TTS documentation](https://docs.livekit.io/agents/models/tts/byteplus/)
-will be available after release.
+This plugin supports overseas BytePlus [Seed TTS 3.0](https://docs.byteplus.com/en/docs/byteplusvoice/seed-tts-3)
+for complete text over HTTP or incremental text over a bidirectional WebSocket.
 
 ## Installation
 
-Before the package is published to PyPI, install it from the repository root:
+Before the package is published to PyPI, install the plugin from the repository root:
 
 ```bash
 uv pip install -e ./livekit-agents -e ./livekit-plugins/livekit-plugins-byteplus
 ```
 
-After publication:
+Set `BYTEPLUS_API_KEY` to a BytePlus API key authorized for the model and voice.
+3.0 uses `X-Api-Key` and `model_id="dola-seed-tts-3.0"`. Choose a speaker ID from the
+[overseas voice list](https://docs.byteplus.com/en/docs/byteplusvoice/voicelist-3-0)
+or use a cloned voice your account can access.
 
-```bash
-pip install livekit-plugins-byteplus
-```
+| Method | Default Asia Pacific endpoint |
+|---|---|
+| `synthesize()` | `https://voice.ap-southeast-1.bytepluses.com/api/v3/text-to-speech/{voice_id}/streaming` |
+| `stream()` | `wss://voice.ap-southeast-1.bytepluses.com/api/v3/text-to-speech/{voice_id}/streaming-input` |
 
-## Pre-requisites
+To use the EU endpoint, set `BYTEPLUS_TTS_BASE_URL=https://voice.eu-west.bytepluses.com`.
+You can also pass `base_url` to override the environment setting. Use the HTTPS origin;
+the plugin adds the path and uses WSS when streaming text.
 
-Create a BytePlus API key and expose it as an environment variable:
-
-```bash
-export BYTEPLUS_API_KEY="your-api-key"
-```
-
-The API key must have access to the selected resource ID and voice.
-Use `seed-tts-2.0` with a TTS 2.0 voice for standard synthesis. The former
-TTS 1.0 resource IDs are no longer supported by the plugin.
-The `X-Api-App-Key` value used by the protocol is a public BytePlus identifier,
-not an account credential. Authentication is provided by `BYTEPLUS_API_KEY` or
-the legacy App ID/access key pair.
-
-## Usage
+## LiveKit voice agents
 
 ```python
 from livekit.agents import AgentSession
@@ -46,55 +33,73 @@ from livekit.plugins import byteplus
 
 session = AgentSession(
     tts=byteplus.TTS(
-        model="seed-tts-2.0",
-        voice="zh_female_vv_uranus_bigtts",
-        audio_format="pcm",
-        sample_rate=24000,
-    )
-)
-```
-
-By default, timestamps are not requested. `AgentSession` automatically wraps the
-plugin in `tts.StreamAdapter` for streamed text, with retries for each sentence
-and sentence-level start timestamps. For streamed text outside a session, use
-`tts.StreamAdapter(tts=byteplus.TTS(...))`.
-
-The generic adapter queues a sentence's transcript before its audio arrives.
-If BytePlus returns HTTP 499 (client closed the request), that sentence can
-appear in the aligned transcript alongside audio from a later sentence.
-The native stream described below stops at the cancelled sentence.
-
-To preserve BytePlus character timestamps with TTS/ICL 2.0, enable subtitles:
-
-```python
-session = AgentSession(
-    tts=byteplus.TTS(
-        model="seed-tts-2.0",
+        voice="multi_female_tuanzi_v3_uranus_bigtts",  # default voice
+        language_code="zh",
         enable_subtitle=True,
+        enable_markdown_filter=True,
+        first_sentence_flush=True,
     ),
+    tts_text_transforms=["filter_emoji"],
     use_tts_aligned_transcript=True,
 )
 ```
 
-With `enable_subtitle=True`, the plugin advertises streaming support and
-`AgentSession` uses its native stream. It reuses the same HTTP synthesis and
-per-sentence retries, preserving provider start/end timestamps and confidence.
-Sentence offsets use the decoded audio duration. For ICL 1.0 voices
-(`seed-icl-1.0` or `volc.megatts.default`), `enable_timestamp=True` selects the
-same native path. Outside a session, call `provider.stream()` directly when
-timestamps are enabled.
-If a sentence has no timing data, the native stream sends its transcript once
-the request succeeds. The timestamp still points to the start of the sentence;
-audio can already be playing when the transcript arrives.
+By default, `AgentSession` uses the native [WebSocket](https://docs.byteplus.com/en/docs/byteplusvoice/seed-tts-3-0-websocket)
+for streamed text, including when `enable_subtitle` is omitted. The plugin sends incremental
+text on one connection while receiving audio. If you set `silence_duration` above zero, the
+default agent uses LiveKit's HTTP stream adapter instead. It adds silence per request and
+forwards sentence-level timing. For provider word timing in an agent, leave `silence_duration`
+unset or zero. Subtitles are optional: when enabled, BytePlus
+sends word timings in seconds in separate `alignment` events, which can arrive after the
+audio for a batch. `use_tts_aligned_transcript=True` tells LiveKit to use this alignment.
+Check the [language table](https://docs.byteplus.com/en/docs/byteplusvoice/seed-tts-3-0-language-support)
+for availability. The EU endpoint does not support subtitles.
 
-Both modes support `synthesize()` for complete text. `update_options()` affects
-newly created streams; an active native stream keeps its configuration across
-all sentences. Change `model` after active synthesis finishes so metrics use the
-correct resource ID. A manually created `StreamAdapter` continues to provide
-sentence-level alignment.
+For realtime aligned captions, use the default PCM output. On the native WebSocket, words
+already covered by received audio can be delivered on a zero-sample frame, even when later
+words in the same event extend beyond that audio. This adds no silence or playback time.
+If an earlier batch is missing its alignment, later captions may wait so they stay in order.
+At normal session close, a played batch with no alignment gets a segment-level fallback when
+other batches have captions. Ogg Opus timing also depends on the decoder's next frame.
 
-For standalone scripts, pass a caller-managed `aiohttp.ClientSession` as
-`http_session`, including when streaming. For example, to return WAV bytes:
+Keep LiveKit's [synchronized transcription](https://docs.livekit.io/agents/multimodality/text/#synchronized-transcription-forwarding)
+enabled and append deltas from `lk.transcription` on the client. The provider's word
+times are relative to the whole synthesis stream, including across `flush()` calls.
+An alignment event can contain a sentence even though only its first word is playing.
+Rendering that event or the LLM text directly can show a paragraph too early. LiveKit
+paces the deltas against server-side playout; it cannot show a word on time if its
+alignment arrives late or measure when a particular device starts playing it.
+If a custom player schedules its own captions, use `TextOutputOptions(sync_transcription=False,
+json_format=True)` to receive the original word times and render them against the player's
+audio clock. Displaying those packets immediately disables pacing.
+
+For low-latency Chinese input, the example keeps LiveKit's emoji filter and lets BytePlus
+parse Markdown. LiveKit's default Markdown transform may hold text until punctuation or a
+separator before forwarding it to the plugin.
+
+`first_sentence_flush=True` can reduce the wait for the first audio when the LLM pauses at
+a sentence boundary. The plugin sends text immediately; a 120 ms pause at a recognized
+boundary can submit the first batch before `end_input()`. This may change prosody at that
+boundary. The option defaults to `False` for callers that manage batches themselves.
+
+Use `instructions=["Warm and natural"]` for delivery instructions or put native
+[Audio Tags](https://docs.byteplus.com/en/docs/byteplusvoice/audiotags) in the text,
+for example `[happy] [laughs] Welcome back!`. Use the tags listed for the selected transport:
+the WebSocket accepts a subset of the HTTP tags. The plugin forwards tags supplied by the
+caller. It removes recognized directives from provider-aligned subtitles. A UI that displays
+the original LLM text can still show the tags; the plugin does not rewrite chat history.
+
+On the WebSocket, an isolated `[laughs]` waits for subsequent speech and is sent in the same
+text message, even across a manual `flush()`. If input ends without subsequent speech, the
+pending tag is discarded. BytePlus can acknowledge a tag-only batch without returning audio,
+so the plugin avoids submitting one. Keep a trailing laugh with its preceding speech in one
+`push_text()` call if no more text follows.
+
+## Complete text and standalone use
+
+`synthesize()` sends one [HTTP request](https://docs.byteplus.com/en/docs/byteplusvoice/seed-tts-3-0-http-streaming)
+and streams the audio as it arrives. In a standalone application, supply an
+`aiohttp.ClientSession`; a LiveKit agent job provides its own session.
 
 ```python
 import aiohttp
@@ -102,16 +107,49 @@ from livekit.plugins import byteplus
 
 
 async def synthesize_wav(text: str) -> bytes:
-    async with aiohttp.ClientSession() as http_session:
-        provider = byteplus.TTS(http_session=http_session)
-        async with provider, provider.synthesize(text) as stream:
-            return (await stream.collect()).to_wav_bytes()
+    async with aiohttp.ClientSession() as http:
+        async with byteplus.TTS(
+            voice="multi_male_tim_v3_uranus_bigtts",
+            language_code="en",
+            http_session=http,
+        ) as provider:
+            async with provider.synthesize(text) as audio:
+                return (await audio.collect()).to_wav_bytes()
 ```
 
-When using `tts.FallbackAdapter`, configure timestamps **before** constructing
-the adapter: it records its providers' capabilities at construction. If you
-change the timestamp mode later, recreate the fallback adapter before using it
-in a session.
+`collect()` is convenient for short samples. To write long responses, iterate over the
+audio frames and write `event.frame.data` to the WAV file as it arrives.
 
-Character usage is reported through LiveKit's standard `metrics_collected` event.
-Available voices and resource IDs depend on the BytePlus account configuration.
+For incremental input outside an agent, use `provider.stream()`, call `push_text()`
+as text arrives, then `end_input()`, and consume audio with `async for`:
+
+```python
+async with provider.stream() as audio:
+    audio.push_text("Hello, ")
+    audio.push_text("how can I help?")
+    audio.end_input()
+    async for event in audio:
+        # Process event.frame as audio arrives.
+        print(event.frame.samples_per_channel)
+```
+
+Use that block inside the provider context from the HTTP example. A `flush()` submits
+a batch; the stream continues reading until the server ends the session. Interrupt by closing
+the stream. The plugin uses a fresh WebSocket for each stream and does not retry a reply
+after audio has been delivered. Retryable rate limits and server errors before output
+follow LiveKit's `APIConnectOptions`. BytePlus [error codes](https://docs.byteplus.com/en/docs/byteplusvoice/seed-tts-3-0-errors)
+and provider request IDs are available on errors.
+
+## Synthesis options
+
+| Setting | 3.0 behavior |
+|---|---|
+| Model and voice | Use `dola-seed-tts-3.0` and an authorized 3.0 voice. The old TTS and ICL models, preset IDs, and legacy App ID/access key authentication are unsupported. |
+| Audio | The plugin explicitly requests PCM at 24000 Hz by default. Ogg Opus requires 48000 Hz. MP3/Opus accept 64000 or 160000 bps; 8000 Hz MP3 accepts only 64000. Omit `bit_rate` for PCM. |
+| Speed and volume | Use `speed` and `volume` multipliers from 0.5 to 2.0. Both default to 1.0. |
+| Language and style | Use `language_code`, `instructions`, `session_id`, and `enable_markdown_filter`. |
+| Other 3.0 options | `text_normalization`, `pronunciation_dictionary` (a list of `term/correction` rules), and `similarity_boost` for cloned voices. |
+| HTTP-only | Plain text is limited to 10000 characters. Use `synthesize(document, ssml=True)` for complete SSML instead of plain text. `silence_duration` appends trailing silence on HTTP. |
+
+`update_options()` affects new streams. Set the sample rate at construction. Configure subtitles
+before creating a `tts.FallbackAdapter`, which captures the providers' capabilities at construction.
