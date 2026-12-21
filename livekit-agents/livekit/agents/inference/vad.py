@@ -159,14 +159,22 @@ class _VADStream(vad.VADStream):
         self._speech_buffer_max_reached = False
         self._prefix_padding_samples = 0  # (input_sample_rate)
         self._overflow_padding: np.ndarray | None = None
+        self._resume_index = 0
 
     def _recent_audio(self) -> np.ndarray:
         """Return the most recent samples to carry into the next speech segment."""
         assert self._speech_buffer is not None
-        audio = self._overflow_padding
-        if audio is None:
-            audio = self._speech_buffer[: self._speech_buffer_index]
-        return audio[max(0, len(audio) - self._prefix_padding_samples) :]
+        end = self._speech_buffer_index
+        start = end - self._prefix_padding_samples
+        if self._overflow_padding is not None and start < self._resume_index:
+            # Growth lets recording resume after a gap. Only the samples written
+            # since then are contiguous with the tail retained at overflow.
+            missing = self._resume_index - start
+            padding = self._overflow_padding[-missing:]
+            if end == self._resume_index:
+                return padding
+            return np.concatenate((padding, self._speech_buffer[self._resume_index : end]))
+        return self._speech_buffer[max(0, start) : end]
 
     async def aclose(self) -> None:
         try:
@@ -211,8 +219,13 @@ class _VADStream(vad.VADStream):
                 int(self._opts.max_buffered_speech * self._input_sample_rate)
                 + self._prefix_padding_samples
             )
-            if new_size < self._speech_buffer_index or self._overflow_padding is not None:
+            if new_size < self._speech_buffer_index:
                 self._overflow_padding = self._recent_audio().copy()
+                self._resume_index = new_size
+            elif self._overflow_padding is not None:
+                excess = len(self._overflow_padding) - self._prefix_padding_samples
+                if excess > 0:
+                    self._overflow_padding = self._overflow_padding[excess:].copy()
             if new_size != len(self._speech_buffer):
                 # Copy into a new array rather than ndarray.resize(): on Python 3.14 its
                 # reference check rejects this buffer because it is held by an attribute.
@@ -372,7 +385,7 @@ class _VADStream(vad.VADStream):
                 # copy the inference window to the speech buffer
                 available_space = len(self._speech_buffer) - self._speech_buffer_index
                 to_copy_buffer = min(to_copy_int, available_space)
-                if to_copy_buffer < to_copy_int or self._overflow_padding is not None:
+                if to_copy_buffer < to_copy_int:
                     # The capped buffer keeps the start of the utterance. Track its
                     # actual tail separately only when samples would be lost.
                     if self._prefix_padding_samples:
@@ -382,6 +395,7 @@ class _VADStream(vad.VADStream):
                         self._overflow_padding = tail[-self._prefix_padding_samples :]
                     elif self._overflow_padding is None:
                         self._overflow_padding = np.empty(0, dtype=np.int16)
+                    self._resume_index = len(self._speech_buffer)
                 if to_copy_buffer > 0:
                     self._speech_buffer[
                         self._speech_buffer_index : self._speech_buffer_index + to_copy_buffer

@@ -144,6 +144,56 @@ async def test_padding_survives_shrinking_then_growing_during_speech(
         await stream.aclose()
 
 
+@pytest.mark.parametrize(
+    ("grow_after", "initial_padding", "new_limit", "expanded_padding", "expected"),
+    [
+        pytest.param(7, 0.064, 0.320, 0.192, [8, 9, 10, 11, 12, 0, 13], id="resumed-writes"),
+        pytest.param(9, 0.064, 0.320, 0.288, [8, 9, 10, 11, 12, 0, 13], id="stop-at-gap"),
+        pytest.param(7, 0.0, 0.320, 0.224, [8, 9, 10, 11, 12, 0, 13], id="initially-no-padding"),
+        pytest.param(7, 0.064, 0.144, 0.192, [11, 12, 0, 13], id="overflow-again"),
+    ],
+)
+async def test_growing_padding_after_recording_resumes(
+    vad_impl: inference_vad.VAD | silero_vad.VAD,
+    grow_after: int,
+    initial_padding: float,
+    new_limit: float,
+    expanded_padding: float,
+    expected: list[int],
+) -> None:
+    vad_impl.update_options(max_buffered_speech=0.096, prefix_padding_duration=initial_padding)
+    stream = vad_impl.stream()
+    try:
+        for value in range(1, grow_after + 1):
+            await _push_window(stream, value)
+        vad_impl.update_options(max_buffered_speech=new_limit)
+        for value in range(grow_after + 1, 13):
+            await _push_window(stream, value)
+        vad_impl.update_options(prefix_padding_duration=expanded_padding)
+        await _push_window(stream, 0)
+        await _push_window(stream, 13)
+        start = await asyncio.wait_for(stream.__anext__(), timeout=2.0)
+        assert start.type == vad.VADEventType.START_OF_SPEECH
+        np.testing.assert_array_equal(start.frames[0].data, np.repeat(expected, _WINDOW_SAMPLES))
+    finally:
+        await stream.aclose()
+
+
+async def test_flush_drops_overflow_padding(vad_impl: inference_vad.VAD | silero_vad.VAD) -> None:
+    vad_impl.update_options(max_buffered_speech=0.096)
+    stream = vad_impl.stream()
+    try:
+        for value in range(1, 8):
+            await _push_window(stream, value)
+        stream.flush()
+        await _push_window(stream, 8)
+        start = await asyncio.wait_for(stream.__anext__(), timeout=2.0)
+        assert start.type == vad.VADEventType.START_OF_SPEECH
+        np.testing.assert_array_equal(start.frames[0].data, np.full(_WINDOW_SAMPLES, 8))
+    finally:
+        await stream.aclose()
+
+
 @pytest.mark.parametrize("option", ["max_buffered_speech", "prefix_padding_duration"])
 @pytest.mark.parametrize("resize", ["shrink", "grow", "shrink_then_grow"])
 async def test_resize_buffer_during_speech(
