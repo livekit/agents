@@ -1,0 +1,27 @@
+rust/crates/lk-agents-worker/src/ipc/telemetry.rs
+  s_ddb6310d5963d0::t_6fee161ba70c3b 116,131
+  s_ddb6310d5963d0::t_97c43c580ac932 193,196
+rust/crates/lk-agents-worker/src/ipc/job_run.rs
+  s_ddb6310d5963d0::t_6fee161ba70c3b 304-312
+rust/crates/lk-agents-runtime/src/voice/session/owner.rs
+  s_ddb6310d5963d0::t_70eb197a48df6a 272,607-608,612
+  s_ddb6310d5963d0::t_f9b1c639aa0cb9 264-271,273-275,361-362,371,594
+rust/crates/lk-agents-runtime/src/voice/session/storage.rs
+  s_ddb6310d5963d0::t_f9b1c639aa0cb9 52-54
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8c93487901fcdd3828ea463e47d90e4db0d36711",
+  "prompts": {},
+  "sessions": {
+    "s_ddb6310d5963d0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ac5d400d-496d-41db-91dc-bf5abf37f2f1",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
