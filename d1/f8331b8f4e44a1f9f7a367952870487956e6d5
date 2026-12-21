@@ -1,0 +1,21 @@
+rust/crates/lk-agents-worker/src/ipc/job_run_tests.rs
+  s_ddb6310d5963d0::t_609b008e8c2720 346-347,388,394,410-413,478-479,496,535-539,575-576,839-869,877-888
+  s_ddb6310d5963d0::t_f06b736eb1da9c 870-876
+  s_ddb6310d5963d0::t_471f6366d799d1 889
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d1f8331b8f4e44a1f9f7a367952870487956e6d5",
+  "prompts": {},
+  "sessions": {
+    "s_ddb6310d5963d0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ac5d400d-496d-41db-91dc-bf5abf37f2f1",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
