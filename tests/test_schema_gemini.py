@@ -1,3 +1,4 @@
+import copy
 import datetime
 from enum import IntEnum
 from typing import Any, Literal
@@ -566,7 +567,20 @@ _UNION = [{"type": "integer", "enum": [1, 2], "example": _EXAMPLE}, {"type": "st
         ({"properties": {"choice": {"anyOf": _UNION}}}, ("properties", "choice")),
     ],
 )
-async def test_number_enum_in_camel_case_union_of_raw_tool(parameters: dict, path: tuple):
+@pytest.mark.parametrize(
+    ("branch", "type_"),
+    [
+        (_UNION[0], types.Type.INTEGER),
+        ({"enum": [1, 2], "example": _EXAMPLE}, types.Type.INTEGER),
+        ({"enum": [1, 0.5], "example": _EXAMPLE}, types.Type.NUMBER),
+    ],
+)
+async def test_number_enum_in_camel_case_union_of_raw_tool(
+    parameters: dict, path: tuple, branch: dict, type_: types.Type
+):
+    parameters = copy.deepcopy(parameters)
+    container = parameters[path[0]][path[1]]
+    container["anyOf"] = [dict(branch), *container["anyOf"][1:]]
     tool = _raw_tool("pick", parameters)
 
     [gemini_tool], _ = utils.create_tools_config(
@@ -574,5 +588,10 @@ async def test_number_enum_in_camel_case_union_of_raw_tool(parameters: dict, pat
     )
     params = gemini_tool.function_declarations[0].parameters
     integer = getattr(params, path[0])[path[1]].any_of[0]
-    assert (integer.enum, integer.description) == (None, "Allowed values: 1, 2")
+    values = ", ".join(map(str, branch["enum"]))
+    assert (integer.enum, integer.type, integer.description) == (
+        None,
+        type_,
+        f"Allowed values: {values}",
+    )
     assert integer.example == _EXAMPLE

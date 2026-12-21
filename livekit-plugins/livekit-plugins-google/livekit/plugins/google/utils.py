@@ -263,6 +263,9 @@ class _GeminiJsonSchema:
         values = node.get("enum")
         if isinstance(values, list) and values and all(type(v) in (int, float) for v in values):
             del node["enum"]
+            if "type" not in node:  # a branch `_simplify` didn't visit
+                is_float = any(isinstance(v, float) for v in values)
+                node["type"] = types.Type.NUMBER if is_float else types.Type.INTEGER
             hint = f"Allowed values: {', '.join(map(str, values))}"
             description = node.get("description")
             node["description"] = f"{description}\n{hint}" if description else hint
