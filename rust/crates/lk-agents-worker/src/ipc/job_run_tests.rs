@@ -343,6 +343,8 @@ async fn the_simulator_leaving_ends_the_job_as_a_completed_simulation() {
 struct JobThread {
     me: std::sync::Weak<JobThread>,
     crash: Option<&'static str>,
+    /// The thread a real (not fake) job resolves as it starts; a fake job without one.
+    resolves: Option<&'static str>,
     objects: Arc<Objects>,
     reasons: Arc<Mutex<Vec<Option<String>>>>,
     client: OnceLock<Arc<ChildChannel>>,
@@ -383,13 +385,13 @@ impl JobProcess for JobThread {
     fn start_job(
         &self,
         _cx: &lk_agents_abi::telemetry::Cx,
-        _: StartJob,
+        job: StartJob,
     ) -> BoxFuture<'_, Result<Arc<dyn JobExecution>, HostError>> {
         Box::pin(async move {
             let env = ProcessEnv::current_runtime();
             let run = JobRun::new(
                 &env,
-                true,
+                self.resolves.is_none(),
                 5.0,
                 false,
                 "ws://localhost".into(),
@@ -405,6 +407,10 @@ impl JobProcess for JobThread {
                 false,
                 "r".into(),
             );
+            if let Some(thread) = self.resolves {
+                use lk_agents_abi::worker::ipc_host::JobRun as _;
+                run.start_trace(job, Some(thread.to_owned()));
+            }
             let run = Arc::new(run);
             let host: Arc<dyn JobProcess> = self.me.upgrade().expect("the thread holds its host");
             let client = self.client.get().expect("the client serves the job").clone();
@@ -469,6 +475,8 @@ impl JobProcess for JobThread {
 /// Launches [`JobThread`]s the way `JobLauncher` launches a thread runner.
 struct ThreadLauncher {
     crash: Option<&'static str>,
+    /// The thread a real (not fake) job resolves as it starts; a fake job without one.
+    resolves: Option<&'static str>,
     reasons: Arc<Mutex<Vec<Option<String>>>>,
 }
 
@@ -485,6 +493,7 @@ impl lk_agents_abi::worker::ipc_host::JobLauncher for ThreadLauncher {
         let child = Arc::new_cyclic(|me| JobThread {
             me: me.clone(),
             crash: self.crash,
+            resolves: self.resolves,
             objects: Arc::default(),
             reasons: self.reasons.clone(),
             client: OnceLock::new(),
@@ -523,8 +532,11 @@ async fn a_raising_entrypoint_fails_the_job() {
     use lk_agents_abi::worker::ipc::{JobRunnerOptions, JobStatus};
     use lk_agents_abi::worker::ipc_host::JobSupervisor as _;
     let reasons = Arc::new(Mutex::new(Vec::new()));
-    let launcher =
-        Arc::new(ThreadLauncher { crash: Some("entrypoint raised"), reasons: reasons.clone() });
+    let launcher = Arc::new(ThreadLauncher {
+        crash: Some("entrypoint raised"),
+        resolves: None,
+        reasons: reasons.clone(),
+    });
     let options = JobRunnerOptions {
         thread: true,
         initialize_timeout: 5.0,
@@ -560,7 +572,8 @@ async fn a_job_shut_down_by_its_worker_states_why_and_succeeds() {
     use lk_agents_abi::worker::ipc::{JobRunnerOptions, JobStatus};
     use lk_agents_abi::worker::ipc_host::JobSupervisor as _;
     let reasons = Arc::new(Mutex::new(Vec::new()));
-    let launcher = Arc::new(ThreadLauncher { crash: None, reasons: reasons.clone() });
+    let launcher =
+        Arc::new(ThreadLauncher { crash: None, resolves: None, reasons: reasons.clone() });
     let options = JobRunnerOptions {
         thread: true,
         initialize_timeout: 5.0,
@@ -822,4 +835,55 @@ async fn the_dispatch_channel_wins_over_a_sip_link() {
         telemetry::Cx::NONE.with_thread(Some("AT_session")).with_channel(Some("sms")),
     );
     assert_eq!(parent.recv().await.unwrap(), sms("AT_session"));
+}
+
+// A real job process and its supervisor: the job resolves a thread its dispatch does not name
+// while it starts, before the supervisor holds the job as running. Catches that report dropped
+// at the supervisor, and one reported twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_resolved_as_the_job_starts_reaches_the_worker_once() {
+    use crate::ipc::process_pool::JobReport;
+    use lk_agents_abi::worker::ipc::JobRunnerOptions;
+    use lk_agents_abi::worker::ipc_host::JobSupervisor as _;
+    let launcher = Arc::new(ThreadLauncher {
+        crash: None,
+        resolves: Some("AT_resolved"),
+        reasons: Arc::default(),
+    });
+    let options = JobRunnerOptions {
+        thread: true,
+        initialize_timeout: 5.0,
+        close_timeout: 5.0,
+        memory_warn_mb: 0.0,
+        memory_limit_mb: 0.0,
+        ping_interval: 2.5,
+        ping_timeout: 60.0,
+        high_ping_threshold: 0.5,
+        http_proxy: None,
+        asyncio_debug: false,
+    };
+    let threads = Arc::new(Mutex::new(Vec::new()));
+    let seen = threads.clone();
+    let env = ProcessEnv::current_runtime();
+    let sup = crate::ipc::JobSupervisor::new(&env, launcher, options, CallContext::default())
+        .unwrap()
+        .with_observer(Some(Arc::new(
+            move |job: &lk_agents_abi::worker::job::RunningJobInfo, report| {
+                if let JobReport::Thread(thread) = report {
+                    seen.lock().push((job.job.id.clone(), thread));
+                }
+            },
+        )));
+    let limit = Duration::from_secs(10);
+    tokio::time::timeout(limit, sup.start()).await.unwrap().unwrap();
+    tokio::time::timeout(limit, sup.initialize()).await.unwrap().unwrap();
+    let job = crate::ipc::pool::tests::job("j1");
+    let launched = sup.launch_job(job, CallContext::default(), telemetry::Cx::NONE);
+    tokio::time::timeout(limit, launched).await.unwrap().unwrap();
+    // The job ended and its channel closed: every report it sent was handled.
+    tokio::time::timeout(limit, sup.aclose()).await.unwrap();
+    assert!(tokio::time::timeout(limit, sup.join()).await.unwrap());
+
+    let thread = ResolvedThread { thread_id: "AT_resolved".into(), channel: Some("voice".into()) };
+    assert_eq!(*threads.lock(), [("j1".to_owned(), thread)]);
 }
