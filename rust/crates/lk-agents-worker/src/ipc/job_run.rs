@@ -723,8 +723,17 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
 
     fn start_trace(&self, job: StartJob, thread: Option<String>) {
         let inner = &self.inner;
-        inner.thread.lock().dispatched_channel =
-            lk_agents_abi::worker::job::dispatch_channel(&job.info.job).is_some();
+        {
+            use lk_agents_abi::worker::job::{dispatch_channel, job_channel, job_thread};
+            let dispatched = &job.info.job;
+            let mut report = inner.thread.lock();
+            report.dispatched_channel = dispatch_channel(dispatched).is_some();
+            // The server holds what its dispatch names: only another value is a report.
+            report.sent = job_thread(dispatched).map(|thread_id| ResolvedThread {
+                thread_id: thread_id.to_owned(),
+                channel: Some(job_channel(dispatched)),
+            });
+        }
         let telemetry::JobTrace { job, span } =
             telemetry::start_job(&inner.tracer, inner.cloud.as_ref(), &job, thread.as_deref());
         inner.thread_resolved(span.cx());
