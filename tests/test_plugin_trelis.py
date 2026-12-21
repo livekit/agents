@@ -360,6 +360,8 @@ async def test_stt_transcripts_keep_connection_alive_without_pongs(
     ("proxy", "bypass", "explicit", "expected"),
     [
         ("http://proxy.test:8080", False, False, "http://proxy.test:8080"),
+        ("//proxy.test:8080", False, False, "http://proxy.test:8080"),
+        ("//proxy.test:8080", True, False, None),
         ("http://proxy.test:8080", True, False, None),
         ("http://proxy.test:8080", False, True, None),
         ("socks5://proxy.test:1080", False, False, None),
