@@ -395,6 +395,18 @@ def test_sonic_3_rejects_non_numeric_speed(speed):
     assert _to_cartesia_options(tts._opts, streaming=True)["generation_config"]["speed"] == 1.25
 
 
+def test_sonic_3_model_change_checks_the_resulting_speed():
+    from livekit.plugins.cartesia import TTS
+
+    tts = TTS(api_key=SECRET_API_KEY, model="sonic-2", speed="fast")
+    with pytest.raises(ValueError, match="speed must be a number for sonic-3"):
+        tts.update_options(model="sonic-3")
+    assert tts.model == "sonic-2"
+
+    tts.update_options(model="sonic-3", speed=1)
+    assert tts.model == "sonic-3"
+
+
 @pytest.mark.parametrize("option", ["speed", "volume"])
 def test_sonic_3_warns_on_zero_generation_option(option, caplog):
     from livekit.plugins.cartesia import TTS
