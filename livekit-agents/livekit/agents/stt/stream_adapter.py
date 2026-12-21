@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 from collections.abc import AsyncIterable
 from typing import TYPE_CHECKING, Any
@@ -57,21 +58,6 @@ class StreamAdapter(STT):
     def _push_conversation_item(self, item: ConversationItemAddedEvent) -> None:
         self._stt._push_conversation_item(item)
 
-    async def recognize(
-        self,
-        buffer: utils.AudioBuffer,
-        *,
-        language: NotGivenOr[str] = NOT_GIVEN,
-        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
-    ) -> SpeechEvent:
-        try:
-            return await self._stt.recognize(
-                buffer=buffer, language=language, conn_options=conn_options
-            )
-        except Exception as e:
-            self._emit_error(e, recoverable=False)
-            raise
-
     async def _recognize_impl(
         self,
         buffer: utils.AudioBuffer,
@@ -79,8 +65,11 @@ class StreamAdapter(STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> SpeechEvent:
+        # retries are handled by STT.recognize on this adapter, don't multiply them
         return await self._stt.recognize(
-            buffer=buffer, language=language, conn_options=conn_options
+            buffer=buffer,
+            language=language,
+            conn_options=dataclasses.replace(conn_options, max_retry=0),
         )
 
     def stream(

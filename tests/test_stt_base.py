@@ -666,15 +666,16 @@ async def test_stream_adapter_recognize_does_not_multiply_retries() -> None:
     frame = silence_frame(duration=0.1, sample_rate=16_000)
 
     try:
-        with pytest.raises(APIConnectionError):
+        with pytest.raises(APIConnectionError) as exc_info:
             await adapter.recognize(
                 frame,
                 conn_options=APIConnectOptions(max_retry=2, retry_interval=0.0),
             )
+        assert "failed to recognize speech after 3 attempts" in str(exc_info.value)
+        # max_retry + 1 attempts, not (max_retry + 1) ** 2
         assert batch_stt.attempts == 3
-        assert len(errors) == 1
-        assert errors[0].label == adapter.label
-        assert not errors[0].recoverable
+        assert [e.recoverable for e in errors] == [True, True, False]
+        assert all(e.label == adapter.label for e in errors)
     finally:
         await adapter.aclose()
         await batch_stt.aclose()
@@ -695,9 +696,8 @@ async def test_stream_adapter_recognize_non_retryable_error() -> None:
             )
         assert exc_info.value.status_code == 401
         assert batch_stt.attempts == 1
-        assert len(errors) == 1
+        assert [e.recoverable for e in errors] == [False]
         assert errors[0].label == adapter.label
-        assert not errors[0].recoverable
     finally:
         await adapter.aclose()
         await batch_stt.aclose()
