@@ -32,6 +32,7 @@ from livekit.agents.inference._utils import HEADER_CLIENT_FEATURE, HEADER_SESSIO
 from livekit.agents.inference.stt import (
     STT,
     FallbackModel,
+    FishAudioOptions,
     MetaOptions,
     OpenAIOptions,
     SpeechStream,
@@ -160,6 +161,8 @@ def test_constructor_normalizes_fallback() -> None:
         ("deepgram", {"diarize": True}, True),
         ("deepgram", {"diarize": False}, False),
         ("xai/stt-1", {"diarize": True}, True),
+        ("meta/muse-voice-transcribe-1.0", {"diarize": True}, True),
+        ("meta/muse-voice-transcribe-1.0", {"language_bias": ["English"]}, False),
         ("assemblyai/universal-streaming", {"speaker_labels": True}, True),
     ],
 )
@@ -470,6 +473,30 @@ def test_google_session_keyterms_fit_the_custom_vocabulary_limits() -> None:
         session_keyterms=["product-0", "", "x" * 201, max_length_term, "Overflow"],
     )
     assert merged == {"custom_vocabulary": [*configured, max_length_term]}
+
+
+def test_fishaudio_keyterms_map_to_keyterms() -> None:
+    opts: FishAudioOptions = {"keyterms": ["LiveKit"], "turn_detection_mode": "vad"}
+    stt = _make_stt("fishaudio/transcribe-stream-2", extra_kwargs=opts)
+    assert stt._opts.extra_kwargs == opts
+    assert stt.capabilities.keyterms is True
+    assert stt.capabilities.aligned_transcript == "word"
+    assert _keyterms_extra_for_model(
+        "fishaudio/transcribe-stream-2",
+        extra_kwargs={"keyterms": "LiveKit"},
+        session_keyterms=["LiveKit", "Aura"],
+    ) == {"keyterms": ["LiveKit", "Aura"]}
+
+
+def test_fishaudio_session_keyterms_fit_the_keyterm_limits() -> None:
+    configured = [f"product-{i}" for i in range(99)]
+    max_length_term = "x" * 32
+    merged = _keyterms_extra_for_model(
+        "fishaudio/transcribe-stream-2",
+        extra_kwargs={"keyterms": configured},
+        session_keyterms=["product-0", "", "x" * 33, max_length_term, "Overflow"],
+    )
+    assert merged == {"keyterms": [*configured, max_length_term]}
 
 
 def test_meta_dropped_session_keyterms_warn_with_counts_only(
@@ -2314,3 +2341,39 @@ async def test_initial_language_hint_is_judged_on_the_snapshot_sent() -> None:
     created = gateway.messages("session.create")[0]["settings"]
     assert created["language"] == "multi"
     assert created["extra"]["language_hint"] == ["en", "es"]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "assemblyai/universal-streaming",
+        "assemblyai/universal-streaming-multilingual",
+        "assemblyai/universal-3-5-pro",
+    ],
+)
+def test_retiring_assemblyai_models_warn(model: str, caplog: pytest.LogCaptureFixture) -> None:
+    def deprecation_records() -> list[logging.LogRecord]:
+        return [r for r in caplog.records if getattr(r, "retirement_date", None) == "2027-02-01"]
+
+    with caplog.at_level(logging.WARNING):
+        _make_stt(model)
+    (record,) = deprecation_records()
+    assert record.model == model
+    assert record.replacement_model == "assemblyai/assemblyai-stt-3-7-realtime-agent"
+
+    caplog.clear()
+    stt = _make_stt("deepgram/nova-3")
+    with caplog.at_level(logging.WARNING):
+        stt.update_options(model=model)
+    assert len(deprecation_records()) == 1
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        _make_stt("deepgram/nova-3", fallback=[model])
+    assert len(deprecation_records()) == 1
+
+
+def test_the_voice_agent_assemblyai_model_does_not_warn(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING):
+        _make_stt("assemblyai/assemblyai-stt-3-7-realtime-agent")
+    assert not [r for r in caplog.records if hasattr(r, "retirement_date")]

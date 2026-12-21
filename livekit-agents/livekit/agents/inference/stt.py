@@ -96,6 +96,7 @@ GoogleModels = Literal[
 OpenAIModels = Literal["openai/gpt-live-transcribe",]
 MetaModels = Literal["meta/muse-voice-transcribe-1.0",]
 MicrosoftModels = Literal["microsoft/mai-transcribe-2-streaming",]
+FishAudioModels = Literal["fishaudio/transcribe-stream-2",]
 
 
 class CartesiaOptions(TypedDict, total=False):
@@ -248,6 +249,30 @@ class MetaOptions(TypedDict, total=False):
     diarize: bool
 
 
+class FishAudioOptions(TypedDict, total=False):
+    """Options for ``fishaudio/transcribe-stream-2``, passed as ``extra_kwargs``.
+
+    The gateway rejects any key not listed here.
+
+    Attributes:
+        turn_detection_mode: How Fish ends a turn. ``"auto"`` (default) uses Fish's
+            end-of-turn model; ``"vad"`` ends on silence.
+        eager_eot: Send a preflight transcript when the turn has probably ended. ``"auto"``
+            mode only. Defaults to True.
+        silence_timeout_ms: Silence that ends a turn: 3000-60000 in ``"auto"`` mode,
+            300-60000 in ``"vad"`` mode.
+        tag_audio_events: Keep sound tags such as ``[laughter]`` in transcripts.
+            Defaults to False.
+        keyterms: Terms that bias recognition. Up to 100 terms, each 1 to 32 characters.
+    """
+
+    turn_detection_mode: Literal["auto", "vad"]
+    eager_eot: bool
+    silence_timeout_ms: int
+    tag_audio_events: bool
+    keyterms: list[str]
+
+
 # Diarization is requested via different extra_kwargs keys across
 # providers. Keep this list in one place so adding a new provider is a
 # single-line change and there's no divergence between __init__ and
@@ -289,12 +314,18 @@ def _keyterms_key_for_model(model: NotGivenOr[str]) -> str | None:
         return "custom_vocabulary"
     if _is_openai_model(model) or model.startswith("meta/"):
         return "keywords"
+    if model.startswith("fishaudio/"):
+        return "keyterms"
     return None
 
 
-# The gateway enforces these limits for Google custom vocabulary and Meta keywords.
-_MAX_BOUNDED_KEYTERMS = 1000
-_MAX_BOUNDED_KEYTERM_CHARS = 200
+# (max terms, min chars, max chars) the gateway enforces per provider; a session whose
+# keyterms break them is refused.
+_BOUNDED_KEYTERM_LIMITS: dict[str, tuple[int, int, int]] = {
+    "google": (1000, 1, 200),
+    "meta": (1000, 0, 200),
+    "fishaudio": (100, 1, 32),
+}
 
 
 def _keyterms_extra_for_model(
@@ -330,14 +361,15 @@ def _keyterms_extra_for_model(
         existing = [existing]
     if key == "custom_vocabulary" and existing is None:
         existing = []
-    if key == "custom_vocabulary" or (isinstance(model, str) and model.startswith("meta/")):
-        # Configured terms take precedence. Google also requires each added term to be nonempty.
-        min_chars = 1 if key == "custom_vocabulary" else 0
+    limits = _BOUNDED_KEYTERM_LIMITS.get(_provider_for_model(model) or "")
+    if limits is not None:
+        # configured terms take precedence; session terms fill what room is left
+        max_terms, min_chars, max_chars = limits
         keywords = list(dict.fromkeys(existing))
         for term in session_keyterms:
-            if len(keywords) >= _MAX_BOUNDED_KEYTERMS:
+            if len(keywords) >= max_terms:
                 break
-            if term not in keywords and min_chars <= len(term) <= _MAX_BOUNDED_KEYTERM_CHARS:
+            if term not in keywords and min_chars <= len(term) <= max_chars:
                 keywords.append(term)
         if warn and (dropped := [t for t in dict.fromkeys(session_keyterms) if t not in keywords]):
             # counts only: session keyterms come from transcripts
@@ -346,8 +378,8 @@ def _keyterms_extra_for_model(
                 extra={
                     "dropped_count": len(dropped),
                     "session_keyterm_count": len(session_keyterms),
-                    "max_keywords": _MAX_BOUNDED_KEYTERMS,
-                    "max_keyword_chars": _MAX_BOUNDED_KEYTERM_CHARS,
+                    "max_keywords": max_terms,
+                    "max_keyword_chars": max_chars,
                 },
             )
         return {key: keywords}
@@ -432,6 +464,7 @@ _WORD_ALIGNED_MODELS = frozenset(
         "xai/stt-2",
         "speechmatics/enhanced",
         "speechmatics/standard",
+        "fishaudio/transcribe-stream-2",
     }
 )
 
@@ -518,6 +551,34 @@ def _required_sample_rate(model: NotGivenOr[STTModels | str]) -> int | None:
     return None
 
 
+# AssemblyAI retires these on 2027-02-01 and routes universal-streaming to a model it
+# advises against for voice agents.
+# UPDATE_ALL_INSTANCES(ASSEMBLYAI_RETIRING_STT): livekit-plugins-assemblyai stt.py
+_ASSEMBLYAI_RETIREMENT_DATE = "2027-02-01"
+_DEPRECATED_MODELS: dict[str, str] = {
+    "assemblyai/universal-streaming": "assemblyai/assemblyai-stt-3-7-realtime-agent",
+    "assemblyai/universal-streaming-multilingual": "assemblyai/assemblyai-stt-3-7-realtime-agent",
+    "assemblyai/universal-3-5-pro": "assemblyai/assemblyai-stt-3-7-realtime-agent",
+}
+
+
+def _warn_if_deprecated(model: NotGivenOr[STTModels | str]) -> None:
+    if not (is_given(model) and isinstance(model, str)):
+        return
+    replacement = _DEPRECATED_MODELS.get(model)
+    if replacement is not None:
+        logger.warning(
+            "STT model is deprecated; after its retirement date LiveKit Inference serves it "
+            "with the replacement model, billed at the replacement's price",
+            extra={
+                "model": model,
+                "replacement_model": replacement,
+                "retirement_date": _ASSEMBLYAI_RETIREMENT_DATE,
+                "hint": f"use model='{replacement}'",
+            },
+        )
+
+
 def _warn_if_sample_rate_refused(model: NotGivenOr[STTModels | str], sample_rate: int) -> None:
     required = _required_sample_rate(model)
     if required is not None and sample_rate != required:
@@ -577,6 +638,7 @@ STTModels = (
     | OpenAIModels
     | MetaModels
     | MicrosoftModels
+    | FishAudioModels
     | Literal["auto"]  # automatically select a provider based on the language
 )
 STTEncoding = Literal["pcm_s16le"]
@@ -798,6 +860,24 @@ class STT(stt.STT):
     @overload
     def __init__(
         self,
+        model: FishAudioModels,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        encoding: NotGivenOr[STTEncoding] = NOT_GIVEN,
+        sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        api_secret: NotGivenOr[str] = NOT_GIVEN,
+        http_session: aiohttp.ClientSession | None = None,
+        extra_kwargs: NotGivenOr[FishAudioOptions] = NOT_GIVEN,
+        fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+        vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
         model: str,
         *,
         language: NotGivenOr[str] = NOT_GIVEN,
@@ -837,6 +917,7 @@ class STT(stt.STT):
             | GoogleOptions
             | OpenAIOptions
             | MetaOptions
+            | FishAudioOptions
         ] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
@@ -900,6 +981,8 @@ class STT(stt.STT):
         models = [model]
         if is_given(fallback_models):
             models.extend(item["model"] for item in fallback_models)
+        for item in models:
+            _warn_if_deprecated(item)
         aligned_transcript: Literal["word", False] = (
             "word" if all(_aligned_transcript_for_model(item) for item in models) else False
         )
@@ -1044,6 +1127,7 @@ class STT(stt.STT):
                 if is_given(parsed_language) and not is_given(language):
                     language = parsed_language
 
+            _warn_if_deprecated(model)
             self._opts.model = model
             self._vad = _resolve_vad_for_model(
                 model,
