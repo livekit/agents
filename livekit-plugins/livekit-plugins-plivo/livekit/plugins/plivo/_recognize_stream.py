@@ -38,12 +38,17 @@ _RECONNECT = object()  # in the input queue: new options, after the audio alread
 class PlivoConnection(stt.RecognizeStream):
     """The WebSocket connections of a stream: what is sent, how it ends, when it reconnects."""
 
+    _final_alternatives: list[stt.SpeechData]  # the speech's last final, for its end
+
     def __init__(self, *, stt: stt.STT, conn_options: APIConnectOptions, sample_rate: int) -> None:
         super().__init__(stt=stt, conn_options=conn_options, sample_rate=sample_rate)
         self._sample_rate = sample_rate
         self._speaking = False
         self._request_id = ""
         self._unreported_audio = 0.0  # seconds sent on the connection and not yet in a usage event
+        self._reported_audio = 0.0  # seconds of the connection already in a usage event
+        self._final_alternatives = []
+        self._reconnect_pending = False  # new options wait for the end of the speech
         self._error: dict[str, Any] | None = None  # the server's `error` event, before it closes
         self._reconnect_event = asyncio.Event()
 
@@ -63,6 +68,7 @@ class PlivoConnection(stt.RecognizeStream):
         """Run one connection; return True when new options ask for another."""
         drain_started = asyncio.Event()
         self._error = None
+        self._reported_audio = 0.0
         ws = await self._connect()
         self._input_ch.restart_provider_clock()
         reconnect = False
@@ -103,6 +109,7 @@ class PlivoConnection(stt.RecognizeStream):
                     await asyncio.sleep(KEEPALIVE_INTERVAL)
                     if drain_started.is_set():  # no KeepAlive after CloseStream
                         return
+                    self._report_usage(self._unreported_audio)  # the Metadata comes at the end
                     await ws.send_str(_KEEPALIVE)
 
         async def recv_task() -> None:
@@ -156,6 +163,7 @@ class PlivoConnection(stt.RecognizeStream):
 
     def _report_usage(self, duration: float) -> None:
         self._unreported_audio = 0.0
+        self._reported_audio += duration
         if duration:
             self._event_ch.send_nowait(
                 stt.SpeechEvent(
@@ -165,8 +173,26 @@ class PlivoConnection(stt.RecognizeStream):
                 )
             )
 
-    def _set_speaking(self, speaking: bool) -> None:
-        """Emit the start or the end of speech, once each."""
+    def _report_total_usage(self, duration: float | None) -> None:
+        """Report the server's total for the connection, less what usage events already counted."""
+        if self._unreported_audio or self._reported_audio:  # none if no audio was sent
+            self._report_usage(
+                max(duration - self._reported_audio, 0.0) if duration else self._unreported_audio
+            )
+
+    def _request_reconnect(self) -> None:
+        """Reconnect with the new options after the audio already queued, once no one speaks."""
+        if self._speaking:  # a reconnect would end the speech, and the user's turn with it
+            self._reconnect_pending = True
+            return
+        self._reconnect_event.set()
+        if not self._input_ch.closed:
+            self._input_ch.send_nowait(_RECONNECT)  # type: ignore[arg-type]
+
+    def _set_speaking(
+        self, speaking: bool, alternatives: list[stt.SpeechData] | None = None
+    ) -> None:
+        """Emit the start or the end of speech, once each; the end carries the last final."""
         if speaking != self._speaking:
             self._speaking = speaking
             event_type = (
@@ -175,5 +201,15 @@ class PlivoConnection(stt.RecognizeStream):
                 else stt.SpeechEventType.END_OF_SPEECH
             )
             self._event_ch.send_nowait(
-                stt.SpeechEvent(type=event_type, request_id=self._request_id)
+                stt.SpeechEvent(
+                    type=event_type,
+                    request_id=self._request_id,
+                    # none at a start: the speech's finals come after it
+                    alternatives=self._final_alternatives if alternatives is None else alternatives,
+                )
             )
+            if not speaking:
+                self._final_alternatives = []
+                if self._reconnect_pending:
+                    self._reconnect_pending = False
+                    self._request_reconnect()

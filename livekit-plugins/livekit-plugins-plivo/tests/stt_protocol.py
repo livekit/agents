@@ -18,7 +18,9 @@ class Plivo(Protocol):
         assert request.headers["Authorization"] == (
             "Basic " + base64.b64encode(b"test-id:test-token").decode()
         )
-        assert dict(request.query) == {
+        query = dict(request.query)
+        self.keyterm = query.pop("keyterm", None)  # the words to expect, comma-separated
+        assert query == {
             "model": "mayna-v1",
             "language": "en",
             "encoding": "linear16",
@@ -41,7 +43,11 @@ class Plivo(Protocol):
         assert set(event) == {"type"}
         kind = event["type"]
         if kind == "Finalize":
-            await peer.finalize()
+            if peer.final_offset < len(peer.audio):
+                await peer.finalize()
+            else:  # nothing left to finalize: the answer is an empty final
+                peer.server.final_requested.set()
+                self.connection.send(_results("", 0.0, 0.0, final=True, from_finalize=True))
         elif kind == "CloseStream":
             peer.end_input()
             await peer.finalize()
@@ -51,32 +57,23 @@ class Plivo(Protocol):
 
     async def send_transcript(self, result):
         self.connection.send(
-            {
-                "type": "Results",
-                "metadata": {"request_id": "test-session"},
-                "is_final": result.final,
-                "speech_final": result.final,
-                "start": result.start,
-                "duration": result.end - result.start,
-                "channel": {
-                    "alternatives": [
-                        {
-                            "transcript": result.text,
-                            "confidence": 1,
-                            "words": [
-                                {
-                                    "word": result.text,
-                                    "start": result.start,
-                                    "end": result.end,
-                                    "confidence": 1,
-                                }
-                            ],
-                        }
-                    ]
-                },
-            },
+            _results(result.text, result.start, result.end, final=result.final),
             final=result.final,
         )
+
+
+def _results(text, start, end, *, final, from_finalize=False):
+    words = [{"word": text, "start": start, "end": end, "confidence": 1}] if text else []
+    return {
+        "type": "Results",
+        "metadata": {"request_id": "test-session"},
+        "is_final": final,
+        "speech_final": final and not from_finalize,
+        "from_finalize": from_finalize,
+        "start": start,
+        "duration": end - start,
+        "channel": {"alternatives": [{"transcript": text, "confidence": 1, "words": words}]},
+    }
 
 
 def create_stt(server, monkeypatch):

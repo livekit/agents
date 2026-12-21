@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import functools
 import json
@@ -46,13 +47,15 @@ from livekit.agents.types import (
 )
 from livekit.agents.utils import AudioBuffer, is_given
 
-from ._recognize_stream import _RECONNECT, PlivoConnection
+from ._recognize_stream import PlivoConnection
 from .log import logger
 from .models import STTLanguages, STTModels
 from .tts import _abort, _api_errors, _open_within
 
 # punctuation the server leaves at the start of a phrase, after a pause
 _LEADING_PUNCTUATION = re.compile(r"^(?:[,.;:!?\u0964]+(?:\s+|$))+")
+# the server refuses keyterms of more distinct words (HTTP 400, not retried); commas part words
+_KEYTERM_WORDS = 100
 
 
 @dataclass
@@ -110,7 +113,11 @@ class STT(stt.STT):
         """
         super().__init__(
             capabilities=stt.STTCapabilities(
-                streaming=True, interim_results=True, manual_flush=True
+                streaming=True,
+                interim_results=True,
+                manual_flush=True,
+                keyterms=True,
+                aligned_transcript="word",
             )
         )
         auth_id = auth_id or os.environ.get("PLIVO_AUTH_ID")
@@ -135,6 +142,9 @@ class STT(stt.STT):
         self._stt_url = f"{base_url.rstrip('/')}/v1/Account/{auth_id}/STT/"
         self._session = http_session
         self._streams = weakref.WeakSet[SpeechStream]()
+        # _opts.keyterms adds the session's keyterms to the user's
+        self._user_keyterms = self._opts.keyterms
+        self._session_keyterms: list[str] = []
 
     @property
     def model(self) -> str:
@@ -233,11 +243,15 @@ class STT(stt.STT):
     ) -> None:
         """
         Update the STT options, also of the open streams, which reconnect after the text of the
-        audio already given to them.
+        audio already given to them, once the speech in progress ends.
 
         An option that is not given keeps its value. See the constructor for the options.
         """
+        user_keyterms = _terms(keyterms) if is_given(keyterms) else self._user_keyterms
+        if is_given(keyterms):
+            keyterms = _merge_keyterms(user_keyterms, self._session_keyterms)
         _update(self._opts, model, language, endpointing_ms, punct_hold, keyterms)
+        self._user_keyterms = user_keyterms
         for stream in self._streams:
             stream.update_options(
                 model=model,
@@ -246,6 +260,22 @@ class STT(stt.STT):
                 punct_hold=punct_hold,
                 keyterms=keyterms,
             )
+
+    def _update_session_keyterms(self, keyterms: list[str]) -> None:
+        if keyterms == self._session_keyterms:
+            return
+        self._session_keyterms = list(keyterms)
+        merged = _merge_keyterms(self._user_keyterms, keyterms)
+        if merged == self._opts.keyterms:  # no reconnect for nothing
+            return
+        self._opts.keyterms = merged
+        for stream in self._streams:
+            stream.update_options(keyterms=self._opts.keyterms)
+
+    async def aclose(self) -> None:
+        """Close the open streams; the HTTP session is the caller's or the job's."""
+        streams = list(self._streams)
+        await asyncio.gather(*(stream.aclose() for stream in streams), return_exceptions=True)
 
 
 def _languages(language: str | Sequence[str]) -> list[LanguageCode]:
@@ -263,6 +293,18 @@ def _language_params(languages: list[LanguageCode]) -> dict[str, str]:
 
 def _terms(keyterms: Sequence[str]) -> list[str]:
     return [keyterms] if isinstance(keyterms, str) else list(keyterms)  # not one per letter
+
+
+def _merge_keyterms(user: list[str], session: list[str]) -> list[str]:
+    """The user's keyterms, then the session's that keep the words within the server's limit."""
+    merged = list(dict.fromkeys(user))
+    words = {word for term in merged for word in term.replace(",", " ").split()}
+    for term in dict.fromkeys(session):
+        term_words = set(term.replace(",", " ").split())
+        if term not in merged and len(words | term_words) <= _KEYTERM_WORDS:
+            merged.append(term)
+            words |= term_words
+    return merged
 
 
 def _keyterm(opts: _STTOptions) -> dict[str, str]:
@@ -333,11 +375,9 @@ class SpeechStream(PlivoConnection):
         punct_hold: NotGivenOr[int | None] = NOT_GIVEN,
         keyterms: NotGivenOr[Sequence[str]] = NOT_GIVEN,
     ) -> None:
-        """Update the options of this stream, which reconnects. See STT for the options."""
+        """Update the options of this stream, which reconnects once the speech ends. See STT."""
         _update(self._opts, model, language, endpointing_ms, punct_hold, keyterms)
-        self._reconnect_event.set()
-        if not self._input_ch.closed:
-            self._input_ch.send_nowait(_RECONNECT)  # type: ignore[arg-type]
+        self._request_reconnect()
 
     async def _connect(self) -> aiohttp.ClientWebSocketResponse:
         params: dict[str, str | int] = {
@@ -400,9 +440,14 @@ class SpeechStream(PlivoConnection):
             )
             data.start_time = (event.get("start") or 0.0) + self.start_time_offset
             data.end_time = data.start_time + (event.get("duration") or 0.0)
-            # no letter or digit: nothing, or a full stop that follows its phrase
-            if any(char.isalnum() for char in data.text):
+            # no letter or digit: nothing, or a full stop that follows its phrase. Kept as the
+            # answer to a Finalize, which a flush waits for
+            spoken = any(char.isalnum() for char in data.text)
+            if spoken:
                 self._set_speaking(True)
+            if spoken and event.get("is_final"):
+                self._final_alternatives = [data]
+            if spoken or (event.get("is_final") and event.get("from_finalize")):
                 self._event_ch.send_nowait(
                     stt.SpeechEvent(
                         type=stt.SpeechEventType.FINAL_TRANSCRIPT
@@ -416,11 +461,16 @@ class SpeechStream(PlivoConnection):
                 self._set_speaking(False)
         elif kind == "UtteranceEnd":
             self._mark_provider_progress()
-            self._set_speaking(False)
+            last_word_end = event.get("last_word_end") or 0.0
+            end = stt.SpeechData(
+                language=LanguageCode(self._language),
+                text="",
+                end_time=self.start_time_offset + last_word_end,
+            )
+            self._set_speaking(False, [end] if last_word_end > 0 else None)
         elif kind == "Metadata":
             self._request_id = event.get("request_id") or self._request_id
-            if self._unreported_audio:  # none left after a first Metadata
-                self._report_usage(event.get("duration") or self._unreported_audio)
+            self._report_total_usage(event.get("duration"))
         elif kind == "error":
             self._error = event
             logger.warning("Plivo STT error event", extra={"plivo_error_code": event.get("code")})
