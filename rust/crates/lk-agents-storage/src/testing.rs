@@ -53,6 +53,20 @@ impl Store {
 }
 
 impl Backend {
+    /// A local store whose tasks keep durable streams.
+    pub async fn streaming_store() -> Store {
+        let env = ProcessEnv::current_runtime();
+        let dir = std::env::temp_dir().join(shortuuid("lk-agents-storage-"));
+        let local = Some(lk_agents_abi::storage::LocalStorageOptions {
+            directory: Some(dir.display().to_string()),
+            project_id: "default".into(),
+        });
+        let namespace = Namespace::new(&env, local, None, None, None, None, None, None).unwrap();
+        let namespace = Arc::new(namespace.with_durable_streams());
+        let storage = namespace.storage().await.unwrap();
+        Store { namespace, storage, dir: Some(dir) }
+    }
+
     pub async fn store(self, lease: LeaseTiming) -> Store {
         let env = ProcessEnv::current_runtime();
         let (ttl, renew) = (Some(lease.ttl), Some(lease.renew_interval));

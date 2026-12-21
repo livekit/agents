@@ -31,11 +31,12 @@ enum TaskStream {
     Off,
     /// Opened by the first event, for its task.
     Ready(TaskStreams),
-    Open(StreamWriter),
+    Open(TaskStreams, StreamWriter),
     /// Closed with the task's terminal status: nothing follows.
     Closed,
-    /// An append failed, and may or may not have applied: nothing more is written, so a reader
-    /// never resumes across a gap. Its observer still gets every event, without a cursor.
+    /// An append failed, and may or may not have applied. The stream is closed in its place, so
+    /// no writer, this one or a continuation's, appends after the gap, and a reader ends at it
+    /// with the task's stored status. Its observer still gets every event, without a cursor.
     Failed,
 }
 
@@ -73,9 +74,9 @@ impl Publisher {
         let kept_none = vec![None; events.len()];
         if let TaskStream::Ready(streams) = stream {
             let writer = streams.writer(task_id, &self.context, shortuuid("prd_"));
-            *stream = TaskStream::Open(writer);
+            *stream = TaskStream::Open(streams.clone(), writer);
         }
-        let TaskStream::Open(writer) = stream else { return kept_none };
+        let TaskStream::Open(streams, writer) = stream else { return kept_none };
         if writer.task_id() != task_id {
             return kept_none;
         }
@@ -96,6 +97,11 @@ impl Publisher {
             }
             Err(error) => {
                 log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream write failed; its later events are not kept");
+                // A new producer: the failed one's sequence may or may not have advanced.
+                let mut closer = streams.writer(task_id, &self.context, shortuuid("prd_"));
+                if let Err(error) = closer.append(&[], true).await {
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream not closed after a failed write");
+                }
                 *stream = TaskStream::Failed;
                 kept_none
             }

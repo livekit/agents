@@ -27,6 +27,7 @@ use lk_agents_storage::thread::db::TaskQuery;
 use lk_agents_storage::thread::schema::TaskRow;
 use lk_agents_storage::{Thread, shortuuid};
 use parking_lot::Mutex as BudgetMutex;
+use serde::Deserialize as _;
 use std::any::Any;
 use std::sync::Arc;
 use stream::Sender;
@@ -345,6 +346,11 @@ impl Inner {
     /// keeps them, each with its cursor; then the events it publishes later, until its terminal
     /// status closes the stream or the observer leaves. A task that kept no stream, or a door whose
     /// tasks keep none, answers that subscriptions are unsupported.
+    ///
+    /// The stream is not the only way a task ends: a cancel, a lost worker or a failed turn ends
+    /// it without closing the stream, and a stream that failed a write is closed early. So a read
+    /// that waits out its long-poll with nothing new looks at the task, and a subscription that
+    /// ends without a terminal status sends the task's status as stored, without a cursor.
     async fn subscribe(
         &self,
         id: JsonRpcId,
@@ -359,14 +365,13 @@ impl Inner {
         };
         // The thread's read grant covers its tasks; the task must be the thread's, so a stream
         // is read only through the thread it belongs to.
-        let thread = self.thread(principal, &task.context_id, AuthOperation::Read).await?;
-        let row = thread.task(&task.id).await;
-        thread.close().await;
-        if row?.is_none() {
+        if self.task_row(principal, task).await?.is_none() {
             sender.send(Ok(rpc::got(id, task, None, None))).await;
             return Ok(());
         }
         let mut offset = offset.unwrap_or_else(|| task_streams::START.to_owned());
+        // The last event sent was the task's terminal status.
+        let mut ended = false;
         loop {
             let batch = tokio::select! {
                 () = sender.closed() => return Ok(()),
@@ -385,14 +390,40 @@ impl Inner {
                 }
                 Err(error) => return Err(error.into()),
             };
+            let idle = batch.records.is_empty();
             for (cursor, record) in batch.records {
+                ended = is_terminal_status(&record);
                 sender.send(Ok(wire::success(id.clone(), record, Some(&cursor)))).await;
             }
-            if batch.closed {
+            let row =
+                if batch.closed || idle { self.task_row(principal, task).await? } else { None };
+            let terminal = row.as_ref().is_some_and(|row| row.status.is_terminal());
+            if batch.closed || terminal {
+                if let Some(row) = row.filter(|_| !ended) {
+                    let last = if terminal {
+                        wire::final_status(&row, &task.context_id)
+                    } else {
+                        a2a::StreamResponse::Task(wire::task(&row, &task.context_id, Some(0), true))
+                    };
+                    sender.send(Ok(wire::success(id, last, None))).await;
+                }
                 return Ok(());
             }
             offset = batch.next;
         }
+    }
+
+    /// `task`'s row, read through its thread under the caller's read grant; `None` when the
+    /// thread has no such task.
+    async fn task_row(
+        &self,
+        principal: &AuthPrincipal,
+        task: &TaskRef,
+    ) -> Result<Option<TaskRow>, DoorError> {
+        let thread = self.thread(principal, &task.context_id, AuthOperation::Read).await?;
+        let row = thread.task(&task.id).await;
+        thread.close().await;
+        Ok(row?)
     }
 
     /// The row after a client's cancel; a terminal row stays as it is.
@@ -534,6 +565,14 @@ impl Inner {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+/// Whether `record` is a status update whose state is terminal.
+fn is_terminal_status(record: &serde_json::Value) -> bool {
+    matches!(
+        a2a::StreamResponse::deserialize(record),
+        Ok(a2a::StreamResponse::StatusUpdate(update)) if update.status.state.is_terminal()
+    )
 }
 
 #[derive(Default)]

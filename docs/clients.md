@@ -260,8 +260,9 @@ including on another worker. Request deduplication does not require a task row.
 
 `tasks/get` and `tasks/list` need the thread's `contextId` beside the standard
 params, a LiveKit addition: a stock A2A client that omits it gets
-`TaskNotFoundError`. Response events are live only; `tasks/resubscribe` is
-unsupported.
+`TaskNotFoundError`. Response events are live only, unless the agent keeps durable
+streams; then `tasks/resubscribe` resumes from an event's cursor (see
+[A2A](protocol/a2a.md#streams-and-task-acknowledgement)).
 
 ## Task and tool activity in the frontend (proposed)
 

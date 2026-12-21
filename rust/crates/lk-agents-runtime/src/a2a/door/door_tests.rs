@@ -718,6 +718,76 @@ async fn thread_authority_is_checked_on_every_request(backend: Backend) {
     store.close().await;
 }
 
+/// `method`'s frames until it ends: each result with its SSE cursor.
+async fn frames(door: &Door, method: &str, params: Value) -> Vec<(Option<String>, Value)> {
+    let response =
+        door.dispatch(body(method, params), principal(true), None, None, None, None, None).await;
+    let mut frames = Vec::new();
+    let next = async {
+        while let Some(frame) = response.next().await.unwrap() {
+            let cursor =
+                frame.sse.lines().find_map(|line| line.strip_prefix("id: ")).map(str::to_owned);
+            let envelope: JsonRpcResponse = serde_json::from_str(&frame.json).unwrap();
+            frames.push((cursor, serde_json::to_value(envelope.result.unwrap()).unwrap()));
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), next).await.expect("the response ends");
+    frames
+}
+
+fn state(event: &Value) -> Option<&str> {
+    event
+        .pointer("/statusUpdate/status/state")
+        .or_else(|| event.pointer("/task/status/state"))?
+        .as_str()
+}
+
+/// A task canceled while it waits for input never closes its stream; its subscription ends with
+/// the stored status all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_ends_at_a_terminal_task_whose_stream_is_open() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(AskingHost));
+    let sent = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = sent[0].1["task"].clone();
+    let reference = json!({"id": task["id"], "contextId": task["contextId"]});
+    assert_eq!(state(&sent.last().unwrap().1), Some("TASK_STATE_INPUT_REQUIRED"));
+    assert!(sent.iter().all(|(cursor, _)| cursor.is_some()));
+    let canceled = frames(&door, "CancelTask", reference.clone()).await;
+    assert_eq!(canceled[0].1["status"]["state"], "TASK_STATE_CANCELED");
+    let replay = frames(&door, "SubscribeToTask", reference).await;
+    let (kept, last) = replay.split_at(replay.len() - 1);
+    assert_eq!(kept, &sent[..]);
+    assert_eq!(last[0].0, None);
+    assert_eq!(state(&last[0].1), Some("TASK_STATE_CANCELED"));
+    door.aclose().await;
+    store.close().await;
+}
+
+/// A stream that lost a write is closed at the gap: the continuation's events reach its own
+/// observer without cursors, and a reader stops at the gap with the task's stored status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_stops_at_a_gap_and_gets_the_stored_status() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(AskingHost));
+    let sent = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = sent[0].1["task"].clone();
+    let (id, context) = (task["id"].as_str().unwrap(), task["contextId"].as_str().unwrap());
+    // As a publisher whose append failed closes it.
+    let streams = store.namespace.task_streams().await.unwrap().unwrap();
+    streams.writer(id, context, shortuuid("prd_")).append(&[], true).await.unwrap();
+    let answered = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "answer", "contextId": context, "taskId": id, "role": "ROLE_USER", "parts": [{"text": "Ada"}]}})).await;
+    assert!(answered.iter().all(|(cursor, _)| cursor.is_none()));
+    assert_eq!(state(&answered.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
+    let replay = frames(&door, "SubscribeToTask", json!({"id": id, "contextId": context})).await;
+    let (kept, last) = replay.split_at(replay.len() - 1);
+    assert_eq!(kept, &sent[..]);
+    assert_eq!(last[0].0, None);
+    assert_eq!(state(&last[0].1), Some("TASK_STATE_COMPLETED"));
+    door.aclose().await;
+    store.close().await;
+}
+
 lk_agents_storage::contract!(
     create_requires_write_before_allocating_a_thread,
     live_streams_have_no_replay_cursor_and_subscriptions_are_unsupported,

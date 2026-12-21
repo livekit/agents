@@ -155,6 +155,15 @@ pub struct Namespace {
 const LOCAL_PAGE: i64 = 100;
 
 impl Namespace {
+    /// Keeps tasks' durable streams in a local store's directory, as
+    /// `LIVEKIT_AGENT_DURABLE_STREAMS=1` does, before its first use. A cloud store is unchanged.
+    pub fn with_durable_streams(mut self) -> Self {
+        if let Config::Local { streams, .. } = &mut self.config {
+            *streams = true;
+        }
+        self
+    }
+
     async fn backend(&self) -> Result<&Backend, StorageError> {
         self.backend
             .get_or_try_init(|| async {
