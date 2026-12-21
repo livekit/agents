@@ -42,7 +42,7 @@ from ._generated.public_job import *  # noqa: F403
 from ._generated.telemetry import ReportJob, SessionReport as SessionReport
 from ._generated.types import ATTRIBUTE_SIMULATOR_DISPATCH
 from .http import client as http_client
-from .log import logger
+from .log import _add_thread, logger
 from .types import NotGivenOr
 from .utils import is_given, wait_for_participant
 from .version import __version__
@@ -163,6 +163,10 @@ class _ContextLogFieldsFilter(logging.Filter):
             else:
                 if ctx != self.job_ctx:
                     return True
+
+        # The job's thread also covers the core's lines, which its own thread forwards.
+        thread = self.job_ctx._thread
+        _add_thread(record, thread.id if thread is not None else None)
 
         for key, value in self.job_ctx._log_fields.items():
             if not hasattr(record, key):
