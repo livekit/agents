@@ -15,7 +15,7 @@ use livekit_protocol::{
     WorkerMessage,
 };
 use lk_agents_abi::errors::{ApiError, ErrorKind};
-use lk_agents_abi::worker::job::ResolvedThread;
+use lk_agents_abi::worker::job::{ResolvedThread, session_channel};
 use lk_agents_abi::worker::types::{DrainOutcome, RegisteredInfo};
 use lk_agents_net::job_token::JobToken;
 use lk_agents_net::strings::{is_valid_id, shortuuid};
@@ -836,15 +836,6 @@ fn update_resolved_thread(job_id: &str, thread: &ResolvedThread) -> WorkerMessag
         thread_session_channel: session_channel(thread.channel.as_deref()) as i32,
         ..Default::default()
     }))
-}
-
-/// The protocol's channel of a telemetry channel name; unspecified for a name it has none for.
-fn session_channel(channel: Option<&str>) -> pb::ThreadSessionChannel {
-    channel
-        .and_then(|name| {
-            pb::ThreadSessionChannel::from_str_name(&format!("TSC_{}", name.to_ascii_uppercase()))
-        })
-        .unwrap_or_default()
 }
 
 impl Worker {

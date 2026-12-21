@@ -131,6 +131,8 @@ struct ThreadReport {
     /// The primary session's linked participant is a SIP one: the worker hears `phone` for the
     /// channel, which the job's telemetry does not follow.
     sip_linked: bool,
+    /// The dispatch names the channel: the worker hears that one whoever is linked.
+    dispatched_channel: bool,
     sent: Option<ResolvedThread>,
 }
 
@@ -269,7 +271,7 @@ impl Inner {
         };
         let mut report = self.thread.lock();
         let Some(mut thread) = report.resolved.clone() else { return };
-        if report.sip_linked {
+        if report.sip_linked && !report.dispatched_channel {
             thread.channel = Some(PHONE_CHANNEL.into());
         }
         if report.sent.as_ref() == Some(&thread) {
@@ -721,6 +723,8 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
 
     fn start_trace(&self, job: StartJob, thread: Option<String>) {
         let inner = &self.inner;
+        inner.thread.lock().dispatched_channel =
+            lk_agents_abi::worker::job::dispatch_channel(&job.info.job).is_some();
         let telemetry::JobTrace { job, span } =
             telemetry::start_job(&inner.tracer, inner.cloud.as_ref(), &job, thread.as_deref());
         inner.thread_resolved(span.cx());

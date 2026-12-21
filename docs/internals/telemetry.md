@@ -257,6 +257,28 @@ caller's thread.
 
 `Cx.thread` is telemetry only: no storage, routing or delegation code reads it.
 
+**The job's thread reaches the server from the same `Cx`.** The server knows only the thread
+its dispatch names. The job process sends its worker `ToParent::ResolvedThread` with the thread
+and channel of the job's root `Cx` at the job's start, and of the primary session's `Cx` when
+that session starts: a primary session on a store bound to another thread replaces the job's.
+It sends only a value that differs from the last one sent, nothing before a thread resolves,
+and a fake job sends none. The worker forwards a valid `AT_` ID of a job it holds in an
+`UpdateJobStatus` that repeats `JS_RUNNING`, because the server applies the status of every
+update, with `thread_id` and `thread_session_channel`. The status updates themselves carry no
+thread. A thread that resolves before the launch receipt waits for it, and the worker drops a
+thread for a job that ended. A2A turns and standalone text runs have no worker job and send
+nothing.
+
+The channel sent is the `Cx`'s, mapped by name to the protocol's enum
+(`worker::job::session_channel`); a name with no value there (`delegation`, a custom one) is
+sent as unspecified. One value is decided for the job update alone: room IO marks
+`RoomIoEvent::ParticipantLinked` with `sip`, the primary session passes it to
+`JobExecution::participant_linked`, and while the linked participant is SIP and the dispatch
+names no channel, the job update says `phone`. A relink to another kind restores the session's
+channel, and a dispatch that names a channel wins over the link. `Cx` does not follow the
+link: for that call `lk.channel` stays `voice` in logs, spans and Cloud metrics while the job
+update says `phone`. This difference is known and accepted.
+
 **The channel travels the same way.** `lk.channel` is one more field next to the thread: on
 `Cx` (`channel()`, `with_channel()`), in the context variable, in the log scope and in the
 exporter's job stamp, with the same precedence. It does not wait for a thread. Host entries

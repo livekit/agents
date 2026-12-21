@@ -669,6 +669,19 @@ fn handed_over(
     dispatched: &str,
     resolved: Option<&str>,
 ) -> (JobRun, Channel<ToChild, ToParent>) {
+    let job = livekit_protocol::Job {
+        id: "AJ_thread".into(),
+        thread_id: dispatched.into(),
+        ..Default::default()
+    };
+    handed_over_job(fake, job, resolved)
+}
+
+fn handed_over_job(
+    fake: bool,
+    job: livekit_protocol::Job,
+    resolved: Option<&str>,
+) -> (JobRun, Channel<ToChild, ToParent>) {
     let run = JobRun::new(
         &ProcessEnv::current_runtime(),
         fake,
@@ -683,11 +696,7 @@ fn handed_over(
     .unwrap();
     let info = lk_agents_abi::worker::job::RunningJobInfo {
         accept_arguments: Default::default(),
-        job: livekit_protocol::Job {
-            id: "AJ_thread".into(),
-            thread_id: dispatched.into(),
-            ..Default::default()
-        },
+        job,
         url: "ws://localhost".into(),
         token: "join".into(),
         worker_id: "AW_1".into(),
@@ -777,8 +786,38 @@ async fn the_reported_channel_follows_the_linked_participant() {
     run.participant_linked(false);
     run.participant_linked(true);
     assert_eq!(parent.recv().await.unwrap(), phone_thread("AT_resolved"));
+    // The job's telemetry does not follow the link: it stays on the dispatch's channel.
+    let root = run.inner.root.lock();
+    assert_eq!(root.as_ref().expect("the job's span").cx().channel(), Some("voice"));
+    drop(root);
 
     run.participant_linked(true);
     run.participant_linked(false);
     assert_eq!(parent.recv().await.unwrap(), voice_thread("AT_resolved"));
+}
+
+// The dispatch names `sms` and the session links a SIP participant. Catches the link overriding
+// the dispatch's channel, so that the job record and the job's telemetry disagree.
+#[tokio::test]
+async fn the_dispatch_channel_wins_over_a_sip_link() {
+    use lk_agents_abi::worker::ipc_host::JobExecution as _;
+    let job = livekit_protocol::Job {
+        id: "AJ_sms".into(),
+        thread_session_channel: livekit_protocol::ThreadSessionChannel::TscSms as i32,
+        ..Default::default()
+    };
+    let (run, parent) = handed_over_job(false, job, Some("AT_resolved"));
+    let sms = |thread_id: &str| {
+        ToParent::ResolvedThread(ResolvedThread {
+            thread_id: thread_id.into(),
+            channel: Some("sms".into()),
+        })
+    };
+    assert_eq!(parent.recv().await.unwrap(), sms("AT_resolved"));
+
+    run.participant_linked(true);
+    run.session_started(
+        telemetry::Cx::NONE.with_thread(Some("AT_session")).with_channel(Some("sms")),
+    );
+    assert_eq!(parent.recv().await.unwrap(), sms("AT_session"));
 }
