@@ -621,6 +621,95 @@ async def test_released_cancellable_tool_still_delivers_result_while_session_ope
         await session.aclose()
 
 
+def _tool_entries(
+    chat_ctx: llm.ChatContext, call_id: str
+) -> list[llm.FunctionCall | llm.FunctionCallOutput]:
+    return [
+        item
+        for item in chat_ctx.items
+        if item.type in ("function_call", "function_call_output")
+        and (item.call_id == call_id or item.call_id.startswith(f"{call_id}_"))
+    ]
+
+
+class _ProgressLookupAgent(Agent):
+    def __init__(self, chat_ctx: ChatContext | None = None) -> None:
+        self.progressed = asyncio.Event()
+
+        @function_tool(flags=ToolFlag.CANCELLABLE)
+        async def lookup(ctx: RunContext) -> str:
+            """Look something up."""
+            await ctx.update("step one")
+            await ctx.update("step two")
+            self.progressed.set()
+            await asyncio.Event().wait()
+            return "found it"
+
+        super().__init__(instructions="You look things up.", chat_ctx=chat_ctx, tools=[lookup])
+
+
+async def test_close_after_two_progress_updates_records_terminal_cancellation() -> None:
+    """Later progress reports stay; cancellation is the last entry for that tool."""
+    agent = _ProgressLookupAgent()
+    session = AgentSession[None](llm=_lookup_llm())
+    updates: list[Any] = []
+    session.on("tool_execution_updated", lambda ev: updates.append(ev.update))
+    await session.start(agent)
+
+    async def _run() -> Any:
+        return await session.run(user_input="Look it up.")
+
+    run = asyncio.create_task(_run())
+    await asyncio.wait_for(agent.progressed.wait(), timeout=SESSION_TIMEOUT)
+    for _ in range(100):
+        if any("step two" in output for output in _history_outputs(session.history)):
+            break
+        await asyncio.sleep(0.05)
+    else:
+        raise AssertionError("second progress update never landed in history")
+
+    await asyncio.wait_for(session.aclose(), timeout=SESSION_TIMEOUT)
+    await asyncio.gather(run, return_exceptions=True)
+
+    assert _ended_statuses(updates) == ["cancelled"]
+    for chat_ctx in (session.history, agent.chat_ctx):
+        outputs = [
+            item
+            for item in _tool_entries(chat_ctx, "call_1")
+            if item.type == "function_call_output"
+        ]
+        assert any("step one" in item.output for item in outputs), outputs
+        assert any("step two" in item.output for item in outputs), outputs
+        assert outputs[-1].call_id == "call_1_final"
+        assert outputs[-1].output == "The tool call was cancelled."
+        assert outputs[-1].is_error is True
+        assert outputs[-1].reply_required is False
+        assert _tool_entries(chat_ctx, "call_1")[-1] is outputs[-1]
+
+    llm = _RecordingLLM(
+        fake_responses=[
+            FakeLLMResponse(input="Did it work?", content="Let me check.", ttft=0.1, duration=0.2)
+        ]
+    )
+    resumed = AgentSession[None](llm=llm)
+    await resumed.start(_ProgressLookupAgent(chat_ctx=session.history.copy()))
+    try:
+        await asyncio.wait_for(resumed.run(user_input="Did it work?"), timeout=SESSION_TIMEOUT)
+    finally:
+        await resumed.aclose()
+
+    sent = [
+        item
+        for item in _tool_entries(llm.chat_ctxs[0], "call_1")
+        if item.type == "function_call_output"
+    ]
+    assert any("step one" in item.output for item in sent), sent
+    assert any("step two" in item.output for item in sent), sent
+    assert sent[-1].call_id == "call_1_final"
+    assert sent[-1].output == "The tool call was cancelled."
+    assert sent[-1].reply_required is False
+
+
 # --- running tool placeholders in the LLM context -----------------------------------
 
 

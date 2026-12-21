@@ -399,7 +399,7 @@ class _ToolExecutor:
                 else:
                     # the first update already answered the call — often the released-tool
                     # placeholder promising a later result. cancellation means that result
-                    # will never arrive, so replace the recorded output
+                    # will never arrive, so record that in history
                     self._replace_cancelled_tool_output(run_ctx)
                 raise  # _on_done emits the cancelled terminal
             except Exception as e:
@@ -525,7 +525,24 @@ class _ToolExecutor:
         return await first_update_fut
 
     def _replace_cancelled_tool_output(self, run_ctx: RunContext) -> None:
-        """Rewrite the first-update output of a tool cancelled after that update landed."""
+        """Record cancellation for a tool cancelled after its first update landed."""
+        session = run_ctx.session
+        agent = self._owning_activity.agent if self._owning_activity is not None else session._agent
+
+        if len(run_ctx._updates) > 1:
+            # later reports already told the model the tool is still running, so keep them
+            # and append the same silent terminal pair a finished async tool would record
+            final = run_ctx._make_update_output(CANCELLED_TOOL_OUTPUT, call_id_suffix="_final")
+            final.fnc_call_out.is_error = True
+            final.fnc_call_out.reply_required = False
+            pair = (final.fnc_call, final.fnc_call_out)
+            run_ctx._updates.append(pair)
+            items: list[ChatItem] = [pair[0], pair[1]]
+            session.history.insert(items)
+            if agent is not None:
+                agent._chat_ctx.insert(items)
+            return
+
         call_id = run_ctx.function_call.call_id
 
         def _rewrite(chat_ctx: ChatContext) -> None:
@@ -535,9 +552,7 @@ class _ToolExecutor:
                     item.is_error = True
                     item.reply_required = False
 
-        session = run_ctx.session
         _rewrite(session.history)
-        agent = self._owning_activity.agent if self._owning_activity is not None else session._agent
         if agent is not None:
             _rewrite(agent._chat_ctx)
 
