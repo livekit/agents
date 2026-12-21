@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -33,6 +34,11 @@ from livekit.agents.utils import images
 
 from ._common import client_headers, gateway_url
 from .log import logger
+
+if sys.version_info >= (3, 11):
+    from asyncio import timeout_at
+else:
+    from async_timeout import timeout_at
 
 API_VERSION = "v1alpha"
 DEFAULT_MODEL = "google/gemma4-e2b-it:realtime"
@@ -182,7 +188,6 @@ class Connector:
         the gateway's queue. Raises ``Refused`` for an error that retrying will not fix,
         ``Retry`` for one it may, and aiohttp, timeout or connection errors as they are.
         """
-        loop = asyncio.get_running_loop()
         http_session = self._http_session or utils.http_context.http_session()
         # after an edge failed, the counted retry opens the redirect's fallback once, as
         # https://docs.vlm.run/gateway/api-reference/ws-realtime#edge-redirect says to
@@ -192,8 +197,10 @@ class Connector:
         for _ in range(MAX_HOPS):
             t0 = time.perf_counter()
             try:
-                ws = await asyncio.wait_for(
-                    http_session.ws_connect(
+                # not wait_for, here and below: before Python 3.12 it drops a cancel that lands as
+                # the awaited call completes, and the interrupted turn would keep the LLM's lock
+                async with timeout_at(deadline):
+                    ws = await http_session.ws_connect(
                         url,
                         headers=client_headers(bearer),
                         max_msg_size=0,
@@ -202,9 +209,7 @@ class Connector:
                         # writes the frame before its first await and a cancel cannot lose a
                         # frame the reply was already counted for. JPEG does not compress anyway
                         compress=0,
-                    ),
-                    deadline - loop.time(),
-                )
+                    )
             except aiohttp.WSServerHandshakeError as e:
                 if e.status in (401, 403) and not on_edge:
                     raise Refused(
@@ -239,7 +244,8 @@ class Connector:
                     error.retryable = True
                 raise Retry(error, delay) from None
             try:
-                await asyncio.wait_for(ws.send_str(json.dumps(create)), deadline - loop.time())
+                async with timeout_at(deadline):
+                    await ws.send_str(json.dumps(create))
                 created = await _await_created(ws, deadline)
             except (Refused, Retry) as e:
                 self.close_soon(ws)
@@ -272,12 +278,13 @@ async def _await_created(ws: aiohttp.ClientWebSocketResponse, deadline: float) -
     loop = asyncio.get_running_loop()
     error: dict[str, Any] | None = None
     while True:
-        remaining = deadline - loop.time()
+        until = deadline
         if error is not None:
-            remaining = min(remaining, CLOSE_AFTER_ERROR_TIMEOUT)
+            until = min(deadline, loop.time() + CLOSE_AFTER_ERROR_TIMEOUT)
         try:
             # not receive(timeout=...), which starts over at every ping
-            msg = await asyncio.wait_for(ws.receive(), remaining)
+            async with timeout_at(until):
+                msg = await ws.receive()
         except asyncio.TimeoutError:
             if error is None:
                 raise

@@ -1143,6 +1143,36 @@ async def test_llm_turn_cancelled_while_opening_closes_its_socket() -> None:
         await model.aclose()
 
 
+# the cancel lands at each step of the event's way to the turn
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("steps", range(6))
+@pytest.mark.parametrize("waiting_for", ["queue", "read slot"])
+async def test_llm_cancel_as_an_event_arrives_frees_the_lock(waiting_for: str, steps: int) -> None:
+    in_queue = waiting_for == "queue"
+    ws = _FakeWS({"type": "session.queued", "position": 2} if in_queue else _CREATED)
+    model, _ = _vision_llm(ws, _AnsweringWS(_CREATED))
+    loop = asyncio.get_running_loop()
+    try:
+        if not in_queue:
+            with pytest.raises(APITimeoutError, match="did not reply"):
+                await _ask(model, _vision_ctx("what is this?"), timeout=2.0)
+        turn = model.chat(chat_ctx=_vision_ctx("and now?"))
+        await asyncio.sleep(1)
+        assert model._lock.locked()
+        ws.push({"type": "session.queued", "position": 1} if in_queue else _reply_delta(0, "late"))
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        start = loop.time()
+        await turn.aclose()
+        assert loop.time() - start < 1, "the turn exits without another event"
+        assert not model._lock.locked()
+        if in_queue:
+            assert await _ask(model, _vision_ctx("and then?")) == ["a cup"]
+            assert ws.closed
+    finally:
+        await model.aclose()
+
+
 @pytest.mark.virtual_time
 async def test_llm_edge_that_never_answers_is_retried_on_the_fallback() -> None:
     model, http = _vision_llm(_redirect(), _FakeWS(), _AnsweringWS(_CREATED))

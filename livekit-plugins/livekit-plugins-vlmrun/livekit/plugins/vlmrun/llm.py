@@ -18,6 +18,7 @@ import asyncio
 import base64
 import io
 import json
+import sys
 from dataclasses import dataclass
 from typing import Any, get_args
 
@@ -53,6 +54,11 @@ from ._gateway_ws import (
 )
 from .log import logger
 from .models import ChatModels, RealtimeModels
+
+if sys.version_info >= (3, 11):
+    from asyncio import timeout_at
+else:
+    from async_timeout import timeout_at
 
 _CHAT_COMPLETIONS_HINT = (
     "For chat completions, which vlmrun.LLM used in 1.9.x, use openai.LLM.with_vlmrun() from "
@@ -456,7 +462,9 @@ class LLMStream(llm.LLMStream):
             try:
                 while session.pending:
                     session.slot_free.clear()
-                    await asyncio.wait_for(session.slot_free.wait(), timeout)
+                    # not wait_for, which can drop a cancel (see Connector.open)
+                    async with timeout_at(loop.time() + timeout):
+                        await session.slot_free.wait()
             except asyncio.TimeoutError:
                 raise APITimeoutError("VLM Run is still reading an earlier frame") from None
             if session.ended is not None:
