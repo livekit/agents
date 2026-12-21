@@ -443,11 +443,14 @@ _SKIP_CUES = frozenset(("笑", "face:joy", "aroused", "panting", "licking", "moa
 _TAG_NAME = r"[^\W\d_][\w:-]{0,63}"
 _TAG_SUFFIX = r"(?:\s[^<>\n]{0,64})?/?"
 _MARKUP_RE = re.compile(
-    rf"<(/?)({_TAG_NAME}){_TAG_SUFFIX}>"
+    rf"<(/?)({_TAG_NAME})({_TAG_SUFFIX})>"
     r"|\[([^\[\]\n]{1,32})\]"
     rf"|(?P<pending></?(?:{_TAG_NAME}{_TAG_SUFFIX})?"
     r"|\[[^\[\]\n]{0,32})\Z"
 )
+# A bounded candidate can also be prose between comparisons, e.g. x<limit
+# and retries>0. Only discard attributes made of actual name=value pairs.
+_ATTRIBUTES_RE = re.compile(r"""(?:\s+[\w:.-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))*\s*/?""")
 # Waffle reads these as markup unless escaped
 _ESCAPES = {"\\": "\\\\", "<": "\\<", "[": "\\["}
 _SENTENCE_ENDS = frozenset("。！？!?…♪\n")
@@ -519,7 +522,7 @@ class _MarkupFilter:
             parts[-1] += _ESCAPES.get(ch, ch)
 
     def _tag(self, match: re.Match[str], parts: list[str]) -> None:
-        closing, name, sound = match.group(1), match.group(2), match.group(3)
+        closing, name, suffix, sound, _ = match.groups()
         if sound is not None:
             sound = sound.strip().lower()
             if sound in _SOUNDS:
@@ -530,6 +533,10 @@ class _MarkupFilter:
                 # any sentence boundary before it, but never flush inside it.
                 self._split(parts)
                 parts[-1] += "".join(_ESCAPES.get(ch, ch) for ch in match.group(0))
+            return
+
+        if suffix and not _ATTRIBUTES_RE.fullmatch(suffix):
+            self._text(match.group(0), parts)
             return
 
         name = name.lower()

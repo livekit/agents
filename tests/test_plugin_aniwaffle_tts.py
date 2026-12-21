@@ -387,6 +387,17 @@ async def test_rejected_key_fails_the_handshake() -> None:
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
+        (
+            "Use x<limit for the first check, then allow incoming requests when retries>0.",
+            r"Use x\<limit for the first check, then allow incoming requests when retries>0.",
+        ),
+        ("x<limit and retries>0.", r"x\<limit and retries>0."),
+        ("x<limit and n=1 when retries>0.", r"x\<limit and n=1 when retries>0."),
+        (
+            'See <a href="https://docs.example.com/accounts/reset-your-password/faq">the guide</a>.',
+            "See the guide.",
+        ),
+        ("<span lang='en US' id=demo>Hi!</span>", "Hi!"),
         ("Meet at [5 p.m.].", r"Meet at \[5 p.m.]."),
         ("次は[東京駅]です。", r"次は\[東京駅]です。"),
         ("See [  Note: A-17  ].", r"See \[  Note: A-17  ]."),
@@ -401,7 +412,7 @@ async def test_rejected_key_fails_the_handshake() -> None:
     ],
 )
 @pytest.mark.parametrize("streaming", [False, True], ids=["http", "ws"])
-async def test_bracketed_text(text: str, expected: str, streaming: bool) -> None:
+async def test_literal_text_and_markup(text: str, expected: str, streaming: bool) -> None:
     fake = FakeAniwaffle()
     async with serve(fake) as tts:
         if streaming:
@@ -461,9 +472,9 @@ async def test_openers_inside_markup_do_not_steal_a_later_token(
     ("tag", "expected"),
     [
         ('a href="https://docs.example.com/accounts/reset-your-password/faq"', ""),
-        ("a" * 64 + " " + "x" * 64, ""),
+        ("a" * 64 + " a=" + "x" * 62, ""),
         ("a" * 65, r"\<" + "a" * 65 + ">"),
-        ("tag " + "x" * 65, r"\<tag " + "x" * 65 + ">"),
+        ("tag a=" + "x" * 63, r"\<tag a=" + "x" * 63 + ">"),
     ],
 )
 def test_tag_name_and_attributes_have_separate_limits(tag: str, expected: str) -> None:
