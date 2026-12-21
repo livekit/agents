@@ -3,7 +3,7 @@ use lk_agents_abi::a2a::door::{DoorError, DoorFrame};
 use lk_agents_abi::a2a::turn::TurnEvent;
 use lk_agents_core::a2a::TurnResult;
 use lk_agents_core::a2a::wire::{self, Delivery, Publication};
-use lk_agents_storage::backends::agentdb::streams::{StreamWriter, TaskStreams};
+use lk_agents_storage::streams::{StreamWriter, TaskStreams};
 use lk_agents_storage::thread::schema::TaskRow;
 use tokio::sync::Mutex;
 

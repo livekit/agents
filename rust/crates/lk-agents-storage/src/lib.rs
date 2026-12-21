@@ -14,6 +14,7 @@ pub mod deadline;
 pub mod http;
 pub mod sql;
 pub mod storage;
+pub mod streams;
 mod telemetry;
 #[cfg(feature = "testing")]
 #[allow(clippy::unwrap_used, reason = "test fixtures: a failure fails the test")]

@@ -1,0 +1,94 @@
+use std::time::Duration;
+
+use serde_json::json;
+
+use super::*;
+use crate::testing::{TempDir, threads};
+
+async fn streams(dir: &TempDir) -> LocalStreams {
+    LocalStreams::open(&dir.0, threads()).await.expect("the streams file")
+}
+
+fn values(batch: &StreamBatch) -> Vec<Value> {
+    batch.records.iter().map(|(_, value)| value.clone()).collect()
+}
+
+/// Records read back in order from the start or after any cursor, and the close ends the stream
+/// only for a read that reaches its end.
+#[tokio::test]
+async fn a_reader_resumes_after_any_cursor_and_sees_the_close_at_the_end() {
+    let dir = TempDir::new("streams_");
+    let streams = streams(&dir).await;
+    let mut writer = streams.writer("AST_a", "AT_t");
+
+    let first = writer.append(&[json!(1), json!(2)], false).await.unwrap();
+    let last = writer.append(&[json!(3)], true).await.unwrap();
+
+    assert_eq!(first, ["0000000000000001", "0000000000000002"]);
+    assert_eq!(last, ["0000000000000003"]);
+    let all = streams.read("AST_a", START, false).await.unwrap();
+    assert_eq!(values(&all), [json!(1), json!(2), json!(3)]);
+    assert_eq!((all.next.as_str(), all.closed), ("0000000000000003", true));
+    let rest = streams.read("AST_a", &first[0], false).await.unwrap();
+    assert_eq!(values(&rest), [json!(2), json!(3)]);
+    let end = streams.read("AST_a", &last[0], true).await.unwrap();
+    assert!(end.records.is_empty() && end.closed);
+}
+
+/// A closed stream refuses an append; a writer of a continued task appends after the records
+/// an earlier writer left.
+#[tokio::test]
+async fn a_second_writer_continues_the_stream_and_a_closed_one_refuses_appends() {
+    let dir = TempDir::new("streams_");
+    let streams = streams(&dir).await;
+    streams.writer("AST_a", "AT_t").append(&[json!("asked")], false).await.unwrap();
+
+    let mut continued = streams.writer("AST_a", "AT_t");
+    let cursors = continued.append(&[json!("answered")], true).await.unwrap();
+    let refused = continued.append(&[json!("late")], false).await;
+
+    assert_eq!(cursors, ["0000000000000002"]);
+    assert!(matches!(refused, Err(StorageError::Invalid(_))), "{refused:?}");
+    let all = streams.read("AST_a", START, false).await.unwrap();
+    assert_eq!(values(&all), [json!("asked"), json!("answered")]);
+}
+
+/// A live read waits at the end until an append, in this process or in another one sharing the
+/// directory.
+#[tokio::test]
+async fn a_live_read_wakes_at_an_append_here_or_in_another_process() {
+    let dir = TempDir::new("streams_");
+    let (here, elsewhere) = (streams(&dir).await, streams(&dir).await);
+    let mut writer = here.writer("AST_a", "AT_t");
+    let mut cursor = writer.append(&[json!(0)], false).await.unwrap().remove(0);
+
+    for (n, reader) in [&here, &elsewhere].into_iter().enumerate() {
+        let read = tokio::spawn({
+            let (reader, cursor) = (reader.clone(), cursor.clone());
+            async move { reader.read("AST_a", &cursor, true).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cursor = writer.append(&[json!(n)], false).await.unwrap().remove(0);
+
+        let batch = tokio::time::timeout(Duration::from_secs(2), read).await.unwrap().unwrap();
+        assert_eq!(values(&batch.unwrap()), [json!(n)]);
+    }
+}
+
+/// A missing stream is `NotFound`, a malformed offset `Invalid`; deleting the thread deletes its
+/// streams and leaves another thread's.
+#[tokio::test]
+async fn deleting_a_thread_deletes_its_streams_only() {
+    let dir = TempDir::new("streams_");
+    let streams = streams(&dir).await;
+    streams.writer("AST_a", "AT_gone").append(&[json!(1)], false).await.unwrap();
+    streams.writer("AST_b", "AT_kept").append(&[json!(2)], false).await.unwrap();
+
+    streams.delete_thread("AT_gone").await.unwrap();
+
+    let gone = streams.read("AST_a", START, false).await;
+    assert!(matches!(gone, Err(StorageError::NotFound(_))), "{gone:?}");
+    assert_eq!(values(&streams.read("AST_b", START, false).await.unwrap()), [json!(2)]);
+    let bad = streams.read("AST_b", "x1", false).await;
+    assert!(matches!(bad, Err(StorageError::Invalid(_))), "{bad:?}");
+}

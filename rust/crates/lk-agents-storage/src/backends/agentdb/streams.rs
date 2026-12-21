@@ -7,6 +7,7 @@ use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use serde_json::Value;
 
 use crate::backends::agentdb::TokenMinter;
+use crate::streams::StreamBatch;
 use crate::{StorageError, Unapplied};
 
 const NEXT_OFFSET: &str = "stream-next-offset";
@@ -15,9 +16,6 @@ const THREAD: &str = "stream-thread";
 const PRODUCER_ID: &str = "producer-id";
 const PRODUCER_EPOCH: &str = "producer-epoch";
 const PRODUCER_SEQ: &str = "producer-seq";
-
-/// The offset before a stream's first record.
-pub const START: &str = "-1";
 
 /// How long one append or create waits for its answer.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -36,16 +34,6 @@ impl std::fmt::Debug for TaskStreams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TaskStreams").field("base", &self.base).finish_non_exhaustive()
     }
-}
-
-/// Records read from a stream, each with the offset a reader resumes after it.
-#[derive(Debug, Default)]
-pub struct StreamBatch {
-    pub records: Vec<(String, Value)>,
-    /// The offset after the last record read, where the next read starts.
-    pub next: String,
-    /// The stream is closed and this read reached its end: no record follows.
-    pub closed: bool,
 }
 
 impl TaskStreams {

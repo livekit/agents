@@ -21,6 +21,7 @@ use tokio::sync::OnceCell;
 use crate::backends::agentdb::{AgentDbOptions, AgentDbStorage, TokenMinter};
 use crate::backends::sqlite::{SqliteStorage, Workers};
 use crate::backends::with_thread;
+use crate::streams::TaskStreams;
 use crate::thread::LeaseTiming;
 use crate::thread::db::{ItemPage, TaskPage, TaskQuery};
 use crate::{CommitOptions, ItemRow, Run, RunOptions, RunOutcome, Storage, Thread, Unapplied};
@@ -29,13 +30,18 @@ use serde_json::Map;
 
 /// What the lazily opened backend is built from.
 enum Config {
-    Local { directory: PathBuf, lease: LeaseTiming, project_id: String },
+    Local { directory: PathBuf, lease: LeaseTiming, project_id: String, streams: bool },
     Cloud { opts: AgentDbOptions, minter: TokenMinter },
 }
 
-/// Set to `1` or `true`, a Cloud namespace's A2A tasks publish their events to durable streams,
-/// which `SubscribeToTask` resumes from.
+/// Set to `1` or `true`, a namespace's A2A tasks publish their events to durable streams, which
+/// `SubscribeToTask` resumes from: agentstore's for a Cloud namespace, the directory's for a local
+/// one.
 const DURABLE_STREAMS_ENV: &str = "LIVEKIT_AGENT_DURABLE_STREAMS";
+
+fn durable_streams() -> bool {
+    std::env::var(DURABLE_STREAMS_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
 /// Where those streams are, instead of `<public API>/v0/agentstore/streams`.
 const STREAMS_URL_ENV: &str = "LIVEKIT_AGENT_STREAMS_URL";
 
@@ -65,7 +71,7 @@ impl Config {
         };
         let directory = std::path::absolute(&directory)
             .map_err(|e| StorageError::Invalid(format!("storage directory: {e}")))?;
-        Ok(Config::Local { directory, lease, project_id })
+        Ok(Config::Local { directory, lease, project_id, streams: durable_streams() })
     }
 
     fn cloud(
@@ -82,9 +88,7 @@ impl Config {
                 opts.url
             )));
         }
-        let enabled = std::env::var(DURABLE_STREAMS_ENV)
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        if enabled {
+        if durable_streams() {
             opts.streams = Some(match std::env::var(STREAMS_URL_ENV) {
                 Ok(base) if !base.is_empty() => base,
                 _ => format!("{}/v0/agentstore/streams", opts.url.trim_end_matches('/')),
@@ -155,14 +159,17 @@ impl Namespace {
         self.backend
             .get_or_try_init(|| async {
                 Ok(match &self.config {
-                    Config::Local { directory, lease, .. } => {
+                    Config::Local { directory, lease, streams, .. } => {
                         let spawner = (self.env.spawner)().map_err(|e| {
                             let why = format!("storage runtime: {e}");
                             StorageError::Unavailable(Unapplied::local(why))
                         })?;
                         let clock = self.env.clock.clone();
                         let workers = Workers::threads(Background::new(Arc::default(), spawner, clock));
-                        let storage = SqliteStorage::open(directory, *lease, workers).await?;
+                        let mut storage = SqliteStorage::open(directory, *lease, workers).await?;
+                        if *streams {
+                            storage = storage.with_streams().await?;
+                        }
                         let storage = storage.with_telemetry(self.cx.clone());
                         log::info!(target: lk_agents_abi::LOG_TARGET, "local thread storage in {}", directory.display());
                         Backend::Local(Arc::new(storage))
@@ -198,13 +205,11 @@ impl Namespace {
         Ok(self.backend().await?.storage())
     }
 
-    /// Tasks' durable streams: `None` for a local namespace, or a Cloud one without them.
-    pub async fn task_streams(
-        &self,
-    ) -> Result<Option<crate::backends::agentdb::streams::TaskStreams>, StorageError> {
+    /// Tasks' durable streams, `None` when the namespace keeps none.
+    pub async fn task_streams(&self) -> Result<Option<TaskStreams>, StorageError> {
         Ok(match self.backend().await? {
-            Backend::Local(_) => None,
-            Backend::Cloud(storage) => storage.task_streams().cloned(),
+            Backend::Local(storage) => storage.task_streams().cloned().map(TaskStreams::Local),
+            Backend::Cloud(storage) => storage.task_streams().cloned().map(TaskStreams::Cloud),
         })
     }
 

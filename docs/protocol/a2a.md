@@ -145,8 +145,10 @@ taskless token-delta/tool-event feed; buffer ordinary Message output or define a
 extension. Promotion must occur before publishing task events, and cannot retroactively alter
 an already-returned Message. Client migration and pre-promotion streaming remain review gates.
 
-With durable streams (`LIVEKIT_AGENT_DURABLE_STREAMS=1`, Cloud storage only), each event of a
-task is appended to the task's stream before it is sent, and its SSE `id:` is its cursor.
+With durable streams (`LIVEKIT_AGENT_DURABLE_STREAMS=1`), each event of a task is appended to the
+task's stream before it is sent, and its SSE `id:` is its cursor. Cloud storage keeps the stream
+on agentstore; local storage keeps it in the directory's `streams.sqlite`, which deleting the
+thread clears.
 `SubscribeToTask` with `id`, `contextId` and `offset` (or `Last-Event-ID`) replays the events
 after that cursor, then follows the task until its terminal status closes the stream; without a
 cursor it starts at the task's first event. The caller needs read on the thread. An event the
