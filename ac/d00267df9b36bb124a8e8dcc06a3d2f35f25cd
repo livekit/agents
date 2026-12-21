@@ -1,0 +1,32 @@
+docs/telemetry.md
+  s_ddb6310d5963d0::t_07b542f317bce0 315-319
+tests/host/test_job_regressions.py
+  s_ddb6310d5963d0::t_c8ed2fdf509c43 11,21-22,30-38,41,452-541
+tests/host/test_errors.py
+  s_ddb6310d5963d0::t_f7130d6ed9aa28 470,472-475,486
+  s_ddb6310d5963d0::t_9bd0c750cdd63e 44,458-469,471,476-485,487-488
+  s_ddb6310d5963d0::t_af70e0fa89d86a 489-490
+tests/host/ipc.py
+  s_ddb6310d5963d0::t_9734437ab2ccb4 6,31
+docs/internals/telemetry-reference.md
+  s_ddb6310d5963d0::t_07b542f317bce0 173
+docs/internals/telemetry.md
+  s_ddb6310d5963d0::t_07b542f317bce0 236-237,249-255
+  s_ddb6310d5963d0::t_718e08efb40437 256
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "acd00267df9b36bb124a8e8dcc06a3d2f35f25cd",
+  "prompts": {},
+  "sessions": {
+    "s_ddb6310d5963d0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ac5d400d-496d-41db-91dc-bf5abf37f2f1",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
