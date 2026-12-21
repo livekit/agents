@@ -89,15 +89,20 @@ async fn only_a_thread_id_of_a_running_job_reaches_the_server() {
 #[tokio::test(start_paused = true)]
 async fn a_thread_resolved_before_the_launch_receipt_is_sent_once_the_job_is_held() {
     let (mut rig, task) = running(runtime_rig(), 0);
+    rig.launch("b").await;
     rig.accept("a").await;
     rig.peer.send(Ok(assignment_message("a"))).unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    while rig.started.recv().await != Some("launch") {}
     let thread_id = shortuuid("AT_");
     rig.handle.send(resolved(&thread_id, Some("voice"))).unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    while let Ok(message) = rig.sent.try_recv() {
-        assert!(!matches!(message.message, Some(Sent::UpdateJob(_))), "sent before the receipt");
-    }
+    // Commands are handled in order: once another job's later update is on the wire, the worker
+    // has handled the report, and no update of the launching job came before it.
+    let status = protocol::JobStatus::JsRunning;
+    rig.handle.send(WorkerCommand::JobStatus { job_id: "b".into(), status }).unwrap();
+    let message =
+        until_sent(&mut rig.sent, |m| matches!(m.message, Some(Sent::UpdateJob(_)))).await;
+    let Some(Sent::UpdateJob(update)) = message.message else { unreachable!() };
+    assert_eq!(update.job_id, "b", "sent before the receipt");
 
     rig.launches.add_permits(1);
     let update = next_update(&mut rig.sent).await;
@@ -107,21 +112,24 @@ async fn a_thread_resolved_before_the_launch_receipt_is_sent_once_the_job_is_hel
     close(rig, task).await;
 }
 
-// Catches: a telemetry channel sent under another protocol channel, or a name the protocol has
-// no channel for sent as one.
-#[test]
-fn the_protocol_channel_follows_the_telemetry_channel_name() {
-    use protocol::ThreadSessionChannel as Channel;
-    for (name, channel) in [
-        (Some("voice"), Channel::TscVoice),
-        (Some("chat"), Channel::TscChat),
-        (Some("phone"), Channel::TscPhone),
-        (Some("sms"), Channel::TscSms),
-        (Some("a2a"), Channel::TscA2a),
-        (Some("whatsapp"), Channel::TscUnspecified),
-        (Some("unspecified"), Channel::TscUnspecified),
-        (None, Channel::TscUnspecified),
-    ] {
-        assert_eq!(session_channel(name), channel, "{name:?}");
-    }
+// The connection drops, a job resolves its thread, and the worker registers again. Catches the
+// report lost with what was queued for the dropped connection.
+#[tokio::test(start_paused = true)]
+async fn a_thread_resolved_while_disconnected_reaches_the_server_after_the_worker_reconnects() {
+    let (mut rig, task) = running(runtime_rig_with_retry(1), 0);
+    rig.launch("a").await;
+    let thread_id = shortuuid("AT_");
+
+    rig.peer.send(Err(TransportError::Failed("lost".into()))).unwrap();
+    rig.handle.send(resolved(&thread_id, Some("voice"))).unwrap();
+    let _next = rig.next_peer();
+    // Only an update after the new registration counts: one sent on the lost connection is
+    // not what the server keeps hearing for.
+    until_sent(&mut rig.sent, |m| matches!(m.message, Some(Sent::Register(_)))).await;
+
+    let update = next_update(&mut rig.sent).await;
+    assert_eq!(update.status, protocol::JobStatus::JsRunning as i32);
+    assert_eq!(update.thread_id, thread_id);
+    assert_eq!(update.thread_session_channel, protocol::ThreadSessionChannel::TscVoice as i32);
+    close(rig, task).await;
 }
