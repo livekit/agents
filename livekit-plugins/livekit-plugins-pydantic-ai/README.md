@@ -56,6 +56,14 @@ async def entrypoint(ctx: JobContext):
   `pydantic_ai.TOOL_HISTORY_KEY` in its `extra`), and are put back into the history on later
   turns, so follow-up questions can use facts the spoken answer left out. Only calls that
   completed are kept; rejected calls (whose retry prompt holds the invalid arguments) are not.
+  The key carries LiveKit's `lk.pii.` marker, so these tool arguments and results are dropped
+  from exported chat-item logs when the project has PII redaction enabled.
+- LiveKit records an assistant message only for a reply that produced text. When nothing is
+  spoken for a run that called tools (for example `output_to_text` returned `""`), the adapter
+  keeps that run's tool calls and results itself and adds them back after the request they
+  answered on later turns, without any assistant text. They are kept in the adapter's memory
+  (the 64 most recent such runs), not in the chat context, so they are not carried over when the
+  chat context is serialized or handed to an agent with a different `LLMAdapter`.
 - The LiveKit `Agent` instructions are forwarded as a system prompt. Pydantic AI
   `system_prompt`s are only added by Pydantic AI when the history is empty, so prefer
   `instructions=` on the Pydantic AI agent for prompts that must apply on every turn.
@@ -97,26 +105,22 @@ errors, `APIConnectionError` for other provider failures, `APIError` otherwise).
 error type, status and retry counts only: messages, bodies and chained exceptions are dropped,
 because Pydantic AI validation errors can contain the model's rejected tool arguments, and
 LiveKit logs the traceback. A failed run is only retried by LiveKit while none of the agent's
-tools has run yet, since a retry runs the whole agent again.
+tools and no output tool has been called yet, since a retry runs the whole agent again, output
+functions included.
 
 ### Preemptive generation and tools with side effects
 
 LiveKit can start generating a reply before the user's turn is confirmed (preemptive
 generation, on by default) and discard it if the user keeps talking. LiveKit's own tools only
 run once the reply is confirmed, but Pydantic AI runs the agent's tools while it generates the
-reply, so a tool can run for a reply that is later discarded. If the Pydantic AI agent has tools
-with side effects (placing orders, sending messages), disable preemptive generation:
+reply. So for a preemptive reply the adapter holds every function tool call (including MCP and
+other toolset tools) and every output function (`ToolOutput(fn)`, `TextOutput(fn)`) until
+LiveKit keeps the reply, and never runs them if LiveKit discards it. Text is still generated
+ahead of time, so replies without tool calls keep the latency benefit.
 
-```python
-from livekit.agents import AgentSession, TurnHandlingOptions
-
-session = AgentSession(
-    turn_handling=TurnHandlingOptions(preemptive_generation={"enabled": False}),
-    ...
-)
-```
-
-or keep those tools idempotent. Read-only tools are not affected.
+Tools that run on the model provider's side (Pydantic AI native tools such as web search) are
+executed by the provider during generation and cannot be held. Output validators are not held
+either; keep them free of side effects.
 
 ### Dependencies and model settings
 

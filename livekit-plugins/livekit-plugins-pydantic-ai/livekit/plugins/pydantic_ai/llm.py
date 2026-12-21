@@ -14,7 +14,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any, Generic, TypeGuard
 
@@ -23,13 +25,15 @@ from pydantic import BaseModel, ValidationError
 
 from livekit.agents import APIConnectionError, APIError, APIStatusError, llm, utils
 from livekit.agents.llm import ToolChoice
-from livekit.agents.llm.chat_context import ChatContext
+from livekit.agents.llm.chat_context import ChatContext, ChatItem, ChatMessage
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
     APIConnectOptions,
     NotGivenOr,
 )
+from livekit.agents.voice.agent_activity import _SpeechHandleContextVar
+from livekit.agents.voice.speech_handle import SpeechHandle
 from pydantic_ai import (
     AgentRunResultEvent,
     DeferredToolRequests,
@@ -38,16 +42,20 @@ from pydantic_ai import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    OutputToolCallEvent,
     PartDeltaEvent,
     PartStartEvent,
+    RunContext,
     SystemPromptPart,
     TextPart,
     TextPartDelta,
     ToolCallPart,
+    ToolDefinition,
     ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.agent import AbstractAgent
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import (
     AgentRunError,
     ModelHTTPError,
@@ -56,6 +64,7 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import ModelRequestPart, ModelResponsePart
 from pydantic_ai.models import Model
+from pydantic_ai.output import OutputContext
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import RunUsage
@@ -67,12 +76,14 @@ try:  # Pydantic AI releases that categorize provider errors
 except ImportError:  # pragma: no cover - older Pydantic AI releases
     _ModelAPIError = ModelHTTPError  # type: ignore[misc, assignment]
 
-TOOL_HISTORY_KEY = "pydantic_ai_tool_history"
+TOOL_HISTORY_KEY = "lk.pii.pydantic_ai_tool_history"
 """Key under which the adapter stores a run's tool calls and results on the assistant message.
 
 The value is the JSON form of Pydantic AI ``ModelMessage`` objects (see
 ``ModelMessagesTypeAdapter``). :func:`chat_ctx_to_messages` puts them back in front of the
-assistant message on later turns.
+assistant message on later turns. The ``lk.pii.`` segment is LiveKit's marker for user data:
+tool arguments and results are dropped from exported chat-item logs and traces when the project
+has PII redaction enabled.
 """
 
 EMPTY_USER_PROMPT = "(empty)"
@@ -116,10 +127,10 @@ class LLMAdapter(llm.LLM, Generic[AgentDepsT]):
     (output validators that may ask for a retry, structured output, output functions) the adapter
     waits for the validated result and speaks it, so a rejected attempt is never spoken.
 
-    Pydantic AI executes the agent's tools while it generates the reply. LiveKit can start a reply
-    preemptively, before the user's turn is confirmed, and discard it afterwards; tools that ran
-    for a discarded reply are not undone. Disable preemptive generation (see the README) when the
-    agent has tools with side effects.
+    Pydantic AI executes the agent's tools while it generates the reply. When LiveKit generates a
+    reply preemptively, before the user's turn is confirmed, the adapter holds every function tool
+    call and output function until LiveKit keeps that reply, and never runs them if LiveKit
+    discards it. Text is still generated ahead of time.
     """
 
     def __init__(
@@ -145,6 +156,7 @@ class LLMAdapter(llm.LLM, Generic[AgentDepsT]):
         self._deps = deps
         self._model_settings = model_settings
         self._output_to_text = output_to_text or default_output_to_text
+        self._unsaved_tool_history = _UnsavedToolHistory()
 
     @property
     def model(self) -> str:
@@ -214,16 +226,25 @@ class PydanticAIStream(llm.LLMStream, Generic[AgentDepsT]):
         self._deps = deps
         self._model_settings = model_settings
         self._output_to_text = output_to_text
+        self._unsaved_tool_history = llm._unsaved_tool_history
+        # The reply this stream generates, when it runs inside an AgentSession. It is not
+        # scheduled yet when LiveKit generates it preemptively and may still discard it.
+        self._speech_handle = _SpeechHandleContextVar.get(None)
 
     async def _run(self) -> None:
-        history = chat_ctx_to_messages(self._chat_ctx)
+        chat_ctx = self._unsaved_tool_history.restore(self._chat_ctx)
+        history = chat_ctx_to_messages(chat_ctx)
         if not history:
             return
         history = _with_user_turn(history)
 
         chunk_id = utils.shortuuid("PAI_")
         stream_text = streams_final_text(self._agent)
+        capabilities: list[AbstractCapability[Any]] = []
+        if self._speech_handle is not None and not self._speech_handle.scheduled:
+            capabilities.append(_WaitForScheduledReply(self._speech_handle))
         tools_ran = False
+        text_sent = False
         result_event: AgentRunResultEvent[Any] | None = None
         error: APIError | None = None
         # The whole LiveKit history is passed as message_history: Pydantic AI resumes from a
@@ -234,9 +255,11 @@ class PydanticAIStream(llm.LLMStream, Generic[AgentDepsT]):
                 message_history=history,
                 deps=self._deps,  # type: ignore[arg-type]
                 model_settings=self._model_settings,
+                capabilities=capabilities or None,
             ) as events:
                 async for event in events:
-                    if isinstance(event, FunctionToolCallEvent):
+                    if isinstance(event, (FunctionToolCallEvent, OutputToolCallEvent)):
+                        # an output tool runs the output function, which can have side effects
                         tools_ran = True
                     elif isinstance(event, AgentRunResultEvent):
                         result_event = event
@@ -245,11 +268,14 @@ class PydanticAIStream(llm.LLMStream, Generic[AgentDepsT]):
                         # not the answer itself (structured output): wait for the result.
                         continue
                     elif isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
-                        self._send_text(chunk_id, event.part.content)
+                        text_sent |= self._send_text(chunk_id, event.part.content)
                     elif isinstance(event, PartDeltaEvent) and isinstance(
                         event.delta, TextPartDelta
                     ):
-                        self._send_text(chunk_id, event.delta.content_delta)
+                        text_sent |= self._send_text(chunk_id, event.delta.content_delta)
+        except _ReplyDiscarded:
+            # LiveKit discarded this preemptive reply before a tool or output function ran
+            return
         except AgentRunError as e:
             error = _to_api_error(e, retryable=not tools_ran)
         except ValidationError as e:
@@ -280,39 +306,160 @@ class PydanticAIStream(llm.LLMStream, Generic[AgentDepsT]):
                     },
                 )
             else:
-                self._send_text(chunk_id, self._output_to_text(output))
+                text_sent |= self._send_text(chunk_id, self._output_to_text(output))
 
         exchanges = completed_tool_exchanges(result.new_messages())
         if exchanges:
+            tool_history = ModelMessagesTypeAdapter.dump_python(exchanges, mode="json")
             # Stored on the assistant message LiveKit records for this reply (generated_extra),
             # so the next turn's history still has the tool calls and their results.
             self._event_ch.send_nowait(
                 llm.ChatChunk(
                     id=chunk_id,
-                    delta=llm.ChoiceDelta(
-                        role="assistant",
-                        extra={
-                            TOOL_HISTORY_KEY: ModelMessagesTypeAdapter.dump_python(
-                                exchanges, mode="json"
-                            )
-                        },
-                    ),
+                    delta=llm.ChoiceDelta(role="assistant", extra={TOOL_HISTORY_KEY: tool_history}),
                 )
             )
+            if not text_sent:
+                # LiveKit only records a reply that produced text, so it would drop these
+                self._unsaved_tool_history.add(self._chat_ctx, tool_history)
 
         usage = _to_completion_usage(result.usage)
         if usage is not None:
             self._event_ch.send_nowait(llm.ChatChunk(id=chunk_id, usage=usage))
 
-    def _send_text(self, chunk_id: str, content: str) -> None:
+    def _send_text(self, chunk_id: str, content: str) -> bool:
         if not content:
-            return
+            return False
         self._event_ch.send_nowait(
             llm.ChatChunk(
                 id=chunk_id,
                 delta=llm.ChoiceDelta(role="assistant", content=content),
             )
         )
+        return True
+
+
+class _ReplyDiscarded(Exception):
+    """LiveKit discarded the preemptive reply a held tool call or output function belonged to."""
+
+
+@dataclasses.dataclass
+class _WaitForScheduledReply(AbstractCapability[Any]):
+    """Hold function tools and output functions until LiveKit keeps a preemptive reply.
+
+    LiveKit runs its own tools only once a reply is confirmed; Pydantic AI runs the agent's tools
+    while the reply is generated. A preemptive reply is generated before the user's turn is
+    confirmed and is scheduled only if LiveKit keeps it, so side effects wait for that. Output
+    tools do not reach ``before_tool_execute``; their output functions are held in
+    ``before_output_process``.
+    """
+
+    speech_handle: SpeechHandle
+
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        await self._wait_for_scheduled()
+        return args
+
+    async def before_output_process(
+        self, ctx: RunContext[Any], *, output_context: OutputContext, output: Any
+    ) -> Any:
+        if output_context.has_function:
+            await self._wait_for_scheduled()
+        return output
+
+    async def _wait_for_scheduled(self) -> None:
+        handle = self.speech_handle
+        if handle.scheduled:
+            return
+        scheduled = asyncio.ensure_future(handle._wait_for_scheduled())
+        try:
+            await handle.wait_if_not_interrupted([scheduled])
+        finally:
+            scheduled.cancel()
+        if not handle.scheduled:
+            raise _ReplyDiscarded()
+
+
+class _UnsavedToolHistory:
+    """Tool exchanges of replies LiveKit did not record, put back into later requests.
+
+    LiveKit records the assistant message (and the tool history in its ``extra``) only for a
+    reply that produced text, so a run whose output was turned into ``""`` would lose its tool
+    calls and results. They are kept here instead, anchored to the last items of the request
+    the run answered, and added back as an assistant message without text right after the
+    anchor on later turns. An entry is dropped once the chat context holds its calls (LiveKit
+    recorded them after all) and the oldest entries are dropped beyond ``max_entries``.
+    """
+
+    _ANCHOR_CANDIDATES = 8
+
+    def __init__(self, max_entries: int = 64) -> None:
+        self._max_entries = max_entries
+        self._entries: OrderedDict[int, tuple[tuple[str, ...], list[Any], frozenset[str]]] = (
+            OrderedDict()
+        )
+        self._next_key = 0
+
+    def add(self, request: ChatContext, tool_history: list[Any]) -> None:
+        # the trailing items can be request-only (a note on unheard results, the instructions
+        # of generate_reply), so the newest item that is still there next turn is the anchor
+        anchors = tuple(item.id for item in reversed(request.items[-self._ANCHOR_CANDIDATES :]))
+        if not anchors:
+            return
+        self._entries[self._next_key] = (anchors, tool_history, _tool_call_ids(tool_history))
+        self._next_key += 1
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+
+    def restore(self, chat_ctx: ChatContext) -> ChatContext:
+        if not self._entries:
+            return chat_ctx
+        recorded: set[str] = set()
+        for item in chat_ctx.items:
+            if item.type == "message" and item.role == "assistant":
+                recorded |= _tool_call_ids(item.extra.get(TOOL_HISTORY_KEY))
+        present = {item.id for item in chat_ctx.items}
+
+        restored: dict[str, list[ChatMessage]] = {}  # anchor id -> messages to add after it
+        for key, (anchors, tool_history, call_ids) in list(self._entries.items()):
+            if call_ids & recorded:
+                del self._entries[key]
+                continue
+            anchor = next((a for a in anchors if a in present), None)
+            if anchor is not None:
+                restored.setdefault(anchor, []).append(
+                    ChatMessage(
+                        role="assistant", content=[], extra={TOOL_HISTORY_KEY: tool_history}
+                    )
+                )
+        if not restored:
+            return chat_ctx
+
+        items: list[ChatItem] = []
+        for item in chat_ctx.items:
+            items.append(item)
+            items.extend(restored.get(item.id, ()))
+        return ChatContext(items)
+
+
+def _tool_call_ids(tool_history: Any) -> frozenset[str]:
+    """The tool call ids in stored tool history (the JSON form of ``ModelMessage`` objects)."""
+    if not isinstance(tool_history, list):
+        return frozenset()
+    return frozenset(
+        part["tool_call_id"]
+        for message in tool_history
+        if isinstance(message, dict)
+        for part in message.get("parts", ())
+        if isinstance(part, dict) and isinstance(part.get("tool_call_id"), str)
+    )
 
 
 def streams_final_text(agent: AbstractAgent[Any, Any]) -> bool:
@@ -438,8 +585,8 @@ def _to_api_error(error: AgentRunError, *, retryable: bool) -> APIError:
 
     Only the error type, codes, counts and (where Pydantic AI vouches for it) the tool name are
     kept. Messages, bodies and chained causes may echo the model's output or the rejected tool
-    arguments, so they are dropped. A run is only retryable while no tool has executed: a retry
-    re-runs the whole agent run, tools included.
+    arguments, so they are dropped. A run is only retryable while no tool or output tool has been
+    called: a retry re-runs the whole agent run, tools and output functions included.
     """
     kind = type(error).__name__
     if isinstance(error, ModelHTTPError):

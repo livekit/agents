@@ -753,6 +753,38 @@ async def test_provider_error_after_a_tool_ran_is_not_retryable():
     assert excinfo.value.retryable is False
 
 
+async def test_provider_error_after_an_output_function_ran_is_not_retryable():
+    """An output function that wrote data and asked for a retry is not run again by LiveKit."""
+    from pydantic_ai.exceptions import ModelHTTPError
+
+    async def stream_fn(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        if len(messages) == 1:
+            output_tool = info.output_tools[0].name
+            yield {0: DeltaToolCall(name=output_tool, json_args='{"order_id": "42"}')}
+        else:  # the request that follows the output function's retry prompt
+            raise ModelHTTPError(503, "upstream-model")
+
+    placed: list[str] = []
+
+    def place_order(order_id: str) -> str:
+        placed.append(order_id)
+        raise ModelRetry("Confirm the delivery address first")
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), output_type=ToolOutput(place_order))
+
+    with pytest.raises(APIStatusError) as excinfo:
+        await collect(
+            LLMAdapter(agent).chat(
+                chat_ctx=user_ctx(), conn_options=APIConnectOptions(max_retry=2, retry_interval=0)
+            )
+        )
+
+    assert excinfo.value.retryable is False
+    assert placed == ["42"]  # LiveKit did not restart the run
+
+
 # --- tool results survive into the next turn ---
 
 
@@ -820,6 +852,33 @@ async def test_tool_calls_and_results_are_kept_for_the_next_turn():
     assert history[3].parts[0].content == "It ships tomorrow."
 
 
+async def test_tool_history_is_dropped_from_chat_item_logs_when_redaction_is_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The stored tool arguments and results go through LiveKit's PII filter like other user data."""
+    from types import SimpleNamespace
+
+    from livekit.agents.llm import ChatMessage
+    from livekit.agents.telemetry import pii, traces
+
+    _, chunks = await collect(
+        LLMAdapter(_order_status_agent([])).chat(chat_ctx=user_ctx("Where is order 42?"))
+    )
+    (extra,) = [c.delta.extra for c in chunks if c.delta and c.delta.extra]
+    message = ChatMessage(role="assistant", content=["It ships tomorrow."], extra=extra)
+    # what the session report logs for every chat item
+    record = SimpleNamespace(attributes={"chat.item": traces._chat_item_span_attribute(message)})
+    assert "2-4pm" in json.dumps(record.attributes)
+
+    monkeypatch.setattr("livekit.agents.telemetry.utils.redaction_enabled", lambda *_: True)
+    pii._PIIFilteringLogProcessor().on_emit(SimpleNamespace(log_record=record))  # type: ignore[arg-type]
+
+    logged = record.attributes["chat.item"]["message"]
+    assert TOOL_HISTORY_KEY not in logged.get("extra", {})
+    assert "2-4pm" not in json.dumps(record.attributes)
+    assert logged["content"] == [{"text": "It ships tomorrow."}]
+
+
 async def test_rejected_tool_calls_are_not_stored():
     """Only completed calls are kept; a rejected call and its retry prompt are dropped."""
 
@@ -858,6 +917,84 @@ async def test_runs_without_tools_store_no_history():
         LLMAdapter(Agent(TestModel(custom_output_text="hi"))).chat(chat_ctx=user_ctx())
     )
     assert not [c for c in chunks if c.delta and c.delta.extra]
+
+
+async def test_tool_history_of_a_reply_without_text_reaches_the_next_turn():
+    """A reply whose output_to_text is "" is not recorded by LiveKit; its tools still count."""
+    from livekit.agents import Agent as LiveKitAgent, AgentSession
+
+    seen: list[list[ModelMessage]] = []
+    agent = _order_status_agent(seen)
+
+    @agent.output_validator
+    def accept(output: str) -> str:
+        return output
+
+    adapter = LLMAdapter(agent, output_to_text=lambda output: "")
+    async with AgentSession(llm=adapter) as session:
+        await session.start(LiveKitAgent(instructions="Be brief."), session_host=False)
+        await asyncio.wait_for(session.run(user_input="Where is order 42?"), timeout=5)
+        await asyncio.wait_for(session.run(user_input="What is the delivery window?"), timeout=5)
+
+    # no assistant text was invented for the first reply
+    assert not [
+        item
+        for item in session.history.items
+        if item.type == "message" and item.role == "assistant"
+    ]
+    second_request = seen[-1]
+    parts = [part for message in second_request for part in message.parts]
+    calls = [p for p in parts if isinstance(p, ToolCallPart)]
+    results = [p for p in parts if isinstance(p, ToolReturnPart)]
+    assert [c.tool_name for c in calls] == ["order_status"]
+    assert [r.tool_call_id for r in results] == [calls[0].tool_call_id]
+    assert results[0].content == {"status": "ships tomorrow", "delivery_window": "2-4pm"}
+    # the exchange sits between the question it answered and the follow-up
+    assert (
+        parts.index(_prompt_part(parts, "Where is order 42?"))
+        < parts.index(calls[0])
+        < parts.index(results[0])
+        < parts.index(_prompt_part(parts, "What is the delivery window?"))
+    )
+
+
+def _prompt_part(parts: list, content: str) -> UserPromptPart:
+    return next(p for p in parts if isinstance(p, UserPromptPart) and p.content == content)
+
+
+def test_unsaved_tool_history_is_not_restored_once_recorded():
+    """When the chat context already holds the calls, nothing is added twice."""
+    from livekit.plugins.pydantic_ai.llm import _UnsavedToolHistory
+
+    call = {
+        "kind": "response",
+        "parts": [{"part_kind": "tool-call", "tool_name": "t", "args": {}, "tool_call_id": "c1"}],
+    }
+    result = {
+        "kind": "request",
+        "parts": [
+            {"part_kind": "tool-return", "tool_name": "t", "content": "r", "tool_call_id": "c1"}
+        ],
+    }
+    request = user_ctx("question")
+    unsaved = _UnsavedToolHistory()
+    unsaved.add(request, [call, result])
+
+    later = request.copy()
+    later.add_message(role="user", content="follow-up")
+    restored = unsaved.restore(later)
+    assert [(i.type, getattr(i, "role", None)) for i in restored.items] == [
+        ("message", "user"),
+        ("message", "assistant"),
+        ("message", "user"),
+    ]
+
+    recorded = request.copy()
+    recorded.add_message(
+        role="assistant", content="answer", extra={TOOL_HISTORY_KEY: [call, result]}
+    )
+    assert unsaved.restore(recorded) is recorded
+    assert unsaved.restore(later) is later  # the entry was dropped
 
 
 def _assistant_with(extra: dict) -> ChatContext:
@@ -903,3 +1040,114 @@ def test_tool_history_on_interrupted_message_without_text_is_kept():
     messages = chat_ctx_to_messages(chat_ctx)
 
     assert [type(m) for m in messages] == [ModelRequest, ModelResponse, ModelRequest, ModelRequest]
+
+
+# --- preemptive replies: tools wait until LiveKit keeps the reply ---
+
+
+def _preemptive_chat(adapter: LLMAdapter, handle):
+    """Start a stream the way LiveKit starts a reply's LLM call: inside that reply's task."""
+    from livekit.agents.voice.agent_activity import _SpeechHandleContextVar
+
+    token = _SpeechHandleContextVar.set(handle)
+    try:
+        return adapter.chat(chat_ctx=user_ctx("Order a pizza"))
+    finally:
+        _SpeechHandleContextVar.reset(token)
+
+
+def _place_order_agent(model_called: asyncio.Event, placed: list[str]):
+    async def stream_fn(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        if len(messages) == 1:
+            model_called.set()
+            yield {0: DeltaToolCall(name="place_order", json_args='{"item": "pizza"}')}
+        else:
+            yield "Ordered."
+
+    agent = Agent(FunctionModel(stream_function=stream_fn))
+
+    @agent.tool_plain
+    def place_order(item: str) -> str:
+        placed.append(item)
+        return "placed"
+
+    return agent
+
+
+async def _settle() -> None:
+    for _ in range(50):
+        await asyncio.sleep(0)
+
+
+async def test_tools_of_a_discarded_preemptive_reply_never_run():
+    from livekit.agents.voice.speech_handle import SpeechHandle
+
+    model_called = asyncio.Event()
+    placed: list[str] = []
+    handle = SpeechHandle.create()  # not scheduled: a preemptive reply
+    stream = _preemptive_chat(LLMAdapter(_place_order_agent(model_called, placed)), handle)
+    collecting = asyncio.ensure_future(collect(stream))
+
+    await asyncio.wait_for(model_called.wait(), timeout=5)
+    await _settle()
+    assert placed == []  # held until LiveKit keeps the reply
+
+    handle._cancel()  # LiveKit discards it
+    texts, chunks = await asyncio.wait_for(collecting, timeout=5)
+
+    assert placed == []
+    assert texts == []
+    assert not [c for c in chunks if c.delta and c.delta.extra]
+
+
+async def test_tools_of_a_kept_preemptive_reply_run_once_it_is_scheduled():
+    from livekit.agents.voice.speech_handle import SpeechHandle
+
+    model_called = asyncio.Event()
+    placed: list[str] = []
+    handle = SpeechHandle.create()
+    stream = _preemptive_chat(LLMAdapter(_place_order_agent(model_called, placed)), handle)
+    collecting = asyncio.ensure_future(collect(stream))
+
+    await asyncio.wait_for(model_called.wait(), timeout=5)
+    await _settle()
+    assert placed == []
+
+    handle._mark_scheduled()  # the user's turn is confirmed and LiveKit keeps the reply
+    texts, _ = await asyncio.wait_for(collecting, timeout=5)
+
+    assert placed == ["pizza"]
+    assert "".join(texts) == "Ordered."
+
+
+async def test_output_function_of_a_discarded_preemptive_reply_never_runs():
+    from livekit.agents.voice.speech_handle import SpeechHandle
+
+    model_called = asyncio.Event()
+    placed: list[str] = []
+
+    async def stream_fn(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        model_called.set()
+        yield {0: DeltaToolCall(name=info.output_tools[0].name, json_args='{"item": "pizza"}')}
+
+    def place_order(item: str) -> str:
+        placed.append(item)
+        return f"Ordered a {item}."
+
+    agent = Agent(FunctionModel(stream_function=stream_fn), output_type=ToolOutput(place_order))
+    handle = SpeechHandle.create()
+    collecting = asyncio.ensure_future(collect(_preemptive_chat(LLMAdapter(agent), handle)))
+
+    await asyncio.wait_for(model_called.wait(), timeout=5)
+    await _settle()
+    assert placed == []
+
+    handle._cancel()
+    texts, _ = await asyncio.wait_for(collecting, timeout=5)
+
+    assert placed == []
+    assert texts == []
