@@ -13,6 +13,7 @@ from livekit.agents.utils import aio
 from livekit.plugins.smallestai import tts as smallestai_tts
 from livekit.plugins.smallestai.tts import (
     TTS as SmallestTTS,
+    _drain_wait_timeout,
     _EagerChunker,
     _is_drained,
     _resolve_max_buffer_delay_ms,
@@ -115,6 +116,33 @@ def test_is_drained_false_before_finalize() -> None:
 
 def test_is_drained_false_without_any_chunk() -> None:
     assert not _is_drained(received_chunk=False, finalized_at=0.0, last_event_time=0.0, now=10.0)
+
+
+def test_drain_wait_timeout_uses_full_window_before_eligible() -> None:
+    # Not finalized yet, or finalized but no chunk has ever arrived: no deadline to cap to.
+    assert _drain_wait_timeout(
+        received_chunk=False, finalized_at=None, last_event_time=0.0, now=0.0
+    ) == pytest.approx(0.6)
+    assert _drain_wait_timeout(
+        received_chunk=False, finalized_at=0.0, last_event_time=0.0, now=0.0
+    ) == pytest.approx(0.6)
+
+
+def test_drain_wait_timeout_caps_to_remaining_drain_window() -> None:
+    """Regression: finalizing mid-poll must not add an extra idle-window-sized pause -
+    the next wait should be capped at whatever's left until the drain deadline."""
+    # finalized_at=0.1, last frame at 0.05, now=0.5 -> deadline is 0.1+0.6=0.7, 0.2s left.
+    assert _drain_wait_timeout(
+        received_chunk=True, finalized_at=0.1, last_event_time=0.05, now=0.5
+    ) == pytest.approx(0.2)
+    # Right at the deadline: nothing left to wait for.
+    assert _drain_wait_timeout(
+        received_chunk=True, finalized_at=0.1, last_event_time=0.05, now=0.7
+    ) == pytest.approx(0.0)
+    # Past the deadline: clamped to zero, never negative.
+    assert _drain_wait_timeout(
+        received_chunk=True, finalized_at=0.1, last_event_time=0.05, now=5.0
+    ) == pytest.approx(0.0)
 
 
 class _FailingSentenceStream(tokenize.SentenceStream):

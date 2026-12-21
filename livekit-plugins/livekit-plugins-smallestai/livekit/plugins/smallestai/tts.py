@@ -710,16 +710,24 @@ class SynthesizeStream(tts.SynthesizeStream):
         received_chunk = False
         last_event_time = event_loop.time()
         while True:
+            now = event_loop.time()
+            finalized_at = ctx_state["finalized_at"]
+            if _is_drained(
+                received_chunk=received_chunk,
+                finalized_at=finalized_at,
+                last_event_time=last_event_time,
+                now=now,
+            ):
+                return False
+            wait_timeout = _drain_wait_timeout(
+                received_chunk=received_chunk,
+                finalized_at=finalized_at,
+                last_event_time=last_event_time,
+                now=now,
+            )
             try:
-                msg = await self._recv_one(ws, timeout=_CONTINUATIONS_IDLE_TIMEOUT)
+                msg = await self._recv_one(ws, timeout=wait_timeout)
             except asyncio.TimeoutError:
-                if _is_drained(
-                    received_chunk=received_chunk,
-                    finalized_at=ctx_state["finalized_at"],
-                    last_event_time=last_event_time,
-                    now=event_loop.time(),
-                ):
-                    return False
                 if event_loop.time() >= inactivity_deadline:
                     raise
                 continue
@@ -795,6 +803,22 @@ def _is_drained(
         and finalized_at is not None
         and now - max(finalized_at, last_event_time) >= _CONTINUATIONS_IDLE_TIMEOUT
     )
+
+
+def _drain_wait_timeout(
+    *, received_chunk: bool, finalized_at: float | None, last_event_time: float, now: float
+) -> float:
+    """How long the next receive should wait, once eligible to drain.
+
+    Caps the wait at however much of the idle window is actually left, instead of always
+    waiting a full `_CONTINUATIONS_IDLE_TIMEOUT`: finalizing mid-poll shouldn't tack on an
+    extra, unneeded pause before `_is_drained` would next return True - the agent's next
+    speech segment is blocked on this task returning.
+    """
+    if finalized_at is None or not received_chunk:
+        return _CONTINUATIONS_IDLE_TIMEOUT
+    drain_deadline = max(finalized_at, last_event_time) + _CONTINUATIONS_IDLE_TIMEOUT
+    return max(0.0, min(_CONTINUATIONS_IDLE_TIMEOUT, drain_deadline - now))
 
 
 def _resolve_max_buffer_delay_ms(opts: _TTSOptions) -> int:
