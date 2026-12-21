@@ -134,6 +134,8 @@ class _core_A2ADoor:
         """
     @property
     def max_payload_bytes(self) -> int: ...
+    async def run_console(self, connect_addr: str, endpoint_url: str, agent_name: str) -> None:
+        """Serve one local text console connection until the debugger disconnects."""
     async def aclose(self) -> None: ...
 
 class _core_RemoteInteraction:

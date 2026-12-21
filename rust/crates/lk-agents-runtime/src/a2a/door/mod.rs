@@ -1,3 +1,4 @@
+mod console;
 pub mod serve;
 pub(crate) mod stream;
 
@@ -45,6 +46,7 @@ struct TurnCall {
 pub const MAX_PAYLOAD_BYTES: usize = 16 << 20;
 
 pub struct Door {
+    env: ProcessEnv,
     inner: Arc<Inner>,
     /// What the card publishes; its URL is the request's.
     endpoint: EndpointDescriptor,
@@ -61,7 +63,7 @@ struct Inner {
     endpoint_name: String,
     partition_key: String,
     holder: String,
-    host: Arc<dyn TurnHost>,
+    host: Arc<console::Host>,
     options: lk_agents_core::a2a::TurnOptions,
     /// The namespace's A2A work, which counts this door's operations too.
     owner: Arc<TaskSet>,
@@ -93,6 +95,7 @@ impl A2ADoor for Door {
             return Err(StorageError::Invalid("an A2A door requires a partition_key".into()));
         }
         Ok(Self {
+            env: env.clone(),
             inner: Arc::new(Inner {
                 server: server.as_ref().map(Arc::downgrade),
                 owner: namespace.a2a_tasks(),
@@ -100,7 +103,7 @@ impl A2ADoor for Door {
                 endpoint_name: config.endpoint.name.clone(),
                 partition_key: config.partition_key,
                 holder: config.holder,
-                host,
+                host: Arc::new(console::Host::new(host)),
                 options: config.options,
                 clock: env.clock.clone(),
                 spawner: env.spawner,
@@ -115,6 +118,15 @@ impl A2ADoor for Door {
 
     fn max_payload_bytes(&self) -> usize {
         MAX_PAYLOAD_BYTES
+    }
+
+    async fn run_console(
+        &self,
+        connect_addr: String,
+        endpoint_url: String,
+        agent_name: String,
+    ) -> Result<(), HostError> {
+        console::run(self, connect_addr, endpoint_url, agent_name).await
     }
 
     async fn aclose(&self) {
@@ -139,7 +151,7 @@ impl TextEndpoint for Door {
         (self.inner.namespace.location() == location
             && self.inner.namespace.project_id() == project
             && self.inner.partition_key == partition_key)
-            .then(|| self.inner.host.clone())
+            .then(|| self.inner.host.clone() as Arc<dyn TurnHost>)
     }
 
     fn serve(
