@@ -30,6 +30,7 @@ from livekit.agents import (
     APIError,
     APIStatusError,
     APITimeoutError,
+    __version__ as livekit_version,
     create_api_error_from_http,
     llm,
     utils,
@@ -49,9 +50,9 @@ from .version import __version__
 DEFAULT_DECISIONS_URL = "https://api.cloud.hume.ai"
 DECISIONS_PATH = "/v0/decisions/file"
 API_AUTH_HEADER = "X-Hume-Api-Key"
+# Hume reads which client sent a request from its User-Agent.
 DEFAULT_HEADERS = {
-    "X-Hume-Client-Name": "livekit",
-    "X-Hume-Client-Version": __version__,
+    "User-Agent": f"livekit-plugins-hume/{__version__} livekit-agents/{livekit_version}",
 }
 
 # The model hears one channel at 16 kHz, so anything more only adds bytes against the
