@@ -81,6 +81,10 @@ If you already told the user everything in these results, reply with an empty re
 Otherwise, summarize only what you have not said yet, with a natural transition.
 Never repeat information you have already told the user."""
 
+# answers a call whose first update already landed (a progress report, or the placeholder an
+# interrupted turn writes when it releases a still-running tool) and that was then cancelled
+CANCELLED_TOOL_OUTPUT = "The tool call was cancelled."
+
 
 class UpdatePromptArgs(TypedDict):
     """Args for the ``update`` template."""
@@ -392,6 +396,11 @@ class _ToolExecutor:
                 logger.debug("tool cancelled", extra={"call_id": call_id, "function": fnc_name})
                 if not first_update_fut.done():
                     first_update_fut.set_result(None)
+                else:
+                    # the first update already answered the call — often the released-tool
+                    # placeholder promising a later result. cancellation means that result
+                    # will never arrive, so replace the recorded output
+                    self._replace_cancelled_tool_output(run_ctx)
                 raise  # _on_done emits the cancelled terminal
             except Exception as e:
                 output = e
@@ -514,6 +523,29 @@ class _ToolExecutor:
         exe_task.add_done_callback(_on_done)
 
         return await first_update_fut
+
+    def _replace_cancelled_tool_output(self, run_ctx: RunContext) -> None:
+        """Rewrite the first-update output of a tool cancelled after that update landed."""
+        call_id = run_ctx.function_call.call_id
+
+        def _rewrite(chat_ctx: ChatContext) -> None:
+            for item in chat_ctx.items:
+                if item.type == "function_call_output" and item.call_id == call_id:
+                    item.output = CANCELLED_TOOL_OUTPUT
+                    item.is_error = True
+                    item.reply_required = False
+
+        session = run_ctx.session
+        _rewrite(session.history)
+        agent = self._owning_activity.agent if self._owning_activity is not None else session._agent
+        if agent is not None:
+            _rewrite(agent._chat_ctx)
+
+        for _, output in run_ctx._updates:
+            if output.call_id == call_id:
+                output.output = CANCELLED_TOOL_OUTPUT
+                output.is_error = True
+                output.reply_required = False
 
     async def cancel(self, call_id: str) -> bool:
         task = self._running_tasks.get(call_id)
