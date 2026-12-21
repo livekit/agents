@@ -19,7 +19,7 @@ import base64
 import io
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, get_args
 
 import aiohttp
 
@@ -33,6 +33,7 @@ from livekit.agents.types import (
     NotGivenOr,
 )
 from livekit.agents.utils import images, is_given
+from livekit.agents.utils.deprecation import deprecate_params
 
 from ._common import resolve_api_key
 from ._gateway_ws import (
@@ -51,7 +52,18 @@ from ._gateway_ws import (
     ws_url,
 )
 from .log import logger
-from .models import RealtimeModels
+from .models import ChatModels, RealtimeModels
+
+_CHAT_COMPLETIONS_HINT = (
+    "For chat completions, which vlmrun.LLM used in 1.9.x, use openai.LLM.with_vlmrun() from "
+    "livekit-plugins-openai."
+)
+_IGNORED_HINT = f"vlmrun.LLM ignores them. {_CHAT_COMPLETIONS_HINT}"
+
+
+class _UnusableImage(APIError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, retryable=False)
 
 
 @dataclass
@@ -64,11 +76,12 @@ class _LLMOptions:
 class LLM(llm.LLM):
     """A VLM Run realtime vision model on the gateway's WebSocket API, as an LLM.
 
-    Each ``chat()`` sends the image in the user's latest message with a prompt made of the
-    instructions and that message's text, and returns the model's answer about the image. The
-    reply arrives whole, as one chunk. Put the camera's latest frame in the user's message, so
-    the model sees what the user is asking about, and turn off preemptive generation, which
-    calls the LLM before this hook runs::
+    Each ``chat()`` sends the conversation's latest image with a prompt made of the instructions
+    and the text of the user's latest message, and returns the model's answer about the image.
+    The reply arrives whole, as one chunk; with no image in the conversation there is no reply.
+    Put the camera's latest frame in the user's message, so the model sees what the user is
+    asking about, and turn off preemptive generation, which calls the LLM before this hook runs
+    and so answers about an earlier frame::
 
         class VisionAgent(Agent):
             async def on_user_turn_completed(self, turn_ctx, new_message):
@@ -84,15 +97,36 @@ class LLM(llm.LLM):
     ``openai.LLM.with_vlmrun()`` from ``livekit-plugins-openai``.
     """
 
+    @deprecate_params(
+        {
+            "max_completion_tokens": f"Use max_tokens. {_CHAT_COMPLETIONS_HINT}",
+            "client": _IGNORED_HINT,
+            "temperature": _IGNORED_HINT,
+            "top_p": _IGNORED_HINT,
+            "parallel_tool_calls": _IGNORED_HINT,
+            "tool_choice": _IGNORED_HINT,
+            "extra_body": _IGNORED_HINT,
+            "max_retries": _IGNORED_HINT,
+        },
+        target_version="a future release",
+    )
     def __init__(
         self,
         *,
         model: RealtimeModels | str = DEFAULT_MODEL,
-        api_key: str | None = None,
-        base_url: str | None = None,
+        api_key: NotGivenOr[str | None] = NOT_GIVEN,
+        base_url: NotGivenOr[str | None] = NOT_GIVEN,
         max_tokens: int | None = None,
         image_encode_options: NotGivenOr[images.EncodeOptions] = NOT_GIVEN,
         http_session: aiohttp.ClientSession | None = None,
+        client: NotGivenOr[Any] = NOT_GIVEN,
+        temperature: NotGivenOr[float] = NOT_GIVEN,
+        top_p: NotGivenOr[float] = NOT_GIVEN,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
+        max_completion_tokens: NotGivenOr[int] = NOT_GIVEN,
+        extra_body: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
+        max_retries: NotGivenOr[int] = NOT_GIVEN,
     ) -> None:
         """Create a VLM Run vision LLM.
 
@@ -108,9 +142,21 @@ class LLM(llm.LLM):
                 JPEG, fit within 1024x1024.
             http_session: Optional caller-owned aiohttp session. Defaults to the job's HTTP
                 session.
+            max_completion_tokens: Deprecated, use ``max_tokens``.
+            client: Deprecated and ignored, as are ``temperature``, ``top_p``,
+                ``parallel_tool_calls``, ``tool_choice``, ``extra_body`` and ``max_retries``:
+                they configured the 1.9.x chat completions, now
+                ``openai.LLM.with_vlmrun()``.
         """
         super().__init__()
-        key = resolve_api_key(api_key)
+        if model in get_args(ChatModels):
+            logger.warning(
+                "vlmrun.LLM uses VLM Run's realtime API, and this is a chat completions model",
+                extra={"model": model, "hint": _CHAT_COMPLETIONS_HINT},
+            )
+        if max_tokens is None and is_given(max_completion_tokens):
+            max_tokens = max_completion_tokens
+        key = resolve_api_key(api_key or None)
         if not key:
             raise ValueError(
                 "VLMRUN_API_KEY is required, either as argument or set VLMRUN_API_KEY "
@@ -123,7 +169,9 @@ class LLM(llm.LLM):
             if is_given(image_encode_options)
             else default_image_encode_options(),
         )
-        self._connector = Connector(url=ws_url(base_url), api_key=key, http_session=http_session)
+        self._connector = Connector(
+            url=ws_url(base_url or None), api_key=key, http_session=http_session
+        )
         self._session: _Session | None = None
         # one reply at a time: the gateway reads one frame per session at once (max_inflight 1)
         self._lock = asyncio.Lock()
@@ -131,6 +179,9 @@ class LLM(llm.LLM):
         self._frames_only = False
         self._prompt_warned = False
         self._tools_warned = False
+        self._no_image_warned = False
+        # id of the unusable image last warned about: later turns end without trying it again
+        self._unusable_image: str | None = None
         self._closed = False
         # loop time before which no session is opened: the retry_after the gateway last gave
         self._not_before = 0.0
@@ -165,6 +216,7 @@ class LLM(llm.LLM):
         if self._session is not None:
             await self._session.aclose()
             self._session = None
+        await self._connector.aclose()
         await super().aclose()
 
     async def _open(self, prompt: str, timeout: float) -> _Session:
@@ -193,12 +245,13 @@ class LLM(llm.LLM):
                     )
             return session
         if session is not None:
-            await session.aclose()
+            self._connector.close_soon(session.ws)
             self._session = None
 
         # LLMStream retries on its own short intervals, so an open before the gateway's
         # retry_after would spend the retries before the gateway is ready
         loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
         if (wait := self._not_before - loop.time()) > 0:
             if wait > timeout:
                 # longer than a reply can wait: stop the retries (a FallbackAdapter moves on)
@@ -212,14 +265,18 @@ class LLM(llm.LLM):
             model=self._opts.model, prompt=prompt, max_tokens=self._opts.max_tokens
         )
         try:
-            opened = await self._connector.open(create, timeout=timeout)
+            opened = await self._connector.open(create, deadline=deadline)
         except Retry as e:
             if e.retry_after is not None and e.retry_after > 0:
                 self._not_before = max(self._not_before, loop.time() + e.retry_after)
             raise e.error from None
         except Refused as e:
             raise e.error from None
-        except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError) as e:
+        except asyncio.TimeoutError:
+            raise APITimeoutError(
+                f"VLM Run realtime connection failed: no session within {timeout:g} s"
+            ) from None
+        except (aiohttp.ClientError, ConnectionError) as e:
             raise APIConnectionError(f"VLM Run realtime connection failed: {describe(e)}") from None
         except Exception as e:
             # a gateway message that does not parse, or a redirect without its url
@@ -346,15 +403,45 @@ class LLMStream(llm.LLMStream):
         self._vlmrun = llm_
 
     async def _run(self) -> None:
-        turn = _user_turn(self._chat_ctx)
-        image = _image(turn) if turn is not None else None
+        image = _latest_image(self._chat_ctx)
         if image is None:
-            raise APIError(
-                "vlmrun.LLM needs an image in the user's message: add the latest video frame "
-                "to it in Agent.on_user_turn_completed, and turn off preemptive generation, "
-                "which calls the LLM before that hook runs (see the plugin README)",
-                retryable=False,
+            # not an error: any final error counts toward AgentSession's
+            # max_unrecoverable_errors, so a camera that is off would close the session
+            if not self._vlmrun._no_image_warned:
+                self._vlmrun._no_image_warned = True
+                logger.warning(
+                    "vlmrun.LLM gives no reply until the conversation has an image: add the "
+                    "latest video frame to the user's message in Agent.on_user_turn_completed, "
+                    "and turn off preemptive generation, which calls the LLM before that hook "
+                    "runs (see the plugin README)",
+                    extra={"hint": _CHAT_COMPLETIONS_HINT},
+                )
+            return
+        turn = _user_turn(self._chat_ctx)
+        own = turn is not None and any(content is image for content in turn.content)
+        if not own and image.id == self._vlmrun._unusable_image:
+            return
+        try:
+            text = await self._answer(image, turn)
+        except _UnusableImage as e:
+            if own:
+                raise
+            # as with no image: one bad image must not fail every later turn without its own
+            self._vlmrun._unusable_image = image.id
+            logger.warning(
+                "vlmrun.LLM gives no reply until the conversation has a new image: it cannot use "
+                "the latest one, which is from an earlier message",
+                extra={"error": e.message},
             )
+            return
+        self._event_ch.send_nowait(
+            llm.ChatChunk(
+                id=utils.shortuuid("vlmrun-reply-"),
+                delta=llm.ChoiceDelta(role="assistant", content=text),
+            )
+        )
+
+    async def _answer(self, image: llm.ImageContent, turn: llm.ChatMessage | None) -> str:
         data = _encode(image, self._vlmrun._opts.image_encode_options)
         user_text = (turn.text_content or "").strip() if turn is not None else ""
         prompt = join_prompt(
@@ -365,7 +452,7 @@ class LLMStream(llm.LLMStream):
         async with self._vlmrun._lock:
             session = await self._vlmrun._open(prompt, timeout)
             if len(data) > session.max_frame_bytes:
-                raise APIError("the encoded image is larger than VLM Run accepts", retryable=False)
+                raise _UnusableImage("the encoded image is larger than VLM Run accepts")
             try:
                 while session.pending:
                     session.slot_free.clear()
@@ -397,16 +484,9 @@ class LLMStream(llm.LLMStream):
                 raise APIConnectionError(f"failed to send to VLM Run: {describe(e)}") from None
             session.last_frame_at = loop.time()
             try:
-                text = await asyncio.wait_for(reply, timeout)
+                return await asyncio.wait_for(reply, timeout)
             except asyncio.TimeoutError:
                 raise APITimeoutError(f"VLM Run did not reply within {timeout:g} s") from None
-
-        self._event_ch.send_nowait(
-            llm.ChatChunk(
-                id=utils.shortuuid("vlmrun-reply-"),
-                delta=llm.ChoiceDelta(role="assistant", content=text),
-            )
-        )
 
 
 def _user_turn(chat_ctx: llm.ChatContext) -> llm.ChatMessage | None:
@@ -419,13 +499,13 @@ def _user_turn(chat_ctx: llm.ChatContext) -> llm.ChatMessage | None:
     return None
 
 
-def _image(message: llm.ChatMessage) -> llm.ImageContent | None:
-    # the turn's own image only: a preemptive generation runs before on_user_turn_completed
-    # adds the frame, and the framework reuses it when the text matches, so falling back to an
-    # earlier turn's frame would answer about an old picture without any error
-    for content in reversed(message.content):
-        if isinstance(content, llm.ImageContent):
-            return content
+def _latest_image(chat_ctx: llm.ChatContext) -> llm.ImageContent | None:
+    for item in reversed(chat_ctx.items):
+        if item.type != "message":
+            continue
+        for content in reversed(item.content):
+            if isinstance(content, llm.ImageContent):
+                return content
     return None
 
 
@@ -433,10 +513,9 @@ def _encode(image: llm.ImageContent, opts: images.EncodeOptions) -> bytes:
     if isinstance(image.image, rtc.VideoFrame):
         return images.encode(image.image, opts)
     if not image.image.startswith("data:"):
-        raise APIError(
+        raise _UnusableImage(
             "vlmrun.LLM sends the image itself and cannot fetch a URL: pass a video frame or "
-            "a data: URL",
-            retryable=False,
+            "a data: URL"
         )
     header, _, payload = image.image.partition(",")
     try:
@@ -450,8 +529,8 @@ def _encode(image: llm.ImageContent, opts: images.EncodeOptions) -> bytes:
         Image.open(io.BytesIO(data)).convert("RGB").save(out, format="JPEG", quality=opts.quality)
         return out.getvalue()
     except Exception as e:
-        raise APIError(
-            f"vlmrun.LLM could not read the image's data: URL: {describe(e)}", retryable=False
+        raise _UnusableImage(
+            f"vlmrun.LLM could not read the image's data: URL: {describe(e)}"
         ) from None
 
 

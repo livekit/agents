@@ -39,9 +39,6 @@ DEFAULT_MODEL = "google/gemma4-e2b-it:realtime"
 CLOSE_NORMAL = 1000
 CLOSE_REFUSED = 1008
 DEFAULT_MAX_FRAME_BYTES = 2 * 1024 * 1024
-# the gateway holds a queued session for up to 120 s and sends an event only when the place
-# in line changes
-OPEN_TIMEOUT = 150.0
 # as in the framework's Responses WebSocket: a peer that stops answering pings is closed
 HEARTBEAT = 30.0
 # the most sockets one open may take: /v1/ws, an edge, and edges that redirect again
@@ -164,13 +161,28 @@ class Connector:
         self._api_key = api_key
         self._http_session = http_session
         self._fallback: str | None = None
+        self._closing: set[asyncio.Task[bool]] = set()
 
-    async def open(self, create: dict[str, Any], *, timeout: float) -> Opened:
+    async def aclose(self) -> None:
+        if self._closing:
+            await asyncio.wait(self._closing, timeout=1.0)
+        # a cancelled close drops the connection
+        await utils.aio.cancel_and_wait(*self._closing)
+
+    def close_soon(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        # not awaited: aiohttp waits up to 10 s for the peer's close, past the open's deadline
+        task = asyncio.create_task(ws.close(), name="vlmrun.Connector.close_soon")
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
+
+    async def open(self, create: dict[str, Any], *, deadline: float) -> Opened:
         """Send ``create`` and return once the session is created.
 
-        Raises ``Refused`` for an error that retrying will not fix, ``Retry`` for one it may,
-        and aiohttp, timeout or connection errors as they are.
+        ``deadline``, in loop time, bounds the whole open: every upgrade, edge redirects, and
+        the gateway's queue. Raises ``Refused`` for an error that retrying will not fix,
+        ``Retry`` for one it may, and aiohttp, timeout or connection errors as they are.
         """
+        loop = asyncio.get_running_loop()
         http_session = self._http_session or utils.http_context.http_session()
         # after an edge failed, the counted retry opens the redirect's fallback once, as
         # https://docs.vlm.run/gateway/api-reference/ws-realtime#edge-redirect says to
@@ -191,7 +203,7 @@ class Connector:
                         # frame the reply was already counted for. JPEG does not compress anyway
                         compress=0,
                     ),
-                    timeout,
+                    deadline - loop.time(),
                 )
             except aiohttp.WSServerHandshakeError as e:
                 if e.status in (401, 403) and not on_edge:
@@ -227,10 +239,10 @@ class Connector:
                     error.retryable = True
                 raise Retry(error, delay) from None
             try:
-                await ws.send_str(json.dumps(create))
-                created = await _await_created(ws)
+                await asyncio.wait_for(ws.send_str(json.dumps(create)), deadline - loop.time())
+                created = await _await_created(ws, deadline)
             except (Refused, Retry) as e:
-                await ws.close()
+                self.close_soon(ws)
                 if on_edge:
                     if isinstance(e.error, APIError):
                         e.error.retryable = True
@@ -238,10 +250,10 @@ class Connector:
                     raise Retry(e.error) from e
                 raise
             except BaseException:
-                await ws.close()
+                self.close_soon(ws)
                 raise
             if created.get("type") == "session.redirect":
-                await ws.close()
+                self.close_soon(ws)
                 if not on_edge:
                     # the API key is sent to the fallback, so only the gateway may name it
                     self._fallback = created.get("fallback") or None
@@ -256,13 +268,16 @@ class Connector:
         raise Retry(APIConnectionError("VLM Run redirected the realtime session too often"))
 
 
-async def _await_created(ws: aiohttp.ClientWebSocketResponse) -> dict[str, Any]:
+async def _await_created(ws: aiohttp.ClientWebSocketResponse, deadline: float) -> dict[str, Any]:
+    loop = asyncio.get_running_loop()
     error: dict[str, Any] | None = None
     while True:
+        remaining = deadline - loop.time()
+        if error is not None:
+            remaining = min(remaining, CLOSE_AFTER_ERROR_TIMEOUT)
         try:
-            msg = await ws.receive(
-                timeout=OPEN_TIMEOUT if error is None else CLOSE_AFTER_ERROR_TIMEOUT
-            )
+            # not receive(timeout=...), which starts over at every ping
+            msg = await asyncio.wait_for(ws.receive(), remaining)
         except asyncio.TimeoutError:
             if error is None:
                 raise

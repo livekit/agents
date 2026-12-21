@@ -2,7 +2,7 @@
 
 VLM Run's realtime vision models on the [VLM Run gateway](https://docs.vlm.run/gateway/introduction)
 WebSocket API. `vlmrun.LLM` answers the user about a camera frame in a voice pipeline (STT, LLM,
-TTS): each reply reads the user's words with the frame their turn carries.
+TTS): each reply reads the user's words with the conversation's latest frame.
 
 `vlmrun.DecisionModel` answers typed questions (probability, choice, score) through the gateway's
 [System One](https://docs.vlm.run/gateway/system-one) API.
@@ -25,7 +25,7 @@ from a signed-in organization. `vlmrun.LLM` and `vlmrun.DecisionModel` read
 
 ## Vision LLM
 
-`vlmrun.LLM` sends the frame in the user's message, with the agent's instructions and the
+`vlmrun.LLM` sends the conversation's latest image, with the agent's instructions and the
 user's words, and returns the model's answer. Add the camera's latest frame to the user's message
 in `on_user_turn_completed`, as in LiveKit's
 [video guide](https://docs.livekit.io/agents/multimodality/vision/video/):
@@ -75,11 +75,15 @@ await session.start(agent=VisionAgent(), room=ctx.room)
 
 - Turn off preemptive generation. It calls the LLM with the transcript before
   `on_user_turn_completed` adds the frame, and the framework keeps that reply when the words
-  match, so the turn gets no answer.
-- A reply needs an image in the user's latest message: a `VideoFrame` or a `data:` URL (an
-  image that is not JPEG is re-encoded as JPEG). Without one, or with an `http(s)` URL, the
-  call fails with a non-retryable `APIError` that says so. A frame from an earlier turn is
-  never sent.
+  match, so the answer is about an earlier turn's frame, or there is none on the first turn.
+- Each reply reads the conversation's latest image, so a turn without one is answered about an
+  earlier frame. Until the conversation has an image, a turn or a greeting ends with no reply,
+  and the plugin logs one warning. A `FallbackAdapter` takes that as a finished reply and does
+  not try the next LLM.
+- An image is a `VideoFrame` or a `data:` URL (one that is not JPEG is re-encoded as JPEG). An
+  `http(s)` URL, a `data:` URL that cannot be decoded, or a frame over the gateway's size limit
+  fails its own turn with a non-retryable `APIError`. Later turns without a new image end with no
+  reply, and the plugin logs one warning; it does not go back to an older image.
 - The reply arrives whole, as one chunk: the model does not stream tokens.
 - The prompt is the agent's instructions and the user's latest message. The model does not
   take earlier turns or tools; tools are ignored with a warning.
@@ -87,6 +91,8 @@ await session.start(agent=VisionAgent(), room=ctx.room)
   prompt goes out as `session.update`. When the gateway ends the session (after 30 s with
   nothing sent, or after 10 minutes), the next reply opens a new one. A model that reads frames
   only, such as `geopavlakos/hamer`, keeps the prompt it opened with.
+- `conn_options.timeout` (10 s by default) bounds the whole session open, the gateway's queue
+  included. To wait longer in the queue, raise it with `AgentSession(conn_options=...)`.
 
 ### Breaking change from 1.9
 
@@ -96,6 +102,12 @@ In 1.9.x, `vlmrun.LLM` sent chat completions over HTTP. That class is now
 ```python
 llm = openai.LLM.with_vlmrun(model="qwen/qwen3.8-27b")  # was: vlmrun.LLM()
 ```
+
+`vlmrun.LLM` still accepts the 1.9.x constructor parameters, with a warning; a future release
+will drop them. `max_completion_tokens` sets `max_tokens`; the others (`client`, `temperature`,
+`top_p`, `parallel_tool_calls`, `tool_choice`, `extra_body`, `max_retries`) are ignored, so an API
+key is now required even with a `client`. `with_vlmrun()` takes the same parameters except
+`max_retries`: set `conn_options.max_retry` instead.
 
 ## Chat completions
 
