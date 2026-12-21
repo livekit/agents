@@ -1,0 +1,38 @@
+rust/crates/lk-agents-runtime/src/toolsets/lifetime.rs
+  s_ddb6310d5963d0::t_deb085fe106dcd 163-170,266
+rust/crates/lk-agents-py/src/generated/text_session.rs
+  s_ddb6310d5963d0::t_deb085fe106dcd 121,124
+rust/crates/lk-agents-abi/src/agent/run.rs
+  s_ddb6310d5963d0::t_deb085fe106dcd 456
+  s_ddb6310d5963d0::t_fcd8ed3a4b5b73 448-449
+rust/crates/lk-agents-runtime/src/text_session/runner.rs
+  s_ddb6310d5963d0::t_deb085fe106dcd 301,309,311-313,316-317,401,424,437,570
+rust/crates/lk-agents-runtime/src/agent_run/resources.rs
+  s_ddb6310d5963d0::t_2483767f0830af 262
+  s_ddb6310d5963d0::t_deb085fe106dcd 259-261,263
+rust/crates/lk-agents-py/src/generated/agent.rs
+  s_ddb6310d5963d0::t_deb085fe106dcd 627,630
+rust/crates/lk-agents-abi/src/text_session.rs
+  s_ddb6310d5963d0::t_deb085fe106dcd 357
+  s_ddb6310d5963d0::t_fcd8ed3a4b5b73 349-350
+rust/crates/lk-agents-runtime/src/agent_run/runner.rs
+  s_ddb6310d5963d0::t_deb085fe106dcd 62,70,72-74,78,137,163
+docs/internals/telemetry.md
+  s_ddb6310d5963d0::t_adf1323e584630 249-256
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cf8e5a58ce02610960c6b45bf0eb9ca11ff8479e",
+  "prompts": {},
+  "sessions": {
+    "s_ddb6310d5963d0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ac5d400d-496d-41db-91dc-bf5abf37f2f1",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
