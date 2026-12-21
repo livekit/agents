@@ -1,0 +1,21 @@
+python/livekit-agents/livekit/agents/storage/__init__.py
+  s_bcc348a70aa2a3::t_2bd3be1b8181bf 176,179-189
+tests/host/test_job_regressions.py
+  s_bcc348a70aa2a3::t_5933ee96cbfa24 27,85-121
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "43052ef542f702c407636185f35ec1dcc3dd360a",
+  "prompts": {},
+  "sessions": {
+    "s_bcc348a70aa2a3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e84fca6-df9f-4058-bb7e-250608e10ee7",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
