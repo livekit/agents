@@ -787,9 +787,11 @@ async fn the_reported_channel_follows_the_linked_participant() {
     run.participant_linked(true);
     assert_eq!(parent.recv().await.unwrap(), phone_thread("AT_resolved"));
     // The job's telemetry does not follow the link: it stays on the dispatch's channel.
-    let root = run.inner.root.lock();
-    assert_eq!(root.as_ref().expect("the job's span").cx().channel(), Some("voice"));
-    drop(root);
+    let channel = {
+        let root = run.inner.root.lock();
+        root.as_ref().expect("the job's span").cx().channel().map(str::to_owned)
+    };
+    assert_eq!(channel.as_deref(), Some("voice"));
 
     run.participant_linked(true);
     run.participant_linked(false);
