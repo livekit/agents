@@ -1,0 +1,35 @@
+rust/crates/lk-agents-runtime/src/text_session/runner.rs
+  s_ddb6310d5963d0::t_063c45ac96edc0 565
+  s_ddb6310d5963d0::t_19064cd0f79eec 310-311
+  s_ddb6310d5963d0::t_f28167321e163b 312-330
+rust/crates/lk-agents-runtime/src/telemetry.rs
+  s_ddb6310d5963d0::t_063c45ac96edc0 134-140
+rust/crates/lk-agents-runtime/src/agent_run/resources.rs
+  s_ddb6310d5963d0::t_4f34704639b325 63-68,150,155-161,263
+  s_ddb6310d5963d0::t_063c45ac96edc0 258-262,264
+  s_ddb6310d5963d0::t_aec2905dfe715f 265-266
+rust/crates/lk-agents-runtime/src/persistence/context/store.rs
+  s_ddb6310d5963d0::t_063c45ac96edc0 363-367
+rust/crates/lk-agents-runtime/src/agent_run/runner.rs
+  s_ddb6310d5963d0::t_063c45ac96edc0 71-72,160
+  s_ddb6310d5963d0::t_f28167321e163b 73-84
+rust/crates/lk-agents-runtime/src/toolsets/lifetime.rs
+  s_ddb6310d5963d0::t_d36d92d5c6ff21 258
+  s_ddb6310d5963d0::t_4f34704639b325 260-262
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5f77e0e351897e148875966f3290cc77ce52f734",
+  "prompts": {},
+  "sessions": {
+    "s_ddb6310d5963d0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ac5d400d-496d-41db-91dc-bf5abf37f2f1",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
