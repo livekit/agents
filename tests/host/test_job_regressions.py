@@ -24,7 +24,7 @@ from livekit.agents.beta import EndCallTool, ToolCalledEvent
 from livekit.agents.http import client as http
 from livekit.agents.ipc import load_preload_modules
 from livekit.agents.job import get_job_context
-from livekit.agents.storage import Storage
+from livekit.agents.storage import Storage, _call_thread
 from livekit.agents.voice import CloseEvent
 from livekit.protocol import agent, models
 from tests.fakes import (
@@ -80,6 +80,43 @@ async def test_job_logs_carry_only_the_resolved_thread(
     # The SDK owns the key once it has a thread; without one it leaves a caller's value alone.
     assert getattr(inside, "lk.thread_id") == (thread_id if resolved else "AT_requested")
     assert not hasattr(outside, "lk.thread_id")
+
+
+async def test_an_unresolved_call_thread_warns_with_the_requested_id(
+    thread_storage: Storage, caplog: pytest.LogCaptureFixture
+) -> None:
+    job = agent.Job(id="AJ_missing", thread_id="AT_missing")
+    assert await _call_thread(thread_storage, job) is None
+    (record,) = [r for r in caplog.records if "could not be resolved" in r.message]
+    assert record.levelno == logging.WARNING
+    assert record.__dict__["requested_thread_id"] == "AT_missing"
+
+
+@pytest.mark.parametrize(
+    ("requested", "warned"),
+    [("AT_alias", True), ("AT_canonical", False), ("", False)],
+)
+async def test_a_call_thread_warns_only_when_it_resolves_to_another_id(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, requested: str, warned: bool
+) -> None:
+    class Threads:
+        async def _core_call_thread(self, job: agent.Job) -> object:
+            return types.SimpleNamespace(thread_id="AT_canonical") if job.thread_id else None
+
+    # The handle needs a native storage; only the resolved ID matters here.
+    monkeypatch.setattr(
+        "livekit.agents.storage.Thread",
+        lambda storage, thread_id, partition_key: types.SimpleNamespace(id=thread_id),
+    )
+    storage: Storage = types.SimpleNamespace(threads=Threads())  # type: ignore[assignment]
+    thread = await _call_thread(storage, agent.Job(id="AJ_alias", thread_id=requested))
+    assert (thread.id if thread is not None else None) == ("AT_canonical" if requested else None)
+    records = [r for r in caplog.records if "resolved to another ID" in r.message]
+    assert len(records) == int(warned)
+    if warned:
+        assert records[0].levelno == logging.WARNING
+        assert records[0].__dict__["requested_thread_id"] == "AT_alias"
+        assert records[0].__dict__["resolved_thread_id"] == "AT_canonical"
 
 
 @pytest.fixture
