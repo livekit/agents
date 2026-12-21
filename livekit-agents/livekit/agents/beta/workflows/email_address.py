@@ -109,9 +109,6 @@ class GetEmailTask(AgentTask[GetEmailResult]):
 
     async def _update_email_impl(self, email: str, ctx: RunContext) -> str | None:
         email = email.strip()
-        if ctx.speech_handle.input_details.modality == "audio":
-            # transcripts may render the spoken apostrophe as a typographic one
-            email = email.replace("\u2019", "'")
 
         if not re.match(EMAIL_REGEX, email):
             raise ToolError(f"Invalid email address provided: {email}")

@@ -206,20 +206,12 @@ async def test_email_accepts_rfc_local_part_symbols(address: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_email_typographic_apostrophe_is_normalized_for_audio() -> None:
-    task = beta.workflows.GetEmailTask(require_confirmation=False)
-
-    await task._update_email_impl("o\u2019brien@example.ie", _audio_ctx())
-
-    assert task._AgentTask__fut.result().email_address == "o'brien@example.ie"
-
-
-@pytest.mark.asyncio
-async def test_email_typographic_apostrophe_is_not_rewritten_for_text() -> None:
+@pytest.mark.parametrize("ctx_factory", [_audio_ctx, _text_ctx])
+async def test_email_typographic_apostrophe_is_rejected_not_rewritten(ctx_factory: Any) -> None:
     task = beta.workflows.GetEmailTask(require_confirmation=False)
 
     with pytest.raises(ToolError):
-        await task._update_email_impl("o\u2019brien@example.ie", _text_ctx())
+        await task._update_email_impl("o\u2019brien@example.ie", ctx_factory())
 
     assert not task.done()
 
