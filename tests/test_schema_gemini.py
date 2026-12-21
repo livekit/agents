@@ -438,6 +438,66 @@ async def test_number_enum_keeps_the_field_description(annotation: Any):
     assert schema["properties"]["value"]["description"] == "How urgent it is\nAllowed values: 1, 2"
 
 
+# an example is literal data, a number enum inside it is not a schema to rewrite
+async def test_number_enum_inside_example_is_left_alone():
+    example = {"type": "integer", "enum": [1, 2]}
+    params = utils._GeminiJsonSchema(
+        {
+            "type": "object",
+            "properties": {
+                "level": {"type": "integer", "enum": [1, 2]},
+                "filter": {"type": "object", "example": example},
+            },
+        }
+    ).simplify()
+    assert params["properties"]["filter"]["example"] == example
+    assert params["properties"]["level"] == _integer("Allowed values: 1, 2")
+    types.Schema.model_validate(params)
+
+
+class DocumentedPriority(IntEnum):
+    """Standard priority scale"""
+
+    LOW = 1
+    HIGH = 2
+
+
+# the docstring of the enum lives in $defs and must not replace the field's own description
+@pytest.mark.parametrize(
+    ("annotation", "default"), [(DocumentedPriority, ...), (DocumentedPriority | None, None)]
+)
+async def test_documented_number_enum_keeps_the_field_description(annotation: Any, default: Any):
+    model = create_model(
+        "Escalation",
+        urgency=(annotation, Field(default, description="Urgency of the escalation")),
+    )
+    description = utils.to_response_format(model)["properties"]["urgency"]["description"]
+    assert "Urgency of the escalation" in description
+    assert "Allowed values: 1, 2" in description
+
+
+class Ticket(BaseModel):
+    priority: Priority
+
+
+# number enums nested in lists, optional lists, unions and referenced models are rewritten too
+async def test_nested_number_enums_are_valid_for_gemini():
+    model = create_model(
+        "Queue",
+        levels=(list[Priority] | None, None),
+        tickets=(list[Ticket], ...),
+        mixed=(Priority | str | None, None),
+    )
+    schema = utils.to_response_format(model)
+    properties = schema["properties"]
+    assert properties["levels"]["items"] == _integer("Allowed values: 1, 2")
+    assert properties["tickets"]["items"]["properties"]["priority"] == _integer(
+        "Allowed values: 1, 2"
+    )
+    assert properties["mixed"]["any_of"][0] == _integer("Allowed values: 1, 2")
+    types.Schema.model_validate(schema)
+
+
 # the second schema has no type, so it is inferred from all the values
 @pytest.mark.parametrize("speed", [{"type": "number", "enum": [1, 0.5]}, {"enum": [1, 0.5]}])
 async def test_float_enum_is_valid_for_gemini(speed: dict):

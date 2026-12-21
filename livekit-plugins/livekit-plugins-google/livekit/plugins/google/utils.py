@@ -193,7 +193,7 @@ class _GeminiJsonSchema:
             refs_stack += (key,)
             schema_def = self.defs[key]
             self._simplify(schema_def, refs_stack)
-            schema.update(schema_def)
+            self._merge_keeping_description(schema, schema_def)
             return
 
         if enum := schema.get("enum"):
@@ -237,7 +237,7 @@ class _GeminiJsonSchema:
                         mapped_any_of.append(item_schema)
 
                 if has_null and len(any_of) == 2 and non_null_schema:
-                    schema.update(non_null_schema)
+                    self._merge_keeping_description(schema, non_null_schema)
                     schema["nullable"] = True
                 else:
                     schema["any_of"] = mapped_any_of
@@ -258,18 +258,35 @@ class _GeminiJsonSchema:
         This runs after `_simplify` so that the hint is added to the description a field ends
         up with, instead of replacing it when a `$ref` or an optional type is merged.
         """
-        if isinstance(node, list):
-            for item in node:
-                self._describe_number_enums(item)
-        elif isinstance(node, dict):
-            values = node.get("enum")
-            if isinstance(values, list) and values and all(type(v) in (int, float) for v in values):
-                del node["enum"]
-                hint = f"Allowed values: {', '.join(map(str, values))}"
-                description = node.get("description")
-                node["description"] = f"{description}\n{hint}" if description else hint
-            for child in node.values():
-                self._describe_number_enums(child)
+        if not isinstance(node, dict):
+            return
+        values = node.get("enum")
+        if isinstance(values, list) and values and all(type(v) in (int, float) for v in values):
+            del node["enum"]
+            hint = f"Allowed values: {', '.join(map(str, values))}"
+            description = node.get("description")
+            node["description"] = f"{description}\n{hint}" if description else hint
+        # only walk the keys that hold subschemas, `example` and the like are literal data
+        for key in ("properties", "defs"):
+            children = node.get(key)
+            if isinstance(children, dict):
+                for child in children.values():
+                    self._describe_number_enums(child)
+        self._describe_number_enums(node.get("items"))
+        for key in ("any_of", "prefixItems"):
+            children = node.get(key)
+            if isinstance(children, list):
+                for child in children:
+                    self._describe_number_enums(child)
+
+    @staticmethod
+    def _merge_keeping_description(schema: dict[str, Any], merged: dict[str, Any]) -> None:
+        # pydantic puts the field's description next to the `$ref`/`anyOf`, it beats the
+        # docstring of the referenced class
+        description = schema.get("description")
+        schema.update(merged)
+        if description:
+            schema["description"] = description
 
     def _infer_type(self, value: Any) -> str:
         if isinstance(value, int):
