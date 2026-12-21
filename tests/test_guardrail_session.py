@@ -289,6 +289,81 @@ async def test_agent_turn_sees_each_reply() -> None:
     assert seen == ["Sorry for the wait, how can I help?"]
 
 
+@pytest.mark.parametrize("case", ["allowed", "default", "wait", "interrupt", "cancel_waiter"])
+async def test_generate_reply_waits_for_sentence_replacement(case: str) -> None:
+    from .fake_io import FakeAudioOutput
+    from .fake_llm import FakeLLM, FakeLLMResponse
+
+    class ManualOutput(FakeAudioOutput):
+        """Hold each segment until the test finishes or interrupts playback."""
+
+        def _schedule_flush_completion(self) -> None:
+            playing.set()
+
+        def finish(self) -> None:
+            playing.clear()
+            duration = self._pushed_duration
+            self._reset_playout()
+            self.on_playback_finished(playback_position=duration, interrupted=False)
+
+    playing = asyncio.Event()
+    audio = ManualOutput()
+    allowed = "Thanks for asking about that order."
+    content = allowed if case == "allowed" else allowed + " You will get a full refund today."
+    model = FakeLLM(
+        fake_responses=[FakeLLMResponse(input="help", content=content, ttft=0, duration=0)]
+    )
+    tts = FakeTTS(fake_audio_duration=0.2)
+    async with AgentSession(llm=model, tts=tts) as session:
+        session.output.audio = audio
+        guardrail = DecisionGuardrail(session, model=KeywordModel("refund"))
+
+        @guardrail.on_agent_sentence(decisions=FLAG)
+        def during_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            if not ev.get("flag"):
+                return None
+            if case != "default":
+                return BlockResponse(say="Let me check.", wait_for_playout=True)
+            return BlockResponse(say="Let me check.")
+
+        await session.start(Agent(instructions="Help with orders."))
+        reply = session.generate_reply(user_input="help")
+        waiter = asyncio.ensure_future(reply)
+        await asyncio.wait_for(playing.wait(), timeout=5)
+        assert session.current_speech is reply
+        assert not waiter.done()
+        assert tts.stream_ch.recv_nowait()._pushed_text.strip() == allowed
+        audio.finish()
+        if case == "allowed":
+            assert await asyncio.wait_for(waiter, timeout=5) is reply
+            return
+
+        await asyncio.wait_for(playing.wait(), timeout=5)
+        replacement = session.current_speech
+        assert replacement is not None and replacement is not reply
+        assert not replacement.done()
+        assert _history(session)[-1][1].strip() == allowed
+        assert waiter.done() == (case == "default")
+        if case == "cancel_waiter":
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            assert not reply.done() and not replacement.done()
+            waiter = asyncio.ensure_future(reply)
+
+        if case == "interrupt":
+            await session.interrupt()
+            assert replacement.interrupted
+        else:
+            audio.finish()
+        assert await asyncio.wait_for(waiter, timeout=5) is reply
+        if case == "default":
+            await asyncio.wait_for(replacement, timeout=5)
+        assert replacement.done()
+        if case != "interrupt":
+            assert _history(session)[-1][1].strip() == "Let me check."
+
+
 async def test_agent_sentence_replacement_is_part_of_the_run_result() -> None:
     from livekit.agents import AgentSession
 

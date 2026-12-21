@@ -3411,16 +3411,17 @@ class AgentActivity(RecognitionHooks):
                 eager.task.cancel()
             _end_user_turn_span(info)
 
-    def _say_guardrail_replacement(self, text: str) -> None:
+    def _say_guardrail_replacement(self, text: str) -> SpeechHandle | None:
         """Say a guardrail's replacement for a blocked reply, if the session can speak it."""
         try:
-            self._session.say(text)
+            return self._session.say(text)
         except RuntimeError:
             # e.g. a realtime model without a TTS or a native say(): the block still holds
             logger.warning(
                 "can't say the guardrail's replacement, the session has no way to speak text",
                 exc_info=True,
             )
+            return None
 
     async def _user_turn_completed_impl(
         self,
@@ -4890,6 +4891,7 @@ class AgentActivity(RecognitionHooks):
             speech_handle._item_added([msg])
             current_span.set_attribute(trace_types.ATTR_RESPONSE_TEXT, forwarded_text)
 
+        replacement = None
         if (
             sentence_block is not None
             and sentence_block.say
@@ -4898,7 +4900,7 @@ class AgentActivity(RecognitionHooks):
         ):
             # before the handle is done, so a session.run() still waiting on it collects
             # the replacement. Skipped if the user cut in: the agent answers them instead
-            self._say_guardrail_replacement(sentence_block.say)
+            replacement = self._say_guardrail_replacement(sentence_block.say)
 
         if not speech_handle.interrupted and len(tool_output.output) > 0:
             self._session._update_agent_state("thinking")
@@ -4920,6 +4922,14 @@ class AgentActivity(RecognitionHooks):
                 out.audio_out.first_frame_fut.cancel()
 
         speech_handle._mark_generation_done()  # mark the playout done before waiting for the tool execution  # noqa: E501
+
+        # Release the scheduler above so the replacement can start before we wait for it.
+        if (
+            replacement is not None
+            and sentence_block is not None
+            and sentence_block.wait_for_playout
+        ):
+            await speech_handle.wait_if_not_interrupted([replacement._done_fut])
 
         if speech_handle.interrupted:
             timeout_cancel: asyncio.CancelledError | None = None

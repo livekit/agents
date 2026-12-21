@@ -44,9 +44,13 @@ class BlockResponse:
 
     Args:
         say: Optional replacement spoken in place of the blocked reply.
+        wait_for_playout: For an agent sentence block, keep the original reply's
+            speech handle pending until the replacement finishes or is interrupted.
+            By default the replacement plays independently.
     """
 
     say: str | None = None
+    wait_for_playout: bool = False
 
 
 @dataclass(frozen=True)
