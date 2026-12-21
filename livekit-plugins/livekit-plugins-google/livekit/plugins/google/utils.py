@@ -273,7 +273,8 @@ class _GeminiJsonSchema:
                 for child in children.values():
                     self._describe_number_enums(child)
         self._describe_number_enums(node.get("items"))
-        for key in ("any_of", "prefixItems"):
+        # `_simplify` doesn't reach `defs` or untyped objects, so unions there keep `anyOf`
+        for key in ("any_of", "anyOf", "prefixItems"):
             children = node.get(key)
             if isinstance(children, list):
                 for child in children:

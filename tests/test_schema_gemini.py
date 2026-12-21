@@ -544,3 +544,35 @@ async def test_rejected_tool_names_itself():
 
     with pytest.raises(ValueError, match="tool bad has a schema Gemini rejected"):
         utils.create_tools_config(llm.ToolContext([bad]), use_parameters_json_schema=False)
+
+
+_EXAMPLE = {"type": "integer", "enum": [1, 2]}
+_UNION = [{"type": "integer", "enum": [1, 2], "example": _EXAMPLE}, {"type": "string"}]
+
+
+# `_simplify` leaves Gemini-native `defs` and untyped objects as written, so a union in
+# them keeps the JSON Schema spelling `anyOf`
+@pytest.mark.parametrize(
+    ("parameters", "path"),
+    [
+        (
+            {
+                "type": "object",
+                "properties": {"choice": {"ref": "#/defs/Choice"}},
+                "defs": {"Choice": {"anyOf": _UNION}},
+            },
+            ("defs", "Choice"),
+        ),
+        ({"properties": {"choice": {"anyOf": _UNION}}}, ("properties", "choice")),
+    ],
+)
+async def test_number_enum_in_camel_case_union_of_raw_tool(parameters: dict, path: tuple):
+    tool = _raw_tool("pick", parameters)
+
+    [gemini_tool], _ = utils.create_tools_config(
+        llm.ToolContext([tool]), use_parameters_json_schema=False
+    )
+    params = gemini_tool.function_declarations[0].parameters
+    integer = getattr(params, path[0])[path[1]].any_of[0]
+    assert (integer.enum, integer.description) == (None, "Allowed values: 1, 2")
+    assert integer.example == _EXAMPLE
