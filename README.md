@@ -16,8 +16,8 @@
 <br />
 
 > [!WARNING]
-> **Agents 2.0 beta**, on LiveKit Staging only. For the stable framework, use
-> [v1](https://github.com/livekit/agents/tree/main).
+> **Agents 2.0 beta**: a private, invite-only beta on LiveKit Cloud. For the stable framework,
+> use [v1](https://github.com/livekit/agents/tree/main).
 
 <!--BEGIN_DESCRIPTION-->
 A framework for agents that talk with people by voice and by text, across days, and get real work
@@ -26,16 +26,16 @@ done behind it.
 
 ## Getting started
 
-You need a LiveKit **staging** project (its URL, API key and secret from the dashboard) and
-Python 3.11+.
+You need a LiveKit Cloud project admitted to the beta (its URL, API key and secret from the
+dashboard) and Python 3.11+.
 
 ```sh
 git clone -b v2.0 https://github.com/livekit/agents && cd agents   # the examples
 uv venv -p 3.12 && source .venv/bin/activate
-uv pip install "livekit-agents==2.0.0b2" livekit-plugins-openai uvicorn python-dotenv
+uv pip install "livekit-agents==2.0.0b3" livekit-plugins-openai uvicorn python-dotenv
 
 # or put these in a .env next to the example's main.py
-export LIVEKIT_URL=wss://<project>.staging.livekit.cloud
+export LIVEKIT_URL=wss://<project>.livekit.cloud
 export LIVEKIT_API_KEY=<key>
 export LIVEKIT_API_SECRET=<secret>
 export OPENAI_API_KEY=<key>                  # for calls
@@ -59,13 +59,15 @@ lk agent console
 - [`hotel-receptionist`](examples/hotel-receptionist/README.md): hotel bookings, lookups and cancellations
 - [`airline-support`](examples/airline-support/README.md): airline customer care as a graph
 
+More, and how to run them, in [`examples/`](examples/README.md).
+
 ## More
 
 - [Docs](docs/README.md), one feature per page
 - [Contributor docs](docs/internals/README.md): architecture, builds, and tests
 - From source: follow [local builds](docs/internals/development.md#local-builds)
   for installation, rebuilding, checks and test commands.
-- Issues with the `v2` label; licensed [Apache-2.0](LICENSE)
+- Issues: prefix the title with `[agents-2.0]`; licensed [Apache-2.0](LICENSE)
 
 <!--BEGIN_REPO_NAV-->
 <br/><table>

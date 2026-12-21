@@ -1039,7 +1039,7 @@ async fn closing_cancels_an_unfinished_dial() {
 }
 
 // Catches: a worker with endpoints retrying forever, silently, against a server that does not
-// accept WebTransport (LiveKit Cloud production), instead of failing startup with what to fix.
+// accept WebTransport, instead of failing startup with what to fix.
 #[tokio::test(start_paused = true)]
 async fn an_unanswered_webtransport_dial_fails_startup_with_the_reason() {
     let (mut runtime, _handle) = Worker::with_components(
