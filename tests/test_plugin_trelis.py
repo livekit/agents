@@ -1,15 +1,13 @@
-"""Offline unit tests for livekit-plugins-trelis (STT, TTS, LLM, and Realtime)."""
+"""Offline unit tests for livekit-plugins-trelis (STT, TTS, and Voice Agent (cascaded))."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import contextlib
-import importlib
 import json
 import time
 from collections.abc import AsyncIterator, Callable
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -34,11 +32,9 @@ from livekit.plugins.trelis import (
     STT,
     TTS,
     ChunkedStream,
-    ConversationalGemmaConfig,
     RecognizeStream,
     SpeechEventType,
     __version__,
-    create_llm,
     default_sample_rate_for_model,
     map_trelis_asr_event,
     realtime,
@@ -350,35 +346,6 @@ async def test_tts_chunked_stream() -> None:
     await http.aclose()
 
 
-def test_create_llm_config_and_openai_delegation(monkeypatch: pytest.MonkeyPatch) -> None:
-    def _raise_import_error(name: str) -> Any:
-        raise ImportError(name)
-
-    monkeypatch.setattr(importlib, "import_module", _raise_import_error)
-    cfg = create_llm(api_key="tk_live_test", temperature=0.5)
-    assert isinstance(cfg, ConversationalGemmaConfig)
-    assert cfg.model == "gemma-4-e4b-conversational"
-    assert cfg.base_url == "https://api.trelis.com/v1"
-    assert cfg.api_key == "tk_live_test"
-    assert cfg.temperature == 0.5
-
-    captured: dict[str, Any] = {}
-
-    class _FakeLLM:
-        def __init__(self, **kwargs: Any) -> None:
-            captured.update(kwargs)
-
-    monkeypatch.setattr(importlib, "import_module", lambda _name: SimpleNamespace(LLM=_FakeLLM))
-    instance = create_llm(api_key="tk_live_test", temperature=0.4)
-    assert isinstance(instance, _FakeLLM)
-    assert captured == {
-        "model": "gemma-4-e4b-conversational",
-        "base_url": "https://api.trelis.com/v1",
-        "api_key": "tk_live_test",
-        "temperature": 0.4,
-    }
-
-
 async def test_tts_http_error_raises_api_status_error() -> None:
     def handler(_req: httpx.Request) -> httpx.Response:
         return httpx.Response(401, text="Invalid API key.")
@@ -395,7 +362,7 @@ async def test_tts_http_error_raises_api_status_error() -> None:
     await http.aclose()
 
 
-# --- Realtime Voice Agent offline tests ---
+# --- Voice Agent (cascaded) offline tests ---
 
 
 async def _until(condition: Callable[[], Any], timeout: float = 5) -> None:

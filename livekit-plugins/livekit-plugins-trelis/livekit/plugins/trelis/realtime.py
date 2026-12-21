@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Trelis voice agent for LiveKit Agents: speech in, speech out, over one WebSocket.
+"""Trelis Voice Agent (cascaded) for LiveKit Agents: speech in, speech out, over one WebSocket.
 
 The server transcribes, decides when the caller has finished or interrupted, replies and speaks. The
 ``AgentSession`` therefore needs no STT, TTS, VAD or turn detection of its own.
@@ -69,7 +69,7 @@ def build_prompt(instructions: str, history: list[str]) -> str:
 
 
 class RealtimeModel(llm.RealtimeModel):
-    """The Trelis voice agent as one speech-to-speech model.
+    """Trelis Voice Agent (cascaded) as one speech-to-speech realtime model (English-only preview).
 
     Instructions, tools and any earlier conversation are read when the session starts and cannot change
     during the call. An agent handoff starts a new call that carries the conversation over.
@@ -88,7 +88,7 @@ class RealtimeModel(llm.RealtimeModel):
         """Create the model.
 
         Args:
-            model: Voice agent model.
+            model: Cascaded voice agent model (defaults to ``"cascade"``).
             language: Language the caller and the agent speak.
             voice: Voice preset. Defaults to the language's own voice.
             greeting: Words the agent speaks as soon as a new conversation starts.

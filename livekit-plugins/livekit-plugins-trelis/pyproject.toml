@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "livekit-plugins-trelis"
 dynamic = ["version"]
-description = "LiveKit Agents plugin for Trelis Speech API (Streaming STT, Streaming TTS, Conversational LLM, and Realtime Voice Agent)."
+description = "LiveKit Agents plugin for Trelis Speech API: Streaming STT, Streaming TTS, and Voice Agent (cascaded)."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10.0"
