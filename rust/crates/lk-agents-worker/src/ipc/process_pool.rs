@@ -8,7 +8,7 @@ use lk_agents_abi::worker::ipc::{JobRunnerOptions, JobStatus};
 use lk_agents_abi::worker::ipc_host::{
     JobLaunchers, JobSupervisor as _, SupervisedJob, WorkerError,
 };
-use lk_agents_abi::worker::job::RunningJobInfo;
+use lk_agents_abi::worker::job::{ResolvedThread, RunningJobInfo};
 
 use super::owner::JobSupervisor;
 use super::pool::{Executors, LaunchError, PoolOptions, ProcPool, ProcessEvent};
@@ -40,8 +40,17 @@ fn host_error(error: WorkerError) -> HostError {
     }
 }
 
-/// Told each job's status as its process takes it and ends.
-pub type JobObserver = Box<dyn Fn(&RunningJobInfo, JobStatus) + Send + Sync>;
+/// What a job's process reports of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobReport {
+    /// The job's status, as its process takes it and ends.
+    Status(JobStatus),
+    /// The thread the job resolved, each time it resolves a different one.
+    Thread(ResolvedThread),
+}
+
+/// Told each job's reports.
+pub type JobObserver = Arc<dyn Fn(&RunningJobInfo, JobReport) + Send + Sync>;
 
 /// Token mode: asks the server for a token for a job of this worker. Called with the job id and
 /// the claims (JSON, the payload of an access token).
@@ -67,7 +76,8 @@ impl Executors for HostExecutors {
         let process =
             JobSupervisor::new(&self.env, launcher, self.options.clone(), self.context.clone())
                 .map_err(host_error)?
-                .with_job_tokens(self.job_tokens.clone());
+                .with_job_tokens(self.job_tokens.clone())
+                .with_observer(self.observer.clone());
         Ok(Executor(Arc::new(process)))
     }
 
@@ -115,7 +125,7 @@ impl Executors for HostExecutors {
         if matches!(event, ProcessEvent::Started | ProcessEvent::Closed | ProcessEvent::JobLaunched)
             && let (Some(job), Some(status)) = (proc.0.running_job(), proc.0.status())
         {
-            observer(&job, status);
+            observer(&job, JobReport::Status(status));
         }
     }
 }
@@ -126,7 +136,7 @@ pub struct ProcessPool {
 }
 
 impl ProcessPool {
-    /// A pool reporting its jobs' status to `observer`. In token mode, the jobs' token requests
+    /// A pool reporting its jobs' status and thread to `observer`. In token mode, the jobs' token requests
     /// go to `job_tokens`.
     pub fn observed(
         env: &ProcessEnv,

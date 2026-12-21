@@ -146,6 +146,15 @@ pub fn job_channel(job: &Job) -> String {
         .unwrap_or_else(|| crate::telemetry::spans::common::VOICE_CHANNEL.to_owned())
 }
 
+/// The thread a job resolved and the channel its conversation runs on, as its telemetry names
+/// them. The dispatch may name another thread, or none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ResolvedThread {
+    pub thread_id: String,
+    pub channel: Option<String>,
+}
+
 /// The job as its protobuf bytes on the job process channel.
 #[cfg(feature = "serde")]
 mod proto_bytes {
