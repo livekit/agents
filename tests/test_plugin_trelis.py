@@ -357,13 +357,18 @@ async def test_stt_transcripts_keep_connection_alive_without_pongs(
 
 
 @pytest.mark.parametrize(
-    ("bypass", "explicit", "expected"),
-    [(False, False, "http://proxy.test:8080"), (True, False, None), (False, True, None)],
+    ("proxy", "bypass", "explicit", "expected"),
+    [
+        ("http://proxy.test:8080", False, False, "http://proxy.test:8080"),
+        ("http://proxy.test:8080", True, False, None),
+        ("http://proxy.test:8080", False, True, None),
+        ("socks5://proxy.test:1080", False, False, None),
+    ],
 )
 async def test_stt_websocket_proxy(
-    monkeypatch: pytest.MonkeyPatch, bypass: bool, explicit: bool, expected: str | None
+    monkeypatch: pytest.MonkeyPatch, proxy: str, bypass: bool, explicit: bool, expected: str | None
 ) -> None:
-    monkeypatch.setenv("wss_proxy", "http://proxy.test:8080")
+    monkeypatch.setenv("wss_proxy", proxy)
     monkeypatch.setenv("no_proxy", "api.trelis.com" if bypass else "")
     if explicit:
         proc = SimpleNamespace(http_proxy="http://worker.test:8080", http_proxy_from_env=False)

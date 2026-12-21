@@ -69,7 +69,11 @@ def _websocket_proxy(url: str) -> str | None:
     target = urlsplit(url)
     proxies = getproxies_environment()
     proxy = proxies.get(target.scheme)
-    if not proxy or proxy_bypass_environment(target.netloc, proxies):
+    # aiohttp's shared connector supports HTTP tunnels only. Leave its routing
+    # intact for other schemes instead of sending HTTP CONNECT to a SOCKS server.
+    if not proxy or urlsplit(proxy).scheme not in {"http", "https"}:
+        return None
+    if proxy_bypass_environment(target.netloc, proxies):
         return None
     return proxy
 
