@@ -1,7 +1,10 @@
 //! A task's durable stream on agentstore: the A2A events a task published, in order, each at an
 //! offset a reader resumes after. The stream's id is the task's (`AST_...`).
 
+use std::sync::Arc;
 use std::time::Duration;
+
+use lk_agents_abi::Clock;
 
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use serde_json::Value;
@@ -28,6 +31,8 @@ pub struct TaskStreams {
     base: String,
     minter: TokenMinter,
     http: Client,
+    /// Bounds each request's wait.
+    clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for TaskStreams {
@@ -38,8 +43,38 @@ impl std::fmt::Debug for TaskStreams {
 
 impl TaskStreams {
     /// `base` is the streams collection, such as `https://host/v0/agentstore/streams`.
-    pub fn new(base: impl Into<String>, minter: TokenMinter, http: Client) -> Self {
-        Self { base: base.into().trim_end_matches('/').to_owned(), minter, http }
+    pub fn new(
+        base: impl Into<String>,
+        minter: TokenMinter,
+        http: Client,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self { base: base.into().trim_end_matches('/').to_owned(), minter, http, clock }
+    }
+
+    /// `request`'s answer, its head and body, unless `limit` passes first on the clock.
+    async fn exchange(
+        &self,
+        request: RequestBuilder,
+        limit: Duration,
+        task_id: &str,
+    ) -> Result<Answer, StorageError> {
+        let exchange = async {
+            let response = send(request).await?;
+            let status = response.status();
+            let next = header(&response, NEXT_OFFSET);
+            let closed = header(&response, CLOSED).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            let body = if status == StatusCode::NO_CONTENT {
+                Vec::new()
+            } else {
+                answered(response, task_id).await?
+            };
+            Ok(Answer { status, next, closed, body })
+        };
+        lk_agents_abi::timeout(&*self.clock, limit, exchange).await.unwrap_or_else(|_| {
+            let why = format!("stream {task_id}: no answer within {limit:?}");
+            Err(StorageError::Unavailable(Unapplied::local(why)))
+        })
     }
 
     /// One publisher's writer of `task_id`'s stream, which belongs to `thread_id`.
@@ -67,16 +102,13 @@ impl TaskStreams {
         if live {
             query.push(("live", "long-poll"));
         }
-        let request =
-            self.request(Method::GET, task_id, &token).query(&query).timeout(READ_TIMEOUT);
-        let response = send(request).await?;
-        let status = response.status();
-        let next = header(&response, NEXT_OFFSET).unwrap_or_else(|| offset.to_owned());
-        let closed = header(&response, CLOSED).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let request = self.request(Method::GET, task_id, &token).query(&query);
+        let Answer { status, next, closed, body } =
+            self.exchange(request, READ_TIMEOUT, task_id).await?;
+        let next = next.unwrap_or_else(|| offset.to_owned());
         if status == StatusCode::NO_CONTENT {
             return Ok(StreamBatch { records: Vec::new(), next, closed });
         }
-        let body = answered(response, task_id).await?;
         let values: Vec<Value> = serde_json::from_slice(&body).map_err(|e| {
             StorageError::Unavailable(Unapplied::local(format!("stream {task_id} read: {e}")))
         })?;
@@ -153,14 +185,11 @@ impl StreamWriter {
             .header(PRODUCER_ID, &self.producer)
             .header(PRODUCER_EPOCH, "0")
             .header(PRODUCER_SEQ, self.seq.to_string())
-            .timeout(WRITE_TIMEOUT)
             .body(body);
         if close {
             request = request.header(CLOSED, "true");
         }
-        let response = send(request).await?;
-        let next = header(&response, NEXT_OFFSET);
-        answered(response, &self.task_id).await?;
+        let next = self.streams.exchange(request, WRITE_TIMEOUT, &self.task_id).await?.next;
         self.seq += 1;
         let next = next.unwrap_or_default();
         cursors(&next, records.len()).ok_or_else(|| {
@@ -177,10 +206,8 @@ impl StreamWriter {
             .streams
             .request(Method::PUT, &self.task_id, token)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(THREAD, &self.thread_id)
-            .timeout(WRITE_TIMEOUT);
-        let response = send(request).await?;
-        answered(response, &self.task_id).await?;
+            .header(THREAD, &self.thread_id);
+        self.streams.exchange(request, WRITE_TIMEOUT, &self.task_id).await?;
         self.created = true;
         Ok(())
     }
@@ -196,6 +223,14 @@ fn cursors(next: &str, count: usize) -> Option<Vec<String>> {
     let end: u64 = next.parse().ok()?;
     let start = end.checked_sub(count as u64)?;
     Some((1..=count as u64).map(|i| format!("{:0width$}", start + i)).collect())
+}
+
+/// An answer's status, stream headers and body.
+struct Answer {
+    status: StatusCode,
+    next: Option<String>,
+    closed: bool,
+    body: Vec<u8>,
 }
 
 async fn send(request: RequestBuilder) -> Result<Response, StorageError> {

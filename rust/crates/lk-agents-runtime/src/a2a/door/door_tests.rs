@@ -788,6 +788,32 @@ async fn a_reader_stops_at_a_gap_and_gets_the_stored_status() {
     store.close().await;
 }
 
+/// A burst of events is kept in batches, in order: every frame has the next cursor, and a replay
+/// from the start reads exactly what the observer got.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burst_is_kept_in_order_with_contiguous_cursors() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(BurstHost));
+    let sent = frames(
+        &door,
+        "SendStreamingMessage",
+        json!({"message": {"messageId": "go", "role": "ROLE_USER", "parts": [{"text": "go"}]}}),
+    )
+    .await;
+    assert!(sent.len() > 100);
+    for (i, (cursor, _)) in sent.iter().enumerate() {
+        assert_eq!(cursor.as_deref(), Some(format!("{:016}", i + 1).as_str()));
+    }
+    assert_eq!(state(&sent.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
+    let task = &sent[0].1["task"];
+    let replay =
+        frames(&door, "SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]}))
+            .await;
+    assert_eq!(replay, sent);
+    door.aclose().await;
+    store.close().await;
+}
+
 lk_agents_storage::contract!(
     create_requires_write_before_allocating_a_thread,
     live_streams_have_no_replay_cursor_and_subscriptions_are_unsupported,

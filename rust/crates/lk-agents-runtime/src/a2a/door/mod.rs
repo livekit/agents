@@ -529,12 +529,20 @@ impl Inner {
                 return Err(error.into());
             }
         };
+        // Without the runtime to write its stream on, the task keeps none.
+        let spawner = streams.as_ref().and_then(|_| {
+            (self.spawner)()
+                .inspect_err(|error| log::warn!(target: lk_agents_abi::LOG_TARGET, error:% = error; "A2A task streams need the runtime"))
+                .ok()
+        });
         let publisher = Arc::new(stream::Publisher::new(
             id.clone(),
             context.clone(),
             continuing,
             streaming.then_some(sender.clone()),
-            streams,
+            streams
+                .zip(spawner.as_deref())
+                .map(|(streams, spawner)| (streams, spawner, &self.owner)),
         ));
         let turn = Turn {
             server: self.server.clone(),

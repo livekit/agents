@@ -1,34 +1,56 @@
 use a2a::{JsonRpcId, StreamResponse};
+use lk_agents_abi::Spawner;
 use lk_agents_abi::a2a::door::{DoorError, DoorFrame};
 use lk_agents_abi::a2a::turn::TurnEvent;
+use lk_agents_abi::errors::HostError;
 use lk_agents_core::a2a::TurnResult;
 use lk_agents_core::a2a::wire::{self, Delivery, Publication};
+use lk_agents_net::clock::unix_now_ms;
+use lk_agents_net::task::TaskSet;
+use lk_agents_storage::shortuuid;
 use lk_agents_storage::streams::{StreamWriter, TaskStreams};
 use lk_agents_storage::thread::schema::TaskRow;
-use tokio::sync::Mutex;
-
-use lk_agents_net::clock::unix_now_ms;
-use lk_agents_storage::shortuuid;
+use parking_lot::Mutex;
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot};
 
 /// A response's frames; a client that stopped reading needs none of them.
 pub type Sender = lk_agents_net::outbox::Outbox<Result<DoorFrame, DoorError>>;
+
+/// The most events one append carries.
+const BATCH: usize = 256;
 
 pub struct Publisher {
     request_id: JsonRpcId,
     context: String,
     /// The task a continuation names, announced in place of its receipt.
     continuing: Option<String>,
-    /// Lock order: `stream`, then `state`.
-    state: Mutex<(Publication, Option<Sender>)>,
-    /// The task's durable stream. Held across an append, it also keeps every event in the order
-    /// it is published: an event is in the stream before its observer sees it.
-    stream: Mutex<TaskStream>,
+    /// Held only between awaits: events are published and queued under it, in order.
+    shared: Arc<Mutex<Shared>>,
+    /// The writer of the task's durable stream; `None` when tasks keep none, and events go
+    /// straight to their observer.
+    writer: Option<mpsc::UnboundedSender<Queued>>,
+}
+
+struct Shared {
+    publication: Publication,
+    observer: Option<Sender>,
+}
+
+/// An event waiting for its stream: its observer gets it once it is kept.
+struct Queued {
+    event: StreamResponse,
+    task_id: String,
+    /// The task's terminal status: the stream closes after it.
+    close: bool,
+    /// A source-owned exact output: refused, not kept, once its observer left.
+    exact: bool,
+    /// Told once the event was sent: whether its observer took it.
+    sent: Option<oneshot::Sender<bool>>,
 }
 
 /// Where a publisher's events are kept for a resubscribing reader.
 enum TaskStream {
-    /// Tasks publish no durable streams.
-    Off,
     /// Opened by the first event, for its task.
     Ready(TaskStreams),
     Open(TaskStreams, StreamWriter),
@@ -41,176 +63,274 @@ enum TaskStream {
 }
 
 impl Publisher {
+    /// With `streams`, a writer of the owner's set keeps each event in the task's stream before
+    /// its observer gets it, batching what is published while an append is in flight; the turn
+    /// never waits for an append.
     pub fn new(
         request_id: JsonRpcId,
         context: String,
         continuing: Option<String>,
         sender: Option<Sender>,
-        streams: Option<TaskStreams>,
+        streams: Option<(TaskStreams, &dyn Spawner, &Arc<TaskSet>)>,
     ) -> Self {
-        let publication = Publication::new(shortuuid("art_"));
-        let stream = match streams {
-            Some(streams) => TaskStream::Ready(streams),
-            None => TaskStream::Off,
-        };
-        Self {
-            request_id,
-            context,
-            continuing,
-            state: Mutex::new((publication, sender)),
-            stream: Mutex::new(stream),
-        }
+        let shared = Arc::new(Mutex::new(Shared {
+            publication: Publication::new(shortuuid("art_")),
+            observer: sender,
+        }));
+        let writer = streams.and_then(|(streams, spawner, owner)| {
+            let (writer, queue) = mpsc::unbounded_channel();
+            let work = write(
+                TaskStream::Ready(streams),
+                context.clone(),
+                request_id.clone(),
+                shared.clone(),
+                queue,
+            );
+            owner.try_spawn(spawner, "a2a task stream", work).then_some(writer)
+        });
+        Self { request_id, context, continuing, shared, writer }
     }
 
-    /// Appends `events` of `task_id` to its stream, closing it after them with `close`: the
-    /// cursor of each, `None` for an event not kept.
-    async fn persist(
+    /// Publishes the events `publish` makes, in order, for `task_id`, closing its stream after
+    /// them with `close`; returns once its observer had them when `wait`.
+    async fn publish(
         &self,
-        stream: &mut TaskStream,
-        events: &[StreamResponse],
         task_id: &str,
         close: bool,
-    ) -> Vec<Option<String>> {
-        let kept_none = vec![None; events.len()];
-        if let TaskStream::Ready(streams) = stream {
-            let writer = streams.writer(task_id, &self.context, shortuuid("prd_"));
-            *stream = TaskStream::Open(streams.clone(), writer);
-        }
-        let TaskStream::Open(streams, writer) = stream else { return kept_none };
-        if writer.task_id() != task_id {
-            return kept_none;
-        }
-        let records: Result<Vec<_>, _> = events.iter().map(serde_json::to_value).collect();
-        let appended = match records {
-            Ok(records) => writer.append(&records, close).await,
-            Err(error) => Err(lk_agents_storage::StorageError::NotSerializable(
-                "A2A event".into(),
-                error.to_string(),
-            )),
-        };
-        match appended {
-            Ok(cursors) => {
-                if close {
-                    *stream = TaskStream::Closed;
-                }
-                cursors.into_iter().map(Some).collect()
-            }
-            Err(error) => {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream write failed; its later events are not kept");
-                // A new producer: the failed one's sequence may or may not have advanced.
-                let mut closer = streams.writer(task_id, &self.context, shortuuid("prd_"));
-                if let Err(error) = closer.append(&[], true).await {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream not closed after a failed write");
-                }
-                *stream = TaskStream::Failed;
-                kept_none
-            }
-        }
-    }
-
-    async fn emit(
-        &self,
-        stream: &mut TaskStream,
-        events: Vec<StreamResponse>,
-        task_id: &str,
-        close: bool,
+        wait: bool,
+        publish: impl FnOnce(&mut Publication) -> Vec<StreamResponse>,
     ) {
-        let cursors = self.persist(stream, &events, task_id, close).await;
-        let mut state = self.state.lock().await;
-        for (event, cursor) in events.into_iter().zip(cursors) {
-            let frame = wire::success(self.request_id.clone(), event, cursor.as_deref());
-            let Some(sender) = state.1.as_ref() else { continue };
-            let attached = match wire::deliver(self.request_id.clone(), frame, sender.capacity()) {
-                Delivery::Send(frame) => sender.try_send(Ok(frame)),
-                Delivery::Detach(failure) => {
-                    let sent = sender.try_send(Ok(failure));
-                    debug_assert!(sent, "the last slot is kept for the detaching error");
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "detached a slow A2A observer");
-                    false
-                }
-            };
-            if !attached {
-                state.1 = None;
+        let sent = {
+            let mut shared = self.shared.lock();
+            let events = publish(&mut shared.publication);
+            let (tell, sent) = oneshot::channel();
+            let mut tell = wait.then_some(tell);
+            let last = events.len().saturating_sub(1);
+            for (i, event) in events.into_iter().enumerate() {
+                let queued = Queued {
+                    event,
+                    task_id: task_id.to_owned(),
+                    close: close && i == last,
+                    exact: false,
+                    sent: if i == last { tell.take() } else { None },
+                };
+                self.queue(&mut shared, queued);
             }
+            sent
+        };
+        // A sender dropped unread: the writer's set was cancelled with the events still queued.
+        if wait && sent.await.is_err() {
+            log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "A2A task stream writer stopped before sending its events");
+        }
+    }
+
+    /// Hands `queued` to the stream's writer, or straight to the observer without one.
+    fn queue(&self, shared: &mut Shared, queued: Queued) {
+        let queued = match &self.writer {
+            Some(writer) => match writer.send(queued) {
+                Ok(()) => return,
+                // The writer's set was cancelled: the event is sent without a cursor.
+                Err(mpsc::error::SendError(queued)) => queued,
+            },
+            None => queued,
+        };
+        let taken = deliver(shared, &self.request_id, queued.event, None, queued.exact);
+        if let Some(sent) = queued.sent {
+            let _ = sent.send(taken);
         }
     }
 
     /// The turn's answer and final status; a terminal one closes the task's stream.
     pub async fn finish(&self, result: &TurnResult) {
-        let mut stream = self.stream.lock().await;
-        let events = self.state.lock().await.0.finish(result, &self.context, unix_now_ms());
         let close = result.task.status.is_terminal();
-        self.emit(&mut stream, events, &result.task.task_id, close).await;
+        self.publish(&result.task.task_id, close, true, |publication| {
+            publication.finish(result, &self.context, unix_now_ms())
+        })
+        .await;
     }
 
     /// The message's task is durable, before admission waits or application work.
     pub async fn accepted(&self, task: &TaskRow) {
         let task_id = self.continuing.as_deref().unwrap_or(&task.task_id);
-        let mut stream = self.stream.lock().await;
-        let announced = self.state.lock().await.0.announce(task_id, &self.context, unix_now_ms());
-        self.emit(&mut stream, announced.into_iter().collect(), task_id, false).await;
+        self.publish(task_id, false, false, |publication| {
+            publication.announce(task_id, &self.context, unix_now_ms()).into_iter().collect()
+        })
+        .await;
     }
 
     /// A source-owned exact output. Success means this local A2A observer boundary accepted
-    /// the frame, not that a frontend spoke it. Missing or detached observers are failures.
+    /// the frame, not that a frontend spoke it. Missing or detached observers are failures, and
+    /// an output refused before it is kept is not in the task's stream.
     pub async fn exact(
         &self,
         task_id: &str,
         message: &lk_agents_abi::ChatMessage,
-    ) -> Result<(), lk_agents_abi::errors::HostError> {
+    ) -> Result<(), HostError> {
         let event =
             TurnEvent::Exact { task_id: task_id.into(), message: Box::new(message.clone()) };
-        let mut stream = self.stream.lock().await;
-        let published = self
-            .state
-            .lock()
-            .await
-            .0
-            .event(&event, &self.context, shortuuid("msg_"), unix_now_ms())
-            .ok_or_else(|| {
-                lk_agents_abi::errors::HostError::new(
-                    "the exact A2A output is not admitted for this task",
-                )
-            })?;
-        let cursor = self
-            .persist(&mut stream, std::slice::from_ref(&published), task_id, false)
-            .await
-            .pop()
-            .flatten();
-        let mut state = self.state.lock().await;
-        let frame = wire::success(self.request_id.clone(), published, cursor.as_deref());
-        let Some(sender) = state.1.as_ref() else {
-            return Err(lk_agents_abi::errors::HostError::new(
-                "the exact A2A output has no live observer",
-            ));
-        };
-        let delivered = match wire::deliver(self.request_id.clone(), frame, sender.capacity()) {
-            Delivery::Send(frame) => sender.try_handoff(Ok(frame)),
-            Delivery::Detach(failure) => {
-                let sent = sender.try_send(Ok(failure));
-                debug_assert!(sent, "the last slot is kept for the detaching error");
-                false
+        let sent = {
+            let mut shared = self.shared.lock();
+            if shared.observer.is_none() {
+                return Err(HostError::new("the exact A2A output has no live observer"));
             }
+            let published = shared
+                .publication
+                .event(&event, &self.context, shortuuid("msg_"), unix_now_ms())
+                .ok_or_else(|| {
+                    HostError::new("the exact A2A output is not admitted for this task")
+                })?;
+            let (tell, sent) = oneshot::channel();
+            let queued = Queued {
+                event: published,
+                task_id: task_id.to_owned(),
+                close: false,
+                exact: true,
+                sent: Some(tell),
+            };
+            self.queue(&mut shared, queued);
+            sent
         };
-        if delivered {
+        if sent.await.unwrap_or(false) {
             Ok(())
         } else {
-            state.1 = None;
-            Err(lk_agents_abi::errors::HostError::new(
-                "the exact A2A output observer detached before handoff",
-            ))
+            Err(HostError::new("the exact A2A output observer detached before handoff"))
         }
     }
 
-    /// A handler's progress or answer token.
+    /// A handler's progress or answer token; it does not wait for the task's stream.
     pub async fn event(&self, event: &TurnEvent) {
         let (TurnEvent::Progress { task_id, .. }
         | TurnEvent::Exact { task_id, .. }
         | TurnEvent::Token { task_id, .. }) = event;
-        let mut stream = self.stream.lock().await;
-        let published =
-            self.state.lock().await.0.event(event, &self.context, shortuuid("msg_"), unix_now_ms());
-        self.emit(&mut stream, published.into_iter().collect(), task_id, false).await;
+        self.publish(task_id, false, false, |publication| {
+            publication
+                .event(event, &self.context, shortuuid("msg_"), unix_now_ms())
+                .into_iter()
+                .collect()
+        })
+        .await;
+    }
+}
+
+/// Hands `event` to the observer, detaching one that cannot keep up: whether it took it. An
+/// exact output is handed off, never left waiting behind a full outbox.
+fn deliver(
+    shared: &mut Shared,
+    request_id: &JsonRpcId,
+    event: StreamResponse,
+    cursor: Option<&str>,
+    exact: bool,
+) -> bool {
+    let Some(sender) = shared.observer.as_ref() else { return false };
+    let frame = wire::success(request_id.clone(), event, cursor);
+    let taken = match wire::deliver(request_id.clone(), frame, sender.capacity()) {
+        Delivery::Send(frame) if exact => sender.try_handoff(Ok(frame)),
+        Delivery::Send(frame) => sender.try_send(Ok(frame)),
+        Delivery::Detach(failure) => {
+            let sent = sender.try_send(Ok(failure));
+            debug_assert!(sent, "the last slot is kept for the detaching error");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, "detached a slow A2A observer");
+            false
+        }
+    };
+    if !taken {
+        shared.observer = None;
+    }
+    taken
+}
+
+/// The stream's writer: each batch of what was queued while the last append was in flight is
+/// kept in one append, then sent with its cursors. It ends once its publisher is gone and
+/// everything queued is written.
+async fn write(
+    mut stream: TaskStream,
+    context: String,
+    request_id: JsonRpcId,
+    shared: Arc<Mutex<Shared>>,
+    mut queue: mpsc::UnboundedReceiver<Queued>,
+) {
+    let mut batch = Vec::with_capacity(BATCH);
+    while queue.recv_many(&mut batch, BATCH).await > 0 {
+        let gone = shared.lock().observer.is_none();
+        batch.retain_mut(|queued| {
+            let refused = queued.exact && gone;
+            if refused && let Some(sent) = queued.sent.take() {
+                let _ = sent.send(false);
+            }
+            !refused
+        });
+        let mut cursors = Vec::with_capacity(batch.len());
+        let mut start = 0;
+        while start < batch.len() {
+            let mut end = start + 1;
+            while end < batch.len()
+                && batch[end].task_id == batch[start].task_id
+                && !batch[end - 1].close
+            {
+                end += 1;
+            }
+            let run = &batch[start..end];
+            let close = run.last().is_some_and(|queued| queued.close);
+            cursors.extend(persist(&mut stream, &context, run, close).await);
+            start = end;
+        }
+        let mut shared = shared.lock();
+        for (queued, cursor) in batch.drain(..).zip(cursors) {
+            let taken =
+                deliver(&mut shared, &request_id, queued.event, cursor.as_deref(), queued.exact);
+            if let Some(sent) = queued.sent {
+                let _ = sent.send(taken);
+            }
+        }
+    }
+}
+
+/// Appends `run`, events of one task, to its stream, closing it after them with `close`: the
+/// cursor of each, `None` for an event not kept.
+async fn persist(
+    stream: &mut TaskStream,
+    context: &str,
+    run: &[Queued],
+    close: bool,
+) -> Vec<Option<String>> {
+    let kept_none = vec![None; run.len()];
+    let Some(task_id) = run.first().map(|queued| queued.task_id.as_str()) else {
+        return kept_none;
+    };
+    if let TaskStream::Ready(streams) = stream {
+        let writer = streams.writer(task_id, context, shortuuid("prd_"));
+        *stream = TaskStream::Open(streams.clone(), writer);
+    }
+    let TaskStream::Open(streams, writer) = stream else { return kept_none };
+    if writer.task_id() != task_id {
+        return kept_none;
+    }
+    let records: Result<Vec<_>, _> =
+        run.iter().map(|queued| serde_json::to_value(&queued.event)).collect();
+    let appended = match records {
+        Ok(records) => writer.append(&records, close).await,
+        Err(error) => Err(lk_agents_storage::StorageError::NotSerializable(
+            "A2A event".into(),
+            error.to_string(),
+        )),
+    };
+    match appended {
+        Ok(cursors) => {
+            if close {
+                *stream = TaskStream::Closed;
+            }
+            cursors.into_iter().map(Some).collect()
+        }
+        Err(error) => {
+            log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream write failed; its later events are not kept");
+            // A new producer: the failed one's sequence may or may not have advanced.
+            let mut closer = streams.writer(task_id, context, shortuuid("prd_"));
+            if let Err(error) = closer.append(&[], true).await {
+                log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream not closed after a failed write");
+            }
+            *stream = TaskStream::Failed;
+            kept_none
+        }
     }
 }
 

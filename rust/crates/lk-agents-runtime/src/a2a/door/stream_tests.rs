@@ -62,7 +62,10 @@ async fn a_closed_or_slow_observer_cannot_produce_a_successful_exact_handoff() {
         }
         let error = publisher.exact("task", &exact()).await.unwrap_err();
         assert_ne!(error.kind, lk_agents_abi::errors::HostErrorKind::Cancelled);
-        assert!(publisher.state.lock().await.1.is_none(), "the failed observer remained attached");
+        assert!(
+            publisher.shared.lock().observer.is_none(),
+            "the failed observer remained attached"
+        );
         drop(publisher);
         receiver.recv().await.unwrap().unwrap();
         if slow {
