@@ -16,6 +16,7 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from livekit import rtc
 from livekit.agents import (
     Agent,
+    AgentSession,
     APIError,
     APIStatusError,
     APITimeoutError,
@@ -301,6 +302,15 @@ def _frame() -> rtc.VideoFrame:
     return rtc.VideoFrame(4, 4, rtc.VideoBufferType.RGBA, b"\x80" * 64)
 
 
+def _jpeg(size: int = 1) -> bytes:
+    frame = rtc.VideoFrame(size, size, rtc.VideoBufferType.RGBA, bytes(4 * size * size))
+    return utils.images.encode(frame, utils.images.EncodeOptions(format="JPEG"))
+
+
+def _jpeg_url(data: bytes) -> str:
+    return f"data:image/jpeg;base64,{base64.b64encode(data).decode()}"
+
+
 def _reply_delta(frame_id: int, text: str) -> dict[str, Any]:
     return {
         "type": "realtime.delta.v1alpha",
@@ -521,20 +531,18 @@ async def test_llm_without_any_image_ends_the_turn_with_no_reply_and_one_warning
 
 @pytest.mark.parametrize("answered", [True, False])
 async def test_llm_turn_without_an_image_reads_the_conversation_s_latest(answered: bool) -> None:
-    def jpeg(data: bytes) -> str:
-        return f"data:image/jpeg;base64,{base64.b64encode(data).decode()}"
-
+    older, latest = _jpeg(1), _jpeg(2)
     ws = _AnsweringWS(_CREATED)
     model, _ = _vision_llm(ws)
-    ctx = _vision_ctx("what is this?", image=jpeg(b"older"))
+    ctx = _vision_ctx("what is this?", image=_jpeg_url(older))
     ctx.add_message(role="assistant", content="a cup")
-    ctx.add_message(role="user", content=["and this?", llm.ImageContent(image=jpeg(b"latest"))])
+    ctx.add_message(role="user", content=["and this?", llm.ImageContent(image=_jpeg_url(latest))])
     if answered:
         ctx.add_message(role="assistant", content="a mug")
     ctx.add_message(role="user", content="what color?")
     try:
         assert await _ask(model, ctx) == ["a cup"]
-        assert _frames(ws) == [b"latest"]
+        assert _frames(ws) == [latest]
         assert _creates(ws)[0]["prompt"] == "Describe the camera.\nUser: what color?"
     finally:
         await model.aclose()
@@ -607,13 +615,12 @@ async def test_llm_refuses_an_image_url_it_would_have_to_fetch() -> None:
 
 
 async def test_llm_sends_a_data_url_image_as_jpeg() -> None:
-    jpeg = utils.images.encode(_frame(), utils.images.EncodeOptions(format="JPEG"))
-    jpeg_url = f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode()}"
+    jpeg = _jpeg()
     ws = _AnsweringWS(_CREATED, answers=("a pixel", "a frame"))
     model, _ = _vision_llm(ws)
     try:
         await _ask(model, _vision_ctx("what is this?", image=_PIXEL))
-        await _ask(model, _vision_ctx("and this?", image=jpeg_url))
+        await _ask(model, _vision_ctx("and this?", image=_jpeg_url(jpeg)))
         png_frame, jpeg_frame = _frames(ws)
         assert png_frame[:2] == b"\xff\xd8", "a PNG is re-encoded as JPEG"
         assert jpeg_frame == jpeg, "a JPEG is sent as it is"
@@ -1213,7 +1220,11 @@ async def test_llm_session_that_ends_while_a_turn_keeps_to_max_fps_is_reopened()
     [
         ("data:image/png;base64,not-base64!", "could not read the image"),
         (f"data:image/png;base64,{base64.b64encode(b'not an image').decode()}", "could not"),
+        (_jpeg_url(b""), "could not read the image"),
+        (_jpeg_url(b"not an image"), "could not read the image"),
+        (_jpeg_url(_jpeg(64)[:-20]), "could not read the image"),
     ],
+    ids=["not-base64", "not-an-image", "empty-jpeg", "corrupt-jpeg", "truncated-jpeg"],
 )
 async def test_llm_unreadable_image_fails_without_a_retry(image: str, match: str) -> None:
     model, http = _vision_llm()
@@ -1358,9 +1369,10 @@ async def test_llm_agent_session_outlives_turns_without_an_image(
     [
         ("https://example.com/a.jpg", "cannot fetch a URL"),
         ("data:image/png;base64,not-base64!", "could not read the image"),
+        (_jpeg_url(b"not an image"), "could not read the image"),
         (None, "larger than VLM Run accepts"),
     ],
-    ids=["url", "undecodable", "too-large"],
+    ids=["url", "undecodable", "corrupt-jpeg", "too-large"],
 )
 async def test_llm_agent_session_outlives_an_unusable_image(
     image: str | None, error: str, caplog: pytest.LogCaptureFixture
@@ -1392,6 +1404,33 @@ async def test_llm_agent_session_outlives_an_unusable_image(
     assert asked == [f"question {i}" for i in range(turns)]
     assert len(errors) == 1 and error in errors[0], "only the image's own turn fails"
     assert len(_unusable_image_warnings(caplog)) == 1
+
+
+@pytest.mark.virtual_time
+@pytest.mark.no_concurrent
+async def test_llm_agent_session_outlives_reprompts_about_an_unusable_image(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    model, http = _vision_llm()
+    errors: list[str] = []
+    model.on("error", lambda ev: errors.append(str(ev.error)))
+    session = AgentSession(llm=model)
+    closed: list[CloseReason] = []
+    session.on("close", lambda ev: closed.append(ev.reason))
+    await session.start(Agent(instructions="Answer about the camera."))
+    bad = llm.ImageContent(image="https://example.com/a.jpg")
+    await session.generate_reply(
+        user_input=llm.ChatMessage(role="user", content=["what is this?", bad])
+    )
+    for _ in range(5):  # AgentSession closes on the fourth final error in a row
+        await session.generate_reply(instructions="Ask if the user is still there.")
+    assert not closed
+    await session.aclose()
+    await model.aclose()
+    assert closed == [CloseReason.USER_INITIATED]
+    assert len(errors) == 1 and "cannot fetch a URL" in errors[0], "one image raises once"
+    assert len(_unusable_image_warnings(caplog)) == 1
+    http.ws_connect.assert_not_called()
 
 
 async def test_llm_unusable_earlier_image_hides_no_other_error_and_opens_no_more_sessions(

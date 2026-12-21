@@ -81,9 +81,10 @@ await session.start(agent=VisionAgent(), room=ctx.room)
   and the plugin logs one warning. A `FallbackAdapter` takes that as a finished reply and does
   not try the next LLM.
 - An image is a `VideoFrame` or a `data:` URL (one that is not JPEG is re-encoded as JPEG). An
-  `http(s)` URL, a `data:` URL that cannot be decoded, or a frame over the gateway's size limit
-  fails its own turn with a non-retryable `APIError`. Later turns without a new image end with no
-  reply, and the plugin logs one warning; it does not go back to an older image.
+  `http(s)` URL, a `data:` URL that cannot be decoded, or an image over the gateway's size limit
+  fails its own turn once, with a non-retryable `APIError` and one warning. Until there is a new
+  image, later replies end with no text; the plugin does not go back to an older image. A
+  `FallbackAdapter` tries the next LLM after the error, but takes the empty replies as finished.
 - The reply arrives whole, as one chunk: the model does not stream tokens.
 - The prompt is the agent's instructions and the user's latest message. The model does not
   take earlier turns or tools; tools are ignored with a warning.

@@ -180,7 +180,7 @@ class LLM(llm.LLM):
         self._prompt_warned = False
         self._tools_warned = False
         self._no_image_warned = False
-        # id of the unusable image last warned about: later turns end without trying it again
+        # id of the image last found unusable: later calls end without trying it again
         self._unusable_image: str | None = None
         self._closed = False
         # loop time before which no session is opened: the retry_after the gateway last gave
@@ -417,22 +417,22 @@ class LLMStream(llm.LLMStream):
                     extra={"hint": _CHAT_COMPLETIONS_HINT},
                 )
             return
-        turn = _user_turn(self._chat_ctx)
-        own = turn is not None and any(content is image for content in turn.content)
-        if not own and image.id == self._vlmrun._unusable_image:
+        if image.id == self._vlmrun._unusable_image:
             return
+        turn = _user_turn(self._chat_ctx)
         try:
             text = await self._answer(image, turn)
         except _UnusableImage as e:
-            if own:
-                raise
-            # as with no image: one bad image must not fail every later turn without its own
+            # one image raises at most once: generate_reply() can ask again about the same user
+            # message, and any final error counts toward closing the AgentSession
             self._vlmrun._unusable_image = image.id
             logger.warning(
                 "vlmrun.LLM gives no reply until the conversation has a new image: it cannot use "
-                "the latest one, which is from an earlier message",
+                "the latest one",
                 extra={"error": e.message},
             )
+            if turn is not None and any(content is image for content in turn.content):
+                raise
             return
         self._event_ch.send_nowait(
             llm.ChatChunk(
@@ -519,14 +519,17 @@ def _encode(image: llm.ImageContent, opts: images.EncodeOptions) -> bytes:
         )
     header, _, payload = image.image.partition(",")
     try:
+        from PIL import Image
+
         data = base64.b64decode(payload)
+        img = Image.open(io.BytesIO(data))
+        # open() reads only the header; load() fails on truncated data
+        img.load()
         if header.startswith("data:image/jpeg"):
             return data
         # the realtime API reads JPEG frames
-        from PIL import Image
-
         out = io.BytesIO()
-        Image.open(io.BytesIO(data)).convert("RGB").save(out, format="JPEG", quality=opts.quality)
+        img.convert("RGB").save(out, format="JPEG", quality=opts.quality)
         return out.getvalue()
     except Exception as e:
         raise _UnusableImage(
