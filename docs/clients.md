@@ -275,7 +275,7 @@ input-required and terminal task updates; `.as_tool()` is shorthand for this att
 A permitted UI can render them without making the speaking agent announce every event.
 The attachment persists across agent handoffs. On reconnect, recover its current snapshot
 and pending questions, then observe later updates. Historical progress replay depends on
-retention/cursor support; current A2A resubscription is still unsupported. A manually started
+retention/cursor support; A2A resubscription needs durable streams (see above). A manually started
 task can be observed without attaching a conversation. Exact handle subscription method
 names/transport remain under review in the [proposal](proposals/a2a-tasks.md#returning-a-handle-attaches-work).
 

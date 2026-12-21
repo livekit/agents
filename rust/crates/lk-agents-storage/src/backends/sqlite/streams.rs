@@ -109,8 +109,29 @@ impl std::fmt::Debug for LocalStreams {
 impl LocalStreams {
     /// Opens `directory/streams.sqlite`, creating it and its tables when missing.
     pub(super) async fn open(directory: &Path, workers: Workers) -> Result<Self, StorageError> {
+        Self::open_file(directory, true, workers).await
+    }
+
+    /// Opens `directory/streams.sqlite` if it exists: a directory whose tasks kept streams
+    /// before still holds them when opened without.
+    pub(super) async fn open_existing(
+        directory: &Path,
+        workers: Workers,
+    ) -> Result<Option<Self>, StorageError> {
+        match Self::open_file(directory, false, workers).await {
+            Ok(streams) => Ok(Some(streams)),
+            Err(StorageError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn open_file(
+        directory: &Path,
+        create: bool,
+        workers: Workers,
+    ) -> Result<Self, StorageError> {
         let clock = workers.clock().clone();
-        let conn = FileConnection::open(directory.join("streams.sqlite"), true, workers).await?;
+        let conn = FileConnection::open(directory.join("streams.sqlite"), create, workers).await?;
         conn.batch(SCHEMA.into_iter().map(Statement::ddl).collect()).await?;
         Ok(Self { conn: Arc::new(conn), clock, appended: Arc::new(Shared::new(0)) })
     }

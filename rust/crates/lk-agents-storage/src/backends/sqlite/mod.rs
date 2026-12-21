@@ -368,10 +368,19 @@ impl Storage for SqliteStorage {
                 Request::DeleteThread(self.directory.clone(), thread_id.to_owned(), reply)
             })
             .await?;
-        match &self.streams {
-            Some(streams) => streams.delete_thread(thread_id).await,
-            None => Ok(()),
+        if let Some(streams) = &self.streams {
+            return streams.delete_thread(thread_id).await;
         }
+        // Opened without streams, the directory may still hold the thread's from a run with them:
+        // they are its conversation too.
+        let Some(streams) =
+            streams::LocalStreams::open_existing(&self.directory, self.workers.clone()).await?
+        else {
+            return Ok(());
+        };
+        let deleted = streams.delete_thread(thread_id).await;
+        streams.close().await;
+        deleted
     }
 
     async fn open(&self, thread_id: &str) -> Result<Thread, StorageError> {

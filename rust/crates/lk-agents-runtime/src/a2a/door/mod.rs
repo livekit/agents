@@ -376,10 +376,7 @@ impl Inner {
             return Ok(());
         }
         let mut offset = offset.unwrap_or_else(|| task_streams::START.to_owned());
-        // The last event sent was a status: `ended` when terminal or a question, `asked` when a
-        // question.
-        let mut ended = false;
-        let mut asked = false;
+        let mut last = Last::Other;
         loop {
             let batch = tokio::select! {
                 () = sender.closed() => return Ok(()),
@@ -400,17 +397,17 @@ impl Inner {
             };
             let idle = batch.records.is_empty();
             for (cursor, record) in batch.records {
-                (ended, asked) = match stream::status_state(&record) {
-                    Some(state) if state.is_terminal() => (true, false),
+                last = match stream::status_state(&record) {
+                    Some(state) if state.is_terminal() => Last::Terminal,
                     Some(a2a::TaskState::InputRequired | a2a::TaskState::AuthRequired) => {
-                        (true, true)
+                        Last::Question
                     }
-                    _ => (false, false),
+                    _ => Last::Other,
                 };
                 sender.send(Ok(wire::success(id.clone(), record, Some(&cursor)))).await;
             }
             offset = batch.next;
-            let row = if batch.closed || idle || asked {
+            let row = if batch.closed || idle || last == Last::Question {
                 self.task_row(principal, task).await?
             } else {
                 None
@@ -425,13 +422,14 @@ impl Inner {
                 || !(terminal || questioned)
                 || self.settled(&streams, &task.id, &offset, terminal).await;
             if batch.closed || ((terminal || questioned) && settled) {
-                // Whether the last event sent was the status it ends at.
+                // Whether the last event sent was the status it ends at. A stream closed under a
+                // task that neither ended nor waits says nothing current: its stored status does.
                 let told = if terminal {
-                    ended && !asked
+                    last == Last::Terminal
                 } else if questioned {
-                    asked
+                    last == Last::Question
                 } else {
-                    ended
+                    false
                 };
                 if let Some(row) = row.filter(|_| !told) {
                     let last = if terminal || questioned {
@@ -643,6 +641,17 @@ impl Inner {
             }
         }
     }
+}
+
+/// What the last event a subscription sent was.
+#[derive(Clone, Copy, PartialEq)]
+enum Last {
+    /// A terminal status.
+    Terminal,
+    /// A question: input or auth required.
+    Question,
+    /// Anything else, or nothing yet.
+    Other,
 }
 
 #[derive(Default)]

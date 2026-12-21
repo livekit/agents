@@ -92,3 +92,27 @@ async fn deleting_a_thread_deletes_its_streams_only() {
     let bad = streams.read("AST_b", "x1", false).await;
     assert!(matches!(bad, Err(StorageError::Invalid(_))), "{bad:?}");
 }
+
+/// A directory opened without streams still deletes a thread's streams kept by a run with them:
+/// they are its conversation.
+#[tokio::test]
+async fn a_thread_deleted_without_streams_on_loses_its_streams_too() {
+    use crate::Storage as _;
+    let dir = TempDir::new("streams_");
+    let storage =
+        super::super::SqliteStorage::open(&dir.0, Default::default(), threads()).await.unwrap();
+    let request = livekit_protocol::agent::agent_thread::CreateRequest {
+        scope: "s".into(),
+        ..Default::default()
+    };
+    let thread = storage.create_thread(request).await.unwrap().thread_id;
+    let kept = streams(&dir).await;
+    kept.writer("AST_a", &thread).append(&[json!(1)], false).await.unwrap();
+
+    storage.delete_thread(&thread).await.unwrap();
+
+    let gone = kept.read("AST_a", START, false).await;
+    assert!(matches!(gone, Err(StorageError::NotFound(_))), "{gone:?}");
+    kept.close().await;
+    crate::Storage::close(&storage).await;
+}
