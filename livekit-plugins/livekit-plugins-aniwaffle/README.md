@@ -50,3 +50,10 @@ The plugin preserves supported [delivery cues](https://aniwaffle.com/docs/emotio
 such as `<happy>一緒に行こう！</happy>`. Check the transcript shown to your users
 for visible tags. For the Japan endpoint, set `base_url="https://jp.aniwaffle.com"`.
 Other endpoints require an explicit key.
+
+For coding assistants, put a speech transform **before** `filter_markdown`.
+The default filter removes backticks before the plugin sees the text. The
+[English example](examples/voice_agent.py) names angle and square brackets in
+single-backtick inline code, so a quoted `<details open>` is spoken while real
+HTML formatting is removed. Adapt those words for your language. This example
+does not parse fenced code blocks or multiline code.

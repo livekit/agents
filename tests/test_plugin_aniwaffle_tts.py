@@ -4,7 +4,9 @@ import asyncio
 import base64
 import contextlib
 import json
+import runpy
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
@@ -19,6 +21,7 @@ from livekit.agents import (
     APITimeoutError,
 )
 from livekit.agents.tts import SynthesizedAudio
+from livekit.agents.voice.transcription.filters import filter_emoji, filter_markdown
 from livekit.plugins import aniwaffle
 from livekit.plugins.aniwaffle.tts import _MarkupFilter
 
@@ -635,3 +638,25 @@ def test_markup_filter_streams_in_chunks(text: str, streamed: str) -> None:
     chunks = [text[i : i + 3] for i in range(0, len(text), 3)]
     assert "".join("|".join(markup.push(chunk)) for chunk in chunks) == streamed
     assert markup.end() == ""
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+async def test_voice_example_keeps_code_but_drops_html(chunked: bool) -> None:
+    plugin = Path(__file__).resolve().parents[1] / "livekit-plugins" / "livekit-plugins-aniwaffle"
+    example = runpy.run_path(str(plugin / "examples" / "voice_agent.py"))
+
+    async def tokens() -> AsyncIterator[str]:
+        text = "Use `<details open>` for <details open>instructions</details>. See `items[0]`."
+        for token in list(text) if chunked else [text]:
+            yield token
+
+    speech = example["pronounce_inline_code"](tokens())
+    chunks = [chunk async for chunk in filter_emoji(filter_markdown(speech))]
+    fake = FakeAniwaffle()
+    async with serve(fake) as tts:
+        await _speak(tts, *chunks)
+    actual = "".join(e["text"] for e in fake.events if e["event"] == "text")
+    assert actual == (
+        "Use open angle bracket details open close angle bracket for instructions. "
+        "See items open square bracket 0 close square bracket."
+    )
