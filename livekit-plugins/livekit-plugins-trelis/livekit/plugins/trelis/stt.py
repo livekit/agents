@@ -53,6 +53,12 @@ MULTISPEAKER_STREAMING_MODELS = frozenset(
         "streaming-multispeaker",
     }
 )
+_NON_RETRYABLE_CLOSE_CODES = frozenset({1002, 1003, 1007, 1008, 1009, 1010, 4002})
+
+
+def _is_non_retryable_close(exc: ConnectionClosed) -> bool:
+    code = exc.rcvd.code if exc.rcvd is not None else None
+    return code in _NON_RETRYABLE_CLOSE_CODES
 
 
 class SpeechEventType(str, Enum):
@@ -255,8 +261,23 @@ class STT(lk_stt.STT):
             self._owned_http = httpx.AsyncClient(base_url=self.base_url)
         return self._owned_http
 
-    async def _connect_ws(self, url: str, headers: dict[str, str], *, timeout: float) -> Any:
-        return await ws_connect(url, additional_headers=headers, open_timeout=timeout)
+    async def _connect_ws(
+        self,
+        url: str,
+        headers: dict[str, str],
+        *,
+        timeout: float,
+        liveness_timeout: float | None = None,
+    ) -> Any:
+        kwargs: dict[str, Any] = {
+            "additional_headers": headers,
+            "open_timeout": timeout,
+            "close_timeout": 1.0,
+        }
+        if liveness_timeout is not None and liveness_timeout > 0:
+            kwargs["ping_interval"] = liveness_timeout / 3
+            kwargs["ping_timeout"] = liveness_timeout * 2 / 3
+        return await ws_connect(url, **kwargs)
 
     async def _recognize_impl(
         self,
@@ -282,9 +303,14 @@ class STT(lk_stt.STT):
             form_data["language"] = resolved_lang.strip()
 
         client = self._ensure_http_client()
+        endpoint = (
+            "/v1/audio/transcriptions"
+            if str(client.base_url)
+            else f"{self.base_url}/v1/audio/transcriptions"
+        )
         try:
             response = await client.post(
-                "/v1/audio/transcriptions",
+                endpoint,
                 headers={"Authorization": f"Bearer {self.api_key}"},
                 data=form_data,
                 files={"file": ("audio.wav", wav_bytes, "audio/wav")},
@@ -354,12 +380,37 @@ class STT(lk_stt.STT):
             raise ValueError("Missing API key. Pass api_key=... or set TRELIS_API_KEY.")
         headers = {"Authorization": f"Bearer {self.api_key}"}
         ws = await self._connect_ws(self.build_ws_url(), headers, timeout=30.0)
-        try:
+
+        async def _send() -> None:
             async for frame in frames:
                 if frame:
                     await ws.send(frame)
             await ws.send("done")
-            async for msg in ws:
+
+        sender = asyncio.create_task(_send())
+        ws_iter = ws.__aiter__()
+        try:
+            while True:
+                recv_task = asyncio.create_task(ws_iter.__anext__())
+                pending: set[asyncio.Task[Any]] = {recv_task}
+                if not sender.done():
+                    pending.add(sender)
+                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                if sender in done and sender.exception() is not None:
+                    recv_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await recv_task
+                    sender.result()
+                if recv_task not in done:
+                    try:
+                        msg = await recv_task
+                    except StopAsyncIteration:
+                        break
+                else:
+                    try:
+                        msg = recv_task.result()
+                    except StopAsyncIteration:
+                        break
                 if isinstance(msg, bytes):
                     continue
                 parsed = map_trelis_asr_event(json.loads(msg))
@@ -367,7 +418,13 @@ class STT(lk_stt.STT):
                     yield parsed
                     if parsed.type is SpeechEventType.END_OF_SPEECH:
                         break
+            if sender.done() and not sender.cancelled():
+                sender.result()
         finally:
+            if not sender.done():
+                sender.cancel()
+            with contextlib.suppress(BaseException):
+                await sender
             with contextlib.suppress(Exception):
                 await ws.close()
 
@@ -399,7 +456,10 @@ class RecognizeStream(lk_stt.RecognizeStream):
         headers = {"Authorization": f"Bearer {self._trelis_stt.api_key}"}
         try:
             ws = await self._trelis_stt._connect_ws(
-                url, headers, timeout=self._conn_options.timeout
+                url,
+                headers,
+                timeout=self._conn_options.timeout,
+                liveness_timeout=self._conn_options.liveness_timeout,
             )
         except InvalidStatus as exc:
             status_code = exc.response.status_code
@@ -430,14 +490,17 @@ class RecognizeStream(lk_stt.RecognizeStream):
                 drain_started.set()
                 await ws.send("done")
             except ConnectionClosed as exc:
-                if not drain_started.is_set():
-                    raise APIConnectionError(
-                        f"Trelis STT WebSocket closed while sending: {exc}"
-                    ) from exc
+                # Let the receiver surface any structured provider error frame already queued.
+                await asyncio.sleep(0)
+                raise APIConnectionError(
+                    f"Trelis STT WebSocket closed while sending: {exc}",
+                    retryable=not _is_non_retryable_close(exc),
+                ) from exc
 
         async def _recv_task() -> None:
             request_id = ""
             in_speech = False
+            completed = False
             try:
                 async for raw_msg in ws:
                     if isinstance(raw_msg, bytes):
@@ -580,7 +643,11 @@ class RecognizeStream(lk_stt.RecognizeStream):
                                     request_id=request_id,
                                 )
                             )
-                        raw_duration = event.get("audio_s")
+                        raw_duration = (
+                            event.get("audio_seconds")
+                            if event.get("audio_seconds") is not None
+                            else event.get("audio_s")
+                        )
                         audio_duration = (
                             float(raw_duration)
                             if isinstance(raw_duration, (int, float))
@@ -596,12 +663,20 @@ class RecognizeStream(lk_stt.RecognizeStream):
                                     ),
                                 )
                             )
+                        completed = True
                         break
             except ConnectionClosed as exc:
-                if not drain_started.is_set():
-                    raise APIConnectionError(
-                        f"Trelis STT WebSocket closed unexpectedly: {exc}"
-                    ) from exc
+                raise APIConnectionError(
+                    f"Trelis STT WebSocket closed unexpectedly: {exc}",
+                    retryable=not _is_non_retryable_close(exc),
+                ) from exc
+
+            if not completed:
+                close_code = getattr(ws, "close_code", None)
+                raise APIConnectionError(
+                    "Trelis STT WebSocket closed before completion",
+                    retryable=close_code not in _NON_RETRYABLE_CLOSE_CODES,
+                )
 
         sender = asyncio.create_task(_send_task())
         receiver = asyncio.create_task(_recv_task())
@@ -610,9 +685,13 @@ class RecognizeStream(lk_stt.RecognizeStream):
                 sender,
                 receiver,
                 drain_started=drain_started,
-                require_completion=False,
-                drain_quiet_timeout=2.0,
+                require_completion=True,
             )
         finally:
-            with contextlib.suppress(Exception):
-                await ws.close()
+            try:
+                await asyncio.wait_for(ws.close(), timeout=1.0)
+            except Exception:
+                transport = getattr(ws, "transport", None)
+                if transport is not None:
+                    with contextlib.suppress(Exception):
+                        transport.abort()
