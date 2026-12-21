@@ -437,10 +437,15 @@ _SOUNDS = frozenset(
 # Known non-speech cues and restricted sounds are omitted. Other bracketed
 # phrases may contain ordinary speech, e.g. a meeting time or a place name.
 _SKIP_CUES = frozenset(("笑", "face:joy", "aroused", "panting", "licking", "moaning"))
-# anything tag-shaped: <name ...>, </name>, <name/> or [text]
-_MARKUP_RE = re.compile(r"<(/?)([^\W\d_][\w:-]*)(?:\s[^<>\n]{0,64})?/?>|\[([^\[\]\n]{1,32})\]")
-# the start of a tag that may still be arriving, cut off at the end of the text
-_PARTIAL_RE = re.compile(r"</?(?:[^\W\d_][\w:-]*(?:\s[^<>\n]{0,64})?/?)?|\[[^\[\]\n]{0,32}")
+# Match complete markup and a possible unfinished suffix in the same left-to-right
+# scan. A "<" inside a bracketed phrase (or "[" inside an attribute) belongs to
+# that match and cannot start another one. Bound how much text can be held back.
+_MARKUP_RE = re.compile(
+    r"<(?=[^<>]{1,65}>)(/?)([^\W\d_][\w:-]*)(?:\s[^<>\n]{0,64})?/?>"
+    r"|\[([^\[\]\n]{1,32})\]"
+    r"|(?P<pending><(?=[^<>]{0,65}\Z)/?(?:[^\W\d_][\w:-]*(?:\s[^<>\n]{0,64})?/?)?"
+    r"|\[[^\[\]\n]{0,32})\Z"
+)
 # Waffle reads these as markup unless escaped
 _ESCAPES = {"\\": "\\\\", "<": "\\<", "[": "\\["}
 _SENTENCE_ENDS = frozenset("。！？!?…♪\n")
@@ -469,24 +474,13 @@ class _MarkupFilter:
         may go between the parts."""
         text = self._pending + text
         self._pending = ""
-        # hold back a tag that may still be arriving; a "<" or "[" that cannot start one
-        # (as in "1 < 2") is text and goes out now
-        first, last = sorted((text.rfind("<"), text.rfind("[")))
-        for cut in (first, last):
-            if cut < 0:
-                continue
-            # An opener inside a complete phrase, as in [x <a b], is literal.
-            complete = _MARKUP_RE.match(text, cut)
-            if complete and complete.end() > last:
-                break
-            if len(text) - cut <= 66 and _PARTIAL_RE.fullmatch(text, cut):
-                text, self._pending = text[:cut], text[cut:]
-                break
-
         parts = [""]
         pos = 0
         for match in _MARKUP_RE.finditer(text):
             self._text(text[pos : match.start()], parts)
+            if match.lastgroup == "pending":
+                self._pending = match.group(0)
+                return parts
             self._tag(match, parts)
             pos = match.end()
         self._text(text[pos:], parts)
@@ -494,11 +488,9 @@ class _MarkupFilter:
 
     def end(self) -> str:
         """Return the rest of the text, closing the spans still open."""
-        pending, self._pending = self._pending, ""
-        parts = self.push(pending)
-        if self._pending:  # an unfinished tag is text
-            self._text(self._pending, parts)
-            self._pending = ""
+        parts = [""]
+        self._text(self._pending, parts)  # an unfinished tag is literal text
+        self._pending = ""
         closing = "".join(f"</{name}>" for name in reversed(self._open))
         self._open.clear()
         return "".join(parts) + closing

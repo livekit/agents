@@ -437,6 +437,35 @@ async def test_stream_flushes_around_bracketed_phrases(
     assert fake.events[-1] == {"event": "stop"}
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        (
+            "[Type <code here] [then >",
+            " and <Enter>]",
+            r"\[Type \<code here] \[then > and \<Enter>]",
+        ),
+        ('<span title="["> <happy title="]', '">Hello</happy>', " <happy>Hello</happy>"),
+    ],
+)
+async def test_openers_inside_markup_do_not_steal_a_later_token(
+    first: str, second: str, expected: str
+) -> None:
+    fake = FakeAniwaffle()
+    async with serve(fake) as tts:
+        await _speak(tts, first, second)
+    assert "".join(fake.texts()) == expected
+
+
+@pytest.mark.parametrize("size", [65, 66])
+def test_complete_and_partial_tags_have_the_same_length_limit(size: int) -> None:
+    text = "<" + "a" * size + ">Hi."
+    expected = "Hi." if size == 65 else "\\" + text
+    for chunks in ([text], list(text)):
+        markup = _MarkupFilter(stereo=False)
+        assert "".join("".join(markup.push(chunk)) for chunk in chunks) + markup.end() == expected
+
+
 async def test_synthesize_posts_filtered_text() -> None:
     fake = FakeAniwaffle()
     async with serve(fake, voice="my_voice", model="waffle:0.1-flash-preview") as tts:
