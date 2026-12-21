@@ -222,19 +222,19 @@ def test_a_caller_supplied_stream_adapter_stays_expressive() -> None:
     assert wrapped._expressive
 
 
-async def test_stream_adapter_snapshots_expressive_per_stream() -> None:
-    """A stream keeps the expressive flag it started with, even if the shared TTS flips."""
+async def test_stream_adapter_snapshots_markup_input_per_stream() -> None:
+    """A stream keeps the markup-input flag it started with, even if the shared TTS flips."""
 
     wrapped = _GeminiMarkupTTS()
     adapter = tts.StreamAdapter(tts=wrapped)
 
-    adapter._set_expressive(True)
+    adapter._set_markup_input(True)
     stream = adapter.stream()
-    adapter._set_expressive(False)  # a second turn, before this one's _run runs
+    adapter._set_markup_input(False)  # a second turn, before this one's _run runs
 
     try:
-        assert stream._expressive is True
-        assert wrapped._expressive is False
+        assert stream._markup_input is True
+        assert wrapped._markup_input is False
     finally:
         await stream.aclose()
         await adapter.aclose()
@@ -254,15 +254,15 @@ async def test_stream_adapter_tokenizes_xml_aware_while_lowering() -> None:
 
     adapter = tts.StreamAdapter(tts=_GeminiMarkupTTS())
     try:
-        assert await tokens(adapter._tokenizer_for(lowering=True)) == [marked]
-        # the default splits it mid-tag, which is why lowering needs its own
-        assert await tokens(adapter._tokenizer_for(lowering=False)) != [marked]
+        assert await tokens(adapter._tokenizer_for(markup=True)) == [marked]
+        # the default splits it mid-tag, which is why markup needs its own
+        assert await tokens(adapter._tokenizer_for(markup=False)) != [marked]
         # one tokenizer, reused across syntheses
-        assert adapter._tokenizer_for(lowering=True) is adapter._tokenizer_for(lowering=True)
+        assert adapter._tokenizer_for(markup=True) is adapter._tokenizer_for(markup=True)
 
         mine = tokenize.blingfire.SentenceTokenizer(retain_format=True)
         explicit = tts.StreamAdapter(tts=_GeminiMarkupTTS(), sentence_tokenizer=mine)
-        assert explicit._tokenizer_for(lowering=True) is mine  # never second-guessed
+        assert explicit._tokenizer_for(markup=True) is mine  # never second-guessed
         await explicit.aclose()
     finally:
         await adapter.aclose()
