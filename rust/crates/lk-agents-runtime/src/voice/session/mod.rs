@@ -315,7 +315,6 @@ impl VoiceSession {
         let mut admission = builder::OpeningSession::new(self, cancelled);
 
         let room_io = Arc::clone(&self.room_io);
-        let job_run = self.host.job_run.clone();
         let spawner = Arc::clone(&self.spawner);
         let anchor = self.anchor;
         let time = self.time.clone();
@@ -340,7 +339,6 @@ impl VoiceSession {
             let (job, session_span) =
                 (builder.trace.job().cloned(), builder.opening().session.context);
             builder.room_io_events = Some(room_io.clone());
-            builder.job_run = job_run;
 
             let tts_adapter = executor.tts_adapter();
             let stt_adapter = executor.stt_adapter();

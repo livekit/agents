@@ -358,7 +358,8 @@ pub trait JobExecution: Any + Send + Sync {
     fn session_started(&self, trace: crate::telemetry::Cx) {
         let _ = trace;
     }
-    /// The job's primary session linked a participant: a SIP one (`sip`), or another.
+    /// The job's primary session linked a participant: a SIP one (`sip`), or another. An
+    /// unlink reports none (`false`).
     fn participant_linked(&self, sip: bool) {
         let _ = sip;
     }

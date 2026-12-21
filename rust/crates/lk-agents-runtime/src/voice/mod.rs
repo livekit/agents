@@ -250,7 +250,6 @@ impl VoiceRuntime {
             interruption,
             realtime_events,
             room_events: (room, room_io),
-            job_run,
             video: video_in,
             shared,
             peer,
@@ -320,19 +319,7 @@ impl VoiceRuntime {
             let io_queue = runtime.reports.clone();
             let rtc_queue = runtime.reports.clone();
             room_io.forward_events(
-                Arc::new(move |event| {
-                    if let (
-                        Some(run),
-                        lk_agents_abi::voice::room_owner::RoomIoEvent::ParticipantLinked {
-                            sip,
-                            ..
-                        },
-                    ) = (&job_run, &event)
-                    {
-                        run.participant_linked(*sip);
-                    }
-                    io_queue.send(event).is_ok()
-                }),
+                Arc::new(move |event| io_queue.send(event).is_ok()),
                 Arc::new(move |event| rtc_queue.send(event).is_ok()),
             );
         }
