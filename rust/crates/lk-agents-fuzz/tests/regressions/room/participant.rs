@@ -58,7 +58,7 @@ async fn same_sid_microphone_replacement_retires_the_old_reader() {
 async fn next_link(events: &mut tokio::sync::mpsc::Receiver<RoomIoEvent>) -> (String, bool) {
     loop {
         if let Some(RoomIoEvent::ParticipantLinked { participant, sip, .. }) = events.recv().await {
-            return (participant.identity.to_string(), sip);
+            return (participant.identity.to_string(), sip.is_some());
         }
     }
 }

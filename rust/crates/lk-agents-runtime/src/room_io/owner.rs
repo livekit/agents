@@ -26,7 +26,7 @@ use lk_agents_abi::{
 use lk_agents_net::signal;
 use lk_agents_net::task::TaskSet;
 use lk_agents_voice::room_io::{RoomIo as RoomIoState, RoomView};
-use lk_agents_voice::room_io::{accepted_kinds, is_sip, outbound_sip, publishes_on_behalf_of};
+use lk_agents_voice::room_io::{accepted_kinds, publishes_on_behalf_of, sip_leg};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -351,8 +351,8 @@ impl RoomIo {
         }) {
             self.announce_participant(candidate, sid, kind)?;
             let participant = ParticipantLinked { identity: candidate.clone() };
-            let (sip, outbound_sip) = (is_sip(kind), outbound_sip(kind, attrs));
-            self.emit(RoomIoEvent::ParticipantLinked { participant, sip, outbound_sip })?;
+            let sip = sip_leg(kind, attrs);
+            self.emit(RoomIoEvent::ParticipantLinked { participant, sip })?;
             self.linked_at_startup(candidate, sid, kind);
             self.attach_participant(None).await?;
             self.attach_participant(Some(candidate.clone())).await?;
@@ -466,16 +466,16 @@ impl RoomIo {
         identity: &ParticipantIdentity,
         participant: Option<&dyn RemoteParticipant>,
     ) -> Result<()> {
-        let (sip, outbound_sip) = match participant {
-            Some(p) => (is_sip(p.kind()), outbound_sip(p.kind(), &p.attributes()?)),
-            None => (false, false),
+        let sip = match participant {
+            Some(p) => sip_leg(p.kind(), &p.attributes()?),
+            None => None,
         };
         if let Some(p) = participant {
             self.announce_participant(identity, p.sid(), p.kind())?;
             self.linked_at_startup(identity, p.sid(), p.kind());
         }
         let participant = ParticipantLinked { identity: identity.clone() };
-        self.emit(RoomIoEvent::ParticipantLinked { participant, sip, outbound_sip })
+        self.emit(RoomIoEvent::ParticipantLinked { participant, sip })
     }
 
     /// `set_participant`: links `identity`, or unlinks with `None`, and re-attaches the inputs.
