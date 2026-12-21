@@ -316,16 +316,21 @@ class SynthesizeStream(tts.SynthesizeStream):
         self, ws: aiohttp.ClientWebSocketResponse, output_emitter: tts.AudioEmitter
     ) -> None:
         markup = _MarkupFilter(stereo=self._opts.num_channels == 2)
-        stopped = False
+        stopping = False
+        timeout = self._conn_options.timeout
 
         async def _send_task() -> bool:
             """Forward the reply's text and return whether there was any."""
-            nonlocal stopped
+            nonlocal stopping
             await ws.send_json({"event": "start", "request": self._opts.request()})
             sent = False
+            has_input = False
             async for data in self._input_ch:
                 if isinstance(data, self._FlushSentinel):
-                    break  # a stream carries one segment
+                    if has_input:
+                        break  # a stream carries one non-empty segment
+                    continue
+                has_input = True  # markup may buffer the entire first token
                 for i, text in enumerate(markup.push(data)):
                     if i:
                         await ws.send_json({"event": "flush"})
@@ -339,19 +344,30 @@ class SynthesizeStream(tts.SynthesizeStream):
                 sent = True
                 await ws.send_json({"event": "text", "text": text})
             if sent:
-                await ws.send_json({"event": "stop"})
-                stopped = True
+                stopping = True
+                await asyncio.wait_for(ws.send_json({"event": "stop"}), timeout)
             return sent
 
-        async def _recv_task() -> None:
-            while True:
-                try:
-                    msg = await ws.receive(timeout=self._conn_options.timeout)
-                except asyncio.TimeoutError:
-                    if stopped:
-                        raise
-                    continue  # waiting for the LLM, not for the API
+        async def _receive() -> aiohttp.WSMessage | None:
+            if send.done():
+                return await ws.receive(timeout=timeout) if send.result() else None
 
+            # The LLM can pause for longer than the provider timeout. Keep a single
+            # read pending and start its timeout only once stop has been written.
+            read = asyncio.create_task(ws.receive())
+            try:
+                await asyncio.wait((read, send), return_when=asyncio.FIRST_COMPLETED)
+                if send.done() and not send.result():
+                    return None
+                return await asyncio.wait_for(read, timeout)
+            finally:
+                # Both directions may fail together. Drain any outstanding read.
+                read.cancel()
+                await asyncio.gather(read, return_exceptions=True)
+
+        send = asyncio.create_task(_send_task())
+        try:
+            while (msg := await _receive()) is not None:
                 if msg.type in (
                     aiohttp.WSMsgType.CLOSE,
                     aiohttp.WSMsgType.ERROR,
@@ -383,19 +399,16 @@ class SynthesizeStream(tts.SynthesizeStream):
                         raise APIError("Invalid Aniwaffle PCM length", retryable=False)
                     output_emitter.push(pcm)
                 elif event["event"] == "finish":
+                    if not stopping:
+                        raise APIConnectionError("Aniwaffle finished before stop")
+                    # A fast peer may reply while the stop write is still draining.
+                    await send
                     return
                 elif event["event"] == "error":
                     raise _status_error(event)
-
-        send = asyncio.create_task(_send_task())
-        recv = asyncio.create_task(_recv_task())
-        try:
-            await asyncio.wait((send, recv), return_when=asyncio.FIRST_COMPLETED)
-            # an empty reply ends here; send.result() re-raises a failed send
-            if recv.done() or send.result():
-                await recv
         finally:
-            await utils.aio.gracefully_cancel(send, recv)
+            send.cancel()
+            await asyncio.gather(send, return_exceptions=True)
 
 
 def _status_error(error: dict[str, Any], *, status: int | None = None) -> APIStatusError:
@@ -421,6 +434,9 @@ _POSITION_RANKS = dict.fromkeys(("center", "left:near", "left:far", "right:near"
 _SOUNDS = frozenset(
     ("sighing", "gasping", "sniffing", "laughing", "groaning", "crying", "coughing")
 )
+# Known non-speech cues and restricted sounds are omitted. Other bracketed
+# phrases may contain ordinary speech, e.g. a meeting time or a place name.
+_SKIP_CUES = frozenset(("笑", "face:joy", "aroused", "panting", "licking", "moaning"))
 # anything tag-shaped: <name ...>, </name>, <name/> or [text]
 _MARKUP_RE = re.compile(r"<(/?)([^\W\d_][\w:-]*)(?:\s[^<>\n]{0,64})?/?>|\[([^\[\]\n]{1,32})\]")
 # the start of a tag that may still be arriving, cut off at the end of the text
@@ -437,9 +453,9 @@ class _MarkupFilter:
     """Makes LLM text safe to send to Waffle, which rejects (and so does not speak) text with
     unknown tags, unclosed spans or spans nested out of order.
 
-    Waffle tags are kept, other tag-shaped markup is removed, a span that would nest out of
-    order is dropped, and literal markup characters are escaped. The text comes back split at
-    sentence ends outside any span, where a stream can flush.
+    Keep Waffle tags and escape literal text, including bracketed phrases. Drop unknown
+    XML tags and spans that would nest out of order. Split at sentence ends outside
+    spans, where a stream can flush.
     """
 
     def __init__(self, *, stereo: bool) -> None:
@@ -508,6 +524,8 @@ class _MarkupFilter:
             if sound in _SOUNDS:
                 self._split(parts)
                 parts[-1] += f"[{sound}]"
+            elif sound not in _SKIP_CUES:
+                self._text(match.group(0), parts)
             return
 
         name = name.lower()

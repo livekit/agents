@@ -43,9 +43,8 @@ class FakeAniwaffle:
         self.bodies: list[dict[str, Any]] = []
         self.text_ready = asyncio.Event()
         self.closed = 0
-        self.timeout_before_stop = False
-        self.timeout_after_stop = False
-        self.timeout_seen = asyncio.Event()
+        self.auto_reply = True
+        self.socket: FakeSocket
         self.disconnect = False
         self.audio_overrides: dict[str, Any] = {}
         self.headers = {
@@ -62,7 +61,8 @@ class FakeAniwaffle:
         assert headers["Authorization"] == "Bearer test-key"
         if self.handshake_status:
             raise aiohttp.WSServerHandshakeError(Mock(), (), status=self.handshake_status)
-        return FakeSocket(self)
+        self.socket = FakeSocket(self)
+        return self.socket
 
     @contextlib.asynccontextmanager
     async def post(
@@ -94,7 +94,7 @@ class FakeSocket:
 
     def __init__(self, api: FakeAniwaffle) -> None:
         self.api = api
-        self.inbox: asyncio.Queue[aiohttp.WSMessage | None] = asyncio.Queue()
+        self.inbox: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
         self.request: dict[str, Any] = {}
 
     async def __aenter__(self) -> FakeSocket:
@@ -113,10 +113,8 @@ class FakeSocket:
             self.request = event["request"]
         elif event["event"] == "text":
             self.api.text_ready.set()
-        elif event["event"] == "stop":
-            if self.api.timeout_after_stop:
-                self.inbox.put_nowait(None)
-            elif self.api.disconnect:
+        elif event["event"] == "stop" and self.api.auto_reply:
+            if self.api.disconnect:
                 self.inbox.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1000, ""))
             elif self.api.error:
                 self.emit("error", **self.api.error)
@@ -136,15 +134,8 @@ class FakeSocket:
                 self.emit("usage", usage={"chars": 1})
                 self.emit("finish", reason="stop")
 
-    async def receive(self, *, timeout: float) -> aiohttp.WSMessage:
-        assert timeout == NO_RETRY.timeout
-        if self.api.timeout_before_stop and not self.api.timeout_seen.is_set():
-            self.api.timeout_seen.set()
-            raise asyncio.TimeoutError
-        msg = await self.inbox.get()
-        if msg is None:
-            raise asyncio.TimeoutError
-        return msg
+    async def receive(self, *, timeout: float | None = None) -> aiohttp.WSMessage:
+        return await asyncio.wait_for(self.inbox.get(), timeout=timeout)
 
 
 @contextlib.asynccontextmanager
@@ -212,6 +203,18 @@ async def test_empty_reply_is_silent_and_sends_no_stop() -> None:
     assert fake.events == [{"event": "start", "request": fake.events[0]["request"]}]
 
 
+async def test_flush_before_text_does_not_end_the_stream() -> None:
+    fake = FakeAniwaffle()
+    async with serve(fake) as tts:
+        async with tts.stream(conn_options=NO_RETRY) as stream:
+            stream.flush()
+            stream.push_text("Hello.")
+            stream.end_input()
+            assert [ev async for ev in stream]
+    assert fake.texts() == ["Hello."]
+    assert fake.events.count({"event": "stop"}) == 1
+
+
 async def test_interruption_closes_the_socket_without_stop() -> None:
     fake = FakeAniwaffle()
     async with serve(fake) as tts:
@@ -234,20 +237,95 @@ async def test_stereo_model_returns_two_channels() -> None:
     assert fake.texts() == ["<left:near>こっちだよ。</left:near>"]
 
 
-async def test_timeout_counts_from_the_stop() -> None:
+@pytest.mark.virtual_time
+@pytest.mark.parametrize(("more_audio", "finish"), [(False, False), (True, False), (True, True)])
+async def test_stream_idle_timeout_starts_at_stop(more_audio: bool, finish: bool) -> None:
     fake = FakeAniwaffle()
-    fake.timeout_before_stop = True
-    async with serve(fake) as tts:
-        stream = tts.stream(conn_options=NO_RETRY)
-        stream.push_text("A reply from a slow LLM.")
-        await fake.timeout_seen.wait()
-        stream.end_input()
-        async with stream:
-            assert [ev async for ev in stream]
+    fake.auto_reply = False
+    loop = asyncio.get_running_loop()
+    packets = [b"\x01\x00" * 4800, b"\x02\x00" * 4800]
 
-        fake.timeout_after_stop = True
-        with pytest.raises(APITimeoutError):
-            await _speak(tts, "Hello there.")
+    def audio(seq: int) -> None:
+        fake.socket.emit(
+            "audio", seq=seq, format="pcm_24000", audio=base64.b64encode(packets[seq - 1]).decode()
+        )
+
+    async with serve(fake) as tts:
+        async with tts.stream(conn_options=NO_RETRY) as stream:
+            stream.push_text("A slow reply.")
+            await fake.text_ready.wait()
+            audio(1)
+            first = await anext(stream)
+            assert first.frame.duration > 0
+
+            # Idle while the LLM is still writing. The receive pending at stop has
+            # just 0.1 s left, but the provider gets a fresh 2 s from stop.
+            start = loop.time()
+            loop.call_later(3.9, stream.end_input)
+            if more_audio:
+                loop.call_later(5.8, audio, 2)
+            if finish:
+                loop.call_later(7.7, fake.socket.emit, "finish")
+                frames = [first] + [ev async for ev in stream]
+                assert frames[-1].is_final and sum(ev.is_final for ev in frames) == 1
+                # After a long idle gap the SDK can append a 10 ms silent end marker.
+                pcm = b"".join(bytes(ev.frame.data) for ev in frames)
+                expected = b"".join(packets)
+                assert pcm in (expected, expected + b"\0\0" * 240)
+            else:
+                with pytest.raises(APITimeoutError):
+                    async for _ in stream:
+                        pass
+                assert loop.time() - start == pytest.approx(7.8 if more_audio else 5.9, abs=1e-4)
+    assert fake.events[-1] == {"event": "stop"}
+    assert fake.closed == 1
+
+
+async def test_finish_before_stop_rejects_partial_audio() -> None:
+    fake = FakeAniwaffle()
+    fake.auto_reply = False
+    async with serve(fake) as tts:
+        async with tts.stream(conn_options=NO_RETRY) as stream:
+            stream.push_text("First. Next")
+            await fake.text_ready.wait()
+            fake.socket.emit(
+                "audio", seq=1, format="pcm_24000", audio=base64.b64encode(fake.pcm).decode()
+            )
+            assert (await anext(stream)).frame.duration > 0
+            fake.socket.emit("finish", reason="stop")
+            with pytest.raises(APIConnectionError):
+                async for _ in stream:
+                    pass
+    assert {"event": "stop"} not in fake.events
+    assert fake.closed == 1
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_finish_during_stop_waits_for_write(
+    monkeypatch: pytest.MonkeyPatch, stalled: bool
+) -> None:
+    fake = FakeAniwaffle()
+    send = FakeSocket.send_json
+    written = False
+
+    async def slow_send(socket: FakeSocket, event: dict[str, Any]) -> None:
+        nonlocal written
+        await send(socket, event)
+        if event["event"] == "stop":
+            # The server has replied, but the local transport is still draining.
+            await asyncio.sleep(3 if stalled else 0.1)
+            written = True
+
+    monkeypatch.setattr(FakeSocket, "send_json", slow_send)
+    async with serve(fake) as tts:
+        if stalled:
+            with pytest.raises(APITimeoutError):
+                await _speak(tts, "Hello.")
+        else:
+            assert await _speak(tts, "Hello.")
+    assert written is not stalled
+    assert fake.closed == 1
 
 
 async def test_disconnect_before_finish() -> None:
@@ -304,6 +382,36 @@ async def test_rejected_key_fails_the_handshake() -> None:
         with pytest.raises(APIStatusError) as exc:
             await _speak(tts, "Hello there.")
     assert (exc.value.status_code, exc.value.retryable) == (401, False)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Meet at [5 p.m.].", r"Meet at \[5 p.m.]."),
+        ("次は[東京駅]です。", r"次は\[東京駅]です。"),
+        ("See [  Note: A-17  ].", r"See \[  Note: A-17  ]."),
+        ("[panting]Hi[aroused][licking][moaning]", "Hi"),
+        ("Go [applause] now.", r"Go \[applause] now."),
+        (r"Path \\[docs]\a", r"Path \\\\\[docs]\\a"),
+        ("[face:joy][笑]<happy>はい！</happy>", "<happy>はい！</happy>"),
+        (
+            "[sighing][gasping][sniffing][ LAUGHING ][groaning][crying][coughing]",
+            "[sighing][gasping][sniffing][laughing][groaning][crying][coughing]",
+        ),
+    ],
+)
+@pytest.mark.parametrize("streaming", [False, True], ids=["http", "ws"])
+async def test_bracketed_text(text: str, expected: str, streaming: bool) -> None:
+    fake = FakeAniwaffle()
+    async with serve(fake) as tts:
+        if streaming:
+            # Split every cue and literal bracket across tokens.
+            await _speak(tts, *text)
+            actual = "".join(e["text"] for e in fake.events if e["event"] == "text")
+        else:
+            await tts.synthesize(text, conn_options=NO_RETRY).collect()
+            actual = fake.bodies[0]["text"]
+    assert actual == expected
 
 
 async def test_synthesize_posts_filtered_text() -> None:
