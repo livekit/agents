@@ -448,15 +448,62 @@ _MARKUP_RE = re.compile(
     rf"|(?P<pending></?(?:{_TAG_NAME}{_TAG_SUFFIX})?"
     r"|\[[^\[\]\n]{0,32})\Z"
 )
-# A bounded candidate can also be prose between comparisons, e.g. x<limit
-# and retries>0. Only discard attributes made of actual name=value pairs.
-_ATTRIBUTES_RE = re.compile(r"""(?:\s+[\w:.-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))*\s*/?""")
+# A candidate may also be prose between comparisons, as in x<limit and y>0.
+# Bare words must be recognized flags, not arbitrary HTML-style attributes.
+_ATTRIBUTE_RE = re.compile(r"""\s+([\w:.-]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'=<>`]+))?""")
+_GLOBAL_FLAGS = {"hidden", "inert", "autofocus", "itemscope"}
+_MEDIA_FLAGS = {"autoplay", "controls", "loop", "muted"}
+_HTML_FLAGS = {
+    "audio": _MEDIA_FLAGS,
+    "video": _MEDIA_FLAGS | {"playsinline"},
+    "button": {"disabled", "formnovalidate"},
+    "details": {"open"},
+    "dialog": {"open"},
+    "fieldset": {"disabled"},
+    "form": {"novalidate"},
+    "iframe": {"allowfullscreen"},
+    "img": {"ismap"},
+    "input": {"checked", "disabled", "formnovalidate", "multiple", "readonly", "required"},
+    "link": {"disabled"},
+    "ol": {"reversed"},
+    "optgroup": {"disabled"},
+    "option": {"disabled", "selected"},
+    "script": {"async", "defer", "nomodule"},
+    "select": {"disabled", "multiple", "required"},
+    "textarea": {"disabled", "readonly", "required"},
+    "track": {"default"},
+}
+_HTML_TAGS = _HTML_FLAGS.keys() | set(
+    "a abbr address area article aside b base bdi bdo blockquote body br canvas caption cite "
+    "code col colgroup data datalist dd del dfn div dl dt em embed figcaption figure footer "
+    "h1 h2 h3 h4 h5 h6 head header hgroup hr html i ins kbd label legend li main map mark menu "
+    "meta meter nav noscript object output p picture pre progress q rp rt ruby s samp search "
+    "section slot small source span strong style sub summary sup table tbody td template tfoot "
+    "th thead time title tr u ul var wbr".split()
+)
 # Waffle reads these as markup unless escaped
 _ESCAPES = {"\\": "\\\\", "<": "\\<", "[": "\\["}
 _SENTENCE_ENDS = frozenset("。！？!?…♪\n")
 # closing quotes and brackets: a sentence end before one counts only if a space follows,
 # so 「やった！」って。 stays one sentence
 _CLOSERS = frozenset("」』）)】\"'”’")
+
+
+def _valid_attributes(name: str, suffix: str) -> bool:
+    pos = 0
+    while pos < len(suffix):
+        attr = _ATTRIBUTE_RE.match(suffix, pos)
+        if not attr:
+            # A trailing slash may already belong to a value such as href=/.
+            return suffix[pos:].strip() in ("", "/")
+        if attr.group(2) is None:
+            key = attr.group(1).lower()
+            if key not in _HTML_FLAGS.get(name, set()) and not (
+                name in _HTML_TAGS and key in _GLOBAL_FLAGS
+            ):
+                return False
+        pos = attr.end()
+    return True
 
 
 class _MarkupFilter:
@@ -535,11 +582,11 @@ class _MarkupFilter:
                 parts[-1] += "".join(_ESCAPES.get(ch, ch) for ch in match.group(0))
             return
 
-        if suffix and not _ATTRIBUTES_RE.fullmatch(suffix):
+        name = name.lower()
+        if suffix and not _valid_attributes(name, suffix):
             self._text(match.group(0), parts)
             return
 
-        name = name.lower()
         rank = self._ranks.get(name)
         if rank is None or match.group(0).endswith("/>"):
             return
