@@ -80,12 +80,23 @@ async def test_dob_include_time_can_skip_time_without_confirmation() -> None:
     assert not task.done()
     skip_time = next(t for t in task.tools if t.id == "skip_time")
 
-    await skip_time()
+    await skip_time(ctx=None)  # type: ignore[arg-type]
     assert task.done()
     assert result == beta.workflows.GetDOBResult(
         date_of_birth=date(1990, 5, 15),
         time_of_birth=None,
     )
+
+
+@pytest.mark.asyncio
+async def test_dob_skip_time_declared_upfront_and_guards_date() -> None:
+    task = beta.workflows.GetDOBTask(include_time=True, require_confirmation=False)
+    skip_time = next(t for t in task.tools if t.id == "skip_time")
+
+    reply = await skip_time(ctx=None)  # type: ignore[arg-type]
+    assert not task.done()
+    assert reply is not None
+    assert "No date of birth" in reply
 
 
 @pytest.mark.asyncio

@@ -124,6 +124,8 @@ class GetDOBTask(AgentTask[GetDOBResult]):
 
         if include_time:
             self._tools.append(self._build_update_time_tool())
+            if require_confirmation is not True:
+                self._tools.append(self._build_skip_time_tool())
 
     async def on_enter(self) -> None:
         prompt = "Ask the user to provide their date of birth."
@@ -176,10 +178,9 @@ class GetDOBTask(AgentTask[GetDOBResult]):
 
         if not self._confirmation_required(ctx):
             if self._include_time and self._current_time is None:
-                skip_time_tool = self._build_skip_time_tool()
-                current_tools = [t for t in self.tools if t.id != "skip_time"]
-                current_tools.append(skip_time_tool)
-                await self.update_tools(current_tools)
+                if not any(t.id == "skip_time" for t in self.tools):
+                    current_tools = [*self.tools, self._build_skip_time_tool()]
+                    await self.update_tools(current_tools)
                 formatted_date = dob.strftime("%B %d, %Y")
                 return (
                     f"The date of birth has been updated to {formatted_date}.\n"
@@ -198,7 +199,7 @@ class GetDOBTask(AgentTask[GetDOBResult]):
             return None
 
         confirm_tool = self._build_confirm_tool(dob=dob)
-        current_tools = [t for t in self.tools if t.id != "confirm_dob"]
+        current_tools = [t for t in self.tools if t.id not in {"confirm_dob", "skip_time"}]
         current_tools.append(confirm_tool)
         await self.update_tools(current_tools)
 
@@ -276,14 +277,17 @@ class GetDOBTask(AgentTask[GetDOBResult]):
         return update_time
 
     def _build_skip_time_tool(self) -> llm.FunctionTool:
-        # Injected only after update_dob records a date when include_time=True
-        # and confirmation is disabled, so the task can finish without a time
-        # when the user does not know it.
+        # Registered up front when include_time=True and confirmation is not forced on,
+        # so realtime providers (which freeze the initial tool list) and single-turn
+        # pipeline follow-ups can call it. Guard against missing date or required confirmation.
         @function_tool()
-        async def skip_time() -> str | None:
+        async def skip_time(ctx: RunContext) -> str | None:
             """Finish capturing the date of birth when the user does not know or declines to share their time of birth."""
             if self._current_dob is None:
                 return "No date of birth was provided yet, ask the user to provide it."
+
+            if self._confirmation_required(ctx):
+                return "Please confirm the date of birth before completing."
 
             if not self.done():
                 self.complete(
