@@ -12,16 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Plivo plugin for LiveKit Agents
+"""Plivo STT and TTS plugin for LiveKit Agents
 
-See https://docs.livekit.io/agents/models/tts/plugins/plivo/ for more information.
+See https://docs.livekit.io/agents/models/tts/plugins/plivo/ for the TTS.
 """
 
-from .models import TTSLanguages, TTSModels, TTSSampleRates
+from .models import STTLanguages, STTModels, TTSLanguages, TTSModels, TTSSampleRates
+from .stt import STT, SpeechStream
 from .tts import TTS
 from .version import __version__
 
-__all__ = ["TTS", "TTSLanguages", "TTSModels", "TTSSampleRates", "__version__"]
+__all__ = [
+    "STT",
+    "SpeechStream",
+    "STTLanguages",
+    "STTModels",
+    "TTS",
+    "TTSLanguages",
+    "TTSModels",
+    "TTSSampleRates",
+    "__version__",
+]
 
 from livekit.agents import Plugin
 
