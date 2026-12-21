@@ -3,26 +3,23 @@
 Complete AWS AI integration for LiveKit Agents, including Bedrock, Polly, Transcribe, and realtime speech-to-speech support for Amazon Nova Sonic
 
 **What's included:**
-- **RealtimeModel** - Amazon Nova 2.5 Sonic, Nova 2 Sonic, and Nova Sonic 1.0 for speech-to-speech
+- **RealtimeModel** - Amazon Nova 2.5 Sonic (default) and Nova 2 Sonic for speech-to-speech
 - **LLM** - Powered by Amazon Bedrock, defaults to Nova 2 Lite
 - **STT** - Powered by Amazon Transcribe
 - **TTS** - Powered by Amazon Polly
 
 See [https://docs.livekit.io/agents/integrations/aws/](https://docs.livekit.io/agents/integrations/aws/) for more information.
 
-## ⚠️ Breaking Change
+## ⚠️ Breaking Changes
 
-**Default model changed to Nova 2 Sonic**: `RealtimeModel()` now defaults to `amazon.nova-2-sonic-v1:0` with `modalities="mixed"` (was `amazon.nova-sonic-v1:0` with `modalities="audio"`).
-
-If you need the previous behavior, explicitly specify Nova Sonic 1.0:
+**Default model changed to Nova 2.5 Sonic**: `RealtimeModel()` now defaults to `amazon.nova-2-5-sonic` (was `amazon.nova-2-sonic-v1:0`). To keep using Nova 2 Sonic, select it explicitly:
 ```python
-model = aws.realtime.RealtimeModel.with_nova_sonic_1()
+model = aws.realtime.RealtimeModel.with_nova_sonic_2()
 # or
-model = aws.realtime.RealtimeModel(
-    model="amazon.nova-sonic-v1:0",
-    modalities="audio"
-)
+model = aws.realtime.RealtimeModel(model="amazon.nova-2-sonic-v1:0")
 ```
+
+**Nova Sonic 1.0 removed**: Amazon Nova Sonic 1.0 (`amazon.nova-sonic-v1:0`) has been deprecated, and its support has been removed from this plugin. `RealtimeModel.with_nova_sonic_1()` and `SONIC1_VOICES` no longer exist; migrate to `with_nova_sonic_2_5()` or `with_nova_sonic_2()`.
 
 ## Installation
 
@@ -73,9 +70,9 @@ function aws-creds() {
 
 ## Features
 
-### Nova 2 Sonic Capabilities
+### Nova Sonic Capabilities
 
-Amazon Nova 2 Sonic is a unified speech-to-speech foundation model that delivers:
+Amazon Nova 2.5 Sonic and Nova 2 Sonic are unified speech-to-speech foundation models that deliver:
 
 - **Realtime bidirectional streaming** - Low-latency, natural conversations
 - **Multilingual support** - English, French, Italian, German, Spanish, Portuguese, and Hindi
@@ -92,29 +89,28 @@ Amazon Nova 2 Sonic is a unified speech-to-speech foundation model that delivers
 ```python
 from livekit.plugins import aws
 
-# Nova 2.5 Sonic (audio + text input, latest)
+# Nova 2.5 Sonic (audio + text input, default)
 model = aws.realtime.RealtimeModel.with_nova_sonic_2_5()
+# equivalent to
+model = aws.realtime.RealtimeModel()
 
-# Nova 2 Sonic (audio + text input, default)
+# Nova 2 Sonic (audio + text input)
 model = aws.realtime.RealtimeModel.with_nova_sonic_2()
-
-# Nova Sonic 1.0 (audio-only, original model)
-model = aws.realtime.RealtimeModel.with_nova_sonic_1()
 ```
 
 ### Voice Selection
 
-Voices are specified as lowercase strings. Import `SONIC1_VOICES` or `SONIC2_VOICES` type hints for IDE autocomplete.
+Voices are specified as lowercase strings. Import the `SONIC2_VOICES` type hint for IDE autocomplete; it covers both Nova 2.5 Sonic and Nova 2 Sonic.
 
 ```python
 from livekit.plugins.aws.experimental.realtime import SONIC2_VOICES
 
-model = aws.realtime.RealtimeModel.with_nova_sonic_2(
+model = aws.realtime.RealtimeModel.with_nova_sonic_2_5(
     voice="carolina"  # Portuguese, feminine
 )
 ```
 
-#### Nova 2 Sonic Voice IDs (18 voices)
+#### Nova 2.5 Sonic and Nova 2 Sonic Voice IDs (18 voices)
 
 See [official documentation](https://docs.aws.amazon.com/nova/latest/nova2-userguide/sonic-language-support.html) for most up-to-date list and IDs.
 
@@ -129,22 +125,11 @@ See [official documentation](https://docs.aws.amazon.com/nova/latest/nova2-userg
 - **Portuguese (Brazil)**: `carolina`, `leo`
 - **Hindi**: `kiara`, `arjun`
 
-**Note**: Tiffany abd Matthew in Nova 2 Sonic support polyglot mode, seamlessly switching between languages within a single conversation.
-
-#### Nova Sonic 1.0 Voice IDs (11 voices)
-
-See [official documentation](https://docs.aws.amazon.com/nova/latest/userguide/available-voices.html) for most up-to-date list and IDs.
-
-- **English (US)**: `tiffany`, `matthew`
-- **English (UK)**: `amy`
-- **French**: `ambre`, `florian`
-- **Italian**: `beatrice`, `lorenzo`
-- **German**: `greta`, `lennart`
-- **Spanish**: `lupe`, `carlos`
+**Note**: Tiffany and Matthew support polyglot mode, seamlessly switching between languages within a single conversation.
 
 ### Text Prompting with `generate_reply()`
 
-Nova 2 Sonic supports programmatic text input. This can be used to trigger agent responses or to mix speech and text input within a UI in the same conversation:
+Nova 2.5 Sonic and Nova 2 Sonic support programmatic text input. This can be used to trigger agent responses or to mix speech and text input within a UI in the same conversation:
 
 ```python
 class Assistant(Agent):
@@ -192,7 +177,7 @@ await session.generate_reply(
 Control how quickly the agent responds to pauses:
 
 ```python
-model = aws.realtime.RealtimeModel.with_nova_sonic_2(
+model = aws.realtime.RealtimeModel.with_nova_sonic_2_5(
     turn_detection="MEDIUM"  # HIGH, MEDIUM (default), LOW
 )
 ```
@@ -215,7 +200,7 @@ load_dotenv()
 class Assistant(Agent):
     def __init__(self):
         super().__init__(
-            instructions="You are a helpful voice assistant powered by Amazon Nova 2 Sonic."
+            instructions="You are a helpful voice assistant powered by Amazon Nova 2.5 Sonic."
         )
     
     async def on_enter(self):
@@ -230,7 +215,7 @@ async def entrypoint(ctx: agents.JobContext):
     await ctx.connect()
     
     session = AgentSession(
-        llm=aws.realtime.RealtimeModel.with_nova_sonic_2(
+        llm=aws.realtime.RealtimeModel.with_nova_sonic_2_5(
             voice="matthew",
             turn_detection="MEDIUM",
             tool_choice="auto"
