@@ -1,0 +1,53 @@
+rust/crates/lk-agents-worker/src/ipc/job_run.rs
+  s_ddb6310d5963d0::t_03eda891ab1732 22,120-128,142,164-165,243-272,693,713
+rust/crates/lk-agents-worker/src/ipc/process_pool.rs
+  s_ddb6310d5963d0::t_03eda891ab1732 11,43-53,79-80,128,139
+rust/crates/lk-agents-worker/src/ipc/wire.rs
+  s_ddb6310d5963d0::t_03eda891ab1732 54-55,69
+rust/crates/lk-agents-worker/src/ipc/supervisor_tests.rs
+  s_ddb6310d5963d0::t_03eda891ab1732 978-1013
+rust/crates/lk-agents-worker/src/worker/mod.rs
+  s_ddb6310d5963d0::t_03eda891ab1732 15,84-88,990-991
+  s_ddb6310d5963d0::t_c6754369915121 992
+rust/crates/lk-agents-worker/src/ipc/owner.rs
+  s_ddb6310d5963d0::t_03eda891ab1732 13,19,91-96,120,359-360,365,395-399,401
+  s_ddb6310d5963d0::t_d14ab2fa7873df 400
+rust/crates/lk-agents-worker/src/worker/jobs_thread_tests.rs
+  s_ddb6310d5963d0::t_03eda891ab1732 1-126
+rust/crates/lk-agents-worker/src/worker/jobs.rs
+  s_ddb6310d5963d0::t_03eda891ab1732 18,21,85-86,128,581-583,621-644,830-848
+  s_ddb6310d5963d0::t_f0efd0a4af53e6 849
+rust/crates/lk-agents-worker/src/ipc/owner_tests.rs
+  s_ddb6310d5963d0::t_03eda891ab1732 207-227
+rust/crates/lk-agents-worker/src/server/mod.rs
+  s_ddb6310d5963d0::t_03eda891ab1732 568,1008-1009,1012,1014,1016-1028,1032,1034
+rust/crates/lk-agents-worker/src/ipc/job_run_tests.rs
+  s_ddb6310d5963d0::t_03eda891ab1732 664-748
+rust/crates/lk-agents-worker/src/worker/jobs_tests.rs
+  s_ddb6310d5963d0::t_03eda891ab1732 1233-1235
+rust/Cargo.toml
+  s_ddb6310d5963d0::t_a6c139be189457 63,66,69
+rust/crates/lk-agents-worker/src/ipc/supervisor.rs
+  s_ddb6310d5963d0::t_03eda891ab1732 16,211-214,896
+rust/crates/lk-agents-abi/src/worker/job.rs
+  s_ddb6310d5963d0::t_03eda891ab1732 149-155
+  s_ddb6310d5963d0::t_7ae855a440c1ce 156-157
+rust/Cargo.lock
+  s_ddb6310d5963d0::t_9f8094bbf3aec3 543,1518-1519,1546-1547,1554-1555,1570-1571,1582,1589-1590,1613-1614
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e03394b24c57859ed117157a4877ee03829dd447",
+  "prompts": {},
+  "sessions": {
+    "s_ddb6310d5963d0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ac5d400d-496d-41db-91dc-bf5abf37f2f1",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
