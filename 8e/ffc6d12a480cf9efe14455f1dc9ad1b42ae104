@@ -1,0 +1,28 @@
+tests/host/conftest.py
+  s_ddb6310d5963d0::t_6b62c65ef8a524 99,101
+tests/host/ipc.py
+  s_ddb6310d5963d0::t_6b62c65ef8a524 11,23,29
+tests/host/test_callback_contexts.py
+  s_ddb6310d5963d0::t_96920c3342b0f0 39
+  s_ddb6310d5963d0::t_fe0e75c3c3676b 59
+  s_ddb6310d5963d0::t_68da3965272cca 11,182,194-195,207-210,908-1052
+tests/host/test_job_regressions.py
+  s_ddb6310d5963d0::t_6b62c65ef8a524 8-9,21,26,36-72
+  s_ddb6310d5963d0::t_8eab2522ce2b32 73-74
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8effc6d12a480cf9efe14455f1dc9ad1b42ae104",
+  "prompts": {},
+  "sessions": {
+    "s_ddb6310d5963d0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ac5d400d-496d-41db-91dc-bf5abf37f2f1",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
