@@ -40,8 +40,8 @@ pub(crate) use lk_agents_abi::telemetry::spans::agent_turn::{
     AgentTurn, FunctionTool, LlmNode, LlmNodeEnd, RealtimeInference, RealtimeMetrics, TtsNode,
     TtsNodeEnd,
 };
+pub(crate) use lk_agents_abi::telemetry::spans::common::{CHAT_CHANNEL, VOICE_CHANNEL};
 pub(crate) use lk_agents_abi::telemetry::spans::common::{GenAiOperation, OutputType, ToolType};
-pub(crate) use lk_agents_abi::telemetry::spans::common::{TEXT_CHANNEL, VOICE_CHANNEL};
 pub(crate) use lk_agents_abi::telemetry::spans::inference::{
     RealtimeResponse, RealtimeUsage, RequestSpan, TtsRequestRun, UtcInstant,
 };

@@ -266,7 +266,7 @@ the two fields separately. Each entry decides it once:
 | Entry | Channel | Decided in |
 | --- | --- | --- |
 | Call | `voice` | `ipc/child.rs` (the dispatch, before the thread resolves), `ipc/telemetry.rs::start_job`, `SessionOwner::start` |
-| Text run | the caller's, else `text` | `RunResources::run_cx`, at `run_stream` |
+| Text run | the caller's, else `chat` | `RunResources::run_cx`, at `run_stream` |
 | A2A turn | `policy::channel_of` its message: `delegation` first, then the name it gives, else `a2a` | `Turn::run_message`; the door sets it on `a2a_request` |
 | A2A handler | its batch's last message's; a live handler's own message's | `Turn`, where it opens the handler |
 | Live text turn | its own request's | `text_session::live` keeps the turn's `Cx` |

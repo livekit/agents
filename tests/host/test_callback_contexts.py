@@ -1530,7 +1530,8 @@ async def test_a2a_channel_follows_each_message_on_the_same_thread(
     from livekit.agents.log import _GlobalLogFieldsFilter
 
     logger = logging.getLogger("test.channel")
-    channels = ["sms", "whatsapp", "a2a", "delegation"]
+    # `text` is passed through as any name is: only a run no request started is `chat`.
+    channels = ["sms", "whatsapp", "text", "a2a", "delegation"]
 
     async def handler(ctx: A2ASessionContext) -> object:
         logger.warning("handling")
@@ -1577,7 +1578,7 @@ async def test_a2a_channel_follows_each_message_on_the_same_thread(
 async def test_standalone_text_has_a_channel_without_a_resolved_thread(
     standalone: str, collector: Collector, thread_storage: Storage, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A run no request started is on the text channel, with or without a thread."""
+    """A run no request started is on the chat channel, with or without a thread."""
     store = ContextStore(thread=Thread(thread_storage, "AT_missing"))
     call = llm.FunctionToolCall(name="hello", arguments='{"name":"Sam",}', call_id="call_1")
     agent = Agent(name="desk", instructions="Help.", llm=FakeLLM([call, "ok"]))
@@ -1597,8 +1598,8 @@ async def test_standalone_text_has_a_channel_without_a_resolved_thread(
         r for r in caplog.records if "repaired malformed function-call JSON" in r.getMessage()
     ]
     assert not hasattr(warning, "lk.thread_id")
-    assert getattr(warning, "lk.channel") == "text"
+    assert getattr(warning, "lk.channel") == "chat"
     await collector.exported("agent_run", "llm_request", "function_tool", "app.hello")
     for span in collector.spans.values():
         assert _thread_of(span) is None
-        assert _channel_of(span) == "text", span["name"]
+        assert _channel_of(span) == "chat", span["name"]

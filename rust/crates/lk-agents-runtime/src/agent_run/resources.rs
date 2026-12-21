@@ -260,9 +260,9 @@ impl RunResources {
     /// else of the caller. The thread is the one their storage resolved, else the caller's: a
     /// run on a store bound to another thread reports that thread, and a thread handle with no
     /// opened partition resolves none. The channel is the caller's; a run no request started
-    /// is on the text channel.
+    /// is on the chat channel.
     pub(crate) fn run_cx(&self, caller: &crate::telemetry::Cx) -> crate::telemetry::Cx {
-        let channel = caller.channel().unwrap_or(crate::telemetry::TEXT_CHANNEL);
+        let channel = caller.channel().unwrap_or(crate::telemetry::CHAT_CHANNEL);
         crate::telemetry::Cx::NONE
             .with_thread(self.0.log_scope().thread.as_deref().or(caller.thread()))
             .with_channel(Some(channel))

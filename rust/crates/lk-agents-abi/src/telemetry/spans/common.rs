@@ -33,7 +33,7 @@ pub struct SessionIdentity {
 /// `lk.channel` of a call.
 pub const VOICE_CHANNEL: &str = "voice";
 /// `lk.channel` of a text run no request started.
-pub const TEXT_CHANNEL: &str = "text";
+pub const CHAT_CHANNEL: &str = "chat";
 
 /// The session's recording flags, stamped by the Cloud destination next to the job's identity on
 /// every span and log record: Cloud's ingest decides redaction per record from them.
@@ -71,7 +71,7 @@ pub struct EverySpan {
     /// The resolved conversation thread; omitted before it resolves and when none exists.
     #[attr(log_keys::THREAD_ID)]
     pub thread_id: Option<String>,
-    /// The channel the request arrived on: `voice`, `text`, `delegation`, `a2a` or the one an
+    /// The channel the request arrived on: `voice`, `chat`, `delegation`, `a2a` or the one an
     /// A2A message names.
     #[attr(log_keys::CHANNEL)]
     pub channel: Option<String>,

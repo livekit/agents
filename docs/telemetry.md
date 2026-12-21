@@ -324,7 +324,7 @@ thread:
 | Source | `lk.channel` |
 | --- | --- |
 | Call | `voice` |
-| Text run that no request started | `text` |
+| Text run that no request started | `chat` |
 | A2A delegation | `delegation` |
 | A2A message | the non-empty string it names (`sms`, `whatsapp`, `email`, or your own) |
 | A2A message that names none | `a2a` |
