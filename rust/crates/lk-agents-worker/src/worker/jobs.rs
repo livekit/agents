@@ -318,6 +318,16 @@ impl Worker {
         if !self.active.is_empty() {
             self.queue(migrate_jobs(&self.active), outbox);
         }
+        // A thread resolved while the connection was down was dropped with the outbox, and its
+        // job does not report the same value twice.
+        let resolved: Vec<_> = self
+            .resolved_threads
+            .iter()
+            .map(|(job_id, thread)| update_resolved_thread(job_id, thread))
+            .collect();
+        for update in resolved {
+            self.queue(update, outbox);
+        }
         self.update_idle_target();
         self.send_worker_status(outbox);
     }
@@ -614,6 +624,7 @@ impl Worker {
         if matches!(status, JobStatus::JsSuccess | JobStatus::JsFailed) {
             self.dispositions.insert(job_id.clone(), status);
             self.active.retain(|j| j.job.id != job_id);
+            self.resolved_threads.remove(&job_id);
             self.starting_jobs.remove(&job_id);
         }
     }
@@ -639,6 +650,7 @@ impl Worker {
         }
         if self.active.iter().any(|j| j.job.id == job_id) {
             self.queue(update_resolved_thread(&job_id, &thread), outbox);
+            self.resolved_threads.insert(job_id, thread);
         }
     }
 

@@ -303,6 +303,9 @@ pub struct Worker {
     /// Requests parked until the next load sample, in arrival order.
     awaiting_load: VecDeque<Slot>,
     active: Vec<RunningJobInfo>,
+    /// The thread each active job last resolved: sent again after a reconnect, whose
+    /// disconnect dropped what was queued. Removed with its job.
+    resolved_threads: BTreeMap<JobId, ResolvedThread>,
     next_slot: u32,
     draining: bool,
     drain_reported: bool,
@@ -827,6 +830,7 @@ impl Worker {
             rolling_over: false,
             awaiting_load: VecDeque::new(),
             active: Vec::new(),
+            resolved_threads: BTreeMap::new(),
             next_slot: 0,
 
             draining: false,
