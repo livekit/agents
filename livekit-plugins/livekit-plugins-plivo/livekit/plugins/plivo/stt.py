@@ -47,7 +47,7 @@ from livekit.agents.types import (
 )
 from livekit.agents.utils import AudioBuffer, is_given
 
-from ._recognize_stream import PlivoConnection
+from ._recognize_stream import USER_AGENT, PlivoConnection
 from .log import logger
 from .models import STTLanguages, STTModels
 from .tts import _abort, _api_errors, _open_within
@@ -138,7 +138,7 @@ class STT(stt.STT):
             keyterms=_terms(keyterms),
         )
         credentials = base64.b64encode(f"{auth_id}:{auth_token}".encode()).decode()
-        self._headers = {"Authorization": f"Basic {credentials}"}
+        self._headers = {"Authorization": f"Basic {credentials}", "User-Agent": USER_AGENT}
         self._stt_url = f"{base_url.rstrip('/')}/v1/Account/{auth_id}/STT/"
         self._session = http_session
         self._streams = weakref.WeakSet[SpeechStream]()

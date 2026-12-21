@@ -28,6 +28,9 @@ from livekit.agents import APIConnectionError, APIConnectOptions, stt, utils
 
 from .log import logger
 from .tts import _status_error
+from .version import __version__
+
+USER_AGENT = f"livekit-plugins-plivo/{__version__}"
 
 KEEPALIVE_INTERVAL = 5.0  # the server closes a stream that gets nothing for about 10 s
 _KEEPALIVE = json.dumps({"type": "KeepAlive"})

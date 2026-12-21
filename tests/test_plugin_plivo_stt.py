@@ -19,6 +19,7 @@ from .stt_reconnect import FakeWebSocket, wait_until
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
 
 AUTH = f"Basic {base64.b64encode(b'MA1:token').decode()}"
+HEADERS = {"Authorization": AUTH, "User-Agent": f"livekit-plugins-plivo/{plivo.__version__}"}
 RETRY = APIConnectOptions(max_retry=1, retry_interval=0.1)
 SECOND = rtc.AudioFrame.create(16000, 1, 16000)
 
@@ -115,7 +116,7 @@ async def test_stream_connects_with_the_options_and_basic_auth(session: _Session
 
     url, options = session.requests[0]
     assert url == "wss://api.plivo.com/v1/Account/MA1/STT/Realtime/"
-    assert options["headers"] == {"Authorization": AUTH}
+    assert options["headers"] == HEADERS
     assert options["params"] == {
         "model": "mayna-v1",
         "language": "hi",
@@ -381,7 +382,7 @@ async def test_recognize_posts_a_wav_file(session: _Session) -> None:
     url, options = session.requests[0]
     assert url == "https://api.plivo.com/v1/Account/MA1/STT/"
     assert options["params"] == {"model": "mayna-v1", "language": "en-IN"}
-    assert options["headers"] == {"Authorization": AUTH, "Content-Type": "audio/wav"}
+    assert options["headers"] == {**HEADERS, "Content-Type": "audio/wav"}
     assert options["data"].startswith(b"RIFF")
     data = event.alternatives[0]
     assert (event.request_id, data.text, data.words, data.end_time) == ("r2", "Hi", ["Hi"], 1.0)
