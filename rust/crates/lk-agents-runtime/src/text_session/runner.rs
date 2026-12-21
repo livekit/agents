@@ -307,23 +307,27 @@ impl TextSessionRunner for Runner {
         stream: Arc<Self::Stream>,
         resources: Arc<Self::Resources>,
     ) -> Result<(), Invalid> {
-        stream.bind(resources, || {
-            let updates = self.run_with_output(request, Some(stream.output()))?;
-            let control =
-                self.control.lock().as_ref().cloned().expect("started session owns control");
-            Ok(Box::new(crate::run_stream::input::Session {
-                source: Box::new(updates),
-                usage: control.usage,
-                release: Arc::new(move |delivery| {
-                    control
-                        .release
-                        .try_send(Release {
-                            invocation_id: delivery.invocation_id,
-                            delivered: delivery.messages,
-                        })
-                        .map_err(|e| Invalid(e.to_string()))
-                }),
-            }))
+        // The run's entry: its resources' thread, else its caller's.
+        let scope = resources.log_scope();
+        crate::net::task::starting_in_log_scope(scope, || {
+            stream.bind(resources, || {
+                let updates = self.run_with_output(request, Some(stream.output()))?;
+                let control =
+                    self.control.lock().as_ref().cloned().expect("started session owns control");
+                Ok(Box::new(crate::run_stream::input::Session {
+                    source: Box::new(updates),
+                    usage: control.usage,
+                    release: Arc::new(move |delivery| {
+                        control
+                            .release
+                            .try_send(Release {
+                                invocation_id: delivery.invocation_id,
+                                delivered: delivery.messages,
+                            })
+                            .map_err(|e| Invalid(e.to_string()))
+                    }),
+                }))
+            })
         })
     }
 
@@ -558,7 +562,7 @@ fn start(
         agents,
         request,
         clock: clock.clone(),
-        cx: runner.tracer.root(),
+        cx: crate::telemetry::in_log_thread(runner.tracer.root()),
         spawner: spawner.clone(),
         events_tx,
         progress: progress.clone(),

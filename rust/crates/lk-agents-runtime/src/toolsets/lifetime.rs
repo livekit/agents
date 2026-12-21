@@ -255,9 +255,11 @@ impl Inner {
         let work_cancel = cancel.clone();
         let task = spawner.spawn_settled(
             async move {
+                let thread = crate::telemetry::in_log_thread(telemetry::Cx::NONE);
                 let outcome = match operation {
-                    Operation::Setup => work_hooks.setup(&telemetry::Cx::NONE, work_cancel).await,
-                    Operation::Close => work_hooks.close(&telemetry::Cx::NONE).await,
+                    // Under no span, in the thread their owner logs in.
+                    Operation::Setup => work_hooks.setup(&thread, work_cancel).await,
+                    Operation::Close => work_hooks.close(&thread).await,
                 };
                 *work_result.lock() = Some(outcome);
             },

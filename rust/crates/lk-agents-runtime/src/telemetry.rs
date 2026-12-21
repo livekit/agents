@@ -131,6 +131,13 @@ fn seed() -> u64 {
 }
 
 /// The process tracer.
+/// `cx` in the thread the calling task or call logs in: what a run started with no `Cx` of its
+/// caller's (`run_stream`) inherits, and the thread its own resources resolved.
+pub fn in_log_thread(cx: Cx) -> Cx {
+    let thread = crate::net::task::log_scope().and_then(|scope| scope.thread);
+    cx.with_thread(thread.as_deref())
+}
+
 pub fn tracer() -> Tracer {
     PROCESS.tracer.clone()
 }

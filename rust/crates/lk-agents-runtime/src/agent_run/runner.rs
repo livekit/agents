@@ -68,16 +68,20 @@ impl AgentRunner for Runner {
         stream: Arc<Self::Stream>,
         resources: Arc<Self::Resources>,
     ) -> Result<(), Invalid> {
-        stream.bind(resources, || {
-            let invocation = request.invocation_id.clone();
-            let updates = self.start(request, Some(stream.output()))?;
-            let usage = updates.run.usage();
-            Ok(Box::new(crate::run_stream::input::Direct {
-                source: Box::new(updates),
-                usage,
-                agent: self.definition.name.clone(),
-                invocation,
-            }))
+        // The run's entry: its resources' thread, else its caller's.
+        let scope = resources.log_scope();
+        crate::net::task::starting_in_log_scope(scope, || {
+            stream.bind(resources, || {
+                let invocation = request.invocation_id.clone();
+                let updates = self.start(request, Some(stream.output()))?;
+                let usage = updates.run.usage();
+                Ok(Box::new(crate::run_stream::input::Direct {
+                    source: Box::new(updates),
+                    usage,
+                    agent: self.definition.name.clone(),
+                    invocation,
+                }))
+            })
         })
     }
 
@@ -153,7 +157,7 @@ impl Runner {
         };
         let parent = request.parent.and_then(telemetry::SpanContext::valid);
         let span = telemetry::start(
-            &self.tracer.root().continuing(parent),
+            &telemetry::in_log_thread(self.tracer.root().continuing(parent)),
             telemetry::AgentRun {
                 operation: telemetry::GenAiOperation::InvokeAgent,
                 agent_name: self.definition.name.clone(),
