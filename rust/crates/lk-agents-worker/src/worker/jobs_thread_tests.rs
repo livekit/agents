@@ -6,6 +6,16 @@ fn resolved(thread_id: &str, channel: Option<&str>) -> WorkerCommand {
     WorkerCommand::ResolvedThread { job_id: "a".into(), thread }
 }
 
+/// Waits until the worker's published state satisfies `reached`.
+async fn until_snapshot(handle: &WorkerClient, reached: impl Fn(&Snapshot) -> bool) {
+    let settled = async {
+        while !reached(&handle.snapshot()) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(1), settled).await.expect("the worker's state");
+}
+
 /// The next update of job `a` on the wire.
 async fn next_update(
     sent: &mut UnboundedReceiver<protocol::WorkerMessage>,
@@ -90,6 +100,7 @@ async fn only_a_thread_id_of_a_running_job_reaches_the_server() {
 async fn a_thread_resolved_before_the_launch_receipt_is_sent_once_the_job_is_held() {
     let (mut rig, task) = running(runtime_rig(), 0);
     rig.launch("b").await;
+    while rig.started.try_recv().is_ok() {}
     rig.accept("a").await;
     rig.peer.send(Ok(assignment_message("a"))).unwrap();
     while rig.started.recv().await != Some("launch") {}
@@ -116,20 +127,46 @@ async fn a_thread_resolved_before_the_launch_receipt_is_sent_once_the_job_is_hel
 // report lost with what was queued for the dropped connection.
 #[tokio::test(start_paused = true)]
 async fn a_thread_resolved_while_disconnected_reaches_the_server_after_the_worker_reconnects() {
-    let (mut rig, task) = running(runtime_rig_with_retry(1), 0);
+    let (mut rig, task) = running(runtime_rig_with_retry(8), 0);
     rig.launch("a").await;
+    rig.launch("b").await;
     let thread_id = shortuuid("AT_");
 
     rig.peer.send(Err(TransportError::Failed("lost".into()))).unwrap();
+    until_snapshot(&rig.handle, |worker| !worker.registered).await;
     rig.handle.send(resolved(&thread_id, Some("voice"))).unwrap();
+    // Commands are handled in order: once the other job has ended, the worker has handled the
+    // report, with no connection to write it to.
+    let status = protocol::JobStatus::JsSuccess;
+    rig.handle.send(WorkerCommand::JobStatus { job_id: "b".into(), status }).unwrap();
+    until_snapshot(&rig.handle, |worker| worker.active_jobs == 1).await;
     let _next = rig.next_peer();
-    // Only an update after the new registration counts: one sent on the lost connection is
-    // not what the server keeps hearing for.
     until_sent(&mut rig.sent, |m| matches!(m.message, Some(Sent::Register(_)))).await;
 
     let update = next_update(&mut rig.sent).await;
     assert_eq!(update.status, protocol::JobStatus::JsRunning as i32);
     assert_eq!(update.thread_id, thread_id);
     assert_eq!(update.thread_session_channel, protocol::ThreadSessionChannel::TscVoice as i32);
+    close(rig, task).await;
+}
+
+// The report is written, then the connection drops and the worker registers again. Catches the
+// report repeated: the receiver applies each one as new, over what it heard since.
+#[tokio::test(start_paused = true)]
+async fn a_thread_sent_before_a_disconnect_is_not_sent_again_after_the_reconnect() {
+    let (mut rig, task) = running(runtime_rig_with_retry(1), 0);
+    rig.launch("a").await;
+    let thread_id = shortuuid("AT_");
+    rig.handle.send(resolved(&thread_id, Some("voice"))).unwrap();
+    assert_eq!(next_update(&mut rig.sent).await.thread_id, thread_id);
+
+    let _next = rig.next_peer();
+    rig.peer.send(Err(TransportError::Failed("lost".into()))).unwrap();
+    until_sent(&mut rig.sent, |m| matches!(m.message, Some(Sent::MigrateJob(_)))).await;
+    // A repeat would be queued with the migration, before this later update.
+    let status = protocol::JobStatus::JsSuccess;
+    rig.handle.send(WorkerCommand::JobStatus { job_id: "a".into(), status }).unwrap();
+    let update = next_update(&mut rig.sent).await;
+    assert_eq!((update.status, update.thread_id.as_str()), (status as i32, ""));
     close(rig, task).await;
 }
