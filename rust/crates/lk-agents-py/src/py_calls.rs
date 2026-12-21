@@ -35,11 +35,11 @@ pub mod interfaces {
     #[lk_agents_host_derive::host(interface(module = "traceback", attrs(format_exception)))]
     pub struct TracebackModule;
 
-    /// The host's current OpenTelemetry span and conversation thread, read at an entry and
-    /// activated for a call.
+    /// The host's current OpenTelemetry span and log scope, read at an entry and activated for
+    /// a call.
     #[lk_agents_host_derive::host(interface(
         module = "livekit.agents.telemetry",
-        attrs(_activate, _current, _current_thread)
+        attrs(_activate, _current, _current_log_scope)
     ))]
     pub struct TelemetryModule;
 
@@ -56,6 +56,7 @@ use lk_agents_abi::invoke::HostEntry;
 use lk_agents_abi::invoke::HostNotices;
 use lk_agents_abi::invoke::Refusal;
 use lk_agents_abi::telemetry;
+use lk_agents_runtime::net::task::LogScope;
 use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -529,24 +530,32 @@ pub type HostCall = Box<dyn for<'py> FnOnce(Python<'py>) -> PyResult<Invocation<
 pub type Invocation<'py> =
     (Bound<'py, PyAny>, Bound<'py, PyTuple>, Option<Bound<'py, pyo3::types::PyDict>>);
 
-/// A copy of `ctx` with `span` the current OpenTelemetry span and `thread` the current
-/// conversation thread (`None` keeps the copy's own): what a host call runs in, and the stream it
+/// A copy of `ctx` with `span` the current OpenTelemetry span and `scope` the current log scope
+/// (a field it leaves unset keeps the copy's own): what a host call runs in, and the stream it
 /// returns is pulled in.
 fn copy_in_span<'py>(
     py: Python<'py>,
     ctx: &Bound<'py, PyAny>,
     span: Option<telemetry::record::SpanContext>,
-    thread: Option<&str>,
+    scope: &LogScope,
 ) -> PyResult<Bound<'py, PyAny>> {
     let ctx = access::Context::copy(ctx)?.call0()?;
-    if span.is_some() || thread.is_some() {
+    if span.is_some() || *scope != LogScope::default() {
         let activate = telemetry_hook(py, &ACTIVATE, access::TelemetryModule::_activate)?;
         let span = span
             .map(|span| crate::generated::records::telemetry::span_context_to_py(py, span))
             .transpose()?;
-        access::Context::run(&ctx)?.call1((activate, span, thread))?;
+        let (thread, job_id) = (scope.thread.as_deref(), scope.job_id.as_deref());
+        access::Context::run(&ctx)?.call1((activate, span, thread, job_id))?;
     }
     Ok(ctx)
+}
+
+/// What a host call made under a `Cx` in `thread` activates: that thread, and the job the
+/// calling task logs for.
+pub(crate) fn activation(thread: Option<&str>) -> LogScope {
+    let job_id = lk_agents_runtime::net::task::log_scope().and_then(|scope| scope.job_id);
+    LogScope { thread: thread.map(Arc::from), job_id }
 }
 
 /// What an entered host call returned, and the `(loop, contextvars.Context)` it ran in.
@@ -565,7 +574,7 @@ impl Called {
             Some(pair) => pair.clone_ref(py),
             None => {
                 let (event_loop, ctx) = captured_pair(py, captured)?;
-                let ctx = copy_in_span(py, &ctx, None, None)?;
+                let ctx = copy_in_span(py, &ctx, None, &LogScope::default())?;
                 pyo3::types::PyTuple::new(py, [event_loop, ctx])?.into_any().unbind()
             }
         };
@@ -575,10 +584,10 @@ impl Called {
 
 static ACTIVATE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static CURRENT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static CURRENT_THREAD: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static CURRENT_LOG_SCOPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
-/// A hook of `livekit.agents.telemetry` (`_activate`, `_current`, `_current_thread`), resolved
-/// once.
+/// A hook of `livekit.agents.telemetry` (`_activate`, `_current`, `_current_log_scope`),
+/// resolved once.
 fn telemetry_hook<'py>(
     py: Python<'py>,
     slot: &'static PyOnceLock<Py<PyAny>>,
@@ -605,25 +614,40 @@ fn current_span(py: Python<'_>) -> Option<telemetry::record::SpanContext> {
     crate::generated::records::telemetry::span_context_from_py(&current).ok()?.valid()
 }
 
-/// The conversation thread of the calling context: the one context variable an entry sets, read
-/// with one call to its `get`. `None` before a thread resolves and outside any entry.
-fn current_thread(py: Python<'_>) -> Option<String> {
-    let current =
-        telemetry_hook(py, &CURRENT_THREAD, access::TelemetryModule::_current_thread).ok()?;
-    current.call0().ok()?.extract().ok()?
+/// The log scope of the calling context: the one context variable a host call's activation
+/// sets, read with one call to its `get`. Empty outside any entry.
+fn current_log_scope(py: Python<'_>) -> LogScope {
+    let read = || {
+        let current =
+            telemetry_hook(py, &CURRENT_LOG_SCOPE, access::TelemetryModule::_current_log_scope)?;
+        current.call0()?.extract::<(Option<String>, Option<String>)>()
+    };
+    let (thread, job_id) = read().unwrap_or_default();
+    LogScope::new(thread.as_deref(), job_id.as_deref())
 }
 
-/// Starts `call` in a copy of `context` with `span` and `thread` current; the pair it runs in is
+/// A synchronous `_core` call, run without the GIL in its caller's log scope: a task it spawns
+/// logs for that caller, as one spawned under an awaited call does.
+pub fn detached<T, F>(py: Python<'_>, call: F) -> T
+where
+    F: FnOnce() -> T + Send,
+    T: Send,
+{
+    let scope = current_log_scope(py);
+    py.detach(|| lk_agents_runtime::net::task::starting_in_log_scope(scope, call))
+}
+
+/// Starts `call` in a copy of `context` with `span` and `scope` current; the pair it runs in is
 /// returned with its value.
 pub(crate) fn start_call(
     context: &HostRef,
     span: Option<telemetry::record::SpanContext>,
-    thread: Option<&str>,
+    scope: &LogScope,
     call: HostCall,
 ) -> PyResult<(Started, Py<PyAny>)> {
     Python::attach(|py| {
         let (event_loop, ctx) = captured_pair(py, context)?;
-        let ctx = copy_in_span(py, &ctx, span, thread)?;
+        let ctx = copy_in_span(py, &ctx, span, scope)?;
         let started = start_in(py, &event_loop, &ctx, move |py| {
             let (callable, arguments, keywords) = call(py)?;
             callable.call(arguments, keywords.as_ref())
@@ -651,9 +675,9 @@ impl HostEntry for Entry {
         call: HostCall,
     ) -> BoxFuture<'static, PyResult<Called>> {
         let context = context.clone();
-        let thread = thread.map(str::to_owned);
+        let scope = activation(thread);
         Box::pin(async move {
-            let (mut started, ran_in) = start_call(&context, span, thread.as_deref(), call)?;
+            let (mut started, ran_in) = start_call(&context, span, &scope, call)?;
             let value = started.settled().await?;
             Ok(Called { value, ran_in: Some(ran_in) })
         })
@@ -668,12 +692,12 @@ impl HostEntry for Entry {
         cancel: Arc<dyn lk_agents_abi::invoke::Cancellation>,
     ) -> BoxFuture<'static, PyResult<Called>> {
         let context = context.clone();
-        let thread = thread.map(str::to_owned);
+        let scope = activation(thread);
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(pyo3::exceptions::asyncio::CancelledError::new_err(()));
             }
-            let (mut started, ran_in) = start_call(&context, span, thread.as_deref(), call)?;
+            let (mut started, ran_in) = start_call(&context, span, &scope, call)?;
             let value = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
@@ -709,11 +733,12 @@ pub fn entered() -> lk_agents_abi::invoke::CallContext {
 /// The caller's span, job and conversation thread at a `_core` call's entry, recording to the
 /// process tracer: the requests the call makes carry that job's identity.
 pub fn entry_cx() -> PyResult<telemetry::Cx> {
-    let (caller, job, thread) = Python::attach(|py| {
-        Ok::<_, PyErr>((current_span(py), current_job(py)?, current_thread(py)))
+    let (caller, job, scope) = Python::attach(|py| {
+        Ok::<_, PyErr>((current_span(py), current_job(py)?, current_log_scope(py)))
     })?;
+    // The scope's job is a log field: only a started job's own run records for it.
     let cx = lk_agents_runtime::telemetry::tracer().root().continuing(caller).with_job(job);
-    Ok(cx.with_thread(thread.as_deref()))
+    Ok(cx.with_thread(scope.thread.as_deref()))
 }
 
 /// The job of the calling context: its `JobContext`'s run, once that run started its trace.
@@ -846,7 +871,7 @@ fn deliver(py: Python<'_>, notices: &Notices) {
 /// A Rust future as the awaitable a `_core` coroutine method returns, polled on the process
 /// runtime. The future, and every task it spawns, is driven by this entry: the loop and context
 /// it resolves on are the host context a proxy taken with no running loop calls in, and the
-/// caller's conversation thread is the one its log lines carry.
+/// caller's log scope is the one its log lines carry.
 pub fn future_into_py<F, T>(py: Python<'_>, fut: F) -> PyResult<Bound<'_, PyAny>>
 where
     F: Future<Output = PyResult<T>> + Send + 'static,
@@ -871,8 +896,8 @@ where
     let pair = PyTuple::new(py, [locals.event_loop(py), locals.context(py)])?;
     let entered = crate::py_objects::retain(pair.into_any().unbind());
     let started = Arc::new(Children::default());
-    let fut = lk_agents_runtime::net::task::in_log_thread(
-        current_thread(py).as_deref(),
+    let fut = lk_agents_runtime::net::task::in_log_scope(
+        current_log_scope(py),
         STARTED.scope(started.clone(), fut),
     );
     let fut = lk_agents_runtime::net::task::in_host_context(entered, fut);

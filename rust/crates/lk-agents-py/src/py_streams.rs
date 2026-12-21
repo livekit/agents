@@ -416,9 +416,9 @@ impl lk_agents_abi::invoke::HostEntry for StreamCall {
         call: crate::py_calls::HostCall,
     ) -> lk_agents_abi::BoxFuture<'static, PyResult<crate::py_calls::Called>> {
         let context = context.clone();
-        let thread = thread.map(str::to_owned);
+        let scope = crate::py_calls::activation(thread);
         Box::pin(async move {
-            let started = crate::py_calls::start_call(&context, span, thread.as_deref(), call)?;
+            let started = crate::py_calls::start_call(&context, span, &scope, call)?;
             UnclaimedStream(Some(started)).settle().await
         })
     }

@@ -16,6 +16,6 @@ type LoggingImpl = <crate::generated::implementations::Selected as super::Implem
 /// it at their boundaries; the interpreter's exit calls it.
 #[pyfunction]
 pub fn flush_logs(py: Python<'_>) -> PyResult<()> {
-    py.detach(<LoggingImpl as ::lk_agents_abi::invoke::Logging>::flush_logs);
+    crate::py_calls::detached(py, <LoggingImpl as ::lk_agents_abi::invoke::Logging>::flush_logs);
     Ok(())
 }

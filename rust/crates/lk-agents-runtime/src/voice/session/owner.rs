@@ -267,9 +267,9 @@ impl Inner {
         // The session's entry: the thread its storage resolved, else its caller's.
         startup.trace = startup.trace.with_thread(ready.thread());
         let opened = self.clone();
-        let thread = ready.thread().map(str::to_owned);
+        let scope = crate::net::task::LogScope::new(ready.thread(), None);
         let start = async move { opened.start_ready(startup).await };
-        crate::net::task::in_log_thread(thread.as_deref(), start).await
+        crate::net::task::in_log_scope(scope, start).await
     }
 
     async fn start_ready(self: &Arc<Self>, startup: Startup) -> Result<(), StartFailed> {
@@ -604,12 +604,10 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
                 let _ = self.0.startup.set(startup.clone());
                 let inner = self.0.clone();
                 let open_tx = self.0.open_tx.lock().take();
-                // Spawned by a synchronous call: the task takes its caller's thread from `cx`.
-                let callers = startup.trace.thread().map(str::to_owned);
                 self.0.tasks.spawn(
                     spawner.as_ref(),
                     "session startup",
-                    crate::net::task::in_log_thread(callers.as_deref(), async move {
+                    Box::pin(async move {
                         let result = inner.open(startup).await;
                         if let Err(error) = &result {
                             inner.start_failed(error);

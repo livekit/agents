@@ -301,9 +301,10 @@ impl Inner {
             telemetry::start(&self.tracer.root(), telemetry::JobEntrypoint::default())
         });
         let _ = self.entry.set(span.cx().clone());
-        // The call's entry: every task of the job logs in its thread.
-        let thread = span.cx().thread().map(str::to_owned);
-        lk_agents_net::task::in_log_thread(thread.as_deref(), self.run_job(span)).await
+        // The call's entry: every task of the job logs its thread and job.
+        let job_id = span.cx().job().map(|job| job.0.as_str());
+        let scope = lk_agents_net::task::LogScope::new(span.cx().thread(), job_id);
+        lk_agents_net::task::in_log_scope(scope, self.run_job(span)).await
     }
 
     async fn run_job(

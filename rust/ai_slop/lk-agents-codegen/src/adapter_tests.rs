@@ -508,7 +508,7 @@ fn pure_wire_string_enum_map_keys_emit_in_the_rust_map_order_and_reject_host_inp
     let code = &adapters.iter().find(|out| out.path == "llm.rs").unwrap().text;
     assert!(
         code.contains(
-            "let out = py.detach(<MatrixImpl as ::lk_agents_abi::llm::class::Matrix>::values);"
+            "let out = crate::py_calls::detached(py, <MatrixImpl as ::lk_agents_abi::llm::class::Matrix>::values);"
         ) && code.contains("for (k, x) in out {"),
         "the adapter must retain the native enum-keyed map: {code}"
     );

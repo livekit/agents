@@ -81,7 +81,7 @@ def _add_thread(record: logging.LogRecord, fallback: str | None = None) -> None:
     # `fallback` fills only a missing value.
     from .telemetry import _thread
 
-    if (thread := _thread.get()) is not None:
+    if (thread := _thread()) is not None:
         record.__dict__[semconv.LK_THREAD_ID] = thread
     elif fallback is not None:
         record.__dict__.setdefault(semconv.LK_THREAD_ID, fallback)

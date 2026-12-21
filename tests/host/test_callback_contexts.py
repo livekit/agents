@@ -1050,3 +1050,44 @@ async def test_a_native_warning_from_a_synchronously_started_task_carries_the_jo
     await run_job(entrypoint, job, storage=thread_storage)
     record = next(r for r in caplog.records if "audio input failed" in r.getMessage())
     assert getattr(record, "lk.thread_id", None) == thread_id
+    assert getattr(record, "job_id", None) == "AJ_native"
+
+
+async def test_a_text_run_in_a_job_logs_the_jobs_id_without_joining_its_recording(
+    collector: Collector,
+    run_job: RunJob,
+    thread_storage: Storage,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A run started inside a job logs for that job: a warning the core logs from the run's own
+    task names the job and its thread. The job id is a log field only: the run's spans are not
+    recorded for the job."""
+    thread_id = (await thread_storage.threads.create_thread()).thread_id
+    call = llm.FunctionToolCall(name="hello", arguments='{"name":"Sam",}', call_id="call_1")
+    agent = Agent(name="desk", instructions="Help.", llm=FakeLLM([call, "ok"]))
+
+    @agent.tool
+    async def hello(name: str) -> str:
+        """Say hello."""
+        return name
+
+    async def entrypoint(ctx: JobContext) -> None:
+        await agent.run("go")
+        ctx.shutdown("done")
+
+    job = agent_proto.Job(id="AJ_text", thread_id=thread_id)
+    job.room.sid = "RM_text"
+    await run_job(entrypoint, job, storage=thread_storage)
+    _core.flush_logs()
+    [warning] = [
+        r for r in caplog.records if "repaired malformed function-call JSON" in r.getMessage()
+    ]
+    assert getattr(warning, "job_id", None) == "AJ_text"
+    assert getattr(warning, "lk.thread_id", None) == thread_id
+    await collector.exported("job_entrypoint", "agent_run")
+    stamped = {
+        span["name"]: "job_id" in {a["key"] for a in span.get("attributes", [])}
+        for span in collector.spans.values()
+        if span["name"] in ("job_entrypoint", "agent_run")
+    }
+    assert stamped == {"job_entrypoint": True, "agent_run": False}

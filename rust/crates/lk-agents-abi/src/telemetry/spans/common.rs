@@ -175,6 +175,8 @@ pub const GENAI_CONTENT: &[&str] = &[
 pub mod log_keys {
     /// The resolved conversation thread, on spans, log lines and Cloud measurements.
     pub const THREAD_ID: &str = "lk.thread_id";
+    /// The job a log line belongs to.
+    pub const JOB_ID: &str = "job_id";
     pub const USER_INPUT: &str = "lk.pii.user_input";
     pub const RAW_ARGUMENTS: &str = "lk.pii.raw_arguments";
     pub const REPAIRED: &str = "lk.pii.repaired";

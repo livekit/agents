@@ -114,24 +114,23 @@ impl InferenceVad {
                 },
             )?,
         };
-        let out = py
-            .detach(|| {
-                <InferenceVadImpl as ::lk_agents_abi::vad::inference::InferenceVad>::new(
-                    &env,
-                    label,
-                    model_factory,
-                    model,
-                    min_speech_duration,
-                    min_silence_duration,
-                    prefix_padding_duration,
-                    max_buffered_speech,
-                    activation_threshold,
-                    deactivation_threshold,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::Invalid| {
-                <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <InferenceVadImpl as ::lk_agents_abi::vad::inference::InferenceVad>::new(
+                &env,
+                label,
+                model_factory,
+                model,
+                min_speech_duration,
+                min_silence_duration,
+                prefix_padding_duration,
+                max_buffered_speech,
+                activation_threshold,
+                deactivation_threshold,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
     }
 
@@ -139,7 +138,7 @@ impl InferenceVad {
     fn model<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <InferenceVadImpl as ::lk_agents_abi::vad::inference::InferenceVad>::model(engine)
         });
         crate::generated::records::inference_models::vad_models_to_py(py, out)
@@ -149,7 +148,7 @@ impl InferenceVad {
     fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <InferenceVadImpl as ::lk_agents_abi::vad::inference::InferenceVad>::capabilities(
                 engine,
             )
@@ -190,7 +189,7 @@ impl InferenceVad {
         let deactivation_threshold = deactivation_threshold.map(|value| {
             crate::py_values::number_from_py::<f64>(value.as_any(), "deactivation_threshold")
         })?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <InferenceVadImpl as ::lk_agents_abi::vad::inference::InferenceVad>::update_options(
                 engine,
                 min_speech_duration,
@@ -208,7 +207,9 @@ impl InferenceVad {
     fn min_silence_duration(&self, py: Python<'_>) -> PyResult<f64> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| <InferenceVadImpl as ::lk_agents_abi::vad::inference::InferenceVad>::min_silence_duration(engine));
+        let out = crate::py_calls::detached(py, || {
+            <InferenceVadImpl as ::lk_agents_abi::vad::inference::InferenceVad>::min_silence_duration(engine)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -217,7 +218,14 @@ impl InferenceVad {
     fn stream(&self, py: Python<'_>) -> PyResult<InferenceVadStream> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| <InferenceVadImpl as ::lk_agents_abi::vad::inference::InferenceVad>::stream(engine)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <InferenceVadImpl as ::lk_agents_abi::vad::inference::InferenceVad>::stream(engine)
+        })
+        .map_err(|e: ::lk_agents_abi::errors::ProviderError| {
+            <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok({
             let (sink, source) = out.split();
             InferenceVadStream(
