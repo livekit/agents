@@ -49,9 +49,9 @@ struct Partition {
 }
 
 impl SessionStorage {
-    /// The thread the call was given.
-    pub(super) fn supplied_thread(&self) -> Option<&str> {
-        self.thread_id.as_deref()
+    /// The thread the call's partition opened on; `None` before it opens and in memory.
+    pub(super) fn resolved_thread(&self) -> Option<&str> {
+        self.opened.get()?.thread()
     }
 
     /// The call's agent, which the spans of a start that failed before its session ran name.
