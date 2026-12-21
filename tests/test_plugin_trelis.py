@@ -151,8 +151,14 @@ async def test_stt_recognize_stream_lifecycle() -> None:
 
     stt = STT(api_key="tk_live_test", language="en", turn_detection="manual")
 
-    async def fake_connect(url: str, headers: dict[str, str], *, timeout: float) -> _FakeWebSocket:
-        del timeout
+    async def fake_connect(
+        url: str,
+        headers: dict[str, str],
+        *,
+        timeout: float,
+        liveness_timeout: float | None = None,
+    ) -> _FakeWebSocket:
+        del timeout, liveness_timeout
         connect_calls.append((url, headers))
         return fake_ws
 
@@ -231,8 +237,14 @@ async def test_stt_sync_recognize_and_legacy_stream_pcm16() -> None:
         ]
     )
 
-    async def fake_connect(url: str, headers: dict[str, str], *, timeout: float) -> _FakeWebSocket:
-        del url, headers, timeout
+    async def fake_connect(
+        url: str,
+        headers: dict[str, str],
+        *,
+        timeout: float,
+        liveness_timeout: float | None = None,
+    ) -> _FakeWebSocket:
+        del url, headers, timeout, liveness_timeout
         return fake_ws
 
     stt._connect_ws = fake_connect  # type: ignore[method-assign]
@@ -247,6 +259,70 @@ async def test_stt_sync_recognize_and_legacy_stream_pcm16() -> None:
     ]
     assert legacy_events[0].text == "Legacy stream."
     await http.aclose()
+
+
+async def test_stt_stream_pcm16_emits_before_input_ends_and_supports_base_url_free_http() -> None:
+    seen_urls: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(req.url))
+        return httpx.Response(
+            200, json={"request_id": "req_sync_2", "text": "Hi.", "language": "en"}
+        )
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    stt = STT(api_key="tk_live_test", http_client=http)
+    ev = await stt.recognize(_pcm_frame(1600, 16000), conn_options=APIConnectOptions(max_retry=0))
+    assert seen_urls == ["https://api.trelis.com/v1/audio/transcriptions"]
+    assert ev.alternatives[0].text == "Hi."
+    await http.aclose()
+
+    release_input = asyncio.Event()
+    incoming: asyncio.Queue[str | None] = asyncio.Queue()
+
+    class _LiveFakeWS:
+        async def send(self, data: Any) -> None:
+            if isinstance(data, bytes):
+                await incoming.put(json.dumps({"type": "turn.update", "text": "live partial"}))
+            elif data == "done":
+                await incoming.put(json.dumps({"type": "done"}))
+                await incoming.put(None)
+
+        async def close(self) -> None:
+            await incoming.put(None)
+
+        def __aiter__(self) -> _LiveFakeWS:
+            return self
+
+        async def __anext__(self) -> str:
+            item = await incoming.get()
+            if item is None:
+                raise StopAsyncIteration
+            return item
+
+    async def fake_connect(
+        url: str,
+        headers: dict[str, str],
+        *,
+        timeout: float,
+        liveness_timeout: float | None = None,
+    ) -> _LiveFakeWS:
+        del url, headers, timeout, liveness_timeout
+        return _LiveFakeWS()
+
+    stt._connect_ws = fake_connect  # type: ignore[method-assign]
+
+    async def _live_frames() -> AsyncIterator[bytes]:
+        yield b"\x00\x01" * 160
+        await release_input.wait()
+
+    got: list[SpeechEventType] = []
+    async for item in stt.stream_pcm16(_live_frames()):
+        got.append(item.type)
+        if item.type is SpeechEventType.INTERIM_TRANSCRIPT:
+            assert item.text == "live partial"
+            release_input.set()
+    assert got == [SpeechEventType.INTERIM_TRANSCRIPT, SpeechEventType.END_OF_SPEECH]
 
 
 def test_tts_model_aware_sample_rates_and_request_body() -> None:
