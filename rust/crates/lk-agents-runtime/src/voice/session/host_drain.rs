@@ -271,10 +271,6 @@ fn turn_edits(
     edits
 }
 
-#[cfg(test)]
-#[path = "host_drain_tests.rs"]
-mod tests;
-
 /// Tells the job of a primary session whether the participant it links is a SIP one; an unlink
 /// leaves none linked. A session that is not its job's primary holds no run.
 pub(super) fn report_link(
@@ -289,3 +285,7 @@ pub(super) fn report_link(
         _ => {}
     }
 }
+
+#[cfg(test)]
+#[path = "host_drain_tests.rs"]
+mod tests;
