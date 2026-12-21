@@ -534,6 +534,27 @@ async fn cloud_metrics_omit_the_thread_of_a_job_without_one() {
     assert_eq!(attr(labels, "lk.channel"), None);
 }
 
+// Catches: the exporter assuming every recording belongs to a voice call.
+#[tokio::test]
+async fn cloud_metrics_use_only_the_recording_channel() {
+    for channel in [Some("sms"), None] {
+        let (url, mut rx) = endpoint(ok).await;
+        let exporter = exporter(Limits::default());
+        exporter.configure_cloud(cloud(&url));
+        let mut session = identity("AJ_1");
+        session.channel = channel.map(str::to_owned);
+        exporter.open_job(key("AJ_1"), session);
+        exporter.register_job(&key("AJ_1"), recording());
+        exporter.record(counter(Some("AJ_1"), 1));
+        assert!(exporter.flush(None, LIMIT).await);
+
+        let (_, points) = sums(&received(&mut rx)[0]);
+        let labels = &points[0].1;
+        assert_eq!(attr(labels, "lk.channel").cloned(), channel.and_then(string));
+        assert_eq!(attr(labels, "lk.thread_id").cloned(), string("AT_1"));
+    }
+}
+
 // Catches: a full queue blocking or growing instead of dropping.
 #[tokio::test]
 async fn a_full_queue_drops() {

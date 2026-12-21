@@ -678,7 +678,10 @@ mod tests {
             in_log_scope(LogScope::of(&cx), async { log_scope() }).await
         });
         let turn = turn.await.unwrap();
-        assert_eq!((turn.thread.as_deref(), turn.channel.as_deref()), (Some("AT_turn"), Some("sms")));
+        assert_eq!(
+            (turn.thread.as_deref(), turn.channel.as_deref()),
+            (Some("AT_turn"), Some("sms"))
+        );
 
         let call = LogScope::new(Some("AT_call"), None);
         let from_call =
