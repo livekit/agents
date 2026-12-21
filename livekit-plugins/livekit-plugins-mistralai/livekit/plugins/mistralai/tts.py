@@ -419,35 +419,72 @@ class SynthesizeStream(tts.SynthesizeStream):
     async def _send_text(
         self, conn: RealtimeSpeechConnection, text: str, flushed: asyncio.Event
     ) -> tuple[bool, str]:
-        """Send the text of a request up to the end of the segment. Returns whether the request
-        was cut short, so that the segment goes on, and the part of the text which didn't fit in
-        it, to send first in the next request."""
+        """Send the text of a request up to the end of the segment, coalescing queued chunks into
+        one append per `_APPEND_INTERVAL_S` and riding trailing text on `input_text.flush`. Returns
+        whether the request was cut short, so that the segment goes on, and the part of the text
+        which didn't fit in it, to send first in the next request."""
         self._mark_started()
         head, rest = _cut(text, _MAX_REQUEST_CHARS, force=True)
-        await conn.send_text(head)
-        sent = len(head)
+        pending = head
+        taken = len(head)
         split = bool(rest)
 
         if not split:
-            async for item in self._input_ch:
-                if isinstance(item, self._FlushSentinel):
+            loop = asyncio.get_running_loop()
+            due = loop.time() + _APPEND_INTERVAL_S
+            while True:
+                item = await self._next_input(due if pending else None)
+                if isinstance(item, _AppendDue):
+                    await conn.send_text(pending)
+                    pending = ""
+                    due = loop.time() + _APPEND_INTERVAL_S
+                    continue
+                if not isinstance(item, str):
                     break
 
-                head, rest = _cut(item, _MAX_REQUEST_CHARS - sent, force=False)
-                if head:
-                    await conn.send_text(head)
-                    sent += len(head)
+                chunk_head, chunk_rest = _cut(item, _MAX_REQUEST_CHARS - taken, force=False)
+                if chunk_head:
+                    if not pending:
+                        due = loop.time() + _APPEND_INTERVAL_S
+                    pending += chunk_head
+                    taken += len(chunk_head)
                 if (
-                    rest
-                    or sent >= _MAX_REQUEST_CHARS
-                    or (sent >= _SPLIT_AFTER_CHARS and head.rstrip(" ").endswith(_SENTENCE_ENDS))
+                    chunk_rest
+                    or taken >= _MAX_REQUEST_CHARS
+                    or (
+                        taken >= _SPLIT_AFTER_CHARS
+                        and chunk_head.rstrip(" ").endswith(_SENTENCE_ENDS)
+                    )
                 ):
+                    rest = chunk_rest
                     split = True
                     break
 
-        await conn.flush()
+        await conn.flush(pending or None)
         flushed.set()
         return split, rest
+
+    async def _next_input(
+        self, due: float | None
+    ) -> str | tts.SynthesizeStream._FlushSentinel | _AppendDue | None:
+        if not self._input_ch.empty():
+            return self._input_ch.recv_nowait()
+        if self._input_ch.closed:
+            return None
+        if due is None:
+            try:
+                return await self._input_ch.recv()
+            except utils.aio.ChanClosed:
+                return None
+        remaining = due - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return _AppendDue()
+        try:
+            return await asyncio.wait_for(self._input_ch.recv(), timeout=remaining)
+        except (asyncio.TimeoutError, TimeoutError):
+            return _AppendDue()
+        except utils.aio.ChanClosed:
+            return None
 
     async def _recv_audio(
         self,
@@ -474,6 +511,10 @@ class SynthesizeStream(tts.SynthesizeStream):
                 return usage
             elif event_type == "error":
                 raise _realtime_error(event)
+
+
+class _AppendDue:
+    """Marker returned when the coalescing window elapses with no further queued input."""
 
 
 class _Float32ToInt16:
@@ -519,6 +560,7 @@ def _realtime_error(event: dict[str, Any]) -> APIStatusError:
     )
 
 
+_APPEND_INTERVAL_S = 0.05
 _SPLIT_AFTER_CHARS = 1500
 _MAX_REQUEST_CHARS = 2500
 _SENTENCE_ENDS = (".", "!", "?", "…", "\n")
