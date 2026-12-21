@@ -118,9 +118,10 @@ impl TextSessionRunner {
             .cast::<super::agent::CoreRunResources>()
             .map(|value| ::std::sync::Arc::clone(&value.get().0))
             .map_err(::pyo3::PyErr::from)?;
+        let cx = crate::py_calls::entry_cx()?;
         crate::py_calls::detached(py, || {
             <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::run_stream(
-                &self.0, request, stream, resources,
+                &self.0, request, stream, resources, cx,
             )
         })
         .map_err(|e: ::lk_agents_abi::errors::Invalid| {

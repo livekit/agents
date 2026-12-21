@@ -59,7 +59,7 @@ impl AgentRunner for Runner {
     }
 
     fn run(&self, request: RunRequest) -> Result<Updates, Invalid> {
-        self.start(request, None)
+        self.start(request, None, None)
     }
 
     fn run_stream(
@@ -67,13 +67,15 @@ impl AgentRunner for Runner {
         request: RunRequest,
         stream: Arc<Self::Stream>,
         resources: Arc<Self::Resources>,
+        cx: telemetry::Cx,
     ) -> Result<(), Invalid> {
-        // The run's entry: its resources' thread, else its caller's.
-        let scope = resources.log_scope();
+        // The run's entry: its thread is decided here, and its log scope mirrors it.
+        let thread = resources.run_thread(&cx);
+        let scope = crate::net::task::LogScope::new(thread.as_deref(), None);
         crate::net::task::starting_in_log_scope(scope, || {
             stream.bind(resources, || {
                 let invocation = request.invocation_id.clone();
-                let updates = self.start(request, Some(stream.output()))?;
+                let updates = self.start(request, Some(stream.output()), thread.as_deref())?;
                 let usage = updates.run.usage();
                 Ok(Box::new(crate::run_stream::input::Direct {
                     source: Box::new(updates),
@@ -132,6 +134,7 @@ impl Runner {
         &self,
         request: RunRequest,
         fallback: Option<super::output::Target>,
+        thread: Option<&str>,
     ) -> Result<Updates, Invalid> {
         let target = request.output.clone().map(super::output::Target::Handler).or(fallback);
         let ChatItem::Message(mut message) = request.message else {
@@ -157,7 +160,7 @@ impl Runner {
         };
         let parent = request.parent.and_then(telemetry::SpanContext::valid);
         let span = telemetry::start(
-            &telemetry::in_log_thread(self.tracer.root().continuing(parent)),
+            &self.tracer.root().continuing(parent).with_thread(thread),
             telemetry::AgentRun {
                 operation: telemetry::GenAiOperation::InvokeAgent,
                 agent_name: self.definition.name.clone(),

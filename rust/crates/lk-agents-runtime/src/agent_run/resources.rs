@@ -256,11 +256,11 @@ async fn wait(reply: &Reply) -> Outcome {
 }
 
 impl RunResources {
-    /// The log scope of a run on these resources: the thread their storage resolved. A run on a
-    /// store bound to another thread reports that thread, not its caller's; a thread handle
-    /// with no opened partition resolves none, and the run keeps its caller's.
-    pub(crate) fn log_scope(&self) -> crate::net::task::LogScope {
-        self.0.log_scope()
+    /// The thread of a run on these resources that `caller` starts: the one their storage
+    /// resolved, else the caller's. A run on a store bound to another thread reports that
+    /// thread; a thread handle with no opened partition resolves none.
+    pub(crate) fn run_thread(&self, caller: &crate::telemetry::Cx) -> Option<Arc<str>> {
+        self.0.log_scope().thread.or_else(|| caller.thread().map(Arc::from))
     }
 }
 

@@ -246,11 +246,14 @@ does:
 | Python → Rust call, its tasks | the same variable becomes the native log scope: `future_into_py` scopes an awaited call's future, `py_calls::detached` scopes a synchronous call, so a task either spawns logs for its caller |
 | Rust task spawn | `TokioSpawner` gives a spawned task the log scope of the task or call that spawned it |
 
-A run's `Cx` does not cross `run_stream`, which takes none: the run reads its thread from the
-log scope of the call that starts it (`telemetry::in_log_thread`), where its resources' thread
-is nested over its caller's. A run through Rust's `run()` has no thread. A toolset's setup and
-close run under no span and take the thread the same way. `Toolset.for_run` runs in the
-caller's own code before the run opens its store, so it sees the caller's thread.
+`run_stream` takes its caller's `Cx` and decides the run's thread once: the one the run's
+resources resolved, else the caller's. It takes nothing else from that `Cx`, so the run stays
+outside the caller's job, and its log scope is built from the result. A run through Rust's
+`run()` has no thread. A toolset's lifetime is shared by its acquirers and holds no `Cx`: its
+setup and close run under no span, in the thread of the log scope their owner's entry built
+(`toolsets::lifetime::hook_cx`, the one place a thread is read back from the scope).
+`Toolset.for_run` runs in the caller's own code before the run opens its store, so it sees the
+caller's thread.
 
 `Cx.thread` is telemetry only: no storage, routing or delegation code reads it.
 
