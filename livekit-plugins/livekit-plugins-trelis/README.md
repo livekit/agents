@@ -39,6 +39,8 @@ multispeaker_stt = trelis.STT(
 )
 ```
 
+For `STT.stream()`, an explicit LiveKit worker proxy setting takes precedence. Otherwise, `WSS_PROXY` (or `WS_PROXY` for plain WebSockets) can specify an HTTP or HTTPS proxy, subject to `NO_PROXY`. SOCKS URLs are unsupported and leave the worker's normal routing in place.
+
 ### Features
 
 - Always-warm 480 ms causal streaming across 20 core languages (46 hosted including Irish `ga`) via `streaming-transcription` (latest `streaming-transcription-1`).
