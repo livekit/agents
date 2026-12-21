@@ -1,0 +1,32 @@
+python/livekit-agents/livekit/agents/job.py
+  s_ddb6310d5963d0::t_e82a5d3eadf4ad 45,167-169
+  s_ddb6310d5963d0::t_5b8fbf08c6c500 170
+rust/crates/lk-agents-net/src/export/otlp/otlp_tests.rs
+  s_ddb6310d5963d0::t_272bad5212e8d3 267-268,290,366-389,491-495,504-526
+  s_ddb6310d5963d0::t_f9ce9e80fbea9a 259
+  s_ddb6310d5963d0::t_6fee161ba70c3b 152
+rust/crates/lk-agents-net/src/export/otlp/encode.rs
+  s_ddb6310d5963d0::t_6fee161ba70c3b 23,27,48-49,53-55
+rust/crates/lk-agents-net/src/export/session_report/session_report_tests.rs
+  s_ddb6310d5963d0::t_97c43c580ac932 322
+rust/crates/lk-agents-net/src/export/otlp/config.rs
+  s_ddb6310d5963d0::t_6fee161ba70c3b 55-56
+python/livekit-agents/livekit/agents/log.py
+  s_ddb6310d5963d0::t_e82a5d3eadf4ad 9-10,78-89,96
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d6b4f99f398afa470ff318aed047601bb3324e7d",
+  "prompts": {},
+  "sessions": {
+    "s_ddb6310d5963d0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ac5d400d-496d-41db-91dc-bf5abf37f2f1",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
