@@ -133,6 +133,9 @@ async def test_the_end_of_speech_carries_when_the_speech_ended(session: _Session
     stream.start_time_offset = 10.0
 
     ws.respond(_results("Hello", final=True, end=True))
+    ws.respond(
+        _results("Hi", final=True, end=True, words=[{"word": "Hi", "start": 1.0, "end": 1.2}])
+    )
     ws.respond(_results("again", final=True))
     ws.respond({"type": "UtteranceEnd", "last_word_end": 2.25})
     ws.respond(_results("third", final=True))
@@ -141,6 +144,7 @@ async def test_the_end_of_speech_carries_when_the_speech_ended(session: _Session
 
     assert [(e.alternatives[0].text, e.alternatives[0].end_time) for e in events] == [
         ("Hello", 11.5),
+        ("Hi", 11.2),  # its last word's end, not the result's window
         ("", 12.25),
         ("third", 11.5),
     ]

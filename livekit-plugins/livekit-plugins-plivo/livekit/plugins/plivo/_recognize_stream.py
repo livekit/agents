@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 from abc import abstractmethod
 from typing import Any
@@ -195,6 +196,13 @@ class PlivoConnection(stt.RecognizeStream):
         """Emit the start or the end of speech, once each; the end carries the last final."""
         if speaking != self._speaking:
             self._speaking = speaking
+            if alternatives is None:  # the speech ends with its last word, not its result's window
+                alternatives = [
+                    dataclasses.replace(a, end_time=a.words[-1].end_time)
+                    if a.words and utils.is_given(a.words[-1].end_time)
+                    else a
+                    for a in self._final_alternatives
+                ]
             event_type = (
                 stt.SpeechEventType.START_OF_SPEECH
                 if speaking
@@ -205,7 +213,7 @@ class PlivoConnection(stt.RecognizeStream):
                     type=event_type,
                     request_id=self._request_id,
                     # none at a start: the speech's finals come after it
-                    alternatives=self._final_alternatives if alternatives is None else alternatives,
+                    alternatives=alternatives,
                 )
             )
             if not speaking:
