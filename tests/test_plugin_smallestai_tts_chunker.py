@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+from dataclasses import replace
 
 import pytest
 
-from livekit.plugins.smallestai.tts import _EagerChunker
+from livekit.agents import tokenize
+from livekit.agents.utils import aio
+from livekit.plugins.smallestai import tts as smallestai_tts
+from livekit.plugins.smallestai.tts import (
+    TTS as SmallestTTS,
+    _EagerChunker,
+    _is_drained,
+    _resolve_max_buffer_delay_ms,
+)
 
 pytestmark = pytest.mark.plugin("smallestai")
 
@@ -67,3 +77,97 @@ def test_unpunctuated_first_sentence_is_capped() -> None:
 def test_no_text_is_lost() -> None:
     text = "One. Two three, four five six seven eight nine ten. Eleven? Twelve!"
     assert " ".join(_chunks(text)) == text
+
+
+def test_max_buffer_delay_resolves_per_mode_and_survives_toggle() -> None:
+    """Regression: update_options(auto_mode=...) must re-resolve the mode-dependent
+    default on each toggle, not freeze whichever default applied at construction time."""
+    provider = SmallestTTS(api_key="test-key")  # auto_mode=True by default
+    assert _resolve_max_buffer_delay_ms(provider._opts) == 0
+
+    provider.update_options(auto_mode=False)
+    assert _resolve_max_buffer_delay_ms(provider._opts) == 3000
+
+    provider.update_options(auto_mode=True)
+    assert _resolve_max_buffer_delay_ms(provider._opts) == 0
+
+
+def test_explicit_max_buffer_delay_is_not_overridden_by_auto_mode_toggle() -> None:
+    provider = SmallestTTS(api_key="test-key", max_buffer_delay_ms=1500)
+    assert _resolve_max_buffer_delay_ms(provider._opts) == 1500
+
+    provider.update_options(auto_mode=False)
+    assert _resolve_max_buffer_delay_ms(provider._opts) == 1500
+
+
+def test_is_drained_requires_full_idle_window_measured_from_finalize() -> None:
+    """Regression: an audio frame for an earlier clause landing just before finalization
+    must not let a short post-finalize timeout alone count as drained."""
+    # last_event_time predates finalized_at; only 0.5s of real post-finalize silence.
+    assert not _is_drained(received_chunk=True, finalized_at=0.1, last_event_time=0.05, now=0.6)
+    # A full idle window measured from finalize_at (not the earlier frame) passes.
+    assert _is_drained(received_chunk=True, finalized_at=0.1, last_event_time=0.05, now=1.2)
+
+
+def test_is_drained_false_before_finalize() -> None:
+    assert not _is_drained(received_chunk=True, finalized_at=None, last_event_time=0.0, now=10.0)
+
+
+def test_is_drained_false_without_any_chunk() -> None:
+    assert not _is_drained(received_chunk=False, finalized_at=0.0, last_event_time=0.0, now=10.0)
+
+
+class _FailingSentenceStream(tokenize.SentenceStream):
+    def push_text(self, text: str) -> None:
+        raise ValueError("tokenizer exploded")
+
+    def flush(self) -> None:
+        pass
+
+    def end_input(self) -> None:
+        self._do_close()
+
+    async def aclose(self) -> None:
+        self._do_close()
+
+
+class _FailingSentenceTokenizer(tokenize.SentenceTokenizer):
+    def tokenize(self, text: str, *, language: str | None = None) -> list[str]:
+        raise NotImplementedError
+
+    def stream(self, *, language: str | None = None) -> tokenize.SentenceStream:
+        return _FailingSentenceStream()
+
+
+class _FakeWS:
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def send_str(self, data: str) -> None:
+        self.sent.append(data)
+
+
+def _bare_stream(provider: SmallestTTS) -> smallestai_tts.SynthesizeStream:
+    # Bypass SynthesizeStream.__init__ (it spawns a background task that drives _run(),
+    # which would try to open a real websocket) so _send_task can be exercised directly.
+    stream = object.__new__(smallestai_tts.SynthesizeStream)
+    stream._tts = provider
+    stream._opts = replace(provider._opts)
+    stream._input_ch = aio.Chan()
+    stream._started_time = 0.0
+    return stream
+
+
+async def test_sentence_tokenizer_failure_propagates_instead_of_hanging() -> None:
+    """Regression: a push_text()/end_input() failure in the tokenizer feeder must cancel
+    the consumer and raise, not leave _send_task waiting on the tokenizer forever."""
+    provider = SmallestTTS(api_key="test-key", sentence_tokenizer=_FailingSentenceTokenizer())
+    try:
+        stream = _bare_stream(provider)
+        stream._input_ch.send_nowait("Hello there, this text never reaches the chunker cleanly.")
+        stream._input_ch.close()
+        ctx_state = {"opened": False, "finalized": False, "finalized_at": None}
+        with pytest.raises(ValueError, match="tokenizer exploded"):
+            await asyncio.wait_for(stream._send_task(_FakeWS(), "ctx-1", ctx_state), timeout=1.0)
+    finally:
+        await provider.aclose()

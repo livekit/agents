@@ -131,7 +131,11 @@ class _TTSOptions:
     word_timestamps: bool
     max_buffer_flush_ms: int
     use_continuations: bool
-    max_buffer_delay_ms: int
+    # None means "not explicitly set": resolved against `auto_mode` at payload-build time
+    # (see `_resolve_max_buffer_delay_ms`) so toggling `auto_mode` later via
+    # `update_options` keeps picking the right mode-dependent default instead of being
+    # stuck with whichever default applied when the option was first resolved.
+    max_buffer_delay_ms: int | None
     pronunciation_dicts: list[str] | None
     auto_mode: bool
     sentence_tokenizer: tokenize.SentenceTokenizer | None
@@ -264,9 +268,7 @@ class TTS(tts.TTS):
             word_timestamps=word_timestamps,
             max_buffer_flush_ms=max_buffer_flush_ms,
             use_continuations=use_continuations,
-            max_buffer_delay_ms=(
-                max_buffer_delay_ms if is_given(max_buffer_delay_ms) else (0 if auto_mode else 3000)
-            ),
+            max_buffer_delay_ms=max_buffer_delay_ms if is_given(max_buffer_delay_ms) else None,
             pronunciation_dicts=list(pronunciation_dicts) if pronunciation_dicts else None,
             auto_mode=auto_mode,
             sentence_tokenizer=sentence_tokenizer if is_given(sentence_tokenizer) else None,
@@ -470,9 +472,11 @@ class SynthesizeStream(tts.SynthesizeStream):
         # server's alphanumeric/length constraints.
         context_id = request_id
         # opened: a fragment was sent under context_id. finalized: the closing
-        # (`continue: false`) fragment was sent. Used to detect an interrupted context
-        # (e.g. barge-in cancels this stream mid-way) so we can tell the server to drop it.
-        ctx_state = {"opened": False, "finalized": False}
+        # (`continue: false`) fragment was sent. finalized_at: when that happened (used by
+        # _recv_task to measure a drain window that starts *after* finalization). Used to
+        # detect an interrupted context (e.g. barge-in cancels this stream mid-way) so we
+        # can tell the server to drop it.
+        ctx_state: dict[str, Any] = {"opened": False, "finalized": False, "finalized_at": None}
 
         try:
             async with self._tts._pool.connection(timeout=self._conn_options.timeout) as ws:
@@ -563,13 +567,13 @@ class SynthesizeStream(tts.SynthesizeStream):
             payload["pronunciation_dicts"] = self._opts.pronunciation_dicts
         if self._opts.use_continuations:
             payload["context_id"] = context_id
-            payload["max_buffer_delay_ms"] = self._opts.max_buffer_delay_ms
+            payload["max_buffer_delay_ms"] = _resolve_max_buffer_delay_ms(self._opts)
         else:
             payload["max_buffer_flush_ms"] = self._opts.max_buffer_flush_ms
         return payload
 
     async def _send_task(
-        self, ws: aiohttp.ClientWebSocketResponse, context_id: str, ctx_state: dict[str, bool]
+        self, ws: aiohttp.ClientWebSocketResponse, context_id: str, ctx_state: dict[str, Any]
     ) -> bool:
         # Forward each token as it arrives (continuous streaming) instead of buffering
         # the whole segment, so the server can begin synthesis before the text is
@@ -602,12 +606,29 @@ class SynthesizeStream(tts.SynthesizeStream):
                         sent_stream.push_text(data)
                     sent_stream.end_input()
 
-                feed_task = asyncio.create_task(_feed())
-                try:
+                async def _consume() -> None:
                     async for ev in sent_stream:
                         await _send_chunk(ev.token)
+
+                feed_task = asyncio.create_task(_feed())
+                consume_task = asyncio.create_task(_consume())
+                try:
+                    # Supervise both together: if push_text()/end_input() raises inside
+                    # _feed, sent_stream's channel never closes, so _consume would hang
+                    # forever waiting on it (and vice versa if _consume raises). Waiting
+                    # for the first exception - rather than just the one we happen to
+                    # await - cancels whichever side is still running and surfaces the
+                    # failure instead of leaving this turn open indefinitely.
+                    done, pending = await asyncio.wait(
+                        [feed_task, consume_task], return_when=asyncio.FIRST_EXCEPTION
+                    )
+                    for task in pending:
+                        await utils.aio.gracefully_cancel(task)
+                    for task in done:
+                        task.result()
                 finally:
-                    await utils.aio.gracefully_cancel(feed_task)
+                    await utils.aio.gracefully_cancel(feed_task, consume_task)
+                    await sent_stream.aclose()
             else:
                 chunker = _EagerChunker(first_chunk_min_chars=self._opts.first_chunk_min_chars)
                 async for data in self._input_ch:
@@ -638,13 +659,14 @@ class SynthesizeStream(tts.SynthesizeStream):
                 final_pkt["flush"] = True
             await ws.send_str(json.dumps(final_pkt))
             ctx_state["finalized"] = True
+            ctx_state["finalized_at"] = asyncio.get_event_loop().time()
         return sent_any
 
     async def _recv_task(
         self,
         ws: aiohttp.ClientWebSocketResponse,
         output_emitter: tts.AudioEmitter,
-        ctx_state: dict[str, bool],
+        ctx_state: dict[str, Any],
     ) -> bool:
         """Returns whether completion was protocol-confirmed (safe to reuse the pooled
         connection) — always True for legacy, never True for continuations, which has
@@ -682,19 +704,27 @@ class SynthesizeStream(tts.SynthesizeStream):
         # server still warming up, not silence after completion - keep polling (bounded
         # by the same rolling `inactivity_deadline`) until either audio shows up or the
         # deadline raises a real timeout, instead of returning a silent empty segment.
+        # See `_is_drained` for how "finalized" vs. "actually drained" is told apart.
         event_loop = asyncio.get_event_loop()
         inactivity_deadline = event_loop.time() + self._conn_options.timeout
         received_chunk = False
+        last_event_time = event_loop.time()
         while True:
             try:
                 msg = await self._recv_one(ws, timeout=_CONTINUATIONS_IDLE_TIMEOUT)
             except asyncio.TimeoutError:
-                if ctx_state["finalized"] and received_chunk:
+                if _is_drained(
+                    received_chunk=received_chunk,
+                    finalized_at=ctx_state["finalized_at"],
+                    last_event_time=last_event_time,
+                    now=event_loop.time(),
+                ):
                     return False
                 if event_loop.time() >= inactivity_deadline:
                     raise
                 continue
             inactivity_deadline = event_loop.time() + self._conn_options.timeout
+            last_event_time = event_loop.time()
             status, _ = self._parse_status_event(msg, output_emitter)
             if status == "chunk":
                 received_chunk = True
@@ -748,6 +778,29 @@ class SynthesizeStream(tts.SynthesizeStream):
             )
             raise APIConnectionError("SmallestAI TTS error")
         return status, event
+
+
+def _is_drained(
+    *, received_chunk: bool, finalized_at: float | None, last_event_time: float, now: float
+) -> bool:
+    """Whether a continuations context can be considered fully drained.
+
+    Not "any idle timeout after finalization" - a full ``_CONTINUATIONS_IDLE_TIMEOUT`` of
+    silence must have elapsed since the *later* of finalization and the last frame actually
+    received, so a wait that was already in flight when finalization happened gets topped up
+    instead of being credited retroactively (see the caller for the scenario this prevents).
+    """
+    return (
+        received_chunk
+        and finalized_at is not None
+        and now - max(finalized_at, last_event_time) >= _CONTINUATIONS_IDLE_TIMEOUT
+    )
+
+
+def _resolve_max_buffer_delay_ms(opts: _TTSOptions) -> int:
+    if opts.max_buffer_delay_ms is not None:
+        return opts.max_buffer_delay_ms
+    return 0 if opts.auto_mode else 3000
 
 
 def _to_smallest_options(opts: _TTSOptions) -> dict[str, Any]:
