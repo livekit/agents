@@ -1,0 +1,24 @@
+rust/crates/lk-agents-runtime/src/voice/session/host_drain_tests.rs
+  s_ddb6310d5963d0::t_6408573b5f01ce 611-612
+  s_ddb6310d5963d0::t_1d4fad0a03bec8 575-603,605-607,609-610,613-616
+  s_ddb6310d5963d0::t_d22763d6a3d2e9 604,608
+rust/crates/lk-agents-runtime/src/voice/session/host_drain.rs
+  s_ddb6310d5963d0::t_1d4fad0a03bec8 290-291
+  s_ddb6310d5963d0::t_074d0322f8359a 288-289
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "668bd96fb14d929deb8427c1d9a62388ea998948",
+  "prompts": {},
+  "sessions": {
+    "s_ddb6310d5963d0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ac5d400d-496d-41db-91dc-bf5abf37f2f1",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
