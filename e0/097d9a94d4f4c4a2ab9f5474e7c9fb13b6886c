@@ -1,0 +1,25 @@
+rust/crates/lk-agents-worker/src/worker/jobs.rs
+  s_ddb6310d5963d0::t_e1763dca2cbcb6 321-326
+rust/crates/lk-agents-worker/src/worker/mod.rs
+  s_ddb6310d5963d0::t_da4a0a45167885 364-366,372,408-409,411-422
+rust/crates/lk-agents-worker/src/worker/jobs_thread_tests.rs
+  s_ddb6310d5963d0::t_ef458d2935c99b 152-170
+  s_ddb6310d5963d0::t_dffddf14cdb6f4 9-18,103,130,132,136,138-142,172
+  s_ddb6310d5963d0::t_a4b8f31819ef97 171
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e0097d9a94d4f4c4a2ab9f5474e7c9fb13b6886c",
+  "prompts": {},
+  "sessions": {
+    "s_ddb6310d5963d0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ac5d400d-496d-41db-91dc-bf5abf37f2f1",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
