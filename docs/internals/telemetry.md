@@ -233,7 +233,8 @@ recording upload (section [Session report](#session-report-1)).
 
 **The thread travels with the context.** `lk.thread_id` is the conversation thread an entry
 resolved. An entry sets it once: a call (the job's start, and a voice session whose storage
-resolves a thread), a standalone text run, an A2A turn. Everything under the entry inherits it,
+resolves a thread), a text run whose own resources resolve one, an A2A turn (always its own,
+over its caller's; a delegation is an A2A turn). Everything under the entry inherits it,
 and it is omitted before it resolves and when no thread exists. One carrier holds it,
 `telemetry::Cx` (`thread()`, `with_thread()`), and it crosses the same four boundaries the span
 does:
@@ -244,6 +245,14 @@ does:
 | Python → Rust call | that variable, read at the entry: `entry_cx()` applies its thread to the `Cx` |
 | Python → Rust call, its tasks | the same variable becomes the native log scope: `future_into_py` scopes an awaited call's future, `py_calls::detached` scopes a synchronous call, so a task either spawns logs for its caller |
 | Rust task spawn | `TokioSpawner` gives a spawned task the log scope of the task or call that spawned it |
+
+A run's `Cx` does not cross `run_stream`, which takes none: the run reads its thread from the
+log scope of the call that starts it (`telemetry::in_log_thread`), where its resources' thread
+is nested over its caller's. A run through Rust's `run()` has no thread. A toolset's setup and
+close run under no span and take the thread the same way. `Toolset.for_run` runs in the
+caller's own code before the run opens its store, so it sees the caller's thread.
+
+`Cx.thread` is telemetry only: no storage, routing or delegation code reads it.
 
 Log lines carry no `Cx`, so the native log scope (`lk_agents_net::task::LogScope`: a thread and a
 job id, log fields only) mirrors it in a task-local. An entry that resolves a thread in Rust
