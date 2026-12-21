@@ -358,6 +358,20 @@ table, including the framework's history, state, task and event tables;
 keeping those consistent is then the application's responsibility. Do not
 place raw SQL inside the draft.
 
+Application SQL can search vectors with [sqlite-vec](https://github.com/asg017/sqlite-vec)'s
+scalar functions (`vec_f32`, `vec_distance_cosine`, `vec_distance_l2`, `vec_normalize`,
+`vec_length` and the rest), on AgentDB and in local development alike. An embedding is stored
+as `vec_f32(?)` of its JSON array, and searched by scanning:
+
+```python
+rows = await tx.fetch(
+    "SELECT id, text FROM memories ORDER BY vec_distance_cosine(embedding, vec_f32(?)) LIMIT 5",
+    (json.dumps(query_embedding),),
+)
+```
+
+There is no vector index: `CREATE VIRTUAL TABLE ... USING vec0` is refused.
+
 For a payment, an independently committed preparation transaction is essential:
 
 ```text
