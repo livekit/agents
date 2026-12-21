@@ -837,6 +837,23 @@ async fn the_dispatch_channel_wins_over_a_sip_link() {
     assert_eq!(parent.recv().await.unwrap(), sms("AT_session"));
 }
 
+// The job resolves the thread its dispatch names. Catches an update that tells the server what
+// its dispatch already says, and a SIP link on that job that no longer reports `phone`.
+#[tokio::test]
+async fn a_thread_the_dispatch_names_is_reported_only_when_its_channel_changes() {
+    use lk_agents_abi::worker::ipc_host::JobExecution as _;
+    let job = livekit_protocol::Job {
+        id: "AJ_same".into(),
+        thread_id: "AT_dispatched".into(),
+        ..Default::default()
+    };
+    let (run, parent) = handed_over_job(false, job, Some("AT_dispatched"));
+
+    // The first report on the channel is the link's: none was sent for the dispatch's values.
+    run.participant_linked(true);
+    assert_eq!(parent.recv().await.unwrap(), phone_thread("AT_dispatched"));
+}
+
 // A real job process and its supervisor: the job resolves a thread its dispatch does not name
 // while it starts, before the supervisor holds the job as running. Catches that report dropped
 // at the supervisor, and one reported twice.
