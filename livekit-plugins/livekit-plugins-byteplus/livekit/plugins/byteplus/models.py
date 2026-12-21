@@ -12,289 +12,554 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Public BytePlus TTS parameter types and protocol limits."""
+"""Overseas Seed TTS 3.0 parameter types and protocol limits."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Literal, get_args
+from typing import Final, Literal, get_args
 
-TTSResourceID = Literal[
-    "seed-tts-2.0",
-    "seed-icl-1.0",
-    "volc.megatts.default",
-    "seed-icl-2.0",
-]
-# Kept for compatibility with the standard LiveKit ``model`` constructor argument.
-TTSModel = TTSResourceID
+TTSModel = Literal["dola-seed-tts-3.0"]
+V3_MODEL: Final = "dola-seed-tts-3.0"
+V3_DEFAULT_VOICE: Final = "multi_female_tuanzi_v3_uranus_bigtts"
 
-TTSVoice = Literal[
-    # TTS 2.0
-    "zh_female_vv_uranus_bigtts",  # Female | A youthful and vibrant female voice
-    "zh_female_xiaohe_uranus_bigtts",  # Female | A gentle, soft-spoken, and slightly mature female voice
-    "en_female_stokie_uranus_bigtts",  # Female | A trendy, casual, and expressive young female voice
-    "en_female_dacey_uranus_bigtts",  # Female | A warm, empathetic, and highly engaging female voice
-    "en_male_tim_uranus_bigtts",  # Male | A clear, versatile, and friendly mid-range male voice
-    "zh_male_m191_uranus_bigtts",  # Male | A steady, clear, and versatile mid-range male voice
-    "zh_male_taocheng_uranus_bigtts",  # Male | A dynamic, spirited, and energetic young male voice
-    "zh_male_sophie_uranus_bigtts",  # Female | A smooth, modern, and soft-spoken young male voice
-    "zh_female_yingyujiaoxue_uranus_bigtts",  # Female | A clear, authoritative yet encouraging female voice
-    "zh_male_dayi_uranus_bigtts",  # Male | A mature, resonant, and slightly dramatic male voice
-    "zh_female_mizai_uranus_bigtts",  # Female | A youthful, playful, and slightly quirky voice with a kid vibe
-    "zh_female_jitangnv_uranus_bigtts",  # Female | A mature, soothing, and deeply emotional female voice
-    "zh_female_meilinvyou_uranus_bigtts",  # Female | A sweet, intimate, and affectionate young female voice
-    "zh_female_liuchangnv_uranus_bigtts",  # Female | A clear, steady, and highly articulate female voice
-    "zh_male_ruyayichen_uranus_bigtts",  # Male | A refined, gentle, and elegant young male voice
-    "zh_female_cancan_uranus_bigtts",  # Female | A young, vivid and energetic female voice
-    "zh_female_tianmeixiaoyuan_uranus_bigtts",  # Female | A fresh, innocent, and youthful female voice
-    "zh_female_tianmeitaozi_uranus_bigtts",  # Female | A soft, bright, and incredibly sweet young female voice
-    "zh_female_shuangkuaisisi_uranus_bigtts",  # Female | A crisp, fast-paced, and confident young female voice
-    "zh_female_peiqi_uranus_bigtts",  # Female | A childlike, innocent, and deeply endearing little girl's voice
-    "zh_female_xiaoxue_uranus_bigtts",  # Female | A pure, steady, and crystal-clear young female voice
-    "zh_female_yuanqi_uranus_bigtts",  # Female | An energetic, cheerful, and optimistic young female voice
-    "zh_female_kefunvsheng_uranus_bigtts",  # Female | A polished, professional, and courteous female voice
-    "zh_male_shaonianzixin_uranus_bigtts",  # Male | A bright, confident, and energetic teenage male voice
-    "zh_female_linjianvhai_uranus_bigtts",  # Female | A warm, friendly, and approachable young female voice
-    "zh_female_kiwi_uranus_bigtts",  # Female | A bright, cheerful, and modern young female voice
-    "zh_female_sajiaoxuemei_uranus_bigtts",  # Female | A very young, sweet, and playful female voice
-    "de_male_seven_uranus_bigtts",  # Male | A steady, clear, and confident male voice
-    "jp_female_minimi_uranus_bigtts",  # Female | A high-pitched, sweet, and "kawaii" young female voice
-    "fr_male_usseau_uranus_bigtts",  # Male | A sophisticated, crisp, and articulate male voice
-    "es_male_felipe_uranus_bigtts",  # Male | An energetic, upbeat, and charismatic young male voice
-    "id_male_han_uranus_bigtts",  # Male | A modern, smooth, and friendly young adult male voice
-    "pt_male_martins_uranus_bigtts",  # Male | A charismatic, warm, and expressive male voice
-    "it_male_enzo_uranus_bigtts",  # Male | An authentic, charismatic, and warm Italian male voice
-    "kr_male_shane_uranus_bigtts",  # Male | A polished, modern, and smooth Korean male voice
-    "zh_male_liufei_uranus_bigtts",  # Male | A clear and energetic voice
-    "zh_female_qingxinnvsheng_uranus_bigtts",  # Female | A fresh and clear female voice
-    "zh_male_sunwukong_uranus_bigtts",  # Male | A monkey king voice
-    "en_male_alberto_uranus_bigtts",  # Male | A gentle, approachable man with a low, soothing tone
-    "en_male_alex_uranus_bigtts",  # Male | A young man who is objective and composed, with a warm, clear voice
-    "en_female_allison_uranus_bigtts",  # Female | An upbeat, enthusiastic college-aged woman, full of energy and warmth
-    "en_male_bill_jones_corey_uranus_bigtts",  # Male | A steady, self-assured male professional with poise and composure
-    "en_male_brad_pitt_p1_uranus_bigtts",  # Male | A laid-back man with a low, husky voice and a relaxed, easygoing manner
-    "en_female_brittney_uranus_bigtts",  # Female | A warm, intelligent older sister with a tender heart
-    "en_female_brittney_pimintel_uranus_bigtts",  # Female | A bright, spirited young girl bursting with energy
-    "en_male_bruce_uranus_bigtts",  # Male | A composed, level-headed gentleman with rational restraint
-    "en_male_chandler_p1_uranus_bigtts",  # Male | A theatrical man with exaggerated, dramatic intonation and rich expressiveness
-    "en_male_cowboy_john_b_uranus_bigtts",  # Male | An energetic, flamboyant uncle with a Southern American accent
-    "en_male_david_uranus_bigtts",  # Male | A middle-aged man with a deep, weighty voice, an unhurried pace, and natural pauses
-    "en_male_diyuwenrounan_uranus_bigtts",  # Male | A refined, gentle man who is sincere and friendly, with a relaxed, easygoing way of speaking
-    "en_male_godfather_uranus_bigtts",  # Male | A mature man with sincere emotion who tells his story in a gentle, unhurried way
-    "en_male_gollum_uranus_bigtts",  # Male | A wacky, over-the-top male voice, skilled at creating playful characters
-    "en_male_hades_uranus_bigtts",  # Male | A free-spirited mature man with a relaxed, easygoing way of speaking
-    "en_female_hayley_uranus_bigtts",  # Female | A lively female voice with strong emotional tension, skilled at storytelling
-    "en_male_jamie_uranus_bigtts",  # Male | A hearty male voice - sincere and candid, witty and full of energy
-    "en_female_jane_uranus_bigtts",  # Female | An energetic young girl with outwardly vivid, expressive emotion
-    "en_female_jenny_uranus_bigtts",  # Female | A naturally cheerful, smiling, warm and talkative personality
-    "en_male_jidongchuanjiaoshi_uranus_bigtts",  # Male | An immersive, passionate performance with high-spirited, fervent intonation
-    "en_male_jimmy_uranus_bigtts",  # Male | A sunny young man, vivid and engaging, skilled at sharing stories
-    "en_female_joanne_uranus_bigtts",  # Female | A crisp, lively American young female voice with a light tone and a relaxed, natural conversational feel
-    "en_male_joker_uranus_bigtts",  # Male | An American middle-aged male voice with a slow pace and a warm, magnetic tone
-    "en_male_josh_uranus_bigtts",  # Male | A clear, bright young man - cheerful, energetic, and easygoing
-    "en_male_josh_coery_uranus_bigtts",  # Male | A businesslike young man with a deep, magnetic voice and a dignified, steady tone
-    "en_male_kevin_uranus_bigtts",  # Male | An American middle-aged voice - warm and magnetic, with vivid, fluent delivery
-    "en_male_knightley_uranus_bigtts",  # Male | A deep, magnetic American middle-aged male voice with a steady, dignified manner
-    "en_female_lana_del_rey_kelley_d_p1_uranus_bigtts",  # Female | An American young female voice - soft and slightly husky
-    "en_female_lana_del_rey_parky_s_p1_uranus_bigtts",  # Female | A gentle, soft female voice with a warm, natural tone that is soothing to the ear
-    "en_male_marcus_uranus_bigtts",  # Male | A mature American male voice - mellow and deep, skilled at gentle, unhurried storytelling
-    "en_female_mel_uranus_bigtts",  # Female | A lively, dynamic American female voice with vivid ups and downs, skilled at performing animated dialogue
-    "en_male_michael_uranus_bigtts",  # Male | A laid-back man with a deep, magnetic voice and a relaxed, easygoing manner
-    "en_male_michael_kevin_uranus_bigtts",  # Male | A professional male narrator - gentle and bright, with highly persuasive delivery
-    "en_female_myra_uranus_bigtts",  # Female | A sweet, lively young-girl voice that tells stories in a gentle, moving way
-    "en_female_myra_cmb_uranus_bigtts",  # Female | A crisp, lively American young female voice - full of enthusiasm and outstanding expressiveness
-    "en_female_nadia_uranus_bigtts",  # Female | A young American female voice - clean and clear, with a gentle, relaxed way of speaking
-    "en_female_natasha_uranus_bigtts",  # Female | A conversational female voice - bright and vivid, warm and approachable
-    "en_female_rachel_p1_uranus_bigtts",  # Female | An outwardly expressive young female voice - bright and clear, with strong dramatic flair
-    "en_male_ronald_uranus_bigtts",  # Male | A British gentleman with a deep, resonant, dignified voice
-    "en_male_russell_uranus_bigtts",  # Male | An American boyfriend voice - warm and bright, sincere and friendly
-    "en_female_scarlet_p1_uranus_bigtts",  # Female | A gentle, deeply affectionate older sister whose eyes always hold a spark of light
-    "en_female_sharron_uranus_bigtts",  # Female | A young lady with a soft, slightly husky voice and a leisurely, easygoing tone
-    "en_male_simba_p1_uranus_bigtts",  # Male | A bright yet husky American young male voice with extremely strong dramatic expressiveness
-    "en_female_skye_uranus_bigtts",  # Female | A clear, candid older sister who speaks sincerely and from the heart
-    "en_male_tom_hiddleston_p1_uranus_bigtts",  # Male | A deep, reserved uncle whose reciting style is full of narrative feeling.
-    "en_male_valentino_uranus_bigtts",  # Male | A sunny, cheerful young man, full of warmth and contagious energy.
-    "en_male_valentino_corey_uranus_bigtts",  # Male | A mature, dignified uncle with American pronunciation and a steady, powerful professional narration style
-    "en_female_wenrouzhishijieshuonv_uranus_bigtts",  # Female | A gentle, fun older sister with American pronunciation who shares interesting knowledge in a relaxed way.
-    "en_female_xinwenjieshuonv_uranus_bigtts",  # Female | An enthusiastic, outgoing female college student with American pronunciation, full of emotion and expressiveness.
-    "en_male_yangguangjieshuonan_uranus_bigtts",  # Male | A witty, humorous uncle with American pronunciation and a vivid, expressive narrative style.
-    "en_female_zendaya_p1_uranus_bigtts",  # Female | An easygoing, approachable older sister - relaxed and unpretentious, yet full of energy.
-    "ja_female_bv024_uranus_bigtts",  # Female | A gentle, soft female college student - friendly and warm, with an easygoing, unreserved tone.
-    "ja_female_bv520_uranus_bigtts",  # Female | An energetic young woman with an anime-and-advertising dubbing style and fervent emotion.
-    "ja_female_bv521_uranus_bigtts",  # Female | A sweet, lively young woman with a Japanese-style girl voice and strong performance appeal.
-    "ja_female_bv522_uranus_bigtts",  # Female | A professional, dignified young woman with a standard Japanese broadcasting tone - calm and objective.
-    "ja_female_bv523_uranus_bigtts",  # Female | An innocent, carefree little girl with a lively tone, full of childlike charm.
-    "ja_male_bv524_uranus_bigtts",  # Male | A capable, professional young man with a Japanese broadcast-narration style and a calm, restrained tone.
-    "ja_female_minimi_uranus_bigtts",  # Female | A vibrant, hearty young woman with an outgoing personality and outwardly full emotion.
-    "ja_female_shirou_uranus_bigtts",  # Female | A spirited, straightforward young woman with a distinct anime-and-game dubbing style.
-    "de_female_bv081_uranus_bigtts",  # Female | A young female voice that is objective, composed, and professional
-    "de_male_sven_uranus_bigtts",  # Male | A middle-aged man with a deep, magnetic, slightly raspy voice
-    "es_female_bv084_uranus_bigtts",  # Female | A rational, capable woman - calm and composed, with clear, well-organized narration.
-    "es_male_dani_uranus_bigtts",  # Male | An enthusiastic, talkative uncle with European Spanish pronunciation and a fluent, charming narrative style
-    "es_male_guillem_uranus_bigtts",  # Male | An easygoing, cheerful young man - relaxed and natural, and highly approachable.
-    "es_female_ht_mx_f6_uranus_bigtts",  # Female | A lively, enthusiastic girl-next-door with Latin American Spanish pronunciation, full of energy.
-    "mx_female_bv065_uranus_bigtts",  # Female | A calm, objective, capable young woman who is efficient and well-organized.
-    "mx_male_bv165dialogue_uranus_bigtts",  # Male | A charming young man with a Spanish film-and-drama dialogue style - magnetic voice and vivid delivery.
-    "mx_male_bv165narrator_uranus_bigtts",  # Male | A steady, mature workplace heartthrob with a deep, magnetic voice and a calm, professional tone.
-    "mx_female_bv166dialogue_uranus_bigtts",  # Female | A playful, cheerful, lovely young woman with vivid, lively emotional expression.
-    "mx_female_bv166emotion_uranus_bigtts",  # Female | A young woman with intense emotion and full dramatic tension - rich in expressiveness.
-    "mx_female_bv166narrator_uranus_bigtts",  # Female | A young woman with a distinct style - full of emotion and skilled at vivid storytelling.
-    "mx_male_felipe_uranus_bigtts",  # Male | An enthusiastic, sharp-witted cheerful young man, skilled at building a suspenseful atmosphere.
-    "mx_male_ht_mx_m012_uranus_bigtts",  # Male | An objective, restrained young man with a distinctly professional narration style - composed and unflappable.
-    "mx_female_leslie_uranus_bigtts",  # Female | An approachable, gentle young woman with a soft, natural pace.
-    "mx_male_marcelo_uranus_bigtts",  # Male | A gentle, refined young man - steady and dignified.
-    "fr_female_fr_bv078_uranus_bigtts",  # Female | A steady, professional auntie with standard French pronunciation - objective and even-tempered.
-    "fr_female_fr_f47_uranus_bigtts",  # Female | A professional, capable older sister with fluent French pronunciation and a calm, objective narration style
-    "fr_male_fr_m29_uranus_bigtts",  # Male | A mature, steady uncle with a resonant French voice and a professional, dignified narration style
-    "id_male_bv160_uranus_bigtts",  # Male | An impassioned young man - angry and defiant, with intensely dramatic delivery.
-    "id_male_bv160dialogue_uranus_bigtts",  # Male | A young man with outstanding expressiveness - full of emotion and a dramatic performance style.
-    "id_male_bv160narration_uranus_bigtts",  # Male | A rational, steady young man with a calm, restrained tone, skilled at narrative storytelling.
-    "id_female_bv161_uranus_bigtts",  # Female | A gentle, even-tempered young woman with a bright, soft voice and a strong narrative reading feel.
-    "id_female_bv161dialogue_uranus_bigtts",  # Female | A young woman with shifting emotions - at ease in everyday talk or heated argument, bringing full film-and-TV dialogue atmosphere.
-    "id_female_bv161narration_uranus_bigtts",  # Female | A sweet, lively female lead with a crisp voice and emotionally rich narrative and explanatory delivery.
-    "id_female_bv164_uranus_bigtts",  # Female | A blend of diverse voices - natural, vivid multi-person dialogue with a rich storytelling atmosphere.
-    "id_male_bv164dialogue_uranus_bigtts",  # Male | A gentle, refined young man with a soft voice and a distinctly dramatic performance style.
-    "id_male_bv164narration_uranus_bigtts",  # Male | A professional, steady mature uncle - calm and objective in his approach.
-    "id_female_f20_uranus_bigtts",  # Female | An energetic, lively young woman with a graceful, elegant air.
-    "id_male_m08_uranus_bigtts",  # Male | A rational, steady young man with a calm tone and a professional narration style.
-    "id_female_phulia_uranus_bigtts",  # Female | A lively, cheerful young woman - full of emotion and a performance style brimming with tension.
-    "pt_male_bv172_uranus_bigtts",  # Male | A two-person dialogue featuring a regular young male voice and a deep, husky middle-aged male voice, with a striking contrast between fast and slow pacing.
-    "pt_male_bv172dialogue_uranus_bigtts",  # Male | A resonant, husky middle-aged uncle with a serious tone and a strong film-and-TV dialogue feel.
-    "pt_male_bv172emotion_uranus_bigtts",  # Male | A middle-aged male voice with intense emotion, exaggerated intonation, and standout dramatic expressiveness.
-    "pt_male_bv172narrator_uranus_bigtts",  # Male | A rational, calm male narrator - rigorous and professional.
-    "pt_female_bv173_uranus_bigtts",  # Female | A professional, composed female narrator - clear-minded, sharp, and capable.
-    "pt_female_bv173dialogue_uranus_bigtts",  # Female | An elegant, mature idol-drama female lead - delicate in thought, with a lively, captivating air.
-    "pt_female_bv173emotion_uranus_bigtts",  # Female | A performance sprite who loves the dramatic stage - enthusiastic, full of emotion, and brimming with expressive tension.
-    "pt_female_bv173narrator_uranus_bigtts",  # Female | A sharp, capable professional female narrator - calm and rational, with a steady, commanding presence.
-    "pt_female_bv530_uranus_bigtts",  # Female | A gentle, soft, approachable young woman - lively and natural, skilled in Brazilian Portuguese.
-    "pt_male_bv531_uranus_bigtts",  # Male | A rational, objective middle-aged male voice - steady and dependable.
-    "pt_female_mari_uranus_bigtts",  # Female | A cheerful young woman with a hearty, commanding voice and a talkative, gracious manner.
-    "pt_male_rael_uranus_bigtts",  # Male | A fresh, crisp young man - energetic and sunny, skilled in Brazilian Portuguese.
-    "ar_female_dina_uranus_bigtts",  # Female | A warm and lively Egyptian woman, deeply versed in local culture
-    "ar_female_fatma_uranus_bigtts",  # Female | A young woman with a gentle, tender voice, often heard in soft solo monologues
-    "ar_male_youssef_uranus_bigtts",  # Male | A middle-aged man with a calm, easygoing tone, speaking in an intimate, conversational manner
-    "tl_female_annika_uranus_bigtts",  # Female | An approachable young woman with a gentle tone and an authentic everyday-conversation quality.
-    "tl_male_ed_uranus_bigtts",  # Male | An approachable, easygoing middle-aged male voice with relaxed, down-to-earth delivery.
-    "tl_female_hervie_uranus_bigtts",  # Female | An entertainment-news female anchor - professional, confident, and engaging.
-    "ko_male_bv545_uranus_bigtts",  # Male | A hearty young man with a Korean-style, true-to-life performance - full of emotion and natural expression.
-    "ko_female_bv546_uranus_bigtts",  # Female | A candid, lively young woman with an anime-and-drama dubbing style and abundant emotion.
-    "ko_male_m03_uranus_bigtts",  # Male | A standard Korean male narrator - highly professional, with a magnetic voice and a steady tone.
-    "ko_male_shane_uranus_bigtts",  # Male | A steady, refined middle-aged uncle with a highly persuasive tone.
-    "ms_male_ham_uranus_bigtts",  # Male | A steady, easygoing uncle with a Malay everyday-conversation style, an even tone, and a talent for analysis and explanation.
-    "ms_male_naim_uranus_bigtts",  # Male | A gentle, refined middle-aged uncle - calm and reserved, rigorous and dependable.
-    "ru_female_af07_uranus_bigtts",  # Female | A gentle, approachable young woman - understanding and graceful.
-    "ru_female_irinae_uranus_bigtts",  # Female | An enthusiastic Russian young woman with outwardly expressive, rich emotion.
-    "ru_male_pavel_uranus_bigtts",  # Male | A middle-aged male voice with a naturally true-to-life narrative tone - comfortable and natural to listen to.
-    "ru_female_sophie_uranus_bigtts",  # Female | A young female voice with a Russian accent - full of energy and warmth, with a strong sense of connection.
-    "ru_male_vlad_uranus_bigtts",  # Male | A soft-spoken young man - gentle and reserved, calm and even-tempered.
-    "th_female_bv568_angry_uranus_bigtts",  # Female | A domineering female lead with shifting emotions - highly expressive and outwardly emotional.
-    "th_female_bv568_fear_uranus_bigtts",  # Female | An anxious, fearful innocent young woman - emotionally fragile and sensitive.
-    "th_female_bv568_happy_uranus_bigtts",  # Female | A young woman with full emotion and the quality of both dramatic and animation dubbing - rich in expressiveness.
-    "th_female_bv568_hate_uranus_bigtts",  # Female | A female lead with strong dramatic tension - full, expressive emotion with a distinct film-and-TV dialogue quality.
-    "th_female_bv568_neutral_uranus_bigtts",  # Female | A calm, even-tempered young woman with balanced emotion - calm and neutral in her approach.
-    "th_female_bv568_sad_uranus_bigtts",  # Female | A gentle, melancholic young woman with a strong sense of narrative.
-    "th_female_bv568_suprise_uranus_bigtts",  # Female | A lively, vivid-minded young woman with a proactive personality and a naturally playful, teasing air.
-    "vi_female_hong_uranus_bigtts",  # Female | An out-of-town young woman with a Vietnamese accent - straightforward, with frank emotional expression.
-    "vi_female_ling_uranus_bigtts",  # Female | A tender, kind young woman - earnest and dependable in her work.
-    "vi_female_linh_uranus_bigtts",  # Female | A straightforward, candid young woman full of energy - crisp and decisive in expression.
-    "vi_female_partner_uranus_bigtts",  # Female | A young woman with intense, full emotion - brimming with youthful vitality.
-    "vi_female_ruan_uranus_bigtts",  # Female | A steady, well-measured young woman - clear-minded, dignified, and poised.
-    "vi_female_wu_uranus_bigtts",  # Female | A straightforward, outgoing young woman with a steady, rational mindset.
-    "vi_male_wumg_uranus_bigtts",  # Male | A modest, patient young man - rigorous and meticulous.
-]
+# https://docs.byteplus.com/docs/en/byteplusvoice/seed-tts-3-0-language-support.md
+# For auto, the API checks subtitle support after detecting the language.
+V3_SUBTITLE_LANGUAGES = frozenset(
+    """auto ar az bg bn cs da de el en en-GB es es-MX fi fil fr ha he hu id it ja kk km kn ko
+    ml mr ms my ne nl no pa pl ps pt pt-BR ro ru sd sv sw ta te th tr uk ur vi yue zh
+    zh-CN-x-beijing zh-CN-x-changsha zh-CN-x-dongbei zh-CN-x-henan zh-CN-x-hubei zh-CN-x-kejia
+    zh-CN-x-minnan zh-CN-x-nanchang zh-CN-x-nanjing zh-CN-x-shaanxi zh-CN-x-shandong
+    zh-CN-x-shanghai zh-CN-x-sichuan zh-CN-x-taiwan zh-CN-x-tangshan zh-CN-x-tianjin zu""".split()
+)
+V3_LANGUAGES = V3_SUBTITLE_LANGUAGES.union(
+    """af am as ast be bs ca ceb ckb cy et fa fuv gl gu hi hr hy ig is jv ka kam kea ky lb lg ln
+    lo lt luo lv mi mk mn mt nso ny oc ory sk sl sn sq sr tg umb uz wo xh yo""".split()
+)
 
-TTSEmotion = Literal[
-    "affectionate",
-    "angry",
-    "ASMR",
-    "authoritative",
-    "chat",
-    "coldness",
-    "depressed",
-    "excited",
-    "fear",
-    "happy",
-    "hate",
-    "neutral",
-    "sad",
-    "surprised",
-    "warm",
-]
-TTSExplicitLanguage = Literal[
-    "zh-cn",
-    "en",
-    "ja",
-    "es-mx",
-    "es",
-    "id",
-    "pt-br",
-    "pt",
-    "ko",
-    "it",
-    "de",
-    "fr",
-    "th",
-    "vi",
-    "ru",
-    "fil",
-    "ms",
-    "ar",
-    "pl",
-    "tr",
-    "sv",
-]
-TTSContextLanguage = Literal["id", "es", "pt"]
-TTSExplicitDialect = Literal["dongbei", "shaanxi", "sichuan"]
 TTSAudioFormat = Literal["pcm", "mp3", "ogg_opus"]
 TTSSampleRate = Literal[8000, 16000, 22050, 24000, 32000, 44100, 48000]
-TTSLatexParser = Literal["v2"]
-TTSParenthesisFilterLength = Literal[0, 100]
-TTSSpeakerModel = Literal["seed-tts-2.0-standard"]
-
 SUPPORTED_AUDIO_FORMATS = frozenset(get_args(TTSAudioFormat))
 SUPPORTED_SAMPLE_RATES = frozenset(get_args(TTSSampleRate))
-SUPPORTED_EXPLICIT_LANGUAGES = frozenset(get_args(TTSExplicitLanguage))
-SUPPORTED_CONTEXT_LANGUAGES = frozenset(get_args(TTSContextLanguage))
-SUPPORTED_EXPLICIT_DIALECTS = frozenset(get_args(TTSExplicitDialect))
-SUPPORTED_LATEX_PARSERS = frozenset(get_args(TTSLatexParser))
-SUPPORTED_PARENTHESIS_FILTER_LENGTHS = frozenset(get_args(TTSParenthesisFilterLength))
 
-SPEECH_RATE_RANGE = (-50, 100)
-LOUDNESS_RATE_RANGE = (-50, 100)
-PITCH_RANGE = (-12, 12)
-EMOTION_SCALE_RANGE = (1, 5)
-SILENCE_DURATION_RANGE_MS = (0, 30000)
-UNSUPPORTED_CHAR_RATIO_RANGE = (0.0, 1.0)
-MIN_CUSTOM_BIT_RATE = 1
-MIN_DEFAULT_BIT_RATE = 64000
-
-ICL_2_RESOURCE_IDS = frozenset({"seed-icl-2.0"})
-TIMESTAMP_RESOURCE_IDS = frozenset({"seed-icl-1.0", "volc.megatts.default"})
-SUBTITLE_RESOURCE_IDS = frozenset({"seed-tts-2.0", *ICL_2_RESOURCE_IDS})
-CONTEXT_TEXT_RESOURCE_IDS = SUBTITLE_RESOURCE_IDS
-COMPRESSED_AUDIO_FORMATS = frozenset({"mp3", "ogg_opus"})
-
-
-@dataclass(frozen=True, slots=True)
-class AIGCMetadata:
-    """Metadata embedded into BytePlus MP3 or OGG Opus output."""
-
-    enable: bool = True
-    content_producer: str | None = None
-    produce_id: str | None = None
-    content_propagator: str | None = None
-    propagate_id: str | None = None
-
-    def to_dict(self) -> dict[str, bool | str]:
-        """Return the provider payload without unset optional fields."""
-        result: dict[str, bool | str] = {"enable": self.enable}
-        for name in (
-            "content_producer",
-            "produce_id",
-            "content_propagator",
-            "propagate_id",
-        ):
-            value = getattr(self, name)
-            if value is not None:
-                result[name] = value
-        return result
+# https://docs.byteplus.com/docs/en/byteplusvoice/voicelist-3-0.md
+TTSVoice = Literal[
+    # English Voices
+    "multi_male_mpho_v3_uranus_bigtts",
+    "multi_male_livesteve_v3_uranus_bigtts",
+    "multi_male_yangguangjieshuonan_v3_uranus_bigtts",
+    "multi_female_xinwenjieshuonv_v3_uranus_bigtts",
+    "multi_female_wenrouzhishijieshuonv_v3_uranus_bigtts",
+    "multi_male_valentino_v3_uranus_bigtts",
+    "multi_female_skye_v3_uranus_bigtts",
+    "multi_male_simba_p1_v3_uranus_bigtts",
+    "multi_female_sharron_v3_uranus_bigtts",
+    "multi_male_ryan_v3_uranus_bigtts",
+    "multi_female_nadia_v3_uranus_bigtts",
+    "multi_female_myra_cmb_v3_uranus_bigtts",
+    "multi_female_myra_v3_uranus_bigtts",
+    "multi_male_motivational-coach_v3_uranus_bigtts",
+    "multi_male_marcus_v3_uranus_bigtts",
+    "multi_male_assistantrobertclinton_v3_uranus_bigtts",
+    "multi_female_stokie_v3_uranus_bigtts",
+    "multi_female_wens_v3_uranus_bigtts",
+    "multi_male_valentino_corey_v3_uranus_bigtts",
+    "multi_male_tim_v3_uranus_bigtts",
+    "multi_female_scarlet_p1_v3_uranus_bigtts",
+    "multi_female_sarah_v3_uranus_bigtts",
+    "multi_male_russell_v3_uranus_bigtts",
+    "multi_male_ronald_v3_uranus_bigtts",
+    "multi_female_rachel_p1_v3_uranus_bigtts",
+    "multi_female_pleasant-female_v3_uranus_bigtts",
+    "multi_male_adjeremy_v3_uranus_bigtts",
+    "multi_male_adnick_v3_uranus_bigtts",
+    "multi_female_natasha_v3_uranus_bigtts",
+    "multi_male_michael_kevin_v3_uranus_bigtts",
+    "multi_male_michael-mouse_v3_uranus_bigtts",
+    "multi_male_michael_v3_uranus_bigtts",
+    "multi_female_mel_v3_uranus_bigtts",
+    "multi_male_knightley_v3_uranus_bigtts",
+    "multi_male_kevin_v3_uranus_bigtts",
+    "multi_female_kate_v3_uranus_bigtts",
+    "multi_male_josh_coery_v3_uranus_bigtts",
+    "multi_male_josh_v3_uranus_bigtts",
+    "multi_male_joker_v3_uranus_bigtts",
+    "multi_female_joanne_v3_uranus_bigtts",
+    "multi_male_jimmy_v3_uranus_bigtts",
+    "multi_male_jidongchuanjiaoshi_v3_uranus_bigtts",
+    "multi_female_jenny_v3_uranus_bigtts",
+    "multi_female_jane_v3_uranus_bigtts",
+    "multi_male_jamie_v3_uranus_bigtts",
+    "multi_male_jama_v3_uranus_bigtts",
+    "multi_male_hen_v3_uranus_bigtts",
+    "multi_female_hayley_v3_uranus_bigtts",
+    "multi_male_hades_v3_uranus_bigtts",
+    "multi_male_gollum_v3_uranus_bigtts",
+    "multi_male_godfather_v3_uranus_bigtts",
+    "multi_male_glen_v3_uranus_bigtts",
+    "multi_male_m208_v3_uranus_bigtts",
+    "multi_male_audiobook207_v3_uranus_bigtts",
+    "multi_male_fernando-martinez_v3_uranus_bigtts",
+    "multi_female_female_tutor_ms-jenny_v3_uranus_bigtts",
+    "multi_male_father-christmas_v3_uranus_bigtts",
+    "multi_male_excited-male-voice_v3_uranus_bigtts",
+    "multi_male_evil-guy-oxley_v3_uranus_bigtts",
+    "multi_female_lisa_v3_uranus_bigtts",
+    "multi_female_lisaamused_v3_uranus_bigtts",
+    "multi_male_audiobookakellostone_v3_uranus_bigtts",
+    "multi_male_audiobookchristo_v3_uranus_bigtts",
+    "multi_male_audiobookjeremy_v3_uranus_bigtts",
+    "multi_male_audiobooknick_v3_uranus_bigtts",
+    "multi_male_audiobooknickpitchup_v3_uranus_bigtts",
+    "multi_male_audiobookrobertm_v3_uranus_bigtts",
+    "multi_female_doris_v3_uranus_bigtts",
+    "multi_male_diyuwenrounan_v3_uranus_bigtts",
+    "multi_male_deep-voice_v3_uranus_bigtts",
+    "multi_male_david_v3_uranus_bigtts",
+    "multi_female_dacey_v3_uranus_bigtts",
+    "multi_male_csandycross_v3_uranus_bigtts",
+    "multi_male_csben_v3_uranus_bigtts",
+    "multi_male_cowboy_john_b_v3_uranus_bigtts",
+    "multi_male_cowboy-bob_v3_uranus_bigtts",
+    "multi_male_chandler_p1_v3_uranus_bigtts",
+    "multi_male_bruce_v3_uranus_bigtts",
+    "multi_female_brittney_pimintel_v3_uranus_bigtts",
+    "multi_female_brittney_v3_uranus_bigtts",
+    "multi_male_bill_jones_corey_v3_uranus_bigtts",
+    "multi_male_bill-jones_v3_uranus_bigtts",
+    "multi_female_authoritative-informative_v3_uranus_bigtts",
+    "multi_female_authoritative-british_v3_uranus_bigtts",
+    "multi_male_edureagan_v3_uranus_bigtts",
+    "multi_male_emompho_v3_uranus_bigtts",
+    "multi_female_emosarah_v3_uranus_bigtts",
+    "multi_female_allison_v3_uranus_bigtts",
+    "multi_male_alex_v3_uranus_bigtts",
+    "multi_male_alberto_v3_uranus_bigtts",
+    "multi_male_adam-imitation_v3_uranus_bigtts",
+    "multi_female_tina_v3_uranus_bigtts",
+    "multi_female_shannon_v3_uranus_bigtts",
+    "multi_female_daniadenise_v3_uranus_bigtts",
+    "multi_female_assistantcharlottepallas_v3_uranus_bigtts",
+    "multi_male_eduwayne_v3_uranus_bigtts",
+    "multi_male_newsrobertclinton_v3_uranus_bigtts",
+    "multi_male_audiobookwayne_v3_uranus_bigtts",
+    "multi_female_livejadereese_v3_uranus_bigtts",
+    "multi_male_andyukaudiobook_v3_uranus_bigtts",
+    "multi_male_benukaudiobook_v3_uranus_bigtts",
+    "multi_female_authoritative_britishukaudiobook_v3_uranus_bigtts",
+    "multi_female_stokieukaudiobook_v3_uranus_bigtts",
+    "multi_male_jamaukaudiobook_v3_uranus_bigtts",
+    "multi_male_ryanukaudiobook_v3_uranus_bigtts",
+    # Asian Voices
+    "multi_female_zhixingnv_v3_uranus_bigtts",
+    "multi_female_yingyujiaoxue_v3_uranus_bigtts",
+    "multi_female_xiaoxue_v3_uranus_bigtts",
+    "multi_female_xiaohe_taiwan_v3_uranus_bigtts",
+    "multi_female_wuzetian_v3_uranus_bigtts",
+    "multi_female_wenrouxiaoya_v3_uranus_bigtts",
+    "multi_male_wenrouxiaoge_v3_uranus_bigtts",
+    "multi_female_wenroushunv_v3_uranus_bigtts",
+    "multi_female_wenroumama_v3_uranus_bigtts",
+    "multi_male_wennuanahu_v3_uranus_bigtts",
+    "multi_female_wenjingmaomao_v3_uranus_bigtts",
+    "multi_female_vv_xi_v3_uranus_bigtts",
+    "multi_female_tvbnv_v3_uranus_bigtts",
+    "multi_female_tuanzi_v3_uranus_bigtts",
+    "multi_female_tiexinnvsheng_v3_uranus_bigtts",
+    "multi_female_tianmeiyueyue_v3_uranus_bigtts",
+    "multi_female_tianmeixiaoyuan_v3_uranus_bigtts",
+    "multi_male_tiancaitongsheng_v3_uranus_bigtts",
+    "multi_male_taocheng_v3_uranus_bigtts",
+    "multi_male_tangseng_v3_uranus_bigtts",
+    "multi_male_sunwukong_v3_uranus_bigtts",
+    "multi_female_zh_sophie_v3_uranus_bigtts",
+    "multi_male_silang_v3_uranus_bigtts",
+    "multi_female_shuangkuaisisi_v3_uranus_bigtts",
+    "multi_male_shenyeboke_v3_uranus_bigtts",
+    "multi_male_shaonianzixin_v3_uranus_bigtts",
+    "multi_female_shaoergushi_v3_uranus_bigtts",
+    "multi_female_sajiaoxuemei_v3_uranus_bigtts",
+    "multi_male_ruyayichen_v3_uranus_bigtts",
+    "multi_male_ruyaqingnian_v3_uranus_bigtts",
+    "multi_female_roumeinvyou_v3_uranus_bigtts",
+    "multi_female_qinqienv_v3_uranus_bigtts",
+    "multi_female_qingxinnvsheng_v3_uranus_bigtts",
+    "multi_male_qingshuangnanda_v3_uranus_bigtts",
+    "multi_female_qingchezizi_v3_uranus_bigtts",
+    "multi_male_qingcang_v3_uranus_bigtts",
+    "multi_female_qiaopinv_v3_uranus_bigtts",
+    "multi_female_popo_v3_uranus_bigtts",
+    "multi_female_peiqi_v3_uranus_bigtts",
+    "multi_female_nvleishen_v3_uranus_bigtts",
+    "multi_male_naiqimengwa_v3_uranus_bigtts",
+    "multi_female_mizai_v3_uranus_bigtts",
+    "multi_female_mengyatou_v3_uranus_bigtts",
+    "multi_female_meilinvyou_v3_uranus_bigtts",
+    "multi_male_m191_v3_uranus_bigtts",
+    "multi_male_lubanqihao_v3_uranus_bigtts",
+    "multi_male_liufei2_v3_uranus_bigtts",
+    "multi_female_liuchangnv_v3_uranus_bigtts",
+    "multi_female_linxiao_v3_uranus_bigtts",
+    "multi_female_linjianvhai_v3_uranus_bigtts",
+    "multi_male_linjiananhai_v3_uranus_bigtts",
+    "multi_female_lingling_v3_uranus_bigtts",
+    "multi_male_liangsangmengzai_v3_uranus_bigtts",
+    "multi_male_lanyinmianbao_v3_uranus_bigtts",
+    "multi_male_kuailexiaodong_v3_uranus_bigtts",
+    "multi_female_kefunvsheng_v3_uranus_bigtts",
+    "multi_male_kailangxuezhang_v3_uranus_bigtts",
+    "multi_female_kailangjiejie_v3_uranus_bigtts",
+    "multi_male_kailangdidi_v3_uranus_bigtts",
+    "multi_female_jitangnv_v3_uranus_bigtts",
+    "multi_female_jitangmei_v3_uranus_bigtts",
+    "multi_male_jieshuoxiaoming_v3_uranus_bigtts",
+    "multi_female_jiaochuannv_v3_uranus_bigtts",
+    "multi_male_huolixiaoge_v3_uranus_bigtts",
+    "multi_female_gujie_v3_uranus_bigtts",
+    "multi_female_gufengshaoyu_v3_uranus_bigtts",
+    "multi_male_guanggaojieshuo_v3_uranus_bigtts",
+    "multi_female_gaolengyujie_v3_uranus_bigtts",
+    "multi_male_gaolengchenwen_v3_uranus_bigtts",
+    "multi_female_ganmaodianyin_v3_uranus_bigtts",
+    "multi_male_dayi_v3_uranus_bigtts",
+    "multi_female_cancan_v3_uranus_bigtts",
+    "multi_female_huoliyingxiao_nv_v3_uranus_bigtts",
+    "multi_female_wenroucuishou_lingling_v3_uranus_bigtts",
+    "multi_female_jietingkefu_wanjun_v3_uranus_bigtts",
+    "multi_female_yingxiaokefu_xiaonan_v3_uranus_bigtts",
+    "multi_female_yet_v3_uranus_bigtts",
+    "multi_male_vito_v3_uranus_bigtts",
+    "multi_female_sita_v3_uranus_bigtts",
+    "multi_female_rahayu_v3_uranus_bigtts",
+    "multi_male_putra_v3_uranus_bigtts",
+    "multi_female_prisma_v3_uranus_bigtts",
+    "multi_female_phulia_v3_uranus_bigtts",
+    "multi_male_m08_v3_uranus_bigtts",
+    "multi_male_assistantsigit_v3_uranus_bigtts",
+    "multi_male_ikhwan_v3_uranus_bigtts",
+    "multi_male_ikbal_v3_uranus_bigtts",
+    "multi_male_han_v3_uranus_bigtts",
+    "multi_female_f20_v3_uranus_bigtts",
+    "multi_female_audiobookaisyah_v3_uranus_bigtts",
+    "multi_male_audiobookalvinr_v3_uranus_bigtts",
+    "multi_female_audiobookanggi_v3_uranus_bigtts",
+    "multi_female_audiobookauliya_v3_uranus_bigtts",
+    "multi_male_audiobookazrulakmal_v3_uranus_bigtts",
+    "multi_male_audiobookdimas_v3_uranus_bigtts",
+    "multi_female_audiobookdivana_v3_uranus_bigtts",
+    "multi_male_audiobookferrysanjaya_v3_uranus_bigtts",
+    "multi_female_audiobooknurulhasanah_v3_uranus_bigtts",
+    "multi_female_audiobooksabila_v3_uranus_bigtts",
+    "multi_female_audiobooksherly_v3_uranus_bigtts",
+    "multi_female_audiobooksiti_v3_uranus_bigtts",
+    "multi_female_audiobookstefanis_v3_uranus_bigtts",
+    "multi_female_audiobooktias_v3_uranus_bigtts",
+    "multi_female_csagma_v3_uranus_bigtts",
+    "multi_female_csannisaartij_v3_uranus_bigtts",
+    "multi_female_csbellatrix_v3_uranus_bigtts",
+    "multi_female_cscitra_v3_uranus_bigtts",
+    "multi_female_csdewy_v3_uranus_bigtts",
+    "multi_female_csdhara_v3_uranus_bigtts",
+    "multi_male_csdimas_v3_uranus_bigtts",
+    "multi_female_cshindun_v3_uranus_bigtts",
+    "multi_female_csputrisyahfitri_v3_uranus_bigtts",
+    "multi_female_csrina_v3_uranus_bigtts",
+    "multi_female_csrini_v3_uranus_bigtts",
+    "multi_male_csrohman_v3_uranus_bigtts",
+    "multi_female_cssafina_v3_uranus_bigtts",
+    "multi_female_csshabrina_v3_uranus_bigtts",
+    "multi_female_csshindy_v3_uranus_bigtts",
+    "multi_male_cssigit_v3_uranus_bigtts",
+    "multi_female_cesnaoc_v3_uranus_bigtts",
+    "multi_female_cesnaft_v3_uranus_bigtts",
+    "multi_female_cesna_v3_uranus_bigtts",
+    "multi_male_bv164narration_v3_uranus_bigtts",
+    "multi_male_bv164dialogue_v3_uranus_bigtts",
+    "multi_female_bv164_v3_uranus_bigtts",
+    "multi_female_bv161narration_v3_uranus_bigtts",
+    "multi_female_bv161dialogue_v3_uranus_bigtts",
+    "multi_female_bv161_v3_uranus_bigtts",
+    "multi_male_bv160narration_v3_uranus_bigtts",
+    "multi_male_bv160dialogue_v3_uranus_bigtts",
+    "multi_male_bv160_v3_uranus_bigtts",
+    "multi_female_cstita_v3_uranus_bigtts",
+    "multi_female_csvina_v3_uranus_bigtts",
+    "multi_female_csvioannisa_v3_uranus_bigtts",
+    "multi_female_csyet_v3_uranus_bigtts",
+    "multi_female_cszozane_v3_uranus_bigtts",
+    "multi_male_edunasrullah_v3_uranus_bigtts",
+    "multi_male_emoendryo_v3_uranus_bigtts",
+    "multi_female_emohindunlia_v3_uranus_bigtts",
+    "multi_female_newskafidah_v3_uranus_bigtts",
+    "multi_female_newsyet_v3_uranus_bigtts",
+    "multi_female_newsyuli_v3_uranus_bigtts",
+    "multi_female_csrosida_v3_uranus_bigtts",
+    "multi_female_csfera_v3_uranus_bigtts",
+    "multi_male_cschris_v3_uranus_bigtts",
+    "multi_female_newscarin_v3_uranus_bigtts",
+    "multi_female_triwahyuni_v3_uranus_bigtts",
+    "multi_female_keziaoktaviana_v3_uranus_bigtts",
+    "multi_female_audiobooketta_v3_uranus_bigtts",
+    "multi_female_audiobookwahyu_v3_uranus_bigtts",
+    "multi_male_yusukec_v3_uranus_bigtts",
+    "multi_male_yusuke_v3_uranus_bigtts",
+    "multi_male_yusu_v3_uranus_bigtts",
+    "multi_male_oka_v3_uranus_bigtts",
+    "multi_female_aderikoh_v3_uranus_bigtts",
+    "multi_female_adkeikotagawa_v3_uranus_bigtts",
+    "multi_female_admaika_v3_uranus_bigtts",
+    "multi_female_asmrerikoh_v3_uranus_bigtts",
+    "multi_male_nanase_v3_uranus_bigtts",
+    "multi_male_maeda_v3_uranus_bigtts",
+    "multi_female_mac_v3_uranus_bigtts",
+    "multi_male_m1_v3_uranus_bigtts",
+    "multi_female_assistanteriko_v3_uranus_bigtts",
+    "multi_female_assistantmaika_v3_uranus_bigtts",
+    "multi_male_kazuki_v3_uranus_bigtts",
+    "multi_female_audiobookhayami_v3_uranus_bigtts",
+    "multi_male_cskaz_v3_uranus_bigtts",
+    "multi_female_eduerik_v3_uranus_bigtts",
+    "multi_female_edumaika_v3_uranus_bigtts",
+    "multi_female_edureni_v3_uranus_bigtts",
+    "multi_female_emoeriko_v3_uranus_bigtts",
+    "multi_male_emokaz_v3_uranus_bigtts",
+    "multi_female_emokeikotaga_v3_uranus_bigtts",
+    "multi_female_emokokusa_v3_uranus_bigtts",
+    "multi_female_emokokusapitchup_v3_uranus_bigtts",
+    "multi_female_emomaika_v3_uranus_bigtts",
+    "multi_female_emoreni_v3_uranus_bigtts",
+    "multi_male_emoryanyutarooka_v3_uranus_bigtts",
+    "multi_male_emoyus_v3_uranus_bigtts",
+    "multi_male_emoyusuk_v3_uranus_bigtts",
+    "multi_female_freetalkerikoh_v3_uranus_bigtts",
+    "multi_female_freetalkjunko_v3_uranus_bigtts",
+    "multi_female_freetalkreni_v3_uranus_bigtts",
+    "multi_female_livemaika_v3_uranus_bigtts",
+    "multi_female_livereni_v3_uranus_bigtts",
+    "multi_female_liveryanyutarooka_v3_uranus_bigtts",
+    "multi_female_newserikoh_v3_uranus_bigtts",
+    "multi_female_newsmack_v3_uranus_bigtts",
+    "multi_female_newsreni_v3_uranus_bigtts",
+    "multi_female_shirou_v3_uranus_bigtts",
+    "multi_female_minimi_v3_uranus_bigtts",
+    "multi_male_bv524_v3_uranus_bigtts",
+    "multi_female_bv523_v3_uranus_bigtts",
+    "multi_female_bv522_v3_uranus_bigtts",
+    "multi_female_bv521_v3_uranus_bigtts",
+    "multi_female_bv520_v3_uranus_bigtts",
+    "multi_female_bv024_v3_uranus_bigtts",
+    "multi_female_eduayum_v3_uranus_bigtts",
+    "multi_female_audiobooknanrii_v3_uranus_bigtts",
+    "multi_female_uje_v3_uranus_bigtts",
+    "multi_female_soojeong_v3_uranus_bigtts",
+    "multi_female_sona_v3_uranus_bigtts",
+    "multi_female_son_v3_uranus_bigtts",
+    "multi_male_shane_v3_uranus_bigtts",
+    "multi_male_sangheec_v3_uranus_bigtts",
+    "multi_male_sanghee_v3_uranus_bigtts",
+    "multi_male_m03_v3_uranus_bigtts",
+    "multi_female_lim_v3_uranus_bigtts",
+    "multi_male_kyoung_v3_uranus_bigtts",
+    "multi_female_kangyoo_v3_uranus_bigtts",
+    "multi_male_audiobook503_v3_uranus_bigtts",
+    "multi_male_cs605_v3_uranus_bigtts",
+    "multi_female_bv546_v3_uranus_bigtts",
+    "multi_male_bv545_v3_uranus_bigtts",
+    "multi_male_kiminhwan_v3_uranus_bigtts",
+    "multi_female_csfemale411_v3_uranus_bigtts",
+    "multi_female_callcenteraudition_v3_uranus_bigtts",
+    "multi_female_eduling_v3_uranus_bigtts",
+    "multi_female_audiobookmiae_v3_uranus_bigtts",
+    "multi_male_assistantnaim_v3_uranus_bigtts",
+    "multi_female_qis_v3_uranus_bigtts",
+    "multi_male_assistantashim_v3_uranus_bigtts",
+    "multi_male_naim_v3_uranus_bigtts",
+    "multi_female_hl243793_v3_uranus_bigtts",
+    "multi_female_hl243650_v3_uranus_bigtts",
+    "multi_female_hl243228_v3_uranus_bigtts",
+    "multi_female_hl242964_v3_uranus_bigtts",
+    "multi_male_hazeem_v3_uranus_bigtts",
+    "multi_male_hashim_v3_uranus_bigtts",
+    "multi_male_ham_v3_uranus_bigtts",
+    "multi_female_audiobooksharon_v3_uranus_bigtts",
+    "multi_male_csnaim_v3_uranus_bigtts",
+    "multi_female_cssuraya_v3_uranus_bigtts",
+    "multi_male_livenaim_v3_uranus_bigtts",
+    "multi_female_liveqiselias_v3_uranus_bigtts",
+    "multi_male_amry_v3_uranus_bigtts",
+    "multi_female_newsqiselias_v3_uranus_bigtts",
+    "multi_female_audiobookbasira_v3_uranus_bigtts",
+    "multi_female_audiobookshiilla_v3_uranus_bigtts",
+    "multi_male_audiobookhasrul_v3_uranus_bigtts",
+    "multi_female_feiyiban_female501_malay_cellcente_v3_uranus_bigtts",
+    "multi_male_thanakorn_v3_uranus_bigtts",
+    "multi_female_tess_v3_uranus_bigtts",
+    "multi_male_paran_v3_uranus_bigtts",
+    "multi_male_nopparat_v3_uranus_bigtts",
+    "multi_male_natcha_v3_uranus_bigtts",
+    "multi_female_misa_v3_uranus_bigtts",
+    "multi_female_assistantchannap_v3_uranus_bigtts",
+    "multi_female_audiobookchannap_v3_uranus_bigtts",
+    "multi_female_elle_v3_uranus_bigtts",
+    "multi_female_audiobookpraew_v3_uranus_bigtts",
+    "multi_female_csbusaba_v3_uranus_bigtts",
+    "multi_female_cake_v3_uranus_bigtts",
+    "multi_female_bv568_suprise_v3_uranus_bigtts",
+    "multi_female_bv568_sad_v3_uranus_bigtts",
+    "multi_female_bv568_neutral_v3_uranus_bigtts",
+    "multi_female_bv568_hate_v3_uranus_bigtts",
+    "multi_female_bv568_happy_v3_uranus_bigtts",
+    "multi_female_bv568_fear_v3_uranus_bigtts",
+    "multi_female_bv568_angry_v3_uranus_bigtts",
+    "multi_male_angpao_v3_uranus_bigtts",
+    "multi_male_jonathan_palad_v3_uranus_bigtts",
+    "multi_female_hervie_v3_uranus_bigtts",
+    "multi_male_ed_v3_uranus_bigtts",
+    "multi_female_csjeamafely_v3_uranus_bigtts",
+    "multi_female_annika_v3_uranus_bigtts",
+    "multi_male_wumg_v3_uranus_bigtts",
+    "multi_female_wu_v3_uranus_bigtts",
+    "multi_female_ruan_v3_uranus_bigtts",
+    "multi_male_phuong_v3_uranus_bigtts",
+    "multi_female_partner_v3_uranus_bigtts",
+    "multi_male_m018-10b_v3_uranus_bigtts",
+    "multi_female_linh_v3_uranus_bigtts",
+    "multi_female_ling_v3_uranus_bigtts",
+    "multi_male_khanh_v3_uranus_bigtts",
+    "multi_female_hong_v3_uranus_bigtts",
+    "multi_female_f015-07b_v3_uranus_bigtts",
+    "multi_female_annie-hue-phung_v3_uranus_bigtts",
+    "multi_male_san_v3_uranus_bigtts",
+    "multi_male_ducdung_v3_uranus_bigtts",
+    "multi_female_2002083_v3_uranus_bigtts",
+    "multi_male_yilmaz_v3_uranus_bigtts",
+    "multi_female_2001057_v3_uranus_bigtts",
+    "multi_female_1000233_v3_uranus_bigtts",
+    "multi_female_2002190_v3_uranus_bigtts",
+    "multi_female_2001522_v3_uranus_bigtts",
+    "multi_female_1000953_v3_uranus_bigtts",
+    # European Voices
+    "multi_male_sven_v3_uranus_bigtts",
+    "multi_female_audiobooksammy_v3_uranus_bigtts",
+    "multi_female_bv081_v3_uranus_bigtts",
+    "multi_female_eduannie_v3_uranus_bigtts",
+    "multi_female_emosammy_v3_uranus_bigtts",
+    "multi_female_annie_v3_uranus_bigtts",
+    "multi_female_audiobookjessica_v3_uranus_bigtts",
+    "multi_male_salvador_v3_uranus_bigtts",
+    "multi_female_romina_v3_uranus_bigtts",
+    "multi_male_osch_v3_uranus_bigtts",
+    "multi_male_adange_v3_uranus_bigtts",
+    "multi_male_adjuancar_v3_uranus_bigtts",
+    "multi_male_adsalvad_v3_uranus_bigtts",
+    "multi_female_monica_v3_uranus_bigtts",
+    "multi_male_mariano_v3_uranus_bigtts",
+    "multi_female_assistantmonica_v3_uranus_bigtts",
+    "multi_female_ht_mx_f6_v3_uranus_bigtts",
+    "multi_male_guillem_v3_uranus_bigtts",
+    "multi_male_francisc_v3_uranus_bigtts",
+    "multi_male_audiobookfranciscoalfaro_v3_uranus_bigtts",
+    "multi_male_audiobooksalvad_v3_uranus_bigtts",
+    "multi_male_dani_v3_uranus_bigtts",
+    "multi_male_cssalvad_v3_uranus_bigtts",
+    "multi_female_bv084_v3_uranus_bigtts",
+    "multi_male_freetalkfrancis_v3_uranus_bigtts",
+    "multi_male_narrationsalvad_v3_uranus_bigtts",
+    "multi_male_angel_v3_uranus_bigtts",
+    "multi_female_assistantkalacarela_v3_uranus_bigtts",
+    "multi_female_es_edunoemiprado_v3_uranus_bigtts",
+    "multi_male_audiobookangel_v3_uranus_bigtts",
+    "multi_female_audiobookkalacarela_v3_uranus_bigtts",
+    "multi_female_livenoemiprado_v3_uranus_bigtts",
+    "multi_male_usseau_v3_uranus_bigtts",
+    "multi_male_tris_v3_uranus_bigtts",
+    "multi_female_segolene_v3_uranus_bigtts",
+    "multi_male_nicolas_v3_uranus_bigtts",
+    "multi_male_audiobookadeline_v3_uranus_bigtts",
+    "multi_male_fr_m29_v3_uranus_bigtts",
+    "multi_female_fr_f47_v3_uranus_bigtts",
+    "multi_female_fr_bv078_v3_uranus_bigtts",
+    "multi_male_fr_audiobookchristo_v3_uranus_bigtts",
+    "multi_male_christophe_v3_uranus_bigtts",
+    "multi_male_newschrist_v3_uranus_bigtts",
+    "multi_male_luca_v3_uranus_bigtts",
+    "multi_male_audiobook103_v3_uranus_bigtts",
+    "multi_male_enzo_v3_uranus_bigtts",
+    "multi_male_enzoaudiobook_v3_uranus_bigtts",
+    "multi_female_sophie_v3_uranus_bigtts",
+    "multi_male_vlad_v3_uranus_bigtts",
+    "multi_male_pavel_v3_uranus_bigtts",
+    "multi_male_m11_v3_uranus_bigtts",
+    "multi_female_irinae_v3_uranus_bigtts",
+    "multi_female_audiobookolen_v3_uranus_bigtts",
+    "multi_male_audiobooktamerl_v3_uranus_bigtts",
+    "multi_female_cs902_v3_uranus_bigtts",
+    "multi_female_csirina_v3_uranus_bigtts",
+    "multi_male_ben_v3_uranus_bigtts",
+    "multi_male_cstamer_v3_uranus_bigtts",
+    "multi_female_liveolena_v3_uranus_bigtts",
+    "multi_female_af07_v3_uranus_bigtts",
+    "multi_male_newstamer_v3_uranus_bigtts",
+    "multi_male_vadim_v3_uranus_bigtts",
+    "multi_female_emoserafima_v3_uranus_bigtts",
+    "multi_male_audiobookmale602_v3_uranus_bigtts",
+    # African Voices
+    "multi_female_3012214_v3_uranus_bigtts",
+    "multi_female_2003758_v3_uranus_bigtts",
+    "multi_female_1000733_v3_uranus_bigtts",
+    "multi_female_1000137_v3_uranus_bigtts",
+    # Latin American Voices
+    "multi_male_migu_v3_uranus_bigtts",
+    "multi_male_marcelo_v3_uranus_bigtts",
+    "multi_female_leslie_v3_uranus_bigtts",
+    "multi_male_ht_mx_m012_v3_uranus_bigtts",
+    "multi_female_gomez_v3_uranus_bigtts",
+    "multi_male_felipe_v3_uranus_bigtts",
+    "multi_female_audiobooktania_v3_uranus_bigtts",
+    "multi_female_bv166narrator_v3_uranus_bigtts",
+    "multi_female_bv166emotion_v3_uranus_bigtts",
+    "multi_female_bv166dialogue_v3_uranus_bigtts",
+    "multi_male_bv165narrator_v3_uranus_bigtts",
+    "multi_male_bv165dialogue_v3_uranus_bigtts",
+    "multi_female_bv065_v3_uranus_bigtts",
+    "multi_female_cstania_v3_uranus_bigtts",
+    "multi_male_leon_v3_uranus_bigtts",
+    "multi_female_assistantnoemiprado_v3_uranus_bigtts",
+    "multi_male_csmale301_v3_uranus_bigtts",
+    "multi_male_cs37_v3_uranus_bigtts",
+    "multi_male_cs1264_v3_uranus_bigtts",
+    "multi_female_educationalinstitution4_v3_uranus_bigtts",
+    "multi_female_edunoemiprado_v3_uranus_bigtts",
+    "multi_male_audiobooksamuel_v3_uranus_bigtts",
+    "multi_female_audiobookkaren_v3_uranus_bigtts",
+    "multi_female_audiobookkimberly_v3_uranus_bigtts",
+    "multi_female_audiobookmary_v3_uranus_bigtts",
+    "multi_female_audiobooknancy_v3_uranus_bigtts",
+    "multi_male_rael_v3_uranus_bigtts",
+    "multi_male_martins_v3_uranus_bigtts",
+    "multi_female_maria_v3_uranus_bigtts",
+    "multi_female_mari_v3_uranus_bigtts",
+    "multi_male_bv531_v3_uranus_bigtts",
+    "multi_female_bv530_v3_uranus_bigtts",
+    "multi_female_bv173narrator_v3_uranus_bigtts",
+    "multi_female_bv173emotion_v3_uranus_bigtts",
+    "multi_female_bv173dialogue_v3_uranus_bigtts",
+    "multi_female_bv173_v3_uranus_bigtts",
+    "multi_male_bv172narrator_v3_uranus_bigtts",
+    "multi_male_bv172emotion_v3_uranus_bigtts",
+    "multi_male_bv172dialogue_v3_uranus_bigtts",
+    "multi_male_bv172_v3_uranus_bigtts",
+    "multi_female_ana_v3_uranus_bigtts",
+    "multi_female_mich_v3_uranus_bigtts",
+    "multi_male_eduardo-s_v3_uranus_bigtts",
+    "multi_male_audiobookbrazilianportuguesemalevoice_v3_uranus_bigtts",
+    "multi_female_2000179_v3_uranus_bigtts",
+    # Middle Eastern Voices
+    "multi_male_youssef_v3_uranus_bigtts",
+    "multi_female_rmya_v3_uranus_bigtts",
+    "multi_female_fatma_v3_uranus_bigtts",
+    "multi_female_dina_v3_uranus_bigtts",
+    "multi_male_emohamoo_v3_uranus_bigtts",
+    "multi_female_cs612_v3_uranus_bigtts",
+    "multi_female_csrihab_v3_uranus_bigtts",
+]
+V3_VOICES: frozenset[str] = frozenset(get_args(TTSVoice))
