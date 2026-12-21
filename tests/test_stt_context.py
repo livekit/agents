@@ -345,6 +345,89 @@ async def test_start_same_stt_does_not_repush() -> None:
     await d.aclose()
 
 
+async def test_swap_stt_starts_detection_when_new_stt_supports_keyterms() -> None:
+    session = _FakeSession()
+    fake = _RecordingLLM(([], ["Acme"], []))
+    d = _detector(static_keyterms=["Existing"], enabled=True, llm=fake)
+    d.start(session, stt=_RecordingSTT(supports_keyterms=False))
+    session.add_user("the Acme Company")
+    await _drain(d)
+    assert fake.calls == 0
+
+    supported = _RecordingSTT()
+    d.swap_stt(supported, session=session)
+    assert supported.pushed == [["Existing"]]
+    session.add_user("the Acme Company")
+    await _drain(d)
+    assert fake.calls == 1
+    assert supported.pushed[-1] == ["Existing", "Acme"]
+    await d.aclose()
+
+
+async def test_swap_stt_stops_detection_when_new_stt_loses_keyterms() -> None:
+    session = _FakeSession()
+    fake = _RecordingLLM(([], ["Acme"], []))
+    d = _detector(enabled=True, llm=fake)
+    d.start(session, stt=_RecordingSTT())
+    session.add_user("the Acme Company")
+    await _drain(d)
+    assert fake.calls == 1
+
+    unsupported = _RecordingSTT(supports_keyterms=False)
+    d.swap_stt(unsupported, session=session)
+    session.add_user("another turn")
+    await _drain(d)
+    assert fake.calls == 1
+    await d.aclose()
+
+
+async def test_swap_stt_to_supported_keeps_single_detection_listener() -> None:
+    session = _FakeSession()
+    fake = _RecordingLLM(([], ["Acme"], []))
+    d = _detector(enabled=True, llm=fake)
+    d.start(session, stt=_RecordingSTT())
+    second = _RecordingSTT()
+    d.swap_stt(second, session=session)
+    session.add_user("the Acme Company")
+    await _drain(d)
+    assert fake.calls == 1
+    assert second.pushed[-1] == ["Acme"]
+    await d.aclose()
+
+
+async def test_swap_stt_to_none_stops_detection() -> None:
+    from livekit.agents.metrics import LLMMetrics
+
+    received: list[LLMMetrics] = []
+    session = _FakeSession()
+    fake = _RecordingLLM(([], ["Acme"], []))
+    d = _detector(enabled=True, llm=fake)
+    d.on("metrics_collected", received.append)
+    d.start(session, stt=_RecordingSTT())
+    d.swap_stt(None, session=session)
+
+    session.add_user("the Acme Company")
+    await _drain(d)
+    assert fake.calls == 0
+
+    metrics = LLMMetrics(
+        label=fake.label,
+        request_id="r1",
+        timestamp=0.0,
+        duration=0.0,
+        ttft=0.0,
+        cancelled=False,
+        completion_tokens=1,
+        prompt_tokens=2,
+        prompt_cached_tokens=0,
+        total_tokens=3,
+        tokens_per_second=0.0,
+    )
+    fake.emit("metrics_collected", metrics)
+    assert received == []
+    await d.aclose()
+
+
 async def test_static_terms_pushed_without_detection() -> None:
     stt = _RecordingSTT()
     session = _FakeSession()

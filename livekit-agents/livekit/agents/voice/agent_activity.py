@@ -970,7 +970,7 @@ class AgentActivity(RecognitionHooks):
                     else False,
                     reset_context=True,
                 )
-            self._session._keyterm_detector.swap_stt(resolved_stt)
+            self._session._keyterm_detector.swap_stt(resolved_stt, session=self._session)
 
             if isinstance(resolved_stt, stt.STT):
                 resolved_stt.prewarm()

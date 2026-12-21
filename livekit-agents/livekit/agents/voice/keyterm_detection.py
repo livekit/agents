@@ -285,13 +285,36 @@ class KeytermDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
         self._turn_count = 0
         session.on("conversation_item_added", self._on_conversation_item_added)
 
-    def swap_stt(self, stt: STT | None) -> None:
-        """Rebind the recognizer in place, keeping any running detection."""
+    def swap_stt(self, stt: STT | None, *, session: AgentSession | None = None) -> None:
+        """Rebind the recognizer in place, keeping detection in sync with its capabilities."""
         if stt is self._stt:
             return
+        if not self._detection["enabled"]:
+            self._stt = stt
+            if stt is not None and self.keyterms:
+                stt._update_session_keyterms(self.keyterms)
+            return
+        if stt is None or not stt.capabilities.keyterms:
+            self._stop_detection()
+            self._stt = stt
+            return
+        if self._session is None and session is not None:
+            # detection was skipped when the previous recognizer couldn't consume keyterms
+            self.start(session, stt=stt)
+            return
         self._stt = stt
-        if stt is not None and self.keyterms:
+        if self.keyterms:
             stt._update_session_keyterms(self.keyterms)
+
+    def _stop_detection(self) -> None:
+        if self._session is not None:
+            self._session.off("conversation_item_added", self._on_conversation_item_added)
+            self._session = None
+        if self._llm is not None:
+            self._llm.off("metrics_collected", self._forward_metrics)
+        if self._detect_task is not None:
+            self._detect_task.cancel()
+            self._detect_task = None
 
     async def aclose(self) -> None:
         """Stop detection for the current activity; keyterm state is kept."""
