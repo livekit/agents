@@ -471,8 +471,15 @@ class _MarkupFilter:
         self._pending = ""
         # hold back a tag that may still be arriving; a "<" or "[" that cannot start one
         # (as in "1 < 2") is text and goes out now
-        for cut in sorted((text.rfind("<"), text.rfind("["))):
-            if cut >= 0 and len(text) - cut <= 66 and _PARTIAL_RE.fullmatch(text, cut):
+        first, last = sorted((text.rfind("<"), text.rfind("[")))
+        for cut in (first, last):
+            if cut < 0:
+                continue
+            # An opener inside a complete phrase, as in [x <a b], is literal.
+            complete = _MARKUP_RE.match(text, cut)
+            if complete and complete.end() > last:
+                break
+            if len(text) - cut <= 66 and _PARTIAL_RE.fullmatch(text, cut):
                 text, self._pending = text[:cut], text[cut:]
                 break
 
@@ -525,7 +532,10 @@ class _MarkupFilter:
                 self._split(parts)
                 parts[-1] += f"[{sound}]"
             elif sound not in _SKIP_CUES:
-                self._text(match.group(0), parts)
+                # A literal phrase like [5 p.m. tomorrow] is one unit. Honor
+                # any sentence boundary before it, but never flush inside it.
+                self._split(parts)
+                parts[-1] += "".join(_ESCAPES.get(ch, ch) for ch in match.group(0))
             return
 
         name = name.lower()

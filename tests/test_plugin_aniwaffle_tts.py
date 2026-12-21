@@ -414,6 +414,29 @@ async def test_bracketed_text(text: str, expected: str, streaming: bool) -> None
     assert actual == expected
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("First. Meet at [5 p.m. tomorrow]. Next.", r"First. |Meet at \[5 p.m. tomorrow]. |Next."),
+        ("次は。[東京駅。北口！]です。次。", r"次は。|\[東京駅。北口！]です。|次。"),
+        ("[x. <a b]> hi. Next.", r"\[x. \<a b]> hi. |Next."),
+        (r"[A < B! C\D] here. Next.", r"\[A \< B! C\\D] here. |Next."),
+    ],
+)
+@pytest.mark.parametrize("chunked", [False, True])
+async def test_stream_flushes_around_bracketed_phrases(
+    text: str, expected: str, chunked: bool
+) -> None:
+    fake = FakeAniwaffle()
+    async with serve(fake) as tts:
+        chunks = list(text) if chunked else [text]
+        await _speak(tts, *chunks)
+
+    # fake.texts() inserts a pipe for each flush, including one between tokens.
+    assert "".join(fake.texts()) == expected
+    assert fake.events[-1] == {"event": "stop"}
+
+
 async def test_synthesize_posts_filtered_text() -> None:
     fake = FakeAniwaffle()
     async with serve(fake, voice="my_voice", model="waffle:0.1-flash-preview") as tts:
