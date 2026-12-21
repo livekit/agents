@@ -457,13 +457,21 @@ async def test_openers_inside_markup_do_not_steal_a_later_token(
     assert "".join(fake.texts()) == expected
 
 
-@pytest.mark.parametrize("size", [65, 66])
-def test_complete_and_partial_tags_have_the_same_length_limit(size: int) -> None:
-    text = "<" + "a" * size + ">Hi."
-    expected = "Hi." if size == 65 else "\\" + text
+@pytest.mark.parametrize(
+    ("tag", "expected"),
+    [
+        ('a href="https://docs.example.com/accounts/reset-your-password/faq"', ""),
+        ("a" * 64 + " " + "x" * 64, ""),
+        ("a" * 65, r"\<" + "a" * 65 + ">"),
+        ("tag " + "x" * 65, r"\<tag " + "x" * 65 + ">"),
+    ],
+)
+def test_tag_name_and_attributes_have_separate_limits(tag: str, expected: str) -> None:
+    text = f"See <{tag}>the guide</a>."
     for chunks in ([text], list(text)):
         markup = _MarkupFilter(stereo=False)
-        assert "".join("".join(markup.push(chunk)) for chunk in chunks) + markup.end() == expected
+        result = "".join("".join(markup.push(chunk)) for chunk in chunks) + markup.end()
+        assert result == f"See {expected}the guide."
 
 
 async def test_synthesize_posts_filtered_text() -> None:

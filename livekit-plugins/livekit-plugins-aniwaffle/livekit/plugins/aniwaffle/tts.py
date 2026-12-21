@@ -440,10 +440,12 @@ _SKIP_CUES = frozenset(("笑", "face:joy", "aroused", "panting", "licking", "moa
 # Match complete markup and a possible unfinished suffix in the same left-to-right
 # scan. A "<" inside a bracketed phrase (or "[" inside an attribute) belongs to
 # that match and cannot start another one. Bound how much text can be held back.
+_TAG_NAME = r"[^\W\d_][\w:-]{0,63}"
+_TAG_SUFFIX = r"(?:\s[^<>\n]{0,64})?/?"
 _MARKUP_RE = re.compile(
-    r"<(?=[^<>]{1,65}>)(/?)([^\W\d_][\w:-]*)(?:\s[^<>\n]{0,64})?/?>"
+    rf"<(/?)({_TAG_NAME}){_TAG_SUFFIX}>"
     r"|\[([^\[\]\n]{1,32})\]"
-    r"|(?P<pending><(?=[^<>]{0,65}\Z)/?(?:[^\W\d_][\w:-]*(?:\s[^<>\n]{0,64})?/?)?"
+    rf"|(?P<pending></?(?:{_TAG_NAME}{_TAG_SUFFIX})?"
     r"|\[[^\[\]\n]{0,32})\Z"
 )
 # Waffle reads these as markup unless escaped
