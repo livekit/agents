@@ -131,10 +131,9 @@ class AudioOptions:
     How to describe the audio sent to Reson8.
 
     These label the stream rather than convert it, so they have to match the
-    frames actually sent. Streaming input is resampled to ``sample_rate``, but
-    nothing remixes channels or transcodes samples: a pushed frame whose
-    channel count disagrees with ``num_channels`` is rejected instead of being
-    relabelled. See
+    frames actually sent. Streaming input is resampled to ``sample_rate`` and,
+    when ``num_channels`` is 1, mixed to mono; any other pushed frame whose
+    channel count disagrees with ``num_channels`` is rejected. See
     https://docs.reson8.dev/speech-to-text/features/audio-formats/.
 
     Args:
@@ -397,7 +396,7 @@ class STT(stt.STT):
         *,
         api_key: str | None = None,
         base_url: str | None = None,
-        model: STTModel | str | None = None,
+        model: STTModel | str | None = "rumble-2",
         language: str | Sequence[str] | None = None,
         turn: TurnOptions | None = None,
         audio: AudioOptions | None = None,
@@ -410,8 +409,9 @@ class STT(stt.STT):
             api_key: Reson8 API key. Falls back to the ``RESON8_API_KEY`` env var.
             base_url: Reson8 API base URL. Falls back to ``RESON8_BASE_URL``,
                 then ``https://api.reson8.dev``.
-            model: Reson8 model, e.g. ``"rumble-2"``. Fixed for the lifetime of
-                the instance. Leave as ``None`` for Reson8's default, ``resonant-1``.
+            model: Reson8 model. Defaults to ``"rumble-2"``. Fixed for the lifetime
+                of the instance. Pass ``None`` to send no model and use Reson8's
+                default, ``resonant-1``.
                 For an :data:`STTModel`, a language or biasing
                 option the model does not support raises ``ValueError``, here
                 and in :meth:`update_options`; any other name is sent as is.
@@ -643,7 +643,12 @@ class SpeechStream(stt.RecognizeStream):
         conn_options: APIConnectOptions,
         http_session: aiohttp.ClientSession | None = None,
     ) -> None:
-        super().__init__(stt=stt, conn_options=conn_options, sample_rate=opts.audio.sample_rate)
+        super().__init__(
+            stt=stt,
+            conn_options=conn_options,
+            sample_rate=opts.audio.sample_rate,
+            num_channels=opts.audio.num_channels,
+        )
 
         self._opts = opts
         self._api_key = api_key
@@ -687,16 +692,6 @@ class SpeechStream(stt.RecognizeStream):
             return
 
         self._reconnect_event.set()
-
-    def push_frame(self, frame: rtc.AudioFrame) -> None:
-        if frame.num_channels != self._opts.audio.num_channels:
-            raise ValueError(
-                f"expected {self._opts.audio.num_channels}-channel frames, got "
-                f"{frame.num_channels}; set AudioOptions(num_channels="
-                f"{frame.num_channels}) or push audio in the configured shape"
-            )
-
-        super().push_frame(frame)
 
     async def _await_final_turn(self) -> None:
         """Allow an idle flush to drain quietly, but wait for each known turn.

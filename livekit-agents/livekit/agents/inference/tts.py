@@ -47,11 +47,9 @@ from ._utils import (
 
 CartesiaModels = Literal[
     "cartesia",
+    "cartesia/sonic-3.6",
     "cartesia/sonic-3.5",
     "cartesia/sonic-3",
-    "cartesia/sonic-2",
-    "cartesia/sonic-turbo",
-    "cartesia/sonic",
     "cartesia/sonic-3-latest",
     "cartesia/sonic-latest",
 ]
@@ -89,6 +87,7 @@ FishAudioModels = Literal[
 AssemblyAIModels = Literal[
     "assemblyai",
     "assemblyai/assemblyai-tts-1",
+    "assemblyai/assemblyai-tts-1-1",
 ]
 GoogleModels = Literal[
     "google/gemini-3.8-flash-lite-tts",
@@ -99,6 +98,15 @@ _GEMINI_STYLE_MODELS = frozenset(get_args(GoogleModels))
 # the gateway refuses a longer extra.style
 _GEMINI_MAX_STYLE_CHARS = 1000
 _GEMINI_EXPRESSION_MARKER_RE = re.compile(r'<expr\b(?=[^>]*type="expression")[^>]*?/\s*>')
+# Legacy Sonic models predate the inline emotion, speed, and volume tags (sonic-3 and later).
+_CARTESIA_NO_MARKUP_MODELS = frozenset(
+    {
+        "cartesia/sonic",
+        "cartesia/sonic-2",
+        "cartesia/sonic-turbo",
+        "cartesia/sonic-preview",
+    }
+)
 
 TTSModels = (
     CartesiaModels
@@ -132,11 +140,11 @@ class FallbackModel(TypedDict):
     Options in ``extra_kwargs`` are passed through to the provider.
 
     Example:
-        >>> FallbackModel(model="cartesia/sonic-3", voice="9626c31c-bec5-4cca-baa8-f8ba9e84c8bc")
+        >>> FallbackModel(model="cartesia/sonic-3.6", voice="9626c31c-bec5-4cca-baa8-f8ba9e84c8bc")
     """
 
     model: str
-    """Model name (e.g. "cartesia/sonic-3", "inworld/inworld-tts-2", "rime/coda")."""
+    """Model name (e.g. "cartesia/sonic-3.6", "inworld/inworld-tts-2", "rime/coda")."""
 
     voice: str
     """Voice to use for the model. An empty string selects the model's default voice."""
@@ -151,6 +159,8 @@ FallbackType = Literal["unknown", "fallback", "system_default"]
 FallbackCause = Literal["unknown", "timeout", "provider_error", "quota_exceeded"]
 _FALLBACK_TYPES = frozenset(("unknown", "fallback", "system_default"))
 _FALLBACK_CAUSES = frozenset(("unknown", "timeout", "provider_error", "quota_exceeded"))
+
+_FALLBACK_DOCS_URL = "https://docs.livekit.io/agents/logic/fallback-strategies/#inference"
 
 
 class FallbackActivatedEvent(BaseModel):
@@ -180,6 +190,32 @@ def _normalize_fallback_cause(
     if cause in _FALLBACK_CAUSES:
         return cast(FallbackCause, cause)
     return "unknown"
+
+
+def _log_fallback_activated(event: FallbackActivatedEvent) -> None:
+    extra = {
+        "session_id": event.session_id,
+        "provider": event.provider,
+        "model": event.model,
+        "voice": event.voice,
+        "cause": event.cause,
+    }
+    if event.fallback_type == "system_default":
+        logger.warning(
+            "LiveKit Inference TTS: the primary model failed, so a system default voice is "
+            "serving this turn (%s, cause: %s). To choose your own fallback models, see %s",
+            event.model,
+            event.cause,
+            _FALLBACK_DOCS_URL,
+            extra=extra,
+        )
+    else:
+        logger.info(
+            "LiveKit Inference TTS: fallback model %s is serving this turn (cause: %s).",
+            event.model,
+            event.cause,
+            extra=extra,
+        )
 
 
 def _has_aligned_transcript(model: str, extra_kwargs: dict[str, Any]) -> bool:
@@ -679,10 +715,13 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         def _provider_key(self) -> str:
             model = self._gateway_tts._opts.model
             provider = model.split("/")[0]
-            if provider == "inworld" and "tts-2" in model:
+            if provider == "inworld" and "tts-2" in model and "flash" not in model:
                 return "inworld"
             elif provider == "inworld":
-                return ""  # older inworld models don't support markup
+                # older models don't support markup, and tts-2-flash ignores steering tags
+                return ""
+            elif provider == "cartesia" and model in _CARTESIA_NO_MARKUP_MODELS:
+                return ""
             elif provider == "fishaudio" and "drama" in model:
                 return "fishaudio_drama"  # free-form direction instead of fixed emotions
             elif provider == "google":
@@ -774,6 +813,11 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
                     if not connection.in_use:
                         await self._retire(connection)
                     continue
+                if data.get("type") == "error" and not connection.in_use:
+                    # an error with no turn in flight belongs to no stream: drop the
+                    # connection rather than fail the next turn that reuses it
+                    self._pool.remove(connection)
+                    return
             connection.inbox.put_nowait(msg)
             if msg.type in (
                 aiohttp.WSMsgType.CLOSE,
@@ -1036,6 +1080,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                             },
                         )
                         continue
+                    _log_fallback_activated(event)
                     self._tts.emit(
                         "fallback_activated",
                         event,
@@ -1075,7 +1120,15 @@ class SynthesizeStream(tts.SynthesizeStream):
                     output_emitter.end_input()
                     break
                 elif msg_type == "error":
-                    raise APIError(f"LiveKit Inference TTS returned error: {msg.data}")
+                    code = data.get("code")
+                    detail = data.get("data") or data.get("message")
+                    text = ": ".join(str(p) for p in (code, detail) if p) or msg.data
+                    raise APIError(
+                        f"LiveKit Inference TTS returned error: {text}",
+                        body=data,
+                        # absent means "unknown": keep the default of retrying
+                        retryable=data.get("retryable") is not False,
+                    )
 
         try:
             async with self._tts._pool.connection(timeout=self._conn_options.timeout) as connection:
@@ -1106,6 +1159,10 @@ class SynthesizeStream(tts.SynthesizeStream):
                     await utils.aio.gracefully_cancel(*tasks)
                 if connection.handoff_id is not None:
                     await self._tts._retire(connection)
+                elif not connection.inbox.empty():
+                    # a frame that arrived after `done` belongs to no turn: don't hand it
+                    # to the next one
+                    self._tts._pool.remove(connection)
 
         except asyncio.TimeoutError:
             raise APITimeoutError() from None

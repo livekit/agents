@@ -825,8 +825,16 @@ class RealtimeModel(llm.RealtimeModel):
                 # server-side turn detection isn't force-synced back on by an unrelated update
                 turn_detection=self._opts.turn_detection if is_given(turn_detection) else NOT_GIVEN,
                 tool_choice=tool_choice,
-                input_audio_transcription=self._opts.input_audio_transcription,
-                input_audio_noise_reduction=self._opts.input_audio_noise_reduction,
+                input_audio_transcription=(
+                    self._opts.input_audio_transcription
+                    if is_given(input_audio_transcription)
+                    else NOT_GIVEN
+                ),
+                input_audio_noise_reduction=(
+                    self._opts.input_audio_noise_reduction
+                    if is_given(input_audio_noise_reduction)
+                    else NOT_GIVEN
+                ),
                 max_response_output_tokens=max_response_output_tokens,
                 speed=speed,
                 tracing=tracing,
@@ -2010,13 +2018,14 @@ class RealtimeSession(
             client_event_id = event.response.metadata.get("client_event_id")
 
         if client_event_id and client_event_id in self._discarded_event_ids:
-            # interrupted or timed out before the server created it: cancel by id and mark it
-            # discarded so its trailing events are skipped, instead of surfacing it
+            # interrupted or timed out before the server created it: cancel it by id. A running
+            # generation stays current, and the response_id match skips this response's events.
             self._discarded_event_ids.discard(client_event_id)
             self.send_event(
                 ResponseCancelEvent(type="response.cancel", response_id=event.response.id)
             )
-            self._current_generation = _DiscardedGeneration()
+            if self._current_generation is None:
+                self._current_generation = _DiscardedGeneration()
             logger.warning("discarding response that arrived after it was timed out or interrupted")
             return
 

@@ -575,23 +575,28 @@ class _SlowCloseWS(_LiveWS):
         await super().close()
 
 
-async def _run_flux_usage_stream(
-    *, audio_seconds: float, end_input: bool, close_delay: float = 0.0
+async def _run_usage_stream(
+    plugin: str, *, audio_seconds: float, end_input: bool, close_delay: float = 0.0
 ) -> float:
-    """Push audio through a real STTv2 stream on a fake socket, close it, and
-    return the total audio_duration it reported as usage."""
+    """Push audio through a real Nova (STT) or Flux (STTv2) stream on a fake socket,
+    close it, and return the total audio_duration it reported as usage."""
     from typing import Any, cast
 
     from livekit import rtc
-    from livekit.plugins.deepgram import STTv2
+    from livekit.plugins.deepgram import STT, STTv2
 
     sample_rate = 16000
     ws = _SlowCloseWS(close_delay) if close_delay else _LiveWS()
-    instance = STTv2(
-        api_key="test-key",
-        sample_rate=sample_rate,
-        http_session=cast(Any, SimpleNamespace(closed=False)),
-    )
+    http_session = cast(Any, SimpleNamespace(closed=False))
+    if plugin == "nova":
+        instance = STT(
+            api_key="test-key",
+            language="en-US",
+            sample_rate=sample_rate,
+            http_session=http_session,
+        )
+    else:
+        instance = STTv2(api_key="test-key", sample_rate=sample_rate, http_session=http_session)
     stream = instance.stream()
 
     async def connect():
@@ -636,22 +641,25 @@ async def _run_flux_usage_stream(
     return sum(reported)
 
 
-async def test_flux_usage_reports_unflushed_audio_when_closed():
+@pytest.mark.parametrize("plugin", ["flux", "nova"])
+async def test_usage_reports_unflushed_audio_when_closed(plugin):
     # All audio is pushed well inside one 5 s collector window, so before the fix
     # nothing was reported when the stream was closed without end_input.
-    reported = await _run_flux_usage_stream(audio_seconds=3.0, end_input=False)
+    reported = await _run_usage_stream(plugin, audio_seconds=3.0, end_input=False)
     assert reported == pytest.approx(3.0, abs=0.05)
 
 
-async def test_flux_usage_not_double_counted_after_end_input():
-    reported = await _run_flux_usage_stream(audio_seconds=3.0, end_input=True)
+@pytest.mark.parametrize("plugin", ["flux", "nova"])
+async def test_usage_not_double_counted_after_end_input(plugin):
+    reported = await _run_usage_stream(plugin, audio_seconds=3.0, end_input=True)
     assert reported == pytest.approx(3.0, abs=0.05)
 
 
-async def test_flux_usage_slow_close_does_not_add_audio():
+@pytest.mark.parametrize("plugin", ["flux", "nova"])
+async def test_usage_slow_close_does_not_add_audio(plugin):
     # Deepgram bills STT on the audio it receives, so time spent closing the socket
     # with no audio in flight must not be reported as processed audio.
-    reported = await _run_flux_usage_stream(audio_seconds=0.5, end_input=False, close_delay=1.0)
+    reported = await _run_usage_stream(plugin, audio_seconds=0.5, end_input=False, close_delay=1.0)
     assert reported == pytest.approx(0.5, abs=0.05)
 
 

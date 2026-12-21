@@ -95,6 +95,8 @@ def encode_chat_item(item: ChatItem) -> _pb.ChatContext.ChatItem:
                 call_id=item.call_id,
                 arguments=item.arguments,
                 name=item.name,
+                # TODO: @chenghao-mou FunctionCall.extra can contain private provider metadata.
+                # Omit it until we define a serialization and redaction policy.
                 created_at=encode_timestamp(item.created_at),
             )
         )

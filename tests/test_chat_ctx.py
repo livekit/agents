@@ -51,6 +51,21 @@ def test_google_trailing_user_turn(
     assert turns[-1]["parts"] == [{"text": expected_text}]
 
 
+@pytest.mark.parametrize(("output_name", "expected_name"), [("", "lookup"), ("custom", "custom")])
+def test_google_function_response_name(output_name: str, expected_name: str) -> None:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content="Check status")
+    chat_ctx.insert(FunctionCall(call_id="c1", name="lookup", arguments="{}"))
+    chat_ctx.insert(FunctionCallOutput(call_id="c1", name=output_name, output="42", is_error=False))
+
+    turns, _ = chat_ctx.to_provider_format(format="google")
+
+    call = turns[-2]["parts"][0]["function_call"]
+    response = turns[-1]["parts"][0]["function_response"]
+    assert call["id"] == response["id"] == "c1"
+    assert response["name"] == expected_name
+
+
 @pytest.mark.parametrize(
     ("mime_type", "expected_format"),
     [

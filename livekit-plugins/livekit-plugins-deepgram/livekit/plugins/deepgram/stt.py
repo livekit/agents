@@ -499,7 +499,12 @@ class SpeechStream(stt.SpeechStream):
                 "please disable it and specify a language"
             )
 
-        super().__init__(stt=stt, conn_options=conn_options, sample_rate=opts.sample_rate)
+        super().__init__(
+            stt=stt,
+            conn_options=conn_options,
+            sample_rate=opts.sample_rate,
+            num_channels=opts.num_channels,
+        )
         self._opts = opts
         self._api_key = api_key
         self._session = http_session
@@ -517,12 +522,6 @@ class SpeechStream(stt.SpeechStream):
         self._pending_keyterm: list[str] | None = None
         # one warning per stream: a reconnect rebuilds the connect config
         self._language_hint_warned = False
-
-        # Track how much duration has already been reported so we can emit
-        # the connection-lifetime remainder on close, matching what Deepgram
-        # actually bills (which includes WebSocket open/teardown overhead
-        # beyond the pushed audio frames).
-        self._reported_duration: float = 0.0
 
     def update_options(
         self,
@@ -664,8 +663,8 @@ class SpeechStream(stt.SpeechStream):
                         has_ended = True
 
                     for frame in frames:
-                        self._audio_duration_collector.push(frame.duration)
                         await ws.send_bytes(frame.data.tobytes())
+                        self._audio_duration_collector.push(frame.duration)
 
                     if has_ended:
                         self._audio_duration_collector.flush()
@@ -711,13 +710,11 @@ class SpeechStream(stt.SpeechStream):
         ws: aiohttp.ClientWebSocketResponse | None = None
 
         while True:
-            conn_start_time = 0.0
             try:
                 ws = await self._connect_ws()
                 drain_started.clear()
                 self._input_ch.restart_provider_clock()
                 self._final_alternatives = []
-                conn_start_time = time.perf_counter()
                 reconnect = await self._run_connection_tasks(
                     asyncio.create_task(send_task(ws)),
                     asyncio.create_task(recv_task(ws)),
@@ -729,20 +726,11 @@ class SpeechStream(stt.SpeechStream):
                     break
                 self._reconnect_event.clear()
             finally:
+                # report audio sent since the last periodic report: a close without
+                # end_input (e.g. the caller hanging up) skips the send loop's flush
+                self._audio_duration_collector.flush()
                 if ws is not None:
                     await ws.close()
-                    # Deepgram bills WebSocket lifetime, not just audio
-                    # frames pushed.  Emit the remainder between the
-                    # connection's wall-clock lifetime and the frame
-                    # durations we've already reported so usage reflects
-                    # what the provider actually charges for.
-                    if conn_start_time:
-                        self._audio_duration_collector.flush()
-                        lifetime = time.perf_counter() - conn_start_time
-                        remainder = lifetime - self._reported_duration
-                        if remainder > 0:
-                            self._on_audio_duration_report(remainder)
-                        self._reported_duration = 0.0
 
     async def _connect_ws(self) -> aiohttp.ClientWebSocketResponse:
         live_config: dict[str, Any] = {
@@ -825,7 +813,6 @@ class SpeechStream(stt.SpeechStream):
         return ws
 
     def _on_audio_duration_report(self, duration: float) -> None:
-        self._reported_duration += duration
         usage_event = stt.SpeechEvent(
             type=stt.SpeechEventType.RECOGNITION_USAGE,
             request_id=self._request_id,
