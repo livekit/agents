@@ -43,7 +43,7 @@ pub struct Publisher {
     shared: Arc<Mutex<Shared>>,
     /// The writer of the task's durable stream; `None` when tasks keep none, and events go
     /// straight to their observer.
-    writer: Option<mpsc::UnboundedSender<Queued>>,
+    writer: Option<mpsc::UnboundedSender<Job>>,
 }
 
 struct Shared {
@@ -53,6 +53,13 @@ struct Shared {
     /// resent message's answer is the original's, already kept there: it goes only to its
     /// observer.
     kept: bool,
+}
+
+/// What the stream's writer is given, in order.
+enum Job {
+    Event(Box<Queued>),
+    /// Told once everything queued before it was sent.
+    Flush(oneshot::Sender<()>),
 }
 
 /// An event waiting for its stream: its observer gets it once it is kept.
@@ -149,16 +156,27 @@ impl Publisher {
     /// Hands `queued` to the stream's writer, or straight to the observer when it is not kept.
     fn queue(&self, shared: &mut Shared, queued: Queued) {
         let queued = match &self.writer {
-            Some(writer) if shared.kept => match writer.send(queued) {
+            Some(writer) if shared.kept => match writer.send(Job::Event(Box::new(queued))) {
                 Ok(()) => return,
                 // The writer's set was cancelled: the event is sent without a cursor.
-                Err(mpsc::error::SendError(queued)) => queued,
+                Err(mpsc::error::SendError(Job::Event(queued))) => *queued,
+                Err(mpsc::error::SendError(Job::Flush(_))) => return,
             },
             _ => queued,
         };
         let taken = deliver(shared, &self.request_id, queued.event, None, queued.exact);
         if let Some(sent) = queued.sent {
             let _ = sent.send(taken);
+        }
+    }
+
+    /// Until every event published so far was sent: a turn that fails reports its error after
+    /// its events, as one that ends reports its final status.
+    pub async fn flush(&self) {
+        let Some(writer) = &self.writer else { return };
+        let (done, flushed) = oneshot::channel();
+        if writer.send(Job::Flush(done)).is_ok() && flushed.await.is_err() {
+            log::warn!(target: lk_agents_abi::LOG_TARGET, "A2A task stream writer stopped before sending its events");
         }
     }
 
@@ -270,11 +288,19 @@ async fn write(
     context: String,
     request_id: JsonRpcId,
     shared: Arc<Mutex<Shared>>,
-    mut queue: mpsc::UnboundedReceiver<Queued>,
+    mut queue: mpsc::UnboundedReceiver<Job>,
     clock: Arc<dyn Clock>,
 ) {
+    let mut jobs = Vec::with_capacity(BATCH);
     let mut batch = Vec::with_capacity(BATCH);
-    while queue.recv_many(&mut batch, BATCH).await > 0 {
+    let mut flushes = Vec::new();
+    while queue.recv_many(&mut jobs, BATCH).await > 0 {
+        for job in jobs.drain(..) {
+            match job {
+                Job::Event(queued) => batch.push(*queued),
+                Job::Flush(done) => flushes.push(done),
+            }
+        }
         let gone = shared.lock().observer.is_none();
         batch.retain_mut(|queued| {
             let refused = queued.exact && gone;
@@ -312,6 +338,9 @@ async fn write(
             if let Some(sent) = queued.sent {
                 let _ = sent.send(taken);
             }
+        }
+        for done in flushes.drain(..) {
+            let _ = done.send(());
         }
     }
 }

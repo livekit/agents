@@ -636,7 +636,11 @@ impl Inner {
                 let answer = rpc::sent(id, &result.task, &context, history);
                 Ok(if streaming { Vec::new() } else { vec![answer] })
             }
-            Err(error) => Err(error.into()),
+            Err(error) => {
+                // Its error follows the events it published.
+                publisher.flush().await;
+                Err(error.into())
+            }
         }
     }
 }

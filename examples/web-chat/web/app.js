@@ -81,15 +81,13 @@ class Answer {
     this.text = "";
     this.task = null; // { id, contextId } once the platform names the task
     this.cursor = null; // the id of the last event applied
+    // Its events carry cursors: the agent keeps durable streams, so the answer can be resumed.
+    this.resumable = false;
   }
 
   apply(result) {
     const event = result.task ?? result.artifactUpdate ?? result.statusUpdate;
-    if (!this.task) {
-      this.task = { id: event.taskId ?? event.id, contextId: event.contextId };
-      // Kept across a reload: the page resumes the answer when it opens again.
-      localStorage.pending = JSON.stringify(this.task);
-    }
+    if (!this.task) this.task = { id: event.taskId ?? event.id, contextId: event.contextId };
 
     for (const part of result.artifactUpdate?.artifact.parts ?? []) {
       this.bubble.textContent = this.text += part.text ?? "";
@@ -126,7 +124,14 @@ class Answer {
         const { result, error } = JSON.parse(line.slice(5));
         if (error) throw Object.assign(new Error(error.message), { rpc: true });
         this.apply(result);
-        if (id) this.cursor = id;
+        if (id) {
+          if (!this.resumable) {
+            this.resumable = true;
+            // Kept across a reload: the page resumes the answer when it opens again.
+            localStorage.pending = JSON.stringify(this.task);
+          }
+          this.cursor = id;
+        }
         id = null;
       }
     }
@@ -152,7 +157,7 @@ class Answer {
       } catch (err) {
         // Refused: resuming again would be refused too.
         if (err.rpc) delete localStorage.pending;
-        if (err.rpc || !this.task || attempt >= 5) throw err;
+        if (err.rpc || !this.resumable || attempt >= 5) throw err;
         this.bubble.classList.add("pending");
         await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
       }
@@ -190,6 +195,7 @@ async function resumePending() {
 
   const answer = new Answer(bubble("assistant pending", "…"));
   answer.task = task;
+  answer.resumable = true;
   await answer.follow(null);
 }
 
