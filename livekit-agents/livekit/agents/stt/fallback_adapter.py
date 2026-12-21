@@ -16,6 +16,7 @@ from ..log import logger
 from ..types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, APIConnectOptions, NotGivenOr
 from ..utils import aio
 from ..utils.audio import AudioBuffer
+from ..utils.backoff import RecoveryBackoff, RecoveryTracker, retry_after_from_exception
 from ..vad import VAD
 from .stt import STT, RecognizeStream, SpeechEvent, SpeechEventType, STTCapabilities
 
@@ -47,6 +48,10 @@ class FallbackAdapter(
 ):
     """Agent Fallback Adapter for STT. Manages multiple STT instances with automatic fallback
     when the primary provider fails.
+
+    ``recovery_backoff`` enables exponential backoff between recovery probes of an
+    unavailable STT; ``None`` (the default) probes after every failure, as before. A
+    ``Retry-After`` hint from the provider overrides the computed delay.
     """
 
     def __init__(
@@ -57,6 +62,7 @@ class FallbackAdapter(
         attempt_timeout: float = 10.0,
         max_retry_per_stt: int = 1,
         retry_interval: float = 5,
+        recovery_backoff: RecoveryBackoff | None = None,
     ) -> None:
         if len(stt) < 1:
             raise ValueError("At least one STT instance must be provided.")
@@ -113,6 +119,7 @@ class FallbackAdapter(
             )
             for _ in self._stt_instances
         ]
+        self._recovery = RecoveryTracker(recovery_backoff)
 
         # the instance that most recently served a request; used to label metrics & traces
         self._active_instance: STT = self._stt_instances[0]
@@ -233,11 +240,14 @@ class FallbackAdapter(
         language: NotGivenOr[str],
         conn_options: APIConnectOptions,
     ) -> None:
-        stt_status = self._status[self._stt_instances.index(stt)]
+        idx = self._stt_instances.index(stt)
+        stt_status = self._status[idx]
         if (
             stt_status.recovering_recognize_task is None
             or stt_status.recovering_recognize_task.done()
         ):
+            if not self._recovery.ready(idx):
+                return
 
             async def _recover_stt_task(stt: STT) -> None:
                 try:
@@ -249,6 +259,7 @@ class FallbackAdapter(
                         recovering=True,
                     )
 
+                    self._recovery.record_success(idx)
                     stt_status.available = True
                     logger.info("STT recovered", extra={"stt": stt.label})
                     self.emit(
@@ -256,6 +267,7 @@ class FallbackAdapter(
                         AvailabilityChangedEvent(stt=stt, available=True),
                     )
                 except Exception as e:
+                    self._recovery.record_failure(idx, retry_after=retry_after_from_exception(e))
                     logger.debug(
                         "STT recovery attempt failed",
                         exc_info=e,
@@ -489,10 +501,11 @@ class FallbackRecognizeStream(RecognizeStream):
         )
 
     def _try_recovery(self, stt: STT) -> None:
-        stt_status = self._fallback_adapter._status[
-            self._fallback_adapter._stt_instances.index(stt)
-        ]
+        idx = self._fallback_adapter._stt_instances.index(stt)
+        stt_status = self._fallback_adapter._status[idx]
         if stt_status.recovering_stream_task is None or stt_status.recovering_stream_task.done():
+            if not self._fallback_adapter._recovery.ready(idx):
+                return
             stream = stt.stream(
                 language=self._language,
                 conn_options=dataclasses.replace(
@@ -516,8 +529,10 @@ class FallbackRecognizeStream(RecognizeStream):
                                 break
 
                     if nb_transcript == 0:
+                        self._fallback_adapter._recovery.record_failure(idx)
                         return
 
+                    self._fallback_adapter._recovery.record_success(idx)
                     stt_status.available = True
                     logger.info("STT recovered", extra={"stt": stt.label})
                     self._fallback_adapter.emit(
@@ -526,16 +541,23 @@ class FallbackRecognizeStream(RecognizeStream):
                     )
 
                 except asyncio.TimeoutError:
+                    self._fallback_adapter._recovery.record_failure(idx)
                     logger.warning(
                         "STT recovery timed out", extra={"streamed": True, "stt": stream._stt.label}
                     )
                 except APIError as e:
+                    self._fallback_adapter._recovery.record_failure(
+                        idx, retry_after=retry_after_from_exception(e)
+                    )
                     logger.warning(
                         "STT recovery failed",
                         extra={"streamed": True, "stt": stream._stt.label},
                         exc_info=e,
                     )
-                except Exception:
+                except Exception as e:
+                    self._fallback_adapter._recovery.record_failure(
+                        idx, retry_after=retry_after_from_exception(e)
+                    )
                     logger.exception(
                         "STT recovery failed", extra={"streamed": True, "stt": stream._stt.label}
                     )

@@ -2,6 +2,7 @@ from livekit import rtc
 
 from . import aio, audio, codecs, http_context, http_server, hw, images
 from .audio import AudioArrayBuffer, AudioBuffer, combine_frames, merge_frames
+from .backoff import RecoveryBackoff
 from .bounded_dict import BoundedDict
 from .connection_pool import ConnectionPool
 from .env import resolve_env_int, resolve_env_var
@@ -16,6 +17,7 @@ EventEmitter = rtc.EventEmitter
 __all__ = [
     "AudioBuffer",
     "AudioArrayBuffer",
+    "RecoveryBackoff",
     "merge_frames",
     "combine_frames",
     "time_ms",

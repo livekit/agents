@@ -18,6 +18,7 @@ from ..log import logger
 from ..telemetry import trace_types
 from ..types import DEFAULT_API_CONNECT_OPTIONS, USERDATA_TIMED_TRANSCRIPT, APIConnectOptions
 from ..utils import aio
+from ..utils.backoff import RecoveryBackoff, RecoveryTracker, retry_after_from_exception
 from .stream_adapter import StreamAdapter
 from .tts import (
     TTS,
@@ -73,6 +74,7 @@ class FallbackAdapter(
         *,
         max_retry_per_tts: int = 2,
         sample_rate: int | None = None,
+        recovery_backoff: RecoveryBackoff | None = None,
     ) -> None:
         """
         Initialize a FallbackAdapter that manages multiple TTS instances.
@@ -81,6 +83,10 @@ class FallbackAdapter(
             tts (list[TTS]): A list of TTS instances to use for fallback.
             max_retry_per_tts (int, optional): Maximum number of retries per TTS instance. Defaults to 2.
             sample_rate (int | None, optional): Desired sample rate for the synthesized audio. If None, uses the maximum sample rate among the TTS instances.
+            recovery_backoff (RecoveryBackoff | None, optional): Exponential backoff between
+                recovery probes of an unavailable TTS, which are otherwise sent after every
+                failed synthesis. ``None`` (the default) probes after every failure. A
+                ``Retry-After`` hint from the provider overrides the computed delay.
 
         Raises:
             ValueError: If less than one TTS instance is provided.
@@ -109,6 +115,7 @@ class FallbackAdapter(
 
         self._tts_instances = tts
         self._max_retry_per_tts = max_retry_per_tts
+        self._recovery = RecoveryTracker(recovery_backoff)
         self._closed = False
 
         # the instance that most recently served a request; used to label metrics & traces
@@ -296,14 +303,18 @@ class FallbackChunkedStream(ChunkedStream):
 
     def _try_recovery(self, tts: TTS) -> None:
         assert isinstance(self._tts, FallbackAdapter)
+        adapter = self._tts
 
-        if self._tts._closed:
+        if adapter._closed:
             # nothing would cancel a probe started from here
             return
 
-        tts_status = self._tts._status[self._tts._tts_instances.index(tts)]
+        idx = adapter._tts_instances.index(tts)
+        tts_status = adapter._status[idx]
         recovering_task = tts_status.recovering_synthesize_task
         if recovering_task is None or recovering_task.done():
+            if not adapter._recovery.ready(idx):
+                return
 
             async def _recover_tts_task(tts: TTS) -> None:
                 _in_recovery_probe.set(True)
@@ -311,13 +322,15 @@ class FallbackChunkedStream(ChunkedStream):
                     async for _ in self._try_synthesize(tts=tts, recovering=True):
                         pass
 
+                    adapter._recovery.record_success(idx)
                     tts_status.available = True
                     logger.info("TTS recovered", extra={"tts": tts.label})
-                    self._tts.emit(
+                    adapter.emit(
                         "tts_availability_changed",
                         AvailabilityChangedEvent(tts=tts, available=True),
                     )
-                except Exception:  # exceptions already logged inside _try_synthesize
+                except Exception as e:  # exceptions already logged inside _try_synthesize
+                    adapter._recovery.record_failure(idx, retry_after=retry_after_from_exception(e))
                     return
 
             tts_status.recovering_synthesize_task = asyncio.create_task(_recover_tts_task(tts))
@@ -613,8 +626,9 @@ class FallbackSynthesizeStream(SynthesizeStream):
 
     def _try_recovery(self, tts: TTS) -> None:
         assert isinstance(self._tts, FallbackAdapter)
+        adapter = self._tts
 
-        if self._tts._closed:
+        if adapter._closed:
             # a stream still in flight when the adapter closed runs its finally
             # after the sweep, and nothing would cancel a probe started here
             return
@@ -623,9 +637,12 @@ class FallbackSynthesizeStream(SynthesizeStream):
         if not retry_text:
             return
 
-        tts_status = self._tts._status[self._tts._tts_instances.index(tts)]
+        idx = adapter._tts_instances.index(tts)
+        tts_status = adapter._status[idx]
         recovering_task = tts_status.recovering_stream_task
         if recovering_task is None or recovering_task.done():
+            if not adapter._recovery.ready(idx):
+                return
 
             async def _recover_tts_task(tts: TTS) -> None:
                 _in_recovery_probe.set(True)
@@ -649,13 +666,15 @@ class FallbackSynthesizeStream(SynthesizeStream):
                     ):
                         pass
 
+                    adapter._recovery.record_success(idx)
                     tts_status.available = True
                     logger.info("TTS recovered", extra={"tts": tts.label})
-                    self._tts.emit(
+                    adapter.emit(
                         "tts_availability_changed",
                         AvailabilityChangedEvent(tts=tts, available=True),
                     )
-                except Exception:
+                except Exception as e:
+                    adapter._recovery.record_failure(idx, retry_after=retry_after_from_exception(e))
                     return
 
             tts_status.recovering_stream_task = asyncio.create_task(_recover_tts_task(tts))
