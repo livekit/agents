@@ -231,6 +231,32 @@ recording upload (section [Session report](#session-report-1)).
 | `RemoteAgent` → A2A endpoint | W3C `traceparent` header; the endpoint's `a2a_request` continues it |
 | Worker → job process | `traceparent` in the job's dispatch; `job_entrypoint` continues it |
 
+**The thread travels with the context.** `lk.thread_id` is the conversation thread an entry
+resolved. An entry sets it once: a call (the job's start, and a voice session whose storage
+resolves a thread), a standalone text run, an A2A turn. Everything under the entry inherits it,
+and it is omitted before it resolves and when no thread exists. One carrier holds it,
+`telemetry::Cx` (`thread()`, `with_thread()`), and it crosses the same four boundaries the span
+does:
+
+| Boundary | What carries the thread |
+| --- | --- |
+| Rust → Python host call | `cx.thread()`, activated next to the span: `_activate` sets the one context variable `telemetry._log_scope` (thread, job id) in the call's `contextvars` copy |
+| Python → Rust call | that variable, read at the entry: `entry_cx()` applies its thread to the `Cx` |
+| Python → Rust call, its tasks | the same variable becomes the native log scope: `future_into_py` scopes an awaited call's future, `py_calls::detached` scopes a synchronous call, so a task either spawns logs for its caller |
+| Rust task spawn | `TokioSpawner` gives a spawned task the log scope of the task or call that spawned it |
+
+Log lines carry no `Cx`, so the native log scope (`lk_agents_net::task::LogScope`: a thread and a
+job id, log fields only) mirrors it in a task-local. An entry that resolves a thread in Rust
+installs both at one site (`with_thread` and `in_log_scope`). The scope's job id never reaches
+`Cx.job`: a text run inside a job logs the job's id and is not recorded for the job.
+
+| Sink | Writes `lk.thread_id` from |
+| --- | --- |
+| Spans | `cx.thread()` (`EverySpan`); an application span from the context variable at its start |
+| Cloud measurements, and a job's records that carry none | the job's thread in the exporter's `SessionIdentity`, stamped with the job fields and never on a resource; a record's own thread wins |
+| Python log lines | `log._add_thread`: the context variable replaces a caller's value; without one, the job's log filter fills a missing value with the job's thread |
+| Rust log lines | `py_logging` stamps the line's log scope (`lk.thread_id`, `job_id`) before it queues the line; a key-value the line carries itself wins |
+
 **A host call names its span.** Every Rust → Python call goes through
 HostInvoker, and every awaited proxy method takes the span it runs under as a
 required `cx: &telemetry::Cx` parameter, which codegen refuses to generate
@@ -306,6 +332,7 @@ the shared keys:
 | Room session | `lk.room_id` | `room_id` (ingest room association, the session view, Agent Insights) |
 | Job | `lk.job_id` | `job_id` |
 | Room name | `lk.pii.room_name` | |
+| Thread | `lk.thread_id` (spans, logs and measurements; never the resource; a record's own value wins) | |
 | Agent | `lk.agent_name`, `lk.cloud_agent_id`, `lk.deployment_id` (agents registry) | |
 | SDK (resource) | `lk.sdk.name`, `lk.sdk.version` | |
 | Session flags | `lk.redaction.enabled`, `lk.simulation.enabled` (native booleans, every record) | |
