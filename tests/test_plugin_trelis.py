@@ -8,6 +8,7 @@ import contextlib
 import json
 import time
 from collections.abc import AsyncIterator, Callable
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -355,6 +356,32 @@ async def test_stt_transcripts_keep_connection_alive_without_pongs(
     ]
 
 
+@pytest.mark.parametrize(
+    ("bypass", "explicit", "expected"),
+    [(False, False, "http://proxy.test:8080"), (True, False, None), (False, True, None)],
+)
+async def test_stt_websocket_proxy(
+    monkeypatch: pytest.MonkeyPatch, bypass: bool, explicit: bool, expected: str | None
+) -> None:
+    monkeypatch.setenv("wss_proxy", "http://proxy.test:8080")
+    monkeypatch.setenv("no_proxy", "api.trelis.com" if bypass else "")
+    if explicit:
+        proc = SimpleNamespace(http_proxy="http://worker.test:8080", http_proxy_from_env=False)
+        monkeypatch.setattr(
+            "livekit.agents.job.get_job_context", lambda **kw: SimpleNamespace(proc=proc)
+        )
+    connect = AsyncMock(return_value=_FakeWebSocket([{"type": "done"}]))
+    monkeypatch.setattr(aiohttp.ClientSession, "ws_connect", connect)
+    stt = STT(api_key="test-key")
+    async with stt.stream(conn_options=APIConnectOptions(max_retry=0)) as stream:
+        stream.push_frame(_pcm_frame())
+        stream.end_input()
+        _ = [event async for event in stream]
+    assert connect.await_args.args[0].startswith("wss://api.trelis.com/")
+    # No per-request override lets the session retain its explicit worker proxy.
+    assert connect.await_args.kwargs.get("proxy") == expected
+
+
 def test_tts_model_aware_sample_rates_and_request_body() -> None:
     assert isinstance(__version__, str) and len(__version__) > 0
 
@@ -450,6 +477,46 @@ async def test_tts_chunked_stream() -> None:
     assert all(ev.frame.num_channels == 1 for ev in audio_events)
     assert audio_events[0].request_id == "req_tts_1"
     await http.aclose()
+
+
+async def test_tts_shared_client_without_base_url() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert str(req.url) == "https://speech.example.test/gateway/v1/audio/speech"
+        return httpx.Response(200, content=b"\x00\x01" * 480)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        tts = TTS(
+            api_key="test-key", base_url="https://speech.example.test/gateway/", http_client=client
+        )
+        async with tts.synthesize("Hi", conn_options=APIConnectOptions(max_retry=0)) as stream:
+            assert (await stream.collect()).samples_per_channel == 480
+        await tts.aclose()
+        assert not client.is_closed
+
+
+@pytest.mark.parametrize("rate_header", [None, "48000", "32000"])
+async def test_tts_pcm_override_preserves_duration(rate_header: str | None) -> None:
+    native_rate = int(rate_header or "48000")
+    payload = b"\x01\x02" * (native_rate // 10)
+
+    class SplitPCM(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            # HTTP chunks may split a 16-bit PCM sample.
+            yield payload[:301]
+            yield payload[301:]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        headers = {"X-Trelis-Sample-Rate": rate_header} if rate_header else {}
+        return httpx.Response(200, headers=headers, stream=SplitPCM())
+
+    async with httpx.AsyncClient(
+        base_url="https://api.trelis.com", transport=httpx.MockTransport(handler)
+    ) as client:
+        tts = TTS(api_key="test-key", model="tts", sample_rate=24000, http_client=client)
+        async with tts.synthesize("Hi", conn_options=APIConnectOptions(max_retry=0)) as stream:
+            audio = await stream.collect()
+        assert audio.sample_rate == tts.sample_rate
+        assert audio.samples_per_channel == 2400
 
 
 async def test_tts_http_error_raises_api_status_error() -> None:

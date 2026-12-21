@@ -21,6 +21,7 @@ from typing import Any
 
 import httpx
 
+from livekit import rtc
 from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
     APIConnectionError,
@@ -96,7 +97,7 @@ class TTS(lk_tts.TTS):
                 use ``"aoife"``, ``"maya"``, ``"ethan"``, or any voice from ``GET /v1/audio/voices``).
             response_format: Output audio format (``"pcm"``, ``"wav"``, or ``"mp3"``).
             language: Optional ISO-639-1 language hint for multilingual normalization.
-            sample_rate: Optional sample rate override in Hz. Defaults to ``24000`` for
+            sample_rate: Output rate in Hz. Audio is resampled if needed. Defaults to ``24000`` for
                 ``streaming-text-to-speech-en`` and ``48000`` for ``tts`` and ``tts-egyptian``.
             http_client: Optional externally managed ``httpx.AsyncClient``.
         """
@@ -197,13 +198,18 @@ class ChunkedStream(lk_tts.ChunkedStream):
             raise ValueError("Missing API key. Pass api_key=... or set TRELIS_API_KEY.")
 
         client = self._trelis_tts._ensure_http_client()
+        endpoint = (
+            "/v1/audio/speech"
+            if str(client.base_url)
+            else f"{self._trelis_tts.base_url}/v1/audio/speech"
+        )
         body = self._trelis_tts.build_request_body(self._input_text, stream=True)
         headers = {"Authorization": f"Bearer {self._trelis_tts.api_key}"}
 
         try:
             async with client.stream(
                 "POST",
-                "/v1/audio/speech",
+                endpoint,
                 headers=headers,
                 json=body,
                 timeout=self._conn_options.timeout,
@@ -220,24 +226,38 @@ class ChunkedStream(lk_tts.ChunkedStream):
 
                 request_id = response.headers.get("X-Trelis-Request-Id") or utils.shortuuid()
                 header_sr = response.headers.get("X-Trelis-Sample-Rate")
-                sample_rate = (
+                source_rate = (
                     int(header_sr)
                     if header_sr and header_sr.isdigit() and int(header_sr) > 0
-                    else self._trelis_tts.sample_rate
+                    else default_sample_rate_for_model(self._trelis_tts.model)
                 )
+                output_rate = self._trelis_tts.sample_rate
                 mime_type = _FORMAT_MIME_TYPES.get(
                     self._trelis_tts.response_format.lower(), "audio/pcm"
                 )
 
                 output_emitter.initialize(
                     request_id=request_id,
-                    sample_rate=sample_rate,
+                    sample_rate=output_rate,
                     num_channels=self._trelis_tts.num_channels,
                     mime_type=mime_type,
                 )
-                async for chunk in response.aiter_bytes():
-                    if chunk:
-                        output_emitter.push(chunk)
+                # The emitter decodes encoded formats at the requested rate. Raw PCM
+                # needs explicit conversion, including the resampler's buffered tail.
+                if mime_type == "audio/pcm" and source_rate != output_rate:
+                    resampler = rtc.AudioResampler(source_rate, output_rate)
+                    # Rechunk at 20 ms so HTTP boundaries cannot split PCM16 samples.
+                    async for chunk in response.aiter_bytes(
+                        chunk_size=max(1, source_rate // 50) * 2
+                    ):
+                        for frame in resampler.push(bytearray(chunk)):
+                            output_emitter.push_frame(frame)
+                    for frame in resampler.flush():
+                        output_emitter.push_frame(frame)
+                else:
+                    async for chunk in response.aiter_bytes():
+                        if chunk:
+                            output_emitter.push(chunk)
         except httpx.TimeoutException as exc:
             raise APITimeoutError("Trelis TTS request timed out") from exc
         except httpx.HTTPError as exc:
