@@ -599,6 +599,7 @@ impl Inner {
             continuing,
             streaming.then_some(sender.clone()),
             streams.map(|streams| stream::Keeping {
+                message_id: message.message_id.clone(),
                 streams,
                 spawner: &*self.runtime,
                 owner: &self.owner,

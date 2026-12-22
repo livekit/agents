@@ -909,6 +909,52 @@ async fn a_kept_batch_waits_for_a_slow_reader_instead_of_detaching_it() {
     store.close().await;
 }
 
+static LIVE_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+host!(GatedHost, |_ctx, turn| {
+    turn.progress("started".into()).await;
+    LIVE_GATE.acquire().await.unwrap().forget();
+    HandlerOutput { output: Some(json!("done")), ..Default::default() }
+});
+
+/// A frame's cursor and result.
+fn frame_of(frame: &lk_agents_abi::a2a::door::DoorFrame) -> (Option<String>, Value) {
+    let cursor = frame.sse.lines().find_map(|line| line.strip_prefix("id: ")).map(str::to_owned);
+    let envelope: JsonRpcResponse = serde_json::from_str(&frame.json).unwrap();
+    (cursor, serde_json::to_value(envelope.result.unwrap()).unwrap())
+}
+
+/// A follow-up that joins a task another turn runs keeps nothing in that task's stream: the
+/// running turn is its only writer, and a replay reads exactly what that turn's caller got.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_follow_up_does_not_write_the_running_tasks_stream() {
+    let store = Backend::streaming_store().await;
+    let mut live = config();
+    live.options.policy = PolicySpec::All(Policy::Live);
+    let env = lk_agents_net::env::ProcessEnv::current_runtime();
+    let door = Door::new(&env, store.namespace.clone(), live, Arc::new(GatedHost), None).unwrap();
+    let first = door.dispatch(body("SendStreamingMessage", json!({"message": {"messageId": "first", "role": "ROLE_USER", "parts": [{"text": "go"}]}})), principal(true), None, None, None, None, None).await;
+    let mut sent = Vec::new();
+    while sent.len() < 2 {
+        sent.push(frame_of(&first.next().await.unwrap().unwrap()));
+    }
+    let task = sent[0].1["task"].clone();
+    let follow = door.dispatch(body("SendStreamingMessage", json!({"message": {"messageId": "follow", "contextId": task["contextId"], "taskId": task["id"], "role": "ROLE_USER", "parts": [{"text": "more"}]}})), principal(true), None, None, None, None, None).await;
+    // Joined: the follow-up's response has begun.
+    follow.next().await.unwrap().unwrap();
+    LIVE_GATE.add_permits(2);
+    while let Some(frame) = first.next().await.unwrap() {
+        sent.push(frame_of(&frame));
+    }
+    while follow.next().await.unwrap().is_some() {}
+    let replay =
+        frames(&door, "SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]}))
+            .await;
+    assert_eq!(replay, sent);
+    door.aclose().await;
+    store.close().await;
+}
+
 lk_agents_storage::contract!(
     create_requires_write_before_allocating_a_thread,
     live_streams_have_no_replay_cursor_and_subscriptions_are_unsupported,

@@ -28,6 +28,9 @@ const ROOM_WAIT: Duration = Duration::from_secs(5);
 /// Where a publisher keeps its task's events: in the namespace's streams, by a writer of the
 /// owner's set on the runtime, waiting on the injected clock.
 pub struct Keeping<'a> {
+    /// The id of the message the publisher answers: only the task it received, or the task
+    /// whose question it answers, is this publisher's to keep.
+    pub message_id: String,
     pub streams: TaskStreams,
     pub spawner: &'a dyn Spawner,
     pub owner: &'a Arc<TaskSet>,
@@ -44,14 +47,17 @@ pub struct Publisher {
     /// The writer of the task's durable stream; `None` when tasks keep none, and events go
     /// straight to their observer.
     writer: Option<mpsc::UnboundedSender<Job>>,
+    /// The id of the message it answers, when it keeps a stream.
+    message_id: Option<String>,
 }
 
 struct Shared {
     publication: Publication,
     observer: Option<Sender>,
-    /// The message was received for a turn of its own, so its events go in the task's stream. A
-    /// resent message's answer is the original's, already kept there: it goes only to its
-    /// observer.
+    /// The message was received for a task of its own, or answers its task's question, so its
+    /// events go in the task's stream. A resent message's answer is the original's, already kept
+    /// there, and a message joining a task another turn runs is that turn's to keep: theirs go
+    /// only to their observer.
     kept: bool,
 }
 
@@ -105,7 +111,8 @@ impl Publisher {
             observer: sender,
             kept: false,
         }));
-        let writer = keeping.and_then(|Keeping { streams, spawner, owner, clock }| {
+        let message_id = keeping.as_ref().map(|keeping| keeping.message_id.clone());
+        let writer = keeping.and_then(|Keeping { streams, spawner, owner, clock, .. }| {
             let (writer, queue) = mpsc::unbounded_channel();
             let work = write(
                 TaskStream::Ready(streams, continuing.is_some()),
@@ -117,7 +124,7 @@ impl Publisher {
             );
             owner.try_spawn(spawner, "a2a task stream", work).then_some(writer)
         });
-        Self { request_id, context, continuing, shared, writer }
+        Self { request_id, context, continuing, shared, writer, message_id }
     }
 
     /// Publishes the events `publish` makes, in order, for `task_id`, closing its stream after
@@ -192,7 +199,8 @@ impl Publisher {
     /// The message's task is durable, before admission waits or application work.
     pub async fn accepted(&self, task: &TaskRow) {
         let task_id = self.continuing.as_deref().unwrap_or(&task.task_id);
-        self.shared.lock().kept = true;
+        let own = task.message_id.is_some() && task.message_id == self.message_id;
+        self.shared.lock().kept = self.continuing.is_some() || own;
         self.publish(task_id, false, false, |publication| {
             publication.announce(task_id, &self.context, unix_now_ms()).into_iter().collect()
         })

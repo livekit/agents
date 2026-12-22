@@ -577,6 +577,7 @@ storage failure is reported; it never causes a fallback to Cloud.
 ~/.livekit/agent-threads/default/
 ├─ lifecycle.lock
 ├─ registry.sqlite
+├─ streams.sqlite      # with durable streams: every thread's task streams
 └─ threads/
    ├─ AT_abc.sqlite
    └─ AT_def.sqlite
@@ -584,8 +585,10 @@ storage failure is reported; it never causes a fallback to Cloud.
 
 The registry holds thread metadata for lookup, listing and lifecycle operations.
 Each thread has one database file named `<thread_id>.sqlite`, containing all
-its partitions, history, saved application fields, tasks, inbox and journal. SQLite
-may create its own WAL and shared-memory sidecar files alongside these files.
+its partitions, history, saved application fields, tasks, inbox and journal. With
+durable streams on, the events of every thread's tasks are kept in the directory's
+`streams.sqlite` instead, beside the registry. SQLite may create its own WAL and
+shared-memory sidecar files alongside these files.
 
 The local backend mints `AT_` ids and creates the thread database when creating
 a thread. It validates ids before constructing paths; a supplied id is never
@@ -596,7 +599,9 @@ Separate processes on the same machine can share a directory and use the
 shared engine's database-backed leases and fences. Thread database operations
 hold a shared lock on `lifecycle.lock` and check registry visibility before
 accessing SQLite. Deletion takes the exclusive lock, waits for in-flight
-operations, removes the registry row and reclaims the files. Existing handles
+operations, removes the registry row and reclaims the files, then deletes the
+thread's task streams from `streams.sqlite` when the file exists, with streams on
+or not. Existing handles
 then fail with `NotFound`; expiry is checked on every operation as well. The
 lock file remains in place so all processes keep locking the same inode.
 Local disk storage provides

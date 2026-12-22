@@ -92,6 +92,7 @@ async fn a_kept_exact_output_succeeds_and_a_refused_one_is_not_kept() {
         let (sender, mut receiver) = outbox(8);
         let task_id = format!("AST_exact_{closed}");
         let keeping = Keeping {
+            message_id: "input".into(),
             streams: streams.clone(),
             spawner: &*spawner,
             owner: &owner,
