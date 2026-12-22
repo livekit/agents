@@ -705,6 +705,14 @@ async def test_stream_divides_text_like_the_tokenizer(
             'He left for work this morning. "See you tonight," he said.',
             'He left for work this morning. |"See you tonight," he said.',
         ),
+        (
+            '<happy>He left for work this morning.</happy>"See you tonight," he said.',
+            '<happy>He left for work this morning.</happy>|"See you tonight," he said.',
+        ),
+        (
+            '"I will see you tonight," he said. "Do not be late!" Then he left for work.',
+            '"I will see you tonight," he said. |"Do not be late!" Then he left for work.',
+        ),
         # an unfinished tag at the end is part of the last sentence
         ("Use x <limit in the first check", r"Use x \<limit in the first check"),
         ("That is all for today. <3", r"That is all for today. \<3"),
@@ -728,7 +736,11 @@ async def test_stream_keeps_markup_with_its_sentence(
             "<happy>はい。</happy><sad>だめ。</sad>明日また話そうね。",
             "<happy>はい。</happy>|<sad>だめ。</sad>|明日また話そうね。",
         ),
-        # closing quotes stay with the text before them
+        # closing brackets stay with the text before them, also at the end of a span
+        (
+            "<happy>「やった！」</happy>次は君の番だよ。",
+            "<happy>「やった！」</happy>|次は君の番だよ。",
+        ),
         ("「やった！」って言った。次は君の番だよ。", "「やった！」|って言った。|次は君の番だよ。"),
         (
             "「はい。」「いいえ。」「そうですか。」わかりました。",

@@ -508,8 +508,9 @@ _HTML_TAGS = _HTML_FLAGS.keys() | set(
 )
 # Waffle reads these as markup unless escaped
 _ESCAPES = {"\\": "\\\\", "<": "\\<", "[": "\\["}
-# Closing quotes and brackets stay with the text right before them
-_CLOSERS = frozenset("」』）)】\"'”’")
+# Brackets that cannot start a sentence. The tokenizer would divide 「はい。」 before the last one,
+# so it does not get them.
+_CLOSERS = frozenset("」』）】〉》］")
 
 
 def _valid_attributes(name: str, suffix: str) -> bool:
@@ -557,11 +558,10 @@ class _MarkupFilter:
         self._ranks = {**_SPAN_RANKS, **_POSITION_RANKS} if stereo else _SPAN_RANKS
         self._open: list[str] = []
         self._pending = ""  # a tag that may still be arriving
-        self._space = False  # the last character was whitespace
         self._pieces = deque[_Piece]()  # filtered text that has not been taken
         self._taken = ""  # taken from the pieces, but inside a span or a bracketed phrase
         self._depth = 0  # spans open at the end of that text
-        self._due = 0  # visible characters to take; negative once more than that were taken
+        self._due = 0  # visible characters to take; negative inside a bracketed phrase
 
     def push(self, text: str) -> str:
         """Filter the next piece of text. Returns its spoken words, without markup."""
@@ -583,21 +583,15 @@ class _MarkupFilter:
         tokenizer. Returns nothing while a span or a bracketed phrase continues after it, and
         the text then comes with a later sentence."""
         self._due += _visible(sentence)
-        while self._pieces and self._due > 0:
-            self._take_piece()
-        inside_phrase = self._due < 0
-        while self._pieces and self._pieces[0].trailing:
-            self._take_piece()
-        if inside_phrase or self._depth:
+        while self._pieces and (self._due > 0 or self._pieces[0].trailing):
+            piece = self._pieces.popleft()
+            self._taken += piece.text
+            self._depth += piece.depth
+            self._due -= piece.size
+        if self._depth or self._due < 0:
             return ""
         text, self._taken = self._taken, ""
         return text
-
-    def _take_piece(self) -> None:
-        piece = self._pieces.popleft()
-        self._taken += piece.text
-        self._depth += piece.depth
-        self._due -= piece.size
 
     def end(self) -> str:
         """End the text and close the spans still open. Returns the last spoken words."""
@@ -629,12 +623,13 @@ class _MarkupFilter:
         return name
 
     def _text(self, text: str) -> str:
+        words = ""
         for ch in text:
-            space = ch.isspace()
-            trailing = space or (ch in _CLOSERS and not self._space)
-            self._pieces.append(_Piece(_ESCAPES.get(ch, ch), size=not space, trailing=trailing))
-            self._space = space
-        return text
+            trailing = ch.isspace() or ch in _CLOSERS
+            self._pieces.append(_Piece(_ESCAPES.get(ch, ch), size=not trailing, trailing=trailing))
+            if ch not in _CLOSERS:
+                words += ch
+        return words
 
     def _tag(self, match: re.Match[str]) -> str:
         closing, name, suffix, sound, _ = match.groups()
