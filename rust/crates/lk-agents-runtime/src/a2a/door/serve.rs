@@ -147,37 +147,66 @@ async fn rpc<E: HttpExchange>(
             Some(cx),
         )
         .await;
-    let first = match responses.next().await {
-        Ok(Some(first)) => first,
-        Ok(None) => return Err(HostError::new("the A2A door produced no response")),
-        Err(DoorError::Auth(refused)) => return refuse(exchange, &refused).await,
-        Err(DoorError::Storage(error)) => return Err(HostError::new(error.to_string())),
+    // A refusal comes before any wait. A streaming method quiet past `KEEP_ALIVE` (a subscription
+    // resuming at the end of a quiet task) starts its event stream with a keep-alive, so a client
+    // that leaves before the first event is noticed too.
+    // The node's deadline for the response head, when it sets one, comes first.
+    let head_by = match serving.request.timeout_ms {
+        0 => KEEP_ALIVE,
+        ms => KEEP_ALIVE.min(std::time::Duration::from_millis(ms) / 2),
     };
-    if !responses.streaming() || first.is_error {
-        return answer(exchange, 200, first.json, headers).await;
-    }
+    let first = if responses.streaming() {
+        lk_agents_abi::timeout(&*door.env.clock, head_by, responses.next()).await.ok()
+    } else {
+        Some(responses.next().await)
+    };
+    let mut pending = match first {
+        Some(first) => {
+            let first = match first {
+                Ok(Some(first)) => first,
+                Ok(None) => return Err(HostError::new("the A2A door produced no response")),
+                Err(DoorError::Auth(refused)) => return refuse(exchange, &refused).await,
+                Err(DoorError::Storage(error)) => return Err(HostError::new(error.to_string())),
+            };
+            if !responses.streaming() || first.is_error {
+                return answer(exchange, 200, first.json, headers).await;
+            }
+            Some(first)
+        }
+        None => None,
+    };
     headers.push((b"content-type".to_vec(), b"text/event-stream".to_vec()));
     headers.push((b"cache-control".to_vec(), b"no-cache".to_vec()));
     send(exchange, ExchangeMessage::Start { status: 200, headers }).await?;
-    let mut frame = first;
+    if pending.is_none() {
+        send(exchange, ExchangeMessage::Body { data: KEEP_ALIVE_COMMENT.to_vec(), more: true })
+            .await?;
+    }
     loop {
-        let data = frame.sse.into_bytes();
-        send(exchange, ExchangeMessage::Body { data, more: true }).await?;
-        // Receiving is cancel-safe: a frame that arrives at the deadline is the next one read.
-        let next = loop {
-            match lk_agents_abi::timeout(&*door.env.clock, KEEP_ALIVE, responses.next()).await {
-                Ok(next) => break next,
-                Err(_) => {
-                    let data = KEEP_ALIVE_COMMENT.to_vec();
-                    send(exchange, ExchangeMessage::Body { data, more: true }).await?;
+        let frame = match pending.take() {
+            Some(frame) => frame,
+            None => {
+                // Receiving is cancel-safe: a frame that arrives at the deadline is the next one.
+                let next = loop {
+                    match lk_agents_abi::timeout(&*door.env.clock, KEEP_ALIVE, responses.next())
+                        .await
+                    {
+                        Ok(next) => break next,
+                        Err(_) => {
+                            let data = KEEP_ALIVE_COMMENT.to_vec();
+                            send(exchange, ExchangeMessage::Body { data, more: true }).await?;
+                        }
+                    }
+                };
+                match next {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(error) => return Err(HostError::new(error.to_string())),
                 }
             }
         };
-        frame = match next {
-            Ok(Some(frame)) => frame,
-            Ok(None) => break,
-            Err(error) => return Err(HostError::new(error.to_string())),
-        };
+        let data = frame.sse.into_bytes();
+        send(exchange, ExchangeMessage::Body { data, more: true }).await?;
     }
     responses.aclose().await;
     send(exchange, ExchangeMessage::Body { data: Vec::new(), more: false }).await
