@@ -31,13 +31,13 @@ image = { workspace = true, optional = true }
 # Compiles the native wrappers when `ffmpeg` is enabled.
 cc = "1"
 pkg-config = "0.3"
-sha2 = "0.10"
+sha2.workspace = true
 tempfile = "3"
 
 [dev-dependencies]
 # Host frames without a host (`utils::video::FakeFrame`).
 lk-agents-abi = { path = "../lk-agents-abi", features = ["testkit"] }
-sha2 = "0.10"
+sha2.workspace = true
 tempfile = "3"
 
 # The native artifact cache is build-script code; its test sits beside it.

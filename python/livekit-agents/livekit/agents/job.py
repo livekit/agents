@@ -42,9 +42,10 @@ from ._generated.public_job import *  # noqa: F403
 from ._generated.telemetry import ReportJob, SessionReport as SessionReport
 from ._generated.types import ATTRIBUTE_SIMULATOR_DISPATCH
 from .http import client as http_client
-from .log import _CONVERSATION_KEYS, _add_context, _GlobalLogFieldsFilter, logger
+from .log import _add_global_log_fields, _add_log_scope, logger
 from .types import NotGivenOr
 from .utils import is_given, wait_for_participant
+from .version import __version__
 
 _JobContextVar = contextvars.ContextVar["JobContext"]("agents_job_context")
 
@@ -198,12 +199,18 @@ class _ContextLogFieldsFilter(logging.Filter):
                 if ctx != self.job_ctx:
                     return True
 
+        # The job's thread and channel also cover the core's lines, which its own thread forwards.
+        thread = self.job_ctx._thread
+        _add_log_scope(
+            record,
+            fallback_thread=thread.id if thread is not None else None,
+            fallback_channel=self.job_ctx._channel,
+        )
+
         for key, value in self.job_ctx._log_fields.items():
-            if key not in _CONVERSATION_KEYS and not hasattr(record, key):
+            if not hasattr(record, key):
                 setattr(record, key, value)
 
-        # A process job also owns records drained outside the caller's Python context.
-        _add_context(record, self.job_ctx._telemetry)
         return True
 
 
@@ -220,7 +227,6 @@ class JobContext:
         *,
         proc: JobProcess,
         info: RunningJobInfo,
-        attribution: telemetry._TelemetryContext,
         room: rtc.Room,
         run: _core.JobRun,
         server_env: dict[str, str],
@@ -231,7 +237,6 @@ class JobContext:
         self._info = info
         self._room = room
         self._run = run
-        self._telemetry = attribution
         # The first session is the primary one, which the job reports.
         self._sessions: list[VoiceSession] = []
 
@@ -242,6 +247,8 @@ class JobContext:
         self._handlers_with_filter: list[logging.Handler] = []
 
         self._thread: Thread | None = None
+        # The channel the core decided for the job as it started: its dispatch's, else `voice`.
+        self._channel: str | None = None
         self._store: ContextStore | None = None
 
         self._simulation_end_fnc: Callable[[SimulationContext], Any] | None = None
@@ -255,18 +262,10 @@ class JobContext:
 
     def _on_setup(self) -> None:
         root_logger = logging.getLogger()
-        defaults = _GlobalLogFieldsFilter()
-        defaults.context = self._telemetry
-        self._log_handler.addFilter(defaults)
+        _add_global_log_fields(self._log_handler)
         root_logger.addHandler(self._log_handler)
         for handler in root_logger.handlers:
-            # Job fields take precedence over process defaults, after the caller's extra.
-            for index, existing in enumerate(handler.filters):
-                if isinstance(existing, _GlobalLogFieldsFilter):
-                    handler.filters.insert(index, self._log_filter)
-                    break
-            else:
-                handler.addFilter(self._log_filter)
+            handler.addFilter(self._log_filter)
             self._handlers_with_filter.append(handler)
 
     async def _snapshot_session(self) -> None:
@@ -366,9 +365,13 @@ class JobContext:
 
     @functools.cached_property
     def _report_job(self) -> ReportJob:
-        job = self._telemetry.native.report_job
-        assert job is not None
-        return job
+        return ReportJob(
+            job_id=self.job.id,
+            room_id=self.job.room.sid,
+            room=self.job.room.name,
+            agent_name=self.job.agent_name,
+            sdk_version=__version__,
+        )
 
     @functools.cached_property
     def api(self) -> api.LiveKitAPI:

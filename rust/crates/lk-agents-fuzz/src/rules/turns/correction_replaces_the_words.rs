@@ -329,6 +329,7 @@ fn user_from(id: &str, text: &str, source: Source) -> Step {
         agent: "agent".into(),
         source,
         visibility: lk_agents_voice::agent::Visibility::Both,
+        presents: Vec::new(),
     })
 }
 

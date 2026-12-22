@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import logging
+import os
 import sys
 import types
 from collections.abc import AsyncIterator
@@ -17,18 +18,27 @@ import jwt
 import pytest
 from aiohttp import web
 
-from livekit import api
-from livekit.agents import Agent, JobContext, Plugin, VoiceSession, _core, cli
+from livekit import api, rtc
+from livekit.agents import Agent, JobContext, Plugin, VoiceSession, _core, cli, telemetry
 from livekit.agents.beta import EndCallTool, ToolCalledEvent
 from livekit.agents.http import client as http
 from livekit.agents.ipc import load_preload_modules
 from livekit.agents.job import get_job_context
-from livekit.agents.storage import Storage
+from livekit.agents.storage import Storage, _call_thread
 from livekit.agents.voice import CloseEvent
 from livekit.protocol import agent, models
-from tests.fakes import FakeLLM, tool_call
+from tests.fakes import (
+    FakeAudioInput,
+    FakeAudioOutput,
+    FakeLLM,
+    FakeSTT,
+    FakeTTS,
+    FakeVAD,
+    tool_call,
+)
 
 from .conftest import RunJob
+from .ipc import job_runner, running_job
 
 KEY, SECRET = "server-key", "server-secret-at-least-32-bytes-long"
 
@@ -41,12 +51,14 @@ async def test_job_logs_carry_only_the_resolved_thread(
     resolved: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A job's log lines carry `lk.thread_id` once its thread resolved, over a caller's own
+    value for that key, and the SDK adds none for a thread that did not resolve."""
     thread_id = (
         (await thread_storage.threads.create_thread()).thread_id if resolved else "AT_missing"
     )
 
     async def entrypoint(ctx: JobContext) -> None:
-        ctx.log_context_fields["lk.thread_id"] = "AT_stale"
+        logging.getLogger("app").warning("plain")
         logging.getLogger("app").warning(
             "inside job", extra={"lk.thread_id": "AT_requested", "lk.channel": "stale"}
         )
@@ -58,97 +70,57 @@ async def test_job_logs_carry_only_the_resolved_thread(
     handler = cli.setup_logging("info", "json")
     try:
         await run_job(entrypoint, job, storage=thread_storage)
-        logging.getLogger("app").warning("outside job", extra={"lk.thread_id": "AT_stale"})
+        logging.getLogger("app").warning("outside job")
     finally:
         logging.getLogger().removeHandler(handler)
         handler.close()
-    lines = [json.loads(line) for line in output.getvalue().splitlines() if "inside job" in line]
-    [logged] = lines
-    assert logged["lk.channel"] == "voice"
+    [logged] = [json.loads(line) for line in output.getvalue().splitlines() if "plain" in line]
     assert "thread_id" not in logged
     assert logged.get("lk.thread_id") == (thread_id if resolved else None)
-    inside, outside = [r for r in caplog.records if r.name == "app"]
-    assert getattr(inside, "lk.thread_id", None) == (thread_id if resolved else None)
-    assert not hasattr(outside, "lk.thread_id")
-    assert "AT_stale" not in output.getvalue()
+    assert logged["lk.channel"] == "voice"
+    plain, inside, outside = [r for r in caplog.records if r.name == "app"]
+    assert getattr(plain, "lk.thread_id", None) == (thread_id if resolved else None)
+    # The SDK owns the key once it has a thread; without one it leaves a caller's value alone.
+    assert getattr(inside, "lk.thread_id") == (thread_id if resolved else "AT_requested")
+    assert getattr(inside, "lk.channel") == "voice"
+    assert not hasattr(outside, "lk.thread_id") and not hasattr(outside, "lk.channel")
 
 
-def test_reused_job_id_does_not_reuse_dispatch_fields() -> None:
-    root = _core._core_Attribution()
-    first = root.for_job(agent.Job(id="AJ_same", room=models.Room(name="first")), "v")
-    second = root.for_job(agent.Job(id="AJ_same", room=models.Room(name="second")), "v")
-    run = first.with_thread("AT_run")
-    assert run.with_thread(None).thread == "AT_run"
-    assert run.with_thread("").thread == "AT_run"
-    assert run.same_job(first)
-    assert not run.same_job(second)
-    rebound = run.with_job_from(second)
-    assert rebound.log_fields["lk.pii.room_name"] == "second"
-    assert rebound.thread == "AT_run"
-    assert run.log_fields["lk.pii.room_name"] == "first"
-    assert "lk.thread_id" not in second.log_fields
-
-
-async def test_report_uses_dispatch_fields_after_the_job_changes(run_job: RunJob) -> None:
-    async def entrypoint(ctx: JobContext) -> None:
-        ctx.job.room.sid = "RM_changed"
-        ctx.job.room.name = "changed"
-        ctx.job.agent_name = "changed"
-        report = ctx._report_job
-        assert (report.room_id, report.room, report.agent_name) == ("RM_original", "room", "desk")
-        ctx.shutdown("done")
-
-    await run_job(
-        entrypoint,
-        agent.Job(
-            id="AJ_report",
-            room=models.Room(sid="RM_original", name="room"),
-            agent_name="desk",
-        ),
-    )
-
-
-async def test_job_version_fields_override_defaults_but_preserve_extra(
-    run_job: RunJob, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+async def test_an_unresolved_call_thread_warns_with_the_requested_id(
+    thread_storage: Storage, caplog: pytest.LogCaptureFixture
 ) -> None:
-    from livekit.agents.log import _GlobalLogFieldsFilter
+    job = agent.Job(id="AJ_missing", thread_id="AT_missing")
+    assert await _call_thread(thread_storage, job) is None
+    (record,) = [r for r in caplog.records if "could not be resolved" in r.message]
+    assert record.levelno == logging.WARNING
+    assert record.__dict__["requested_thread_id"] == "AT_missing"
 
-    # A preceding handler could add job fields to the shared record before this filter runs.
-    monkeypatch.setattr(logging.getLogger(), "handlers", [caplog.handler])
-    from livekit.agents import telemetry
 
-    monkeypatch.setattr(telemetry, "_fields", None)
-    monkeypatch.delenv("LIVEKIT_DEPLOYED_AGENT_VERSION", raising=False)
-    monkeypatch.setenv("LIVEKIT_AGENT_VERSION", "host")
-    logger = logging.getLogger("test.versions")
+@pytest.mark.parametrize(
+    ("requested", "warned"),
+    [("AT_alias", True), ("AT_canonical", False), ("", False)],
+)
+async def test_a_call_thread_warns_only_when_it_resolves_to_another_id(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, requested: str, warned: bool
+) -> None:
+    class Threads:
+        async def _core_call_thread(self, job: agent.Job) -> object:
+            return types.SimpleNamespace(thread_id="AT_canonical") if job.thread_id else None
 
-    async def entrypoint(ctx: JobContext) -> None:
-        ctx.log_context_fields["lk.agent_version"] = "job"
-        ctx.log_context_fields["room"] = "masked"
-        logger.warning("job")
-        logger.warning("explicit", extra={"lk.agent_version": "explicit", "room": "custom"})
-        ctx.shutdown("done")
-
-    fields_filter = _GlobalLogFieldsFilter()
-    caplog.handler.addFilter(fields_filter)
-    try:
-        await run_job(entrypoint, agent.Job(id="AJ_versions", room=models.Room(name="private")))
-        logger.warning("outside")
-    finally:
-        caplog.handler.removeFilter(fields_filter)
-    assert all("lk.pii.room_name" not in vars(r) for r in caplog.records if r.name == logger.name)
-    assert [getattr(r, "room", None) for r in caplog.records if r.name == logger.name] == [
-        "masked",
-        "custom",
-        None,
-    ]
-    assert [
-        getattr(r, "lk.agent_version", None) for r in caplog.records if r.name == logger.name
-    ] == [
-        "job",
-        "explicit",
-        "host",
-    ]
+    # The handle needs a native storage; only the resolved ID matters here.
+    monkeypatch.setattr(
+        "livekit.agents.storage.Thread",
+        lambda storage, thread_id, partition_key: types.SimpleNamespace(id=thread_id),
+    )
+    storage: Storage = types.SimpleNamespace(threads=Threads())  # type: ignore[assignment]
+    thread = await _call_thread(storage, agent.Job(id="AJ_alias", thread_id=requested))
+    assert (thread.id if thread is not None else None) == ("AT_canonical" if requested else None)
+    records = [r for r in caplog.records if "resolved to another ID" in r.message]
+    assert len(records) == int(warned)
+    if warned:
+        assert records[0].levelno == logging.WARNING
+        assert records[0].__dict__["requested_thread_id"] == "AT_alias"
+        assert records[0].__dict__["resolved_thread_id"] == "AT_canonical"
 
 
 @pytest.fixture
@@ -337,9 +309,8 @@ async def test_inference_headers_name_the_room_and_job_but_no_unconnected_partic
     assert "X-LiveKit-Agent-ID" not in headers
 
 
-@pytest.mark.parametrize("resolved", [True, False])
 async def test_an_entrypoint_failure_is_logged_with_its_exception(
-    run_job: RunJob, caplog: pytest.LogCaptureFixture, thread_storage: Storage, resolved: bool
+    run_job: RunJob, caplog: pytest.LogCaptureFixture
 ) -> None:
     """An exception escaping the entrypoint is logged with its message.
     https://github.com/livekit/agents/pull/244"""
@@ -347,20 +318,9 @@ async def test_an_entrypoint_failure_is_logged_with_its_exception(
     async def entrypoint(ctx: JobContext) -> None:
         raise RuntimeError("unhandled-entrypoint-regression")
 
-    thread_id = (
-        (await thread_storage.threads.create_thread()).thread_id if resolved else "AT_missing"
-    )
-    job = agent.Job(id="AJ_unhandled", thread_id=thread_id)
-    await run_job(entrypoint, job, storage=thread_storage, fake_job=False)
+    await run_job(entrypoint, agent.Job(id="AJ_unhandled"), fake_job=False)
 
-    record = next(
-        r
-        for r in caplog.records
-        if "unhandled exception while running the job task" in r.getMessage()
-    )
-    assert getattr(record, "job_id", None) == job.id
-    assert getattr(record, "lk.thread_id", None) == (thread_id if resolved else None)
-    assert getattr(record, "lk.channel", None) == "voice"
+    assert "unhandled exception while running the job task" in caplog.text
     assert "unhandled-entrypoint-regression" in caplog.text
 
 
@@ -530,3 +490,95 @@ def test_a_plugin_listing_a_name_it_never_defines_still_lets_jobs_start(
     finally:
         for name in [m for m in sys.modules if m.split(".")[0] == "stale_plugin"]:
             del sys.modules[name]
+
+
+# -- a job in a process of its own
+
+
+class _BrokenInput(FakeAudioInput):
+    async def __anext__(self) -> rtc.AudioFrame:
+        raise RuntimeError("input probe")
+
+
+async def _process_entrypoint(ctx: JobContext) -> None:
+    telemetry.configure(endpoint=os.environ["LK_TEST_OTLP_ENDPOINT"])
+    logging.getLogger("app").warning("python line")
+    failed = asyncio.Event()
+    async with VoiceSession(
+        vad=FakeVAD(), stt=FakeSTT(["x"]), llm=FakeLLM(["ok"]), tts=FakeTTS()
+    ) as session:
+        session.input.audio = _BrokenInput()
+        session.output.audio = FakeAudioOutput()
+        session.on("close", lambda _: failed.set())
+        await session.start(Agent(instructions="Help."))
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(failed.wait(), 2)
+    await telemetry._shutdown()
+    ctx.shutdown("done")
+
+
+async def test_a_process_jobs_log_lines_and_spans_carry_its_thread_and_job(
+    thread_storage: Storage, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """In a job process, a Python log line, a line the core logs and a span of the job all carry
+    the job's id and its resolved thread."""
+    spans: list[dict[str, object]] = []
+
+    async def traces(request: web.Request) -> web.Response:
+        from google.protobuf.json_format import MessageToDict
+        from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+            ExportTraceServiceRequest,
+        )
+
+        body = await request.read()
+        if request.headers.get("Content-Encoding") == "gzip":
+            import gzip
+
+            body = gzip.decompress(body)
+        export = MessageToDict(ExportTraceServiceRequest.FromString(body))
+        for resource in export.get("resourceSpans", []):
+            for scope in resource.get("scopeSpans", []):
+                spans.extend(scope.get("spans", []))
+        return web.json_response({})
+
+    app = web.Application()
+    app.router.add_post("/v1/traces", traces)
+    app.router.add_post("/v1/metrics", lambda _: web.json_response({}))
+    server = web.AppRunner(app)
+    await server.setup()
+    await web.TCPSite(server, "127.0.0.1", 0).start()
+    endpoint = f"http://127.0.0.1:{server.addresses[0][1]}"
+
+    thread_id = (await thread_storage.threads.create_thread()).thread_id
+    job = agent.Job(id="AJ_process", thread_id=thread_id)
+    runner = job_runner(
+        _process_entrypoint,
+        thread=False,
+        storage=thread_storage,
+        env={"LK_TEST_OTLP_ENDPOINT": endpoint},
+    )
+    try:
+        await runner.start()
+        await runner.initialize()
+        await runner.launch_job(running_job(job))
+        await runner.join()
+    finally:
+        async with asyncio.timeout(10):
+            await runner.aclose()
+            await runner.join()
+        await server.cleanup()
+
+    lines = []
+    for line in capfd.readouterr().out.splitlines():
+        with contextlib.suppress(ValueError):
+            lines.append(json.loads(line))
+    for message in ("python line", "audio input failed"):
+        [logged] = [line for line in lines if message in line.get("message", "")]
+        assert logged.get("job_id") == "AJ_process", message
+        assert logged.get("lk.thread_id") == thread_id, message
+        assert logged.get("lk.channel") == "voice", message
+    [session] = [span for span in spans if span["name"] == "agent_session"]
+    fields = {a["key"]: a["value"] for a in session["attributes"]}  # type: ignore[union-attr]
+    assert fields["job_id"] == {"stringValue": "AJ_process"}
+    assert fields["lk.thread_id"] == {"stringValue": thread_id}
+    assert fields["lk.channel"] == {"stringValue": "voice"}

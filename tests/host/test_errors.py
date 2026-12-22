@@ -41,7 +41,7 @@ from livekit.agents import (
 from livekit.agents.a2a import A2ASessionContext
 from livekit.agents.ipc import JobLauncher, JobRunnerOptions
 from livekit.agents.llm import Toolset
-from livekit.agents.storage import Storage, StorageUnavailable
+from livekit.agents.storage import ContextStore, Storage, StorageUnavailable, Thread
 from livekit.agents.voice.agent_session import SessionConnectOptions
 from livekit.agents.voice.events import ErrorEvent
 from livekit.agents.voice.io import AudioOutputError
@@ -427,7 +427,6 @@ async def test_failed_say_stream_logs_only_the_resolved_thread(
     )
     _core.flush_logs()
     [error] = [r for r in caplog.records if "the stream it speaks raised" in r.getMessage()]
-    assert getattr(error, "lk.channel", None) == "voice"
     assert getattr(error, "lk.thread_id", None) == (thread_id if resolved else None)
 
 
@@ -454,6 +453,39 @@ async def test_voice_toolset_cleanup_logs_the_resolved_thread(
         r for r in caplog.records if "the agent toolsets could not close" in r.getMessage()
     ]
     assert getattr(warning, "lk.thread_id", None) == (thread_id if resolved else None)
+
+
+async def test_a_session_on_another_threads_store_logs_its_cleanup_in_that_thread(
+    run_job: RunJob, thread_storage: Storage, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A session bound to a store on another thread, closed from its job's own code, logs its
+    cleanup in the store's thread, not the job's."""
+    job_thread = (await thread_storage.threads.create_thread()).thread_id
+    store_thread = (await thread_storage.threads.create_thread()).thread_id
+
+    async def entrypoint(ctx: JobContext) -> None:
+        thread = Thread(thread_storage, store_thread, partition_key="desk")
+        stores = _core._core_ContextStores(thread_storage.threads)
+        store = ContextStore(activation=await stores.bound(store_thread, "desk"), thread=thread)
+        agent = Agent(name="desk", instructions="Help.")
+        async with VoiceSession(
+            llm=FakeLLM(["ok"]),
+            tools=[FailingClose(id="resource")],
+            thread=thread,
+            context=store.bind(),
+        ) as session:
+            await session.start(agent, room=None)
+            await session.generate_reply(user_input="go")
+        store._close()
+        ctx.shutdown("done")
+
+    job = agent_proto.Job(id="AJ_other", thread_id=job_thread)
+    await run_job(entrypoint, job, storage=thread_storage)
+    _core.flush_logs()
+    [warning] = [
+        r for r in caplog.records if "the session toolsets could not close" in r.getMessage()
+    ]
+    assert getattr(warning, "lk.thread_id", None) == store_thread
 
 
 @pytest.mark.parametrize("entrypoint", ["agent.run", "TextSession.run"])

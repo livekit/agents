@@ -19,12 +19,14 @@ use lk_agents_abi::telemetry::spans::common::{self, SdkResource, SessionFlags};
 
 use super::config::{CloudRecording, ProcessIdentity, SessionIdentity};
 
-/// A record's conversation fields take precedence over the job fallback. Other job fields
-/// are authoritative. Application metadata and host attributes cannot set conversation keys.
+/// Sets each key, replacing a producer's value: the stamp is the one place identity is written.
+/// A record's own `lk.thread_id` and `lk.channel` stay: its `Cx` decided them, and the job's are
+/// the fallback.
 pub(crate) fn stamp(attributes: &mut KeyValues, stamp: &KeyValues) {
     for (key, value) in stamp {
         match attributes.iter_mut().find(|(k, _)| k == key) {
-            Some(_) if common::ConversationAttributes::is_key(key.as_ref()) => {}
+            Some(_)
+                if [common::log_keys::THREAD_ID, common::log_keys::CHANNEL].contains(&&**key) => {}
             Some(slot) => slot.1 = value.clone(),
             None => attributes.push((key.clone(), value.clone())),
         }
@@ -45,11 +47,18 @@ fn identity(process: &ProcessIdentity, job: &SessionIdentity) -> common::Session
     }
 }
 
-/// Job attributes for application spans and all Cloud signals.
-pub(crate) fn job_stamp(process: &ProcessIdentity, job: &SessionIdentity) -> KeyValues {
+/// What the application destination stamps on a job's spans, before its content policy: the
+/// job's identity, and its thread and channel, which stay off resources.
+pub(crate) fn app_stamp(process: &ProcessIdentity, job: &SessionIdentity) -> KeyValues {
     let mut out = KeyValues::new();
     identity(process, job).write(&mut out);
-    common::ConversationAttributes::voice(job.thread.as_deref()).write(&mut out);
+    for (key, value) in
+        [(common::log_keys::THREAD_ID, &job.thread_id), (common::log_keys::CHANNEL, &job.channel)]
+    {
+        if let Some(value) = value {
+            out.push((Cow::Borrowed(key), Value::String(value.clone())));
+        }
+    }
     out
 }
 
@@ -60,7 +69,7 @@ pub(crate) fn cloud_stamp(
     job: &SessionIdentity,
     recording: &CloudRecording,
 ) -> KeyValues {
-    let mut out = job_stamp(process, job);
+    let mut out = app_stamp(process, job);
     let simulation = recording.simulation.as_ref();
     SessionFlags {
         redaction: recording.redaction,

@@ -122,14 +122,7 @@ impl SpanContext {
 /// The job a record belongs to: the key the Cloud destination gates, batches and stamps by.
 /// `None` for records produced outside any job (worker lifecycle, application spans between jobs).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[crate::host(codec(extract, host = "str", via = String))]
 pub struct JobKey(pub String);
-
-impl From<String> for JobKey {
-    fn from(id: String) -> Self {
-        Self(id)
-    }
-}
 
 /// OpenTelemetry's `SpanKind`; the host's spans name theirs as `_core.SpanKind`.
 #[crate::host(native_enum(name = "SpanKind", host_type = "opentelemetry.trace.SpanKind"))]

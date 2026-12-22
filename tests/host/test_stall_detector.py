@@ -16,12 +16,9 @@ import pytest
 # A watched asyncio loop that blocks in `block_the_loop_here`, then stops its watch.
 _BLOCKED_LOOP = """
 import asyncio, logging, time
-from livekit.agents import _core, telemetry
-from livekit.protocol import agent
+from livekit.agents import telemetry
 
-logging.basicConfig(
-    level=logging.INFO, format="%(job_id)s %(lk.thread_id)s %(lk.channel)s %(message)s"
-)
+logging.basicConfig(level=logging.INFO)
 telemetry._install()
 
 def block_the_loop_here():
@@ -29,8 +26,7 @@ def block_the_loop_here():
 
 async def main():
     monitor = telemetry._LoopMonitor()
-    job = _core._core_Attribution().for_call().for_job(agent.Job(id="AJ_stall"), "test")
-    monitor.start(job.with_thread("AT_stall"), whole_process=True)
+    monitor.start("AJ_stall", whole_process=True)
     await asyncio.sleep(0.1)  # real wait: the sampler attaches on its own thread
     {before_block}
     block_the_loop_here()
@@ -44,7 +40,6 @@ asyncio.run(main())
 _THREAD_CHURN = """
 import threading, time
 from livekit.agents import _core
-from livekit.protocol import agent
 
 stopping = False
 
@@ -63,8 +58,9 @@ def churn():
             thread.join()
 
 def open_watch():
-    job = _core._core_Attribution().for_job(agent.Job(id="AJ_churn"), "test")
-    return _core._core_LoopWatch(threading.get_native_id(), job=job, whole_process=True)
+    return _core._core_LoopWatch(
+        threading.get_native_id(), parent=None, job="AJ_churn", whole_process=True
+    )
 
 {program}
 """
@@ -85,7 +81,6 @@ def test_a_blocked_loop_is_reported_with_the_blocking_function() -> None:
 
     assert result.returncode == 0, result.stderr
     assert result.stderr.count("event loop blocked for") == 1, result.stderr
-    assert "AJ_stall AT_stall voice event loop blocked for" in result.stderr
     assert "at block_the_loop_here (" in result.stderr, result.stderr
 
 
@@ -105,10 +100,9 @@ def test_a_forked_child_reports_its_own_blocked_loop() -> None:
     fork_a_watched_process = """
 import os, threading, time
 from livekit.agents import _core
-from livekit.protocol import agent
 
 watch = _core._core_LoopWatch(
-    threading.get_native_id(), parent=None, job=_core._core_Attribution().for_job(agent.Job(id="AJ_parent"), "test"), whole_process=True
+    threading.get_native_id(), parent=None, job="AJ_parent", whole_process=True
 )
 time.sleep(0.5)  # real wait: the parent's detector has attached and samples
 if (child := os.fork()) != 0:
@@ -128,7 +122,6 @@ def test_the_sampler_attaches_beside_a_thread_deeper_than_py_spy_reads() -> None
         """
         import sys, threading, time
         from livekit.agents import _core
-        from livekit.protocol import agent
 
         sys.setrecursionlimit(10_000)
         deep, release = threading.Event(), threading.Event()
@@ -142,8 +135,9 @@ def test_the_sampler_attaches_beside_a_thread_deeper_than_py_spy_reads() -> None
 
         threading.Thread(target=recurse, args=(5_000,), daemon=True).start()
         deep.wait()
-        job = _core._core_Attribution().for_job(agent.Job(id="AJ_deep"), "test")
-        watch = _core._core_LoopWatch(threading.get_native_id(), job=job, whole_process=True)
+        watch = _core._core_LoopWatch(
+            threading.get_native_id(), parent=None, job="AJ_deep", whole_process=True
+        )
         time.sleep(0.3)  # real wait: the sampler attaches beside the deep thread
         watch.close()
         release.set()

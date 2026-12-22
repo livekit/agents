@@ -337,6 +337,7 @@ fn emitted_in(speech: u64, item: ChatItem, step: u32) -> Step {
         agent: "agent".into(),
         source: Source::ToolOutput { speech: SpeechId(speech), step },
         visibility: lk_agents_voice::agent::Visibility::Both,
+        presents: Vec::new(),
     })
 }
 
@@ -513,6 +514,7 @@ fn said(text: &str) -> Step {
         agent: "agent".into(),
         source: Source::UserTyped,
         visibility: lk_agents_voice::agent::Visibility::Both,
+        presents: Vec::new(),
     })
 }
 

@@ -53,8 +53,7 @@ use lk_agents_voice::agent_session::{
 use lk_agents_voice::events::SessionEvent;
 use lk_agents_voice::generation::Instructions;
 use lk_agents_voice::tool_executor::Toolset;
-#[cfg(any(test, feature = "dst"))]
-use lk_agents_voice::trace::Step;
+use lk_agents_voice::trace::{CoreStep, Step};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -172,6 +171,7 @@ struct Running {
     /// `Agent.chat_ctx`: the driving agent's view, as the driver last published it.
     chat_ctx: lk_agents_net::signal::Cell<Arc<lk_agents_abi::ChatContext>>,
     peer: PeerHandle,
+    amd: Option<Arc<dyn lk_agents_abi::voice::amd::AmdPort>>,
     /// The loop and the host event drain, cancelled once the close has drained.
     loop_tasks: Vec<ScopedTask>,
     /// Resolves when the host's drain has handed over the last event, so `close` handlers are
@@ -214,6 +214,8 @@ struct HostParts {
     /// The options object the session was built over: it mints `override_options` layer ids.
     /// `resolved_options()` answers `None` for a session built with none.
     options: Option<SessionOptions>,
+    /// Where `AMD` awaits the callee: the call's room, `None` on an offline (console) session.
+    call_room: Option<Arc<dyn lk_agents_abi::voice::rtc::RtcRoom>>,
     /// The remote session protocol this session serves, if it does.
     remote: Option<RemoteSessionConfig>,
     /// The job whose room the session runs in.
@@ -334,7 +336,8 @@ impl VoiceSession {
             // The room's own IO first, under `session_start`; its events join the driver's queue,
             // one stream, one order.
             room_io.clone().start(builder.startup());
-            let session = cx.under::<telemetry::AgentSession>(builder.opening().session.context);
+            let (job, session_span) =
+                (builder.trace.job().cloned(), builder.opening().session.context);
             builder.room_io_events = Some(room_io.clone());
 
             let tts_adapter = executor.tts_adapter();
@@ -354,6 +357,7 @@ impl VoiceSession {
                 keyterms,
                 chat_ctx,
                 peer,
+                ivr_detection: _,
                 speech_ids,
                 id_seed,
             } = handle;
@@ -385,7 +389,8 @@ impl VoiceSession {
             // The job's loop stalls are counted on this session.
             let stalled = peer.clone();
             let stalls = crate::telemetry::watch_stalls(
-                session,
+                job,
+                session_span,
                 Arc::new(move |duration| {
                     let _ = stalled.queue.send(
                         lk_agents_voice::agent_session::VoiceEvent::EventLoopBlocked(duration),
@@ -399,6 +404,7 @@ impl VoiceSession {
                 chat_ctx,
                 peer,
                 _stalls: stalls,
+                amd: None,
                 remote,
                 loop_tasks: Vec::new(),
                 drained: Some(drained),
@@ -454,7 +460,7 @@ impl VoiceSession {
         let opening =
             self.open(executor, remote.clone(), move |runner| Box::pin(drain.run(runner)))?;
         let room_io = self.room_io.clone();
-        Ok(Box::pin(telemetry::logs::scope(self.tasks.attribution(), async move {
+        Ok(Box::pin(async move {
             let connect = async {
                 match &job {
                     Some(job) => job.connect(&startup).await,
@@ -469,7 +475,7 @@ impl VoiceSession {
             }
             room_io.session_started().map_err(|error| StartFailed::Driver(error.to_string()))?;
             Ok(())
-        })))
+        }))
     }
 
     /// `None` detaches. Safe before or after `open`.
@@ -612,6 +618,22 @@ impl VoiceSession {
             pending.submitted();
         }
         sent
+    }
+
+    /// Attaches answering-machine detection once per session; the verdict arrives as `amd_result`.
+    pub fn attach_amd(
+        &self,
+        setup: lk_agents_voice::amd::AmdSetup,
+    ) -> Result<bool, SessionRefused> {
+        self.running(|r| {
+            if r.amd.as_ref().is_some_and(|handle| !handle.closed()) {
+                r.peer.journal(Step::Core(CoreStep::PortFailure("amd: already attached")));
+                Ok(false)
+            } else {
+                r.amd = Some(crate::voice::amd::spawn(r.peer.clone(), setup, r.next_call()));
+                Ok(true)
+            }
+        })
     }
 
     /// Resolves once the loop returned and the drain handed over the last event.

@@ -107,10 +107,6 @@ pub trait ContextActivation: Send + Sync + Sized + 'static {
         read_only: bool,
     ) -> Result<Self, StorageError>;
 
-    /// The partition opened by storage. In-memory activations have no thread.
-    #[host(getter)]
-    fn resolved_thread_id(&self) -> Option<String>;
-
     /// Check manifests before restoring values or accepting defaults for absent fields.
     #[host(await)]
     async fn load(

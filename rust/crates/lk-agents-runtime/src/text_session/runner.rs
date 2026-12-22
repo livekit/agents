@@ -298,7 +298,7 @@ impl TextSessionRunner for Runner {
     }
 
     fn run(&self, request: TextSessionRequest) -> Result<Updates, Invalid> {
-        self.run_with_output(request, None, self.tracer.root())
+        self.run_with_output(request, None, &crate::telemetry::Cx::NONE)
     }
 
     fn run_stream(
@@ -306,24 +306,31 @@ impl TextSessionRunner for Runner {
         request: TextSessionRequest,
         stream: Arc<Self::Stream>,
         resources: Arc<Self::Resources>,
+        cx: crate::telemetry::Cx,
     ) -> Result<(), Invalid> {
-        stream.bind(resources, |cx| {
-            let updates = self.run_with_output(request, Some(stream.output()), cx)?;
-            let control =
-                self.control.lock().as_ref().cloned().expect("started session owns control");
-            Ok(Box::new(crate::run_stream::input::Session {
-                source: Box::new(updates),
-                usage: control.usage,
-                release: Arc::new(move |delivery| {
-                    control
-                        .release
-                        .try_send(Release {
-                            invocation_id: delivery.invocation_id,
-                            delivered: delivery.messages,
-                        })
-                        .map_err(|e| Invalid(e.to_string()))
-                }),
-            }))
+        // The run's entry: its thread and channel are decided here, and its log scope mirrors
+        // them.
+        let run = resources.run_cx(&cx);
+        let scope = crate::net::task::LogScope::of(&run);
+        crate::net::task::starting_in_log_scope(scope, || {
+            stream.bind(resources, || {
+                let updates = self.run_with_output(request, Some(stream.output()), &run)?;
+                let control =
+                    self.control.lock().as_ref().cloned().expect("started session owns control");
+                Ok(Box::new(crate::run_stream::input::Session {
+                    source: Box::new(updates),
+                    usage: control.usage,
+                    release: Arc::new(move |delivery| {
+                        control
+                            .release
+                            .try_send(Release {
+                                invocation_id: delivery.invocation_id,
+                                delivered: delivery.messages,
+                            })
+                            .map_err(|e| Invalid(e.to_string()))
+                    }),
+                }))
+            })
         })
     }
 
@@ -391,7 +398,7 @@ impl Runner {
         &self,
         request: TextSessionRequest,
         fallback: Option<crate::agent_run::output::Target>,
-        cx: telemetry::Cx,
+        run: &crate::telemetry::Cx,
     ) -> Result<Updates, Invalid> {
         let output =
             request.output.clone().map(crate::agent_run::output::Target::Handler).or(fallback);
@@ -407,6 +414,8 @@ impl Runner {
             .transpose()
             .map_err(|error| Invalid(error.to_string()))?
             .flatten();
+        // What the turn's runs record under: a live turn's own, on a session another started.
+        let cx = self.tracer.root().in_request(run);
         let (updates, control) = if let Some(active) = active {
             let port =
                 (active.as_ref() as &dyn std::any::Any).downcast_ref::<CommandPort>().ok_or_else(
@@ -427,7 +436,7 @@ fn start(
     agents: BTreeMap<String, TextSessionAgent>,
     request: TextSessionRequest,
     output_target: Option<crate::agent_run::output::Target>,
-    cx: telemetry::Cx,
+    cx: crate::telemetry::Cx,
 ) -> Result<(Updates, Control), Invalid> {
     let clock = runner.clock.clone();
     let ChatItem::Message(message) = request.message.clone() else {

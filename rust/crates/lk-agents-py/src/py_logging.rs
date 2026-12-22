@@ -32,6 +32,7 @@ pub mod interfaces {
 }
 
 use crate::generated::accessors as access;
+use lk_agents_abi::telemetry::spans::common::log_keys::{CHANNEL, JOB_ID, THREAD_ID};
 use log::Level;
 use log::LevelFilter;
 use log::Log;
@@ -235,28 +236,17 @@ impl Forwarder {
         }
         let mut key_values = Vec::new();
         let _ = record.key_values().visit(&mut KeyValues(&mut key_values));
-        if record.target() == lk_agents_abi::LOG_TARGET {
-            let identity = lk_agents_runtime::telemetry::logs::current();
-            // Dispatch and supervisor records can precede the job task.
-            let identity = identity.or_else(|| {
-                key_values
-                    .iter()
-                    .any(|(key, _)| {
-                        key == lk_agents_abi::telemetry::spans::common::log_keys::JOB_ID
-                    })
-                    .then(|| lk_agents_abi::telemetry::Attribution {
-                        channel: Some(
-                            lk_agents_abi::telemetry::spans::common::VOICE_CHANNEL.into(),
-                        ),
-                        ..Default::default()
-                    })
-            });
-            if let Some(context) = identity {
-                context.log_fields(|key, value| {
-                    if !key_values.iter().any(|(name, _)| name == key) {
-                        key_values.push((key.to_owned(), Field::Str(value.to_owned())));
-                    }
-                });
+        // Read here, on the logging task: the drain thread has no operation of its own.
+        if let Some(scope) = lk_agents_runtime::net::task::log_scope() {
+            let fields =
+                [(THREAD_ID, scope.thread), (CHANNEL, scope.channel), (JOB_ID, scope.job_id)];
+            for (key, value) in fields {
+                // The line's own key-value wins over its scope's.
+                if let Some(value) = value
+                    && !key_values.iter().any(|(own, _)| own == key)
+                {
+                    key_values.push((key.to_owned(), Field::Str(value.to_string())));
+                }
             }
         }
         let line = Line {
@@ -434,7 +424,7 @@ fn emit(py: Python<'_>, line: &Line) -> PyResult<()> {
         return Ok(());
     }
     let extra = PyDict::new(py);
-    // The drain thread has no caller context. Keep the fields captured on the emitting task.
+    // The drain thread has no job context: this marks a line whose fields name its own job.
     extra.set_item("_lk_native", true)?;
     let mut exc_text = None;
     for (key, value) in &line.key_values {

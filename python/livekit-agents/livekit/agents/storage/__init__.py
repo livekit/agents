@@ -173,10 +173,21 @@ async def _call_thread(
     except StorageError as e:
         logger.warning(
             "the call's thread could not be resolved; the call runs without it",
+            extra={"requested_thread_id": job.thread_id},
             exc_info=e,
         )
         return None
-    return Thread(storage, thread.thread_id, partition_key=partition_key) if thread else None
+    if thread is None:
+        return None
+    if thread.thread_id != job.thread_id:
+        logger.warning(
+            "the call's thread resolved to another ID",
+            extra={
+                "requested_thread_id": job.thread_id,
+                "resolved_thread_id": thread.thread_id,
+            },
+        )
+    return Thread(storage, thread.thread_id, partition_key=partition_key)
 
 
 __all__ = [

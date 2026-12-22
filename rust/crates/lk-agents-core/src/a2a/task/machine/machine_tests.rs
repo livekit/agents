@@ -706,11 +706,3 @@ fn batch_preserves_endpoint_order_and_selects_the_oldest_destination_for_recover
     assert!(matches!(step(&mut machine, Completion::Inbox(vec![foreign])), Operation::Open { .. }));
     assert_eq!(machine.drain_endpoint.as_deref(), Some("beta"));
 }
-
-#[test]
-fn failure_channel_belongs_to_the_original_task_only() {
-    let mut m = machine(Policy::Queue);
-    m.message.channel = "sms".into();
-    assert_eq!(m.task_channel("receipt").as_deref(), Some("sms"));
-    assert_eq!(m.task_channel("orphan"), None);
-}

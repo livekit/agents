@@ -411,12 +411,14 @@ impl lk_agents_abi::invoke::HostEntry for StreamCall {
     fn enter(
         &self,
         context: &HostRef,
-        span: Option<lk_agents_abi::telemetry::record::SpanContext>,
+        cx: &lk_agents_abi::telemetry::Cx,
         call: crate::py_calls::HostCall,
     ) -> lk_agents_abi::BoxFuture<'static, PyResult<crate::py_calls::Called>> {
         let context = context.clone();
+        let (span, scope) = (cx.span(), crate::py_calls::activation(cx));
         Box::pin(async move {
-            UnclaimedStream(Some(crate::py_calls::start_call(&context, span, call)?)).settle().await
+            let started = crate::py_calls::start_call(&context, span, &scope, call)?;
+            UnclaimedStream(Some(started)).settle().await
         })
     }
 
@@ -424,11 +426,11 @@ impl lk_agents_abi::invoke::HostEntry for StreamCall {
     fn enter_cancellable(
         &self,
         context: &HostRef,
-        span: Option<lk_agents_abi::telemetry::record::SpanContext>,
+        cx: &lk_agents_abi::telemetry::Cx,
         call: crate::py_calls::HostCall,
         cancel: Arc<dyn lk_agents_abi::invoke::Cancellation>,
     ) -> lk_agents_abi::BoxFuture<'static, PyResult<crate::py_calls::Called>> {
-        crate::py_calls::Entry.enter_cancellable(context, span, call, cancel)
+        crate::py_calls::Entry.enter_cancellable(context, cx, call, cancel)
     }
 
     fn enter_now(&self, call: crate::py_calls::HostCall) -> PyResult<crate::py_calls::Called> {

@@ -18,7 +18,7 @@ const EPOCH_S: u64 = 1_700_000_000;
 fn trace() -> Trace {
     let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(EPOCH_S);
     let job = Some(JobKey("job".into()));
-    Trace::new(seeded_ids(7), Ts::from_nanos(1_000), wall, job, Some("AS_1".into()), None)
+    Trace::new(seeded_ids(7), Ts::from_nanos(1_000), wall, job, Some("AS_1".into()))
 }
 
 fn ts(ms: u64) -> Ts {
@@ -110,7 +110,6 @@ fn spans_nest_under_their_parent_on_the_anchor_timeline() {
     assert_eq!((start.start_unix_nanos, start.end_unix_nanos), (wall_ms(5), wall_ms(20)));
     assert_eq!((root.start_unix_nanos, root.end_unix_nanos), (wall_ms(0), wall_ms(30)));
     assert_eq!(root.name, "agent_session");
-    assert_eq!(attr(root, "lk.thread_id"), None);
     assert_eq!(attr(root, "gen_ai.conversation.id"), Some(&Value::String("AS_1".into())));
     assert_eq!(root.job, Some(JobKey("job".into())));
     assert!(t.drain().is_empty(), "drained once");
@@ -245,7 +244,7 @@ fn a_measured_end_field_records_its_instrument() {
 fn ids_come_from_the_injected_source() {
     let ids = |seed| {
         let wall = SystemTime::UNIX_EPOCH;
-        let mut t = Trace::new(seeded_ids(seed), Ts::ZERO, wall, None, None, None);
+        let mut t = Trace::new(seeded_ids(seed), Ts::ZERO, wall, None, None);
         t.step(Ts::ZERO);
         let root = t.open_root(None, None, session());
         let child = t.open_in(&root, SessionStart);

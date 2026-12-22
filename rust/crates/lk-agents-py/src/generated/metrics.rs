@@ -17,8 +17,10 @@ type RuntimeLoadRuntimeBusySecondsOutput = ::std::vec::Vec<f64>;
 /// Each async worker's total busy seconds so far; empty before the runtime started.
 #[pyfunction]
 pub fn runtime_busy_seconds(py: Python<'_>) -> PyResult<RuntimeLoadRuntimeBusySecondsOutput> {
-    let out =
-        py.detach(<RuntimeLoadImpl as ::lk_agents_abi::metrics::RuntimeLoad>::runtime_busy_seconds);
+    let out = crate::py_calls::detached(
+        py,
+        <RuntimeLoadImpl as ::lk_agents_abi::metrics::RuntimeLoad>::runtime_busy_seconds,
+    );
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -73,7 +75,9 @@ type ProviderMetricsSttStreamMetricsTimestampInput = f64;
 #[pyo3(signature = (tokens))]
 pub fn _core_token_usage_total(py: Python<'_>, tokens: Bound<'_, PyAny>) -> PyResult<u64> {
     let tokens = crate::generated::records::usage::token_usage_from_py(tokens.as_any())?;
-    let out = py.detach(|| <ProviderMetricsImpl as ::lk_agents_abi::metrics::provider::ProviderMetrics>::token_usage_total(tokens));
+    let out = crate::py_calls::detached(py, || {
+        <ProviderMetricsImpl as ::lk_agents_abi::metrics::provider::ProviderMetrics>::token_usage_total(tokens)
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -97,7 +101,9 @@ pub fn stt_batch_metrics<'py>(
     provider: ::std::string::String,
 ) -> PyResult<Bound<'py, PyAny>> {
     let event = crate::generated::records::stt::speech_event_from_py(event.as_any())?;
-    let out = py.detach(|| <ProviderMetricsImpl as ::lk_agents_abi::metrics::provider::ProviderMetrics>::stt_batch_metrics(event, start, now, audio_durations, timestamp, label, model, provider));
+    let out = crate::py_calls::detached(py, || {
+        <ProviderMetricsImpl as ::lk_agents_abi::metrics::provider::ProviderMetrics>::stt_batch_metrics(event, start, now, audio_durations, timestamp, label, model, provider)
+    });
     crate::generated::records::metrics::stt_metrics_to_py(py, out)
 }
 
@@ -114,7 +120,7 @@ pub fn stt_stream_metrics<'py>(
     provider: ::std::string::String,
 ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
     let event = crate::generated::records::stt::speech_event_from_py(event.as_any())?;
-    let out = py.detach(|| <ProviderMetricsImpl as ::lk_agents_abi::metrics::provider::ProviderMetrics>::stt_stream_metrics(event, timestamp, label, model, provider)).map_err(|e: ::lk_agents_abi::metrics::provider::RecognitionUsageMissing| <::lk_agents_abi::metrics::provider::RecognitionUsageMissing as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <ProviderMetricsImpl as ::lk_agents_abi::metrics::provider::ProviderMetrics>::stt_stream_metrics(event, timestamp, label, model, provider)).map_err(|e: ::lk_agents_abi::metrics::provider::RecognitionUsageMissing| <::lk_agents_abi::metrics::provider::RecognitionUsageMissing as crate::py_errors::HostException>::to_py_err(&e))?;
     out.map(|value| crate::generated::records::metrics::stt_metrics_to_py(py, value)).transpose()
 }
 
@@ -167,7 +173,7 @@ impl LlmMetricState {
         model: ::std::string::String,
         provider: ::std::string::String,
     ) -> PyResult<LlmMetricState> {
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <LlmMetricStateImpl as ::lk_agents_abi::metrics::provider::LlmMetricState>::new(
                 start, label, model, provider,
             )
@@ -268,7 +274,7 @@ impl TtsMetricState {
         model: ::std::string::String,
         provider: ::std::string::String,
     ) -> PyResult<TtsMetricState> {
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TtsMetricStateImpl as ::lk_agents_abi::metrics::provider::TtsMetricState>::new(
                 streamed, label, model, provider,
             )

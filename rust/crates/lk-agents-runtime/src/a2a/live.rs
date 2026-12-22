@@ -18,9 +18,7 @@ pub(super) async fn next_handler(
         .filter(|(_, handler)| !handler.returned())
         .map(|(id, handler)| -> HandlerRead<'_> {
             let id = id.clone();
-            Box::pin(telemetry::logs::scope(handler.attribution.clone(), async move {
-                (id, handler.next().await)
-            }))
+            Box::pin(async move { (id, handler.next().await) })
         })
         .collect();
     if readers.is_empty() {
@@ -84,10 +82,10 @@ impl Turn {
                 .collect();
             for id in retired {
                 let handler = call.handlers.remove(&id).expect("selected retired handler exists");
-                let identity = handler.attribution.clone();
-                let closing = handler
-                    .close(&*self.clock, self.clock.now().saturating_add(HOST_TEARDOWN_TIMEOUT));
-                if !telemetry::logs::scope(identity, closing).await {
+                if !handler
+                    .close(&*self.clock, self.clock.now().saturating_add(HOST_TEARDOWN_TIMEOUT))
+                    .await
+                {
                     return Err(StorageError::Invalid(
                         "a returned live handler did not finish its owned output work".into(),
                     ));
@@ -126,20 +124,6 @@ impl Turn {
     }
 
     pub(super) async fn live_report(
-        &self,
-        call: &mut Call,
-        id: String,
-        read: Option<Read>,
-    ) -> Result<Option<Completion>, StorageError> {
-        let identity = call
-            .handlers
-            .get(&id)
-            .map(|handler| handler.attribution.clone())
-            .unwrap_or_else(|| self.attribution(None));
-        telemetry::logs::scope(identity, self.apply_report(call, id, read)).await
-    }
-
-    async fn apply_report(
         &self,
         call: &mut Call,
         id: String,

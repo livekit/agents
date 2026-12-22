@@ -133,7 +133,7 @@ impl Database {
             let partition = thread.partition(&self.partition_key);
             let routing = partition.info().await?.and_then(|partition_key| partition_key.state);
             let items = partition.history().await?;
-            let (routing, _) =
+            let routing =
                 crate::persistence::snapshot::hydrate(&partition, routing, &items).await?;
             Ok((scopes, routing))
         })
@@ -360,6 +360,11 @@ impl ContextStore {
         Ok(())
     }
 
+    /// The thread of the partition storage opened for this store; `None` in memory.
+    pub(crate) fn resolved_thread(&self) -> Option<&str> {
+        self.database.as_ref().map(|db| db.thread_id.as_str())
+    }
+
     pub(crate) fn matches_partition(&self, thread_id: &str, partition_key: &str) -> bool {
         self.database
             .as_ref()
@@ -562,10 +567,6 @@ impl HostContextActivation for ContextStore {
         read_only: bool,
     ) -> Result<Self, StorageError> {
         Ok(Self::with(Activation::new(scopes, routing_state, read_only)?, None, false))
-    }
-
-    fn resolved_thread_id(&self) -> Option<String> {
-        self.database.as_ref().map(|db| db.thread_id.clone())
     }
 
     async fn load(

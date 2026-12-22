@@ -68,6 +68,7 @@ fn user(text: &str) -> SessionEvent {
         agent: "agent".into(),
         source: lk_agents_voice::agent::Source::UserTyped,
         visibility: lk_agents_voice::agent::Visibility::Both,
+        presents: Vec::new(),
     }
 }
 

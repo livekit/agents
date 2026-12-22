@@ -8,7 +8,7 @@ use lk_agents_abi::telemetry::record::{
     EventRecord, FRAMEWORK, JobKey, Key, KeyValues, Measurement, Number, Record, SpanContext,
     SpanKind, SpanRecord, Status,
 };
-use lk_agents_abi::telemetry::spans::common::{self, EverySpan, Exception};
+use lk_agents_abi::telemetry::spans::common::{EverySpan, Exception};
 use lk_agents_abi::telemetry::spans::session::AgentSession;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
@@ -95,6 +95,7 @@ pub struct Trace {
     job: Option<JobKey>,
     conversation_id: Option<String>,
     thread: Option<String>,
+    channel: Option<String>,
     open: BTreeMap<u64, Open>,
     opened: u64,
     swept: u32,
@@ -109,7 +110,6 @@ impl Trace {
         wall: SystemTime,
         job: Option<JobKey>,
         conversation_id: Option<String>,
-        thread: Option<String>,
     ) -> Self {
         Trace {
             ids,
@@ -119,12 +119,25 @@ impl Trace {
             anchor: (at, wall),
             job,
             conversation_id,
-            thread,
+            thread: None,
+            channel: None,
             open: BTreeMap::new(),
             opened: 0,
             swept: 0,
             records: Vec::new(),
         }
+    }
+
+    /// The same trace, every span carrying `lk.thread_id`: the session's resolved thread.
+    pub fn with_thread(mut self, thread: Option<String>) -> Self {
+        self.thread = thread;
+        self
+    }
+
+    /// The same trace, every span carrying `lk.channel`.
+    pub fn with_channel(mut self, channel: Option<String>) -> Self {
+        self.channel = channel;
+        self
     }
 
     /// The step's instant, once at the machine's step entry. No other call takes a time.
@@ -443,8 +456,9 @@ impl Trace {
             parent.children_end = parent.children_end.max(at);
         }
         let every = EverySpan {
-            conversation: common::ConversationAttributes::voice(self.thread.as_deref()),
             conversation_id: self.conversation_id.clone(),
+            thread_id: self.thread.clone(),
+            channel: self.channel.clone(),
             error_type,
             cancelled: (!ended).then_some(true),
         };

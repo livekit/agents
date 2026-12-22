@@ -101,7 +101,6 @@ class _TurnHost:
             on_token=reports.token,
             thread=thread,
             task_id=ctx.task_id,
-            channel=ctx.channel,
             store=context.store,
             delegated=ctx.delegated,
             delegation_chain=tuple(

@@ -129,7 +129,23 @@ impl Storage {
                 crate::py_values::extract_at::<::std::time::Duration>(v.as_any(), "renew_interval")
             })
             .transpose()?;
-        let out = py.detach(|| <StorageImpl as ::lk_agents_abi::storage::Storage>::new(&env, local, url, api_key, api_secret, lease_ttl, renew_interval, holder)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <StorageImpl as ::lk_agents_abi::storage::Storage>::new(
+                &env,
+                local,
+                url,
+                api_key,
+                api_secret,
+                lease_ttl,
+                renew_interval,
+                holder,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::storage::StorageError| {
+            <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok(Storage(::std::sync::Arc::new(out)))
     }
 
@@ -137,8 +153,9 @@ impl Storage {
     #[getter]
     fn location(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out =
-            py.detach(|| <StorageImpl as ::lk_agents_abi::storage::Storage>::location(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <StorageImpl as ::lk_agents_abi::storage::Storage>::location(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -146,15 +163,18 @@ impl Storage {
     #[getter]
     fn holder(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <StorageImpl as ::lk_agents_abi::storage::Storage>::holder(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <StorageImpl as ::lk_agents_abi::storage::Storage>::holder(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     #[getter]
     fn project_id(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out =
-            py.detach(|| <StorageImpl as ::lk_agents_abi::storage::Storage>::project_id(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <StorageImpl as ::lk_agents_abi::storage::Storage>::project_id(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -423,7 +443,7 @@ impl CoreContextStores {
             .cast::<super::storage::Storage>()
             .map(|value| ::std::sync::Arc::clone(&value.get().0))
             .map_err(::pyo3::PyErr::from)?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreContextStoresImpl as ::lk_agents_abi::storage::context::ContextStores>::new(
                 namespace,
             )
@@ -494,7 +514,6 @@ impl CoreContextStores {
 // Declared in rust/crates/lk-agents-abi/src/storage/context.rs.
 type CoreContextActivationImpl =
     <crate::generated::implementations::Selected as super::Implementations>::ContextActivation;
-type ContextActivationResolvedThreadIdOutput = ::std::option::Option<::std::string::String>;
 
 fn _extract_context_activation_save_revision(
     obj: &Bound<'_, PyAny>,
@@ -529,19 +548,8 @@ impl CoreContextActivation {
         let routing_state = routing_state
             .map(|v| crate::py_values::value_from_py(v.as_any(), "routing_state"))
             .transpose()?;
-        let out = py.detach(|| <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::new(scopes, routing_state, read_only)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::new(scopes, routing_state, read_only)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(CoreContextActivation(::std::sync::Arc::new(out)))
-    }
-
-    /// The partition opened by storage. In-memory activations have no thread.
-    #[getter]
-    fn resolved_thread_id(
-        &self,
-        py: Python<'_>,
-    ) -> PyResult<ContextActivationResolvedThreadIdOutput> {
-        crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::resolved_thread_id(&self.0));
-        ::pyo3::PyResult::Ok(out)
     }
 
     /// Check manifests before restoring values or accepting defaults for absent fields.
@@ -656,7 +664,7 @@ impl CoreContextActivation {
                     .map_err(::pyo3::PyErr::from)
             })
             .transpose()?;
-        let out = py.detach(|| <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::declare_binding(&self.0, context, store, view)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::declare_binding(&self.0, context, store, view)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::generated::records::storage_session::bound_context_to_py(py, out)
     }
 
@@ -701,7 +709,7 @@ impl CoreContextActivation {
                         ))
                     })
                 })?;
-        py.detach(|| <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::set_session_sink(&self.0, sink)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::set_session_sink(&self.0, sink)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -734,7 +742,7 @@ impl CoreContextActivation {
     fn stage_session(&self, py: Python<'_>, state: Bound<'_, PyAny>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let state = crate::py_values::value_from_py(state.as_any(), "state")?;
-        py.detach(|| <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::stage_session(&self.0, state)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::stage_session(&self.0, state)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -744,14 +752,18 @@ impl CoreContextActivation {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::session_state(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::session_state(&self.0)
+        });
         out.map(|value| crate::py_values::value_to_py(py, &value)).transpose()
     }
 
     #[getter]
     fn writes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::writes(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::writes(&self.0)
+        });
         ::pyo3::PyResult::Ok(
             ::pyo3::types::PyList::new(
                 py,
@@ -769,7 +781,9 @@ impl CoreContextActivation {
     #[getter]
     fn statements<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::statements(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::statements(&self.0)
+        });
         ::pyo3::PyResult::Ok(
             ::pyo3::types::PyList::new(
                 py,
@@ -802,21 +816,27 @@ impl CoreContextActivation {
 
     fn acknowledge(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::acknowledge(&self.0));
+        crate::py_calls::detached(py, || {
+            <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::acknowledge(&self.0)
+        });
         Ok(())
     }
 
     #[getter]
     fn closed(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::closed(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::closed(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     /// End the activation, refusing subsequent loads or saves.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::close(&self.0));
+        crate::py_calls::detached(py, || {
+            <CoreContextActivationImpl as ::lk_agents_abi::storage::context::ContextActivation>::close(&self.0)
+        });
         Ok(())
     }
 }
@@ -972,7 +992,7 @@ impl CoreAppTransaction {
     /// Ends the transaction, discarding its writes.
     fn rollback(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <CoreAppTransactionImpl as ::lk_agents_abi::storage::context::AppTransaction>::rollback(
                 &self.0,
             )
@@ -1019,8 +1039,9 @@ impl Thread {
     #[getter]
     fn id(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out =
-            py.detach(|| <ThreadImpl as ::lk_agents_abi::storage::handles::Thread>::id(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <ThreadImpl as ::lk_agents_abi::storage::handles::Thread>::id(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -1333,7 +1354,7 @@ impl Thread {
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <ThreadImpl as ::lk_agents_abi::storage::handles::Thread>::close(&self.0, &env)
         });
         Ok(())
@@ -1351,23 +1372,32 @@ impl Run {
     #[getter]
     fn version(&self, py: Python<'_>) -> PyResult<i64> {
         crate::py_calls::check_pid()?;
-        let out =
-            py.detach(|| <RunImpl as ::lk_agents_abi::storage::handles::Run>::version(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <RunImpl as ::lk_agents_abi::storage::handles::Run>::version(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     #[getter]
     fn closed(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out =
-            py.detach(|| <RunImpl as ::lk_agents_abi::storage::handles::Run>::closed(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <RunImpl as ::lk_agents_abi::storage::handles::Run>::closed(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     #[getter]
     fn history<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <RunImpl as ::lk_agents_abi::storage::handles::Run>::history(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <RunImpl as ::lk_agents_abi::storage::handles::Run>::history(&self.0)
+        })
+        .map_err(|e: ::lk_agents_abi::storage::StorageError| {
+            <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok(
             ::pyo3::types::PyList::new(
                 py,
@@ -1382,14 +1412,16 @@ impl Run {
     #[getter]
     fn state<'py>(&self, py: Python<'py>) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <RunImpl as ::lk_agents_abi::storage::handles::Run>::state(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <RunImpl as ::lk_agents_abi::storage::handles::Run>::state(&self.0)
+        });
         out.map(|value| crate::py_values::value_to_py(py, &value)).transpose()
     }
 
     #[getter]
     fn context_scopes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <RunImpl as ::lk_agents_abi::storage::handles::Run>::context_scopes(&self.0)
         });
         ::pyo3::PyResult::Ok(
@@ -1535,7 +1567,7 @@ impl CoreThreadHandle {
             .cast::<super::storage::Storage>()
             .map(|value| ::std::sync::Arc::clone(&value.get().0))
             .map_err(::pyo3::PyErr::from)?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreThreadHandleImpl as ::lk_agents_abi::storage::handles::ThreadHandle>::new(
                 namespace,
                 thread_id,
@@ -1549,7 +1581,7 @@ impl CoreThreadHandle {
     #[getter]
     fn id(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreThreadHandleImpl as ::lk_agents_abi::storage::handles::ThreadHandle>::id(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -1559,7 +1591,11 @@ impl CoreThreadHandle {
     #[getter]
     fn partition_key(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreThreadHandleImpl as ::lk_agents_abi::storage::handles::ThreadHandle>::partition_key(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreThreadHandleImpl as ::lk_agents_abi::storage::handles::ThreadHandle>::partition_key(
+                &self.0,
+            )
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -1567,7 +1603,7 @@ impl CoreThreadHandle {
     #[getter]
     fn namespace(&self, py: Python<'_>) -> PyResult<super::storage::Storage> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreThreadHandleImpl as ::lk_agents_abi::storage::handles::ThreadHandle>::namespace(
                 &self.0,
             )
@@ -1818,7 +1854,7 @@ impl CoreThreadServer {
     #[getter]
     fn port(&self, py: Python<'_>) -> PyResult<u16> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreThreadServerImpl as ::lk_agents_abi::storage::http::ThreadServer>::port(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -1856,13 +1892,15 @@ impl CorePersistedSessionState {
         py: Python<'_>,
         data: ::std::option::Option<::std::string::String>,
     ) -> PyResult<CorePersistedSessionState> {
-        let out = py.detach(|| <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::new(data)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::new(data)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(CorePersistedSessionState(::std::sync::Arc::new(out)))
     }
 
     #[getter]
     fn kind<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let out = py.detach(|| <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::kind(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::kind(&self.0)
+        });
         crate::generated::records::storage_session::session_kind_to_py(py, out)
     }
 
@@ -1871,7 +1909,7 @@ impl CorePersistedSessionState {
         &self,
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
-        let out = py.detach(|| <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::root_agent(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::root_agent(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
         out.map(|value| crate::generated::records::session::agent_state_to_py(py, value))
             .transpose()
     }
@@ -1881,14 +1919,14 @@ impl CorePersistedSessionState {
         &self,
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
-        let out = py.detach(|| <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::current_agent(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::current_agent(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
         out.map(|value| crate::generated::records::session::agent_state_to_py(py, value))
             .transpose()
     }
 
     #[getter]
     fn agents<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let out = py.detach(|| <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::agents(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::agents(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok({
             let d = ::pyo3::types::PyDict::new(py);
             for (k, x) in out {
@@ -1903,7 +1941,9 @@ impl CorePersistedSessionState {
 
     #[getter]
     fn remote_agents<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let out = py.detach(|| <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::remote_agents(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::remote_agents(&self.0)
+        });
         ::pyo3::PyResult::Ok({
             let dict = ::pyo3::types::PyDict::new(py);
             for (key, value) in out {
@@ -1921,7 +1961,9 @@ impl CorePersistedSessionState {
 
     #[getter]
     fn chat_history<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let out = py.detach(|| <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::chat_history(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::chat_history(&self.0)
+        });
         ::pyo3::PyResult::Ok(
             ::pyo3::types::PyList::new(
                 py,
@@ -1935,17 +1977,23 @@ impl CorePersistedSessionState {
 
     #[getter]
     fn session_id(&self, py: Python<'_>) -> PyResult<PersistedSessionStateSessionIdOutput> {
-        let out = py.detach(|| <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::session_id(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::session_id(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     fn snapshot(&self, py: Python<'_>) -> PyResult<::std::string::String> {
-        let out = py.detach(|| <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::snapshot(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::snapshot(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     fn _to_json(&self, py: Python<'_>) -> PyResult<::std::string::String> {
-        let out = py.detach(|| <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::_to_json(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::_to_json(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -1953,7 +2001,7 @@ impl CorePersistedSessionState {
         &self,
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
-        let out = py.detach(|| <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::_snapshot_data(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::_snapshot_data(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
         out.map(|value| {
             crate::generated::records::session_snapshot::session_snapshot_to_py(py, value)
         })
@@ -1962,14 +2010,14 @@ impl CorePersistedSessionState {
 
     #[pyo3(signature = (data))]
     fn _update(&self, py: Python<'_>, data: ::std::string::String) -> PyResult<()> {
-        py.detach(|| <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::_update(&self.0, data)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::_update(&self.0, data)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
     #[staticmethod]
     #[pyo3(signature = (data))]
     fn _from_json(py: Python<'_>, data: ::std::string::String) -> PyResult<::std::string::String> {
-        let out = py.detach(|| <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::_from_json(data)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CorePersistedSessionStateImpl as ::lk_agents_abi::storage::session::PersistedSessionState>::_from_json(data)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(out)
     }
 }
@@ -2000,14 +2048,23 @@ impl CoreSessionBinding {
             .cast::<super::storage::CorePersistedSessionState>()
             .map(|value| value.get().0.as_ref().clone())
             .map_err(::pyo3::PyErr::from)?;
-        let out = py.detach(|| <CoreSessionBindingImpl as ::lk_agents_abi::storage::session::SessionBinding>::new(activation, view)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionBindingImpl as ::lk_agents_abi::storage::session::SessionBinding>::new(
+                activation, view,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::storage::StorageError| {
+            <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok(CoreSessionBinding(::std::sync::Arc::new(out)))
     }
 
     #[pyo3(signature = (state))]
     fn update(&self, py: Python<'_>, state: ::std::string::String) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <CoreSessionBindingImpl as ::lk_agents_abi::storage::session::SessionBinding>::update(
                 &self.0, state,
             )
@@ -2050,7 +2107,7 @@ impl CoreSessionBinding {
     #[getter]
     fn closed(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreSessionBindingImpl as ::lk_agents_abi::storage::session::SessionBinding>::closed(
                 &self.0,
             )
@@ -2060,7 +2117,7 @@ impl CoreSessionBinding {
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <CoreSessionBindingImpl as ::lk_agents_abi::storage::session::SessionBinding>::close(
                 &self.0,
             )

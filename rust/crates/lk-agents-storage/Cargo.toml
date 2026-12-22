@@ -49,6 +49,8 @@ percent-encoding = "2"
 rusqlite = { version = "0.32.1", features = ["bundled", "hooks", "functions"] }
 # The seed of each retry's jitter.
 rand = "0.9"
+# AgentDB supports compressed responses and optional request compression.
+zstd = { version = "0.13", default-features = false }
 
 
 [features]

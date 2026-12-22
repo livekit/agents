@@ -865,6 +865,8 @@ impl Worker {
         self.publish();
         let result = self.run_loop(&mut connection).await;
 
+        log::info!(target: lk_agents_abi::LOG_TARGET, worker_id = self.worker_id.as_str(), agent_name = self.cfg.agent_name.as_str(); "shutting down worker");
+
         self.decision_tasks.close();
         self.pending.clear();
         self.operations.clear();

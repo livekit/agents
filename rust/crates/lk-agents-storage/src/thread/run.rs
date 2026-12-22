@@ -513,6 +513,11 @@ impl Run {
             self.partition_key.thread.ensure_schema().await?;
         }
         let lease = opts.lease;
+        if lease == LeaseAfterCommit::Release
+            && let Some(held) = &self.lease
+        {
+            held.releasing();
+        }
         let out = match self.writes(opts) {
             Ok(commit) => match self.send_resolving(&commit, lease).await {
                 Err(StorageError::Invalid(why)) if !commit.app_writes.is_empty() => {

@@ -403,7 +403,7 @@ pub struct TaskMachine {
     message: Message,
     task_id: String,
     /// What the ids this machine mints are made from: its first task id, never reassigned.
-    initial_task_id: String,
+    ids: String,
     minted: u64,
     /// Unix seconds at `now` zero.
     epoch: f64,
@@ -438,14 +438,6 @@ pub struct TaskMachine {
 }
 
 impl TaskMachine {
-    /// Returns the incoming channel if this machine saw the task's message.
-    pub fn task_channel(&self, task_id: &str) -> Option<String> {
-        if let Some(row) = self.rows.iter().find(|row| row.task_id == task_id) {
-            return Some(crate::a2a::channel_of(&row.message));
-        }
-        (self.initial_task_id == task_id).then(|| self.message.channel.clone())
-    }
-
     pub fn with_endpoint(mut self, endpoint: Option<String>) -> Self {
         self.endpoint = endpoint;
         self
@@ -467,7 +459,7 @@ impl TaskMachine {
             partition_key,
             debounce: resolve_debounce(&options.debounce, &message.channel, policy),
             message,
-            initial_task_id: task_id.clone(),
+            ids: task_id.trim_start_matches("AST_").to_owned(),
             minted: 0,
             epoch,
             task_id,
@@ -497,7 +489,7 @@ impl TaskMachine {
     /// A fresh id of `kind` (`item`, `msg`, `art`, a run's).
     fn mint(&mut self, kind: &str) -> String {
         self.minted += 1;
-        format!("{kind}_{}{}", self.initial_task_id.trim_start_matches("AST_"), self.minted)
+        format!("{kind}_{}{}", self.ids, self.minted)
     }
 
     pub fn wait_timeout(&self) -> Duration {

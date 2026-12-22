@@ -80,21 +80,13 @@ impl RunStream {
     pub(crate) fn bind(
         &self,
         resources: Arc<RunResources>,
-        build: impl FnOnce(crate::telemetry::Cx) -> Result<Box<dyn Input>, Invalid>,
+        build: impl FnOnce() -> Result<Box<dyn Input>, Invalid>,
     ) -> Result<(), Invalid> {
         let spawner = (self.0.env.spawner)().map_err(|e| Invalid(e.to_string()))?;
         self.0.policy.lock().attach().map_err(|e| Invalid(e.to_string()))?;
         let _ = self.0.spawner.set(spawner);
-        let resources = self.0.resources.get_or_init(|| resources);
-        let input = resources.attribution().map_err(|error| Invalid(error.to_string())).and_then(
-            |identity| {
-                // A text run inherits attribution without enrolling the run in job recording.
-                let cx = self.0.env.tracer.root().with_attribution(identity.clone());
-                self.0.tasks.bind_owner(identity.clone());
-                crate::telemetry::logs::with(identity, || build(cx))
-            },
-        );
-        match input {
+        let _ = self.0.resources.set(resources);
+        match build() {
             Ok(input) => {
                 let usage = input.usage();
                 let retired = self.0.usage.lock().replace(usage);
@@ -136,7 +128,7 @@ impl Inner {
         };
         let inner = self.clone();
         let spawner = self.spawner.get().expect("bound stream owns its spawner");
-        let settlement = async move {
+        self.tasks.spawn_settling(&**spawner, "run stream settlement", settle, async move {
             let source = inner.source.lock().await.take();
             if let Some(source) = source {
                 let deadline =
@@ -148,11 +140,8 @@ impl Inner {
             }
             let cleanup = match inner.resources.get() {
                 Some(resources) => {
-                    let success = outcome
-                        .as_ref()
-                        .is_ok_and(lk_agents_core::run_stream::accepts_application_writes);
-                    let session =
-                        resources.settle_session(success).await.map_err(StreamError::Resources);
+                    let success = outcome.as_ref().is_ok_and(lk_agents_core::run_stream::accepts_application_writes);
+                    let session = resources.settle_session(success).await.map_err(StreamError::Resources);
                     let clock = &inner.env.clock;
                     let deadline = clock.now().saturating_add(lk_agents_abi::HOST_TEARDOWN_TIMEOUT);
                     let closed = tokio::select! {
@@ -172,8 +161,7 @@ impl Inner {
             let retired = inner.terminal.lock().replace(result);
             drop(retired);
             inner.policy.lock().settled();
-        };
-        self.tasks.spawn_settling(&**spawner, "run stream settlement", settle, settlement);
+        });
     }
     async fn settled(&self) -> Outcome {
         // Ended unset: the settlement was dropped before it recorded an outcome.
@@ -187,15 +175,6 @@ impl Inner {
         }
     }
     async fn pull(
-        self: &Arc<Self>,
-        consumer: u64,
-        cursor_closed: Option<&CancellationToken>,
-    ) -> Result<Option<Item>, StreamError> {
-        crate::telemetry::logs::scope(self.tasks.attribution(), self.read(consumer, cursor_closed))
-            .await
-    }
-
-    async fn read(
         self: &Arc<Self>,
         consumer: u64,
         cursor_closed: Option<&CancellationToken>,
@@ -368,11 +347,11 @@ impl stream::RunStream for RunStream {
     }
     fn rollback(&self) -> BoxFuture<'static, ()> {
         let closing = <Self as stream::RunStream>::aclose(self);
-        Box::pin(crate::telemetry::logs::scope(self.0.tasks.attribution(), async move {
+        Box::pin(async move {
             if let Err(error) = closing.await {
                 log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the failed stream could not close");
             }
-        }))
+        })
     }
     fn done(&self) -> bool {
         self.0.policy.lock().done()
