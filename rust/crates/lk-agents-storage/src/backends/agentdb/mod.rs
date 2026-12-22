@@ -173,6 +173,9 @@ impl From<WriteError> for StorageError {
 /// is refused by the agent-db code its REST error body's `code` answers.
 pub fn service_error(e: ServiceError) -> StorageError {
     match e {
+        ServiceError::TokenProvider(error) if lk_agents_net::dev_token::refused(&error) => {
+            StorageError::Unauthorized(error.to_string())
+        }
         ServiceError::TokenProvider(error) if lk_agents_net::dev_token::transient(&error) => {
             StorageError::Unavailable(Unapplied::new(StorageRetryReason::Transport, error))
         }

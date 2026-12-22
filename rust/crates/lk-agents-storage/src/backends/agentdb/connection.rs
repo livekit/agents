@@ -593,12 +593,20 @@ impl Conn {
                 self.0.opts.url, self.0.opts.dial_timeout
             ))
         };
-        let token = self
-            .0
-            .minter
-            .mint(&self.0.opts.database_id)
+        let mint = self.0.minter.mint(&self.0.opts.database_id);
+        let token = lk_agents_abi::before(clock, deadline, mint)
             .await
-            .map_err(|e| WsdbError::Io(e.to_string()))?;
+            .map_err(timed_out)?
+            .map_err(|error| {
+                use lk_agents_abi::storage::StorageError;
+                match error {
+                    StorageError::Unauthorized(message) => {
+                        WsdbError::Server { code: ErrorCode::PERMISSION_DENIED, message }
+                    }
+                    StorageError::Unavailable(_) => WsdbError::Io(error.to_string()),
+                    _ => WsdbError::Protocol(error.to_string()),
+                }
+            })?;
         // the token also rides the upgrade, so a proxy in front of agent-db can admit the socket;
         // a header, never the URL, which proxies log
         let mut headers = Headers::new();

@@ -143,6 +143,12 @@ impl AgentClient {
         })
     }
 
+    pub async fn current_grant(
+        &self,
+    ) -> Result<Option<Arc<crate::dev_token::DelegateGrant>>, ClientError> {
+        self.inner.current_grant().await
+    }
+
     /// Automatic and idempotent: concurrent first operations fetch exactly one card.
     pub async fn connect(&self) -> Result<AgentCard, ClientError> {
         let _gate = self.inner.connect.lock().await;
@@ -150,7 +156,8 @@ impl AgentClient {
         if let Some(card) = self.inner.core.lock().card() {
             return Ok(card.clone());
         }
-        let request = self.inner.core.lock().card_request()?;
+        let mut request = self.inner.core.lock().card_request()?;
+        self.inner.authorize(&mut request).await?;
         let discovery = self.inner.read_response(&request);
         let body = tokio::select! {
             biased;
@@ -291,6 +298,9 @@ impl AgentClient {
         observer: Option<Arc<dyn observer::RequestObserver>>,
     ) -> Result<(TaskRef, ReplyUpdates), ClientError> {
         self.inner.ensure_open()?;
+        // A failed renewal must leave cancellation safe to dispatch on the next attempt.
+        let mut request = request;
+        self.inner.authorize(&mut request).await?;
         if let Some(observer) = &observer {
             observer.prepared(&request).await?;
             observer.dispatch_started().await?;
@@ -423,8 +433,9 @@ impl Inner {
             .collect()
     }
 
-    async fn exchange(&self, request: &Request) -> Result<Exchange, ClientError> {
-        let mut headers = request.headers.clone();
+    async fn current_grant(
+        &self,
+    ) -> Result<Option<Arc<crate::dev_token::DelegateGrant>>, ClientError> {
         if let Some(grant) = &self.grant {
             let mut grant = grant.lock().await;
             if let Some(fresh) =
@@ -432,15 +443,26 @@ impl Inner {
             {
                 *grant = Arc::new(fresh);
             }
-            headers.push(("Authorization".into(), format!("Bearer {}", grant.token())));
+            return Ok(Some(grant.clone()));
         }
+        Ok(None)
+    }
+
+    async fn authorize(&self, request: &mut Request) -> Result<(), ClientError> {
+        if let Some(grant) = self.current_grant().await? {
+            request.headers.push(("Authorization".into(), format!("Bearer {}", grant.token())));
+        }
+        Ok(())
+    }
+
+    fn exchange(&self, request: &Request) -> Exchange {
         let mut options = self.options;
         // A message ID does not guarantee business idempotency on an arbitrary A2A peer.
         // Recovery reconciles uncertain sends; the transport never resends them.
         if !request.replay_safe {
             options.max_retry = 0;
         }
-        Ok(Exchange::new(
+        Exchange::new(
             self.http.clone(),
             match request.method {
                 HttpMethod::Get => reqwest::Method::GET,
@@ -448,16 +470,16 @@ impl Inner {
             },
             HttpRequest {
                 url: request.url.clone(),
-                headers: headers.into_iter().collect(),
+                headers: request.headers.clone().into_iter().collect(),
                 body: request.body.clone(),
             },
             &options,
             self.clock.clone(),
-        ))
+        )
     }
 
     async fn read_response(&self, request: &Request) -> Result<Vec<u8>, ClientError> {
-        let mut exchange = self.exchange(request).await?;
+        let mut exchange = self.exchange(request);
         let mut body = BodyReader::new(RESPONSE_LIMIT);
         loop {
             match exchange.next().await.map_err(ClientError::Transport)? {
@@ -679,7 +701,7 @@ async fn exchange(
     updates: &mut Delivery,
 ) -> Result<(), ClientError> {
     let mut reader = ReplyReader::new(request)?;
-    let mut exchange = inner.exchange(request).await?;
+    let mut exchange = inner.exchange(request);
     loop {
         match exchange.next().await.map_err(ClientError::Transport)? {
             HttpEvent::Started => reader.restart(),

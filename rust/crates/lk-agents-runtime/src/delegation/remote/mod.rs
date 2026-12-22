@@ -194,7 +194,6 @@ impl Port for RemoteInteraction {
             None
         };
         let conn_options = conn_options.unwrap_or_default();
-        self.inner.0.lock().dev_grant = dev_grant.clone();
         let client = match dev_grant {
             Some(grant) => AgentClient::delegated(env, grant, conn_options)?,
             None => AgentClient::new(env, endpoint, token.clone(), conn_options)?,
@@ -662,12 +661,18 @@ impl Delegation {
                     }
                     None => None,
                 };
+                let mut shared = self.request.shared.clone();
+                let grant = self.client.current_grant().await?;
+                if let (Some((_, token)), Some(grant)) = (&mut shared, &grant) {
+                    *token = Some(grant.token().to_owned());
+                }
+                self.interaction.0.lock().dev_grant = grant;
                 let message = self.interaction.message(
                     arguments,
                     structured,
                     self.client.offers_extension(),
                     &self.request.history,
-                    self.request.shared.clone(),
+                    shared,
                     default_context,
                 )?;
                 let input = self.interaction.0.lock().policy.snapshot().input_request;

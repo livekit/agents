@@ -1819,6 +1819,7 @@ dependencies = [
  "miniz_oxide",
  "parking_lot",
  "pbjson-types",
+ "percent-encoding",
  "prost",
  "prost-build",
  "rand 0.9.5",

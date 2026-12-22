@@ -13,7 +13,7 @@ from aiohttp import web
 
 from livekit.agents import Agent, TextSession, VoiceSession, _core
 from livekit.agents.a2a import RemoteAgent
-from livekit.agents.storage import AgentDBStorage, ContextStore, Storage, Thread
+from livekit.agents.storage import AgentDBStorage, ContextStore, Storage, StorageError, Thread
 from tests.fakes import FakeLLM, tool_call, until
 
 from .a2a_peer import Peer
@@ -45,7 +45,7 @@ async def broker(
             claims["agentEndpoint"] = {
                 "call": True,
                 "agentName": d["agent"],
-                "deployment": d["deployment"],
+                "deployment": "" if d["deployment"] == "_" else d["deployment"],
             }
             if not d.get("card"):
                 selector = (
@@ -130,7 +130,10 @@ async def test_no_broker_credentials_for_other_origins_or_explicit_keys(
     assert broker == []
 
 
+@pytest.mark.parametrize("renew", [False, True])
 async def test_shared_thread_grant_uses_the_caller_thread(
+    renew: bool,
+    broker_responses: list[web.Response | int],
     broker: list[dict[str, Any]],
     peer: Peer,
     monkeypatch: pytest.MonkeyPatch,
@@ -142,6 +145,8 @@ async def test_shared_thread_grant_uses_the_caller_thread(
     remote = RemoteAgent(peer.url, name="office", description="Office")
     model = FakeLLM([tool_call("office", request="Find a slot"), "done", "ok"])
     agent = Agent(name="desk", instructions="Help", tools=[remote.as_tool()], llm=model)
+    if renew:
+        broker_responses.append(0)
     thread_id = (await thread_storage.threads.create_thread()).thread_id
     async with VoiceSession(
         thread=Thread(thread_storage, thread_id, partition_key="desk"), vad=None
@@ -152,7 +157,7 @@ async def test_shared_thread_grant_uses_the_caller_thread(
     assert peer.messages[0]["contextId"] == thread_id
     assert [r["delegate"] for r in broker] == [
         {"agent": "desk", "deployment": "dev", "threadId": thread_id, "scope": ""}
-    ]
+    ] * (2 if renew else 1)
 
 
 async def test_explicit_token_skips_the_broker(
@@ -206,14 +211,17 @@ async def test_storage_retries_transient_broker_failure_only(
         assert (await storage.threads.get_thread("AT_one")).scope == "demo"
         assert len(broker) == 2
         broker_responses.append(web.Response(status=403))
-        with pytest.raises(ValueError, match="403"):
+        with pytest.raises(StorageError, match="unauthorized: .*403"):
             await storage.threads.get_thread("AT_one")
         assert len(broker) == 3
     finally:
         await storage.aclose()
 
 
+@pytest.mark.parametrize("fail_renewal", [False, True])
 async def test_threadless_cancel_after_input_required(
+    fail_renewal: bool,
+    broker_responses: list[web.Response | int],
     broker: list[dict[str, Any]],
     peer: Peer,
     monkeypatch: pytest.MonkeyPatch,
@@ -236,9 +244,20 @@ async def test_threadless_cancel_after_input_required(
     )
     store = ContextStore()
     assert (await session.run("Find a slot", context=store.bind())).status == "input_required"
+    if fail_renewal:
+        # Both tokens need renewal before CancelTask. The broker fails twice.
+        broker_responses.extend([5, 5, web.Response(status=502), web.Response(status=502)])
+        peer.task_snapshot = {
+            "id": "remote-task",
+            "contextId": "remote-context",
+            "status": {"state": "TASK_STATE_INPUT_REQUIRED"},
+        }
+        await session.run("Cancel that", context=store.bind())
+        assert not peer.cancelled
+        model.extend([tool_call("cancel_office", task_id="remote-task"), "done"])
     await session.run("Cancel that", context=store.bind())
     assert peer.cancelled == ["remote-task"]
-    call, cancel = [r["delegate"] for r in broker]
+    call, cancel = broker[0]["delegate"], broker[-1]["delegate"]
     assert call == cancel
     assert cancel["scope"] and not cancel["threadId"]
 
@@ -286,9 +305,47 @@ async def test_delegation_renews_a_nearly_expired_grant(
     session = TextSession(
         agent=Agent(name="desk", instructions="Help", tools=[remote.as_tool()], llm=model)
     )
-    broker_responses.append(5)
+    broker_responses.extend([web.Response(status=502), 5, web.Response(status=502)])
     await session.run("Find a slot", context=ContextStore().bind())
-    original, renewed = broker
-    assert original == renewed
+    assert len(broker) == 4
+    assert all(r == broker[0] for r in broker)
     token = peer.authorization[-1].removeprefix("Bearer ")
     assert jwt.decode(token, "a" * 32, algorithms=["HS256"])["exp"] > time.time() + 30
+
+
+async def test_sql_grant_retries_a_gateway_error_but_stops_at_refusal(
+    broker: list[dict[str, Any]],
+    broker_responses: list[web.Response | int],
+) -> None:
+    storage = AgentDBStorage()
+    try:
+        broker_responses.extend([web.Response(status=502), web.Response(status=403)])
+        with pytest.raises(StorageError, match="unauthorized: .*403"):
+            await _core._core_ContextStores(storage.threads).bound("AT_one", "desk")
+        assert [r["thread"] for r in broker] == [{"threadIds": ["AT_one"], "sql": True}] * 2
+    finally:
+        await storage.aclose()
+
+
+@pytest.mark.parametrize(
+    ("segment", "deployment"), [("_", "_"), ("%5F", "_"), ("d%C3%A9mo", "démo")]
+)
+async def test_broker_uses_decoded_endpoint_names(
+    broker: list[dict[str, Any]],
+    peer: Peer,
+    monkeypatch: pytest.MonkeyPatch,
+    segment: str,
+    deployment: str,
+) -> None:
+    project = peer.url.removesuffix("/expert")
+    monkeypatch.setenv("LIVEKIT_URL", project)
+    peer.url = project + f"/agents/front%20desk/{segment}/expert"
+    remote = RemoteAgent(peer.url, name="office", description="Office")
+    model = FakeLLM([tool_call("office", request="Find a slot"), "done"])
+    session = TextSession(
+        agent=Agent(name="desk", instructions="Help", tools=[remote.as_tool()], llm=model)
+    )
+    await session.run("Find a slot", context=ContextStore().bind())
+    assert peer.messages
+    assert broker[0]["delegate"]["agent"] == "front desk"
+    assert broker[0]["delegate"]["deployment"] == deployment

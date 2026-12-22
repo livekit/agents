@@ -19,6 +19,13 @@ pub fn transient(error: &TokenProviderError) -> bool {
     })
 }
 
+pub fn refused(error: &TokenProviderError) -> bool {
+    error
+        .downcast_ref::<reqwest::Error>()
+        .and_then(|e| e.status())
+        .is_some_and(|s| matches!(s.as_u16(), 401 | 403))
+}
+
 /// Never serialize or log the capability inherited from lk.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Broker {
@@ -112,16 +119,30 @@ impl Broker {
         if agent.is_empty() || deployment.is_empty() || path.is_empty() {
             return Err("invalid agent endpoint".into());
         }
-        Ok((agent.into(), deployment.into()))
+        let decode = |segment: &str| -> Result<String, TokenProviderError> {
+            Ok(percent_encoding::percent_decode_str(segment).decode_utf8()?.into_owned())
+        };
+        Ok((decode(agent)?, decode(deployment)?))
     }
 
     pub fn serves(&self, endpoint: &str) -> bool {
         self.destination(endpoint).is_ok()
     }
 
+    // Only token issuance is safe to repeat here. Storage owns its own retry budget.
+    async fn delegation_token(&self, body: Value) -> Result<String, TokenProviderError> {
+        match self.request(body.clone()).await {
+            Err(error) if transient(&error) => self.request(body).await,
+            result => result,
+        }
+    }
+
     pub async fn card(&self, endpoint: &str) -> Result<String, TokenProviderError> {
         let (agent, deployment) = self.destination(endpoint)?;
-        self.request(json!({"delegate":{"agent":agent,"deployment":deployment,"card":true}})).await
+        self.delegation_token(
+            json!({"delegate":{"agent":agent,"deployment":deployment,"card":true}}),
+        )
+        .await
     }
 
     pub async fn delegate(
@@ -139,7 +160,7 @@ impl Broker {
             }
         }
         let token = self
-            .request(json!({
+            .delegation_token(json!({
                 "delegate": {
                     "agent": agent,
                     "deployment": deployment,
@@ -154,7 +175,7 @@ impl Broker {
             || claims.agent_thread != grant
             || !claims.agent_endpoint.call
             || claims.agent_endpoint.agent_name != agent
-            || claims.agent_endpoint.deployment != deployment
+            || claims.agent_endpoint.deployment != if deployment == "_" { "" } else { &deployment }
         {
             return Err("lk returned different delegation grants".into());
         }
