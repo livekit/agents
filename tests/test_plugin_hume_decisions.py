@@ -149,7 +149,7 @@ async def test_request_sends_questions_then_16k_mono_wav() -> None:
         )
 
     assert captured["headers"]["X-Hume-Api-Key"] == "test-key"
-    assert captured["headers"]["X-Hume-Client-Name"] == "livekit"
+    assert captured["headers"]["User-Agent"].startswith("livekit-plugins-hume/")
 
     (req_name, _, req_headers, req_body), (file_name, filename, file_headers, file_body) = captured[
         "parts"
