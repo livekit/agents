@@ -14,21 +14,6 @@ from .. import utils
 from ..utils.aio import duplex_unix
 
 
-class _LogPickler(pickle.Pickler):
-    def reducer_override(self, obj: object) -> Any:
-        # Some exceptions serialize successfully but need constructor arguments
-        # that pickle cannot restore. This also covers errors inside model events.
-        if isinstance(obj, BaseException):
-            return str, (str(obj),)
-        return NotImplemented
-
-
-def _serialize(obj: object) -> bytes:
-    buffer = io.BytesIO()
-    _LogPickler(buffer).dump(obj)
-    return buffer.getvalue()
-
-
 class LogQueueListener:
     def __init__(
         self,
@@ -85,6 +70,34 @@ class LogQueueListener:
                 continue
 
 
+class _LogPickler(pickle.Pickler):
+    def reducer_override(self, obj: object) -> Any:
+        # Some exceptions serialize successfully but need constructor arguments
+        # that pickle cannot restore. This also covers errors inside model events.
+        if isinstance(obj, BaseException):
+            return str, (str(obj),)
+        return NotImplemented
+
+    @classmethod
+    def _dumps(cls, obj: object) -> bytes:
+        buffer = io.BytesIO()
+        cls(buffer).dump(obj)
+        return buffer.getvalue()
+
+    @classmethod
+    def serialize(cls, record: logging.LogRecord) -> bytes:
+        try:
+            return cls._dumps(record)
+        except Exception:
+            # Only probe individual fields when the whole record fails.
+            for key, value in vars(record).items():
+                try:
+                    cls._dumps(value)
+                except Exception:
+                    vars(record)[key] = str(value)
+            return cls._dumps(record)
+
+
 class LogQueueHandler(logging.Handler):
     _sentinal = None
 
@@ -118,35 +131,18 @@ class LogQueueHandler(logging.Handler):
             if sys.is_finalizing():
                 return
 
-            # from https://github.com/python/cpython/blob/91b7f2e7f6593acefda4fa860250dd87d6f849bf/Lib/logging/handlers.py#L1453
+            # Format before clearing the traceback and arguments. Only change
+            # the copy sent to the worker so other handlers see the original.
             msg = self.format(record)
             record = copy.copy(record)
-            record.message = msg
-            record.msg = msg
-            record.args = None
-            record.exc_info = None
-            # pass formatted exc_text since stack trace is not pickleable
-            record.exc_text = record.exc_text
-            record.stack_info = None
+            record.message = record.msg = msg
+            record.args = record.exc_info = record.stack_info = None
 
-            # https://websockets.readthedocs.io/en/stable/topics/logging.html#logging-to-json
-            # webosckets library add "websocket" attribute to log records, which is not pickleable
+            # The websockets library attaches the live connection to the record.
             if hasattr(record, "websocket"):
                 record.websocket = None
 
-            try:
-                data = _serialize(record)
-            except Exception:
-                # Only probe individual fields when the whole record fails.
-                for key, value in vars(record).items():
-                    try:
-                        _serialize(value)
-                    except Exception:
-                        vars(record)[key] = str(value)
-                data = _serialize(record)
-
-            self._send_q.put_nowait(data)
-
+            self._send_q.put_nowait(_LogPickler.serialize(record))
         except Exception:
             self.handleError(record)
 
