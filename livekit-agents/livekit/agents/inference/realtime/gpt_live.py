@@ -39,7 +39,9 @@ from ...llm._realtime.gpt_live import (
     GPTLiveModel as _GPTLiveModel,
     GPTLiveSession as _GPTLiveSession,
 )
+from ...llm.delegation import DEFAULT_DETECTOR_MODEL
 from .._realtime_models import DuplexModels, OpenAIDuplexModels, is_google_duplex_model
+from ..llm import LLM as InferenceLLM
 
 # the gateway refuses a session.start it cannot run; reconnecting resends the same one
 _FATAL_ERROR_CODES = frozenset(
@@ -195,9 +197,16 @@ class DuplexModel(_GPTLiveModel):
             if recovery is not False:
                 recovery = {} if recovery is True else dict(recovery)
                 if not recovery.get("detector"):
-                    regional_detector = llm.DelegationDetector(
-                        region_restrictions=region_restriction
+                    detector_llm = InferenceLLM(
+                        DEFAULT_DETECTOR_MODEL,
+                        base_url=base_url,
+                        api_key=api_key,
+                        api_secret=api_secret,
+                        region_restrictions=region_restriction,
                     )
+                    regional_detector = llm.DelegationDetector(detector_llm)
+                    # the detector closes only a model it owns
+                    regional_detector._owned_model = detector_llm
                     recovery["detector"] = regional_detector
 
         resolved_api_key, resolved_api_secret = resolve_credentials(api_key, api_secret)

@@ -2602,21 +2602,23 @@ def test_inference_region_restriction_refuses_work_outside_it(
 
 @pytest.mark.parametrize("recovery", [True, {}, {"detector": None}, {"grace_period": 2.0}])
 async def test_inference_region_restriction_reaches_the_default_detector(
-    recovery: Any, monkeypatch: pytest.MonkeyPatch
+    recovery: Any,
 ) -> None:
-    monkeypatch.setenv("LIVEKIT_API_KEY", "lk-key")
-    monkeypatch.setenv("LIVEKIT_API_SECRET", _LK_SECRET)
-
     model = _inference_model(
-        region_restrictions="eu", extra_kwargs={"delegation_recovery": recovery}
+        base_url="https://gateway.test/v1",
+        region_restrictions="eu",
+        extra_kwargs={"delegation_recovery": recovery},
     )
 
     options = model._opts.delegation_recovery
     detector = options["detector"]
-    assert detector.model._opts.region_restriction == "eu"
+    detector_opts = detector.model._opts
+    assert detector_opts.region_restriction == "eu"
+    assert (detector_opts.api_key, detector_opts.api_secret) == ("lk-key", _LK_SECRET)
+    assert detector_opts.base_url == "https://gateway.test/v1"
     assert options["grace_period"] == (2.0 if recovery == {"grace_period": 2.0} else 0.5)
     # the model made it, so the model closes it
-    with patch.object(detector, "aclose", AsyncMock()) as aclose:
+    with patch.object(detector.model, "aclose", AsyncMock()) as aclose:
         await model.aclose()
     aclose.assert_awaited_once()
 

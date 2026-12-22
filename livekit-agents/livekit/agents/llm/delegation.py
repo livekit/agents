@@ -21,9 +21,6 @@ from .tool_context import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
-    from ..inference._utils import RegionRestriction
     from ..inference.llm import LLMModels
     from ..metrics import AgentMetrics, LLMMetrics
     from .chat_context import FunctionCall
@@ -117,7 +114,6 @@ class DelegationDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
         *,
         prompt: str = DEFAULT_PROMPT,
         max_items: int = 20,
-        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
     ) -> None:
         """Judge whether a turn the model did not delegate needed delegated work, reporting the
         model's usage as ``metrics_collected``.
@@ -127,8 +123,6 @@ class DelegationDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
                 delegates at a probability of 0.5 or more; or a LiveKit Inference LLM name.
             prompt: The question asked about each turn.
             max_items: How many of the newest conversation items the model reads.
-            region_restrictions: Region whose provider endpoints may serve a model given by name,
-                as in ``inference.LLM``. Set it on the model itself when passing an instance.
         """
         super().__init__()
         # a model made from a name is the detector's own, so aclose closes it
@@ -136,9 +130,7 @@ class DelegationDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
         if isinstance(model, str):
             from ..inference import LLM as InferenceLLM
 
-            model = self._owned_model = InferenceLLM(model, region_restrictions=region_restrictions)
-        elif region_restrictions is not None:
-            raise ValueError("region_restrictions applies to a model name; set it on the model")
+            model = self._owned_model = InferenceLLM(model)
         if isinstance(model, DecisionModel) and "text" not in model.capabilities.input_modalities:
             raise ValueError("delegation detection requires a decision model that takes text input")
         self._model = model
