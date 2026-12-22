@@ -43,6 +43,9 @@ from ...llm.delegation import DEFAULT_DETECTOR_MODEL
 from .._realtime_models import DuplexModels, OpenAIDuplexModels, is_google_duplex_model
 from ..llm import LLM as InferenceLLM
 
+# outside the EU, where the default detector model is not reliably served
+_REGIONAL_DETECTOR_MODEL = "openai/gpt-6-luna"
+
 # the gateway refuses a session.start it cannot run; reconnecting resends the same one
 _FATAL_ERROR_CODES = frozenset(
     {
@@ -197,8 +200,11 @@ class DuplexModel(_GPTLiveModel):
             if recovery is not False:
                 recovery = {} if recovery is True else dict(recovery)
                 if not recovery.get("detector"):
+                    in_eu = region_restriction == "eu"
                     detector_llm = InferenceLLM(
-                        DEFAULT_DETECTOR_MODEL,
+                        DEFAULT_DETECTOR_MODEL if in_eu else _REGIONAL_DETECTOR_MODEL,
+                        # a verdict is only useful within the turn
+                        extra_kwargs={} if in_eu else {"reasoning_effort": "none"},
                         base_url=base_url,
                         api_key=api_key,
                         api_secret=api_secret,

@@ -2623,6 +2623,26 @@ async def test_inference_region_restriction_reaches_the_default_detector(
     aclose.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    ("region", "expected"),
+    [
+        ("eu", "google/gemma-4-31b-it"),
+        ("us", "openai/gpt-6-luna"),
+        ("india", "openai/gpt-6-luna"),
+        ("japan", "openai/gpt-6-luna"),
+    ],
+)
+def test_inference_default_detector_model_is_served_in_the_region(
+    region: Any, expected: str
+) -> None:
+    model = _inference_model(region_restrictions=region, extra_kwargs={"delegation_recovery": True})
+
+    detector_llm = model._opts.delegation_recovery["detector"].model
+    assert detector_llm.model == expected
+    effort = detector_llm._opts.extra_kwargs.get("reasoning_effort")
+    assert effort == (None if region == "eu" else "none")
+
+
 def test_inference_region_restriction_allows_a_callers_own_detector() -> None:
     detector = llm.DelegationDetector(
         inference.LLM(
