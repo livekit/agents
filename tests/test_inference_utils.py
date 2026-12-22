@@ -85,6 +85,7 @@ def test_region_restrictions_resolve_to_one_region(value: object, resolved: str 
         ([], "region_restrictions is empty"),
         ("EU", "unsupported region_restrictions"),
         (["eu", "mars"], "unsupported region_restrictions"),
+        ("japan", "use one of .'us', 'eu', 'india'."),
         (["us", "eu"], "one region per model"),
     ],
 )
@@ -112,17 +113,14 @@ _HOSTED_ENV = {"LIVEKIT_INFERENCE_URL": "http://nearby/v1", "LIVEKIT_REMOTE_EOT_
         ("us", {}, f"https://us.{_GATEWAY}"),
         ("eu", {}, f"https://eu.{_GATEWAY}"),
         ("india", {}, f"https://india.{_GATEWAY}"),
-        # no regional address there
-        ("japan", {}, f"https://{_GATEWAY}"),
         ("us", _STAGING_ENV, f"https://us.{_STAGING}"),
-        ("eu", _STAGING_ENV, f"https://{_STAGING}"),
+        ("india", _STAGING_ENV, f"https://india.{_STAGING}"),
         # a URL the user set wins
         ("eu", _CUSTOM_ENV, "https://custom.example/v1"),
         # LiveKit Cloud sets the URL on hosted agents
         (None, _HOSTED_ENV, "http://nearby/v1"),
         ("eu", _HOSTED_ENV, f"https://eu.{_GATEWAY}"),
-        ("japan", _HOSTED_ENV, "http://nearby/v1"),
-        ("eu", _HOSTED_ENV | _STAGING_ENV, "http://nearby/v1"),
+        ("eu", _STAGING_ENV | _CUSTOM_ENV, "https://custom.example/v1"),
     ],
 )
 def test_region_restriction_selects_the_regional_gateway(
@@ -134,6 +132,19 @@ def test_region_restriction_selects_the_regional_gateway(
         monkeypatch.setenv(name, value)
 
     assert inference_utils.get_default_inference_url(region) == expected  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("env", [_STAGING_ENV, _STAGING_ENV | _HOSTED_ENV])
+def test_region_without_a_staging_gateway_raises(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str]
+) -> None:
+    for name in ("LIVEKIT_INFERENCE_URL", "LIVEKIT_REMOTE_EOT_URL"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValueError, match="staging has no gateway in 'eu'"):
+        inference_utils.get_default_inference_url("eu")
 
 
 @pytest.mark.parametrize(

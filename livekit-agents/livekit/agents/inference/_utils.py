@@ -21,21 +21,18 @@ InferenceClass = Literal["priority", "standard", "low"]
 """Scheduling class for a request. ``low`` yields to voice traffic, so it is only
 appropriate for work no caller is waiting on."""
 
-RegionRestriction = Literal["us", "eu", "india", "japan"]
-"""Region that a model's provider endpoint must be in.
+RegionRestriction = Literal["us", "eu", "india"]
+"""Region that serves a model: both the LiveKit Inference gateway and the provider's endpoint.
 
-It also chooses a LiveKit Inference gateway in that region, where there is a regional
-address: ``us``, ``eu`` and ``india``. ``japan`` has none, so its requests go to the
-nearest gateway, which may have no endpoint in Japan for a model and then refuses the
-request: run the agent in or near Japan. A ``base_url`` argument still decides the gateway
-when set, and so does ``LIVEKIT_INFERENCE_URL`` outside LiveKit Cloud hosting."""
+These are the regions with a gateway address of their own, such as
+``https://eu.agent-gateway.livekit.cloud/v1``. The staging environment has ``us`` and
+``india`` only. A ``base_url`` argument still decides the gateway when set, and so does
+``LIVEKIT_INFERENCE_URL`` outside LiveKit Cloud hosting."""
 
 DEFAULT_INFERENCE_URL = "https://agent-gateway.livekit.cloud/v1"
 STAGING_INFERENCE_URL = "https://agent-gateway.staging.livekit.cloud/v1"
 
-# regions with a gateway address of their own, <region>.agent-gateway...
-_REGIONAL_GATEWAYS: frozenset[RegionRestriction] = frozenset(("us", "eu", "india"))
-_STAGING_REGIONAL_GATEWAYS: frozenset[RegionRestriction] = frozenset(("us", "india"))
+_STAGING_REGIONS: tuple[RegionRestriction, ...] = ("us", "india")
 
 HEADER_USER_AGENT = "User-Agent"
 HEADER_ROOM_ID = "X-LiveKit-Room-ID"
@@ -72,7 +69,7 @@ def _resolve_region_restrictions(
     regions = (
         [region_restrictions] if isinstance(region_restrictions, str) else [*region_restrictions]
     )
-    # the gateway ignores a tag it does not know, which would lift the restriction silently
+    # each has a gateway of its own; the gateway ignores a tag it does not know
     supported = get_args(RegionRestriction)
     if unknown := [region for region in regions if region not in supported]:
         raise ValueError(f"unsupported region_restrictions {unknown}; use one of {supported}")
@@ -141,23 +138,24 @@ def get_default_inference_url(region_restriction: RegionRestriction | None = Non
     2. If LIVEKIT_URL contains '.staging.livekit.cloud', use staging gateway
     3. Otherwise, use production gateway
 
-    A ``region_restriction`` whose region has its own gateway selects it in 2 and 3. It also
-    does for agents hosted on LiveKit Cloud, which sets LIVEKIT_INFERENCE_URL to a gateway
-    near the agent rather than one the user chose.
+    With a ``region_restriction``, 2 and 3 use that region's gateway, and raise ``ValueError``
+    if the environment has none there. Agents hosted on LiveKit Cloud then skip 1, because
+    the platform sets LIVEKIT_INFERENCE_URL to a gateway near the agent.
     """
-    if ".staging.livekit.cloud" in os.environ.get("LIVEKIT_URL", ""):
-        default_url, regions = STAGING_INFERENCE_URL, _STAGING_REGIONAL_GATEWAYS
-    else:
-        default_url, regions = DEFAULT_INFERENCE_URL, _REGIONAL_GATEWAYS
-
-    regional_url = None
-    if region_restriction in regions:
-        regional_url = default_url.replace("https://", f"https://{region_restriction}.", 1)
-
     inference_url = os.environ.get("LIVEKIT_INFERENCE_URL")
-    if inference_url and not (regional_url and is_hosted()):
+    if inference_url and not (region_restriction and is_hosted()):
         return inference_url
-    return regional_url or default_url
+
+    staging = ".staging.livekit.cloud" in os.environ.get("LIVEKIT_URL", "")
+    default_url = STAGING_INFERENCE_URL if staging else DEFAULT_INFERENCE_URL
+    if region_restriction is None:
+        return default_url
+    if staging and region_restriction not in _STAGING_REGIONS:
+        raise ValueError(
+            f"LiveKit Inference staging has no gateway in {region_restriction!r}; "
+            f"use one of {_STAGING_REGIONS}"
+        )
+    return default_url.replace("https://", f"https://{region_restriction}.", 1)
 
 
 def resolve_credentials(

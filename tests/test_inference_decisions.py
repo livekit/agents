@@ -216,7 +216,7 @@ def test_default_model_is_served_in_the_region(region: Any, expected: str) -> No
 
 def test_region_without_a_default_model_needs_one_named() -> None:
     with pytest.raises(ValueError, match="no default decision model"):
-        DecisionModel(region_restrictions="japan", api_key="k", api_secret="s")
+        DecisionModel(region_restrictions="india", api_key="k", api_secret="s")
 
 
 async def test_request_id_comes_from_gateway_header() -> None:

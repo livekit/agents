@@ -2629,7 +2629,6 @@ async def test_inference_region_restriction_reaches_the_default_detector(
         ("eu", "google/gemma-4-31b-it"),
         ("us", "openai/gpt-6-luna"),
         ("india", "openai/gpt-6-luna"),
-        ("japan", "openai/gpt-6-luna"),
     ],
 )
 def test_inference_default_detector_model_is_served_in_the_region(
