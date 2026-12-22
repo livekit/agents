@@ -171,3 +171,32 @@ async fn an_observer_that_stays_behind_is_detached_after_room_wait_in_all() {
     assert!(read < 20, "the writer went at the slow reader's pace: {read} read");
     store.close().await;
 }
+
+/// A continuation that waits for its question finds it when it arrives, at once: it does not wait
+/// out `SETTLE` and close the stream as if the question never came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_kept_while_its_answer_waits_is_found() {
+    let store = lk_agents_storage::testing::Backend::streaming_store().await;
+    let streams = store.namespace.task_streams().await.unwrap().unwrap();
+    let mut writer = streams.writer("AST_late", "AT_trip", "prd_asker".into());
+    let status = |state: &str, message: &str| {
+        serde_json::json!({"statusUpdate": {"taskId": "AST_late", "contextId": "AT_trip", "status": {
+            "state": state,
+            "message": {"messageId": message, "role": "ROLE_AGENT", "parts": [{"text": message}]},
+        }}})
+    };
+    writer.append(&[status("TASK_STATE_WORKING", "started")], false).await.unwrap();
+    // On a clock that never moves, a question missed would never settle: the test would time out.
+    let clock = lk_agents_abi::VirtualClock::new();
+    let waiting = async { question(&streams, "AST_late", Some("q1"), &clock).await };
+    let asking = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        writer.append(&[status("TASK_STATE_INPUT_REQUIRED", "q1")], false).await.unwrap().remove(0)
+    };
+    let (found, cursor) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(waiting, asking) })
+            .await
+            .expect("the question is found when it arrives");
+    assert!(matches!(found, Question::At(at) if at == cursor));
+    store.close().await;
+}

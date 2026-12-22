@@ -502,20 +502,25 @@ async fn question(
 ) -> Question {
     let deadline = clock.now().saturating_add(super::SETTLE);
     let mut offset = lk_agents_storage::streams::START.to_owned();
-    let mut found = None;
+    let mut found: Option<String> = None;
     let mut taken = false;
+    let settled = |found: &Option<String>, taken: bool| match found {
+        Some(_) if taken => Some(Question::Taken),
+        Some(at) => Some(Question::At(at.clone())),
+        None => None,
+    };
     // Read through, then wait at the end for what is still to come.
     let mut live = false;
     loop {
         let batch = if live {
             let left = deadline.saturating_duration_since(clock.now());
             if left.is_zero() {
-                return Question::Missing;
+                return settled(&found, taken).unwrap_or(Question::Missing);
             }
             let read = streams.read(task_id, &offset, true);
             match lk_agents_abi::timeout(clock, left, read).await {
                 Ok(batch) => batch,
-                Err(_) => return Question::Missing,
+                Err(_) => return settled(&found, taken).unwrap_or(Question::Missing),
             }
         } else {
             streams.read(task_id, &offset, false).await
@@ -543,12 +548,10 @@ async fn question(
                 taken = true;
             }
         }
-        if batch.records.is_empty() {
-            if taken {
-                return Question::Taken;
-            }
-            if let Some(at) = found {
-                return Question::At(at);
+        // At the end of the stream, or waiting there: what was found is where it stands now.
+        if batch.records.is_empty() || live {
+            if let Some(question) = settled(&found, taken) {
+                return question;
             }
             live = true;
         }

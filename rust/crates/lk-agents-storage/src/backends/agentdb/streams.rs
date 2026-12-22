@@ -1,11 +1,16 @@
 //! A task's durable stream on agentstore: the A2A events a task published, in order, each at an
 //! offset a reader resumes after. The stream's id is the task's (`AST_...`).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use lk_agents_abi::storage::Unacknowledged;
-
-use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
+use lk_agents_abi::{ApiConnectOptions, Clock};
+use lk_agents_net::http::exchange::{Exchange, HttpEvent, ResponsePolicy};
+use lk_agents_net::http::port::HttpExchangePort;
+use lk_agents_net::http::{HeaderMap, Method, StatusCode};
+use lk_agents_net::transport::HttpRequest;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
 
 use crate::backends::agentdb::TokenMinter;
@@ -22,9 +27,10 @@ const PRODUCER_SEQ: &str = "producer-seq";
 /// last, `409 Conflict`.
 const STREAM_SEQ: &str = "stream-seq";
 
-/// How long one append or create waits for its answer.
+/// How long one append or create waits for its answer without progress.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long one read waits: past agentstore's long-poll, which answers empty at its end.
+/// How long one read waits without progress: past agentstore's long-poll, which answers empty
+/// at its end.
 const READ_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// The project's task streams: `<base>/<task id>`.
@@ -32,7 +38,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(40);
 pub struct TaskStreams {
     base: String,
     minter: TokenMinter,
-    http: Client,
+    http: Arc<dyn HttpExchangePort>,
+    /// Times each request's limits.
+    clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for TaskStreams {
@@ -43,34 +51,63 @@ impl std::fmt::Debug for TaskStreams {
 
 impl TaskStreams {
     /// `base` is the streams collection, such as `https://host/v0/agentstore/streams`.
-    pub fn new(base: impl Into<String>, minter: TokenMinter, http: Client) -> Self {
-        Self { base: base.into().trim_end_matches('/').to_owned(), minter, http }
+    pub fn new(
+        base: impl Into<String>,
+        minter: TokenMinter,
+        http: Arc<dyn HttpExchangePort>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self { base: base.into().trim_end_matches('/').to_owned(), minter, http, clock }
     }
 
-    /// `request`'s answer, its head and body, unless `limit` passes first. A `write`
-    /// that fails once sent may have applied: it is `Uncertain`. A claimed append's `409
-    /// Conflict` is an answer, its claim refused, not an error.
+    /// `request`'s answer, its head and body, through the request core: `limit` bounds each wait
+    /// without progress, on the clock, and the request is sent once. A `write` that fails may
+    /// have applied: it is `Uncertain`; an append carries its producer's sequence, so agentstore
+    /// applies it once even when it did arrive, and no later append of that producer is
+    /// attempted. A claimed append's `409 Conflict` is an answer, its claim refused, not an error.
     async fn exchange(
         &self,
-        request: RequestBuilder,
+        request: Call,
         limit: Duration,
         task_id: &str,
         write: bool,
         claimed: bool,
     ) -> Result<Answer, StorageError> {
-        // The request's own timeout covers its answer's body too. A write it ends is left
-        // Uncertain: an append carries its producer's sequence, so agentstore applies it once even
-        // when it did arrive, and no later append of that producer is attempted.
-        let response = send(request.timeout(limit), write).await?;
-        let status = response.status();
-        let next = header(&response, NEXT_OFFSET);
-        let closed = header(&response, CLOSED).is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        let refused = claimed && status == StatusCode::CONFLICT;
-        let body = if status == StatusCode::NO_CONTENT || refused {
-            Vec::new()
-        } else {
-            answered(response, task_id, write).await?
+        let limit = Some(limit.as_secs_f64());
+        let options = ApiConnectOptions {
+            max_retry: 0,
+            connect_timeout: limit,
+            write_timeout: limit,
+            read_timeout: limit,
+            ..ApiConnectOptions::default()
         };
+        let Call { method, url, headers, body } = request;
+        let mut exchange = Exchange::with_response_policy(
+            self.http.clone(),
+            method,
+            HttpRequest { url, headers: headers.into(), body },
+            &options,
+            self.clock.clone(),
+            ResponsePolicy::Protocol,
+        );
+        let mut head = HeaderMap::new();
+        let mut body = Vec::new();
+        loop {
+            match exchange.next().await {
+                Ok(HttpEvent::Started) => body.clear(),
+                Ok(HttpEvent::Headers(headers)) => head = headers,
+                Ok(HttpEvent::Bytes(bytes)) => body.extend_from_slice(&bytes),
+                Ok(HttpEvent::End) => break,
+                Err(error) => return Err(lost(write, format!("stream {task_id}: {error}"))),
+            }
+        }
+        let status = exchange.status().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let next = header(&head, NEXT_OFFSET);
+        let closed = header(&head, CLOSED).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let refused = claimed && status == StatusCode::CONFLICT;
+        if !status.is_success() && !refused {
+            return Err(failed(status, &body, task_id, write));
+        }
         Ok(Answer { status, next, closed, body })
     }
 
@@ -95,11 +132,12 @@ impl TaskStreams {
         live: bool,
     ) -> Result<StreamBatch, StorageError> {
         let token = self.token(task_id, "", false)?;
-        let mut query = vec![("offset", offset)];
+        let mut request = self.request(Method::GET, task_id, &token);
+        request.url =
+            format!("{}?offset={}", request.url, utf8_percent_encode(offset, NON_ALPHANUMERIC));
         if live {
-            query.push(("live", "long-poll"));
+            request.url.push_str("&live=long-poll");
         }
-        let request = self.request(Method::GET, task_id, &token).query(&query);
         let Answer { status, next, closed, body } =
             self.exchange(request, READ_TIMEOUT, task_id, false, false).await?;
         let next = next.unwrap_or_else(|| offset.to_owned());
@@ -132,8 +170,28 @@ impl TaskStreams {
         .map_err(|e| StorageError::Invalid(format!("token: {e}")))
     }
 
-    fn request(&self, method: Method, task_id: &str, token: &str) -> RequestBuilder {
-        self.http.request(method, format!("{}/{task_id}", self.base)).bearer_auth(token)
+    fn request(&self, method: Method, task_id: &str, token: &str) -> Call {
+        Call {
+            method,
+            url: format!("{}/{task_id}", self.base),
+            headers: vec![("authorization".into(), format!("Bearer {token}"))],
+            body: Vec::new(),
+        }
+    }
+}
+
+/// One request to a task's stream.
+struct Call {
+    method: Method,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Call {
+    fn header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.to_owned(), value.into()));
+        self
     }
 }
 
@@ -200,11 +258,11 @@ impl StreamWriter {
         let mut request = self
             .streams
             .request(Method::POST, &self.task_id, &token)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header("content-type", "application/json")
             .header(PRODUCER_ID, &self.producer)
             .header(PRODUCER_EPOCH, "0")
-            .header(PRODUCER_SEQ, self.seq.to_string())
-            .body(body);
+            .header(PRODUCER_SEQ, self.seq.to_string());
+        request.body = body;
         if close {
             request = request.header(CLOSED, "true");
         }
@@ -234,7 +292,7 @@ impl StreamWriter {
         let request = self
             .streams
             .request(Method::PUT, &self.task_id, token)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header("content-type", "application/json")
             .header(THREAD, &self.thread_id);
         self.streams.exchange(request, WRITE_TIMEOUT, &self.task_id, true, false).await?;
         self.created = true;
@@ -262,18 +320,6 @@ struct Answer {
     body: Vec<u8>,
 }
 
-/// The answer's head. A request that never connected was not sent.
-async fn send(request: RequestBuilder, write: bool) -> Result<Response, StorageError> {
-    request.send().await.map_err(|e| {
-        let why = format!("stream request: {}", lk_agents_net::http::error_chain(&e));
-        if e.is_connect() || e.is_builder() {
-            StorageError::Unavailable(Unapplied::local(why))
-        } else {
-            lost(write, why)
-        }
-    })
-}
-
 /// A failure after the request was sent: a write's may have applied.
 fn lost(write: bool, why: String) -> StorageError {
     if write {
@@ -283,27 +329,25 @@ fn lost(write: bool, why: String) -> StorageError {
     }
 }
 
-/// The body of a successful answer, else the error its status means.
-async fn answered(response: Response, task_id: &str, write: bool) -> Result<Vec<u8>, StorageError> {
-    let status = response.status();
-    let body =
-        response.bytes().await.map_err(|e| lost(write, format!("stream {task_id} answer: {e}")))?;
-    if status.is_success() {
-        return Ok(body.to_vec());
-    }
-    let why = format!("stream {task_id}: {status} {}", String::from_utf8_lossy(&body));
-    Err(match status {
+/// The error an unsuccessful answer's status means.
+fn failed(status: StatusCode, body: &[u8], task_id: &str, write: bool) -> StorageError {
+    let why = format!("stream {task_id}: {status} {}", String::from_utf8_lossy(body));
+    match status {
         StatusCode::NOT_FOUND => StorageError::NotFound(why),
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => StorageError::Unauthorized(why),
         StatusCode::BAD_REQUEST | StatusCode::CONFLICT => StorageError::Invalid(why),
         _ if status.is_server_error() => lost(write, why),
         _ => StorageError::Unavailable(Unapplied::local(why)),
-    })
+    }
 }
 
-fn header(response: &Response, name: &str) -> Option<String> {
-    response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
+fn header(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
 }
+
+#[cfg(test)]
+#[path = "streams_tests.rs"]
+mod agentstore_tests;
 
 #[cfg(test)]
 mod tests {

@@ -68,6 +68,7 @@ async fn a_live_read_wakes_at_an_append_here_or_in_another_process() {
             async move { reader.read("AST_a", &cursor, true).await }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!read.is_finished(), "the read waits at the end");
         cursor = writer.append(&[json!(n)], false).await.unwrap().remove(0);
 
         let batch = tokio::time::timeout(Duration::from_secs(2), read).await.unwrap().unwrap();

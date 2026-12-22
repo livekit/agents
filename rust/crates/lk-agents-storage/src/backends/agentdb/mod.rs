@@ -276,10 +276,9 @@ impl AgentDbStorage {
         ));
         let cx = env.tracer.root();
         let pool = Arc::new(DbPool::new(env.clock.clone(), cx.clone()));
-        let streams = opts
-            .streams
-            .as_ref()
-            .map(|base| streams::TaskStreams::new(base.clone(), minter.clone(), http.client()));
+        let streams = opts.streams.as_ref().map(|base| {
+            streams::TaskStreams::new(base.clone(), minter.clone(), http.clone(), env.clock.clone())
+        });
         Ok(Self { data_plane, opts, minter, api, pool, background, cx, streams })
     }
 
