@@ -352,12 +352,15 @@ pub trait TextSessionRunner: Send + Sync + Sized + 'static {
     #[host(call)]
     fn run(&self, request: TextSessionRequest) -> Result<Self::Updates, Invalid>;
 
+    // `cx`: the caller's context, whose thread the run keeps unless `resources` resolved its
+    // own. The run stays outside the caller's job.
     #[host(call)]
     fn run_stream(
         &self,
         request: TextSessionRequest,
         stream: Arc<Self::Stream>,
         resources: Arc<Self::Resources>,
+        cx: crate::telemetry::Cx,
     ) -> Result<(), Invalid>;
 
     /// The latest usage snapshot of the turn, across its local invocations; never advances it.

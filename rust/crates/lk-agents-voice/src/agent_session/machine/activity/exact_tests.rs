@@ -79,10 +79,9 @@ fn local_verbatim_results_and_readbacks_refuse_generation_without_inventing_pres
         let effects = driver.settle_step();
         assert!(!effects.iter().any(|effect| matches!(
             effect,
-            VoiceEffect::Realtime { .. }
-                | VoiceEffect::StartSpeech { .. }
-                | VoiceEffect::InputPresented { .. }
-        )));
+            VoiceEffect::Realtime { .. } | VoiceEffect::StartSpeech { .. }
+        )
+            || super::super::local_input::tests::presentation(effect).is_some()));
         assert_eq!(driver.session.chat_ctx.history().cloned().collect::<Vec<_>>(), before);
         if readback {
             assert!(effects.iter().any(|effect| matches!(effect, VoiceEffect::RetainLocalInput { request_id, call_id, source } if request_id == "canonical-charge" && call_id == "canonical-charge" && source.raw_text_content().as_deref() == Some("Approve charging 20 dollars?"))), "refusal keeps the exact original question pending");

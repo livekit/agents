@@ -171,7 +171,7 @@ groups:
     attributes:
       - {id: job_id, type: string, stability: development, brief: "The job id: Cloud's consumers find a job's records by it."}
       - {id: lk.cancelled, type: boolean, stability: development, brief: The span was dropped without `end`.}
-      - {id: lk.channel, type: string, stability: development, brief: "The resolved A2A message channel, `voice` for a call, or `text` for a standalone text run."}
+      - {id: lk.channel, type: string, stability: development, brief: "The channel the request arrived on: a call's is its dispatch's (`voice`, `chat`, `phone`, `sms`, `email`, `a2a`), else `voice`; `chat` for a run no request started; `delegation`, `a2a` or the one an A2A message names."}
       - {id: lk.cloud_agent_id, type: string, stability: development, brief: LiveKit Cloud agent id.}
       - {id: lk.deployment_id, type: string, stability: development, brief: LiveKit Cloud deployment id.}
       - id: lk.participant_kind
@@ -193,7 +193,7 @@ groups:
       - {id: lk.simulation.enabled, type: boolean, stability: development, brief: The session is a simulation; a native boolean on every record.}
       - {id: lk.simulation.job_id, type: string, stability: development, brief: Simulation run job (one scenario) behind the session.}
       - {id: lk.simulation.run_id, type: string, stability: development, brief: Simulation run the session belongs to.}
-      - {id: lk.thread_id, type: string, stability: development, brief: "The conversation thread ID, when the call or text run has a thread."}
+      - {id: lk.thread_id, type: string, stability: development, brief: The resolved conversation thread; omitted before it resolves and when none exists.}
       - {id: room_id, type: string, stability: development, brief: "The room session id: Cloud's ingest, session view and Agent Insights find a job by it."}
   - id: registry.livekit.agents.endpoint
     type: attribute_group
@@ -277,6 +277,19 @@ groups:
     brief: Attributes declared in `lk_agents_abi::telemetry::spans::session`.
     attributes:
       - {id: lk.agent_label, type: string, stability: development, brief: Label of the agent running the activity.}
+      - id: lk.amd.category
+        type:
+          members:
+            - {id: human, value: human, brief: human, stability: development}
+            - {id: machine_ivr, value: machine-ivr, brief: machine-ivr, stability: development}
+            - {id: machine_vm, value: machine-vm, brief: machine-vm, stability: development}
+            - {id: machine_unavailable, value: machine-unavailable, brief: machine-unavailable, stability: development}
+            - {id: uncertain, value: uncertain, brief: uncertain, stability: development}
+        stability: development
+        brief: AMD classification.
+      - {id: lk.amd.delay, type: double, stability: development, brief: Seconds from the call start to the verdict., annotations: {livekit: {unit: s}}}
+      - {id: lk.amd.reason, type: string, stability: development, brief: Why the detector decided.}
+      - {id: lk.amd.speech_duration, type: double, stability: development, brief: Seconds of speech the detector heard., annotations: {livekit: {unit: s}}}
       - {id: lk.blocking.count, type: int, stability: development, brief: Event-loop stalls detected in the session.}
       - {id: lk.blocking.duration, type: double, stability: development, brief: Seconds the event loop was blocked., annotations: {livekit: {unit: s}}}
       - {id: lk.blocking.import, type: string, stability: development, brief: The file being imported during the stall.}
@@ -336,6 +349,7 @@ groups:
             - {id: away, value: away, brief: away, stability: development}
         stability: development
         brief: State before the transition.
+      - {id: lk.pii.amd.transcript, type: string, stability: development, brief: The transcript the verdict was made on., annotations: {livekit: {sensitivity: pii}}}
       - {id: lk.pii.rpc.payload, type: string, stability: development, brief: The payload's first 1024 characters; absent when empty., annotations: {livekit: {sensitivity: pii}}}
       - {id: lk.pii.rpc.response, type: string, stability: development, brief: "The response's first 1024 characters, on success.", annotations: {livekit: {sensitivity: pii}}}
       - {id: lk.pii.sip.phoneNumber, type: string, stability: development, brief: Phone number of a linked SIP participant., annotations: {livekit: {sensitivity: pii}}}

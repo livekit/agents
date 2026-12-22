@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import multiprocessing
 from collections.abc import Awaitable, Callable
 
 from livekit.agents import JobContext, _core
@@ -30,6 +31,7 @@ def job_runner(
         job_entrypoint_fnc=entrypoint,
         record=record,
         storage=storage,
+        mp_ctx=None if thread else multiprocessing.get_context("spawn"),
         session_end_fnc=session_end,
         simulation_end_fnc=None,
         session_end_timeout=5,

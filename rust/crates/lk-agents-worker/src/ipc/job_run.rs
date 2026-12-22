@@ -318,9 +318,6 @@ impl Inner {
         }
         let exporter = telemetry::exporter();
         let outputs = telemetry::ReportOutputs {
-            conversation: lk_agents_abi::telemetry::spans::common::ConversationAttributes::voice(
-                self.session.get().and_then(telemetry::Cx::thread),
-            ),
             exporter: exporter.as_deref(),
             cloud: self.cloud.as_ref().filter(|_| self.observability_url.is_some()),
             clock: &*self.clock,
@@ -339,7 +336,10 @@ impl Inner {
             telemetry::start(&self.tracer.root(), telemetry::JobEntrypoint::default())
         });
         let _ = self.entry.set(span.cx().clone());
-        lk_agents_net::task::logs::scope(span.cx().attribution(), self.run_job(span)).await
+        // The call's entry: every task of the job logs its thread and job.
+        let job_id = span.cx().job().map(|job| job.0.as_str());
+        let scope = lk_agents_net::task::LogScope::of(span.cx()).with_job(job_id);
+        lk_agents_net::task::in_log_scope(scope, self.run_job(span)).await
     }
 
     async fn run_job(

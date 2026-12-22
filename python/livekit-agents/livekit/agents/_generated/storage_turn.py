@@ -27,8 +27,6 @@ class TurnContext:
     partition_key: str
     message: ChatItem
     batch: list[Message]
-    channel: str | None
-    """The resolved channel of the last message in this batch, if any."""
     delegated: bool
     """Every message of the batch is a delegation from another agent."""
     history: list[ItemRow]

@@ -312,7 +312,9 @@ impl FakeDatabase {
         // Mixed: neighbouring seeds' streams stay correlated at one position for a while.
         let mut rng =
             fastrand::Rng::with_seed((seed ^ 0x6c61_6e65).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let text_turn_every = rng.u32(2..=6);
+        // Drawn either way, so `alone` leaves the rest of the stream as it was.
+        let drawn = rng.u32(2..=6);
+        let text_turn_every = if setup.alone { u32::MAX } else { drawn };
         let state = State {
             read_gate: None,
             authored_history: 0,

@@ -82,12 +82,12 @@ class _TurnLogHandler(logging.Handler):
         from .. import cli, telemetry
         from ..voice.agent_run import _run_hooks
 
-        job = telemetry._callback_job.get()
+        job = telemetry._recording_job.get()
         if job is None or _run_hooks.get() is None:
             return
         try:
             normalized = cli._job_log_record(record, self.formatter or logging.Formatter())
-            job.record_log(normalized, telemetry._current())
+            _core._core_telemetry_record_log(job, normalized, telemetry._current())
         except Exception:
             self.handleError(record)
 
@@ -125,7 +125,6 @@ class _TurnHost:
             on_token=reports.token,
             thread=thread,
             task_id=ctx.task_id,
-            channel=ctx.channel,
             store=context.store,
             delegated=ctx.delegated,
             delegation_chain=tuple(

@@ -152,6 +152,16 @@ impl VoiceDriver {
             SpeechCommand::Say { text, allow_interruptions, add_to_chat_ctx, call } => {
                 self.say(now, text, allow_interruptions, add_to_chat_ctx, call)
             }
+            // AMD's authorization hold: the scheduler keeps its head.
+            SpeechCommand::PauseAuthorization => {
+                self.record_trace(SpeechStep::AuthorizationPaused);
+                self.activity.speech_scheduler.authorization_paused = true;
+            }
+            // Its release: the head is authorized in this same cycle.
+            SpeechCommand::ResumeAuthorization => {
+                self.record_trace(SpeechStep::AuthorizationResumed);
+                self.activity.speech_scheduler.authorization_paused = false;
+            }
             SpeechCommand::Interrupt { force, call } => self.host_interrupt_all(now, force, call),
             SpeechCommand::InterruptSpeech { speech, force } => {
                 self.host_interrupt_speech(now, speech, force)
@@ -506,6 +516,7 @@ impl VoiceDriver {
             providers: Providers {
                 dynamic_instructions: self.activity.dynamic_instructions,
                 toolset: advertised,
+                tools_host_extra: self.session.tool_hosts.clone(),
                 output_nodes: self.activity.output_nodes.clone(),
             },
             user_metrics,
@@ -971,25 +982,17 @@ impl VoiceDriver {
                         && message.raw_text_content().is_some_and(|text| !text.trim().is_empty())
                 })
                 .map(|message| message.id.clone());
-            let expert = match message_id {
-                Some(_) => self.session.experts.delivered(speech),
+            let presents = match message_id {
+                Some(message_id) => {
+                    let mut requests = self.session.experts.delivered(speech);
+                    requests.extend(self.local_input_presented(speech, &message_id));
+                    requests.sort();
+                    requests.dedup();
+                    requests
+                }
                 None => Vec::new(),
             };
-            self.commit_item(item, source, Visibility::Both);
-            if let Some(message_id) = message_id {
-                let mut requests = self.local_input_presented(speech, &message_id);
-                requests.extend(expert);
-                requests.sort();
-                requests.dedup();
-                if !requests.is_empty() {
-                    self.record_effect(
-                        crate::agent_session::effects::VoiceEffect::InputPresented {
-                            requests,
-                            message_id,
-                        },
-                    );
-                }
-            }
+            self.commit_presenting(item, source, Visibility::Both, presents);
         } else if let Some(state) = self.activity.speech_scheduler.speech_mut(speech) {
             state.item_added(&item);
         }

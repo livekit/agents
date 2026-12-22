@@ -315,11 +315,12 @@ fn job_exporter(url: &str) -> Exporter {
     exporter.configure_cloud(cloud(url));
     let key = JobKey("AJ_1".into());
     let identity = SessionIdentity {
-        thread: None,
         room_id: Some("RM_1".into()),
         job_id: Some("AJ_1".into()),
         room_name: Some("room".into()),
         agent_name: None,
+        thread_id: None,
+        channel: None,
     };
     exporter.open_job(key.clone(), identity);
     let recording =
@@ -347,13 +348,8 @@ async fn the_records_are_flushed_before_the_upload() {
         let (key, clock) = (key.clone(), clock.clone());
         async move {
             let (exporter, endpoint) = (job_exporter(&url), cloud(&url));
-            let outputs = ReportOutputs {
-                conversation:
-                    lk_agents_abi::telemetry::spans::common::ConversationAttributes::voice(None),
-                exporter: Some(&exporter),
-                cloud: Some(&endpoint),
-                clock: &*clock,
-            };
+            let outputs =
+                ReportOutputs { exporter: Some(&exporter), cloud: Some(&endpoint), clock: &*clock };
             export(outputs, &key, &report(), &options, false, Duration::from_secs(10))
                 .await
                 .unwrap();
@@ -422,12 +418,7 @@ async fn a_job_s_profile_is_written_beside_its_audio_and_not_uploaded_yet() {
     let options = RecordingOptions { audio: true, ..RecordingOptions::default() };
     let (url, mut rx) = peer(vec![]).await;
     let (endpoint, clock) = (cloud(&url), clock());
-    let outputs = ReportOutputs {
-        conversation: lk_agents_abi::telemetry::spans::common::ConversationAttributes::voice(None),
-        exporter: None,
-        cloud: Some(&endpoint),
-        clock: &*clock,
-    };
+    let outputs = ReportOutputs { exporter: None, cloud: Some(&endpoint), clock: &*clock };
     export(outputs, &key, &report, &options, false, Duration::from_secs(10)).await.unwrap();
     crate::export::profile::forget(&key, &profile);
 

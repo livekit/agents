@@ -19,15 +19,15 @@ use lk_agents_telemetry::span::IdSource;
 pub(crate) use agent_turn::{AgentTurnSpan, Reply};
 pub(crate) use lk_agents_abi::telemetry::spans::user_turn::EouSource;
 pub(crate) use lk_agents_telemetry::span::{ManualSpan, Reserved, Trace, seeded_ids};
-pub(crate) use session::{Arriving, Blocking, Holding, HookSpan, ItemTurns, Under};
+pub(crate) use session::{AmdDetection, Arriving, Blocking, Holding, HookSpan, ItemTurns, Under};
 pub(crate) use user_turn::{Endpointing, Stt, UserTurnSpan};
 
 pub(crate) use lk_agents_abi::telemetry::record::{Record, SpanContext};
 pub(crate) use lk_agents_abi::telemetry::report::SessionReport;
 pub(crate) use lk_agents_abi::telemetry::spans::session::{
-    AgentSession, AgentStateChanged, CloseReason, ConnectionStateChanged, DrainAgentActivity,
-    EventLoopBlockedEvent, KeytermDetection, KeytermDetectionEnd, OnEnter, OnExit,
-    ParticipantDisconnected, ParticipantLinked, PauseAgentActivity, ResumeAgentActivity,
+    AgentSession, AgentStateChanged, Amd, AmdVerdict, CloseReason, ConnectionStateChanged,
+    DrainAgentActivity, EventLoopBlockedEvent, KeytermDetection, KeytermDetectionEnd, OnEnter,
+    OnExit, ParticipantDisconnected, ParticipantLinked, PauseAgentActivity, ResumeAgentActivity,
     SessionClose, SessionStart, StartAgentActivity, UpdateAgent, UserStateChanged,
 };
 pub(crate) use lk_agents_abi::telemetry::spans::user_turn::{
@@ -59,7 +59,10 @@ pub struct SessionTelemetry {
     /// `gen_ai.conversation.id`: the call's thread, else the job's room session id; `None` (outside
     /// a job) records the session's own id.
     pub conversation: Option<String>,
+    /// `lk.thread_id`: the call's resolved thread.
     pub thread: Option<String>,
+    /// `lk.channel`: the call's channel.
+    pub channel: Option<String>,
     /// The job's ids, which `agent_session` repeats from `job_entrypoint`.
     pub job_ids: JobIds,
     /// Span and trace ids; `None` seeds them from the session id (tests, the DST).

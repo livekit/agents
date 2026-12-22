@@ -17,8 +17,6 @@ pub struct TurnContext {
     pub partition_key: String,
     pub message: ChatItem,
     pub batch: Vec<Message>,
-    /// The resolved channel of the last message in this batch, if any.
-    pub channel: Option<String>,
     /// Every message of the batch is a delegation from another agent.
     pub delegated: bool,
     pub history: Vec<ItemRow>,

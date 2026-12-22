@@ -571,8 +571,11 @@ impl Driver {
             span,
             self.progress.for_invocation(invocation_id.clone()),
         );
-        execution.output =
-            live.and_then(|request| request.output.clone()).or_else(|| self.output_target.clone());
+        execution.output = origin
+            .as_ref()
+            .and_then(|origin| self.live_requests.get(&origin.request_id))
+            .and_then(|request| request.output.clone())
+            .or_else(|| self.output_target.clone());
         self.work.insert(invocation_id, execution);
     }
 

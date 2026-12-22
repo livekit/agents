@@ -283,7 +283,7 @@ fn source_error_precedence_survives_receipt_success_and_failure() {
             };
             let receipt = match step(
                 &mut playback,
-                AudioPlaybackEvent::PlaybackReceiptReceived(Ok(Some(receipt))),
+                AudioPlaybackEvent::PlaybackReceiptReceived(PlaybackReceipt::Finished(receipt)),
             ) {
                 AudioPlaybackEffect::AcceptPlaybackReceipt(receipt) => receipt,
                 _ => panic!("receipt must be accepted before error confirmation"),
@@ -296,9 +296,7 @@ fn source_error_precedence_survives_receipt_success_and_failure() {
             assert!(matches!(
                 step(
                     &mut playback,
-                    AudioPlaybackEvent::PlaybackReceiptReceived(Err(DriverError::Missing(
-                        "receipt"
-                    ))),
+                    AudioPlaybackEvent::PlaybackReceiptReceived(PlaybackReceipt::Interrupted),
                 ),
                 AudioPlaybackEffect::ClearOutput
             ));

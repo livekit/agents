@@ -189,7 +189,7 @@ pub struct SessionReport {
 }
 
 /// The job a session report is made for, and the SDK that made it.
-#[crate::host(record(module = "telemetry", extract, emit))]
+#[crate::host(record(module = "telemetry", extract))]
 #[derive(Debug, Clone, Default)]
 pub struct ReportJob {
     pub job_id: String,

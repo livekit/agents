@@ -160,10 +160,6 @@ impl Execution {
         (event, serialized)
     }
     pub(crate) async fn execute(&mut self, effect: AgentRunEffect) -> Option<RunUpdate> {
-        telemetry::logs::scope(self.cx.attribution(), self.execute_effect(effect)).await
-    }
-
-    async fn execute_effect(&mut self, effect: AgentRunEffect) -> Option<RunUpdate> {
         match effect {
             // A direct run opens on its message: it plans and decides its own steps.
             AgentRunEffect::PlanRequest { .. }

@@ -54,13 +54,13 @@ fn effect_observation(effect: &VoiceEffect) -> Option<Step> {
         | VoiceEffect::Host(_)
         | VoiceEffect::ChatContext(_)
         | VoiceEffect::ConversationHistory { .. }
-        | VoiceEffect::InputPresented { .. }
         | VoiceEffect::RetainLocalInput { .. }
         | VoiceEffect::CloseLocalInputs { .. }
         | VoiceEffect::CheckpointLocalInputs
         | VoiceEffect::SaveConversation(_)
         | VoiceEffect::StorageAbort(_)
         | VoiceEffect::Outputs(_)
+        | VoiceEffect::Tap(_)
         | VoiceEffect::SessionView(_)
         | VoiceEffect::Closing
         | VoiceEffect::SttConversationItem { .. }
@@ -139,13 +139,13 @@ impl VoiceDriver {
 
     /// Replaces this timer's deadline, visible immediately to domain queries.
     pub(crate) fn set_deadline(&mut self, timer: Timer, at: Ts) {
-        self.record_trace(CoreStep::TimerArmed { timer, at });
+        self.record_trace(CoreStep::TimerArmed { timer: timer.into(), at });
         self.timers.set_deadline(timer, at);
         self.revised_deadlines.insert(timer);
     }
 
     pub(crate) fn clear_deadline(&mut self, timer: Timer) {
-        self.record_trace(CoreStep::TimerCancelled(timer));
+        self.record_trace(CoreStep::TimerCancelled(timer.into()));
         self.timers.clear_deadline(timer);
         self.revised_deadlines.insert(timer);
     }
@@ -422,10 +422,12 @@ impl VoiceDriver {
             | SessionEvent::HistoryReloaded { .. }
             | SessionEvent::SpeechDone { .. }
             | SessionEvent::FloorChanged { .. }
+            | SessionEvent::AmdResult { .. }
             | SessionEvent::RunStarted { .. }
             | SessionEvent::RunRefused { .. }
             | SessionEvent::RunSettled { .. }
             | SessionEvent::ContextCarried { .. }
+            | SessionEvent::InputPresented { .. }
             | SessionEvent::Close { .. } => {}
             SessionEvent::ConversationItemAdded { item, .. } => {
                 self.forward_chat_context(item);

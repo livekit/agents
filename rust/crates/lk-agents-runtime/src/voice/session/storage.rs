@@ -49,7 +49,7 @@ struct Partition {
 }
 
 impl SessionStorage {
-    /// Startup can fail before the requested partition has opened.
+    /// The thread the call's partition opened on; `None` before it opens and in memory.
     pub(super) fn resolved_thread(&self) -> Option<&str> {
         self.opened.get()?.thread()
     }

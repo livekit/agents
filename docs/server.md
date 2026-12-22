@@ -362,8 +362,14 @@ either form without changing the shared Rust CLI.
 configuration. The process tuning flags are `--max-retry`, `--http-proxy`,
 `--job-executor-type` (`process`, `thread`), `--multiprocessing-context` (`spawn`,
 `forkserver`), `--initialize-process-timeout`, `--shutdown-process-timeout` and
-`--session-end-timeout`. `console` accepts required `--connect-addr` and `--record`. Both commands
-operate on the server supplied to `cli.run_app(server)`. Help and invalid
+`--session-end-timeout`.
+
+`console` requires `--connect-addr`. By default it starts a simulated voice job and
+accepts `--record`. To connect to a local A2A handler, pass `--endpoint <name>`.
+The endpoint name must match a handler on the server. You cannot combine
+`--endpoint` with `--record`.
+
+Both commands operate on the server supplied to `cli.run_app(server)`. Help and invalid
 arguments are handled before starting that server. The launcher has no `download-files` command.
 
 The process emits JSON logs in every mode. The Go CLI owns colors and layout.

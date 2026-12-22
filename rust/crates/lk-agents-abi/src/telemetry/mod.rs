@@ -142,10 +142,12 @@ pub trait Recorder: Send + Sync {
 pub struct Cx {
     recorder: Option<Arc<dyn Recorder>>,
     current: Option<Current>,
+    job: Option<JobKey>,
     conversation: Option<Arc<str>>,
-    attribution: Attribution,
-    // Only the active job routes inference and owns recorded spans and measurements.
-    active_job: Option<Arc<JobKey>>,
+    /// The conversation thread the work under this context belongs to, set once at its entry.
+    thread: Option<Arc<str>>,
+    /// The channel the request under this context arrived on, set once at its entry.
+    channel: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy)]
@@ -156,57 +158,16 @@ struct Current {
     name: Option<&'static str>,
 }
 
-/// Spans and tasks share the same snapshot without retaining the recorder.
-#[derive(Clone, Default)]
-pub struct Attribution {
-    pub job: Option<Arc<JobKey>>,
-    pub thread: Option<Arc<str>>,
-    pub channel: Option<Arc<str>>,
-}
-
-impl Attribution {
-    const EMPTY: Self = Self { job: None, thread: None, channel: None };
-
-    pub fn log_fields(&self, mut add: impl FnMut(&'static str, &str)) {
-        if let Some(job) = &self.job {
-            add(spans::common::log_keys::JOB_ID, &job.0);
-        }
-        if let Some(thread) = &self.thread {
-            add(spans::common::log_keys::THREAD_ID, thread);
-        }
-        if let Some(channel) = &self.channel {
-            add(spans::common::log_keys::CHANNEL, channel);
-        }
-    }
-}
-
 impl Cx {
-    pub fn conversation_attributes(&self) -> spans::common::ConversationAttributes {
-        spans::common::ConversationAttributes::new(self.thread(), self.channel())
-    }
-
-    pub fn attribution(&self) -> Attribution {
-        let mut fields = self.attribution.clone();
-        if let Some(job) = &self.active_job {
-            fields.job = Some(job.clone());
-        }
-        fields
-    }
-
-    /// Inherit log and conversation fields without changing the active job.
-    pub fn with_attribution(mut self, context: Attribution) -> Self {
-        self.attribution = context;
-        self
-    }
-
     /// No span: a host call made under it runs with no current span, and spans opened under it
     /// record nothing.
     pub const NONE: Cx = Cx {
         recorder: None,
         current: None,
+        job: None,
         conversation: None,
-        attribution: Attribution::EMPTY,
-        active_job: None,
+        thread: None,
+        channel: None,
     };
 
     /// A context with no current span, outside any job, recording to `recorder`.
@@ -247,35 +208,51 @@ impl Cx {
     }
 
     pub fn job(&self) -> Option<&JobKey> {
-        self.active_job.as_deref()
+        self.job.as_ref()
     }
 
+    /// `gen_ai.conversation.id`: the thread, else the fallback `with_conversation` set.
     pub fn conversation(&self) -> Option<&str> {
         self.thread().or(self.conversation.as_deref())
     }
 
-    pub fn channel(&self) -> Option<&str> {
-        self.attribution.channel.as_deref()
-    }
-
-    pub fn with_channel(mut self, channel: Option<&str>) -> Cx {
-        self.attribution.channel = channel.map(Arc::from);
-        self
-    }
-
+    /// The resolved conversation thread: `lk.thread_id` on this context's spans and logs.
     pub fn thread(&self) -> Option<&str> {
-        self.attribution.thread.as_deref()
+        self.thread.as_deref()
     }
 
-    /// The resolved thread takes precedence over a room or session fallback.
+    /// The same context in `thread`, which an entry (a call, a run, an A2A turn) resolved; `None`
+    /// keeps the thread the context already has.
     pub fn with_thread(mut self, thread: Option<&str>) -> Cx {
-        self.attribution.thread = thread.filter(|id| !id.is_empty()).map(Arc::from);
+        if let Some(thread) = thread.filter(|id| !id.is_empty()) {
+            self.thread = Some(Arc::from(thread));
+        }
         self
+    }
+
+    /// The channel of the request: `lk.channel` on this context's spans and logs.
+    pub fn channel(&self) -> Option<&str> {
+        self.channel.as_deref()
+    }
+
+    /// The same context on `channel`, which an entry (a call, a run, an A2A turn) decided;
+    /// `None` keeps the channel the context already has.
+    pub fn with_channel(mut self, channel: Option<&str>) -> Cx {
+        if let Some(channel) = channel.filter(|channel| !channel.is_empty()) {
+            self.channel = Some(Arc::from(channel));
+        }
+        self
+    }
+
+    /// The same context in the thread and channel of `request`, and nothing else of it: not its
+    /// span, not its job.
+    pub fn in_request(self, request: &Cx) -> Cx {
+        self.with_thread(request.thread()).with_channel(request.channel())
     }
 
     /// The same context, recording for `job`.
     pub fn with_job(mut self, job: Option<JobKey>) -> Cx {
-        self.active_job = job.map(Arc::new);
+        self.job = job;
         self
     }
 

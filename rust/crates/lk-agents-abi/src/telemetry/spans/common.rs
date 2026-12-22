@@ -11,12 +11,12 @@ pub struct SessionIdentity {
     #[attr(protocol::LK_ROOM_ID, legacy = "lk.room_sid")]
     pub lk_room_id: Option<String>,
     /// The room session id: Cloud's ingest, session view and Agent Insights find a job by it.
-    #[attr(log_keys::ROOM_ID)]
+    #[attr("room_id")]
     pub room_id: Option<String>,
     #[attr(protocol::LK_JOB_ID)]
     pub lk_job_id: Option<String>,
     /// The job id: Cloud's consumers find a job's records by it.
-    #[attr(log_keys::JOB_ID)]
+    #[attr("job_id")]
     pub job_id: Option<String>,
     #[attr(protocol::LK_PII_ROOM_NAME)]
     pub room_name: Option<Content<String>>,
@@ -26,41 +26,14 @@ pub struct SessionIdentity {
     #[attr("lk.cloud_agent_id")]
     pub cloud_agent_id: Option<String>,
     /// LiveKit Cloud deployment id.
-    #[attr(log_keys::DEPLOYMENT_ID)]
+    #[attr("lk.deployment_id")]
     pub deployment_id: Option<String>,
 }
 
-/// The channel of a dispatched call or a local voice session.
+/// `lk.channel` of a call whose dispatch names none.
 pub const VOICE_CHANNEL: &str = "voice";
-
-/// The channel belongs to the current request. A thread can span multiple channels.
-#[derive(Attrs)]
-pub struct ConversationAttributes {
-    /// The conversation thread ID, when the call or text run has a thread.
-    #[attr(log_keys::THREAD_ID)]
-    pub lk_thread_id: Option<String>,
-    /// The resolved A2A message channel, `voice` for a call, or `text` for a standalone text run.
-    #[attr(log_keys::CHANNEL)]
-    pub channel: Option<String>,
-}
-
-impl ConversationAttributes {
-    /// SDK-owned fields shared by structured logs and OTLP.
-    pub const KEYS: &'static [&'static str] = &[log_keys::THREAD_ID, log_keys::CHANNEL];
-
-    pub fn is_key(key: &str) -> bool {
-        // Only OTLP reserves the bare spelling. Stdout uses it for the OS thread.
-        key == "thread_id" || Self::KEYS.contains(&key)
-    }
-
-    pub fn new(thread: Option<&str>, channel: Option<&str>) -> Self {
-        Self { lk_thread_id: thread.map(str::to_owned), channel: channel.map(str::to_owned) }
-    }
-
-    pub fn voice(thread: Option<&str>) -> Self {
-        Self::new(thread, Some(VOICE_CHANNEL))
-    }
-}
+/// `lk.channel` of a text run no request started.
+pub const CHAT_CHANNEL: &str = "chat";
 
 /// The session's recording flags, stamped by the Cloud destination next to the job's identity on
 /// every span and log record: Cloud's ingest decides redaction per record from them.
@@ -95,8 +68,14 @@ pub struct EverySpan {
     /// The conversation's thread id (`AT_...`); for a call without a thread, the room session id.
     #[attr(otel::GEN_AI_CONVERSATION_ID)]
     pub conversation_id: Option<String>,
-    #[attrs]
-    pub conversation: ConversationAttributes,
+    /// The resolved conversation thread; omitted before it resolves and when none exists.
+    #[attr(log_keys::THREAD_ID)]
+    pub thread_id: Option<String>,
+    /// The channel the request arrived on: a call's is its dispatch's (`voice`, `chat`, `phone`,
+    /// `sms`, `email`, `a2a`), else `voice`; `chat` for a run no request started; `delegation`,
+    /// `a2a` or the one an A2A message names.
+    #[attr(log_keys::CHANNEL)]
+    pub channel: Option<String>,
     /// On a recorded failure.
     #[attr(otel::ERROR_TYPE)]
     pub error_type: Option<ErrorType>,
@@ -217,13 +196,12 @@ pub fn genai_content(key: &str) -> bool {
 /// Keys of process log lines and session diagnostics. Hosted collection and OTLP export
 /// recognize content fields by their `lk.pii.` prefix.
 pub mod log_keys {
-    pub const DEPLOYMENT_ID: &str = "lk.deployment_id";
-    pub const AGENT_VERSION: &str = "lk.agent_version";
-    pub const REGION: &str = "region";
-    pub const ROOM_ID: &str = "room_id";
-    pub const JOB_ID: &str = "job_id";
-    pub const CHANNEL: &str = "lk.channel";
+    /// The resolved conversation thread, on spans, log lines and Cloud measurements.
     pub const THREAD_ID: &str = "lk.thread_id";
+    /// The channel a request arrived on, on spans, log lines and Cloud measurements.
+    pub const CHANNEL: &str = "lk.channel";
+    /// The job a log line belongs to.
+    pub const JOB_ID: &str = "job_id";
     pub const USER_INPUT: &str = "lk.pii.user_input";
     pub const RAW_ARGUMENTS: &str = "lk.pii.raw_arguments";
     pub const REPAIRED: &str = "lk.pii.repaired";

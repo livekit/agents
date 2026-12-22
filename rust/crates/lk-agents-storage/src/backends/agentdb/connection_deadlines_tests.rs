@@ -112,7 +112,7 @@ async fn a_request_queued_behind_a_big_frame_is_answered() {
         let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
         let mut stalled = false;
         while let Some(Ok(Message::Binary(b))) = ws.next().await {
-            let msg = pb::ClientMessage::decode(b.as_ref()).unwrap();
+            let msg = read_request(b.as_ref());
             if !stalled && matches!(msg.message, Some(pb::client_message::Message::Exec(_))) {
                 stalled = true;
                 // the big frame's write blocks meanwhile
@@ -125,8 +125,7 @@ async fn a_request_queued_behind_a_big_frame_is_answered() {
         }
     });
     let conn = dial(&url, "DB_1").await.unwrap();
-    let (small, big) =
-        (st("INSERT", vec![]), st("INSERT", vec![SqlValue::Text("x".repeat(15 << 20))]));
+    let (small, big) = (st("INSERT", vec![]), st("INSERT", vec![incompressible(15 << 20)]));
     let deadline = conn.0.clock.now().saturating_add(Duration::from_millis(300));
     let (held, big, small) = tokio::join!(
         conn.exec(&small, conn.deadline()),
@@ -157,7 +156,7 @@ async fn a_frame_a_stalled_peer_never_takes_is_not_sent() {
         std::future::pending::<()>().await; // reads nothing more
     });
     let conn = dial(&url, "DB_1").await.unwrap();
-    let big = st("INSERT", vec![SqlValue::Text("x".repeat(15 << 20))]);
+    let big = st("INSERT", vec![incompressible(15 << 20)]);
     let err = conn.exec(&big, conn.deadline()).await.err().unwrap();
     assert!(matches!(err, WriteError::NotSent(_)), "{err}");
     assert!(StorageError::from(err).retryable());

@@ -540,7 +540,7 @@ fn method(decls: &Declarations, c: &Class, m: &Method) -> Result<String, String>
             let refused =
                 m.refused.as_ref().map(|e| format!(".map_err({})?", e.with)).unwrap_or_default();
             s.push_str(&format!(
-                "    fn {fn_name}<'py>({}) -> PyResult<Bound<'py, PyAny>> {{\n{guard}{prelude}        let call = py.detach(|| {call}({this_ref}, {})){refused};\n        crate::py_calls::future_into_py(py, async move {{\n            let {binding} = call.await{err};\n            Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any({}, py))\n        }})\n    }}\n",
+                "    fn {fn_name}<'py>({}) -> PyResult<Bound<'py, PyAny>> {{\n{guard}{prelude}        let call = crate::py_calls::detached(py, || {call}({this_ref}, {})){refused};\n        crate::py_calls::future_into_py(py, async move {{\n            let {binding} = call.await{err};\n            Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any({}, py))\n        }})\n    }}\n",
                 ["&self".to_owned(), "py: Python<'py>".to_owned()].into_iter().chain(args).collect::<Vec<_>>().join(", "),
                 passed.join(", "),
                 wrap.replace("{}", binding).replace("{py}", "py")
@@ -587,11 +587,12 @@ fn method(decls: &Declarations, c: &Class, m: &Method) -> Result<String, String>
             let native_args: Vec<_> = this.into_iter().chain(passed).collect();
             let invocation = format!("{call}({})", native_args.join(", "));
             // The native call runs without the GIL: a Rust task holding a lock it waits for may
-            // itself be waiting for the GIL.
+            // itself be waiting for the GIL. It runs in its caller's log scope, which a task it
+            // spawns inherits.
             let value = if detach {
                 let operation =
                     if native_args.is_empty() { call.clone() } else { format!("|| {invocation}") };
-                format!("py.detach({operation}){err}")
+                format!("crate::py_calls::detached(py, {operation}){err}")
             } else {
                 format!("{invocation}{err}")
             };

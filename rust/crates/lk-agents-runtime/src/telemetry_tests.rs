@@ -142,33 +142,19 @@ fn a_stall_span_keeps_its_formatted_stack_and_threshold() {
 #[test]
 fn a_stall_reaches_the_sessions_of_its_job() {
     let heard: Arc<Mutex<Vec<(&str, std::time::Duration)>>> = Arc::default();
-    let records = Arc::new(Records::default());
-    let tracer = lk_agents_telemetry::Tracer::new(
-        records.clone(),
-        Arc::new(lk_agents_abi::VirtualClock::new()),
-        1,
-    );
     let watch = |name: &'static str, job: &str| {
         let heard = heard.clone();
         let session = SpanContext { trace_id: 1, span_id: 2, sampled: true };
         crate::telemetry::watch_stalls(
-            tracer
-                .root()
-                .with_job(Some(JobKey(job.into())))
-                .with_thread(Some("AT_session"))
-                .with_channel(Some("voice"))
-                .under::<crate::telemetry::AgentSession>(session),
+            Some(JobKey(job.into())),
+            session,
             Arc::new(move |d| heard.lock().push((name, d))),
         )
     };
     let stall = || crate::telemetry::LoopStall {
         duration: std::time::Duration::from_millis(250),
         parent: None,
-        attribution: tracer
-            .root()
-            .with_job(Some(JobKey("AJ_stall".into())))
-            .with_thread(Some("AT_job"))
-            .attribution(),
+        job: Some("AJ_stall".into()),
         stack: None,
         import: None,
         state: lk_agents_abi::telemetry::record::StallState::Ended,
@@ -178,21 +164,5 @@ fn a_stall_reaches_the_sessions_of_its_job() {
     drop(ours);
     crate::telemetry::loop_stalled(stall());
     drop(theirs);
-    let spans = records.spans();
-    assert_eq!(spans.len(), 1);
-    assert_eq!(spans[0].parent, Some(2));
-    assert!(
-        spans[0]
-            .attributes
-            .iter()
-            .any(|(key, value)| key == "lk.thread_id"
-                && value == &Value::String("AT_session".into()))
-    );
-    assert!(
-        spans[0]
-            .attributes
-            .iter()
-            .any(|(key, value)| key == "lk.channel" && value == &Value::String("voice".into()))
-    );
     assert_eq!(*heard.lock(), [("ours", std::time::Duration::from_millis(250))]);
 }

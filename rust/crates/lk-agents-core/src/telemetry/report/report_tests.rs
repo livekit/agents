@@ -136,7 +136,7 @@ fn json_of(v: &Otlp) -> Value {
     }
 }
 
-fn report_fields(r: &LogRecord) -> Value {
+fn attrs(r: &LogRecord) -> Value {
     Value::Object(r.attributes.iter().map(|(k, v)| (k.to_string(), json_of(v))).collect())
 }
 
@@ -147,37 +147,10 @@ fn shape(records: &[LogRecord]) -> Vec<(String, String)> {
         .collect()
 }
 
-#[test]
-fn report_logs_use_the_primary_sessions_resolved_thread() {
-    for thread in [None, Some("AT_session")] {
-        let logs = records(
-            &report(),
-            &RecordingOptions::default(),
-            lk_agents_abi::telemetry::spans::common::ConversationAttributes::voice(thread),
-        );
-        assert!(!logs.is_empty());
-        for log in logs {
-            let fields = report_fields(&log);
-            assert_eq!(fields.get("lk.thread_id").and_then(Value::as_str), thread);
-            assert!(fields.get("thread_id").is_none());
-        }
-    }
-}
-
 // Catches: a record's scope, body, order, timestamp or attribute shape drifting from 1.8.10's.
 #[test]
 fn records_match_the_1_8_10_shapes() {
-    fn attrs(record: &LogRecord) -> Value {
-        let mut fields = report_fields(record);
-        assert_eq!(fields.as_object_mut().unwrap().remove("lk.channel"), Some(json!("voice")));
-        fields
-    }
-
-    let records = records(
-        &report(),
-        &RecordingOptions::default(),
-        lk_agents_abi::telemetry::spans::common::ConversationAttributes::voice(None),
-    );
+    let records = records(&report(), &RecordingOptions::default());
     let expected: Vec<(String, String)> = [
         ("chat_history", "session report"),
         ("chat_history", "chat item"),
@@ -300,11 +273,7 @@ fn recording_options_decide_the_outputs() {
         (RecordingOptions { redaction: true, ..Default::default() }, true, true, true, true),
     ];
     for (options, summary, items, transcript, audio) in cases {
-        let records = records(
-            &report,
-            &options,
-            lk_agents_abi::telemetry::spans::common::ConversationAttributes::voice(None),
-        );
+        let records = records(&report, &options);
         let bodies: Vec<String> = shape(&records).into_iter().map(|(_, b)| b).collect();
         assert_eq!(bodies.contains(&"session report".to_owned()), summary, "{options:?}");
         assert_eq!(bodies.contains(&"chat item".to_owned()), items, "{options:?}");

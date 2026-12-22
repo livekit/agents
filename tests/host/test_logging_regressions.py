@@ -13,8 +13,7 @@ from typing import Literal
 
 import pytest
 
-from livekit.agents import cli
-from livekit.agents.version import __version__
+from livekit.agents import cli, log as agent_log
 
 
 @pytest.mark.parametrize("style", ["json", "dev", "console"])
@@ -47,7 +46,7 @@ def test_logging_keeps_scope_user_fields_and_style_without_changing_record_facto
     """Logging preserves user fields and rendering; https://github.com/livekit/agents/pull/4040 https://github.com/livekit/agents/pull/4142 https://github.com/livekit/agents/pull/4146 https://github.com/livekit/agents/pull/4169."""
     output = io.StringIO()
     monkeypatch.setattr(sys, "stdout", output)
-    monkeypatch.setenv("LIVEKIT_REGION_NAME", "cloud-region")
+    monkeypatch.setattr(agent_log, "_deployed_region", "cloud-region")
     factory = logging.getLogRecordFactory()
     handler = cli.setup_logging("info", "json")
     try:
@@ -63,83 +62,6 @@ def test_logging_keeps_scope_user_fields_and_style_without_changing_record_facto
     finally:
         logging.getLogger().removeHandler(handler)
         handler.close()
-
-
-def test_stdout_reserves_conversation_fields_but_keeps_os_thread_id(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    output = io.StringIO()
-    monkeypatch.setattr(sys, "stdout", output)
-    handler = cli.setup_logging("info", "json")
-    reserved = {"lk.thread_id", "lk.channel"}
-    try:
-        logging.getLogger("customer.startup").info(
-            "starting", extra={"thread_id": 42, **dict.fromkeys(reserved, "stale")}
-        )
-    finally:
-        logging.getLogger().removeHandler(handler)
-        handler.close()
-
-    record = json.loads(output.getvalue())
-    assert record["thread_id"] == 42
-    assert reserved.isdisjoint(record)
-
-
-@pytest.mark.parametrize("value", ["hosted", "", None])
-def test_log_version_fields_before_job_start(
-    monkeypatch: pytest.MonkeyPatch, value: str | None
-) -> None:
-    output = io.StringIO()
-    monkeypatch.setattr(sys, "stdout", output)
-    from livekit.agents import telemetry
-
-    monkeypatch.setattr(telemetry, "_fields", None)
-    monkeypatch.delenv("LIVEKIT_DEPLOYED_AGENT_VERSION", raising=False)
-    for name, suffix in [("LIVEKIT_AGENT_VERSION", "v2"), ("LIVEKIT_AGENT_DEPLOYMENT", "blue")]:
-        if value is None:
-            monkeypatch.delenv(name, raising=False)
-        else:
-            monkeypatch.setenv(name, f"{value}-{suffix}" if value else "")
-
-    handler = cli.setup_logging("info", "json")
-    try:
-        logger = logging.getLogger("customer.startup")
-        monkeypatch.setenv("LIVEKIT_AGENT_VERSION", "changed")
-        telemetry._install()
-        assert telemetry._process_fields().log_fields.get("lk.agent_version") == (
-            f"{value}-v2" if value else None
-        )
-        logger.info("starting")
-        custom = {
-            "lk.agent_version": "custom",
-            "lk.deployment_id": "test",
-            "lk.sdk.version": "override",
-        }
-        logger.info("ready", extra=custom)
-    finally:
-        logging.getLogger().removeHandler(handler)
-        handler.close()
-
-    default, explicit = [json.loads(line) for line in output.getvalue().splitlines()]
-    assert {"sdk_version", "agent_version", "agent_deployment"}.isdisjoint(default)
-    assert default["lk.sdk.version"] == __version__
-    assert "lk.thread_id" not in default and "thread_id" not in default
-    if value:
-        assert default["lk.agent_version"] == "hosted-v2"
-        assert default["lk.deployment_id"] == "hosted-blue"
-    else:
-        assert "lk.agent_version" not in default
-        assert "lk.deployment_id" not in default
-    assert custom.items() <= explicit.items()
-
-
-def test_deployed_version_takes_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
-    from livekit.agents import telemetry
-
-    monkeypatch.setattr(telemetry, "_fields", None)
-    monkeypatch.setenv("LIVEKIT_DEPLOYED_AGENT_VERSION", "deployed")
-    monkeypatch.setenv("LIVEKIT_AGENT_VERSION", "local")
-    assert telemetry._process_fields().log_fields.get("lk.agent_version") == "deployed"
 
 
 class _Customer:
@@ -193,6 +115,39 @@ def test_cp1252_console_keeps_unicode_messages_and_exception_text(
         logging.getLogger().removeHandler(handler)
         handler.close()
         output.detach()
+
+
+@pytest.mark.parametrize("debug", [None, "false", "0", "1", " True "])
+def test_cli_libwebrtc_logs_require_rtc_debug(
+    debug: str | None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    if debug is None:
+        monkeypatch.delenv("LIVEKIT_RTC_DEBUG", raising=False)
+    else:
+        monkeypatch.setenv("LIVEKIT_RTC_DEBUG", debug)
+
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    handler = cli.setup_logging("info", "json")
+    rtc = logging.getLogger("livekit")
+    fmt = "%s:%s:%s - %s"
+    try:
+        rtc.warning(fmt, "libwebrtc", 67, "module", "candidate warning")
+        rtc.error(fmt, "libwebrtc", 67, "module", "codec error")
+        rtc.error(fmt, "livekit_client", 67, "module", "connection error")
+        logging.getLogger("customer").warning(fmt, "libwebrtc", 67, "module", "app warning")
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+
+    lines = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert "connection error" in lines[-2]["message"]
+    assert "app warning" in lines[-1]["message"]
+    expected = ["WARNING", "ERROR"] if debug in ("1", " True ") else []
+    assert [line["level"] for line in lines[:-2]] == expected
+    # Application handlers still receive the original records.
+    assert "candidate warning" in caplog.text
+    assert "codec error" in caplog.text
 
 
 @pytest.mark.parametrize("redact", [True, False])
@@ -336,9 +291,7 @@ async def test_hosted_cleanup_uses_dispatch_only_without_a_session_decision(
     info = Mock()
     info.job.enable_recording = enabled
     info.job.enable_redaction = False
-    ctx = JobContext(
-        proc=Mock(), info=info, attribution=Mock(), room=Mock(), run=Mock(), server_env={}
-    )
+    ctx = JobContext(proc=Mock(), info=info, room=Mock(), run=Mock(), server_env={})
     ctx._hosted_output = hosted.thread_job_output("AJ_test", {}, redaction=False)
     if decision is not None:
         ctx.init_recording({"logs": decision})
@@ -352,7 +305,7 @@ async def test_native_logs_follow_the_emitting_thread_job(
 ) -> None:
     from unittest.mock import Mock
 
-    from livekit.agents import _hosted_logs as hosted, telemetry
+    from livekit.agents import _hosted_logs as hosted
     from livekit.agents.job import JobContext, JobExecutorType
 
     monkeypatch.setenv("LIVEKIT_HOSTED_LOGS", "true")
@@ -371,7 +324,6 @@ async def test_native_logs_follow_the_emitting_thread_job(
             ctx = JobContext(
                 proc=Mock(executor_type=JobExecutorType.THREAD),
                 info=info,
-                attribution=telemetry._process,
                 room=Mock(),
                 run=run,
                 server_env={},

@@ -4,8 +4,6 @@ use std::sync::Arc;
 use super::proto::metrics::v1::Metric;
 use lk_agents_abi::telemetry::record::{JobKey, KeyValues, LogRecord, Record, SpanRecord};
 
-use lk_agents_abi::telemetry::spans::common;
-
 use super::config::{AppConfig, CloudEndpoint, CloudRecording, ProcessIdentity, SessionIdentity};
 use super::metrics::Aggregator;
 
@@ -260,11 +258,7 @@ impl State {
 
     /// Replaces the application destination for subsequent records; the old one is exported once
     /// more by the next take.
-    pub fn configure_app(&mut self, mut config: Option<AppConfig>, now: u64) {
-        // Process metadata cannot supply conversation fields for either destination.
-        if let Some(app) = &mut config {
-            app.metadata.retain(|(key, _)| !common::ConversationAttributes::is_key(key.as_ref()));
-        }
+    pub fn configure_app(&mut self, config: Option<AppConfig>, now: u64) {
         let next = config.map(|config| AppDestination {
             metrics: Aggregator::new(config.temporality, now),
             config: Arc::new(config),
@@ -339,7 +333,7 @@ impl State {
                     if let Some(job) = identity {
                         super::encode::stamp(
                             &mut log.attributes,
-                            &super::encode::job_stamp(&self.process, &job),
+                            &super::encode::app_stamp(&self.process, &job),
                         );
                     }
                     app.logs.push_back((log, bytes));

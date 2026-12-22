@@ -365,7 +365,7 @@ fn stamp_app_spans(
     let stamped = spans.into_iter().map(|mut queued| {
         policy.span(&mut queued.span);
         if let Some(job) = &queued.job {
-            let mut stamp = encode::job_stamp(process, job);
+            let mut stamp = encode::app_stamp(process, job);
             policy.attributes(&mut stamp);
             encode::stamp(&mut queued.span.attributes, &stamp);
         }

@@ -1,3 +1,4 @@
+mod console;
 pub mod serve;
 pub(crate) mod stream;
 
@@ -44,6 +45,7 @@ struct TurnCall<'a> {
 pub const MAX_PAYLOAD_BYTES: usize = 16 << 20;
 
 pub struct Door {
+    env: ProcessEnv,
     inner: Arc<Inner>,
     /// What the card publishes; its URL is the request's.
     endpoint: EndpointDescriptor,
@@ -61,7 +63,7 @@ struct Inner {
     endpoint_name: String,
     partition_key: String,
     holder: String,
-    host: Arc<dyn TurnHost>,
+    host: Arc<console::Host>,
     options: lk_agents_core::a2a::TurnOptions,
     /// The namespace's A2A work, which counts this door's operations too.
     owner: Arc<TaskSet>,
@@ -110,6 +112,7 @@ impl A2ADoor for Door {
                 })
             });
         Ok(Self {
+            env: env.clone(),
             inner: Arc::new(Inner {
                 recording,
                 server: server.as_ref().map(Arc::downgrade),
@@ -118,7 +121,7 @@ impl A2ADoor for Door {
                 endpoint_name: config.endpoint.name.clone(),
                 partition_key: config.partition_key,
                 holder: config.holder,
-                host,
+                host: Arc::new(console::Host::new(host)),
                 options: config.options,
                 clock: env.clock.clone(),
                 spawner: env.spawner,
@@ -133,6 +136,15 @@ impl A2ADoor for Door {
 
     fn max_payload_bytes(&self) -> usize {
         MAX_PAYLOAD_BYTES
+    }
+
+    async fn run_console(
+        &self,
+        connect_addr: String,
+        endpoint_url: String,
+        agent_name: String,
+    ) -> Result<(), HostError> {
+        console::run(self, connect_addr, endpoint_url, agent_name).await
     }
 
     async fn aclose(&self) {
@@ -160,7 +172,7 @@ impl TextEndpoint for Door {
         (self.inner.namespace.location() == location
             && self.inner.namespace.project_id() == project
             && self.inner.partition_key == partition_key)
-            .then(|| self.inner.host.clone())
+            .then(|| self.inner.host.clone() as Arc<dyn TurnHost>)
     }
 
     fn serve(
@@ -298,8 +310,7 @@ impl Inner {
                         task_id: message.task_id.clone().unwrap_or_default(),
                     },
                 );
-                let channel = lk_agents_core::a2a::channel_of(&message);
-                span.set_channel(&channel);
+                span.set_channel(&lk_agents_core::a2a::policy::channel_of(&message));
                 let call = TurnCall { host_context, span: &mut span };
                 let sent =
                     self.send(id, &principal, message, history_length, streaming, &sender, call);
@@ -363,7 +374,8 @@ impl Inner {
         }
     }
 
-    /// Storage's resolved thread ID after authorization, or `None` for an unknown thread.
+    /// The thread a message is for: the one it names, else a new one in the grant's scope;
+    /// `None` when the named thread does not exist.
     async fn context(
         &self,
         principal: &AuthPrincipal,
@@ -379,12 +391,12 @@ impl Inner {
                 (info.thread_id, Some(info.scope))
             }
             Some(context) => match self.namespace.storage().await?.get_thread(context).await {
-                Ok(info) => (info.thread_id, Some(info.scope)),
+                Ok(info) => (context.to_owned(), Some(info.scope)),
                 Err(StorageError::NotFound(_)) => (context.to_owned(), None),
                 Err(error) => return Err(error.into()),
             },
         };
-        authorize(principal, AuthOperation::Write, context.unwrap_or(&id), scope.as_deref())?;
+        authorize(principal, AuthOperation::Write, &id, scope.as_deref())?;
         Ok(scope.is_some().then_some(id))
     }
 
@@ -399,7 +411,7 @@ impl Inner {
         sender: &Sender,
         call: TurnCall<'_>,
     ) -> Result<Vec<DoorFrame>, DoorError> {
-        let resolved = match self.context(principal, message.context_id.as_deref()).await? {
+        let context = match self.context(principal, message.context_id.as_deref()).await? {
             Some(context) => context,
             None => {
                 let unknown = message.context_id.unwrap_or_default();
@@ -412,8 +424,8 @@ impl Inner {
                 return Ok(rpc::unpersisted(id, &row, &unknown, streaming, history));
             }
         };
-        call.span.set_thread(&resolved);
-        let context = message.context_id.take().unwrap_or(resolved);
+        // The turn's entry: the request's span is in the thread storage resolved.
+        call.span.set_thread(&context);
         let target = lk_agents_abi::a2a::remote::DelegationPartition {
             storage_location: lk_agents_abi::storage::Storage::location(&*self.namespace),
             storage_project: lk_agents_abi::storage::Storage::project_id(&*self.namespace),
@@ -447,7 +459,6 @@ impl Inner {
         let publisher = Arc::new(stream::Publisher::new(
             id.clone(),
             context.clone(),
-            call.span.cx().attribution(),
             continuing,
             streaming.then_some(sender.clone()),
         ));

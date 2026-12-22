@@ -84,7 +84,7 @@ fn pending_voice_progress_is_coalesced_until_the_writer_acknowledges() {
 }
 
 #[test]
-fn a_failed_generation_drains_accepted_progress_before_abandoning_its_run() {
+fn a_failed_generation_drains_accepted_progress_before_committing_its_run() {
     use crate::agent_session::effects::VoiceEffect;
     let mut driver = driver();
     driver.take_outbox();
@@ -121,7 +121,10 @@ fn a_failed_generation_drains_accepted_progress_before_abandoning_its_run() {
         Box::new(crate::generation::fatal("model failed")),
     );
     assert!(
-        !driver.take_outbox().iter().any(|effect| matches!(effect, VoiceEffect::StorageAbort(_)))
+        !driver
+            .take_outbox()
+            .iter()
+            .any(|effect| matches!(effect, VoiceEffect::StorageCommit { .. }))
     );
     driver.storage_answered(
         lk_agents_abi::Ts::ZERO,
@@ -129,12 +132,9 @@ fn a_failed_generation_drains_accepted_progress_before_abandoning_its_run() {
         crate::agent_session::StorageRequest::Checkpoint(checkpoint),
         Ok(()),
     );
-    assert!(
-        driver
-            .take_outbox()
-            .iter()
-            .any(|effect| matches!(effect, VoiceEffect::StorageAbort(id) if *id == speech))
-    );
+    assert!(driver.take_outbox().iter().any(
+        |effect| matches!(effect, VoiceEffect::StorageCommit { speech: id, .. } if *id == speech)
+    ));
 }
 
 #[test]

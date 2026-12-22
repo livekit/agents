@@ -21,6 +21,8 @@ struct Wrote {
     items: Vec<ChatItem>,
     /// Immutable `value` journal entries, every write so far.
     values: usize,
+    /// Those whose payload an earlier entry already holds.
+    repeated: usize,
     /// How long after the write its lease lapses; `None` once released.
     lease_left_ms: Option<i64>,
 }
@@ -61,19 +63,21 @@ fn setup() -> Setup {
     }
 }
 
-/// The person says `text`: the turn ends 500 ms later.
+/// The person says `text`. As on a call, local VAD hears the end first and the recogniser's
+/// final follows 250 ms later.
 fn user_says(utterance: u32, text: &str) -> Vec<Input> {
     vec![
         Input::VadStart { vad: Ref::new(0), speech_ms: Millis(300) },
         Input::SttStart { stt: Ref::new(0) },
         Input::Advance { ms: Millis(300) },
+        Input::VadEnd { vad: Ref::new(0), silence_ms: Millis(500) },
+        Input::Advance { ms: Millis(250) },
         Input::SttFinal {
             utterance: Ref::new(utterance),
             text: UserText(text.into()),
             speaker: None,
         },
         Input::SttEnd { utterance: Ref::new(utterance) },
-        Input::VadEnd { vad: Ref::new(0), silence_ms: Millis(500) },
         Input::Advance { ms: Millis(1_000) },
     ]
 }
@@ -131,6 +135,16 @@ fn writes_with(setup: &Setup, inputs: &[Input]) -> Vec<Wrote> {
                 write: *write,
                 items: items.clone(),
                 values: journal.iter().filter(|e| e.r#type == "value").count(),
+                repeated: {
+                    let values: Vec<_> = journal
+                        .iter()
+                        .filter(|e| e.r#type == "value")
+                        .map(|e| &e.payload)
+                        .collect();
+                    let distinct: std::collections::BTreeSet<_> =
+                        values.iter().map(|payload| payload.to_string()).collect();
+                    values.len() - distinct.len()
+                },
                 lease_left_ms: lease_until_ms.map(|until| until - WALL_EPOCH_MS - at.at_ms as i64),
             }),
             _ => None,
@@ -302,6 +316,99 @@ fn writes_renew_the_lease_and_a_crash_frees_it_within_thirty_seconds() {
             assert!((29_990..=30_000).contains(&left), "{wrote:?}");
         }
     }
+}
+
+/// Across a call of many tool turns, each write stores only what changed: the history stays the
+/// partition's rows, and a value is written once. A row that dropped a field the history carries
+/// (the recogniser's model) made every tool checkpoint rewrite the whole history and dialogue as
+/// values, again on each turn.
+#[test]
+fn many_tool_turns_store_each_message_once() {
+    let turns = 8;
+    let mut inputs = Vec::new();
+    for turn in 0..turns {
+        inputs.extend(user_says(turn, &format!("Is slot {turn} free?")));
+        inputs.extend([
+            Input::LlmToolCall {
+                chat: Ref::new(2 * turn),
+                name: "lookup".into(),
+                args: ToolArgs(format!(r#"{{"label":"slot {turn}"}}"#)),
+            },
+            Input::LlmEnd { chat: Ref::new(2 * turn) },
+            Input::Advance { ms: Millis(600) },
+            Input::ToolAnswered {
+                tool: Ref::new(turn),
+                answer: ToolAnswer::Value,
+                text: AgentText(format!("Slot {turn} is free.")),
+            },
+            Input::Advance { ms: Millis(500) },
+            Input::LlmText {
+                chat: Ref::new(2 * turn + 1),
+                text: AgentText(format!("Slot {turn} is free.")),
+            },
+            Input::LlmEnd { chat: Ref::new(2 * turn + 1) },
+            Input::Advance { ms: Millis(100) },
+        ]);
+        inputs.extend(plays(turn, 2_000));
+    }
+    let writes = writes(&inputs);
+
+    let kept = writes.last().expect("writes").kept();
+    let count = |line: &str| kept.iter().filter(|kept| kept.as_str() == line).count();
+    assert_eq!(count("output: lookup"), turns as usize, "every turn's tool ran: {kept:?}");
+    let checkpoints = writes.iter().filter(|wrote| wrote.write == Checkpoint).count();
+    assert!(checkpoints >= 2 * turns as usize, "a tool turn checkpoints intent and result");
+    assert!(writes.iter().all(|wrote| wrote.repeated == 0), "a value was written twice");
+    let values = writes.last().map_or(0, |wrote| wrote.values);
+    assert!(values <= kept.len(), "{values} values for {} messages", kept.len());
+}
+
+/// The output reports the reply played to its end, then its finish arrives past the allowance
+/// (a slow transport): the reply is saved as heard to the confirmed progress, marked cut as its
+/// finish was never confirmed. It was dropped with the whole turn, the user's words included.
+#[test]
+fn a_late_playback_finish_keeps_the_heard_reply() {
+    let mut inputs = user_says(0, "Book me a table for two.");
+    inputs.extend([
+        Input::LlmText { chat: Ref::new(0), text: AgentText("Which evening works best?".into()) },
+        Input::LlmEnd { chat: Ref::new(0) },
+        Input::Advance { ms: Millis(100) },
+        Input::PlayoutStarted { segment: Ref::new(0) },
+    ]);
+    // Progress every 500 ms to the audio's end (the output refuses progress past it).
+    for _ in 0..10 {
+        inputs.push(Input::Advance { ms: Millis(500) });
+        inputs.push(Input::PlayoutProgressed { segment: Ref::new(0), ms: Millis(500) });
+    }
+    inputs.extend([
+        Input::Advance { ms: Millis(2_500) },
+        Input::PlayoutFinished { segment: Ref::new(0) },
+        Input::Advance { ms: Millis(1_000) },
+    ]);
+    let writes = writes(&inputs);
+
+    let last = writes.last().expect("writes");
+    assert_eq!(
+        last.kept(),
+        ["user: Book me a table for two.", "agent: Which evening works best? (cut)"]
+    );
+}
+
+/// The reply fails before a word of it is heard: the person's words were heard by the agent and
+/// are committed all the same. The failed turn was abandoned, the user's words with it.
+#[test]
+fn a_failed_reply_still_commits_what_the_person_said() {
+    let mut inputs = user_says(0, "Book me a table for two.");
+    // The model fails, and each retry fails too.
+    for chat in 0..6 {
+        inputs.push(Input::LlmFail { chat: Ref::new(chat) });
+        inputs.push(Input::Advance { ms: Millis(5_000) });
+    }
+    let writes = writes(&inputs);
+
+    let last = writes.last().expect("writes");
+    assert_eq!(last.write, Commit, "{writes:?}");
+    assert_eq!(last.kept(), ["user: Book me a table for two."]);
 }
 
 /// The voice conversation is stored once, as the partition's rows: no write copies it into

@@ -152,10 +152,10 @@ impl TelemetryModule {
     pub fn _current<'py>(obj: &Bound<'py, impl pyo3::PyTypeInfo>) -> PyResult<Bound<'py, PyAny>> {
         obj.as_any().getattr("_current")
     }
-    pub fn _current_context<'py>(
+    pub fn _current_log_scope<'py>(
         obj: &Bound<'py, impl pyo3::PyTypeInfo>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        obj.as_any().getattr("_current_context")
+        obj.as_any().getattr("_current_log_scope")
     }
 }
 

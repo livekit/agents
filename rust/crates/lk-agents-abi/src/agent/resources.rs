@@ -53,7 +53,6 @@ pub trait RunResources: Send + Sync + Sized + 'static {
         activation: Option<Self::Activation>,
         partition_key: String,
         toolsets: Vec<Arc<dyn ToolsetHooks>>,
-        cx: crate::telemetry::Cx,
     ) -> Result<Self, ResourceError>;
 
     /// Open storage and toolsets before any run starts. Cancelling the caller requests cleanup;

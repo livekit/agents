@@ -42,16 +42,6 @@ telemetry.configure(
 | `metadata=` | none | none |
 | `allow_pii=` | `LIVEKIT_TELEMETRY_ALLOW_PII` | `False` |
 
-After storage resolves a thread, the SDK adds `lk.thread_id` to structured logs,
-spans, session report logs, and Cloud metrics. These signals can also carry
-`lk.channel`, even when there is no thread. Calls use `voice`. A2A requests use
-the [resolved message channel](channels.md). Delegation takes precedence, and
-the default is `a2a`. Nested runs inherit the active channel. Standalone text
-runs use `text`.
-
-The SDK ignores `lk.channel`, `lk.thread_id`, and `thread_id` in process metadata
-and application span attributes. Application metrics and Prometheus omit these labels.
-
 A signal's own variable overrides the shared one. The destination speaks OTLP/HTTP protobuf; `OTEL_EXPORTER_OTLP_PROTOCOL` set to anything
 else logs a warning and is ignored. Arguments override the environment. A later call replaces the earlier
 configuration for records exported afterwards. `OTEL_SERVICE_NAME` and
@@ -361,17 +351,29 @@ Service.
 
 ## Logs
 
-Each process writes its logs to standard output. The SDK includes `lk.sdk.version`
-on every log record. It reads `lk.agent_version` from `LIVEKIT_DEPLOYED_AGENT_VERSION`,
-then falls back to `LIVEKIT_AGENT_VERSION`. It reads `lk.deployment_id` from
-`LIVEKIT_AGENT_DEPLOYMENT`. It omits missing values. Fields in `ctx.log_context_fields`
-override these defaults. Fields in `extra` take precedence over both.
+Each process writes its logs to standard output; every record a job writes
+carries its `room_id`, `job_id` and agent identity. A record written for a
+conversation thread also carries `lk.thread_id`: the job's thread, an A2A
+turn's, or the one a run's or session's own storage opened. The key is omitted
+until the thread is resolved and when there is none; once one is resolved it
+replaces an `lk.thread_id` passed in `extra`. Spans carry the same key.
 
-Only the SDK sets `lk.thread_id` and `lk.channel` on structured logs. Cloud metrics use the job's
-resolved thread because the exporter aggregates measurements per job.
+A record written for a request also carries `lk.channel`, with or without a
+thread:
 
-The SDK uses `lk.pii.room_name` for the room name unless the application supplies
-its own `room` field. The OS thread ID on shutdown warnings uses `thread_id`.
+| Source | `lk.channel` |
+| --- | --- |
+| Call | the channel its dispatch names (`voice`, `chat`, `phone`, `sms`, `email`, `a2a`), else `voice` |
+| Text run that no request started | `chat` |
+| A2A delegation | `delegation` |
+| A2A message | the non-empty string it names (`sms`, `whatsapp`, `email`, or your own) |
+| A2A message that names none | `a2a` |
+
+A batch of messages is on its last message's channel, and a run started inside
+a request is on that request's. Spans and LiveKit Cloud metrics carry the same
+key; the metrics sent to your own endpoint and Prometheus keep their labels.
+
+The SDK uses `lk.pii.room_name` for the room name.
 
 A job forwards records that reach the root logger to the application OTLP endpoint
 at `/v1/logs`. Set `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` to use a separate URL.

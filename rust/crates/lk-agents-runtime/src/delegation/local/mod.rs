@@ -328,7 +328,7 @@ impl Delegate {
             UPDATE_QUEUE,
             Some(crate::agent_run::output::Target::Delegate {
                 host: self.host.clone(),
-                cx: Arc::new(self.cx.clone()),
+                cx: Box::new(self.cx.clone()),
                 context: self.context.clone(),
             }),
         )

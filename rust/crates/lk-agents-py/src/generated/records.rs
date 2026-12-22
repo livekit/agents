@@ -3257,6 +3257,262 @@ pub mod agent_run {
     }
 }
 
+pub mod amd {
+    use pyo3::prelude::*;
+
+    // Declared in rust/crates/lk-agents-abi/src/voice/amd.rs.
+    static AMD_CATEGORY: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn amd_category_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::voice::amd::AmdCategory> {
+        let value = obj.extract::<::pyo3::pybacked::PyBackedStr>()?;
+        match &*value {
+            "human" => Ok(::lk_agents_abi::voice::amd::AmdCategory::Human),
+            "machine-ivr" => Ok(::lk_agents_abi::voice::amd::AmdCategory::MachineIvr),
+            "machine-vm" => Ok(::lk_agents_abi::voice::amd::AmdCategory::MachineVm),
+            "machine-unavailable" => {
+                Ok(::lk_agents_abi::voice::amd::AmdCategory::MachineUnavailable)
+            }
+            "uncertain" => Ok(::lk_agents_abi::voice::amd::AmdCategory::Uncertain),
+            other => Err(::pyo3::exceptions::PyValueError::new_err(format!(
+                "AMDCategory: {other:?} is not one of 'human', 'machine-ivr', 'machine-vm', 'machine-unavailable', 'uncertain'"
+            ))),
+        }
+    }
+
+    pub fn amd_category_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::voice::amd::AmdCategory,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let value = match value {
+            ::lk_agents_abi::voice::amd::AmdCategory::Human => "human",
+            ::lk_agents_abi::voice::amd::AmdCategory::MachineIvr => "machine-ivr",
+            ::lk_agents_abi::voice::amd::AmdCategory::MachineVm => "machine-vm",
+            ::lk_agents_abi::voice::amd::AmdCategory::MachineUnavailable => "machine-unavailable",
+            ::lk_agents_abi::voice::amd::AmdCategory::Uncertain => "uncertain",
+        };
+        crate::py_calls::call(
+            AMD_CATEGORY.import(py, "livekit.agents._generated.amd", "AMDCategory")?.as_any(),
+            (value,),
+            None,
+        )
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/voice/amd.rs.
+    static AMD_PREDICTION_EVENT: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn amd_prediction_event_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::voice::amd::AmdPrediction> {
+        let py = obj.py();
+        if !obj.is_instance(AMD_PREDICTION_EVENT.import(
+            py,
+            "livekit.agents._generated.amd",
+            "AMDPredictionEvent",
+        )?)? {
+            return Err(super::not_a(obj, "AMDPredictionEvent"));
+        }
+        Ok(::lk_agents_abi::voice::amd::AmdPrediction {
+            speech_duration: crate::py_values::attr_with(
+                obj,
+                "AMDPredictionEvent",
+                "speech_duration",
+                |v| {
+                    crate::py_values::extract_at::<::std::time::Duration>(
+                        v,
+                        "AMDPredictionEvent.speech_duration",
+                    )
+                },
+            )?,
+            category: crate::py_values::attr_with(obj, "AMDPredictionEvent", "category", |v| {
+                crate::generated::records::amd::amd_category_from_py(v)
+            })?,
+            reason: crate::py_values::attr_with(obj, "AMDPredictionEvent", "reason", |v| {
+                crate::py_values::str_from_py(v)
+            })?,
+            transcript: crate::py_values::attr_with(
+                obj,
+                "AMDPredictionEvent",
+                "transcript",
+                |v| v.extract::<::std::string::String>(),
+            )?,
+            delay: crate::py_values::attr_with(obj, "AMDPredictionEvent", "delay", |v| {
+                crate::py_values::extract_at::<::std::time::Duration>(v, "AMDPredictionEvent.delay")
+            })?,
+        })
+    }
+
+    pub fn amd_prediction_event_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::voice::amd::AmdPrediction,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::voice::amd::AmdPrediction {
+            speech_duration,
+            category,
+            reason,
+            transcript,
+            delay,
+        } = value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item(
+            "speech_duration",
+            ::pyo3::IntoPyObjectExt::into_bound_py_any(speech_duration, py)?,
+        )?;
+        kwargs.set_item(
+            "category",
+            crate::generated::records::amd::amd_category_to_py(py, category)?,
+        )?;
+        kwargs.set_item("reason", crate::py_values::str_to_py(py, &reason))?;
+        kwargs
+            .set_item("transcript", ::pyo3::IntoPyObjectExt::into_bound_py_any(transcript, py)?)?;
+        kwargs.set_item("delay", ::pyo3::IntoPyObjectExt::into_bound_py_any(delay, py)?)?;
+        crate::py_calls::call(
+            AMD_PREDICTION_EVENT
+                .import(py, "livekit.agents._generated.amd", "AMDPredictionEvent")?
+                .as_any(),
+            (),
+            Some(&kwargs),
+        )
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/voice/amd.rs.
+
+    pub fn detection_options_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::voice::amd::AmdDetectionOptions> {
+        let obj = obj.cast::<::pyo3::types::PyDict>().map_err(|_| super::not_a(obj, "dict"))?;
+        Ok(::lk_agents_abi::voice::amd::AmdDetectionOptions {
+            human_speech_threshold: match obj.get_item("human_speech_threshold")? {
+                Some(v) if !v.is_none() && !crate::py_values::is_not_given(&v)? => Some(
+                    (crate::py_values::number_from_py::<f64>(
+                        v.as_any(),
+                        "DetectionOptions.human_speech_threshold",
+                    ))?,
+                ),
+                _ => None,
+            },
+            human_silence_threshold: match obj.get_item("human_silence_threshold")? {
+                Some(v) if !v.is_none() && !crate::py_values::is_not_given(&v)? => Some(
+                    (crate::py_values::number_from_py::<f64>(
+                        v.as_any(),
+                        "DetectionOptions.human_silence_threshold",
+                    ))?,
+                ),
+                _ => None,
+            },
+            machine_silence_threshold: match obj.get_item("machine_silence_threshold")? {
+                Some(v) if !v.is_none() && !crate::py_values::is_not_given(&v)? => Some(
+                    (crate::py_values::number_from_py::<f64>(
+                        v.as_any(),
+                        "DetectionOptions.machine_silence_threshold",
+                    ))?,
+                ),
+                _ => None,
+            },
+            no_speech_threshold: match obj.get_item("no_speech_threshold")? {
+                Some(v) if !v.is_none() && !crate::py_values::is_not_given(&v)? => Some(
+                    (crate::py_values::number_from_py::<f64>(
+                        v.as_any(),
+                        "DetectionOptions.no_speech_threshold",
+                    ))?,
+                ),
+                _ => None,
+            },
+            timeout: match obj.get_item("timeout")? {
+                Some(v) if !v.is_none() && !crate::py_values::is_not_given(&v)? => Some(
+                    (crate::py_values::number_from_py::<f64>(
+                        v.as_any(),
+                        "DetectionOptions.timeout",
+                    ))?,
+                ),
+                _ => None,
+            },
+            max_endpointing_delay: match obj.get_item("max_endpointing_delay")? {
+                Some(v) if !v.is_none() && !crate::py_values::is_not_given(&v)? => Some(
+                    (crate::py_values::number_from_py::<f64>(
+                        v.as_any(),
+                        "DetectionOptions.max_endpointing_delay",
+                    ))?,
+                ),
+                _ => None,
+            },
+            prompt: match obj.get_item("prompt")? {
+                Some(v) if !v.is_none() && !crate::py_values::is_not_given(&v)? => {
+                    Some((v.as_any().extract::<::std::string::String>())?)
+                }
+                _ => None,
+            },
+        })
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/voice/amd.rs.
+
+    pub fn transcript_source_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::voice::amd::TranscriptSource> {
+        let value = obj.extract::<::pyo3::pybacked::PyBackedStr>()?;
+        match &*value {
+            "stt" => Ok(::lk_agents_abi::voice::amd::TranscriptSource::SessionStt),
+            "amd_stt" => Ok(::lk_agents_abi::voice::amd::TranscriptSource::AmdStt),
+            other => Err(::pyo3::exceptions::PyValueError::new_err(format!(
+                "TranscriptSource: {other:?} is not one of 'stt', 'amd_stt'"
+            ))),
+        }
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/voice/amd.rs.
+
+    pub fn amd_config_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::voice::amd::AmdConfigKwargs> {
+        let obj = obj.cast::<::pyo3::types::PyDict>().map_err(|_| super::not_a(obj, "dict"))?;
+        Ok(::lk_agents_abi::voice::amd::AmdConfigKwargs {
+            detection: {
+                let v = obj.get_item("detection")?.ok_or_else(|| {
+                    ::pyo3::exceptions::PyKeyError::new_err("AMDConfig.detection")
+                })?;
+                (crate::generated::records::amd::detection_options_from_py(v.as_any()))?
+            },
+            max_endpointing_delay: match obj.get_item("max_endpointing_delay")? {
+                Some(v) if !v.is_none() && !crate::py_values::is_not_given(&v)? => Some(
+                    (crate::py_values::number_from_py::<f64>(
+                        v.as_any(),
+                        "AMDConfig.max_endpointing_delay",
+                    ))?,
+                ),
+                _ => None,
+            },
+            source: match obj.get_item("source")? {
+                Some(v) if !v.is_none() && !crate::py_values::is_not_given(&v)? => {
+                    Some((crate::generated::records::amd::transcript_source_from_py(v.as_any()))?)
+                }
+                _ => None,
+            },
+            wait_until_finished: {
+                let v = obj.get_item("wait_until_finished")?.ok_or_else(|| {
+                    ::pyo3::exceptions::PyKeyError::new_err("AMDConfig.wait_until_finished")
+                })?;
+                (v.as_any().extract::<bool>())?
+            },
+            interrupt_on_machine: {
+                let v = obj.get_item("interrupt_on_machine")?.ok_or_else(|| {
+                    ::pyo3::exceptions::PyKeyError::new_err("AMDConfig.interrupt_on_machine")
+                })?;
+                (v.as_any().extract::<bool>())?
+            },
+            ivr_detection: {
+                let v = obj.get_item("ivr_detection")?.ok_or_else(|| {
+                    ::pyo3::exceptions::PyKeyError::new_err("AMDConfig.ivr_detection")
+                })?;
+                (v.as_any().extract::<bool>())?
+            },
+        })
+    }
+}
+
 pub mod avatar {
     use pyo3::prelude::*;
 
@@ -5330,6 +5586,13 @@ pub mod cli {
                     "connect_addr",
                     |v| v.extract::<::std::string::String>(),
                 )?,
+                endpoint: crate::py_values::attr_with(obj, "CliArgsConsole", "endpoint", |v| {
+                    if v.is_none() {
+                        Ok(None)
+                    } else {
+                        (v.extract::<::std::string::String>()).map(Some)
+                    }
+                })?,
                 record: crate::py_values::attr_with(obj, "CliArgsConsole", "record", |v| {
                     v.extract::<bool>()
                 })?,
@@ -5384,11 +5647,18 @@ pub mod cli {
                     Some(&kwargs),
                 )
             }
-            ::lk_agents_abi::cli::CliArgs::Console { connect_addr, record } => {
+            ::lk_agents_abi::cli::CliArgs::Console { connect_addr, endpoint, record } => {
                 let kwargs = ::pyo3::types::PyDict::new(py);
                 kwargs.set_item(
                     "connect_addr",
                     ::pyo3::IntoPyObjectExt::into_bound_py_any(connect_addr, py)?,
+                )?;
+                kwargs.set_item(
+                    "endpoint",
+                    match endpoint {
+                        None => py.None().into_bound(py),
+                        Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+                    },
                 )?;
                 kwargs
                     .set_item("record", ::pyo3::IntoPyObjectExt::into_bound_py_any(record, py)?)?;
@@ -17350,6 +17620,10 @@ pub mod session_options {
                 }
                 None => ::lk_agents_abi::Maybe::NotGiven,
             },
+            ivr_detection: match obj.get_item("_ivr_detection")? {
+                Some(v) if !crate::py_values::is_not_given(&v)? => (v.as_any().extract::<bool>())?,
+                _ => false,
+            },
             user_away_timeout: match obj.get_item("user_away_timeout")? {
                 Some(v) if !crate::py_values::is_not_given(&v)? => {
                     (if v.as_any().is_none() {
@@ -17704,6 +17978,7 @@ pub mod session_options {
             endpointing_overrides,
             max_tool_steps,
             min_consecutive_speech_delay,
+            ivr_detection,
             user_away_timeout,
             transcription_timeout,
             final_transcript_timeout,
@@ -17766,6 +18041,10 @@ pub mod session_options {
         dict.set_item(
             "min_consecutive_speech_delay",
             ::pyo3::IntoPyObjectExt::into_bound_py_any(min_consecutive_speech_delay, py)?,
+        )?;
+        dict.set_item(
+            "ivr_detection",
+            ::pyo3::IntoPyObjectExt::into_bound_py_any(ivr_detection, py)?,
         )?;
         dict.set_item(
             "user_away_timeout",
@@ -19434,6 +19713,9 @@ pub mod session_wire {
             }
             ::lk_agents_abi::voice::events::HostWire::AgentFalseInterruption(x) => {
                 crate::generated::records::events::agent_false_interruption_event_to_py(py, x)?
+            }
+            ::lk_agents_abi::voice::events::HostWire::AmdResult(x) => {
+                crate::generated::records::amd::amd_prediction_event_to_py(py, x)?
             }
             ::lk_agents_abi::voice::events::HostWire::ItemAdded(x) => {
                 crate::generated::records::session_wire::item_added_wire_to_py(py, x)?
@@ -21414,7 +21696,6 @@ pub mod storage_turn {
             partition_key,
             message,
             batch,
-            channel,
             delegated,
             history,
             state,
@@ -21446,13 +21727,6 @@ pub mod storage_turn {
                     .collect::<PyResult<Vec<_>>>()?,
             )?
             .into_any(),
-        )?;
-        kwargs.set_item(
-            "channel",
-            match channel {
-                None => py.None().into_bound(py),
-                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
-            },
         )?;
         kwargs.set_item("delegated", ::pyo3::IntoPyObjectExt::into_bound_py_any(delegated, py)?)?;
         kwargs.set_item(
@@ -23148,58 +23422,6 @@ pub mod telemetry {
     use pyo3::prelude::*;
 
     // Declared in rust/crates/lk-agents-abi/src/telemetry/host.rs.
-    static PROCESS_FIELDS: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
-        ::pyo3::sync::PyOnceLock::new();
-
-    pub fn process_fields_to_py<'py>(
-        py: Python<'py>,
-        value: ::lk_agents_abi::telemetry::host::ProcessFields,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let ::lk_agents_abi::telemetry::host::ProcessFields {
-            sdk_version,
-            cloud_agent_id,
-            deployment_id,
-            log_fields,
-        } = value;
-        let kwargs = ::pyo3::types::PyDict::new(py);
-        kwargs.set_item(
-            "sdk_version",
-            ::pyo3::IntoPyObjectExt::into_bound_py_any(sdk_version, py)?,
-        )?;
-        kwargs.set_item(
-            "cloud_agent_id",
-            match cloud_agent_id {
-                None => py.None().into_bound(py),
-                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
-            },
-        )?;
-        kwargs.set_item(
-            "deployment_id",
-            match deployment_id {
-                None => py.None().into_bound(py),
-                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
-            },
-        )?;
-        kwargs.set_item("log_fields", {
-            let d = ::pyo3::types::PyDict::new(py);
-            for (k, x) in log_fields {
-                d.set_item(
-                    ::pyo3::IntoPyObjectExt::into_bound_py_any(k, py)?,
-                    ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
-                )?;
-            }
-            d.into_any()
-        })?;
-        crate::py_calls::call(
-            PROCESS_FIELDS
-                .import(py, "livekit.agents._generated.telemetry", "ProcessFields")?
-                .as_any(),
-            (),
-            Some(&kwargs),
-        )
-    }
-
-    // Declared in rust/crates/lk-agents-abi/src/telemetry/host.rs.
     pub fn ended_span_from_py(
         obj: &pyo3::Bound<'_, pyo3::PyAny>,
     ) -> pyo3::PyResult<::lk_agents_abi::telemetry::host::EndedSpan> {
@@ -24063,34 +24285,6 @@ pub mod telemetry {
                 v.extract::<::std::string::String>()
             })?,
         })
-    }
-
-    pub fn report_job_to_py<'py>(
-        py: Python<'py>,
-        value: ::lk_agents_abi::telemetry::report::ReportJob,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let ::lk_agents_abi::telemetry::report::ReportJob {
-            job_id,
-            room_id,
-            room,
-            agent_name,
-            sdk_version,
-        } = value;
-        let kwargs = ::pyo3::types::PyDict::new(py);
-        kwargs.set_item("job_id", ::pyo3::IntoPyObjectExt::into_bound_py_any(job_id, py)?)?;
-        kwargs.set_item("room_id", ::pyo3::IntoPyObjectExt::into_bound_py_any(room_id, py)?)?;
-        kwargs.set_item("room", ::pyo3::IntoPyObjectExt::into_bound_py_any(room, py)?)?;
-        kwargs
-            .set_item("agent_name", ::pyo3::IntoPyObjectExt::into_bound_py_any(agent_name, py)?)?;
-        kwargs.set_item(
-            "sdk_version",
-            ::pyo3::IntoPyObjectExt::into_bound_py_any(sdk_version, py)?,
-        )?;
-        crate::py_calls::call(
-            REPORT_JOB.import(py, "livekit.agents._generated.telemetry", "ReportJob")?.as_any(),
-            (),
-            Some(&kwargs),
-        )
     }
 }
 
@@ -28957,6 +29151,10 @@ pub mod voice_session {
         ::pyo3::sync::PyOnceLock::new();
     static VOICE_COMMAND_ORIGIN_HOOK: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
         ::pyo3::sync::PyOnceLock::new();
+    static VOICE_COMMAND_ORIGIN_AMD: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+    static VOICE_COMMAND_ORIGIN_IVR: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
 
     pub fn voice_command_origin_from_py(
         obj: &Bound<'_, PyAny>,
@@ -29011,9 +29209,23 @@ pub mod voice_session {
                 })?,
             });
         }
+        if obj.is_instance(VOICE_COMMAND_ORIGIN_AMD.import(
+            py,
+            "livekit.agents._generated.voice_session",
+            "VoiceCommandOriginAmd",
+        )?)? {
+            return Ok(::lk_agents_abi::voice::session::VoiceCommandOrigin::Amd);
+        }
+        if obj.is_instance(VOICE_COMMAND_ORIGIN_IVR.import(
+            py,
+            "livekit.agents._generated.voice_session",
+            "VoiceCommandOriginIvr",
+        )?)? {
+            return Ok(::lk_agents_abi::voice::session::VoiceCommandOrigin::Ivr);
+        }
         Err(super::not_a(
             obj,
-            "VoiceCommandOriginHost | VoiceCommandOriginTool | VoiceCommandOriginHook",
+            "VoiceCommandOriginHost | VoiceCommandOriginTool | VoiceCommandOriginHook | VoiceCommandOriginAmd | VoiceCommandOriginIvr",
         ))
     }
 
@@ -29078,6 +29290,20 @@ pub mod voice_session {
                     Some(&kwargs),
                 )
             }
+            ::lk_agents_abi::voice::session::VoiceCommandOrigin::Amd => crate::py_calls::call(
+                VOICE_COMMAND_ORIGIN_AMD
+                    .import(py, "livekit.agents._generated.voice_session", "VoiceCommandOriginAmd")?
+                    .as_any(),
+                (),
+                None,
+            ),
+            ::lk_agents_abi::voice::session::VoiceCommandOrigin::Ivr => crate::py_calls::call(
+                VOICE_COMMAND_ORIGIN_IVR
+                    .import(py, "livekit.agents._generated.voice_session", "VoiceCommandOriginIvr")?
+                    .as_any(),
+                (),
+                None,
+            ),
         }
     }
 

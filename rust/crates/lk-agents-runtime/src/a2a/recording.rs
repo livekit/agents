@@ -9,7 +9,6 @@ use lk_agents_abi::a2a::turn::RunRecording;
 use lk_agents_abi::a2a::turn::{HandlerOutput, TurnContext};
 use lk_agents_abi::telemetry::policy::{SHUTDOWN_TIMEOUT_SECONDS, UPLOAD_TIMEOUT_SECONDS};
 use lk_agents_abi::telemetry::report::{RecordingOptions, RecordingRequest};
-use lk_agents_abi::telemetry::spans::common::ConversationAttributes;
 use lk_agents_abi::{ChatItem, ChatMessage, Clock, Role, Spawner, unix_secs};
 use lk_agents_net::export::otlp::{CloudEndpoint, CloudRecording, Exporter, SessionIdentity};
 use lk_agents_net::export::session_report::{self, ReportOutputs};
@@ -52,7 +51,7 @@ impl HandlerRecording {
     pub(super) fn new(
         target: Arc<Target>,
         endpoint: String,
-        parent: Option<SpanContext>,
+        cx: &Cx,
         ctx: &TurnContext,
     ) -> Option<Self> {
         let exporter = lk_agents_net::export::exporter()?;
@@ -63,14 +62,14 @@ impl HandlerRecording {
         let mut handler = Self {
             target,
             endpoint,
-            parent,
+            parent: cx.span(),
             exporter,
             first: Mutex::new(None),
             prior_ids: Arc::new(
                 ctx.history.iter().map(|row| row.payload.id().to_owned()).collect(),
             ),
             thread: ctx.thread_id.clone(),
-            channel: ctx.channel.clone(),
+            channel: cx.channel().map(str::to_owned),
         };
         *handler.first.get_mut() = Some(handler.open());
         Some(handler)
@@ -124,7 +123,8 @@ impl HandlerRecording {
             SessionIdentity {
                 job_id: Some(key.0.clone()),
                 agent_name: Some(self.endpoint.clone()),
-                thread: Some(self.thread.clone()),
+                thread_id: Some(self.thread.clone()),
+                channel: self.channel.clone(),
                 ..Default::default()
             },
         );
@@ -133,7 +133,8 @@ impl HandlerRecording {
             prior_ids: self.prior_ids.clone(),
             exporter: self.exporter.clone(),
             key,
-            conversation: ConversationAttributes::new(Some(&self.thread), self.channel.as_deref()),
+            thread: self.thread.clone(),
+            channel: self.channel.clone(),
             options: Mutex::new(None),
             pending: Default::default(),
             started_at: unix_secs(target.clock.wall()),
@@ -155,7 +156,8 @@ struct Recording {
     prior_ids: Arc<HashSet<String>>,
     exporter: Arc<Exporter>,
     key: JobKey,
-    conversation: ConversationAttributes,
+    thread: String,
+    channel: Option<String>,
     options: Mutex<Option<RecordingOptions>>,
     started_at: f64,
     endpoint: String,
@@ -171,12 +173,14 @@ impl RunRecording for Recording {
         self.exporter.update_job(&self.key, options, false);
     }
 
-    fn context(&self, root: Cx) -> Cx {
-        let parent = root.span().or(self.parent);
-        root.continuing(parent)
+    fn context(&self, run: Cx) -> Cx {
+        let parent = run.span().or(self.parent);
+        // The run's own thread and channel win: its store can be bound to another thread.
+        let turn = run.clone().with_thread(Some(&self.thread));
+        turn.with_channel(self.channel.as_deref())
+            .in_request(&run)
+            .continuing(parent)
             .with_job(Some(self.key.clone()))
-            .with_thread(self.conversation.lk_thread_id.as_deref())
-            .with_channel(self.conversation.channel.as_deref())
     }
 
     fn progress(&self, result: &lk_agents_abi::agent::run::RunResult) {
@@ -239,10 +243,6 @@ impl Recording {
         let target = self.target.clone();
         target.tasks.spawn(&*target.spawner, "A2A session report", async move {
             let outputs = ReportOutputs {
-                conversation: ConversationAttributes::new(
-                    self.conversation.lk_thread_id.as_deref(),
-                    self.conversation.channel.as_deref(),
-                ),
                 exporter: Some(&self.exporter),
                 cloud: Some(&self.target.cloud),
                 clock: &*self.target.clock,

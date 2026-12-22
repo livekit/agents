@@ -54,10 +54,8 @@ impl Input for Fake {
 }
 async fn owner(held: bool) -> (RunStream, Arc<RunResources>, Arc<State>, mpsc::Sender<Message>) {
     let env = ProcessEnv::current_runtime();
-    let resources = Arc::new(
-        RunResources::new(&env, None, None, None, "agent".into(), vec![], env.tracer.root())
-            .unwrap(),
-    );
+    let resources =
+        Arc::new(RunResources::new(&env, None, None, None, "agent".into(), vec![]).unwrap());
     resources.open().unwrap().await.unwrap();
     let stream = RunStream::new(&env);
     stream.enter().unwrap();
@@ -72,44 +70,10 @@ async fn owner(held: bool) -> (RunStream, Arc<RunResources>, Arc<State>, mpsc::S
     });
     let (send, messages) = mpsc::channel(8);
     stream
-        .bind(resources.clone(), |_| Ok(Box::new(Fake { state: state.clone(), messages })))
+        .bind(resources.clone(), || Ok(Box::new(Fake { state: state.clone(), messages })))
         .unwrap();
     (stream, resources, state, send)
 }
-
-#[tokio::test]
-async fn text_execution_inherits_log_fields_without_enabling_job_recording() {
-    use crate::telemetry;
-
-    let env = ProcessEnv::current_runtime();
-    for job in [Some(telemetry::JobKey("AJ_caller".into())), None] {
-        let caller = env.tracer.root().with_job(job.clone());
-        let resources = Arc::new(
-            RunResources::new(&env, None, None, None, "agent".into(), vec![], caller.clone())
-                .unwrap(),
-        );
-        resources.open().unwrap().await.unwrap();
-        let stream = RunStream::new(&env);
-        stream.enter().unwrap();
-        // Inspect the execution context at bind, then exercise startup rollback.
-        let result = stream.bind(resources, |cx| {
-            assert!(cx.job().is_none());
-            let mut logged = None;
-            telemetry::logs::with(cx.attribution(), || {
-                telemetry::logs::current().unwrap().log_fields(|key, value| {
-                    if key == telemetry::log_keys::JOB_ID {
-                        logged = Some(value.to_owned());
-                    }
-                });
-            });
-            assert_eq!(logged.as_deref(), job.as_ref().map(|key| key.0.as_str()));
-            Err(Invalid("stop after binding".into()))
-        });
-        assert_eq!(result.unwrap_err().0, "stop after binding");
-        assert_eq!(caller.job(), job.as_ref());
-    }
-}
-
 fn finished() -> Message {
     Message::Terminal(StreamOutcome::Run(RunUpdate::Finished(Box::new(RunSettled {
         result: RunResult {
@@ -304,10 +268,8 @@ async fn a_hung_resource_close_is_bounded_by_the_teardown_deadline() {
     let env = ProcessEnv::current_runtime();
     let lifetime = Arc::new(crate::toolsets::lifetime::Lifetime::new(&env));
     let hooks = vec![Arc::new(HungClose(lifetime)) as _];
-    let resources = Arc::new(
-        RunResources::new(&env, None, None, None, "agent".into(), hooks, env.tracer.root())
-            .unwrap(),
-    );
+    let resources =
+        Arc::new(RunResources::new(&env, None, None, None, "agent".into(), hooks).unwrap());
     resources.open().unwrap().await.unwrap();
     let stream = RunStream::new(&env);
     stream.enter().unwrap();
@@ -321,7 +283,7 @@ async fn a_hung_resource_close_is_bounded_by_the_teardown_deadline() {
         deliveries: Mutex::default(),
         usage: lk_agents_net::signal::signal(Usage::default()).0,
     });
-    stream.bind(resources, |_| Ok(Box::new(Fake { state, messages }))).unwrap();
+    stream.bind(resources, || Ok(Box::new(Fake { state, messages }))).unwrap();
     let limit = lk_agents_abi::HOST_TEARDOWN_TIMEOUT * 3;
     let closed = tokio::time::timeout(limit, stream.aclose()).await;
     assert!(matches!(closed, Ok(Err(_))), "the close outlived its deadline: {closed:?}");

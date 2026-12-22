@@ -65,6 +65,7 @@ job_entrypoint                          job dispatch to entrypoint exit; events 
 │   ├── keyterm_detection > llm_request outside a reply
 │   ├── pause_agent_activity, resume_agent_activity
 │   ├── update_agent > drain_agent_activity > on_exit, start_agent_activity > on_enter
+│   ├── amd > llm_request
 │   ├── event_loop_blocked
 │   ├── rpc_handler
 │   └── session_close > drain_agent_activity > on_exit
@@ -127,6 +128,7 @@ keep true:
 | `realtime_inference`, `realtime_metrics` | realtime TTFT and tokens |
 | `function_tool` | tool stage; tool time per turn; Agent Insights tool duration |
 | `eou_detection` | end-of-turn stage |
+| `amd` | answering-machine rows in the transcript |
 | lifecycle spans (`session_start`, `session_close`, `update_agent`, `job_shutdown`, `rpc_*`, `event_loop_blocked`) | activity rows with titles from their attributes |
 | any other direct child of a container | an activity row titled by its name, colored by substring (`llm`, `tts`, `stt`, `eou`, `tool`, `speaking`) |
 
@@ -168,9 +170,9 @@ set.
 
 | Key | Type | When |
 | --- | --- | --- |
-| `lk.channel` | string | `voice` for calls or the resolved A2A message channel. `text` for standalone text runs. |
-| `lk.thread_id` | string | The conversation thread ID on spans, structured logs and exported logs. Omitted before storage resolves a thread and when no thread exists. |
 | `gen_ai.conversation.id` | string | start: the conversation's thread id (`AT_...`) on every span of a call or text run, the job's startup spans included; the room session id (`RM_...`) for a call without a thread |
+| `lk.thread_id` | string | the conversation thread (`AT_...`) the span's entry resolved: the job's, an A2A turn's own, or the one a run's or session's storage opened. Omitted before it resolves and when no thread exists; never the room session id. Also on a job's Cloud measurements and report records, and on log lines |
+| `lk.channel` | string | the channel the span's request arrived on: the channel a call's dispatch names (`voice`, `chat`, `phone`, `sms`, `email`, `a2a`), else `voice`; `chat` for a run no request started, `delegation` for an A2A delegation, else the non-empty string an A2A message names (`sms`, `whatsapp`, `email`, a custom one) or `a2a`. A batch is on its last message's channel, a live handler on its own message's, a nested run on its caller's. Independent of the thread. Also on a job's Cloud measurements and report records, and on log lines; application metrics and Prometheus keep their labels |
 | job identity (Destinations, internals) | string, bool | start, stamped by the destination |
 | `error.type`, `exception.type`, `exception.message`, `exception.stacktrace`; event `exception` | string | on a recorded failure ([Errors](telemetry.md#errors)) |
 | `lk.cancelled` | bool | end: a `ScopedSpan` dropped without `end` |
@@ -243,6 +245,7 @@ and `user_state_changed` (`lk.old_state`, `lk.new_state`),
 | `event_loop_blocked` | the job's first `agent_session`, else the span current when the loop's watch opened | `lk.blocking.duration`, `lk.blocking.threshold` (s), `lk.blocking.severity` (`warning`, `error`), `lk.blocking.stack` (the loop thread's 20 deepest frames, `function (file:line)`, when py-spy can read them), `lk.blocking.import` (the file being imported, if any), `lk.blocking.suppressed` (int); error status at `error` severity; at most 30 per minute; see [Event-loop stalls](telemetry.md#event-loop-stalls) |
 | `rpc_handler` (kind `SERVER`) | `agent_session`, else `job_entrypoint` before the session starts | `rpc.method`, `lk.rpc.request_id`, `lk.rpc.caller_identity`, `lk.rpc.response_timeout` (s), `lk.rpc.handler_registered` (bool), `lk.rpc.payload_size` (int, bytes), `lk.pii.rpc.payload` (first 1024 characters); `lk.rpc.error_code` (int) on error, the SDK's cancel reason (`RESPONSE_TIMEOUT`, `RECIPIENT_DISCONNECTED`) when it cancelled the handler; `lk.rpc.response_size`, `lk.pii.rpc.response` on success |
 | `rpc_call` (kind `CLIENT`) | current | `rpc.method`, `lk.rpc.destination_identity`, `lk.rpc.payload_size`, `lk.pii.rpc.payload`, `lk.rpc.response_timeout`; `lk.rpc.error_code` on error; `lk.rpc.response_size`, `lk.pii.rpc.response` on success |
+| `amd` | `agent_session` | at the verdict: `lk.amd.category` (string), `lk.amd.reason`, `lk.amd.speech_duration`, `lk.amd.delay` (double, s), `lk.pii.amd.transcript` |
 | `keyterm_detection` | the replying `agent_turn`, else `agent_session` | `gen_ai.request.model`, `gen_ai.provider.name` at start; `lk.keyterms.count`, `lk.keyterms.added`, `lk.keyterms.removed` (int) at end |
 
 ### User turn
@@ -340,11 +343,7 @@ step's start, `preemptive_generation_discarded` (`lk.speech_id`).
 
 ### Metrics
 
-Cloud call measurements carry the job identity and `lk.channel=voice`. Once storage resolves a thread, Cloud
-adds `lk.thread_id` to each data point. Application OTLP metrics
-and Prometheus omit both labels.
-
-The `M` labels are `model_provider`
+Cloud measurements carry the job identity; the `M` labels are `model_provider`
 and `model_name`, the `G` labels `gen_ai.operation.name`, `gen_ai.provider.name`,
 `gen_ai.request.model` and `gen_ai.response.model`.
 

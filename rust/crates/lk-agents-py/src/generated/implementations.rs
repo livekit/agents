@@ -89,7 +89,6 @@ impl super::Implementations for Selected {
     type FallbackStt = ::lk_agents_runtime::inference::fallback::FallbackStt;
     type InferenceStt = ::lk_agents_runtime::inference::stt::GatewayStt;
     type SttStreamAdapter = ::lk_agents_runtime::inference::stt::stream_adapter::StreamAdapter;
-    type HostAttribution = ::lk_agents_runtime::net::export::host::HostAttribution;
     type HostSpan = ::lk_agents_runtime::net::export::host::HostSpan;
     type Telemetry = ::lk_agents_runtime::telemetry::Telemetry;
     type LoopWatch = crate::py_stall::LoopWatch;
@@ -131,6 +130,7 @@ impl super::Implementations for Selected {
     type WebSocketMux = ::lk_agents_runtime::inference::websocket::Mux;
     type WebSocketPacing = ::lk_agents_runtime::inference::websocket::Pacing;
     type InferenceVad = ::lk_agents_runtime::inference::vad::LocalVad;
+    type AmdFunctions = ::lk_agents_runtime::voice::AmdRules;
     type HostAudioReceiver = ::lk_agents_runtime::avatar::host_receiver::HostAudioReceiver;
     type DataStreamAudioOutput = ::lk_agents_runtime::avatar::output::DataStreamAudioOutput;
     type DataStreamAudioReceiver = ::lk_agents_runtime::avatar::receiver::DataStreamAudioReceiver;

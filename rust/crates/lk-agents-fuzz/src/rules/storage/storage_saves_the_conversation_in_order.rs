@@ -119,6 +119,7 @@ fn added_from(item: ChatItem, source: Source) -> SessionEvent {
         agent: "agent".into(),
         source,
         visibility: Visibility::Both,
+        presents: Vec::new(),
     }
 }
 

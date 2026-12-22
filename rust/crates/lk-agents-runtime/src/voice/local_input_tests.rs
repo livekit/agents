@@ -245,3 +245,99 @@ async fn held_local_response(revise: bool) {
     handle.api.send(Command::Close(Close::default())).unwrap();
     runtime.run().await;
 }
+
+/// A runtime whose conversation holds the spoken question and its open request, the question's
+/// event queued for the host with the request it presents.
+async fn question_told_to_the_host(
+    name: &str,
+) -> (VoiceRuntime, crate::voice::session::SessionHandle, String) {
+    use lk_agents_voice::agent::{Source, Visibility};
+    use lk_agents_voice::agent_session::VoiceHostEvent;
+    use lk_agents_voice::agent_session::effects::VoiceEffect;
+    use lk_agents_voice::agent_session::machine::activity::scheduling::SpeechId;
+    use lk_agents_voice::events::SessionEvent;
+    let (mut runtime, mut handle, _steps) = crate::voice::tests::session(name).await;
+    let question = ChatMessage::text("heard-question", Role::Assistant, "Which date?", UNIX_EPOCH);
+    select(&mut runtime, "agent", None);
+    let history = vec![question.clone().into()];
+    runtime.handle(
+        VoiceEvent::StorageReloaded {
+            read: Vec::new(),
+            history: lk_agents_abi::voice::store::VoiceHistory {
+                items: history.clone(),
+                stored: history,
+                revision: (1, 1),
+                ..Default::default()
+            },
+        }
+        .into(),
+        runtime.shared.time.read(),
+    );
+    let mut state = runtime.conversation_snapshot().unwrap();
+    let agent_id = state.root_frame_id.value.clone();
+    input::apply(
+        &mut state,
+        vec![SessionInputCommand::Retain {
+            agent_id: agent_id.clone(),
+            request_id: "question".into(),
+            input: Box::new(AgentInputRequest {
+                state: InputRequestState::Open,
+                source_message: question.clone(),
+                response_message: None,
+                origin: None,
+                presented_message_id: None,
+            }),
+        }],
+    )
+    .unwrap();
+    runtime.session_sink.as_ref().unwrap().stage_voice(state).unwrap();
+    while handle.events.try_recv().is_some() {}
+    runtime.perform_voice(vec![VoiceEffect::Host(VoiceHostEvent::Session(
+        SessionEvent::ConversationItemAdded {
+            item: Box::new(question.clone().into()),
+            agent: "agent".into(),
+            source: Source::Reply { speech: SpeechId(1), step: 1 },
+            visibility: Visibility::Both,
+            presents: vec![InputRequestRef::Agent { agent_id, request_id: "question".into() }],
+        },
+    ))]);
+    (runtime, handle, question.id)
+}
+
+fn presented(state: &lk_agents_abi::session::snapshot::SessionSnapshot) -> Option<String> {
+    state.frames[&state.root_frame_id].input_requests["question"].presented_message_id.clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_reads_presented_only_once_the_host_holds_it() {
+    let (mut runtime, mut handle, question) =
+        question_told_to_the_host("presented-after-the-host").await;
+    // The question's event waits for the host: nothing it can read holds the question yet.
+    assert_eq!(presented(&runtime.conversation_snapshot().unwrap()), None);
+
+    // The host's drain takes the event; until it asks for the next one, it is still adding the
+    // question to the history it serves.
+    let (_, delivering) = handle.events.try_recv().expect("the question's event was sent");
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(1), runtime.serve()).await;
+    assert_eq!(presented(&runtime.conversation_snapshot().unwrap()), None);
+
+    // The host holds the question: the session reads it presented.
+    drop(delivering);
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(1), runtime.serve()).await;
+    assert_eq!(presented(&runtime.conversation_snapshot().unwrap()), Some(question));
+    handle.api.send(Command::Close(Close::default())).unwrap();
+    runtime.run().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn hanging_up_as_the_question_ends_keeps_its_receipt() {
+    let (mut runtime, mut handle, question) =
+        question_told_to_the_host("presented-then-hung-up").await;
+    // The person hangs up before the host has taken the question's event.
+    handle.api.send(Command::Close(Close::default())).unwrap();
+    let host = tokio::spawn(async move { while handle.events.recv().await.is_some() {} });
+    runtime.run().await;
+    host.abort();
+    let saved = runtime.session_sink.as_ref().unwrap().restore().unwrap().unwrap();
+    assert_eq!(presented(&saved), Some(question), "the heard question is not asked again");
+}

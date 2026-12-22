@@ -163,9 +163,6 @@ class _core_ContextActivation:
         routing_state: object | None,
         read_only: bool,
     ) -> Self: ...
-    @property
-    def resolved_thread_id(self) -> str | None:
-        """The partition opened by storage. In-memory activations have no thread."""
     async def load(
         self,
         scope_id: str,

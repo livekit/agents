@@ -17,6 +17,7 @@ use lk_agents_abi::worker::http::{
     EndpointRequest, ExchangeError, ExchangeEvent, ExchangeMessage, HttpExchange, HttpScheme,
     RequestHead,
 };
+use lk_agents_storage::shortuuid;
 use lk_agents_storage::testing::{Backend, Store};
 use serde_json::{Value, json};
 
@@ -74,15 +75,17 @@ host!(BurstHost, |_ctx, turn| {
 });
 
 fn principal(write: bool) -> AuthPrincipal {
+    scoped_principal("customer:42", write)
+}
+
+fn thread_grant(scope: &str, write: bool) -> AuthGrant {
+    AuthGrant { scope: scope.into(), create: true, write, read: true, ..Default::default() }
+}
+
+fn scoped_principal(scope: &str, write: bool) -> AuthPrincipal {
     AuthPrincipal {
         kind: PrincipalKind::Grant,
-        grant: Some(AuthGrant {
-            scope: "customer:42".into(),
-            create: true,
-            write,
-            read: true,
-            ..Default::default()
-        }),
+        grant: Some(thread_grant(scope, write)),
         identity: "caller".into(),
         claims: Default::default(),
         endpoint_call: false,
@@ -121,12 +124,14 @@ fn body(method: &str, params: Value) -> Vec<u8> {
 async fn create_requires_write_before_allocating_a_thread(backend: Backend) {
     let store = backend.store(Default::default()).await;
     let door = door(&store, Arc::new(Host));
-    let response = door.dispatch(body("SendMessage", json!({"message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hello"}]}})), principal(false), None, None, None, None, None).await;
+    let scope = shortuuid("customer:");
+    let caller = scoped_principal(&scope, false);
+    let response = door.dispatch(body("SendMessage", json!({"message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "hello"}]}})), caller, None, None, None, None, None).await;
     assert!(matches!(response.next().await, Err(DoorError::Auth(_))));
     let listed = store
         .storage
         .list_threads(livekit_protocol::agent::agent_thread::ListRequest {
-            scope: "customer:42".into(),
+            scope,
             ..Default::default()
         })
         .await
@@ -555,19 +560,28 @@ async fn the_card_publishes_where_the_request_reached_the_endpoint(backend: Back
     store.close().await;
 }
 
+fn thread_authorization(scope: &str) -> String {
+    let grant =
+        credentials().thread_grant_token(thread_grant(scope, true), "caller".into(), 60).unwrap();
+    format!("Bearer {grant}")
+}
+
 // Catches: a payload over the budget buffered whole or reaching the turn.
 async fn a_body_over_the_budget_is_refused_before_any_turn(backend: Backend) {
     let store = backend.store(Default::default()).await;
     let door = door(&store, Arc::new(Host));
     let chunk = vec![b' '; MAX_PAYLOAD_BYTES / 4];
     let body = vec![chunk.clone(), chunk.clone(), chunk.clone(), chunk, vec![b' ']];
-    let answer = exchange(&door, node_authorized(), "POST", "/desk/v1", &[], body).await;
+    let scope = shortuuid("customer:");
+    let authorization = thread_authorization(&scope);
+    let headers = [("authorization", authorization.as_str())];
+    let answer = exchange(&door, node_authorized(), "POST", "/desk/v1", &headers, body).await;
     assert_eq!(answer.status, 200);
     assert_eq!(answer.json()["error"]["code"], -32602);
     let listed = store
         .storage
         .list_threads(livekit_protocol::agent::agent_thread::ListRequest {
-            scope: "customer:42".into(),
+            scope,
             ..Default::default()
         })
         .await
@@ -581,20 +595,7 @@ async fn a_body_over_the_budget_is_refused_before_any_turn(backend: Backend) {
 async fn a_streaming_method_answers_sse_and_echoes_the_extension(backend: Backend) {
     let store = backend.store(Default::default()).await;
     let door = door(&store, Arc::new(Host));
-    let grant = credentials()
-        .thread_grant_token(
-            AuthGrant {
-                scope: "customer:42".into(),
-                create: true,
-                write: true,
-                read: true,
-                ..Default::default()
-            },
-            "caller".into(),
-            60,
-        )
-        .unwrap();
-    let authorization = format!("Bearer {grant}");
+    let authorization = thread_authorization("customer:42");
     let message = |method: &str, id: &str| {
         vec![body(
             method,

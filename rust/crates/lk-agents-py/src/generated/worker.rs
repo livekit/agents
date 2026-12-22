@@ -50,17 +50,14 @@ pub fn room_join_token(
     ttl: JoinTokensRoomJoinTokenTtlInput,
 ) -> PyResult<::std::string::String> {
     crate::py_calls::check_pid()?;
-    let out = py
-        .detach(|| {
-            <JoinTokensImpl as ::lk_agents_abi::worker::JoinTokens>::room_join_token(
-                api_key, api_secret, identity, room, agent, ttl,
-            )
-        })
-        .map_err(|e: ::lk_agents_abi::worker::TokenRefused| {
-            <::lk_agents_abi::worker::TokenRefused as crate::py_errors::HostException>::to_py_err(
-                &e,
-            )
-        })?;
+    let out = crate::py_calls::detached(py, || {
+        <JoinTokensImpl as ::lk_agents_abi::worker::JoinTokens>::room_join_token(
+            api_key, api_secret, identity, room, agent, ttl,
+        )
+    })
+    .map_err(|e: ::lk_agents_abi::worker::TokenRefused| {
+        <::lk_agents_abi::worker::TokenRefused as crate::py_errors::HostException>::to_py_err(&e)
+    })?;
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -110,7 +107,7 @@ impl HttpExchange {
     #[getter]
     fn head<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <HttpExchangeImpl as ::lk_agents_abi::worker::http::HttpExchange>::head(&self.0)
         });
         crate::generated::records::worker_endpoint::request_head_to_py(py, out)
@@ -169,7 +166,8 @@ type ServerEnvironmentImpl =
 #[pyfunction]
 pub fn cpu_count(py: Python<'_>) -> PyResult<f64> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(
+    let out = crate::py_calls::detached(
+        py,
         <ServerEnvironmentImpl as ::lk_agents_abi::worker::types::ServerEnvironment>::cpu_count,
     );
     ::pyo3::PyResult::Ok(out)
@@ -227,7 +225,7 @@ impl ProcessLaunch {
         owned: ProcessLaunchProcessStartedOwnedInput,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <ProcessLaunchImpl as ::lk_agents_abi::worker::ipc_host::ProcessLaunch>::process_started(&self.0, pid, sentinel, method, owned)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <ProcessLaunchImpl as ::lk_agents_abi::worker::ipc_host::ProcessLaunch>::process_started(&self.0, pid, sentinel, method, owned)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 }
@@ -259,7 +257,7 @@ impl ThreadLaunch {
     /// The job thread returned, reported from that thread.
     fn thread_exited(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <ThreadLaunchImpl as ::lk_agents_abi::worker::ipc_host::ThreadLaunch>::thread_exited(
                 &self.0,
             )
@@ -317,7 +315,7 @@ impl JobSupervisor {
         let options =
             crate::generated::records::worker_ipc::job_runner_options_from_py(options.as_any())?;
         let context = crate::py_calls::entered();
-        let out = py.detach(|| <JobSupervisorImpl as ::lk_agents_abi::worker::ipc_host::JobSupervisor>::new(&env, launcher, options, context)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <JobSupervisorImpl as ::lk_agents_abi::worker::ipc_host::JobSupervisor>::new(&env, launcher, options, context)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(JobSupervisor(::std::sync::Arc::new(out)))
     }
 
@@ -325,7 +323,7 @@ impl JobSupervisor {
     #[getter]
     fn id(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <JobSupervisorImpl as ::lk_agents_abi::worker::ipc_host::JobSupervisor>::id(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -334,7 +332,7 @@ impl JobSupervisor {
     #[getter]
     fn thread(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <JobSupervisorImpl as ::lk_agents_abi::worker::ipc_host::JobSupervisor>::thread(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -344,7 +342,7 @@ impl JobSupervisor {
     #[getter]
     fn started(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <JobSupervisorImpl as ::lk_agents_abi::worker::ipc_host::JobSupervisor>::started(
                 &self.0,
             )
@@ -356,7 +354,7 @@ impl JobSupervisor {
     #[getter]
     fn initialized(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <JobSupervisorImpl as ::lk_agents_abi::worker::ipc_host::JobSupervisor>::initialized(
                 &self.0,
             )
@@ -368,7 +366,7 @@ impl JobSupervisor {
     #[getter]
     fn closing(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <JobSupervisorImpl as ::lk_agents_abi::worker::ipc_host::JobSupervisor>::closing(
                 &self.0,
             )
@@ -380,7 +378,7 @@ impl JobSupervisor {
     #[getter]
     fn killed(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <JobSupervisorImpl as ::lk_agents_abi::worker::ipc_host::JobSupervisor>::killed(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -391,7 +389,7 @@ impl JobSupervisor {
     #[getter]
     fn pid(&self, py: Python<'_>) -> PyResult<JobSupervisorPidOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <JobSupervisorImpl as ::lk_agents_abi::worker::ipc_host::JobSupervisor>::pid(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -402,7 +400,7 @@ impl JobSupervisor {
     #[getter]
     fn exitcode(&self, py: Python<'_>) -> PyResult<JobSupervisorExitcodeOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <JobSupervisorImpl as ::lk_agents_abi::worker::ipc_host::JobSupervisor>::exitcode(
                 &self.0,
             )
@@ -413,7 +411,7 @@ impl JobSupervisor {
     #[getter]
     fn status<'py>(&self, py: Python<'py>) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <JobSupervisorImpl as ::lk_agents_abi::worker::ipc_host::JobSupervisor>::status(&self.0)
         });
         out.map(|value| crate::generated::records::worker_ipc::job_status_to_py(py, value))
@@ -426,7 +424,7 @@ impl JobSupervisor {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <JobSupervisorImpl as ::lk_agents_abi::worker::ipc_host::JobSupervisor>::running_job(
                 &self.0,
             )
@@ -439,7 +437,11 @@ impl JobSupervisor {
     #[getter]
     fn initialize_time(&self, py: Python<'_>) -> PyResult<JobSupervisorInitializeTimeOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <JobSupervisorImpl as ::lk_agents_abi::worker::ipc_host::JobSupervisor>::initialize_time(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <JobSupervisorImpl as ::lk_agents_abi::worker::ipc_host::JobSupervisor>::initialize_time(
+                &self.0,
+            )
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -572,14 +574,14 @@ impl IpcClient {
         let env = crate::process::env();
         let initialize =
             crate::generated::worker::ChildInitializeProxy::from_host(initialize.as_any())?;
-        let out = py.detach(|| <IpcClientImpl as ::lk_agents_abi::worker::ipc_host::IpcClient>::new(&env, fd, initialize, process)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <IpcClientImpl as ::lk_agents_abi::worker::ipc_host::IpcClient>::new(&env, fd, initialize, process)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(IpcClient(::std::sync::Arc::new(out)))
     }
 
     #[getter]
     fn asyncio_debug(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <IpcClientImpl as ::lk_agents_abi::worker::ipc_host::IpcClient>::asyncio_debug(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -600,7 +602,7 @@ impl IpcClient {
 
     fn stop(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <IpcClientImpl as ::lk_agents_abi::worker::ipc_host::IpcClient>::stop(&self.0)
         });
         Ok(())
@@ -651,7 +653,7 @@ impl ProcPool {
         let options =
             crate::generated::records::worker_ipc::job_runner_options_from_py(options.as_any())?;
         let context = crate::py_calls::entered();
-        let out = py.detach(|| <ProcPoolImpl as ::lk_agents_abi::worker::ipc_host::ProcessPool>::new(&env, launchers, num_idle_processes, options, context)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <ProcPoolImpl as ::lk_agents_abi::worker::ipc_host::ProcessPool>::new(&env, launchers, num_idle_processes, options, context)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(ProcPool(::std::sync::Arc::new(out)))
     }
 
@@ -659,7 +661,7 @@ impl ProcPool {
     #[getter]
     fn processes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ProcPoolImpl as ::lk_agents_abi::worker::ipc_host::ProcessPool>::processes(&self.0)
         });
         ::pyo3::PyResult::Ok(::pyo3::types::PyList::new(py, out.into_iter().map(|x| <dyn ::lk_agents_abi::worker::ipc_host::SupervisedJob as crate::generated::NativeToHost>::to_host(py, x)).collect::<PyResult<Vec<_>>>()?)?.into_any())
@@ -762,7 +764,7 @@ impl JobRun {
     ) -> PyResult<JobRun> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
-        let out = py.detach(|| <JobRunImpl as ::lk_agents_abi::worker::ipc_host::JobRun>::new(&env, fake_job, session_end_timeout, redaction, url, session_end, session_aclose_timeout, api_key, api_secret)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <JobRunImpl as ::lk_agents_abi::worker::ipc_host::JobRun>::new(&env, fake_job, session_end_timeout, redaction, url, session_end, session_aclose_timeout, api_key, api_secret)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(JobRun(::std::sync::Arc::new(out)))
     }
 
@@ -779,7 +781,7 @@ impl JobRun {
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let callback = crate::py_objects::object_ref_from_py(callback.as_any())?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <JobRunImpl as ::lk_agents_abi::worker::ipc_host::JobRun>::add_shutdown_callback(
                 &self.0,
                 callback,
@@ -804,7 +806,7 @@ impl JobRun {
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let job = crate::generated::records::worker_ipc::start_job_from_py(job.as_any())?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <JobRunImpl as ::lk_agents_abi::worker::ipc_host::JobRun>::start_trace(
                 &self.0,
                 job,
@@ -820,7 +822,7 @@ impl JobRun {
     #[pyo3(signature = (reason))]
     fn shutdown(&self, py: Python<'_>, reason: ::std::string::String) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <JobRunImpl as ::lk_agents_abi::worker::ipc_host::JobRun>::shutdown(&self.0, reason)
         });
         Ok(())
@@ -828,7 +830,7 @@ impl JobRun {
 
     fn room_disconnected(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <JobRunImpl as ::lk_agents_abi::worker::ipc_host::JobRun>::room_disconnected(&self.0)
         });
         Ok(())
@@ -836,7 +838,9 @@ impl JobRun {
 
     fn connected(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <JobRunImpl as ::lk_agents_abi::worker::ipc_host::JobRun>::connected(&self.0));
+        crate::py_calls::detached(py, || {
+            <JobRunImpl as ::lk_agents_abi::worker::ipc_host::JobRun>::connected(&self.0)
+        });
         Ok(())
     }
 
@@ -867,7 +871,7 @@ impl JobRun {
         attributes: ::std::collections::BTreeMap<::std::string::String, ::std::string::String>,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <JobRunImpl as ::lk_agents_abi::worker::ipc_host::JobRun>::participant_left(
                 &self.0, attributes,
             )
@@ -928,7 +932,7 @@ impl JobRun {
         let span = span
             .map(|v| crate::generated::records::telemetry::span_context_from_py(v.as_any()))
             .transpose()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <JobRunImpl as ::lk_agents_abi::worker::ipc_host::JobRun>::record_log(
                 &self.0, record, span,
             )
@@ -945,7 +949,7 @@ impl JobRun {
         options: ::std::collections::BTreeMap<::std::string::String, bool>,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <JobRunImpl as ::lk_agents_abi::worker::ipc_host::JobRun>::init_recording(&self.0, options)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <JobRunImpl as ::lk_agents_abi::worker::ipc_host::JobRun>::init_recording(&self.0, options)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -987,13 +991,13 @@ type ProcessBootstrapIpcPairOutput = (i64, i64);
 #[pyfunction]
 pub fn ipc_pair(py: Python<'_>) -> PyResult<ProcessBootstrapIpcPairOutput> {
     crate::py_calls::check_pid()?;
-    let out = py
-        .detach(
-            <ProcessBootstrapImpl as ::lk_agents_abi::worker::ipc_host::ProcessBootstrap>::ipc_pair,
-        )
-        .map_err(|e: ::lk_agents_abi::errors::HostError| {
-            <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(&e)
-        })?;
+    let out = crate::py_calls::detached(
+        py,
+        <ProcessBootstrapImpl as ::lk_agents_abi::worker::ipc_host::ProcessBootstrap>::ipc_pair,
+    )
+    .map_err(|e: ::lk_agents_abi::errors::HostError| {
+        <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(&e)
+    })?;
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -1005,7 +1009,9 @@ type ProcessInitializationImpl =
 #[pyo3(signature = (role))]
 pub fn init(py: Python<'_>, role: Bound<'_, PyAny>) -> PyResult<()> {
     let role = crate::generated::native_enums::role_from_py(role.as_any())?;
-    py.detach(|| <ProcessInitializationImpl as ::lk_agents_abi::worker::ipc_host::ProcessInitialization>::init(role));
+    crate::py_calls::detached(py, || {
+        <ProcessInitializationImpl as ::lk_agents_abi::worker::ipc_host::ProcessInitialization>::init(role)
+    });
     Ok(())
 }
 
@@ -1030,7 +1036,7 @@ pub fn skip_host_time(
     #[pyo3(from_py_with = _extract_process_clock_skip_host_time_seconds)]
     seconds: ProcessClockSkipHostTimeSecondsInput,
 ) -> PyResult<()> {
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <ProcessClockImpl as ::lk_agents_abi::worker::ipc_host::ProcessClock>::skip_host_time(
             seconds,
         )
@@ -1064,7 +1070,7 @@ impl ServerConfig {
             crate::generated::records::worker_options::server_options_from_py(options.as_any())?;
         let process =
             crate::generated::records::worker_options::process_options_from_py(process.as_any())?;
-        let out = py.detach(|| <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::new(options, process, version)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::new(options, process, version)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(ServerConfig(::std::sync::Arc::new(out)))
     }
 
@@ -1081,14 +1087,14 @@ impl ServerConfig {
             crate::generated::records::worker_options::server_options_from_py(options.as_any())?;
         let process =
             crate::generated::records::worker_options::process_options_from_py(process.as_any())?;
-        py.detach(|| <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::update(&self.0, options, process)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::update(&self.0, options, process)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
     #[getter]
     fn ws_url(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::ws_url(
                 &self.0,
             )
@@ -1099,7 +1105,7 @@ impl ServerConfig {
     #[getter]
     fn api_key(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::api_key(
                 &self.0,
             )
@@ -1110,7 +1116,7 @@ impl ServerConfig {
     #[getter]
     fn api_secret(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::api_secret(
                 &self.0,
             )
@@ -1121,7 +1127,7 @@ impl ServerConfig {
     #[getter]
     fn agent_name(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::agent_name(
                 &self.0,
             )
@@ -1132,7 +1138,7 @@ impl ServerConfig {
     #[getter]
     fn deployment(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::deployment(
                 &self.0,
             )
@@ -1145,7 +1151,7 @@ impl ServerConfig {
     #[getter]
     fn card_version(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::card_version(
                 &self.0,
             )
@@ -1157,7 +1163,7 @@ impl ServerConfig {
     #[getter]
     fn cloud(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::cloud(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -1168,14 +1174,16 @@ impl ServerConfig {
     #[getter]
     fn thread_api_port(&self, py: Python<'_>) -> PyResult<ServerConfigThreadApiPortOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::thread_api_port(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::thread_api_port(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     #[getter]
     fn drain_timeout(&self, py: Python<'_>) -> PyResult<f64> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::drain_timeout(
                 &self.0,
             )
@@ -1186,14 +1194,16 @@ impl ServerConfig {
     #[getter]
     fn shutdown_timeout(&self, py: Python<'_>) -> PyResult<f64> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::shutdown_timeout(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::shutdown_timeout(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     #[getter]
     fn simulation(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::simulation(
                 &self.0,
             )
@@ -1204,7 +1214,11 @@ impl ServerConfig {
     #[setter(simulation)]
     fn set_simulation(&self, py: Python<'_>, value: bool) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::set_simulation(&self.0, value));
+        crate::py_calls::detached(py, || {
+            <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::set_simulation(
+                &self.0, value,
+            )
+        });
         Ok(())
     }
 
@@ -1217,7 +1231,7 @@ impl ServerConfig {
         endpoint: ::std::string::String,
     ) -> PyResult<ServerConfigEndpointUrlOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::endpoint_url(
                 &self.0, endpoint,
             )
@@ -1234,7 +1248,7 @@ impl ServerConfig {
         endpoint: ::std::string::String,
     ) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::delegation_url(&self.0, endpoint)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <ServerConfigImpl as ::lk_agents_abi::worker::server_host::ServerConfig>::delegation_url(&self.0, endpoint)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(out)
     }
 }
@@ -1320,14 +1334,14 @@ impl ServerRuntime {
             })
         })?;
         let host = crate::generated::worker::ServerHostProxy::from_host(host.as_any())?;
-        let out = py.detach(|| <ServerRuntimeImpl as ::lk_agents_abi::worker::server_host::ServerRuntime>::new(&env, config, host)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <ServerRuntimeImpl as ::lk_agents_abi::worker::server_host::ServerRuntime>::new(&env, config, host)).map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(ServerRuntime(::std::sync::Arc::new(out)))
     }
 
     #[getter]
     fn worker_id(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ServerRuntimeImpl as ::lk_agents_abi::worker::server_host::ServerRuntime>::worker_id(
                 &self.0,
             )
@@ -1338,7 +1352,7 @@ impl ServerRuntime {
     #[getter]
     fn draining(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ServerRuntimeImpl as ::lk_agents_abi::worker::server_host::ServerRuntime>::draining(
                 &self.0,
             )
@@ -1349,7 +1363,7 @@ impl ServerRuntime {
     #[getter]
     fn http_port(&self, py: Python<'_>) -> PyResult<u16> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ServerRuntimeImpl as ::lk_agents_abi::worker::server_host::ServerRuntime>::http_port(
                 &self.0,
             )
@@ -1361,7 +1375,7 @@ impl ServerRuntime {
     #[getter]
     fn active_jobs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ServerRuntimeImpl as ::lk_agents_abi::worker::server_host::ServerRuntime>::active_jobs(
                 &self.0,
             )

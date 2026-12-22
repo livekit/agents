@@ -41,9 +41,16 @@ impl Rule for ShownTranscriptIsConserved {
             {
                 continue;
             }
-            // A step the playout cut (the handle may still complete, a realtime step with it).
+            // A step the playout cut (the handle may still complete, a realtime step with it), or
+            // whose finish was lost: it ends as a cut the output never reported.
             let cut = trace.steps().any(|(_, s)| {
-                matches!(s, Step::Playout(PlayoutStep::PlaybackFinished { interrupted: true, .. }))
+                matches!(
+                    s,
+                    Step::Playout(
+                        PlayoutStep::PlaybackFinished { interrupted: true, .. }
+                            | PlayoutStep::FinishLost { .. }
+                    )
+                )
             });
             if cut {
                 continue;

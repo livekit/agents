@@ -4,6 +4,22 @@ use lk_agents_abi::session::{AgentInputRequest, InputRoute, ToolCallRef};
 use lk_agents_abi::{ChatItem, FunctionCall, Ts};
 use std::time::UNIX_EPOCH;
 
+/// The input requests an effect tells the host a message presented, and that message.
+pub(crate) fn presentation(effect: &VoiceEffect) -> Option<(Vec<InputRequestRef>, String)> {
+    use crate::events::SessionEvent;
+    match effect {
+        VoiceEffect::Emit(SessionEvent::ConversationItemAdded { item, presents, .. })
+            if !presents.is_empty() =>
+        {
+            Some((presents.clone(), item.id().to_owned()))
+        }
+        VoiceEffect::Emit(SessionEvent::InputPresented { requests, message_id }) => {
+            Some((requests.clone(), message_id.clone()))
+        }
+        _ => None,
+    }
+}
+
 fn message(id: &str, role: Role, text: &str) -> ChatMessage {
     ChatMessage::text(id, role, text, UNIX_EPOCH)
 }
@@ -288,7 +304,6 @@ fn metadata_normalization_keeps_approval_but_changed_human_content_or_identity_r
         else {
             panic!("a stored human remains a message")
         };
-        assert_ne!(normalized, answer, "the real storage protocol normalizes metrics");
         driver.commit_item(normalized.clone().into(), Source::HostCtx, Visibility::Both);
         driver.local_input_delivered(receipt);
         let expected = BTreeSet::from(["call-item".into()]);
@@ -643,23 +658,13 @@ fn a_body_prompt_delivered_before_registration_retains_its_exact_presentation() 
             false,
             Some(Box::new(message("heard-body", Role::Assistant, "Which date?"))),
         );
-        let mut effects = driver.take_outbox();
+        let mut effects = driver.settle_step();
         if !retained_first {
-            assert!(
-                !effects.iter().any(|effect| matches!(effect, VoiceEffect::InputPresented { .. }))
-            );
+            assert!(!effects.iter().any(|effect| presentation(effect).is_some()));
             driver.local_input_retained("body-question".into(), reference.clone());
-            effects.extend(driver.take_outbox());
+            effects.extend(driver.settle_step());
         }
-        let presentations: Vec<_> = effects
-            .into_iter()
-            .filter_map(|effect| match effect {
-                VoiceEffect::InputPresented { requests, message_id } => {
-                    Some((requests, message_id))
-                }
-                _ => None,
-            })
-            .collect();
+        let presentations: Vec<_> = effects.iter().filter_map(presentation).collect();
         assert_eq!(presentations, vec![(vec![reference], "heard-body".into())]);
     }
 }
@@ -697,12 +702,7 @@ fn an_interrupted_readback_stays_open_until_a_complete_prompt_is_delivered() {
     let mut partial = message("partial", Role::Assistant, "Please confirm:");
     partial.interrupted = true;
     driver.step_spoken(Ts::ZERO, speech, 1, true, false, false, Some(Box::new(partial)));
-    assert!(
-        !driver
-            .take_outbox()
-            .iter()
-            .any(|effect| matches!(effect, VoiceEffect::InputPresented { .. }))
-    );
+    assert!(!driver.settle_step().iter().any(|effect| presentation(effect).is_some()));
     assert!(input::candidates(&state).is_empty(), "an unheard readback cannot authorize yes");
     assert_eq!(
         state.frames[&state.root_frame_id].input_requests["call-item"].state,
@@ -722,14 +722,10 @@ fn an_interrupted_readback_stays_open_until_a_complete_prompt_is_delivered() {
     driver.step_spoken(Ts::ZERO, retry, 1, false, false, false, Some(Box::new(heard.clone())));
     state.chat_history.push(heard);
     let presentations: Vec<_> = driver
-        .take_outbox()
-        .into_iter()
-        .filter_map(|effect| match effect {
-            VoiceEffect::InputPresented { requests, message_id } => {
-                Some(SessionInputCommand::Presented { requests, message_id })
-            }
-            _ => None,
-        })
+        .settle_step()
+        .iter()
+        .filter_map(presentation)
+        .map(|(requests, message_id)| SessionInputCommand::Presented { requests, message_id })
         .collect();
     assert_eq!(presentations.len(), 1);
     input::apply(&mut state, presentations).unwrap();

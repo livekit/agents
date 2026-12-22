@@ -12,41 +12,9 @@ from opentelemetry.trace import SpanKind as HostSpanKind, StatusCode as HostStat
 from opentelemetry.util.types import AttributeValue
 
 from livekit.agents._core import SpanKind, StatusCode
-from livekit.protocol.agent import Job
 
 from .cli import LogRecord
-from .telemetry import (
-    EndedSpan,
-    EvaluationRecord,
-    Outcome,
-    ProcessFields,
-    ReportJob,
-    ReportTag,
-    SessionReport,
-    SpanContext,
-)
-
-class _core_Attribution:
-    """Immutable attribution for host callbacks. The active native job controls routing."""
-    def __new__(cls) -> Self: ...
-    def record_log(self, record: LogRecord, span: SpanContext | None) -> None:
-        """Forward a log emitted inside a native callback to its active recording."""
-    def for_job(self, job: Job, sdk_version: str) -> _core_Attribution: ...
-    def with_thread(self, thread: str | None) -> _core_Attribution: ...
-    def with_job_from(self, parent: _core_Attribution) -> _core_Attribution: ...
-    def same_job(self, parent: _core_Attribution) -> bool:
-        """Compare dispatches by ownership, even when a job ID is reused."""
-    @property
-    def report_job(self) -> ReportJob | None: ...
-    @property
-    def thread(self) -> str | None: ...
-    @property
-    def log_fields(self) -> dict[str, str]: ...
-    def for_call(self) -> _core_Attribution: ...
-    def for_text_run(self) -> _core_Attribution: ...
-    def for_request(self, channel: str | None) -> _core_Attribution: ...
-    @property
-    def channel(self) -> str | None: ...
+from .telemetry import EndedSpan, EvaluationRecord, Outcome, ReportTag, SessionReport, SpanContext
 
 class TelemetrySpan:
     """A span started through the host's OpenTelemetry API (an application span, or a framework span
@@ -61,9 +29,11 @@ class TelemetrySpan:
         kind: SpanKind | HostSpanKind | None = None,
         start_time: int | None = None,
         ids: SpanContext | None = None,
-        attribution: _core_Attribution | None = None,
+        job: str | None = None,
     ) -> Self:
-        """A missing parent starts a trace. The SDK bridge supplies IDs for an existing span."""
+        """`parent`: the current span, `None` for a new trace. `ids`: a span the host already started (an SDK span the bridge forwards). `job`: the
+        job it belongs to.
+        """
     @property
     def context(self) -> SpanContext: ...
     def is_recording(self) -> bool:
@@ -84,20 +54,10 @@ class TelemetrySpan:
     def end(self, end_time: int | None = None) -> None:
         """Ends the span; later calls do nothing."""
 
-def _core_conversation_keys() -> list[str]: ...
-
 def _core_genai_content(key: str) -> bool:
     """Whether a GenAI attribute carries content in a hosted log."""
 
-def _core_process_fields(sdk_version: str) -> ProcessFields: ...
-
-def _core_telemetry_install(
-    sdk_version: str,
-    *,
-    cloud_agent_id: str | None = None,
-    deployment_id: str | None = None,
-    python_version: str | None = None,
-) -> None:
+def _core_telemetry_install(sdk_version: str, *, python_version: str | None = None) -> None:
     """Starts the process's exporter, stamping `sdk_version`, with the application endpoint from
     the `OTEL_EXPORTER_OTLP_*` environment, and the process's product statistics unless they
     are opted out of. Later calls do nothing.
@@ -114,14 +74,13 @@ def configure(
     the `OTEL_EXPORTER_OTLP_*` environment.
     """
 
-def _core_telemetry_export(
-    span: EndedSpan,
-    *,
-    attribution: _core_Attribution | None = None,
-) -> None:
+def _core_telemetry_export(span: EndedSpan, *, job: str | None = None) -> None:
     """Records a span the application's OpenTelemetry SDK ended (the bridge of an SDK provider),
-    using the context captured when the span started.
+    counted on `job`'s sessions.
     """
+
+def _core_telemetry_record_log(job: str, record: LogRecord, span: SpanContext | None) -> None:
+    """Forwards a log emitted inside a host call to the recording `job` the call runs under."""
 
 def set_capture_content(enabled: bool) -> None:
     """Whether model request and response messages and judge explanations are recorded."""
@@ -139,7 +98,7 @@ class _core_LoopWatch:
         os_thread: int,
         *,
         parent: SpanContext | None = None,
-        job: _core_Attribution | None = None,
+        job: str | None = None,
         whole_process: bool = False,
     ) -> Self:
         """Watches the loop running on OS thread `os_thread` (`threading.get_native_id()`); its

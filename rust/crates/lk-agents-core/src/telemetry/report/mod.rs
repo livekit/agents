@@ -4,7 +4,7 @@ mod upload;
 use lk_agents_abi::ChatItem;
 use lk_agents_abi::evals::JudgeVerdict;
 use lk_agents_abi::llm::chat_context::protocol::encode_chat_item;
-use lk_agents_abi::telemetry::decl::{Attrs, JsonObject, KvList, RecordDecl, Value};
+use lk_agents_abi::telemetry::decl::{JsonObject, KvList, RecordDecl, Value};
 use lk_agents_abi::telemetry::record::{JobKey, Key, LogRecord};
 use lk_agents_abi::telemetry::report::records::{
     self, ChatItemLog, EvaluationLog, OutcomeLog, SessionReportLog, TagLog,
@@ -12,7 +12,6 @@ use lk_agents_abi::telemetry::report::records::{
 use lk_agents_abi::telemetry::report::{
     RecordingOptions, RecordingRequest, ReportEventKind, ReportOutcome, SessionReport, TagMetadata,
 };
-use lk_agents_abi::telemetry::spans::common;
 use serde_json::Value as Json;
 
 pub use json::{console_json, options};
@@ -80,18 +79,10 @@ const SEVERITY_ERROR: i32 = 17;
 /// The report's records, in 1.8.10's order. The recording options decide which exist: the
 /// summary while anything is recorded, the chat items with the transcript; evaluations, tags with
 /// metadata and the outcome always.
-pub fn records(
-    report: &SessionReport,
-    options: &RecordingOptions,
-    conversation: common::ConversationAttributes,
-) -> Vec<LogRecord> {
+pub fn records(report: &SessionReport, options: &RecordingOptions) -> Vec<LogRecord> {
     let job = JobKey(report.job_id.clone());
     let mut out = Vec::new();
-    let mut push = |decl: &dyn Decl, at: u64, error: bool| {
-        let mut record = decl.log(at, error, &job);
-        conversation.write(&mut record.attributes);
-        out.push(record);
-    };
+    let mut push = |decl: &dyn Decl, at: u64, error: bool| out.push(decl.log(at, error, &job));
 
     if options.recording_enabled() {
         let mut tags: Vec<String> = report.tags.iter().map(|t| t.name.clone()).collect();

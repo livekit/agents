@@ -1,14 +1,10 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use lk_agents_abi::telemetry;
-use lk_agents_abi::telemetry::decl::{Attrs, json};
+use lk_agents_abi::telemetry::decl::json;
 use lk_agents_abi::telemetry::host::{EndedSpan, HostSpan as _, StatusCode};
 use lk_agents_abi::telemetry::record::{
     EventRecord, JobKey, Key, KeyValues, Record, SpanContext, SpanKind, SpanRecord, Status,
 };
-use lk_agents_abi::telemetry::semconv::protocol;
-use lk_agents_abi::telemetry::spans::common;
 use parking_lot::Mutex;
 use serde_json::Value;
 
@@ -53,116 +49,6 @@ pub fn process_log(
     }
 }
 
-#[derive(Clone, Default)]
-pub struct HostAttribution {
-    pub context: telemetry::Attribution,
-    report: Option<Arc<telemetry::report::ReportJob>>,
-}
-
-impl HostAttribution {
-    pub fn from_callback(cx: &telemetry::Cx) -> Option<Self> {
-        cx.job()?;
-        Some(Self { context: cx.attribution(), report: None })
-    }
-}
-
-impl telemetry::host::HostAttribution for HostAttribution {
-    fn record_log(&self, record: lk_agents_abi::cli::LogRecord, span: Option<SpanContext>) {
-        use telemetry::record::RecordSink as _;
-        if let (Some(exporter), Some(job)) = (super::exporter(), &self.context.job) {
-            exporter.record(Record::ProcessLog(process_log(job, record, span)));
-        }
-    }
-
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn for_job(&self, job: lk_agents_abi::worker::job::Job, sdk_version: String) -> Self {
-        let room = job.room.unwrap_or_default();
-        let mut next = self.clone();
-        next.context.job = Some(Arc::new(JobKey(job.id.clone())));
-        next.report = Some(Arc::new(telemetry::report::ReportJob {
-            job_id: job.id,
-            room_id: room.sid,
-            room: room.name,
-            agent_name: job.agent_name,
-            sdk_version,
-        }));
-        next
-    }
-
-    // An absent or empty storage ID keeps the inherited thread. Cx::with_thread can clear it.
-    fn with_thread(&self, thread: Option<String>) -> Self {
-        let mut next = self.clone();
-        if let Some(id) = thread.filter(|id| !id.is_empty()) {
-            next.context.thread = Some(id.into());
-        }
-        next
-    }
-
-    fn with_job_from(&self, parent: &Self) -> Self {
-        let mut next = self.clone();
-        next.context.job.clone_from(&parent.context.job);
-        next.report.clone_from(&parent.report);
-        next
-    }
-
-    fn same_job(&self, parent: &Self) -> bool {
-        match (&self.report, &parent.report) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        }
-    }
-
-    fn report_job(&self) -> Option<telemetry::report::ReportJob> {
-        self.report.as_deref().cloned()
-    }
-
-    fn thread(&self) -> Option<String> {
-        self.context.thread.as_deref().map(str::to_owned)
-    }
-
-    fn log_fields(&self) -> BTreeMap<String, String> {
-        let mut fields = BTreeMap::new();
-        self.context.log_fields(|key, value| {
-            fields.insert(key.into(), value.into());
-        });
-        if let Some(job) = &self.report {
-            if !job.room_id.is_empty() {
-                fields.insert(common::log_keys::ROOM_ID.into(), job.room_id.clone());
-            }
-            if !job.room.is_empty() {
-                fields.insert(protocol::LK_PII_ROOM_NAME.into(), job.room.clone());
-            }
-        }
-        fields
-    }
-
-    fn for_call(&self) -> Self {
-        self.for_request(Some(common::VOICE_CHANNEL.into()))
-    }
-
-    fn for_text_run(&self) -> Self {
-        if self.context.channel.is_some() {
-            self.clone()
-        } else {
-            self.for_request(Some("text".into()))
-        }
-    }
-
-    fn for_request(&self, channel: Option<String>) -> Self {
-        let mut next = self.clone();
-        next.context.channel = channel.map(Arc::from);
-        next
-    }
-
-    fn channel(&self) -> Option<String> {
-        self.context.channel.as_deref().map(str::to_owned)
-    }
-}
-
 pub struct HostSpan {
     tracer: Tracer,
     context: SpanContext,
@@ -195,37 +81,29 @@ impl HostSpan {
         kind: Option<SpanKind>,
         start_time: Option<u64>,
         ids: Option<SpanContext>,
-        attribution: Option<Arc<HostAttribution>>,
+        job: Option<String>,
     ) -> Self {
         let parent = parent.and_then(SpanContext::valid);
         let context = match ids.and_then(SpanContext::valid) {
             Some(ids) => ids,
             None => tracer.root().continuing(parent).child_context(),
         };
-        let mut attributes = KeyValues::new();
-        let conversation = attribution.as_ref().map(|a| &a.context);
-        let job = conversation.and_then(|a| a.job.as_deref()).cloned();
-        common::ConversationAttributes::new(
-            conversation.and_then(|a| a.thread.as_deref()),
-            conversation.and_then(|a| a.channel.as_deref()),
-        )
-        .write(&mut attributes);
         let open = Open {
             name,
             scope,
             kind: kind.unwrap_or_default(),
             parent: parent.map(|p| p.span_id),
             start: start_time.unwrap_or_else(|| tracer.now_nanos()),
-            attributes,
+            attributes: KeyValues::new(),
             events: Vec::new(),
             status: Status::Unset,
         };
-        HostSpan { tracer, context, job, open: Mutex::new(Some(open)) }
+        HostSpan { tracer, context, job: job.map(JobKey), open: Mutex::new(Some(open)) }
     }
 }
 
 /// Records a span the application's OpenTelemetry SDK ended, as its host span would have.
-pub fn record_ended(tracer: Tracer, span: EndedSpan, attribution: Option<Arc<HostAttribution>>) {
+pub fn record_ended(tracer: Tracer, span: EndedSpan, job: Option<String>) {
     let Some(ids) = span.context else { return };
     let host = HostSpan::open(
         tracer,
@@ -235,7 +113,7 @@ pub fn record_ended(tracer: Tracer, span: EndedSpan, attribution: Option<Arc<Hos
         Some(span.kind),
         span.start_time,
         Some(ids),
-        attribution,
+        job,
     );
     for (key, value) in span.attributes {
         host.set_attribute(key, value);
@@ -249,7 +127,6 @@ pub fn record_ended(tracer: Tracer, span: EndedSpan, attribution: Option<Arc<Hos
 
 impl lk_agents_abi::telemetry::host::HostSpan for HostSpan {
     type Env = ProcessEnv;
-    type Attribution = HostAttribution;
 
     fn new(
         env: &ProcessEnv,
@@ -259,9 +136,9 @@ impl lk_agents_abi::telemetry::host::HostSpan for HostSpan {
         kind: Option<SpanKind>,
         start_time: Option<u64>,
         ids: Option<SpanContext>,
-        attribution: Option<Arc<HostAttribution>>,
+        job: Option<String>,
     ) -> Self {
-        HostSpan::open(env.tracer.clone(), name, scope, parent, kind, start_time, ids, attribution)
+        HostSpan::open(env.tracer.clone(), name, scope, parent, kind, start_time, ids, job)
     }
 
     fn context(&self) -> SpanContext {
@@ -273,9 +150,6 @@ impl lk_agents_abi::telemetry::host::HostSpan for HostSpan {
     }
 
     fn set_attribute(&self, key: String, value: Value) {
-        if common::ConversationAttributes::is_key(&key) {
-            return;
-        }
         let Some(value) = json(&value) else { return };
         if let Some(open) = self.open.lock().as_mut() {
             match open.attributes.iter_mut().find(|(k, _)| *k == key) {

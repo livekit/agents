@@ -165,16 +165,12 @@ struct Selection {
 }
 
 impl Inner {
-    fn attribution(&self) -> telemetry::Attribution {
-        let mut identity =
-            self.startup.get().map(|startup| startup.trace.attribution()).unwrap_or_default();
-        identity.thread = self.resolved_thread().map(Arc::from);
-        identity
-    }
-
-    fn resolved_thread(&self) -> Option<&str> {
-        let startup = self.startup.get()?;
-        startup.storage.resolved_thread().or(startup.trace.thread())
+    /// The session's thread and channel, over the ones a caller runs in: the thread its storage
+    /// resolved, else the one its start was given.
+    fn log_scope(&self) -> crate::net::task::LogScope {
+        let Some(startup) = self.startup.get() else { return Default::default() };
+        let trace = startup.trace.clone().with_thread(startup.storage.resolved_thread());
+        crate::net::task::LogScope::of(&trace)
     }
 
     /// Reports and avatar item events share the running session's recording timeline.
@@ -261,10 +257,12 @@ impl Inner {
         if let CloseOwner::Close { wait_start } = action {
             let inner = self.clone();
             let closed = self.close_tx.lock().take();
+            // A caller in another thread closes the session: its cleanup logs in its own.
+            let scope = self.log_scope();
             self.tasks.spawn(
                 spawner.as_ref(),
                 "session cleanup",
-                Box::pin(async move {
+                crate::net::task::in_log_scope(scope, async move {
                     if wait_start && opened(&inner.opened).await.is_err() {
                         return; // Failed startup already performed cleanup.
                     }
@@ -285,18 +283,17 @@ impl Inner {
     async fn open(self: &Arc<Self>, mut startup: Startup) -> Result<(), StartFailed> {
         let storage = startup.storage.clone();
         let ready = storage.open_ready(&startup.trace).await?;
-        if let Some(thread) = ready.thread() {
-            startup.trace = startup.trace.with_thread(Some(thread));
-        }
-        telemetry::logs::scope(startup.trace.attribution(), self.start_ready(startup, ready)).await
+        // The session's entry: the thread its storage resolved, else its caller's.
+        startup.trace = startup.trace.with_thread(ready.thread());
+        let opened = self.clone();
+        let scope = crate::net::task::LogScope::of(&startup.trace);
+        let start = async move { opened.start_ready(startup).await };
+        crate::net::task::in_log_scope(scope, start).await
     }
 
-    async fn start_ready(
-        self: &Arc<Self>,
-        startup: Startup,
-        ready: &super::storage::Opened,
-    ) -> Result<(), StartFailed> {
+    async fn start_ready(self: &Arc<Self>, startup: Startup) -> Result<(), StartFailed> {
         let Startup { storage, host, trace, job_ids, mut opening } = startup;
+        let ready = storage.open_ready(&trace).await?;
         // Startup work runs under `session_start`, reserved before the driver opens it.
         let starting = trace.clone().under::<telemetry::SessionStart>(opening.start.context);
         let bindings = host.prepare(&starting).await?.bindings();
@@ -364,14 +361,15 @@ impl Inner {
         session.attach_recorder(self.recorder.get().cloned());
         let in_session = trace.clone().under::<telemetry::AgentSession>(opening.session.context);
         if let Some(run) = &job_run {
-            run.session_started(in_session);
+            run.session_started(in_session.clone());
         }
         session.trace_under(trace, job_ids, opening);
         let _ = self.session.set(session.clone());
         let initial = self.select(initial_agent);
         let started = session.start().map_err(|error| HostError::new(error.to_string()))?.await;
         self.selected(initial);
-        started
+        started?;
+        Ok(host.started(&in_session).await?)
     }
 
     /// A start that failed: logged once, and the session's reserved spans end with it unless its
@@ -379,7 +377,7 @@ impl Inner {
     fn start_failed(&self, error: &StartFailed) {
         let Some(startup) = self.startup.get() else { return };
         let job = startup.trace.job().map(|job| job.0.as_str());
-        let thread = self.resolved_thread();
+        let thread = startup.storage.resolved_thread().or(startup.trace.thread());
         log::error!(target: lk_agents_abi::LOG_TARGET, job_id = job, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the session could not start");
         if self.session.get().is_some() {
             return;
@@ -390,6 +388,7 @@ impl Inner {
             job: trace.job().cloned(),
             conversation: thread.map(str::to_owned),
             thread: thread.map(str::to_owned),
+            channel: trace.channel().map(str::to_owned),
             job_ids: startup.job_ids.clone(),
             ids: Some(telemetry::seeded_ids(telemetry::random_seed())),
             opening: Some(startup.opening),
@@ -549,10 +548,6 @@ impl Inner {
     }
 
     async fn cleanup(&self, reason: CloseReason, drain: bool) {
-        telemetry::logs::scope(self.attribution(), self.finish(reason, drain)).await;
-    }
-
-    async fn finish(&self, reason: CloseReason, drain: bool) {
         if let Some(session) = self.session.get() {
             session.close_session(reason, drain).await;
         }
@@ -670,15 +665,11 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
                     ),
                     None => (None, Default::default()),
                 };
-                let trace = self
-                    .0
-                    .env
-                    .tracer
-                    .root()
-                    .continuing(cx.span())
-                    .with_attribution(cx.attribution())
-                    .with_job(job)
-                    .with_channel(Some(lk_agents_abi::telemetry::spans::common::VOICE_CHANNEL));
+                let trace = self.0.env.tracer.root().continuing(cx.span()).with_job(job);
+                // The session's entry: on its caller's channel (the job's, from its dispatch),
+                // and on the voice channel when it has none to inherit.
+                let channel = cx.channel().unwrap_or(telemetry::VOICE_CHANNEL);
+                let trace = trace.with_thread(cx.thread()).with_channel(Some(channel));
                 // Reserved here: the room connects and toolsets set up under them before the
                 // driver opens them.
                 let cx = &trace;
@@ -695,15 +686,9 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
                     spawner.as_ref(),
                     "session startup",
                     Box::pin(async move {
-                        let result = telemetry::logs::scope(
-                            startup.trace.attribution(),
-                            inner.open(startup),
-                        )
-                        .await;
+                        let result = inner.open(startup).await;
                         if let Err(error) = &result {
-                            telemetry::logs::with(inner.attribution(), || {
-                                inner.start_failed(error)
-                            });
+                            inner.start_failed(error);
                             // A failed open is terminal and settles every resource acquired so far.
                             let owner = inner.lifecycle.lock().close();
                             let closed = matches!(owner, CloseOwner::Close { .. })
@@ -777,13 +762,15 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
         let installed = session.update_agent(frame)?;
         let id = self.0.select(Some(agent));
         let inner = self.0.clone();
-        self.0.tasks.spawn(spawner.as_ref(), "agent selection", async move {
+        let selection = async move {
             match installed.await {
                 // Either answer leaves the session's own agent current: the new one, or the one
                 // a refused handoff kept.
                 true | false => inner.selected(id),
             }
-        });
+        };
+        let selection = crate::net::task::in_log_scope(self.0.log_scope(), selection);
+        self.0.tasks.spawn(spawner.as_ref(), "agent selection", selection);
         Ok(())
     }
 

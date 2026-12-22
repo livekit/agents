@@ -1,15 +1,12 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Mapping
 from types import TracebackType
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TypeAlias
 
-from . import _core
 from ._generated import semconv
-
-if TYPE_CHECKING:
-    from .telemetry import _TelemetryContext
 
 DEV_LEVEL = 23
 TRACE_LEVEL = 5
@@ -74,47 +71,47 @@ logger: Logger = logging.getLogger("livekit.agents")  # type: ignore[assignment]
 logging.setLoggerClass(_logger_class)
 
 
-_CONVERSATION_KEYS = frozenset(_core._core_conversation_keys())
+# Set by LiveKit Cloud on deployed agents and inherited by job processes; unset elsewhere.
+_deployed_region = os.environ.get("LIVEKIT_REGION_NAME") or None
 
 
-def _add_context(record: logging.LogRecord, fallback: _TelemetryContext | None = None) -> None:
-    from . import telemetry
+def _add_log_scope(
+    record: logging.LogRecord,
+    *,
+    fallback_thread: str | None = None,
+    fallback_channel: str | None = None,
+) -> None:
+    # `lk.thread_id` and `lk.channel` are the SDK's: the running code's value replaces a
+    # caller's. Without one (a line of the core, forwarded from its own thread with the fields it
+    # was logged with), the fallback fills only a missing value.
+    from .telemetry import _log_scope
 
-    context = telemetry._active_context()
-    if context is telemetry._process and fallback is not None:
-        context = fallback
-    if not getattr(record, "_lk_native", False):
-        for key in _CONVERSATION_KEYS:
-            record.__dict__.pop(key, None)
-    fields = context.log_fields
-    if fallback is not None and "job_id" not in fields:
-        # Startup logs can already have dispatch fields before recording starts.
-        fields = {
-            k: v for k, v in fallback.log_fields.items() if k not in _CONVERSATION_KEYS
-        } | fields
-    for key, value in fields.items():
-        if key == semconv.LK_PII_ROOM_NAME and hasattr(record, "room"):
-            continue
-        record.__dict__.setdefault(key, value)
+    thread, channel, _ = _log_scope.get()
+    for key, value, fallback in (
+        (semconv.LK_THREAD_ID, thread, fallback_thread),
+        (semconv.LK_CHANNEL, channel, fallback_channel),
+    ):
+        if value is not None:
+            record.__dict__[key] = value
+        elif fallback is not None:
+            record.__dict__.setdefault(key, fallback)
 
 
-class _LogFieldsFilter(logging.Filter):
-    """Fill missing fields after logging has merged the caller's extra fields."""
-
-    def __init__(self, fields: dict[str, object]) -> None:
-        super().__init__()
-        self.fields = fields
-        self.context: _TelemetryContext | None = None
-
+class _GlobalLogFieldsFilter(logging.Filter):
+    # Never overwrites an attribute already on the record, so extra={"region": ...} wins.
     def filter(self, record: logging.LogRecord) -> bool:
-        _add_context(record, self.context)
-        for key, value in self.fields.items():
-            record.__dict__.setdefault(key, value)
+        if _deployed_region is not None and not hasattr(record, "region"):
+            record.region = _deployed_region
+
+        _add_log_scope(record)
         return True
 
 
-class _GlobalLogFieldsFilter(_LogFieldsFilter):
-    def __init__(self) -> None:
-        from . import telemetry
+_global_log_fields_filter = _GlobalLogFieldsFilter()
 
-        super().__init__(dict(telemetry._process_fields().log_fields))
+
+def _add_global_log_fields(handler: logging.Handler) -> None:
+    # A filter, not a record factory: the factory runs before makeRecord applies `extra`,
+    # so a user-provided extra={"region": ...} would raise KeyError.
+    if _global_log_fields_filter not in handler.filters:
+        handler.addFilter(_global_log_fields_filter)

@@ -18,16 +18,11 @@ struct RoutedHost {
 impl TurnHost for RoutedHost {
     fn handle<'a>(
         &'a self,
-        cx: &lk_agents_abi::telemetry::Cx,
+        _cx: &lk_agents_abi::telemetry::Cx,
         ctx: &'a TurnContext,
         _turn: Arc<dyn HandlerPort>,
         _cancel: Arc<dyn lk_agents_abi::invoke::Cancellation>,
     ) -> lk_agents_abi::BoxFuture<'a, Result<HandlerOutput, ProviderError>> {
-        assert_eq!(cx.thread(), Some(ctx.thread_id.as_str()));
-        assert!(cx.job().is_none());
-        let expected = if self.label == "beta" { "sms" } else { "a2a" };
-        assert_eq!(cx.channel(), Some(expected));
-        assert_eq!(crate::telemetry::logs::current().unwrap().channel.as_deref(), Some(expected));
         Box::pin(async move {
             assert_eq!(ctx.caller_history.is_some(), self.label == "beta");
             self.calls.lock().push(self.label.into());
@@ -57,10 +52,6 @@ async fn a_new_arrival_recovers_the_oldest_endpoint_and_its_caller_history() {
         .await
         .unwrap();
     let mut message: a2a::Message = serde_json::from_value(json!({"messageId":"old-beta","contextId":created.thread_id,"role":"ROLE_USER","parts":[{"text":"old"}]})).unwrap();
-    message
-        .metadata
-        .get_or_insert_with(Default::default)
-        .insert(lk_agents_abi::a2a::metadata::CHANNEL_KEY.into(), json!("sms"));
     let caller = lk_agents_core::a2a::caller_history::CallerHistory::from_chat_items(
         &[lk_agents_abi::ChatItem::Message(lk_agents_abi::ChatMessage::text(
             "private",

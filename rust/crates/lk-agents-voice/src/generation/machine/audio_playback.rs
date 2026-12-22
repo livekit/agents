@@ -2,7 +2,7 @@ use super::playout::{
     AudioPlaybackCutEvent, AudioPlaybackFinishEvent, AudioPlaybackFlowEvent, Completion,
     CutReceipt, Playout, SegmentFinish, SegmentFlow, drained,
 };
-pub use super::playout::{Next, SegmentEnd, SinkReport, SourceFailed};
+pub use super::playout::{Next, PlaybackReceipt, SegmentEnd, SinkReport, SourceFailed};
 use crate::agent_session::machine::activity::scheduling::SpeechId;
 use crate::agent_session::{DriverError, Now};
 use crate::generation::effects::AudioPlaybackEffect;
@@ -33,7 +33,7 @@ pub enum AudioPlaybackEvent {
     ResamplerTailForwarded(Result<(), SegmentEnd>),
     BoundaryFlushed,
     SourceTranscriptRead(String),
-    PlaybackReceiptReceived(Result<Option<PlaybackFinished>, DriverError>),
+    PlaybackReceiptReceived(PlaybackReceipt),
     PlaybackReceiptAccepted(PlaybackFinished),
     OutputCleared,
     CutReceiptPolled(Option<PlaybackFinished>),

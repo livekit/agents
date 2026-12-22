@@ -289,6 +289,7 @@ fn accepted(item: ChatItem) -> SessionEvent {
     SessionEvent::ConversationItemAdded {
         item: Box::new(item), agent: "desk".into(), source: Source::HostCtx,
         visibility: Visibility::Both,
+        presents: Vec::new(),
     }
 }
 

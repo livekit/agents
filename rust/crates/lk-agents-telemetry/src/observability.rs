@@ -298,12 +298,12 @@ impl<D: SpanDecl> ScopedSpan<D> {
         &self.cx
     }
 
-    /// A request can resolve or create its thread after the span starts.
+    /// The span and its children in `thread`, which its work resolved after it opened.
     pub fn set_thread(&mut self, thread: &str) {
         self.cx = self.cx.clone().with_thread(Some(thread));
     }
 
-    /// A request's channel is known once its message has been decoded.
+    /// The span and its children on `channel`, which its request names.
     pub fn set_channel(&mut self, channel: &str) {
         self.cx = self.cx.clone().with_channel(Some(channel));
     }
@@ -330,8 +330,9 @@ impl<D: SpanDecl> ScopedSpan<D> {
             });
         }
         let every = EverySpan {
-            conversation: self.cx.conversation_attributes(),
             conversation_id: self.cx.conversation().map(str::to_owned),
+            thread_id: self.cx.thread().map(str::to_owned),
+            channel: self.cx.channel().map(str::to_owned),
             error_type: error.map(|e| e.error_type()),
             cancelled: outcome.is_none().then_some(true),
         };

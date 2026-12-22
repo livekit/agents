@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 
 // Never call the host while holding a lock: an entry may wait for the GIL.
 
-/// Runs `call` through `entry` in a copy of the host context `scope` captured, with `cx`'s span
-/// current; dropping the future cancels the host side, which still settles. A refused call
+/// Runs `call` through `entry` in a copy of the host context `scope` captured, with `cx`'s span,
+/// thread and channel current; dropping the future cancels the host side, which still settles. A refused call
 /// resolves to the entry's error for it, the host never entered.
 pub fn call<E: HostEntry>(
     entry: &E,

@@ -140,7 +140,6 @@ fn end_records_the_exception_and_its_attributes() {
             .contains(&("exception.stacktrace".into(), Value::String("Traceback ...".into())))
     );
     assert_eq!(attr(ended, "lk.run.status"), Some(&Value::String("completed".into())));
-    assert_eq!(attr(ended, "lk.thread_id"), None);
     assert_eq!(attr(ended, "gen_ai.conversation.id"), Some(&Value::String("RM_1".into())));
     assert_eq!(ended.job, Some(JobKey("J".into())));
     assert_eq!(attr(ended, "lk.cancelled"), None);

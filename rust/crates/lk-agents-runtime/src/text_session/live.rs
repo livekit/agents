@@ -60,6 +60,7 @@ pub(crate) struct LiveControl {
 pub(crate) struct LiveInput {
     recording: Option<Arc<dyn RunRecording>>,
     pub output: Option<crate::agent_run::output::Target>,
+    /// The turn's own context: its runs' thread and channel, not the session's first turn's.
     pub cx: telemetry::Cx,
     pub request: TextSessionRequest,
     pub agents: BTreeMap<String, TextSessionAgent>,

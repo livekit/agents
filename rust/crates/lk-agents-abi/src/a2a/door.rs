@@ -96,6 +96,15 @@ pub trait A2ADoor: Send + Sync + Sized + 'static {
     #[host(getter)]
     fn max_payload_bytes(&self) -> usize;
 
+    /// Serve one local text console connection until the debugger disconnects.
+    #[host(await)]
+    async fn run_console(
+        &self,
+        connect_addr: String,
+        endpoint_url: String,
+        agent_name: String,
+    ) -> Result<(), HostError>;
+
     #[host(await)]
     async fn aclose(&self);
 }

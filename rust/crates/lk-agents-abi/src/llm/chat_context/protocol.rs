@@ -40,7 +40,49 @@ pub fn encode_role(role: Role) -> proto::ChatRole {
     }
 }
 
-/// `encode_metrics` (`_proto.py:76`). Ten of fifteen fields survive.
+/// The message metrics the protocol's report declares no field for, and a call's group: kept in
+/// the item's `extra` under these keys, so a stored item reads back as written.
+const METRICS_EXTRA: &str = "lk.metrics";
+const GROUP_EXTRA: &str = "lk.group_id";
+
+/// The metrics [`encode_metrics`] cannot carry, as `extra`'s JSON text; `None` when all are absent.
+fn extra_metrics(m: &MetricsReport) -> Option<String> {
+    let metadata = |m: &Option<super::MetricsMetadata>| {
+        m.as_ref().map(
+            |m| serde_json::json!({"model_name": m.model_name, "model_provider": m.model_provider}),
+        )
+    };
+    let fields = [
+        ("playback_latency", m.playback_latency.map(Value::from)),
+        ("provider_request_ids", m.provider_request_ids.clone().map(Value::from)),
+        ("llm_metadata", metadata(&m.llm_metadata)),
+        ("tts_metadata", metadata(&m.tts_metadata)),
+        ("stt_metadata", metadata(&m.stt_metadata)),
+    ];
+    let present: serde_json::Map<String, Value> =
+        fields.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect();
+    (!present.is_empty()).then(|| Value::Object(present).to_string())
+}
+
+/// [`extra_metrics`]'s fields back onto `metrics`.
+fn restore_metrics(metrics: &mut MetricsReport, text: &str) {
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(text) else { return };
+    let metadata = |name: &str| {
+        fields.get(name).map(|m| super::MetricsMetadata {
+            model_name: m["model_name"].as_str().map(str::to_owned),
+            model_provider: m["model_provider"].as_str().map(str::to_owned),
+        })
+    };
+    metrics.playback_latency = fields.get("playback_latency").and_then(Value::as_f64);
+    metrics.provider_request_ids = fields
+        .get("provider_request_ids")
+        .and_then(|ids| ids.as_array()?.iter().map(|id| id.as_str().map(str::to_owned)).collect());
+    metrics.llm_metadata = metadata("llm_metadata");
+    metrics.tts_metadata = metadata("tts_metadata");
+    metrics.stt_metadata = metadata("stt_metadata");
+}
+
+/// `encode_metrics` (`_proto.py:76`). Ten of fifteen fields survive; the rest ride `extra`.
 pub fn encode_metrics(m: &MetricsReport) -> proto::MetricsReport {
     proto::MetricsReport {
         started_speaking_at: m.started_speaking_at.map(encode_epoch_secs),
@@ -74,8 +116,9 @@ pub fn encode_chat_item(item: &ChatItem) -> proto::chat_context::ChatItem {
             arguments: f.arguments.clone(),
             name: f.name.clone(),
             created_at: Some(encode_timestamp(f.created_at)),
-            extra: encode_extra(&f.extra).collect(),
-            // dropped: group_id
+            extra: encode_extra(&f.extra)
+                .chain(f.group_id.clone().map(|group| (GROUP_EXTRA.to_owned(), group)))
+                .collect(),
         }),
         ChatItem::FunctionCallOutput(f) => Item::FunctionCallOutput(proto::FunctionCallOutput {
             id: f.id.clone(),
@@ -120,7 +163,9 @@ fn encode_chat_message(m: &ChatMessage) -> proto::ChatMessage {
             .collect(),
         interrupted: m.interrupted,
         transcript_confidence: m.transcript_confidence,
-        extra: encode_extra(&m.extra).collect(),
+        extra: encode_extra(&m.extra)
+            .chain(extra_metrics(&m.metrics).map(|metrics| (METRICS_EXTRA.to_owned(), metrics)))
+            .collect(),
         metrics: Some(encode_metrics(&m.metrics)),
         created_at: Some(encode_timestamp(m.created_at)),
     }
@@ -187,13 +232,15 @@ pub fn decode_chat_item(item: proto::chat_context::ChatItem) -> Result<ChatItem,
                 .collect();
             use crate::MetricsReport;
             let metrics = message.metrics.unwrap_or_default();
-            ChatItem::Message(ChatMessage {
+            let mut extra = message.extra;
+            let more_metrics = extra.remove(METRICS_EXTRA);
+            let mut message = ChatMessage {
                 id: message.id,
                 role,
                 content,
                 interrupted: message.interrupted,
                 transcript_confidence: message.transcript_confidence,
-                extra: native_extra(message.extra),
+                extra: native_extra(extra),
                 created_at: time(message.created_at)?,
                 metrics: MetricsReport {
                     started_speaking_at: metric_seconds(metrics.started_speaking_at),
@@ -208,17 +255,24 @@ pub fn decode_chat_item(item: proto::chat_context::ChatItem) -> Result<ChatItem,
                     llm_node_ttfs: metrics.llm_node_ttfs,
                     ..Default::default()
                 },
+            };
+            if let Some(text) = more_metrics {
+                restore_metrics(&mut message.metrics, &text);
+            }
+            ChatItem::Message(message)
+        }
+        Item::FunctionCall(mut call) => {
+            let group_id = call.extra.remove(GROUP_EXTRA);
+            ChatItem::FunctionCall(crate::FunctionCall {
+                id: call.id,
+                call_id: call.call_id,
+                arguments: call.arguments,
+                name: call.name,
+                created_at: time(call.created_at)?,
+                extra: native_extra(call.extra),
+                group_id,
             })
         }
-        Item::FunctionCall(call) => ChatItem::FunctionCall(crate::FunctionCall {
-            id: call.id,
-            call_id: call.call_id,
-            arguments: call.arguments,
-            name: call.name,
-            created_at: time(call.created_at)?,
-            extra: native_extra(call.extra),
-            group_id: None,
-        }),
         Item::FunctionCallOutput(output) => {
             ChatItem::FunctionCallOutput(crate::FunctionCallOutput {
                 id: output.id,
@@ -314,6 +368,16 @@ mod tests {
             e2e_latency: Some(0.6),
             llm_node_tps: Some(42.0),
             llm_node_ttfs: Some(0.7),
+            playback_latency: Some(0.8),
+            provider_request_ids: Some(vec!["req_1".into()]),
+            llm_metadata: Some(super::super::MetricsMetadata {
+                model_name: Some("gpt".into()),
+                model_provider: None,
+            }),
+            stt_metadata: Some(super::super::MetricsMetadata {
+                model_name: Some("nova".into()),
+                model_provider: Some("deepgram".into()),
+            }),
             ..Default::default()
         };
         let mut failed = FunctionCallOutput::new("o1", "c1", "boom", true, at);
@@ -329,7 +393,7 @@ mod tests {
                 name: "lookup".into(),
                 created_at: at,
                 extra,
-                group_id: None,
+                group_id: Some("parallel".into()),
             }
             .into(),
             failed.into(),

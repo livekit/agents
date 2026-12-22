@@ -10,176 +10,6 @@
 use pyo3::prelude::*;
 
 // Declared in rust/crates/lk-agents-abi/src/telemetry/host.rs.
-type CoreAttributionImpl =
-    <crate::generated::implementations::Selected as super::Implementations>::HostAttribution;
-type HostAttributionThreadOutput = ::std::option::Option<::std::string::String>;
-type HostAttributionLogFieldsOutput =
-    ::std::collections::BTreeMap<::std::string::String, ::std::string::String>;
-type HostAttributionChannelOutput = ::std::option::Option<::std::string::String>;
-
-/// Immutable attribution for host callbacks. The active native job controls routing.
-#[pyclass(frozen, name = "_core_Attribution", module = "livekit.agents._core")]
-pub struct CoreAttribution(pub(crate) ::std::sync::Arc<CoreAttributionImpl>);
-
-#[pymethods]
-impl CoreAttribution {
-    #[new]
-    fn new(py: Python<'_>) -> PyResult<CoreAttribution> {
-        let out = py.detach(
-            <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::new,
-        );
-        ::pyo3::PyResult::Ok(CoreAttribution(::std::sync::Arc::new(out)))
-    }
-
-    /// Forward a log emitted inside a native callback to its active recording.
-    #[pyo3(signature = (record, span))]
-    fn record_log(
-        &self,
-        py: Python<'_>,
-        record: Bound<'_, PyAny>,
-        span: Option<Bound<'_, PyAny>>,
-    ) -> PyResult<()> {
-        let record = crate::generated::records::cli::log_record_from_py(record.as_any())?;
-        let span = span
-            .map(|v| crate::generated::records::telemetry::span_context_from_py(v.as_any()))
-            .transpose()?;
-        py.detach(|| {
-            <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::record_log(
-                &self.0, record, span,
-            )
-        });
-        Ok(())
-    }
-
-    #[pyo3(signature = (job, sdk_version))]
-    fn for_job(
-        &self,
-        py: Python<'_>,
-        job: Bound<'_, PyAny>,
-        sdk_version: ::std::string::String,
-    ) -> PyResult<CoreAttribution> {
-        let job = crate::py_values::proto_job_from_py(job.as_any())?;
-        let out = py.detach(|| {
-            <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::for_job(
-                &self.0,
-                job,
-                sdk_version,
-            )
-        });
-        ::pyo3::PyResult::Ok(CoreAttribution(::std::sync::Arc::new(out)))
-    }
-
-    #[pyo3(signature = (thread))]
-    fn with_thread(
-        &self,
-        py: Python<'_>,
-        thread: ::std::option::Option<::std::string::String>,
-    ) -> PyResult<CoreAttribution> {
-        let out = py.detach(|| {
-            <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::with_thread(
-                &self.0, thread,
-            )
-        });
-        ::pyo3::PyResult::Ok(CoreAttribution(::std::sync::Arc::new(out)))
-    }
-
-    #[pyo3(signature = (parent))]
-    fn with_job_from(
-        &self,
-        py: Python<'_>,
-        parent: PyRef<'_, CoreAttribution>,
-    ) -> PyResult<CoreAttribution> {
-        let parent = &*parent.0;
-        let out = py.detach(|| <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::with_job_from(&self.0, parent));
-        ::pyo3::PyResult::Ok(CoreAttribution(::std::sync::Arc::new(out)))
-    }
-
-    /// Compare dispatches by ownership, even when a job ID is reused.
-    #[pyo3(signature = (parent))]
-    fn same_job(&self, py: Python<'_>, parent: PyRef<'_, CoreAttribution>) -> PyResult<bool> {
-        let parent = &*parent.0;
-        let out = py.detach(|| {
-            <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::same_job(
-                &self.0, parent,
-            )
-        });
-        ::pyo3::PyResult::Ok(out)
-    }
-
-    #[getter]
-    fn report_job<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
-        let out = py.detach(|| {
-            <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::report_job(
-                &self.0,
-            )
-        });
-        out.map(|value| crate::generated::records::telemetry::report_job_to_py(py, value))
-            .transpose()
-    }
-
-    #[getter]
-    fn thread(&self, py: Python<'_>) -> PyResult<HostAttributionThreadOutput> {
-        let out = py.detach(|| {
-            <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::thread(
-                &self.0,
-            )
-        });
-        ::pyo3::PyResult::Ok(out)
-    }
-
-    #[getter]
-    fn log_fields(&self, py: Python<'_>) -> PyResult<HostAttributionLogFieldsOutput> {
-        let out = py.detach(|| {
-            <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::log_fields(
-                &self.0,
-            )
-        });
-        ::pyo3::PyResult::Ok(out)
-    }
-
-    fn for_call(&self, py: Python<'_>) -> PyResult<CoreAttribution> {
-        let out = py.detach(|| {
-            <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::for_call(
-                &self.0,
-            )
-        });
-        ::pyo3::PyResult::Ok(CoreAttribution(::std::sync::Arc::new(out)))
-    }
-
-    fn for_text_run(&self, py: Python<'_>) -> PyResult<CoreAttribution> {
-        let out = py.detach(|| <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::for_text_run(&self.0));
-        ::pyo3::PyResult::Ok(CoreAttribution(::std::sync::Arc::new(out)))
-    }
-
-    #[pyo3(signature = (channel))]
-    fn for_request(
-        &self,
-        py: Python<'_>,
-        channel: ::std::option::Option<::std::string::String>,
-    ) -> PyResult<CoreAttribution> {
-        let out = py.detach(|| {
-            <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::for_request(
-                &self.0, channel,
-            )
-        });
-        ::pyo3::PyResult::Ok(CoreAttribution(::std::sync::Arc::new(out)))
-    }
-
-    #[getter]
-    fn channel(&self, py: Python<'_>) -> PyResult<HostAttributionChannelOutput> {
-        let out = py.detach(|| {
-            <CoreAttributionImpl as ::lk_agents_abi::telemetry::host::HostAttribution>::channel(
-                &self.0,
-            )
-        });
-        ::pyo3::PyResult::Ok(out)
-    }
-}
-
-// Declared in rust/crates/lk-agents-abi/src/telemetry/host.rs.
 type TelemetrySpanImpl =
     <crate::generated::implementations::Selected as super::Implementations>::HostSpan;
 
@@ -221,9 +51,10 @@ pub struct TelemetrySpan(pub(crate) ::std::sync::Arc<TelemetrySpanImpl>);
 
 #[pymethods]
 impl TelemetrySpan {
-    /// A missing parent starts a trace. The SDK bridge supplies IDs for an existing span.
+    /// `parent`: the current span, `None` for a new trace. `ids`: a span the host already started (an SDK span the bridge forwards). `job`: the
+    /// job it belongs to.
     #[new]
-    #[pyo3(signature = (name, scope, *, parent = None, kind = None, start_time = None, ids = None, attribution = None))]
+    #[pyo3(signature = (name, scope, *, parent = None, kind = None, start_time = None, ids = None, job = None))]
     fn new(
         py: Python<'_>,
         name: ::std::string::String,
@@ -233,7 +64,7 @@ impl TelemetrySpan {
         #[pyo3(from_py_with = _extract_host_span_new_start_time)]
         start_time: HostSpanNewStartTimeInput,
         ids: Option<Bound<'_, PyAny>>,
-        attribution: Option<Bound<'_, PyAny>>,
+        job: ::std::option::Option<::std::string::String>,
     ) -> PyResult<TelemetrySpan> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
@@ -246,23 +77,9 @@ impl TelemetrySpan {
         let ids = ids
             .map(|v| crate::generated::records::telemetry::span_context_from_py(v.as_any()))
             .transpose()?;
-        let attribution = attribution
-            .map(|v| {
-                v.cast::<super::telemetry::CoreAttribution>()
-                    .map(|value| ::std::sync::Arc::clone(&value.get().0))
-                    .map_err(::pyo3::PyErr::from)
-            })
-            .transpose()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::new(
-                &env,
-                name,
-                scope,
-                parent,
-                kind,
-                start_time,
-                ids,
-                attribution,
+                &env, name, scope, parent, kind, start_time, ids, job,
             )
         });
         ::pyo3::PyResult::Ok(TelemetrySpan(::std::sync::Arc::new(out)))
@@ -271,7 +88,7 @@ impl TelemetrySpan {
     #[getter]
     fn context<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::context(&self.0)
         });
         crate::generated::records::telemetry::span_context_to_py(py, out)
@@ -280,7 +97,7 @@ impl TelemetrySpan {
     /// Whether the span has not ended.
     fn is_recording(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::is_recording(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -296,7 +113,7 @@ impl TelemetrySpan {
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let value = crate::py_values::attribute_value_from_py(value.as_any())?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::set_attribute(
                 &self.0, key, value,
             )
@@ -309,7 +126,7 @@ impl TelemetrySpan {
     fn set_attributes(&self, py: Python<'_>, attributes: Bound<'_, PyAny>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let attributes = crate::py_values::attributes_from_py(attributes.as_any())?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::set_attributes(
                 &self.0, attributes,
             )
@@ -329,7 +146,7 @@ impl TelemetrySpan {
         crate::py_calls::check_pid()?;
         let attributes =
             attributes.map(|v| crate::py_values::attributes_from_py(v.as_any())).transpose()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::add_event(
                 &self.0, name, attributes, timestamp,
             )
@@ -347,7 +164,7 @@ impl TelemetrySpan {
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let code = crate::generated::native_enums::status_code_from_py(code.as_any())?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::set_status(
                 &self.0,
                 code,
@@ -360,7 +177,7 @@ impl TelemetrySpan {
     #[pyo3(signature = (name))]
     fn update_name(&self, py: Python<'_>, name: ::std::string::String) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::update_name(
                 &self.0, name,
             )
@@ -376,7 +193,7 @@ impl TelemetrySpan {
         #[pyo3(from_py_with = _extract_host_span_end_end_time)] end_time: HostSpanEndEndTimeInput,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::end(
                 &self.0, end_time,
             )
@@ -388,57 +205,30 @@ impl TelemetrySpan {
 // Declared in rust/crates/lk-agents-abi/src/telemetry/host.rs.
 type TelemetryImpl =
     <crate::generated::implementations::Selected as super::Implementations>::Telemetry;
-type TelemetryCoreConversationKeysOutput = ::std::vec::Vec<::std::string::String>;
-
-#[pyfunction]
-pub fn _core_conversation_keys(py: Python<'_>) -> PyResult<TelemetryCoreConversationKeysOutput> {
-    let out = py.detach(
-        <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_conversation_keys,
-    );
-    ::pyo3::PyResult::Ok(out)
-}
 
 /// Whether a GenAI attribute carries content in a hosted log.
 #[pyfunction]
 #[pyo3(signature = (key))]
 pub fn _core_genai_content(py: Python<'_>, key: ::std::string::String) -> PyResult<bool> {
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_genai_content(key)
     });
     ::pyo3::PyResult::Ok(out)
-}
-
-#[pyfunction]
-#[pyo3(signature = (sdk_version))]
-pub fn _core_process_fields<'py>(
-    py: Python<'py>,
-    sdk_version: ::std::string::String,
-) -> PyResult<Bound<'py, PyAny>> {
-    let out = py.detach(|| {
-        <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_process_fields(
-            sdk_version,
-        )
-    });
-    crate::generated::records::telemetry::process_fields_to_py(py, out)
 }
 
 /// Starts the process's exporter, stamping `sdk_version`, with the application endpoint from
 /// the `OTEL_EXPORTER_OTLP_*` environment, and the process's product statistics unless they
 /// are opted out of. Later calls do nothing.
 #[pyfunction]
-#[pyo3(signature = (sdk_version, *, cloud_agent_id = None, deployment_id = None, python_version = None))]
+#[pyo3(signature = (sdk_version, *, python_version = None))]
 pub fn _core_telemetry_install(
     py: Python<'_>,
     sdk_version: ::std::string::String,
-    cloud_agent_id: ::std::option::Option<::std::string::String>,
-    deployment_id: ::std::option::Option<::std::string::String>,
     python_version: ::std::option::Option<::std::string::String>,
 ) -> PyResult<()> {
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_telemetry_install(
             sdk_version,
-            cloud_agent_id,
-            deployment_id,
             python_version,
         )
     });
@@ -472,31 +262,44 @@ pub fn configure(
             })
         })
         .transpose()?;
-    py.detach(|| <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_telemetry_configure(endpoint, headers, metadata, allow_pii)).map_err(|e: ::lk_agents_abi::telemetry::host::TelemetryConfigError| <::lk_agents_abi::telemetry::host::TelemetryConfigError as crate::py_errors::HostException>::to_py_err(&e))?;
+    crate::py_calls::detached(py, || <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_telemetry_configure(endpoint, headers, metadata, allow_pii)).map_err(|e: ::lk_agents_abi::telemetry::host::TelemetryConfigError| <::lk_agents_abi::telemetry::host::TelemetryConfigError as crate::py_errors::HostException>::to_py_err(&e))?;
     Ok(())
 }
 
 /// Records a span the application's OpenTelemetry SDK ended (the bridge of an SDK provider),
-/// using the context captured when the span started.
+/// counted on `job`'s sessions.
 #[pyfunction]
-#[pyo3(signature = (span, *, attribution = None))]
+#[pyo3(signature = (span, *, job = None))]
 pub fn _core_telemetry_export(
     py: Python<'_>,
     span: Bound<'_, PyAny>,
-    attribution: Option<Bound<'_, PyAny>>,
+    job: ::std::option::Option<::std::string::String>,
 ) -> PyResult<()> {
     let span = crate::generated::records::telemetry::ended_span_from_py(span.as_any())?;
-    let attribution = attribution
-        .map(|v| {
-            v.cast::<super::telemetry::CoreAttribution>()
-                .map(|value| ::std::sync::Arc::clone(&value.get().0))
-                .map_err(::pyo3::PyErr::from)
-        })
-        .transpose()?;
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_telemetry_export(
-            span,
-            attribution,
+            span, job,
+        )
+    });
+    Ok(())
+}
+
+/// Forwards a log emitted inside a host call to the recording `job` the call runs under.
+#[pyfunction]
+#[pyo3(signature = (job, record, span))]
+pub fn _core_telemetry_record_log(
+    py: Python<'_>,
+    job: ::std::string::String,
+    record: Bound<'_, PyAny>,
+    span: Option<Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    let record = crate::generated::records::cli::log_record_from_py(record.as_any())?;
+    let span = span
+        .map(|v| crate::generated::records::telemetry::span_context_from_py(v.as_any()))
+        .transpose()?;
+    crate::py_calls::detached(py, || {
+        <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_telemetry_record_log(
+            job, record, span,
         )
     });
     Ok(())
@@ -506,7 +309,7 @@ pub fn _core_telemetry_export(
 #[pyfunction]
 #[pyo3(signature = (enabled))]
 pub fn set_capture_content(py: Python<'_>, enabled: bool) -> PyResult<()> {
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_set_capture_content(
             enabled,
         )
@@ -553,21 +356,14 @@ impl CoreLoopWatch {
         #[pyo3(from_py_with = _extract_loop_watch_new_os_thread)]
         os_thread: LoopWatchNewOsThreadInput,
         parent: Option<Bound<'_, PyAny>>,
-        job: Option<Bound<'_, PyAny>>,
+        job: ::std::option::Option<::std::string::String>,
         whole_process: bool,
     ) -> PyResult<CoreLoopWatch> {
         crate::py_calls::check_pid()?;
         let parent = parent
             .map(|v| crate::generated::records::telemetry::span_context_from_py(v.as_any()))
             .transpose()?;
-        let job = job
-            .map(|v| {
-                v.cast::<super::telemetry::CoreAttribution>()
-                    .map(|value| ::std::sync::Arc::clone(&value.get().0))
-                    .map_err(::pyo3::PyErr::from)
-            })
-            .transpose()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreLoopWatchImpl as ::lk_agents_abi::telemetry::host::LoopWatch>::new(
                 os_thread,
                 parent,
@@ -581,7 +377,7 @@ impl CoreLoopWatch {
     /// The loop ran.
     fn beat(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <CoreLoopWatchImpl as ::lk_agents_abi::telemetry::host::LoopWatch>::beat(&self.0)
         });
         Ok(())
@@ -590,7 +386,7 @@ impl CoreLoopWatch {
     /// The loop is done; a stall in progress is recorded.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <CoreLoopWatchImpl as ::lk_agents_abi::telemetry::host::LoopWatch>::close(&self.0)
         });
         Ok(())
@@ -612,7 +408,7 @@ pub fn session_report_json(
 ) -> PyResult<::std::string::String> {
     crate::py_calls::check_pid()?;
     let report = crate::generated::records::telemetry::session_report_from_py(report.as_any())?;
-    let out = py.detach(|| <SessionReportFunctionsImpl as ::lk_agents_abi::telemetry::report::SessionReportFunctions>::session_report_json(report)).map_err(|e: ::lk_agents_abi::ToDictError| <::lk_agents_abi::ToDictError as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <SessionReportFunctionsImpl as ::lk_agents_abi::telemetry::report::SessionReportFunctions>::session_report_json(report)).map_err(|e: ::lk_agents_abi::ToDictError| <::lk_agents_abi::ToDictError as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -656,8 +452,9 @@ impl Tagger {
     fn new(py: Python<'_>) -> PyResult<Tagger> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
-        let out =
-            py.detach(|| <TaggerImpl as ::lk_agents_abi::telemetry::report::Tagger>::new(&env));
+        let out = crate::py_calls::detached(py, || {
+            <TaggerImpl as ::lk_agents_abi::telemetry::report::Tagger>::new(&env)
+        });
         ::pyo3::PyResult::Ok(Tagger(out))
     }
 

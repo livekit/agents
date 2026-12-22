@@ -1,6 +1,5 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use lk_agents_abi::storage::journal::{JournalEvent, RunEnded};
 use lk_agents_abi::storage::thread::AbandonReason;
@@ -216,13 +215,12 @@ struct Held {
     ownership: Arc<Ownership>,
     /// Owned here: dropping the last handle cancels it.
     renewal: Mutex<Option<OwnedTask>>,
-    /// Released, or handed back by a commit: dropping the last handle writes nothing.
-    released: AtomicBool,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        if !self.released.load(Ordering::Acquire) {
+        // Released, or handed back by a commit: dropping the last handle writes nothing.
+        if *self.ownership.release.lock() != Release::Released {
             let (fence, db) = (&self.fence, self.db.clone());
             let batch = release(&fence.partition_key, &fence.token, fence.holder.as_str(), None);
             release_detached(&fence.holder, db, &fence.partition_key, batch);
@@ -238,6 +236,16 @@ struct Ownership {
     deadline: Mutex<Ts>,
     /// Why ownership was lost, set once. Held with the ownership, which every waiter borrows.
     lost: Producer<Option<String>>,
+    release: Mutex<Release>,
+}
+
+/// Where the lease's own release is. A renewal that finds the lease gone while a release is in
+/// flight found that release, not a loss.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Release {
+    Held,
+    Releasing,
+    Released,
 }
 
 impl Ownership {
@@ -286,9 +294,9 @@ impl Lease {
             clock: db.background.clock.clone(),
             deadline: Mutex::new(acquired_at.saturating_add(db.timing.ttl)),
             lost,
+            release: Mutex::new(Release::Held),
         });
-        let (renewal, released) = (Mutex::new(None), AtomicBool::new(false));
-        let held = Held { db, fence, ownership, renewal, released };
+        let held = Held { db, fence, ownership, renewal: Mutex::new(None) };
         Self { inner: Arc::new(held) }
     }
 
@@ -329,9 +337,23 @@ impl Lease {
         self.inner.ownership.renewed(started, self.inner.db.timing.ttl)
     }
 
+    /// A write that releases the lease is about to be sent. The renewal keeps the lease alive
+    /// until it lands; finding the lease gone meanwhile, it ends without calling that a loss.
+    pub(crate) fn releasing(&self) {
+        let mut release = self.inner.ownership.release.lock();
+        if *release == Release::Held {
+            *release = Release::Releasing;
+        }
+    }
+
+    /// The release did not happen: a lease found gone is lost again.
+    fn kept(&self) {
+        *self.inner.ownership.release.lock() = Release::Held;
+    }
+
     /// A write already released the lease (a commit that did not keep it).
     pub(crate) fn mark_released(&self) {
-        self.inner.released.store(true, Ordering::Release);
+        *self.inner.ownership.release.lock() = Release::Released;
     }
 
     pub fn is_lost(&self) -> bool {
@@ -365,6 +387,7 @@ impl Lease {
     /// Releases without writing anything else but, when given, the `run_ended` event of `run_id`.
     /// Both are keyed by the token, so a lost acknowledgment is sent again.
     pub async fn release(&self, ended: Option<(&str, &EventWrite)>) -> Result<(), StorageError> {
+        self.releasing();
         let Fence { partition_key, token, holder, .. } = &self.inner.fence;
         let (db, conn) = (&self.inner.db, self.inner.db.conn());
         let batch = || async move {
@@ -374,6 +397,7 @@ impl Lease {
             .probed(batch, || released(db, partition_key, token))
             .await?;
         self.mark_released();
+        self.stop();
         Ok(())
     }
 
@@ -396,6 +420,7 @@ impl Lease {
     pub async fn release_if_drained(&self) -> Result<bool, StorageError> {
         let (db, fence) = (&self.inner.db, &self.inner.fence);
         let (partition_key, token) = (&*fence.partition_key, &*fence.token);
+        self.releasing();
         let released = db.resend(StorageWrite::Release).probed(
             || async move { Ok(db.exec(ReleaseLeaseIfDrained { partition_key, token }).await? > 0) },
             || async move { Ok(released(db, partition_key, token).await?.map(|()| true)) },
@@ -404,6 +429,7 @@ impl Lease {
             self.mark_released();
             return Ok(true);
         }
+        self.kept();
         if db.exec_idempotent(StorageWrite::Extend, || extend(fence, db.timing.millis())).await?
             == 0
         {
@@ -470,6 +496,10 @@ impl LeaseRenewal {
                 if self.ownership.renewed(started, ttl).is_err() {
                     return ControlFlow::Break(());
                 }
+            }
+            // The lease's own release landed first: the renewal's work is done.
+            Ok(_) if *self.ownership.release.lock() != Release::Held => {
+                return ControlFlow::Break(());
             }
             Ok(_) => {
                 self.ownership.lose("the lease was taken or released".into());

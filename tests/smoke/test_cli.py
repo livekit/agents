@@ -13,6 +13,7 @@ import certifi
 import pytest
 
 from livekit.agents import Agent, VoiceSession
+from livekit.protocol.agent_pb.agent_session import SessionRequest
 from tests.fakes import FakeLLM
 
 from .conftest import ConsolePeer
@@ -220,3 +221,250 @@ def test_a_debug_flag_value_cannot_break_an_import(flag: str, module: str, value
     )
 
     assert run.returncode == 0, run.stderr.splitlines()[-1]
+
+
+TEXT_AGENT_MODULE = """
+from livekit.agents import AgentServer, cli
+
+server = AgentServer(agent_name="console-test")
+
+@server.a2a_session(endpoint="other", description="Wrong endpoint")
+async def other(ctx):
+    return "wrong"
+
+@server.a2a_session(endpoint="chat", description="History size")
+async def chat(ctx):
+    if ctx.message.text_content == "fail":
+        raise RuntimeError("test failure")
+    return f"seen {len(ctx.message_history.items)}"
+
+if __name__ == "__main__":
+    cli.run_app(server)
+"""
+
+
+async def test_console_endpoint_keeps_one_thread_without_a_voice_job(
+    console: ConsolePeer,
+    agent_module: Callable[[str], Path],
+    agent_env: dict[str, str],
+    no_livekit_credentials: None,
+) -> None:
+    agent = agent_module(TEXT_AGENT_MODULE)
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        agent,
+        "console",
+        "--connect-addr",
+        console.addr,
+        "--endpoint",
+        "chat",
+        env=agent_env,
+        cwd=agent.parent,
+    )
+    try:
+        async with asyncio.timeout(20):
+            info = await console.request(
+                SessionRequest(request_id="info", get_agent_info=SessionRequest.GetAgentInfo())
+            )
+            assert info.get_agent_info.id == "console-test"
+            for text, expected in [("first", "seen 0"), ("again", "seen 2")]:
+                response = await console.request(
+                    SessionRequest(request_id=text, run_input=SessionRequest.RunInput(text=text))
+                )
+                assert not response.error
+                assert response.run_input.items[-1].message.content[0].text == expected
+            history = await console.request(
+                SessionRequest(
+                    request_id="history", get_chat_history=SessionRequest.GetChatHistory()
+                )
+            )
+            assert [i.message.content[0].text for i in history.get_chat_history.items] == [
+                "first",
+                "seen 0",
+                "again",
+                "seen 2",
+            ]
+            assert console.assistant_texts() == ["seen 0", "seen 2"]
+            assert "audio_output" not in console.kinds()
+            failure = await console.request(
+                SessionRequest(request_id="fail", run_input=SessionRequest.RunInput(text="fail"))
+            )
+            assert "TASK_STATE_FAILED" in failure.error
+            assert failure.HasField("run_input")
+            pong = await console.request(
+                SessionRequest(request_id="ping", ping=SessionRequest.Ping())
+            )
+            assert pong.HasField("pong")
+            await console.aclose()
+            assert await process.wait() == 0
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
+async def test_console_rejects_an_unknown_endpoint(
+    console: ConsolePeer,
+    agent_module: Callable[[str], Path],
+    agent_env: dict[str, str],
+) -> None:
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        agent_module(TEXT_AGENT_MODULE),
+        "console",
+        "--connect-addr",
+        console.addr,
+        "--endpoint",
+        "missing",
+        env=agent_env,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await process.communicate()
+    assert process.returncode == 2
+    assert b"unknown text endpoint 'missing'" in stderr
+    assert b"chat, other" in stderr
+    assert not console.connected.is_set()
+
+
+TOOL_AGENT_MODULE = """
+from livekit.agents import Agent, AgentServer, ToolError, cli, function_tool
+from tests.fakes import FakeLLM, tool_call
+
+@function_tool
+async def lookup(city: str) -> str:
+    "Look up a city."
+    if city == "unknown":
+        raise ToolError("City not found")
+    return "sunny in " + city
+
+agent = Agent(
+    instructions="Check the weather.",
+    tools=[lookup],
+    llm=FakeLLM([
+        [tool_call("lookup", call_id="a", city="Paris"),
+         tool_call("lookup", call_id="b", city="unknown")],
+        "One result",
+        "No more calls",
+    ]),
+)
+server = AgentServer(agent_name="console-tools")
+
+@server.a2a_session(endpoint="chat", description="Weather")
+async def chat(ctx):
+    async with agent.run_stream(ctx.message, message_history=ctx.message_history) as stream:
+        async for delta in stream.stream_text(delta=True):
+            yield delta
+
+if __name__ == "__main__":
+    cli.run_app(server)
+"""
+
+
+async def test_console_endpoint_completed_tools(
+    console: ConsolePeer,
+    agent_module: Callable[[str], Path],
+    agent_env: dict[str, str],
+    no_livekit_credentials: None,
+) -> None:
+    agent = agent_module(TOOL_AGENT_MODULE)
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        agent,
+        "console",
+        "--connect-addr",
+        console.addr,
+        "--endpoint",
+        "chat",
+        env=agent_env,
+        cwd=agent.parent,
+    )
+    try:
+        async with asyncio.timeout(20):
+            first = await console.request(
+                SessionRequest(
+                    request_id="first", run_input=SessionRequest.RunInput(text="weather")
+                )
+            )
+            assert not first.error
+            second = await console.request(
+                SessionRequest(request_id="again", run_input=SessionRequest.RunInput(text="again"))
+            )
+            assert not second.error
+            assert len(second.run_input.items) == 2
+            history = await console.request(
+                SessionRequest(
+                    request_id="history", get_chat_history=SessionRequest.GetChatHistory()
+                )
+            )
+            assert list(history.get_chat_history.items) == [
+                *first.run_input.items,
+                *second.run_input.items,
+            ]
+            items = first.run_input.items
+            assert [item.WhichOneof("item") for item in items] == [
+                "message",
+                "function_call",
+                "function_call_output",
+                "function_call",
+                "function_call_output",
+                "message",
+            ]
+            events = [
+                m.event for m in console.messages if m.event.HasField("function_tools_executed")
+            ]
+            steps = [event.function_tools_executed for event in events]
+            for event in events:
+                assert (
+                    event.created_at
+                    == event.function_tools_executed.function_call_outputs[0].created_at
+                )
+            assert [c for step in steps for c in step.function_calls] == [
+                items[1].function_call,
+                items[3].function_call,
+            ]
+            assert [o for step in steps for o in step.function_call_outputs] == [
+                items[2].function_call_output,
+                items[4].function_call_output,
+            ]
+            for i in (1, 3):
+                call, output = items[i].function_call, items[i + 1].function_call_output
+                assert call.name == "lookup"
+                assert call.call_id == output.call_id
+                assert call.id and output.id
+                assert call.created_at.seconds > 0 and output.created_at.seconds > 0
+                if call.call_id == "a":
+                    assert "Paris" in call.arguments
+                    assert "sunny in Paris" in output.output
+                    assert not output.is_error
+                else:
+                    assert call.call_id == "b"
+                    assert "unknown" in call.arguments
+                    assert "City not found" in output.output
+                    assert output.is_error
+            assert console.assistant_texts() == ["One result", "No more calls"]
+            await console.aclose()
+            assert await process.wait() == 0
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
+async def test_console_endpoint_connection_failure_exits_nonzero(
+    agent_module: Callable[[str], Path], agent_env: dict[str, str], no_livekit_credentials: None
+) -> None:
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        agent_module(TEXT_AGENT_MODULE),
+        "console",
+        "--connect-addr",
+        "127.0.0.1:0",
+        "--endpoint",
+        "chat",
+        env=agent_env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    output, _ = await process.communicate()
+    assert process.returncode == 1
+    assert b"console endpoint 'chat' failed" in output

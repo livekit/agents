@@ -65,7 +65,7 @@ impl AudioByteStream {
         samples_per_channel: AudioByteStreamNewSamplesPerChannelInput,
         progressive: bool,
     ) -> PyResult<AudioByteStream> {
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <AudioByteStreamImpl as ::lk_agents_abi::utils::byte_stream::AudioByteStream>::new(
                 sample_rate,
                 num_channels,
@@ -225,7 +225,9 @@ impl ConnectionPoolState {
         maximum_age: ConnectionPoolStateNewMaximumAgeInput,
         refresh_on_get: bool,
     ) -> PyResult<ConnectionPoolState> {
-        let out = py.detach(|| <ConnectionPoolStateImpl as ::lk_agents_abi::utils::connection_pool::ConnectionPoolState>::new(maximum_age, refresh_on_get));
+        let out = crate::py_calls::detached(py, || {
+            <ConnectionPoolStateImpl as ::lk_agents_abi::utils::connection_pool::ConnectionPoolState>::new(maximum_age, refresh_on_get)
+        });
         ::pyo3::PyResult::Ok(ConnectionPoolState(out))
     }
 
@@ -356,15 +358,14 @@ impl ExpFilter {
             .map(|value| crate::py_values::number_from_py::<f64>(value.as_any(), "min_val"))?;
         let initial = initial
             .map(|value| crate::py_values::number_from_py::<f64>(value.as_any(), "initial"))?;
-        let out = py
-            .detach(|| {
-                <ExpFilterImpl as ::lk_agents_abi::utils::filters::ExpFilter>::new(
-                    alpha, max_val, min_val, initial,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::FilterError| {
-                <::lk_agents_abi::FilterError as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <ExpFilterImpl as ::lk_agents_abi::utils::filters::ExpFilter>::new(
+                alpha, max_val, min_val, initial,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::FilterError| {
+            <::lk_agents_abi::FilterError as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(ExpFilter(out))
     }
 
@@ -457,7 +458,7 @@ impl MovingAverage {
         #[pyo3(from_py_with = _extract_moving_average_new_window_size)]
         window_size: MovingAverageNewWindowSizeInput,
     ) -> PyResult<MovingAverage> {
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <MovingAverageImpl as ::lk_agents_abi::utils::filters::MovingAverage>::new(window_size)
         });
         ::pyo3::PyResult::Ok(MovingAverage(out))
@@ -529,7 +530,7 @@ impl AudioConverter {
         #[pyo3(from_py_with = _extract_audio_converter_new_num_channels)]
         num_channels: AudioConverterNewNumChannelsInput,
     ) -> PyResult<AudioConverter> {
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <AudioConverterImpl as ::lk_agents_abi::utils::resample::AudioConverter>::new(
                 sample_rate,
                 num_channels,
@@ -631,7 +632,22 @@ impl WebSocketSession {
                 })
             })
             .transpose()?;
-        let out = py.detach(|| <WebSocketSessionImpl as ::lk_agents_abi::utils::websocket::WebSocketSession>::new(&env, host, conn_options, label, mux, context_id, pacing)).map_err(|e: ::lk_agents_abi::ApiConnectOptionsError| <::lk_agents_abi::ApiConnectOptionsError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <WebSocketSessionImpl as ::lk_agents_abi::utils::websocket::WebSocketSession>::new(
+                &env,
+                host,
+                conn_options,
+                label,
+                mux,
+                context_id,
+                pacing,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::ApiConnectOptionsError| {
+            <::lk_agents_abi::ApiConnectOptionsError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok(WebSocketSession(::std::sync::Arc::new(out)))
     }
 
@@ -640,7 +656,11 @@ impl WebSocketSession {
     #[pyo3(signature = (reason))]
     fn reconnect(&self, py: Python<'_>, reason: ::std::string::String) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <WebSocketSessionImpl as ::lk_agents_abi::utils::websocket::WebSocketSession>::reconnect(&self.0, reason));
+        crate::py_calls::detached(py, || {
+            <WebSocketSessionImpl as ::lk_agents_abi::utils::websocket::WebSocketSession>::reconnect(
+                &self.0, reason,
+            )
+        });
         Ok(())
     }
 
@@ -648,7 +668,9 @@ impl WebSocketSession {
     /// the next input item, which goes on a new connection.
     fn end_session(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <WebSocketSessionImpl as ::lk_agents_abi::utils::websocket::WebSocketSession>::end_session(&self.0));
+        crate::py_calls::detached(py, || {
+            <WebSocketSessionImpl as ::lk_agents_abi::utils::websocket::WebSocketSession>::end_session(&self.0)
+        });
         Ok(())
     }
 
@@ -699,7 +721,7 @@ impl WebSocketMux {
         let host = crate::generated::utils::WebSocketMuxHostProxy::from_host(host.as_any())?;
         let options =
             crate::generated::records::websocket::web_socket_mux_options_from_py(options.as_any())?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <WebSocketMuxImpl as ::lk_agents_abi::utils::websocket::WebSocketMux>::new(
                 &env, host, options,
             )
@@ -710,7 +732,7 @@ impl WebSocketMux {
     /// Open a shared socket now, unless one has room: the first stream then finds it open.
     fn prewarm(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <WebSocketMuxImpl as ::lk_agents_abi::utils::websocket::WebSocketMux>::prewarm(&self.0)
         });
         Ok(())
@@ -719,7 +741,7 @@ impl WebSocketMux {
     /// Options changed: idle sockets close, busy ones close once their streams end.
     fn invalidate(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <WebSocketMuxImpl as ::lk_agents_abi::utils::websocket::WebSocketMux>::invalidate(
                 &self.0,
             )
@@ -787,17 +809,16 @@ impl WebSocketPacing {
     ) -> PyResult<WebSocketPacing> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
-        let out = py
-            .detach(|| {
-                <WebSocketPacingImpl as ::lk_agents_abi::utils::websocket::WebSocketPacing>::new(
-                    &env,
-                    min_interval,
-                    real_time,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::Invalid| {
-                <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <WebSocketPacingImpl as ::lk_agents_abi::utils::websocket::WebSocketPacing>::new(
+                &env,
+                min_interval,
+                real_time,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(WebSocketPacing(::std::sync::Arc::new(out)))
     }
 }

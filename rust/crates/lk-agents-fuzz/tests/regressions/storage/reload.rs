@@ -79,7 +79,8 @@ fn answered_occurrences_survive_a_stored_history_readback() {
         turn: TurnMode::Stt,
         input_routing: true,
         tools: vec!["lookup".into()],
-        storage: Some(StorageSetup::default()),
+        // The readback is the call's own words: no other worker summarizes them away.
+        storage: Some(StorageSetup { alone: true, ..StorageSetup::default() }),
         ..Setup::default()
     };
     simulate(async {

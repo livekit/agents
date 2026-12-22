@@ -120,36 +120,80 @@ pub fn in_host_context<F: Future + Send + 'static>(
     Box::pin(HOST_CONTEXT.scope(context, fut))
 }
 
-/// Capture identity before the logging bridge queues the record on another thread.
-pub mod logs {
-    use lk_agents_abi::telemetry::Attribution;
+/// The log fields of the operation a task runs: what its log lines carry beyond their own
+/// key-values. Log fields only: it is no `telemetry::Cx`, and enrolls nothing in a job's recording.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogScope {
+    /// `lk.thread_id`: the conversation thread the operation's entry resolved.
+    pub thread: Option<Arc<str>>,
+    /// `lk.channel`: the channel the operation's request arrived on.
+    pub channel: Option<Arc<str>>,
+    /// `job_id`: the job the operation runs in.
+    pub job_id: Option<Arc<str>>,
+}
 
-    tokio::task_local! {
-        static ACTIVE: Attribution;
+impl LogScope {
+    pub fn new(thread: Option<&str>, job_id: Option<&str>) -> Self {
+        LogScope { thread: thread.map(Arc::from), channel: None, job_id: job_id.map(Arc::from) }
     }
 
-    pub fn current() -> Option<Attribution> {
-        ACTIVE.try_with(Clone::clone).ok()
+    /// The mirror of `cx`: its thread and channel. An entry builds its scope from the `Cx` it
+    /// decided, never the other way round.
+    pub fn of(cx: &lk_agents_abi::telemetry::Cx) -> Self {
+        LogScope {
+            thread: cx.thread().map(Arc::from),
+            channel: cx.channel().map(Arc::from),
+            job_id: None,
+        }
     }
 
-    pub fn scope<F: Future>(identity: Attribution, future: F) -> impl Future<Output = F::Output> {
-        ACTIVE.scope(identity, future)
+    /// The same scope, logging for the job `job_id`.
+    pub fn with_job(mut self, job_id: Option<&str>) -> Self {
+        self.job_id = job_id.map(Arc::from);
+        self
     }
 
-    pub fn with<T>(identity: Attribution, f: impl FnOnce() -> T) -> T {
-        ACTIVE.sync_scope(identity, f)
+    /// This scope inside the current task's: a field it leaves unset keeps the outer value.
+    fn nested(self) -> LogScope {
+        let outer = log_scope().unwrap_or_default();
+        LogScope {
+            thread: self.thread.or(outer.thread),
+            channel: self.channel.or(outer.channel),
+            job_id: self.job_id.or(outer.job_id),
+        }
     }
 }
 
-/// Carry the host context and log identity into a spawned task.
+tokio::task_local! {
+    /// The log scope of the operation this task runs, or descends from.
+    static LOG_SCOPE: LogScope;
+}
+
+/// The log scope of the operation driving this task, if an entry set one.
+pub fn log_scope() -> Option<LogScope> {
+    LOG_SCOPE.try_with(Clone::clone).ok().filter(|scope| *scope != LogScope::default())
+}
+
+/// `fut` with its log lines, and those of every task it spawns on a [`TokioSpawner`], in `scope`
+/// nested in the calling task's.
+pub fn in_log_scope<F: Future>(scope: LogScope, fut: F) -> impl Future<Output = F::Output> {
+    LOG_SCOPE.scope(scope.nested(), fut)
+}
+
+/// `start`, a synchronous call, with the tasks it spawns on a [`TokioSpawner`] in `scope`.
+pub fn starting_in_log_scope<T>(scope: LogScope, start: impl FnOnce() -> T) -> T {
+    LOG_SCOPE.sync_scope(scope.nested(), start)
+}
+
+/// `fut` in the current task's host context and log scope, for a task spawned with them.
 pub fn inherit<F: Future + Send + 'static>(fut: F) -> BoxFuture<'static, F::Output> {
-    let future = match host_context() {
-        Some(context) => in_host_context(context, fut),
-        None => Box::pin(fut),
-    };
-    match logs::current() {
-        Some(identity) => Box::pin(logs::scope(identity, future)),
-        None => future,
+    match (host_context(), log_scope()) {
+        (Some(context), Some(scope)) => {
+            Box::pin(HOST_CONTEXT.scope(context, LOG_SCOPE.scope(scope, fut)))
+        }
+        (Some(context), None) => in_host_context(context, fut),
+        (None, Some(scope)) => Box::pin(LOG_SCOPE.scope(scope, fut)),
+        (None, None) => Box::pin(fut),
     }
 }
 
@@ -232,7 +276,6 @@ impl Spawner for DedicatedThreads {
 /// `cancel_all` and `drain` do. A task is never addressed by id: work the set joins is spawned
 /// with `spawn`, work an owner may cancel early with `scoped`, whose handle cancels on drop.
 pub struct TaskSet {
-    owner: std::sync::OnceLock<lk_agents_abi::telemetry::Attribution>,
     inner: Mutex<TaskEntries>,
     /// Bumped as a task leaves, so a wait for the set to empty re-checks it.
     left: signal::Producer<u64>,
@@ -240,7 +283,7 @@ pub struct TaskSet {
 
 impl Default for TaskSet {
     fn default() -> Self {
-        TaskSet { owner: Default::default(), inner: Mutex::default(), left: signal::signal(0).0 }
+        TaskSet { inner: Mutex::default(), left: signal::signal(0).0 }
     }
 }
 
@@ -368,16 +411,6 @@ impl Drop for ScopedTasks {
 }
 
 impl TaskSet {
-    /// Bind a session or stream once. Its tasks can start on behalf of an unrelated caller.
-    /// Unbound sets inherit the spawning task's context.
-    pub fn bind_owner(&self, owner: lk_agents_abi::telemetry::Attribution) {
-        let _ = self.owner.set(owner);
-    }
-
-    pub fn attribution(&self) -> lk_agents_abi::telemetry::Attribution {
-        self.owner.get().cloned().or_else(logs::current).unwrap_or_default()
-    }
-
     /// Counts work run elsewhere (another set's task) until the guard drops, so this set's
     /// waits include it; it cannot be cancelled from here.
     pub fn track(self: &Arc<Self>, name: &str) -> Leave {
@@ -504,13 +537,9 @@ impl TaskSet {
             g.admit(name, cleanup)
         };
         let leave = Leave { table: Arc::clone(self), id };
-        let owner = self.owner.get().cloned();
         let work = async move {
             let _leave = leave;
-            match owner {
-                Some(identity) => logs::scope(identity, fut).await,
-                None => fut.await,
-            }
+            fut.await;
         };
         let task = match settled {
             Some(settled) => spawner.spawn_settled(work, settled),
@@ -622,55 +651,44 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::oneshot;
 
+    // Catches: a spawned task losing its operation's log scope or keeping it past the scope, and
+    // an inner scope that names only a thread dropping the job its caller runs in.
     #[tokio::test]
-    async fn spawned_logs_keep_their_origin_across_yields_and_restore_the_caller() {
-        let child = |thread: &'static str| {
-            let identity = lk_agents_abi::telemetry::Cx::NONE
-                .with_thread(Some(thread))
-                .with_channel(Some(thread))
-                .attribution();
-            logs::with(identity, || {
-                inherit(async move {
-                    tokio::task::yield_now().await;
-                    let active = logs::current().unwrap();
-                    assert_eq!(active.thread.as_deref(), Some(thread));
-                    assert_eq!(active.channel.as_deref(), Some(thread));
-                })
-            })
-        };
-        let a = child("a");
-        let b = child("b");
-        assert!(logs::current().is_none());
-        tokio::join!(a, b);
-        assert!(logs::current().is_none());
-    }
-
-    #[tokio::test]
-    async fn only_bound_tasks_override_the_callers_context() {
+    async fn a_spawned_task_inherits_the_log_scope_of_the_task_or_call_that_spawned_it() {
         let spawner = TokioSpawner::current();
-        let identity = |id| lk_agents_abi::telemetry::Cx::NONE.with_thread(Some(id)).attribution();
-        for bound in [false, true] {
-            let tasks = Arc::new(TaskSet::default());
-            if bound {
-                tasks.bind_owner(identity("session"));
-            }
-            let (tx, rx) = oneshot::channel();
-            logs::with(identity("caller"), || {
-                assert_eq!(
-                    tasks.attribution().thread.as_deref(),
-                    Some(if bound { "session" } else { "caller" })
-                );
-                tasks.spawn(&spawner, "owner", async move {
-                    tokio::task::yield_now().await;
-                    let _ = tx.send(logs::current().unwrap().thread);
-                });
+        let spawned = |spawner: TokioSpawner| async move {
+            let task = spawner.spawn(async {
+                tokio::task::yield_now().await;
+                log_scope()
             });
-            assert_eq!(
-                rx.await.unwrap().as_deref(),
-                Some(if bound { "session" } else { "caller" })
-            );
-            assert!(logs::current().is_none());
-        }
+            task.await.unwrap()
+        };
+        let job = LogScope::new(Some("AT_job"), Some("AJ_1"));
+        let from_task = in_log_scope(job.clone(), spawned(spawner.clone())).await;
+        assert_eq!(from_task, Some(job.clone()));
+
+        let run = in_log_scope(job, async move {
+            in_log_scope(LogScope::new(Some("AT_store"), None), async { log_scope() }).await
+        });
+        assert_eq!(run.await, Some(LogScope::new(Some("AT_store"), Some("AJ_1"))));
+
+        // A scope mirrors its `Cx`; one that names only a channel keeps the outer thread.
+        let cx = lk_agents_abi::telemetry::Cx::NONE.with_channel(Some("sms"));
+        let turn = in_log_scope(LogScope::new(Some("AT_turn"), None), async move {
+            in_log_scope(LogScope::of(&cx), async { log_scope() }).await
+        });
+        let turn = turn.await.unwrap();
+        assert_eq!(
+            (turn.thread.as_deref(), turn.channel.as_deref()),
+            (Some("AT_turn"), Some("sms"))
+        );
+
+        let call = LogScope::new(Some("AT_call"), None);
+        let from_call =
+            starting_in_log_scope(call.clone(), || spawner.spawn(async { log_scope() }));
+        assert_eq!(from_call.await.unwrap(), Some(call));
+        assert_eq!(spawned(spawner).await, None);
+        assert_eq!(log_scope(), None);
     }
 
     #[tokio::test]
