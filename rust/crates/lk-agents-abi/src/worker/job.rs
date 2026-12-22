@@ -203,3 +203,20 @@ pub struct Simulation {
     pub run_id: Option<String>,
     pub job_id: Option<String>,
 }
+
+/// A simulated job's run identity: the `lk.simulator.dispatch` job attribute, a protojson
+/// `SimulationDispatch`. `None` for an ordinary job.
+pub fn simulation(job: &Job) -> Option<Simulation> {
+    let dispatch = job.attributes.get(crate::ATTRIBUTE_SIMULATOR_DISPATCH)?;
+    let dispatch: serde_json::Value = serde_json::from_str(dispatch).ok()?;
+    let field = |camel: &str, snake: &str| {
+        dispatch
+            .get(camel)
+            .or_else(|| dispatch.get(snake))
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
+    let run_id = field("simulationRunId", "simulation_run_id")?;
+    Some(Simulation { run_id: Some(run_id), job_id: field("jobId", "job_id") })
+}
