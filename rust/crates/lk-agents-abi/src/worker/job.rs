@@ -131,6 +131,18 @@ pub fn job_thread(job: &Job) -> Option<&str> {
     Some(job.thread_id.as_str()).filter(|id| !id.is_empty())
 }
 
+/// The test launchers do not know which store the worker serves. Each attempt gets its
+/// own conversation there, unless its dispatch already names one.
+pub fn test_call_scope(job: &Job) -> Option<&'static str> {
+    use crate::types::attributes::ATTRIBUTE_SESSION_SOURCE;
+
+    if job.attributes.get(ATTRIBUTE_SESSION_SOURCE).is_some_and(|source| source == "console") {
+        Some("console")
+    } else {
+        simulation(job).map(|_| "simulation")
+    }
+}
+
 /// The job as its protobuf bytes on the job process channel.
 #[cfg(feature = "serde")]
 mod proto_bytes {

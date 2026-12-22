@@ -164,19 +164,25 @@ class Thread(_facades.Thread):
 
 
 async def _call_thread(
-    storage: Storage, job: agent.Job, *, partition_key: str = DEFAULT_PARTITION_KEY
+    storage: Storage,
+    job: agent.Job,
+    *,
+    partition_key: str = DEFAULT_PARTITION_KEY,
+    test_threads: bool = False,
 ) -> Thread | None:
-    """The thread the job's ``thread_id`` names; ``None`` when it names none or does not
-    resolve."""
+    """Resolve the dispatch or provision the test launcher's thread before the entrypoint."""
     try:
-        thread = await storage.threads._core_call_thread(job)
+        thread = await storage.threads._core_call_thread(job, test_threads=test_threads)
     except StorageError as e:
         logger.warning(
             "the call's thread could not be resolved; the call runs without it",
             extra={"error": str(e)},
         )
         return None
-    return Thread(storage, thread.thread_id, partition_key=partition_key) if thread else None
+    if thread is None:
+        return None
+    job.thread_id = thread.thread_id
+    return Thread(storage, thread.thread_id, partition_key=partition_key)
 
 
 __all__ = [
