@@ -120,6 +120,12 @@ pub fn in_host_context<F: Future + Send + 'static>(
     Box::pin(HOST_CONTEXT.scope(context, fut))
 }
 
+/// `f` run by the operation whose host context is `context`: a task it spawns on a
+/// [`TokioSpawner`] inherits it, as one its future spawns does.
+pub fn with_host_context<R>(context: HostRef, f: impl FnOnce() -> R) -> R {
+    HOST_CONTEXT.sync_scope(context, f)
+}
+
 /// The log fields of the operation a task runs: what its log lines carry beyond their own
 /// key-values. Log fields only: it is no `telemetry::Cx`, and enrolls nothing in a job's recording.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

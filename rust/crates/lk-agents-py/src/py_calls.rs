@@ -883,6 +883,16 @@ where
     boxed_future_into_py(py, Box::pin(fut))
 }
 
+/// The synchronous half of an awaited `_core` entry, [`detached`] in the running loop's context:
+/// the tasks it spawns are driven by the entry, as its future's are.
+pub fn detach_in_entry<R: Send>(py: Python<'_>, call: impl FnOnce() -> R + Send) -> R {
+    let context = capture_context(py).ok();
+    detached(py, || match context {
+        Some(context) => lk_agents_runtime::net::task::with_host_context(context, call),
+        None => call(),
+    })
+}
+
 // Share PyO3's scheduling and cancellation machinery across the generated futures with the
 // same output type. Keep result conversion inside PyO3's existing completion path.
 #[inline(never)]

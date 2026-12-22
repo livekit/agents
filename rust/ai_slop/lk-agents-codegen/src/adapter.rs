@@ -540,7 +540,7 @@ fn method(decls: &Declarations, c: &Class, m: &Method) -> Result<String, String>
             let refused =
                 m.refused.as_ref().map(|e| format!(".map_err({})?", e.with)).unwrap_or_default();
             s.push_str(&format!(
-                "    fn {fn_name}<'py>({}) -> PyResult<Bound<'py, PyAny>> {{\n{guard}{prelude}        let call = crate::py_calls::detached(py, || {call}({this_ref}, {})){refused};\n        crate::py_calls::future_into_py(py, async move {{\n            let {binding} = call.await{err};\n            Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any({}, py))\n        }})\n    }}\n",
+                "    fn {fn_name}<'py>({}) -> PyResult<Bound<'py, PyAny>> {{\n{guard}{prelude}        let call = crate::py_calls::detach_in_entry(py, || {call}({this_ref}, {})){refused};\n        crate::py_calls::future_into_py(py, async move {{\n            let {binding} = call.await{err};\n            Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any({}, py))\n        }})\n    }}\n",
                 ["&self".to_owned(), "py: Python<'py>".to_owned()].into_iter().chain(args).collect::<Vec<_>>().join(", "),
                 passed.join(", "),
                 wrap.replace("{}", binding).replace("{py}", "py")
