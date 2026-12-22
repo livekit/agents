@@ -25,6 +25,8 @@ import pytest
 
 from livekit import api
 from livekit.agents import JobContext, JobProcess, ipc, job, utils
+from livekit.agents.inference_runner import _InferenceRunner
+from livekit.agents.ipc.inference_executor import InferenceExecutor
 from livekit.agents.ipc.log_queue import LogQueueHandler, LogQueueListener
 from livekit.agents.llm import LLMError
 from livekit.agents.utils.aio import duplex_unix
@@ -170,6 +172,10 @@ def _failing_initialize_proc(proc: JobProcess) -> None:
     raise RuntimeError("simulated init failure")
 
 
+def _initialize_proc_raises_without_message(proc: JobProcess) -> None:
+    raise ValueError
+
+
 async def _job_entrypoint(job_ctx: JobContext) -> None:
     start_args: _StartArgs = job_ctx.proc.user_arguments
 
@@ -249,6 +255,17 @@ async def _job_entrypoint_raises_after_shutdown(job_ctx: JobContext) -> None:
         await fut
     finally:
         trigger_task.cancel()
+
+
+async def _job_entrypoint_runs_failing_inference(job_ctx: JobContext) -> None:
+    start_args: _StartArgs = job_ctx.proc.user_arguments
+    try:
+        await job_ctx.inference_executor.do_inference("eou", b"{}")
+    except RuntimeError:
+        # the job may run in another process: report through the shared counter
+        with start_args.entrypoint_counter.get_lock():
+            start_args.entrypoint_counter.value += 1
+    job_ctx.shutdown()
 
 
 async def _job_entrypoint_raises(job_ctx: JobContext) -> None:
@@ -553,12 +570,14 @@ def _create_proc(
     close_timeout: float,
     mp_ctx: BaseContext,
     initialize_timeout: float = 20.0,
+    initialize_process_fnc: Callable[[JobProcess], object] = _initialize_proc,
     job_entrypoint_fnc: Callable[[JobContext], object] = _job_entrypoint,
+    inference_executor: InferenceExecutor | None = None,
 ) -> tuple[ipc.job_proc_executor.ProcJobExecutor, _StartArgs]:
     start_args = _new_start_args(mp_ctx)
     loop = asyncio.get_running_loop()
     proc = ipc.job_proc_executor.ProcJobExecutor(
-        initialize_process_fnc=_initialize_proc,
+        initialize_process_fnc=initialize_process_fnc,
         job_entrypoint_fnc=job_entrypoint_fnc,
         session_end_fnc=None,
         simulation_end_fnc=None,
@@ -570,7 +589,7 @@ def _create_proc(
         ping_interval=2.5,
         ping_timeout=10.0,
         high_ping_threshold=1.0,
-        inference_executor=None,
+        inference_executor=inference_executor,
         http_proxy=None,
         mp_ctx=mp_ctx,
         loop=loop,
@@ -874,6 +893,7 @@ def _create_thread_proc(
     close_timeout: float,
     job_entrypoint_fnc: Callable[[JobContext], object] = _job_entrypoint,
     create_job_token: Callable[[str, str], Awaitable[agent.CreateJobTokenResponse]] | None = None,
+    inference_executor: InferenceExecutor | None = None,
 ) -> tuple[ipc.job_thread_executor.ThreadJobExecutor, _StartArgs]:
     # the runner is a thread of the test process, so the mp primitives of _StartArgs are plain
     # in-process synchronization here
@@ -884,7 +904,7 @@ def _create_thread_proc(
         job_entrypoint_fnc=job_entrypoint_fnc,
         session_end_fnc=None,
         simulation_end_fnc=None,
-        inference_executor=None,
+        inference_executor=inference_executor,
         initialize_timeout=20.0,
         close_timeout=close_timeout,
         session_end_timeout=300.0,
@@ -1183,6 +1203,103 @@ def test_inference_executor_is_alive_after_proc_closed() -> None:
     assert executor.is_alive() is False
 
 
+# -- an exception raised without a message: its str() is empty, and an empty error means success
+
+
+class _EchoRunner(_InferenceRunner):
+    INFERENCE_METHOD = "echo"
+
+    def initialize(self) -> None:
+        pass
+
+    def run(self, data: bytes) -> bytes | None:
+        if data == b"raise":
+            raise MemoryError
+        return data
+
+
+def _create_inference_proc() -> ipc.inference_proc_executor.InferenceProcExecutor:
+    return ipc.inference_proc_executor.InferenceProcExecutor(
+        runners={_EchoRunner.INFERENCE_METHOD: _EchoRunner},
+        initialize_timeout=20.0,
+        close_timeout=10.0,
+        memory_warn_mb=0,
+        memory_limit_mb=0,
+        ping_interval=2.5,
+        ping_timeout=10.0,
+        high_ping_threshold=1.0,
+        mp_ctx=mp.get_context("spawn"),
+        loop=asyncio.get_running_loop(),
+        http_proxy=None,
+    )
+
+
+@pytest.mark.parametrize("executor_type", [job.JobExecutorType.PROCESS, job.JobExecutorType.THREAD])
+async def test_job_inference_raises_after_the_inference_process_died(
+    executor_type: job.JobExecutorType,
+):
+    """The send to a dead process raises DuplexClosed, which has no message. The job must get
+    an error, not None as if the inference had succeeded."""
+    inference_proc = _create_inference_proc()
+    if executor_type == job.JobExecutorType.PROCESS:
+        proc, start_args = _create_proc(
+            close_timeout=10.0,
+            mp_ctx=mp.get_context("spawn"),
+            job_entrypoint_fnc=_job_entrypoint_runs_failing_inference,
+            inference_executor=inference_proc,
+        )
+    else:
+        proc, start_args = _create_thread_proc(
+            close_timeout=10.0,
+            job_entrypoint_fnc=_job_entrypoint_runs_failing_inference,
+            inference_executor=inference_proc,
+        )
+
+    try:
+        await inference_proc.start()
+        await inference_proc.initialize()
+        assert await inference_proc.do_inference("echo", b"hi") == b"hi"
+
+        assert inference_proc.pid is not None
+        psutil.Process(inference_proc.pid).kill()
+        assert inference_proc._supervise_atask is not None
+        await asyncio.wait_for(asyncio.wait([inference_proc._supervise_atask]), timeout=20.0)
+
+        await proc.start()
+        await proc.initialize()
+        await proc.launch_job(_generate_fake_job())
+        await asyncio.wait_for(proc.join(), timeout=20.0)
+        assert start_args.entrypoint_counter.value == 1
+    finally:
+        await proc.aclose()
+        await inference_proc.aclose()
+
+
+async def test_inference_runner_error_without_message_is_raised():
+    inference_proc = _create_inference_proc()
+    try:
+        await inference_proc.start()
+        await inference_proc.initialize()
+        with pytest.raises(RuntimeError, match="inference of echo failed: MemoryError"):
+            await inference_proc.do_inference("echo", b"raise")
+    finally:
+        await inference_proc.aclose()
+
+
+async def test_initialize_error_without_message_is_raised():
+    proc, _ = _create_proc(
+        close_timeout=10.0,
+        mp_ctx=mp.get_context("spawn"),
+        initialize_process_fnc=_initialize_proc_raises_without_message,
+    )
+    try:
+        await proc.start()
+        with pytest.raises(RuntimeError, match="process initialization failed: ValueError"):
+            await proc.initialize()
+    finally:
+        await proc.aclose()
+
+
 # -- CreateJobToken: a job asks its worker for a token (token mode)
 
 
@@ -1427,10 +1544,11 @@ async def _job_entrypoint_creates_tokens(job_ctx: JobContext) -> None:
     claims = '{"video": {"roomList": true}}'
     _job_token_results.append(await client.create_token(claims))
     _job_token_results.append(await client.create_token(claims))
-    try:
-        await client.create_token('{"sha256": "x"}')
-    except RuntimeError as e:
-        _job_token_results.append(str(e))
+    for refused in ('{"sha256": "x"}', '{"no": "message"}'):
+        try:
+            _job_token_results.append(await client.create_token(refused))
+        except RuntimeError as e:
+            _job_token_results.append(str(e))
 
     await _job_entrypoint(job_ctx)
 
@@ -1445,6 +1563,8 @@ async def test_job_token_round_trip_through_ipc() -> None:
         requests.append((job_id, claims))
         if "sha256" in claims:
             raise RuntimeError("the LiveKit server refused the job token: sha256")
+        if "message" in claims:
+            raise utils.aio.ChanClosed
         return agent.CreateJobTokenResponse(token="job-token", expires_at=int(time.time()) + 600)
 
     proc, start_args = _create_thread_proc(
@@ -1464,8 +1584,10 @@ async def test_job_token_round_trip_through_ipc() -> None:
         "job-token",
         "job-token",  # cached
         "the LiveKit server refused the job token: sha256",
+        "ChanClosed()",
     ]
     assert requests == [
         (fake_job.job.id, '{"video": {"roomList": true}}'),
         (fake_job.job.id, '{"sha256": "x"}'),
+        (fake_job.job.id, '{"no": "message"}'),
     ]
