@@ -162,10 +162,12 @@ keep is still sent, without an `id:`, and the stream is closed there, so a reade
 across a gap. A task can also end without its stream closing, when it is canceled or its worker
 is lost. Either way the subscription ends with the task's stored status, without an `id:`; a
 task that ended while the stream was open is noticed within one long-poll, and ends it after five
-more seconds with nothing new, so a turn's last events are not cut off. A caller whose response
-falls behind is sent each event as it makes room, rather than detached at once as without
-durable streams; one that stays behind for five seconds in all is detached with an error, and
-resumes from its last cursor. Without durable streams, events have no cursor: reconnect with
+more seconds with nothing new, so a turn's last events are not cut off. A caller whose events are kept
+and whose response falls behind is sent each event as it makes room, rather than detached at
+once as without durable streams; one that stays behind for five seconds in all is detached with
+an error, and resumes from its last cursor. A caller whose events are not kept (a resent message,
+or an answer another answer beat) has no cursor to resume from, so it is detached at once, as
+without durable streams. Without durable streams, events have no cursor: reconnect with
 `GetTask` to recover the current state/output, not past chunks. A public tool feed needs its own authorization,
 filtering and reconnect contract; the admin journal is not that feed.
 

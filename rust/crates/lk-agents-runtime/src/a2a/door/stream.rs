@@ -117,6 +117,10 @@ impl Publisher {
         let message_id = keeping.as_ref().map(|keeping| keeping.message_id.clone());
         let writer =
             keeping.and_then(|Keeping { streams, spawner, owner, clock, asked, .. }| {
+                // Unbounded in count, bounded in time: it is queued to under the publication's lock,
+                // which cannot wait, and the writer takes up to `BATCH` at a time. A write that
+                // stalls fails within its limit, and the stream with it, so the rest goes straight
+                // to the observer; an observer that stalls is detached after `ROOM_WAIT`.
                 let (writer, queue) = mpsc::unbounded_channel();
                 let work = write(
                     TaskStream::Ready(streams, continuing.is_some().then_some(asked)),
