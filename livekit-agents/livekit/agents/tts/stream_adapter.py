@@ -195,6 +195,10 @@ class StreamAdapterWrapper(SynthesizeStream):
                     async for audio in tts_stream:
                         output_emitter.push_frame(audio.frame)
                         duration += audio.frame.duration
+                        if audio.is_final:
+                            output_emitter.push_timed_transcript(
+                                TimedString(text="", end_time=duration)
+                            )
                     output_emitter.flush()
 
         tasks = [

@@ -1180,7 +1180,7 @@ async def test_emotion_tts_node_lowers_markup_and_times_sentences_on_an_expressi
         '<emotion value="happy"/> Hello there, it is good to see you.'
         '<emotion value="sad"/> Now for some sad news.'
     )
-    _, second = [t for f in frames for t in f.userdata.get(USERDATA_TIMED_TRANSCRIPT, [])]
+    _, second = [t for f in frames for t in f.userdata.get(USERDATA_TIMED_TRANSCRIPT, []) if t]
     assert _cue_times(frames) == [("happy", 0.0), ("sad", round(second.start_time, 3))]
 
 
