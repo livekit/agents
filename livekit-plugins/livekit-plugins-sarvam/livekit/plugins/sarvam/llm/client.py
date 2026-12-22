@@ -97,8 +97,10 @@ _ALLOWED_EXTRA_BODY_PARAMS: set[str] = {
     "max_tokens",
     "n",
     "presence_penalty",
+    "repetition_penalty",
     "seed",
     "stop",
+    "top_k",
     "wiki_grounding",
 }
 
@@ -183,6 +185,8 @@ class LLM(OpenAILLM):
         user: NotGivenOr[str] = NOT_GIVEN,
         temperature: NotGivenOr[float] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
+        top_k: NotGivenOr[int] = NOT_GIVEN,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
         tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
         reasoning_effort: NotGivenOr[ReasoningEffort] = NOT_GIVEN,
         max_tokens: NotGivenOr[int] = NOT_GIVEN,
@@ -192,6 +196,7 @@ class LLM(OpenAILLM):
         seed: NotGivenOr[int] = NOT_GIVEN,
         frequency_penalty: NotGivenOr[float] = NOT_GIVEN,
         presence_penalty: NotGivenOr[float] = NOT_GIVEN,
+        repetition_penalty: NotGivenOr[float] = NOT_GIVEN,
         extra_headers: NotGivenOr[dict[str, str]] = NOT_GIVEN,
         extra_body: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
         timeout: httpx.Timeout | None = None,
@@ -201,6 +206,11 @@ class LLM(OpenAILLM):
 
         ``api_key`` must be set to your Sarvam API key, either using the
         argument or by setting the ``SARVAM_API_KEY`` environment variable.
+
+        ``top_k``, ``repetition_penalty`` and ``parallel_tool_calls`` take effect on
+        ``/v2`` models. ``/v1``, which serves ``sarvam-105b-conversations``, accepts them
+        but applies none of them. ``parallel_tool_calls=False`` limits a turn to one tool
+        call.
         """
         validated_model = _validate_model(model)
         sarvam_api_key = _get_api_key(api_key)
@@ -236,6 +246,10 @@ class LLM(OpenAILLM):
             merged_body["frequency_penalty"] = frequency_penalty
         if is_given(presence_penalty):
             merged_body["presence_penalty"] = presence_penalty
+        if is_given(top_k):
+            merged_body["top_k"] = top_k
+        if is_given(repetition_penalty):
+            merged_body["repetition_penalty"] = repetition_penalty
 
         # wiki_grounding — only for supported models
         if is_given(wiki_grounding):
@@ -260,6 +274,7 @@ class LLM(OpenAILLM):
             user=user,
             temperature=temperature,
             top_p=top_p,
+            parallel_tool_calls=parallel_tool_calls,
             tool_choice=tool_choice,
             reasoning_effort=effective_reasoning_effort,
             extra_headers=merged_headers,
