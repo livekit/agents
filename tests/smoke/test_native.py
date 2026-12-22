@@ -223,3 +223,15 @@ async def test_a_duplex_model_receives_its_configuration_as_one_unit() -> None:
         await session.generate_reply()
 
     assert model.sessions[0].configured_with == ["You are duplex."]
+
+
+def test_warm_transfer_exports() -> None:
+    from livekit.agents import workflows
+    from livekit.agents.beta import workflows as beta
+
+    assert workflows.WarmTransfer is beta.WarmTransfer
+    assert workflows.TwilioConnectorWarmTransfer is beta.TwilioConnectorWarmTransfer
+    assert workflows.WarmTransferResult is beta.WarmTransferResult
+    assert workflows.WarmTransferResult.__module__ == workflows.__name__
+    assert workflows.WorkflowInstructions is beta.WorkflowInstructions
+    assert not hasattr(workflows, "GetEmailTask")

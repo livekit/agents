@@ -13519,7 +13519,7 @@ impl ::lk_agents_abi::voice::workflows::warm_transfer::HoldMusic for HoldMusicPr
 
 // Declared in rust/crates/lk-agents-abi/src/voice/workflows/warm_transfer.rs.
 
-/// [`::lk_agents_abi::voice::workflows::warm_transfer::TransferHost`] over a host `livekit.agents.beta.workflows._TransferHost`.
+/// [`::lk_agents_abi::voice::workflows::warm_transfer::TransferHost`] over a host `livekit.agents.workflows._TransferHost`.
 #[derive(Clone)]
 pub struct TransferHostProxy {
     host: crate::py_objects::HostObject,

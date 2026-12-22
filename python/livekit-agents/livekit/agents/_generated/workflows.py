@@ -113,5 +113,5 @@ GetEmailResult.__module__ = "livekit.agents.beta.workflows"
 GetDtmfResult.__annotations__ = get_annotations(GetDtmfResult, eval_str=True)
 GetDtmfResult.__module__ = "livekit.agents.beta.workflows"
 WarmTransferResult.__annotations__ = get_annotations(WarmTransferResult, eval_str=True)
-WarmTransferResult.__module__ = "livekit.agents.beta.workflows"
+WarmTransferResult.__module__ = "livekit.agents.workflows"
 DtmfEvent.__module__ = "livekit.agents.beta.workflows"
