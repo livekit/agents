@@ -531,6 +531,13 @@ async fn question(
         };
         let batch = match batch {
             Ok(batch) => batch,
+            // The asking turn creates the stream after the task's row: an answer read from the
+            // row may come first. It is polled for until the deadline, not closed under that turn.
+            Err(lk_agents_storage::StorageError::NotFound(_)) if clock.now() < deadline => {
+                let poll = clock.now().saturating_add(super::CREATE_POLL).min(deadline);
+                clock.wait_until(poll).await;
+                continue;
+            }
             Err(error) => {
                 log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream not read before its continuation");
                 return Question::Missing;

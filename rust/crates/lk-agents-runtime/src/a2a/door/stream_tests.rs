@@ -200,3 +200,53 @@ async fn a_question_kept_while_its_answer_waits_is_found() {
     assert!(matches!(found, Question::At(at) if at == cursor));
     store.close().await;
 }
+
+/// A virtual clock that counts the waits parked on it.
+#[derive(Default)]
+struct Watched {
+    clock: lk_agents_abi::VirtualClock,
+    waits: std::sync::atomic::AtomicUsize,
+}
+
+impl Clock for Watched {
+    fn now(&self) -> lk_agents_abi::Ts {
+        self.clock.now()
+    }
+    fn wait_until(&self, at: lk_agents_abi::Ts) -> lk_agents_abi::BoxFuture<'_, ()> {
+        self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.clock.wait_until(at)
+    }
+    fn wall(&self) -> std::time::SystemTime {
+        self.clock.wall()
+    }
+}
+
+/// An answer read from the task's row may come before the asking turn created the stream: the
+/// continuation polls for it, and finds the question once it is kept, instead of closing a stream
+/// that turn has yet to create.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continuation_waits_for_a_stream_not_created_yet() {
+    let store = lk_agents_storage::testing::Backend::streaming_store().await;
+    let streams = store.namespace.task_streams().await.unwrap().unwrap();
+    let clock = Watched::default();
+    let waiting = question(&streams, "AST_new", Some("q1"), &clock);
+    tokio::pin!(waiting);
+    // Until the continuation found no stream and waits to look again.
+    while clock.waits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("the continuation gave up on a stream not created yet"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    let question = serde_json::json!({"statusUpdate": {"taskId": "AST_new", "contextId": "AT_trip", "status": {
+        "state": "TASK_STATE_INPUT_REQUIRED",
+        "message": {"messageId": "q1", "role": "ROLE_AGENT", "parts": [{"text": "q1"}]},
+    }}});
+    let mut writer = streams.writer("AST_new", "AT_trip", "prd_asker".into());
+    let cursor = writer.append(&[question], false).await.unwrap().remove(0);
+    clock.clock.advance(super::super::CREATE_POLL);
+    let found = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap();
+    assert!(matches!(found, Question::At(at) if at == cursor));
+    store.close().await;
+}

@@ -155,8 +155,8 @@ question with nothing after it; without a cursor it starts at the task's first e
 leaves the stream open, so after the answer a replay goes on with the answer's turn. A resent
 message is answered from its task and adds nothing to the stream, and of two answers to one
 question only the first to write keeps its events there; the other's are sent without an `id:`
-to its caller. An answer whose question the stream does not hold within five seconds keeps
-nothing, and the stream is closed there. The caller needs read on the
+to its caller. An answer whose question the stream does not hold within five seconds, even
+when the stream does not exist yet, keeps nothing, and the stream is closed there. The caller needs read on the
 thread. An event the stream failed to
 keep is still sent, without an `id:`, and the stream is closed there, so a reader never resumes
 across a gap. A task can also end without its stream closing, when it is canceled or its worker
@@ -167,7 +167,8 @@ and whose response falls behind is sent each event as it makes room, rather than
 once as without durable streams; one that stays behind for five seconds in all is detached with
 an error, and resumes from its last cursor. A caller whose events are not kept (a resent message,
 or an answer another answer beat) has no cursor to resume from, so it is detached at once, as
-without durable streams. Without durable streams, events have no cursor: reconnect with
+without durable streams. An event stream with nothing to send for 15 seconds sends an SSE comment
+(`: keep-alive`), so a subscription whose caller left ends even while its task is quiet. Without durable streams, events have no cursor: reconnect with
 `GetTask` to recover the current state/output, not past chunks. A public tool feed needs its own authorization,
 filtering and reconnect contract; the admin journal is not that feed.
 

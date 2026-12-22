@@ -14,6 +14,11 @@ use crate::telemetry;
 
 type Headers = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// An event stream with nothing to send this long writes an SSE comment: a client that left is
+/// noticed only by a write failing, so a subscription to a quiet task still ends with its caller.
+const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
+const KEEP_ALIVE_COMMENT: &[u8] = b": keep-alive\n\n";
+
 enum Route {
     Card,
     Rpc,
@@ -158,7 +163,17 @@ async fn rpc<E: HttpExchange>(
     loop {
         let data = frame.sse.into_bytes();
         send(exchange, ExchangeMessage::Body { data, more: true }).await?;
-        frame = match responses.next().await {
+        // Receiving is cancel-safe: a frame that arrives at the deadline is the next one read.
+        let next = loop {
+            match lk_agents_abi::timeout(&*door.env.clock, KEEP_ALIVE, responses.next()).await {
+                Ok(next) => break next,
+                Err(_) => {
+                    let data = KEEP_ALIVE_COMMENT.to_vec();
+                    send(exchange, ExchangeMessage::Body { data, more: true }).await?;
+                }
+            }
+        };
+        frame = match next {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(error) => return Err(HostError::new(error.to_string())),
