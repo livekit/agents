@@ -173,6 +173,9 @@ impl From<WriteError> for StorageError {
 /// is refused by the agent-db code its REST error body's `code` answers.
 pub fn service_error(e: ServiceError) -> StorageError {
     match e {
+        ServiceError::TokenProvider(error) if lk_agents_net::dev_token::transient(&error) => {
+            StorageError::Unavailable(Unapplied::new(StorageRetryReason::Transport, error))
+        }
         ServiceError::Twirp(ServerError::Request(e)) => {
             StorageError::Unavailable(Unapplied::new(StorageRetryReason::Transport, e))
         }
@@ -540,7 +543,7 @@ impl TokenMinter {
             Self::Dev(broker) => broker
                 .database(database_id)
                 .await
-                .map_err(|e| StorageError::Invalid(format!("lk database token: {e}"))),
+                .map_err(|e| service_error(ServiceError::TokenProvider(e))),
         }
     }
 }

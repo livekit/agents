@@ -20,8 +20,16 @@ from .a2a_peer import Peer
 
 
 @pytest.fixture
+def broker_responses() -> list[web.Response | int]:
+    """HTTP errors or token lifetimes in seconds, in order."""
+    return []
+
+
+@pytest.fixture
 async def broker(
-    no_project_env: None, monkeypatch: pytest.MonkeyPatch
+    broker_responses: list[web.Response | int],
+    no_project_env: None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[list[dict[str, Any]]]:
     requests: list[dict[str, Any]] = []
 
@@ -29,7 +37,10 @@ async def broker(
         assert request.headers["Authorization"] == "Bearer local"
         body = await request.json()
         requests.append(body)
-        claims: dict[str, Any] = {"iss": "dev", "sub": "delegate", "exp": int(time.time()) + 60}
+        reply = broker_responses.pop(0) if broker_responses else 60
+        if isinstance(reply, web.Response):
+            return reply
+        claims: dict[str, Any] = {"iss": "dev", "sub": "delegate", "exp": int(time.time()) + reply}
         if d := body.get("delegate"):
             claims["agentEndpoint"] = {
                 "call": True,
@@ -183,3 +194,101 @@ def test_registration_token_alone_does_not_authorize_storage(
     monkeypatch.delenv("LIVEKIT_DEV_TOKEN_BROKER", raising=False)
     with pytest.raises(ValueError, match="AgentDBStorage needs"):
         AgentDBStorage()
+
+
+async def test_storage_retries_transient_broker_failure_only(
+    broker: list[dict[str, Any]],
+    broker_responses: list[web.Response | int],
+) -> None:
+    storage = AgentDBStorage()
+    try:
+        broker_responses.append(web.Response(status=502))
+        assert (await storage.threads.get_thread("AT_one")).scope == "demo"
+        assert len(broker) == 2
+        broker_responses.append(web.Response(status=403))
+        with pytest.raises(ValueError, match="403"):
+            await storage.threads.get_thread("AT_one")
+        assert len(broker) == 3
+    finally:
+        await storage.aclose()
+
+
+async def test_threadless_cancel_after_input_required(
+    broker: list[dict[str, Any]],
+    peer: Peer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = peer.url.removesuffix("/expert")
+    monkeypatch.setenv("LIVEKIT_URL", project)
+    peer.url = project + "/agents/desk/dev/expert"
+    peer.question = "When?"
+    remote = RemoteAgent(peer.url, name="office", description="Office")
+    model = FakeLLM(
+        [
+            tool_call("office", request="Find a slot"),
+            "When?",
+            tool_call("cancel_office", task_id="remote-task"),
+            "done",
+        ]
+    )
+    session = TextSession(
+        agent=Agent(name="desk", instructions="Help", tools=[remote.as_tool()], llm=model)
+    )
+    store = ContextStore()
+    assert (await session.run("Find a slot", context=store.bind())).status == "input_required"
+    await session.run("Cancel that", context=store.bind())
+    assert peer.cancelled == ["remote-task"]
+    call, cancel = [r["delegate"] for r in broker]
+    assert call == cancel
+    assert cancel["scope"] and not cancel["threadId"]
+
+
+async def test_threadless_scope_is_per_remote_id(
+    broker: list[dict[str, Any]],
+    peer: Peer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = peer.url.removesuffix("/expert")
+    monkeypatch.setenv("LIVEKIT_URL", project)
+    url = project + "/agents/desk/dev/expert"
+    tools = [
+        RemoteAgent(url, id=name, name=name, description=name).as_tool()
+        for name in ("office", "billing")
+    ]
+    model = FakeLLM(
+        [
+            tool_call("office", request="Find a slot"),
+            "done",
+            tool_call("billing", request="Check balance"),
+            "done",
+        ]
+    )
+    session = TextSession(agent=Agent(name="desk", instructions="Help", tools=tools, llm=model))
+    store = ContextStore()
+    await session.run("Find a slot", context=store.bind())
+    peer.new_task_id = "other-task"
+    await session.run("Check balance", context=store.bind())
+    first, second = [r["delegate"]["scope"] for r in broker]
+    assert first and second and first != second
+
+
+async def test_delegation_renews_a_nearly_expired_grant(
+    broker: list[dict[str, Any]],
+    broker_responses: list[web.Response | int],
+    peer: Peer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = peer.url.removesuffix("/expert")
+    monkeypatch.setenv("LIVEKIT_URL", project)
+    peer.url = project + "/agents/desk/dev/expert"
+    remote = RemoteAgent(peer.url, name="office", description="Office")
+    model = FakeLLM([tool_call("office", request="Find a slot"), "done"])
+    session = TextSession(
+        agent=Agent(name="desk", instructions="Help", tools=[remote.as_tool()], llm=model)
+    )
+    broker_responses.append(5)
+    await session.run("Find a slot", context=ContextStore().bind())
+    original, renewed = broker
+    assert original == renewed
+    token = peer.authorization[-1].removeprefix("Bearer ")
+    assert jwt.decode(token, "a" * 32, algorithms=["HS256"])["exp"] > time.time() + 30

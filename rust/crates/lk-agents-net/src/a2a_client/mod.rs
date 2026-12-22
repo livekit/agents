@@ -51,6 +51,7 @@ struct Operation {
 }
 
 struct Inner {
+    grant: Option<AsyncMutex<Arc<crate::dev_token::DelegateGrant>>>,
     core: Mutex<Client>,
     http: Arc<dyn HttpExchangePort>,
     spawner: Arc<dyn lk_agents_abi::Spawner>,
@@ -89,6 +90,18 @@ impl AgentClient {
         )
     }
 
+    /// Only a launcher-issued grant can renew, and only for its original endpoint.
+    pub fn delegated(
+        env: &ProcessEnv,
+        grant: Arc<crate::dev_token::DelegateGrant>,
+        options: ApiConnectOptions,
+    ) -> Result<Self, ClientError> {
+        let mut client = Self::new(env, grant.endpoint.clone(), None, options)?;
+        Arc::get_mut(&mut client.inner).expect("new client is unshared").grant =
+            Some(AsyncMutex::new(grant));
+        Ok(client)
+    }
+
     /// Inject only the socket boundary; production request policy, framing and ownership run
     /// unchanged on virtual time in deterministic simulations.
     pub fn with_transport(
@@ -115,6 +128,7 @@ impl AgentClient {
     ) -> Result<Self, ClientError> {
         Ok(Self {
             inner: Arc::new(Inner {
+                grant: None,
                 core: Mutex::new(core),
                 http,
                 spawner,
@@ -409,14 +423,24 @@ impl Inner {
             .collect()
     }
 
-    fn exchange(&self, request: &Request) -> Exchange {
+    async fn exchange(&self, request: &Request) -> Result<Exchange, ClientError> {
+        let mut headers = request.headers.clone();
+        if let Some(grant) = &self.grant {
+            let mut grant = grant.lock().await;
+            if let Some(fresh) =
+                grant.renewal().await.map_err(|e| ClientError::Protocol(e.to_string()))?
+            {
+                *grant = Arc::new(fresh);
+            }
+            headers.push(("Authorization".into(), format!("Bearer {}", grant.token())));
+        }
         let mut options = self.options;
         // A message ID does not guarantee business idempotency on an arbitrary A2A peer.
         // Recovery reconciles uncertain sends; the transport never resends them.
         if !request.replay_safe {
             options.max_retry = 0;
         }
-        Exchange::new(
+        Ok(Exchange::new(
             self.http.clone(),
             match request.method {
                 HttpMethod::Get => reqwest::Method::GET,
@@ -424,16 +448,16 @@ impl Inner {
             },
             HttpRequest {
                 url: request.url.clone(),
-                headers: request.headers.clone().into_iter().collect(),
+                headers: headers.into_iter().collect(),
                 body: request.body.clone(),
             },
             &options,
             self.clock.clone(),
-        )
+        ))
     }
 
     async fn read_response(&self, request: &Request) -> Result<Vec<u8>, ClientError> {
-        let mut exchange = self.exchange(request);
+        let mut exchange = self.exchange(request).await?;
         let mut body = BodyReader::new(RESPONSE_LIMIT);
         loop {
             match exchange.next().await.map_err(ClientError::Transport)? {
@@ -655,7 +679,7 @@ async fn exchange(
     updates: &mut Delivery,
 ) -> Result<(), ClientError> {
     let mut reader = ReplyReader::new(request)?;
-    let mut exchange = inner.exchange(request);
+    let mut exchange = inner.exchange(request).await?;
     loop {
         match exchange.next().await.map_err(ClientError::Transport)? {
             HttpEvent::Started => reader.restart(),

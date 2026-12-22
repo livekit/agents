@@ -41,6 +41,7 @@ class Peer:
         self.messages: list[Json] = []
         """Each message a ``SendStreamingMessage`` carried."""
         self.methods: list[str] = []
+        self.authorization: list[str] = []
         self.cancelled: list[str] = []
         """The id of each task a ``CancelTask`` named."""
         self.cancel_reply = "canceled"
@@ -96,6 +97,7 @@ class Peer:
             return
         rpc: Json = json.loads(body)
         self.methods.append(rpc["method"])
+        self.authorization.append(headers.get("authorization", ""))
         params = rpc["params"]
         if rpc["method"] == "CancelTask":
             self.cancelled.append(params["id"])

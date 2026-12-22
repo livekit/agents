@@ -1,10 +1,23 @@
 //! Job-independent token requests to the signed-in CLI that launched this process.
 
-use std::time::Duration;
+use lk_agents_abi::delegation::remote::ControlTarget;
+use std::time::{Duration, SystemTime};
 
 use livekit_api::services::{TokenGrants, TokenProviderError};
 use livekit_token::{AgentThreadGrants, Claims};
 use serde_json::{Value, json};
+
+/// No storage request was dispatched if the launcher could not supply a token.
+pub fn transient(error: &TokenProviderError) -> bool {
+    error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+        e.is_connect()
+            || e.is_timeout()
+            || e.is_body()
+            || e.status().is_some_and(|status| {
+                status.is_server_error() || matches!(status.as_u16(), 408 | 429)
+            })
+    })
+}
 
 /// Never serialize or log the capability inherited from lk.
 #[derive(Clone, PartialEq, Eq)]
@@ -80,7 +93,9 @@ impl Broker {
             _ => return Err("invalid LiveKit project URL".into()),
         };
         project.set_scheme(scheme).map_err(|_| "invalid project scheme")?;
-        if destination.origin() != project.origin()
+        if !project.username().is_empty()
+            || project.password().is_some()
+            || destination.origin() != project.origin()
             || destination.query().is_some()
             || destination.fragment().is_some()
             || !destination.username().is_empty()
@@ -112,27 +127,23 @@ impl Broker {
     pub async fn delegate(
         &self,
         endpoint: &str,
-        thread: Option<&str>,
-        session: Option<&str>,
+        target: ControlTarget,
     ) -> Result<DelegateGrant, TokenProviderError> {
         let (agent, deployment) = self.destination(endpoint)?;
         let mut grant = AgentThreadGrants { read: true, write: true, ..Default::default() };
-        if let Some(id) = thread {
-            grant.thread_ids.push(id.into());
-        } else {
-            // A later turn can resume this session's remote thread. Never derive
-            // authority from a context ID returned by the peer.
-            grant.scope = session
-                .filter(|id| !id.is_empty())
-                .map_or_else(|| crate::strings::shortuuid("dev-"), |id| format!("dev-{id}"));
-            grant.create = true;
+        match &target {
+            ControlTarget::ThreadId(id) => grant.thread_ids.push(id.clone()),
+            ControlTarget::DevScope(scope) => {
+                grant.scope = scope.clone();
+                grant.create = true;
+            }
         }
         let token = self
             .request(json!({
                 "delegate": {
                     "agent": agent,
                     "deployment": deployment,
-                    "threadId": thread.unwrap_or_default(),
+                    "threadId": grant.thread_ids.first().map_or("", String::as_str),
                     "scope": grant.scope,
                 }
             }))
@@ -147,18 +158,33 @@ impl Broker {
         {
             return Err("lk returned different delegation grants".into());
         }
-        Ok(DelegateGrant { token, endpoint: endpoint.into(), claims })
+        Ok(DelegateGrant { token, endpoint: endpoint.into(), claims, broker: self.clone(), target })
     }
 }
 
 /// Constructible only from the launcher's response, never from a host-supplied JWT.
 pub struct DelegateGrant {
+    broker: Broker,
+    target: ControlTarget,
     pub(crate) token: String,
     pub(crate) endpoint: String,
     pub(crate) claims: Claims,
 }
 
 impl DelegateGrant {
+    pub fn target(&self) -> &ControlTarget {
+        &self.target
+    }
+
+    /// The CLI caches by grant and refreshes within 30 seconds of expiry.
+    pub(crate) async fn renewal(&self) -> Result<Option<Self>, TokenProviderError> {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
+        if u64::try_from(self.claims.exp).is_ok_and(|exp| exp > now + 30) {
+            return Ok(None);
+        }
+        self.broker.delegate(&self.endpoint, self.target.clone()).await.map(Some)
+    }
+
     pub fn token(&self) -> &str {
         &self.token
     }

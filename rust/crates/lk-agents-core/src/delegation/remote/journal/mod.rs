@@ -74,8 +74,12 @@ pub fn apply(
                 if scope.project_origin.is_empty()
                     || scope.project_issuer.is_empty()
                     || scope.caller_identity.is_empty()
-                    || scope.thread_id.is_empty()
-                    || send.message.context_id.as_deref() != Some(scope.thread_id.as_str())
+                    || match &scope.target {
+                        ControlTarget::ThreadId(id) => {
+                            id.is_empty() || send.message.context_id.as_ref() != Some(id)
+                        }
+                        ControlTarget::DevScope(name) => name.is_empty(),
+                    }
                 {
                     return Err(invalid("the verified control scope does not address this send"));
                 }

@@ -5,7 +5,7 @@ use crate::a2a::client::ClientError;
 use crate::a2a::rpc::TaskRef;
 use lk_agents_abi::a2a_protocol as a2a;
 use lk_agents_abi::delegation::remote::{
-    A2ARequest, RemoteAgentState, RemoteCancelOutcome, RemoteCancellationEvidence,
+    A2ARequest, ControlTarget, RemoteAgentState, RemoteCancelOutcome, RemoteCancellationEvidence,
     RemoteControlScope, RemoteFailure, RemoteRecovery, RemoteTaskRef,
 };
 use lk_agents_abi::storage::StorageError;
@@ -227,7 +227,9 @@ pub fn authorize(
     let observed = remote.tasks.get(&target.task_id).ok_or_else(|| {
         ClientError::InvalidInput("this bound conversation does not retain the task".into())
     })?;
-    if observed.task.context_id != target.context_id || current.thread_id != target.context_id {
+    if observed.task.context_id != target.context_id
+        || matches!(&current.target, ControlTarget::ThreadId(id) if id != &target.context_id)
+    {
         return Err(ClientError::InvalidInput(
             "the current bound thread does not authorize this remote context".into(),
         ));
