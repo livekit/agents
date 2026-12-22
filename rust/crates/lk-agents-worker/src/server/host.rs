@@ -11,6 +11,7 @@ use lk_agents_abi::worker::http::{EndpointHandler, EndpointKind};
 use crate::http::{EndpointServer, HttpServerLimits, TextDoors};
 use lk_agents_abi::a2a::door::TextEndpoint;
 use lk_agents_abi::invoke::CallContext;
+use lk_agents_abi::storage::StorageNamespace;
 use lk_agents_abi::worker::ipc::JobRunnerOptions;
 use lk_agents_abi::worker::ipc_host::{JobLaunchers, WorkerError};
 use lk_agents_abi::worker::job::JobExecutorType;
@@ -626,6 +627,7 @@ impl ServerRuntime for AgentServerRuntime {
         agent_identity: Option<String>,
         room_info: Option<Vec<u8>>,
         token: Option<String>,
+        console_storage: Option<Arc<dyn StorageNamespace>>,
     ) -> Result<(), WorkerError> {
         let snapshot = self.runtime.snapshot();
         if !snapshot.has_rtc {
@@ -635,12 +637,23 @@ impl ServerRuntime for AgentServerRuntime {
             return Err(WorkerError::Failed("the server is not accepting jobs".into()));
         }
         let room_info = room_info.map(|bytes| server::decode_room(&bytes)).transpose()?;
-        let info = server::simulated_job(
+        let mut info = server::simulated_job(
             &self.settings(),
             &snapshot.worker_id,
             &room,
             server::SimulatedJobOptions { fake_job, agent_identity, room_info, token },
         )?;
+        if let Some(storage) = console_storage {
+            let thread = storage.create_scoped_thread("console".into()).await.map_err(|error| {
+                WorkerError::Failed(format!("could not create console thread: {error}"))
+            })?;
+            if thread.thread_id.is_empty() {
+                return Err(WorkerError::Failed(
+                    "console thread creation returned no thread ID".into(),
+                ));
+            }
+            info.job.thread_id = thread.thread_id;
+        }
         let runtime = self.runtime.clone();
         self.spawner
             .run(async move { runtime.simulate_job(info).await })

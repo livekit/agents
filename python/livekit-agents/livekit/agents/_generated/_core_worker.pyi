@@ -14,7 +14,7 @@ from livekit.agents.ipc import JobLauncher
 from livekit.agents.ipc.child import _JobProc
 from livekit.agents.worker import _ServerCallbacks
 
-from .._core import _core_A2ADoor
+from .._core import Storage, _core_A2ADoor
 from .job_records import RunningJobInfo
 from .worker_endpoint import ExchangeEvent, ExchangeMessage, RequestHead
 from .worker_ipc import JobRunnerOptions, JobStatus, StartJob
@@ -347,5 +347,6 @@ class ServerRuntime:
         agent_identity: str | None = None,
         room_info: bytes | bytearray | memoryview | list[int] | None = None,
         token: str | None = None,
+        console_storage: Storage | None = None,
     ) -> None:
-        """A job in `room` with no dispatch: the console's, a notebook's."""
+        """A job in `room` without a dispatch. Passing console storage gives it a fresh thread."""

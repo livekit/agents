@@ -161,9 +161,15 @@ impl From<StorageError> for crate::errors::ApiError {
     }
 }
 
-/// A native `Storage`, as an A2A door is opened over it.
+/// A native `Storage` shared with a worker or an A2A door.
 #[crate::host(native(refused = "expected a native Storage"))]
-pub trait StorageNamespace: std::any::Any + Send + Sync {}
+pub trait StorageNamespace: std::any::Any + Send + Sync {
+    /// Create a thread in this namespace using the backend's default lifetime.
+    fn create_scoped_thread(
+        &self,
+        scope: String,
+    ) -> crate::BoxFuture<'_, Result<ThreadInfo, StorageError>>;
+}
 
 /// One local project's thread directory; path resolution stays in native storage.
 #[crate::host(record(module = "storage_class", extract, emit))]

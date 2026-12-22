@@ -191,7 +191,14 @@ impl Namespace {
     }
 }
 
-impl host::StorageNamespace for Namespace {}
+impl host::StorageNamespace for Namespace {
+    fn create_scoped_thread(
+        &self,
+        scope: String,
+    ) -> lk_agents_abi::BoxFuture<'_, Result<ThreadInfo, StorageError>> {
+        Box::pin(self.create_thread(Some(scope), None, 0))
+    }
+}
 
 /// `value`, else the environment variable `name` as float seconds.
 fn env_seconds(value: Option<Duration>, name: &str) -> Result<Option<Duration>, StorageError> {

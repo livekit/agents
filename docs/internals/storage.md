@@ -66,13 +66,11 @@ Participants sharing a thread must use the same storage namespace: the same
 Cloud project or the same local directory. A local thread id does not identify
 a thread in Cloud storage.
 
-A server with no storage still speaks standard A2A: every message still
-gets an A2A task id, and a text run has no `ctx.thread`. A call is never
-without a thread: a `VoiceSession` given none runs on a new thread of the
-local `SQLiteStorage()`, in its default directory. A supplied thread whose
-partition does not load fails the start with its `StorageError` (`NotFound`,
-`Unavailable`, ...); no other thread replaces it (see
-[voice-session.md](../voice-session.md#the-calls-thread)).
+An `AgentServer` defaults to `SQLiteStorage()`. A voice job without a thread id
+runs in memory. The [console launcher](../threads.md#calls) creates a thread before
+launching its job. A supplied thread whose partition does not load fails the start
+with its `StorageError` (`NotFound`, `Unavailable`, ...). See
+[the call's thread](../voice-session.md#the-calls-thread).
 
 How each text request and call names its thread is specified in
 [threads.md](../threads.md#how-a-thread-is-found).

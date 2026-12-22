@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::a2a::door::TextEndpoint;
 use crate::errors::HostError;
 use crate::invoke::CallContext;
+use crate::storage::StorageNamespace;
 use crate::worker::http::{EndpointHandler, EndpointKind};
 use crate::worker::ipc_host::{JobLaunchers, WorkerError};
 use crate::worker::job::RunningJobInfo;
@@ -179,7 +180,7 @@ pub trait ServerRuntime: Send + Sync + Sized + 'static {
     #[host(await)]
     async fn join_jobs(&self);
 
-    /// A job in `room` with no dispatch: the console's, a notebook's.
+    /// A job in `room` without a dispatch. Passing console storage gives it a fresh thread.
     #[host(await)]
     async fn simulate_job(
         &self,
@@ -188,6 +189,7 @@ pub trait ServerRuntime: Send + Sync + Sized + 'static {
         #[host(default = None)] agent_identity: Option<String>,
         #[host(default = None)] room_info: Option<Vec<u8>>,
         #[host(default = None)] token: Option<String>,
+        #[host(default = None)] console_storage: Option<Arc<dyn StorageNamespace>>,
     ) -> Result<(), WorkerError>;
 }
 

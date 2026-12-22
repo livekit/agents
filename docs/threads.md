@@ -104,8 +104,16 @@ Whoever dispatches the call already has its thread id and hands it to its fronte
 the room does not publish it. A tool with the project's key reads it from the
 dispatch (`ListDispatch`).
 
-A terminal call follows the same rule: a simulated job without `thread_id` runs without a
-durable thread. A launcher that needs persistence must create a thread and supply its id.
+For a voice call under `lk agent console` or `lk agent debugger`, the SDK launcher
+creates a fresh thread in the `console` scope in the server's storage (local SQLite by
+default). It sets the simulated job's `thread_id` before the entrypoint runs. Restarting
+the debugger starts a new thread. If creation fails, the command fails before the call starts.
+
+Pass `context=ctx.store.bind()` to `VoiceSession` to use that thread. With a project
+key pair, the worker can [share the thread](auth.md#delegation) with a local
+delegate. Give the delegate its own `partition_key` so it can work while the
+caller's partition is active. Without credentials, the local endpoint can still
+answer in a separate thread.
 
 A backend that wants to find a conversation again stores the thread id in its own tables,
 against its user, lead or order, and passes it on as `contextId` or in the dispatch; see
