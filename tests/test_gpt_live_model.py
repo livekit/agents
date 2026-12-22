@@ -10,6 +10,7 @@ from collections.abc import AsyncGenerator, Callable, Iterator
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs
 
 import aiohttp
@@ -2588,9 +2589,6 @@ def test_inference_requires_a_model() -> None:
 @pytest.mark.parametrize(
     ("options", "match"),
     [
-        ({"delegation_recovery": True}, "needs its own 'detector'"),
-        ({"delegation_recovery": {}}, "needs its own 'detector'"),
-        ({"delegation_recovery": {"detector": None}}, "needs its own 'detector'"),
         ({"delegation": "decisions"}, "does not support decisions"),
         ({"triggers": [{"decisions": {}}]}, "does not support decisions"),
     ],
@@ -2600,6 +2598,27 @@ def test_inference_region_restriction_refuses_work_outside_it(
 ) -> None:
     with pytest.raises(ValueError, match=match):
         _inference_model(region_restrictions="eu", extra_kwargs=options)
+
+
+@pytest.mark.parametrize("recovery", [True, {}, {"detector": None}, {"grace_period": 2.0}])
+async def test_inference_region_restriction_reaches_the_default_detector(
+    recovery: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LIVEKIT_API_KEY", "lk-key")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", _LK_SECRET)
+
+    model = _inference_model(
+        region_restrictions="eu", extra_kwargs={"delegation_recovery": recovery}
+    )
+
+    options = model._opts.delegation_recovery
+    detector = options["detector"]
+    assert detector.model._opts.region_restriction == "eu"
+    assert options["grace_period"] == (2.0 if recovery == {"grace_period": 2.0} else 0.5)
+    # the model made it, so the model closes it
+    with patch.object(detector, "aclose", AsyncMock()) as aclose:
+        await model.aclose()
+    aclose.assert_awaited_once()
 
 
 def test_inference_region_restriction_allows_a_callers_own_detector() -> None:
@@ -2617,6 +2636,7 @@ def test_inference_region_restriction_allows_a_callers_own_detector() -> None:
     )
 
     assert model._opts.delegation_recovery["detector"] is detector
+    assert model._owned_detector is None
 
 
 @pytest.mark.usefixtures("_no_provider_env")

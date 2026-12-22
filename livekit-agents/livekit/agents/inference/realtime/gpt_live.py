@@ -162,9 +162,9 @@ class DuplexModel(_GPTLiveModel):
                 use fallback providers.
             region_restrictions: Region whose provider endpoints may serve this model, such as
                 ``"eu"``. It also covers fallback models. A request that no endpoint there
-                can serve fails. See :data:`RegionRestriction`. It cannot be combined with
-                decisions delegation or triggers, and ``delegation_recovery`` then needs a
-                ``detector`` whose own model is restricted.
+                can serve fails. See :data:`RegionRestriction`. It also applies to the default
+                ``delegation_recovery`` detector; restrict the model of your own ``detector``
+                yourself. It cannot be combined with decisions delegation or triggers.
             voice: Output voice, ``marin`` by default for GPT-Live.
             extra_kwargs: Model-specific options; :class:`OpenAIDuplexOptions` for GPT-Live.
                 Delegated work runs on the default service tier only.
@@ -186,18 +186,19 @@ class DuplexModel(_GPTLiveModel):
             raise ValueError("LiveKit Inference runs GPT-Live delegation on the default tier only")
 
         region_restriction = _resolve_region_restrictions(region_restrictions)
+        recovery = options.get("delegation_recovery", False)
+        regional_detector: llm.DelegationDetector | None = None
         if region_restriction is not None:
-            # both would run on models the session's restriction does not reach
+            # OpenAI does not say where in-session decisions run, so the gateway refuses them
             if options.get("delegation") == "decisions" or options.get("triggers"):
                 raise ValueError("region_restrictions does not support decisions or triggers")
-            recovery = options.get("delegation_recovery", False)
-            if recovery is not False and not (
-                isinstance(recovery, dict) and recovery.get("detector")
-            ):
-                raise ValueError(
-                    "delegation_recovery with region_restrictions needs its own 'detector', "
-                    "with a model in that region"
-                )
+            if recovery is not False:
+                recovery = {} if recovery is True else dict(recovery)
+                if not recovery.get("detector"):
+                    regional_detector = llm.DelegationDetector(
+                        region_restrictions=region_restriction
+                    )
+                    recovery["detector"] = regional_detector
 
         resolved_api_key, resolved_api_secret = resolve_credentials(api_key, api_secret)
 
@@ -209,7 +210,7 @@ class DuplexModel(_GPTLiveModel):
             responses_options=responses_options if responses_options is not None else NOT_GIVEN,
             decisions_options=options.get("decisions_options", NOT_GIVEN),
             triggers=options.get("triggers", NOT_GIVEN),
-            delegation_recovery=options.get("delegation_recovery", False),
+            delegation_recovery=recovery,
             resend_unheard_results=options.get("resend_unheard_results", False),
             api_key="livekit-inference",
             base_url=base_url or get_default_inference_url(),
@@ -217,6 +218,8 @@ class DuplexModel(_GPTLiveModel):
             max_session_duration=max_session_duration,
             conn_options=conn_options,
         )
+        if regional_detector is not None:
+            self._owned_detector = regional_detector
         self._inference_opts = _InferenceOptions(
             provider=_resolve_provider(provider=provider),
             region_restriction=region_restriction,

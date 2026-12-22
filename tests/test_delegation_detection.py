@@ -270,3 +270,8 @@ async def test_each_detector_used_reports_its_usage_until_the_session_closes(
     first.emit("metrics_collected", _USAGE)  # detached once the session closes
     second.emit("metrics_collected", _USAGE)
     assert received == [_USAGE]
+
+
+def test_a_region_is_refused_with_a_model_instance() -> None:
+    with pytest.raises(ValueError, match="set it on the model"):
+        DelegationDetector(_Decided(0.5), region_restrictions="eu")
