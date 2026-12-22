@@ -1,0 +1,22 @@
+tests/test_ipc.py
+  s_cf9cb97b53d871::t_6cb68e965e6674 10,29,1034-1080
+  s_cf9cb97b53d871::t_c397341aa55134 1081-1082
+livekit-agents/livekit/agents/ipc/log_queue.py
+  s_cf9cb97b53d871::t_de1ec02a93cd22 4,11,17-31,79-85,137-148
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "723c1b64660c2f73e91a1857c1f946d202817e23",
+  "prompts": {},
+  "sessions": {
+    "s_cf9cb97b53d871": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29edc-7f05-7863-8279-d8c8327dd323",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
