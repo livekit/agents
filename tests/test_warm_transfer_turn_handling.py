@@ -314,6 +314,8 @@ def test_warm_transfer_exports() -> None:
     from livekit.agents import workflows
     from livekit.agents.beta import workflows as beta
 
+    assert beta.warm_transfer.INSTRUCTIONS_TEMPLATE == warm_transfer.INSTRUCTIONS_TEMPLATE
+    assert beta.warm_transfer.PERSONA == warm_transfer.PERSONA
     assert workflows.WarmTransferTask is beta.WarmTransferTask
     assert workflows.TwilioConnectorWarmTransferTask is beta.TwilioConnectorWarmTransferTask
     assert workflows.WarmTransferResult is beta.WarmTransferResult
