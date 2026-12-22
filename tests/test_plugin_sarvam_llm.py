@@ -142,6 +142,33 @@ async def test_session_affinity_precedence(
     assert await _sent_session_affinity(SarvamLLM(api_key="sk_test", **kwargs)) == expected
 
 
+@pytest.mark.parametrize("header", ["x-session-affinity", "X-Session-Affinity"])
+@pytest.mark.parametrize(
+    ("kwargs", "new_model", "expected"),
+    [
+        ({}, None, ["client"]),
+        ({}, _CONVERSATIONS, ["client"]),
+        ({"extra_headers": {"x-session-affinity": "header"}}, None, ["header"]),
+        ({"session_affinity": "arg"}, None, ["arg"]),
+    ],
+)
+async def test_session_affinity_from_the_callers_client(
+    monkeypatch: pytest.MonkeyPatch,
+    header: str,
+    kwargs: dict[str, Any],
+    new_model: str | None,
+    expected: list[str],
+) -> None:
+    _set_job(monkeypatch, "AJ_job")
+    client = openai.AsyncClient(
+        api_key="sk_test", base_url=SARVAM_LLM_BASE_URL_V2, default_headers={header: "client"}
+    )
+    llm = SarvamLLM(api_key="sk_test", model="gemma4", client=client, **kwargs)
+    if new_model:
+        llm.update_options(model=new_model)
+    assert await _sent_session_affinity(llm) == expected
+
+
 @pytest.mark.parametrize(
     ("model", "new_model"),
     [("gemma4", "sarvam-105b"), (_CONVERSATIONS, "gemma4"), ("gemma4", _CONVERSATIONS)],

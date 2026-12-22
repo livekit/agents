@@ -211,9 +211,9 @@ class LLM(OpenAILLM):
         requests with the same value together, so each turn of a conversation can reuse the
         prompt cache the earlier turns filled. Use an opaque value with no personal data,
         and a new one for each conversation. Defaults to an ``x-session-affinity`` entry in
-        ``extra_headers``, then to the ID of the LiveKit job this LLM is created in, which
-        all agents in the call share. Outside a job (for example in a prewarm function), no
-        header is sent.
+        ``extra_headers``, then to one in the default headers of ``client``, then to the ID
+        of the LiveKit job this LLM is created in, which all agents in the call share.
+        Outside a job (for example in a prewarm function), no header is sent.
         """
         validated_model = _validate_model(model)
         sarvam_api_key = _get_api_key(api_key)
@@ -237,10 +237,22 @@ class LLM(OpenAILLM):
                 k: v for k, v in merged_headers.items() if k.lower() != _SESSION_AFFINITY_HEADER
             }
             merged_headers[_SESSION_AFFINITY_HEADER] = session_affinity
-        elif not any(k.lower() == _SESSION_AFFINITY_HEADER for k in merged_headers) and (
-            job_ctx := get_job_context(required=False)
-        ):
-            merged_headers[_SESSION_AFFINITY_HEADER] = job_ctx.job.id
+        elif not any(k.lower() == _SESSION_AFFINITY_HEADER for k in merged_headers):
+            # carry over a value set on the caller's own client: request headers override
+            # the client's, and a model switch can replace the client
+            client_headers = client.default_headers if client is not None else {}
+            affinity = next(
+                (
+                    v
+                    for k, v in client_headers.items()
+                    if k.lower() == _SESSION_AFFINITY_HEADER and isinstance(v, str)
+                ),
+                None,
+            )
+            if affinity is None and (job_ctx := get_job_context(required=False)):
+                affinity = job_ctx.job.id
+            if affinity is not None:
+                merged_headers[_SESSION_AFFINITY_HEADER] = affinity
         merged_headers["api-subscription-key"] = sarvam_api_key
         merged_headers["User-Agent"] = USER_AGENT
 
