@@ -2590,6 +2590,7 @@ def test_inference_requires_a_model() -> None:
     [
         ({"delegation_recovery": True}, "needs its own 'detector'"),
         ({"delegation_recovery": {}}, "needs its own 'detector'"),
+        ({"delegation_recovery": {"detector": None}}, "needs its own 'detector'"),
         ({"delegation": "decisions"}, "does not support decisions"),
         ({"triggers": [{"decisions": {}}]}, "does not support decisions"),
     ],

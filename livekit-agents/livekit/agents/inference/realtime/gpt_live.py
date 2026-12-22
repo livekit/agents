@@ -192,7 +192,7 @@ class DuplexModel(_GPTLiveModel):
                 raise ValueError("region_restrictions does not support decisions or triggers")
             recovery = options.get("delegation_recovery", False)
             if recovery is not False and not (
-                isinstance(recovery, dict) and "detector" in recovery
+                isinstance(recovery, dict) and recovery.get("detector")
             ):
                 raise ValueError(
                     "delegation_recovery with region_restrictions needs its own 'detector', "
