@@ -70,7 +70,7 @@ def test_inference_class_has_public_import() -> None:
 
 @pytest.mark.parametrize(
     ("value", "resolved"),
-    [(None, None), ([], None), ("eu", "eu"), (["eu"], "eu"), (["us", "us"], "us")],
+    [(None, None), ("eu", "eu"), (["eu"], "eu"), (["us", "us"], "us")],
 )
 def test_region_restrictions_resolve_to_one_region(value: object, resolved: str | None) -> None:
     assert _resolve_region_restrictions(value) == resolved  # type: ignore[arg-type]
@@ -79,6 +79,8 @@ def test_region_restrictions_resolve_to_one_region(value: object, resolved: str 
 @pytest.mark.parametrize(
     ("value", "match"),
     [
+        ("", "region_restrictions is empty"),
+        ([], "region_restrictions is empty"),
         ("EU", "unsupported region_restrictions"),
         (["eu", "mars"], "unsupported region_restrictions"),
         (["us", "eu"], "one region per model"),

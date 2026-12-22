@@ -2585,6 +2585,39 @@ def test_inference_requires_a_model() -> None:
         inference.DuplexModel("gpt-live-1", api_key="lk-key", api_secret=_LK_SECRET)
 
 
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"delegation_recovery": True}, "needs its own 'detector'"),
+        ({"delegation_recovery": {}}, "needs its own 'detector'"),
+        ({"delegation": "decisions"}, "does not support decisions"),
+        ({"triggers": [{"decisions": {}}]}, "does not support decisions"),
+    ],
+)
+def test_inference_region_restriction_refuses_work_outside_it(
+    options: dict[str, Any], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        _inference_model(region_restrictions="eu", extra_kwargs=options)
+
+
+def test_inference_region_restriction_allows_a_callers_own_detector() -> None:
+    detector = llm.DelegationDetector(
+        inference.LLM(
+            "google/gemma-4-31b-it",
+            api_key="lk-key",
+            api_secret=_LK_SECRET,
+            region_restrictions="eu",
+        )
+    )
+
+    model = _inference_model(
+        region_restrictions="eu", extra_kwargs={"delegation_recovery": {"detector": detector}}
+    )
+
+    assert model._opts.delegation_recovery["detector"] is detector
+
+
 @pytest.mark.usefixtures("_no_provider_env")
 @pytest.mark.real_time
 async def test_inference_connects_to_the_gateway_with_a_livekit_token(

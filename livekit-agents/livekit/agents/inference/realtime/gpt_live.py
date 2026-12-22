@@ -162,7 +162,9 @@ class DuplexModel(_GPTLiveModel):
                 use fallback providers.
             region_restrictions: Region whose provider endpoints may serve this model, such as
                 ``"eu"``. It also covers fallback models. A request that no endpoint there
-                can serve fails. See :data:`RegionRestriction`.
+                can serve fails. See :data:`RegionRestriction`. It cannot be combined with
+                decisions delegation or triggers, and ``delegation_recovery`` then needs a
+                ``detector`` whose own model is restricted.
             voice: Output voice, ``marin`` by default for GPT-Live.
             extra_kwargs: Model-specific options; :class:`OpenAIDuplexOptions` for GPT-Live.
                 Delegated work runs on the default service tier only.
@@ -182,6 +184,20 @@ class DuplexModel(_GPTLiveModel):
         responses_options = options.get("responses_options")
         if responses_options and responses_options.get("service_tier") not in (None, "default"):
             raise ValueError("LiveKit Inference runs GPT-Live delegation on the default tier only")
+
+        region_restriction = _resolve_region_restrictions(region_restrictions)
+        if region_restriction is not None:
+            # both would run on models the session's restriction does not reach
+            if options.get("delegation") == "decisions" or options.get("triggers"):
+                raise ValueError("region_restrictions does not support decisions or triggers")
+            recovery = options.get("delegation_recovery", False)
+            if recovery is not False and not (
+                isinstance(recovery, dict) and "detector" in recovery
+            ):
+                raise ValueError(
+                    "delegation_recovery with region_restrictions needs its own 'detector', "
+                    "with a model in that region"
+                )
 
         resolved_api_key, resolved_api_secret = resolve_credentials(api_key, api_secret)
 
@@ -203,7 +219,7 @@ class DuplexModel(_GPTLiveModel):
         )
         self._inference_opts = _InferenceOptions(
             provider=_resolve_provider(provider=provider),
-            region_restriction=_resolve_region_restrictions(region_restrictions),
+            region_restriction=region_restriction,
             api_key=resolved_api_key,
             api_secret=resolved_api_secret,
         )

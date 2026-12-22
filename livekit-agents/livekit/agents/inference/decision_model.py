@@ -90,7 +90,9 @@ class DecisionModel(BaseDecisionModel):
                 to a model outside the gateway, use ``llm.DecisionModelFallbackAdapter``.
             region_restrictions: Region whose provider endpoints may serve this model, such as
                 ``"eu"``. It also covers fallback models. A request that no endpoint there
-                can serve fails. See :data:`RegionRestriction`.
+                can serve fails. See :data:`RegionRestriction`. ``model`` must name a provider
+                in that region, such as ``"microsoft-eu/decision-1"`` for ``"eu"``; the default
+                model has none, so it is refused.
             base_url: Inference gateway base URL. Defaults to the environment's
                 gateway (see ``get_default_inference_url``).
             api_key: Gateway API key (see the class docstring for resolution).

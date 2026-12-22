@@ -56,8 +56,11 @@ def _resolve_provider(*, provider: NotGivenOr[str | None] = NOT_GIVEN) -> str | 
 def _resolve_region_restrictions(
     region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None,
 ) -> RegionRestriction | None:
-    if not region_restrictions:
+    if region_restrictions is None:
         return None
+    # an empty value, such as an unset variable, must not lift the restriction silently
+    if not region_restrictions:
+        raise ValueError("region_restrictions is empty; pass a region, or None for no restriction")
     regions = (
         [region_restrictions] if isinstance(region_restrictions, str) else [*region_restrictions]
     )
