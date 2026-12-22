@@ -764,6 +764,27 @@ async fn a_subscription_ends_at_a_terminal_task_whose_stream_is_open() {
     store.close().await;
 }
 
+/// A reader resuming at a waiting task's question, the end of its stream, gets the stored
+/// question at once: it does not wait out a long-poll first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_resuming_at_the_question_ends_at_once() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(AskingHost));
+    let sent = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = sent[0].1["task"].clone();
+    let (question, at) = sent.last().unwrap();
+    assert_eq!(state(at), Some("TASK_STATE_INPUT_REQUIRED"));
+    let resume = json!({"id": task["id"], "contextId": task["contextId"], "offset": question.clone().unwrap()});
+    let started = std::time::Instant::now();
+    let resumed = frames(&door, "SubscribeToTask", resume).await;
+    assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].0, None);
+    assert_eq!(state(&resumed[0].1), Some("TASK_STATE_INPUT_REQUIRED"));
+    door.aclose().await;
+    store.close().await;
+}
+
 /// A stream that lost a write is closed at the gap: the continuation's events reach its own
 /// observer without cursors, and a reader stops at the gap with the task's stored status.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

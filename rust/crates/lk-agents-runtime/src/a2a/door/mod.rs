@@ -384,9 +384,11 @@ impl Inner {
         // A task's row is stored before its stream's first event: an open task whose stream is
         // not there yet may still be creating it.
         let creating = !found.terminal();
-        // A task that ended is read through, not waited on: its turn's last events, if still on
-        // their way, are what `settled` waits for.
-        let live = !found.terminal();
+        // A task that ended, or waits on a question, is read through, not waited on: its turn's
+        // last events, if still on their way, are what `settled` waits for, and a reader resuming
+        // at the question gets it at once. A task an answer set running again is waited on.
+        let waits = |state: TaskState| state.is_terminal() || state == TaskState::InputRequired;
+        let mut live = !waits(found.status);
         let created_by = self.clock.now().saturating_add(SETTLE);
         let mut offset = offset.unwrap_or_else(|| task_streams::START.to_owned());
         let mut last = Last::Other;
@@ -435,6 +437,9 @@ impl Inner {
             let stored = row.as_ref().map(|row| row.status);
             let terminal = stored.is_some_and(TaskState::is_terminal);
             let questioned = stored == Some(TaskState::InputRequired);
+            if let Some(state) = stored {
+                live = !waits(state);
+            }
             // A terminal or waiting task ends the subscription once nothing follows in the
             // stream: its last events may still be on their way, and an earlier question,
             // replayed, is followed by its answer's turn.
