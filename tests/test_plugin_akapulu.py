@@ -108,7 +108,7 @@ async def test_start_sends_audio_over_datastream(
 
     output_cls.assert_called_once()
     kwargs = output_cls.call_args.kwargs
-    assert kwargs["destination_identity"] == "Avatar"
+    assert kwargs["destination_identity"] == "akapulu-avatar-agent"
     assert kwargs["sample_rate"] == avatar.SAMPLE_RATE
     assert kwargs["wait_remote_track"] == rtc.TrackKind.KIND_VIDEO
     assert kwargs["wait_playback_start"] is True
@@ -118,6 +118,7 @@ async def test_start_sends_audio_over_datastream(
     assert http.posts[0]["headers"]["Authorization"] == "Bearer akapulu-key"
     assert http.posts[0]["json"]["transport"] == "livekit"
     assert http.posts[0]["json"]["avatar_id"] == AVATAR_ID
+    assert http.posts[0]["timeout"].sock_connect == 10.0
 
 
 async def test_start_mints_a_publish_on_behalf_token(
@@ -132,7 +133,7 @@ async def test_start_mints_a_publish_on_behalf_token(
     claims = api.TokenVerifier(LIVEKIT_API_KEY, LIVEKIT_API_SECRET).verify(token)
     payload = jwt.decode(token, LIVEKIT_API_SECRET, algorithms=["HS256"])
     assert payload["kind"] == "agent"
-    assert claims.identity == "Avatar"
+    assert claims.identity == "akapulu-avatar-agent"
     assert claims.video is not None
     assert claims.video.room_join is True
     assert claims.video.room == "room"
@@ -169,6 +170,7 @@ async def test_api_connection_error_on_transport_failure(
     output_cls: MagicMock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _http(monkeypatch, _Session(aiohttp.ClientConnectionError("offline")))
+    monkeypatch.setattr(avatar.asyncio, "sleep", AsyncMock())
     session = avatar.AvatarSession(avatar_id=AVATAR_ID, api_key="akapulu-key")
     with pytest.raises(APIConnectionError):
         await _start(session)
@@ -216,6 +218,7 @@ async def test_start_without_job_or_http_context(
 
         def post(self, url: str, **kwargs: Any) -> _Response:
             posts.append(url)
+            assert kwargs["timeout"].sock_connect == 10.0
             return _Response(200, json.dumps({"session_id": SESSION_ID}))
 
         async def close(self) -> None:

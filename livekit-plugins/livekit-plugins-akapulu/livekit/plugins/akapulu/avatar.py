@@ -23,9 +23,11 @@ import aiohttp
 
 from livekit import api, rtc
 from livekit.agents import (
+    DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
     AgentSession,
     APIConnectionError,
+    APIConnectOptions,
     APIStatusError,
     NotGivenOr,
     get_job_context,
@@ -38,8 +40,8 @@ from .log import logger
 
 SAMPLE_RATE = 24000
 DEFAULT_API_URL = "https://akapulu.com"
-_AVATAR_IDENTITY = "Avatar"
-_AVATAR_NAME = "Avatar"
+_AVATAR_IDENTITY = "akapulu-avatar-agent"
+_AVATAR_NAME = "akapulu-avatar-agent"
 
 
 def _required_text(value: object, label: str) -> str:
@@ -69,6 +71,7 @@ class AvatarSession(BaseAvatarSession):
         avatar_participant_identity: str = _AVATAR_IDENTITY,
         avatar_participant_name: str = _AVATAR_NAME,
         show_ai_label: bool = True,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
         super().__init__()
         resolved_id = avatar_id if utils.is_given(avatar_id) else os.getenv("AKAPULU_AVATAR_ID")
@@ -86,6 +89,7 @@ class AvatarSession(BaseAvatarSession):
             _required_text(api_url, "api_url") if utils.is_given(api_url) else DEFAULT_API_URL
         ).rstrip("/")
         self._api_key = api_key if utils.is_given(api_key) else os.getenv("AKAPULU_API_KEY")
+        self._conn_options = conn_options
         self.session_id: str | None = None
         if utils.is_given(session_id):
             self.session_id = _required_uuid(session_id, "session_id")
@@ -138,10 +142,8 @@ class AvatarSession(BaseAvatarSession):
             )
 
         logger.info(
-            "akapulu livekit session_id=%s api=%s avatar_id=%s",
-            self.session_id,
-            self._api_url,
-            self._avatar_id,
+            "started akapulu avatar session",
+            extra={"session_id": self.session_id, "avatar_id": self._avatar_id},
         )
         agent_session.output.replace_audio_tail(
             DataStreamAudioOutput(
@@ -208,46 +210,74 @@ class AvatarSession(BaseAvatarSession):
         avatar_token: str,
     ) -> str:
         url = f"{self._api_url}/api/live-sessions/"
-        try:
-            async with utils.http_context.open():
-                session = utils.http_context.http_session()
-                async with session.post(
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
+        payload = {
+            "avatar_id": self._avatar_id,
+            "show_ai_label": self._show_ai_label,
+            "transport": "livekit",
+            "room_url": room_url,
+            "room_name": room_name,
+            "avatar_token": avatar_token,
+        }
+        raw = ""
+        for attempt in range(self._conn_options.max_retry + 1):
+            try:
+                async with utils.http_context.open():
+                    session = utils.http_context.http_session()
+                    async with session.post(
+                        url,
+                        headers={
+                            "Authorization": f"Bearer {api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json=payload,
+                        timeout=aiohttp.ClientTimeout(sock_connect=self._conn_options.timeout),
+                    ) as response:
+                        raw = await response.text()
+                        if response.status != 200:
+                            raise APIStatusError(
+                                "Akapulu API returned an error",
+                                status_code=response.status,
+                                body=raw,
+                            )
+            except APIStatusError as exc:
+                if not exc.retryable:
+                    raise
+                logger.warning(
+                    "failed to call akapulu api",
+                    extra={
+                        "error_message": exc.message,
+                        "retryable": exc.retryable,
+                        "attempt": attempt + 1,
+                        "status_code": exc.status_code,
                     },
-                    json={
-                        "avatar_id": self._avatar_id,
-                        "show_ai_label": self._show_ai_label,
-                        "transport": "livekit",
-                        "room_url": room_url,
-                        "room_name": room_name,
-                        "avatar_token": avatar_token,
-                    },
-                ) as response:
-                    raw = await response.text()
-                    if response.status != 200:
-                        raise APIStatusError(
-                            "Akapulu API returned an error",
-                            status_code=response.status,
-                            body=raw,
-                        )
-        except APIStatusError:
-            raise
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            raise APIConnectionError("Failed to call Akapulu API") from exc
+                )
+                if attempt >= self._conn_options.max_retry:
+                    raise
+                await asyncio.sleep(self._conn_options.retry_interval)
+                continue
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                logger.warning(
+                    "failed to call akapulu api",
+                    extra={"attempt": attempt + 1, "error": str(exc)},
+                )
+                if attempt >= self._conn_options.max_retry:
+                    raise APIConnectionError("Failed to call Akapulu API") from exc
+                await asyncio.sleep(self._conn_options.retry_interval)
+                continue
+            break
+        else:
+            raise APIConnectionError("Failed to call Akapulu API")
 
         try:
-            payload = json.loads(raw)
+            body = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise APIConnectionError(
                 "Akapulu API returned an invalid response", retryable=False
             ) from exc
-        if not isinstance(payload, dict) or "session_id" not in payload:
+        if not isinstance(body, dict) or "session_id" not in body:
             raise APIConnectionError("Akapulu API response is missing session_id", retryable=False)
         try:
-            return str(uuid.UUID(str(payload["session_id"])))
+            return str(uuid.UUID(str(body["session_id"])))
         except (TypeError, ValueError) as exc:
             raise APIConnectionError(
                 "Akapulu API session_id must be a UUID", retryable=False
