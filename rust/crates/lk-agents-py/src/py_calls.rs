@@ -170,8 +170,9 @@ struct InFlight {
     settled: Arc<AtomicBool>,
 }
 
-/// A lock taken only while attached, so the GIL always comes first: the inverse order, which
-/// deadlocks against the loop thread, cannot be written.
+/// A lock taken only while attached, so the GIL comes first. Python code can release the GIL and
+/// wait for it again, so a guard drops before any call into Python: held across one, it deadlocks
+/// against a thread that has the GIL and waits for the lock.
 #[derive(Default)]
 struct GilMutex<T>(Mutex<T>);
 
@@ -233,7 +234,8 @@ impl Child {
     /// On the loop thread: cancelled now, its task once published.
     fn cancel_on_loop(&self, py: Python<'_>) {
         self.cancelled.store(true, Ordering::SeqCst);
-        if let Some(task) = self.task.lock(py).take() {
+        let task = self.task.lock(py).take();
+        if let Some(task) = task {
             let _ = access::Task::cancel(task.bind(py)).and_then(|cancel| cancel.call0());
         }
     }
