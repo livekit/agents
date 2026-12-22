@@ -250,3 +250,67 @@ async fn a_continuation_waits_for_a_stream_not_created_yet() {
     assert!(matches!(found, Question::At(at) if at == cursor));
     store.close().await;
 }
+
+/// A writer that cannot keep up paces the turn once `BACKLOG` events wait for it: its queue
+/// does not grow without bound. Here the writer waits on an observer that never reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_waits_once_the_backlog_is_full() {
+    let store = lk_agents_storage::testing::Backend::streaming_store().await;
+    let streams = store.namespace.task_streams().await.unwrap().unwrap();
+    let env = lk_agents_net::env::ProcessEnv::current_runtime();
+    let spawner = (env.spawner)().unwrap();
+    let owner = store.namespace.a2a_tasks();
+    let clock = Arc::new(lk_agents_abi::VirtualClock::new());
+    let (sender, receiver) = outbox(8);
+    let keeping = Keeping {
+        asked: None,
+        message_id: "input".into(),
+        streams,
+        spawner: &*spawner,
+        owner: &owner,
+        clock: clock.clone(),
+    };
+    let publisher =
+        Publisher::new(JsonRpcId::Number(1), "AT_trip".into(), None, Some(sender), Some(keeping));
+    let task_id = "AST_backlog".to_owned();
+    publisher.accepted(&TaskRow { task_id: task_id.clone(), ..task() }).await;
+    {
+        let total = 2 * BACKLOG + BATCH;
+        let published = std::cell::Cell::new(0);
+        let publishing = async {
+            for i in 0..total {
+                let text = i.to_string();
+                let progress =
+                    TurnEvent::Progress { task_id: task_id.clone(), text, reply_required: false };
+                publisher.event(&progress).await;
+                published.set(i + 1);
+            }
+        };
+        tokio::pin!(publishing);
+        // Until the turn waits for places: every one is taken, and it has not published all.
+        while publisher.places.available_permits() > 0 || published.get() < BACKLOG {
+            tokio::select! {
+                biased;
+                () = &mut publishing => panic!("the turn published {total} events past a stalled writer"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        assert!(published.get() < total);
+        // The observer is detached once behind for `ROOM_WAIT`: the writer catches up, and so does
+        // the turn.
+        let caught_up = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut publishing => return,
+                    () = tokio::task::yield_now() => clock.advance(ROOM_WAIT),
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), caught_up)
+            .await
+            .expect("the turn catches up");
+    }
+    drop((publisher, receiver));
+    store.close().await;
+}

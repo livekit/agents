@@ -21,6 +21,9 @@ pub type Sender = lk_agents_net::outbox::Outbox<Result<DoorFrame, DoorError>>;
 
 /// The most events one append carries.
 const BATCH: usize = 256;
+/// The writer's queue holds this many events before a publishing turn waits for it to take
+/// some: an append slow but successful paces the turn rather than growing the queue.
+const BACKLOG: usize = 4 * BATCH;
 /// How long the stream's writer waits, in all, on an observer that stays behind, before it is
 /// detached as one that cannot keep up: the stream is written no slower than that.
 const ROOM_WAIT: Duration = Duration::from_secs(5);
@@ -49,6 +52,10 @@ pub struct Publisher {
     /// The writer of the task's durable stream; `None` when tasks keep none, and events go
     /// straight to their observer.
     writer: Option<mpsc::UnboundedSender<Job>>,
+    /// The writer's queue's free places, in events (`BACKLOG`). An event is queued under
+    /// `shared`, which cannot wait, so one queued without a place is waited for after it: the
+    /// queue holds at most `BACKLOG` and the events of the publications in progress.
+    places: Arc<tokio::sync::Semaphore>,
     /// The id of the message it answers, when it keeps a stream.
     message_id: Option<String>,
 }
@@ -101,7 +108,7 @@ enum TaskStream {
 impl Publisher {
     /// With `streams`, a writer of the owner's set keeps each event in the task's stream before
     /// its observer gets it, batching what is published while an append is in flight; the turn
-    /// never waits for an append.
+    /// waits for an append only once `BACKLOG` events are queued behind it.
     pub fn new(
         request_id: JsonRpcId,
         context: String,
@@ -115,12 +122,10 @@ impl Publisher {
             kept: false,
         }));
         let message_id = keeping.as_ref().map(|keeping| keeping.message_id.clone());
+        let places = Arc::new(tokio::sync::Semaphore::new(BACKLOG));
         let writer =
             keeping.and_then(|Keeping { streams, spawner, owner, clock, asked, .. }| {
-                // Unbounded in count, bounded in time: it is queued to under the publication's lock,
-                // which cannot wait, and the writer takes up to `BATCH` at a time. A write that
-                // stalls fails within its limit, and the stream with it, so the rest goes straight
-                // to the observer; an observer that stalls is detached after `ROOM_WAIT`.
+                // Bounded by `places`: see there.
                 let (writer, queue) = mpsc::unbounded_channel();
                 let work = write(
                     TaskStream::Ready(streams, continuing.is_some().then_some(asked)),
@@ -128,11 +133,12 @@ impl Publisher {
                     request_id.clone(),
                     shared.clone(),
                     queue,
+                    places.clone(),
                     clock,
                 );
                 owner.try_spawn(spawner, "a2a task stream", work).then_some(writer)
             });
-        Self { request_id, context, continuing, shared, writer, message_id }
+        Self { request_id, context, continuing, shared, writer, places, message_id }
     }
 
     /// Publishes the events `publish` makes, in order, for `task_id`, closing its stream after
@@ -149,6 +155,7 @@ impl Publisher {
             let events = publish(&mut shared.publication);
             let (tell, sent) = oneshot::channel();
             let mut tell = wait.then_some(tell);
+            let mut owed = 0;
             let last = events.len().saturating_sub(1);
             for (i, event) in events.into_iter().enumerate() {
                 let queued = Queued {
@@ -158,10 +165,12 @@ impl Publisher {
                     exact: false,
                     sent: if i == last { tell.take() } else { None },
                 };
-                self.queue(&mut shared, queued);
+                owed += usize::from(self.queue(&mut shared, queued));
             }
-            sent
+            (sent, owed)
         };
+        let (sent, owed) = sent;
+        self.wait_room(owed).await;
         // A sender dropped unread: the writer's set was cancelled with the events still queued.
         if wait && sent.await.is_err() {
             log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "A2A task stream writer stopped before sending its events");
@@ -169,19 +178,36 @@ impl Publisher {
     }
 
     /// Hands `queued` to the stream's writer, or straight to the observer when it is not kept.
-    fn queue(&self, shared: &mut Shared, queued: Queued) {
+    /// Whether it was queued without a place in the writer's queue, to wait for once `shared`
+    /// is released.
+    fn queue(&self, shared: &mut Shared, queued: Queued) -> bool {
         let queued = match &self.writer {
             Some(writer) if shared.kept => match writer.send(Job::Event(Box::new(queued))) {
-                Ok(()) => return,
+                Ok(()) => return self.places.try_acquire().map(|place| place.forget()).is_err(),
                 // The writer's set was cancelled: the event is sent without a cursor.
                 Err(mpsc::error::SendError(Job::Event(queued))) => *queued,
-                Err(mpsc::error::SendError(Job::Flush(_))) => return,
+                Err(mpsc::error::SendError(Job::Flush(_))) => return false,
             },
             _ => queued,
         };
         let taken = deliver(shared, &self.request_id, queued.event, None, queued.exact, false);
         if let Some(sent) = queued.sent {
             let _ = sent.send(taken);
+        }
+        false
+    }
+
+    /// Until the writer took enough to make `owed` places, or stopped.
+    async fn wait_room(&self, owed: usize) {
+        let Some(writer) = self.writer.as_ref().filter(|_| owed > 0) else { return };
+        let owed = u32::try_from(owed).unwrap_or(u32::MAX);
+        tokio::select! {
+            places = self.places.acquire_many(owed) => {
+                if let Ok(places) = places {
+                    places.forget();
+                }
+            }
+            () = writer.closed() => {}
         }
     }
 
@@ -248,9 +274,11 @@ impl Publisher {
                 exact: true,
                 sent: Some(tell),
             };
-            self.queue(&mut shared, queued);
-            sent
+            let owed = self.queue(&mut shared, queued);
+            (sent, owed)
         };
+        let (sent, owed) = sent;
+        self.wait_room(usize::from(owed)).await;
         if sent.await.unwrap_or(false) {
             Ok(())
         } else {
@@ -312,6 +340,7 @@ async fn write(
     request_id: JsonRpcId,
     shared: Arc<Mutex<Shared>>,
     mut queue: mpsc::UnboundedReceiver<Job>,
+    places: Arc<tokio::sync::Semaphore>,
     clock: Arc<dyn Clock>,
 ) {
     let mut jobs = Vec::with_capacity(BATCH);
@@ -326,6 +355,7 @@ async fn write(
                 Job::Flush(done) => flushes.push(done),
             }
         }
+        places.add_permits(batch.len());
         // An exact output is kept only for an observer still reading: one that left, or closed,
         // has no use for it.
         let gone = shared.lock().observer.as_ref().is_none_or(Sender::is_closed);

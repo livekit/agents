@@ -383,7 +383,7 @@ waiter does not cancel admitted delivery.
 | `ctx.update(text)` | Progress was admitted; the frontend may word or batch it later |
 | `ctx.update(text, silent=True)` | Status was admitted without requesting conversational wording |
 | `ctx.say(text)` in voice | The exact text completed the configured local output boundary: audio playout when audio is attached, or text delivery in a text-only session |
-| `ctx.say(text)` in text/A2A | The exact text reached that execution's live output boundary |
+| `ctx.say(text)` in text/A2A | The exact text reached that execution's live output boundary; with durable streams, it was kept in the task's stream while its caller was still reading, so a caller detached since gets it when it resumes |
 
 Awaiting `ctx.say()` returns how the exact text ended at that boundary, like a speech
 handle's interrupted state, and never raises for undelivered output:

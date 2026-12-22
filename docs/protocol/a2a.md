@@ -165,9 +165,9 @@ task that ended while the stream was open is noticed within one long-poll, and e
 more seconds with nothing new, so a turn's last events are not cut off. A caller whose events are kept
 and whose response falls behind is sent each event as it makes room, rather than detached at
 once as without durable streams; one that stays behind for five seconds in all is detached with
-an error, and resumes from its last cursor. A caller whose events are not kept (a resent message,
-or an answer another answer beat) has no cursor to resume from, so it is detached at once, as
-without durable streams. An event stream with nothing to send for 15 seconds sends an SSE comment
+an error, and resumes from its last cursor. A resent message's caller has no cursor and is
+detached at once, as without durable streams. An answer another answer beat is paced the same
+way, but its events have no cursor either: once detached, it recovers with `GetTask`. An event stream with nothing to send for 15 seconds sends an SSE comment
 (`: keep-alive`), so a subscription whose caller left ends even while its task is quiet. Without durable streams, events have no cursor: reconnect with
 `GetTask` to recover the current state/output, not past chunks. A public tool feed needs its own authorization,
 filtering and reconnect contract; the admin journal is not that feed.
@@ -373,7 +373,7 @@ do not need to manufacture them. See [threads](../threads.md) and
 
 | Error                       | When |
 | --------------------------- | ---- |
-| `InvalidParamsError`        | a message with no `messageId`, params that are not an object; a body over the transport's payload budget |
+| `InvalidParamsError`        | a message with no `messageId`, params that are not an object; a body over the transport's payload budget; `SubscribeToTask` with a malformed `offset` or `Last-Event-ID` |
 | `TaskNotFoundError`         | an unknown task id; a `taskId` not in the message's thread; `tasks/*` with no `contextId` |
 | `TaskNotCancelableError`    | `tasks/cancel` on a terminal task |
 | `UnsupportedOperationError` | a message to a terminal task; a message to a thread whose turn runs, on an endpoint whose policy is `reject`; `SubscribeToTask` without durable streams, or for a task that kept no stream (use `GetTask`; for an open task, answered once its stream has not appeared within 5 seconds); `GetExtendedAgentCard` |
