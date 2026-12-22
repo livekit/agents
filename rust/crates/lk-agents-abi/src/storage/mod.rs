@@ -287,13 +287,12 @@ pub trait Storage: Send + Sync + Sized + 'static {
         #[host(kw, default = None)] status: Option<TaskState>,
     ) -> Result<Vec<ThreadTask>, StorageError>;
 
-    /// Resolve an explicit dispatch first. Only console and simulation launches on a server
-    /// using storage can start a fresh conversation without a dispatched id.
+    /// A call's thread: the one the job's `thread_id` names, `None` when it names none. Never
+    /// creates a thread.
     #[host(await)]
     async fn _core_call_thread(
         &self,
         job: crate::worker::job::Job,
-        #[host(kw, default = false)] test_threads: bool,
     ) -> Result<Option<ThreadInfo>, StorageError>;
 
     /// The existing thread's handle. Takes no lease.

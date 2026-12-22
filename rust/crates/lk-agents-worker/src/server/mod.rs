@@ -118,17 +118,12 @@ pub fn simulated_job(
             return Err(WorkerError::Invalid("a dispatched job requires room information".into()));
         }
     };
-    let mut job = proto::Job {
+    let job = proto::Job {
         id: lk_agents_net::strings::shortuuid(if fake_job { "mock-job-" } else { "job-" }),
         room: Some(room_info),
         r#type: proto::JobType::JtRoom as i32,
         ..Default::default()
     };
-    if fake_job && lk_agents_net::env::launch() == lk_agents_abi::telemetry::runner::Launch::Console
-    {
-        use lk_agents_abi::types::attributes::ATTRIBUTE_SESSION_SOURCE;
-        job.attributes.insert(ATTRIBUTE_SESSION_SOURCE.into(), "console".into());
-    }
     let token = match token {
         Some(token) => token,
         None if fake_job && (settings.api_key.is_empty() || settings.api_secret.is_empty()) => {

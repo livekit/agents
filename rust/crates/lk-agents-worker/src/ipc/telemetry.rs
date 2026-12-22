@@ -10,7 +10,7 @@ pub(crate) use lk_agents_abi::telemetry::record::JobKey;
 use lk_agents_abi::telemetry::spans::job::{
     EntrypointStarted, JobAccepted, JobAssigned, JobReceived, JobStartedOnServer, ProcessAssigned,
 };
-use lk_agents_abi::worker::job::{Simulation, StartJob, simulation};
+use lk_agents_abi::worker::job::{Simulation, StartJob};
 pub(crate) use lk_agents_net::export::exporter;
 pub(crate) use lk_agents_net::export::otlp::CloudEndpoint;
 use lk_agents_net::export::otlp::SessionIdentity;
@@ -42,6 +42,23 @@ pub(crate) struct Job {
 pub(crate) struct JobTrace {
     pub job: Job,
     pub span: ScopedSpan<JobEntrypoint>,
+}
+
+/// A simulated job's run identity: the `lk.simulator.dispatch` job attribute, a protojson
+/// `SimulationDispatch`. `None` for an ordinary job.
+fn simulation(job: &livekit_protocol::Job) -> Option<Simulation> {
+    let dispatch = job.attributes.get(ATTRIBUTE_SIMULATOR_DISPATCH)?;
+    let dispatch: serde_json::Value = serde_json::from_str(dispatch).ok()?;
+    let field = |camel: &str, snake: &str| {
+        dispatch
+            .get(camel)
+            .or_else(|| dispatch.get(snake))
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
+    let run_id = field("simulationRunId", "simulation_run_id")?;
+    Some(Simulation { run_id: Some(run_id), job_id: field("jobId", "job_id") })
 }
 
 /// The headers a job puts on every inference request: a text simulation is batch load, at low

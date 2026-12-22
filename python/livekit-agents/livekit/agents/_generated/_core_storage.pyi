@@ -128,9 +128,9 @@ class Storage:
         status: TaskState | None = None,
     ) -> list[ThreadTask]:
         """The thread's A2A tasks, of one `status` when given."""
-    async def _core_call_thread(self, job: Job, *, test_threads: bool = False) -> ThreadInfo | None:
-        """Resolve an explicit dispatch first. Only console and simulation launches on a server
-        using storage can start a fresh conversation without a dispatched id.
+    async def _core_call_thread(self, job: Job) -> ThreadInfo | None:
+        """A call's thread: the one the job's `thread_id` names, `None` when it names none. Never
+        creates a thread.
         """
     async def open(self, thread_id: str) -> Thread:
         """The existing thread's handle. Takes no lease."""

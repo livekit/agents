@@ -333,20 +333,19 @@ impl Storage {
         })
     }
 
-    /// Resolve an explicit dispatch first. Only console and simulation launches on a server
-    /// using storage can start a fresh conversation without a dispatched id.
-    #[pyo3(signature = (job, *, test_threads = false))]
+    /// A call's thread: the one the job's `thread_id` names, `None` when it names none. Never
+    /// creates a thread.
+    #[pyo3(signature = (job))]
     fn _core_call_thread<'py>(
         &self,
         py: Python<'py>,
         job: Bound<'_, PyAny>,
-        test_threads: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let job = crate::py_values::proto_job_from_py(job.as_any())?;
         let this = ::std::sync::Arc::clone(&self.0);
         crate::py_calls::future_into_py(py, async move {
-            let out = <StorageImpl as ::lk_agents_abi::storage::Storage>::_core_call_thread(&this, job, test_threads)
+            let out = <StorageImpl as ::lk_agents_abi::storage::Storage>::_core_call_thread(&this, job)
                 .await.map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| {
                 ::pyo3::IntoPyObjectExt::into_py_any(

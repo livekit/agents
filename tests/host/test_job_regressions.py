@@ -21,7 +21,6 @@ from livekit.agents.beta import EndCallTool, ToolCalledEvent
 from livekit.agents.http import client as http
 from livekit.agents.ipc import load_preload_modules
 from livekit.agents.job import get_job_context
-from livekit.agents.storage import Storage, _call_thread
 from livekit.agents.voice import CloseEvent
 from livekit.protocol import agent, models
 from tests.fakes import FakeLLM, tool_call
@@ -398,63 +397,3 @@ def test_a_plugin_listing_a_name_it_never_defines_still_lets_jobs_start(
     finally:
         for name in [m for m in sys.modules if m.split(".")[0] == "stale_plugin"]:
             del sys.modules[name]
-
-
-@pytest.mark.parametrize(
-    ("attributes", "scope"),
-    [
-        ({}, None),
-        ({"lk.session.source": "builder"}, None),
-        ({"lk.session.source": "console"}, "console"),
-        ({"lk.simulator": "true"}, None),
-        ({"lk.simulator.dispatch": "invalid"}, None),
-        ({"lk.simulator.dispatch": "{}"}, None),
-        (
-            {"lk.simulator.dispatch": '{"simulationRunId":"SR_1","mode":"SIMULATION_MODE_TEXT"}'},
-            "simulation",
-        ),
-        (
-            {
-                "lk.simulator.dispatch": '{"simulation_run_id":"SR_1","mode":"SIMULATION_MODE_AUDIO"}'
-            },
-            "simulation",
-        ),
-    ],
-)
-@pytest.mark.parametrize("configured", [True, False])
-async def test_console_and_simulation_calls_get_isolated_threads_only_with_storage(
-    thread_storage: Storage, attributes: dict[str, str], scope: str | None, configured: bool
-) -> None:
-    first = agent.Job(attributes=attributes)
-    second = agent.Job(attributes=attributes)
-    for job in (first, second):
-        thread = await _call_thread(thread_storage, job, test_threads=configured)
-        if configured and scope:
-            assert thread is not None and thread.id == job.thread_id
-            info = await thread_storage.threads.get_thread(job.thread_id)
-            assert info.scope == scope
-            assert info.idle_ttl_seconds == 3600
-        else:
-            assert thread is None and not job.thread_id
-    if configured and scope:
-        assert first.thread_id != second.thread_id
-    else:
-        assert not (await thread_storage.threads.list_threads()).threads
-
-
-@pytest.mark.parametrize("configured", [True, False])
-@pytest.mark.parametrize("deleted", [True, False])
-async def test_a_supplied_thread_is_never_replaced(
-    thread_storage: Storage, configured: bool, deleted: bool
-) -> None:
-    info = await thread_storage.threads.create_thread()
-    if deleted:
-        await thread_storage.threads.delete_thread(info.thread_id)
-    job = agent.Job(thread_id=info.thread_id, attributes={"lk.session.source": "console"})
-    thread = await _call_thread(thread_storage, job, test_threads=configured)
-    assert job.thread_id == info.thread_id
-    if deleted:
-        assert thread is None
-        assert not (await thread_storage.threads.list_threads()).threads
-    else:
-        assert thread is not None and thread.id == info.thread_id

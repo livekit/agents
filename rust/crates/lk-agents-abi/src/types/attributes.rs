@@ -43,9 +43,6 @@ pub const ATTRIBUTE_AGENT_STATE: &str = "lk.agent.state";
 #[crate::host(constant)]
 pub const ATTRIBUTE_AGENT_NAME: &str = "lk.agent.name";
 
-/// The source of a test call, set on the console's agent dispatch.
-pub const ATTRIBUTE_SESSION_SOURCE: &str = "lk.session.source";
-
 /// Indicates that the participant is a simulator for testing purposes.
 /// When set to "true", the agent will skip audio input/output processing.
 #[crate::host(constant)]

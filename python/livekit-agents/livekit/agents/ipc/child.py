@@ -57,7 +57,6 @@ class JobArgs:
     env: tuple[tuple[str, str], ...] = ()
     # The server's storage, where the call's thread resolves.
     storage: Storage | None = None
-    test_threads: bool = False
     partition_key: str = DEFAULT_PARTITION_KEY
 
 
@@ -128,10 +127,7 @@ class _JobProc:
         run = self._start_job(job.info)
         if self._args.storage is not None:
             self._job_ctx._thread = await _call_thread(
-                self._args.storage,
-                job.info.job,
-                partition_key=self._args.partition_key,
-                test_threads=self._args.test_threads,
+                self._args.storage, job.info.job, partition_key=self._args.partition_key
             )
         await self._job_ctx._prepare_store(self._args.partition_key)
         thread = self._job_ctx._thread

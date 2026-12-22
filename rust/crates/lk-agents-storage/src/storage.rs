@@ -421,18 +421,11 @@ impl HostStorageClass for Namespace {
     async fn _core_call_thread(
         &self,
         job: lk_agents_abi::worker::job::Job,
-        test_threads: bool,
     ) -> Result<Option<ThreadInfo>, StorageError> {
-        use lk_agents_abi::worker::job::{job_thread, test_call_scope};
-
-        if let Some(id) = job_thread(&job) {
-            return self.get_thread(id.to_owned()).await.map(Some);
+        match lk_agents_abi::worker::job::job_thread(&job) {
+            Some(thread_id) => self.get_thread(thread_id.to_owned()).await.map(Some),
+            None => Ok(None),
         }
-        if test_threads && let Some(scope) = test_call_scope(&job) {
-            // Test conversations expire after an idle hour, even if the worker is stopped.
-            return self.create_thread(Some(scope.into()), None, 3600).await.map(Some);
-        }
-        Ok(None)
     }
 
     async fn list_threads(

@@ -150,8 +150,6 @@ class AgentServer(AgentHandler):
         AgentHandler.__init__(self)
         self._config = _core.ServerConfig(ServerOptions(**options), ProcessOptions(), __version__)
         self._storage = storage
-        # The fallback SQLite service alone does not opt a voice-only app into persistence.
-        self._storage_configured = storage is not None
         self._thread_server: _core._core_ThreadServer | None = None
         self._preload_modules = preload_module_names(preload_modules)
         self._load_fnc = _load_fnc
@@ -335,7 +333,6 @@ class _ServerCallbacks:
             return ipc.JobLauncher(
                 job_entrypoint_fnc=door.entrypoint,
                 storage=storage,
-                test_threads=self._server._storage_configured or bool(self._server._a2a_endpoints),
                 partition_key=door.partition_key,
                 session_end_fnc=door.on_session_end,
                 simulation_end_fnc=door.on_simulation_end,

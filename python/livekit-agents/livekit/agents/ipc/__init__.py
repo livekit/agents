@@ -47,7 +47,6 @@ class JobLauncher:
         *,
         job_entrypoint_fnc: Callable[[JobContext], Awaitable[None]],
         storage: Storage | None = None,
-        test_threads: bool = False,
         partition_key: str = DEFAULT_PARTITION_KEY,
         session_end_fnc: Callable[[JobContext], Awaitable[None]] | None,
         simulation_end_fnc: Callable[[Any], Any] | None,
@@ -64,7 +63,6 @@ class JobLauncher:
         self._args = child.JobArgs(
             job_entrypoint_fnc=job_entrypoint_fnc,
             storage=storage,
-            test_threads=test_threads,
             partition_key=partition_key,
             session_end_fnc=session_end_fnc,
             simulation_end_fnc=simulation_end_fnc,

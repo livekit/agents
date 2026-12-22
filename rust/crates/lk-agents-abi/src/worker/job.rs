@@ -131,18 +131,6 @@ pub fn job_thread(job: &Job) -> Option<&str> {
     Some(job.thread_id.as_str()).filter(|id| !id.is_empty())
 }
 
-/// The test launchers do not know which store the worker serves. Each attempt gets its
-/// own conversation there, unless its dispatch already names one.
-pub fn test_call_scope(job: &Job) -> Option<&'static str> {
-    use crate::types::attributes::ATTRIBUTE_SESSION_SOURCE;
-
-    if job.attributes.get(ATTRIBUTE_SESSION_SOURCE).is_some_and(|source| source == "console") {
-        Some("console")
-    } else {
-        simulation(job).map(|_| "simulation")
-    }
-}
-
 /// The job as its protobuf bytes on the job process channel.
 #[cfg(feature = "serde")]
 mod proto_bytes {
@@ -214,21 +202,4 @@ pub enum ShutdownCause {
 pub struct Simulation {
     pub run_id: Option<String>,
     pub job_id: Option<String>,
-}
-
-/// A simulated job's run identity: the `lk.simulator.dispatch` job attribute, a protojson
-/// `SimulationDispatch`. `None` for an ordinary job.
-pub fn simulation(job: &Job) -> Option<Simulation> {
-    let dispatch = job.attributes.get(crate::ATTRIBUTE_SIMULATOR_DISPATCH)?;
-    let dispatch: serde_json::Value = serde_json::from_str(dispatch).ok()?;
-    let field = |camel: &str, snake: &str| {
-        dispatch
-            .get(camel)
-            .or_else(|| dispatch.get(snake))
-            .and_then(|v| v.as_str())
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-    };
-    let run_id = field("simulationRunId", "simulation_run_id")?;
-    Some(Simulation { run_id: Some(run_id), job_id: field("jobId", "job_id") })
 }
