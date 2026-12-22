@@ -3021,6 +3021,37 @@ async def test_session_close_awaits_in_flight_handoff_task() -> None:
     assert next_agent._activity is None
 
 
+async def test_session_close_completes_after_failed_handoff() -> None:
+    from livekit.agents.voice import room_io
+
+    closed_events = 0
+
+    def on_close(_: object) -> None:
+        nonlocal closed_events
+        closed_events += 1
+
+    session = AgentSession(llm=FakeRealtimeModel())
+    session.on("close", on_close)
+    try:
+        await session.start(
+            Agent(instructions="initial"),
+            room=rtc.Room(),
+            room_options=room_io.RoomOptions(audio_input=False, audio_output=False),
+        )
+        assert session._room_io is not None
+
+        session.update_agent(Agent(instructions="broken", allow_interruptions=False))
+        handoff = session._update_activity_atask
+        assert handoff is not None
+        await asyncio.wait([handoff])
+        assert handoff.done() and handoff.exception() is not None
+    finally:
+        await asyncio.wait_for(session.aclose(), timeout=SESSION_TIMEOUT)
+
+    assert closed_events == 1
+    assert session._room_io is None
+
+
 class FlushMultiSegmentAgent(Agent):
     """Agent whose llm_node flushes the reply into two segments via FlushSentinel."""
 

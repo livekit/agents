@@ -1568,12 +1568,13 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         self._activity = None
 
         if (
-            self._update_activity_atask is not None
-            and self._update_activity_atask is not asyncio.current_task()
-        ):
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._update_activity_atask
-            self._update_activity_atask = None
+            handoff_task := self._update_activity_atask
+        ) is not None and handoff_task is not asyncio.current_task():
+            await asyncio.wait([handoff_task])
+            if not handoff_task.cancelled():
+                handoff_task.exception()
+            if self._update_activity_atask is handoff_task:
+                self._update_activity_atask = None
 
         # the final usage of every realtime session must land before the session closes;
         # asyncio.wait, unlike gather, never cancels a provider's own close
