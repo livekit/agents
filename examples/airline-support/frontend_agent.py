@@ -55,7 +55,7 @@ async def phone(ctx: JobContext) -> None:
         llm=LLM, context=binding, delegation=DelegationOptions(routing_model=routing)
     )
     await session.start(agent=voice, room=ctx.room)
-    if not session.history.items:
+    if not session.history.messages():
         await session.generate_reply(instructions="Greet the customer in one sentence.")
 
 
