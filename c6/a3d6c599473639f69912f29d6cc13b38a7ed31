@@ -1,0 +1,21 @@
+tests/test_warm_transfer_turn_handling.py
+  s_bec001ba6a927b::t_a3f379474d2850 317-318
+livekit-agents/livekit/agents/beta/workflows/warm_transfer.py
+  s_bec001ba6a927b::t_a3f379474d2850 4-5,12-13
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c6a3d6c599473639f69912f29d6cc13b38a7ed31",
+  "prompts": {},
+  "sessions": {
+    "s_bec001ba6a927b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29fb6-c94b-7ea1-b430-78cc430971eb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
