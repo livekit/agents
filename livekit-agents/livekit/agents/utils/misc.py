@@ -57,7 +57,7 @@ def is_dev_mode() -> bool:
 
 def is_hosted() -> bool:
     """Return whether the agent is hosted on LiveKit Cloud."""
-    return os.getenv("LIVEKIT_REMOTE_EOT_URL") is not None
+    return bool(os.getenv("LIVEKIT_REMOTE_EOT_URL"))
 
 
 def safe_render(template: str, data: dict[str, object]) -> str:

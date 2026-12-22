@@ -120,6 +120,8 @@ _HOSTED_ENV = {"LIVEKIT_INFERENCE_URL": "http://nearby/v1", "LIVEKIT_REMOTE_EOT_
         # LiveKit Cloud sets the URL on hosted agents
         (None, _HOSTED_ENV, "http://nearby/v1"),
         ("eu", _HOSTED_ENV, f"https://eu.{_GATEWAY}"),
+        # a blank value does not mark the agent as hosted
+        ("eu", _CUSTOM_ENV | {"LIVEKIT_REMOTE_EOT_URL": ""}, "https://custom.example/v1"),
         ("eu", _STAGING_ENV | _CUSTOM_ENV, "https://custom.example/v1"),
     ],
 )
