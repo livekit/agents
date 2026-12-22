@@ -1,0 +1,38 @@
+python/livekit-agents/livekit/agents/beta/workflows.py
+  s_bec001ba6a927b::t_8d9c0110a4b5eb 4,10,18,23,26,33
+docs/voice-tasks.md
+  s_bec001ba6a927b::t_1e0edcf517c75a 255-260
+  s_bec001ba6a927b::t_8d9c0110a4b5eb 252-254,261
+python/livekit-agents/livekit/agents/workflows.py
+  s_bec001ba6a927b::t_8d9c0110a4b5eb 1-280
+tests/smoke/test_native.py
+  s_bec001ba6a927b::t_8d9c0110a4b5eb 226-237
+rust/crates/lk-agents-abi/src/voice/workflows/mod.rs
+  s_bec001ba6a927b::t_4643b8c70e52c4 156
+rust/crates/lk-agents-abi/src/voice/workflows/warm_transfer.rs
+  s_bec001ba6a927b::t_eb65a6e525afb3 74
+python/livekit-agents/livekit/agents/_generated/_core_voice.pyi
+  s_bec001ba6a927b::t_578f90da33d741 24
+python/livekit-agents/livekit/agents/_generated/public_workflows.py
+  s_bec001ba6a927b::t_fd4934721e0a57 1-10
+python/livekit-agents/livekit/agents/_generated/workflows.py
+  s_bec001ba6a927b::t_5073867fb46d3e 116
+rust/crates/lk-agents-py/src/generated/voice.rs
+  s_bec001ba6a927b::t_b721329f2a6975 13522
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b39525a284e368ddc1486986ccbc6c0e5fead7c9",
+  "prompts": {},
+  "sessions": {
+    "s_bec001ba6a927b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29fb6-c94b-7ea1-b430-78cc430971eb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
