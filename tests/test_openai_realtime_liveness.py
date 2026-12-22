@@ -88,3 +88,34 @@ async def test_quiet_socket_that_answers_pings_stays_connected() -> None:
     assert errors == []
     assert not http.socket.closed
     await session.aclose()
+
+
+async def test_silent_reconnects_use_up_the_retries() -> None:
+    # every handshake succeeds, so only server traffic may reset the retry count
+    class _Reconnecting(_HTTPSession):
+        connections = 0
+
+        async def ws_connect(self, **kwargs: Any) -> _Socket:
+            self.connections += 1
+            return _Socket(alive=False)
+
+    http = _Reconnecting(_Socket(alive=False))
+    model = openai.realtime.RealtimeModel(
+        api_key="test-key",
+        http_session=http,  # type: ignore[arg-type]
+        conn_options=APIConnectOptions(max_retry=2),
+    )
+    session = model.session()
+    failed: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+
+    def on_error(ev: Any) -> None:
+        if not ev.recoverable and not failed.done():
+            failed.set_result(ev)
+
+    session.on("error", on_error)
+
+    await asyncio.wait_for(failed, 120)
+
+    assert http.connections == 3
+    with pytest.raises(APIConnectionError):
+        await session.aclose()

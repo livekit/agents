@@ -945,6 +945,7 @@ class RealtimeSession(
         )
         self._tools = llm.ToolContext.empty()
         self._msg_ch = utils.aio.Chan[RealtimeClientEvent | dict[str, Any]]()
+        self._num_retries = 0
         self._input_resampler: rtc.AudioResampler | None = None
 
         self._instructions: str | None = None
@@ -1004,7 +1005,6 @@ class RealtimeSession(
 
     @utils.log_exceptions(logger=logger)
     async def _main_task(self) -> None:
-        num_retries: int = 0
         max_retries = self._opts.conn_options.max_retry
 
         async def _reconnect() -> None:
@@ -1090,7 +1090,6 @@ class RealtimeSession(
                     ws_conn = await self._create_ws_conn()
                     if reconnecting:
                         await _reconnect()
-                    num_retries = 0  # reset the retry counter
                     # a failed first handshake leaves the startup events queued, with nothing to replay
                     reconnecting = True
                     await self._run_ws(ws_conn)
@@ -1099,27 +1098,29 @@ class RealtimeSession(
                     if max_retries == 0 or not e.retryable:
                         self._emit_error(e, recoverable=False)
                         raise
-                    elif num_retries == max_retries:
+                    elif self._num_retries == max_retries:
                         self._emit_error(e, recoverable=False)
                         raise APIConnectionError(
-                            f"{self._realtime_model._provider_label} connection failed after {num_retries} attempts",
+                            f"{self._realtime_model._provider_label} connection failed after {self._num_retries} attempts",
                         ) from e
                     else:
                         self._emit_error(e, recoverable=True)
 
-                        retry_interval = self._opts.conn_options._interval_for_retry(num_retries)
+                        retry_interval = self._opts.conn_options._interval_for_retry(
+                            self._num_retries
+                        )
                         logger.warning(
                             "realtime provider connection failed; retrying",
                             exc_info=e,
                             extra={
-                                "attempt": num_retries,
+                                "attempt": self._num_retries,
                                 "max_retries": max_retries,
                                 "provider": self._realtime_model._provider_label,
                                 "retry_interval_s": retry_interval,
                             },
                         )
                         await asyncio.sleep(retry_interval)
-                    num_retries += 1
+                    self._num_retries += 1
 
                 except Exception as e:
                     self._emit_error(e, recoverable=False)
@@ -1264,6 +1265,10 @@ class RealtimeSession(
                     if normalized is not None:
                         event["type"] = normalized
                 self._item_ids.restore(event)
+                # a handshake alone doesn't show the server works, so retries are only
+                # forgotten once it says something other than an error
+                if event.get("type") != "error":
+                    self._num_retries = 0
 
                 # emit the raw json dictionary instead of the BaseModel because different
                 # providers can have different event types that are not part of the OpenAI Realtime API  # noqa: E501

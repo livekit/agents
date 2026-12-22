@@ -787,7 +787,10 @@ class RealtimeSession(_engine.RealtimeSession):
         try:
             ws = await asyncio.wait_for(
                 self._realtime_model._ensure_http_session().ws_connect(
-                    self._zoom_opts.url, headers=headers, protocols=(SUBPROTOCOL,)
+                    self._zoom_opts.url,
+                    headers=headers,
+                    protocols=(SUBPROTOCOL,),
+                    autoping=False,
                 ),
                 self._opts.conn_options.timeout,
             )

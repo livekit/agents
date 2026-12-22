@@ -477,6 +477,20 @@ async def test_rejected_configuration_is_fatal(
     await session.aclose()
 
 
+async def test_quiet_connection_that_answers_pings_is_kept(
+    server: tuple[FakeVoiceAgent, str], http: aiohttp.ClientSession
+) -> None:
+    fake, url = server
+    model = make_model(url, http, conn_options=APIConnectOptions(max_retry=2, liveness_timeout=0.3))
+    session = await start(model)
+    await fake.conn()
+
+    await asyncio.sleep(0.7)
+
+    assert len(fake.conns) == 1
+    await session.aclose()
+
+
 async def test_handshake_rejection_is_not_retried(
     server: tuple[FakeVoiceAgent, str], http: aiohttp.ClientSession
 ) -> None:
@@ -711,7 +725,10 @@ async def test_new_turns_follow_the_carried_over_history(
     # the connection's first item comes without a previous_item_id
     await user_turn(conn, item_id="user_1", transcript="Hello?")
     await reply(conn)
-    await wait_for(lambda: len(session.chat_ctx.items) == 4)
+    # the transcript can land just after the item itself
+    await wait_for(
+        lambda: len(session.chat_ctx.items) == 4 and session.chat_ctx.items[3].text_content
+    )
     assert [(i.role, i.text_content) for i in session.chat_ctx.items if i.type == "message"] == [
         ("user", "My order is 123."),
         ("assistant", "Transferring you now."),
@@ -1299,7 +1316,9 @@ async def test_reconnects_with_the_conversation_after_the_server_closes(
     assert "assistant: Hello there." in instructions
     # the session keeps the conversation, and new turns follow it
     await user_turn(conn2, item_id="u2", transcript="Still there?")
-    await wait_for(lambda: len(session.chat_ctx.items) == 3)
+    await wait_for(
+        lambda: len(session.chat_ctx.items) == 3 and session.chat_ctx.items[2].text_content
+    )
     assert [i.text_content for i in session.chat_ctx.items] == [
         "My name is Sam.",
         "Hello there.",
