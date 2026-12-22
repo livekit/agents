@@ -227,6 +227,10 @@ class TTS(tts.TTS):
     ) -> tts.ChunkedStream:
         raise NotImplementedError("AsyncAI TTS supports streaming only; use tts.stream().")
 
+    @property
+    def _supports_synthesize(self) -> bool:
+        return False
+
     async def aclose(self) -> None:
         for stream in list(self._streams):
             await stream.aclose()
@@ -304,7 +308,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected Async message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected AsyncAI message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 data = json.loads(msg.data)

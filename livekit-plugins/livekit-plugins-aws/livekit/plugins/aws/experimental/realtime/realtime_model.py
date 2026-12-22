@@ -248,22 +248,16 @@ class Boto3CredentialsResolver(IdentityResolver):  # type: ignore[misc]
         self._cached_expiry = None
 
         try:
-            logger.debug("[CREDS] Attempting to load AWS credentials")
+            logger.debug("loading AWS credentials")
             credentials = self.session.get_credentials()
             if not credentials:
-                logger.error("[CREDS] Unable to load AWS credentials")
                 raise ValueError("Unable to load AWS credentials")
 
             creds = credentials.get_frozen_credentials()
 
             # Ensure credentials are valid
             if not creds.access_key or not creds.secret_key:
-                logger.error("AWS credentials are incomplete")
                 raise ValueError("AWS credentials are incomplete")
-
-            logger.debug(
-                f"[CREDS] AWS credentials loaded successfully. AWS_ACCESS_KEY_ID: {creds.access_key[:4]}***"
-            )
 
             # Get expiration time if available (for temporary credentials)
             expiry_time = getattr(credentials, "_expiry_time", None)
@@ -281,17 +275,19 @@ class Boto3CredentialsResolver(IdentityResolver):  # type: ignore[misc]
                 # Session will restart 3 minutes before expiration
                 self._cached_expiry = expiry_time.timestamp() - 180
                 logger.debug(
-                    f"[CREDS] Cached credentials with expiry. "
-                    f"expiry_time={expiry_time}, restart_before={self._cached_expiry}"
+                    "cached temporary AWS credentials",
+                    extra={
+                        "expires_at": expiry_time.isoformat(),
+                        "refresh_at_s": self._cached_expiry,
+                    },
                 )
             else:
                 # Static credentials don't have an inherent expiration attribute, cache indefinitely
                 self._cached_expiry = None
-                logger.debug("[CREDS] Cached static credentials (no expiry)")
+                logger.debug("cached static AWS credentials")
 
             return identity
         except Exception as e:
-            logger.error(f"[CREDS] Failed to load AWS credentials: {str(e)}")
             raise ValueError(f"Failed to load AWS credentials: {str(e)}")  # noqa: B904
 
     def get_credential_expiry_time(self) -> float | None:
@@ -314,7 +310,7 @@ class Boto3CredentialsResolver(IdentityResolver):  # type: ignore[misc]
                 return float(expiry_time.timestamp())
             return None
         except Exception as e:
-            logger.warning(f"[CREDS] Failed to get credential expiry: {e}")
+            logger.warning("failed to read AWS credential expiration", exc_info=e)
             return None
 
 
@@ -696,7 +692,8 @@ class RealtimeSession(  # noqa: F811
         if credential_expiry is None:
             # Static credentials - just use the max session duration
             logger.info(
-                f"[SESSION] Static credentials, using max duration: {MAX_SESSION_DURATION_SECONDS}s"
+                "using Nova Sonic maximum session duration for static credentials",
+                extra={"max_session_duration_s": MAX_SESSION_DURATION_SECONDS},
             )
             return MAX_SESSION_DURATION_SECONDS
 
@@ -709,14 +706,17 @@ class RealtimeSession(  # noqa: F811
 
         if duration < 30:
             logger.warning(
-                f"[SESSION] Very short session duration: {duration:.0f}s. "
-                f"Credentials may expire soon."
+                "Nova Sonic credentials may expire soon", extra={"session_duration_s": duration}
             )
             duration = max(duration, 10)  # At least 10 seconds
 
         logger.info(
-            f"[SESSION] Session will recycle in {duration:.0f}s "
-            f"(max={MAX_SESSION_DURATION_SECONDS}s, time_until_cred_expiry={time_until_cred_expiry:.0f}s)"
+            "scheduled Nova Sonic session recycling",
+            extra={
+                "session_duration_s": duration,
+                "max_session_duration_s": MAX_SESSION_DURATION_SECONDS,
+                "credential_expiry_s": time_until_cred_expiry,
+            },
         )
 
         return duration
@@ -735,43 +735,42 @@ class RealtimeSession(  # noqa: F811
     async def _session_recycle_timer(self, duration: float) -> None:
         """Background task that triggers session recycling after duration seconds."""
         try:
-            logger.info(f"[SESSION] Recycle timer started, will fire in {duration:.0f}s")
+            logger.info("started Nova Sonic recycle timer", extra={"duration_s": duration})
             await asyncio.sleep(duration)
 
             if not self._is_sess_active.is_set():
-                logger.debug("[SESSION] Session no longer active, skipping recycle")
+                logger.debug("session no longer active, skipping recycle")
                 return
 
             logger.info(
-                f"[SESSION] Session duration limit reached ({duration:.0f}s), initiating recycle"
+                "Nova Sonic session duration limit reached; recycling",
+                extra={"duration_s": duration},
             )
 
             # Step 1: Wait for assistant to finish speaking (AUDIO contentEnd with END_TURN)
             if not self._audio_end_turn_received:
-                logger.info(
-                    "[SESSION] Waiting for assistant to finish speaking (AUDIO END_TURN)..."
-                )
+                logger.info("waiting for assistant to finish speaking (AUDIO END_TURN)")
                 while not self._audio_end_turn_received:
                     await asyncio.sleep(0.1)
-                logger.debug("[SESSION] Assistant finished speaking")
+                logger.debug("assistant finished speaking")
 
             # Step 2: Wait for audio to fully stop (no new audio for 1 second)
-            logger.debug("[SESSION] Waiting for audio to fully stop...")
+            logger.debug("waiting for audio to fully stop")
             last_audio_time = self._last_audio_output_time
             while True:
                 await asyncio.sleep(0.1)
                 if self._last_audio_output_time == last_audio_time:
                     await asyncio.sleep(0.9)
                     if self._last_audio_output_time == last_audio_time:
-                        logger.debug("[SESSION] No new audio for 1s, proceeding with recycle")
+                        logger.debug("no new audio for 1s, proceeding with recycle")
                         break
                 else:
-                    logger.debug("[SESSION] New audio detected, continuing to wait...")
+                    logger.debug("new audio detected, continuing to wait")
                     last_audio_time = self._last_audio_output_time
 
             # Step 3: Send close events to trigger completionEnd from Nova Sonic
             # This must happen BEFORE cancelling tasks so response task can receive completionEnd
-            logger.info("[SESSION] Sending close events to Nova Sonic...")
+            logger.info("sending close events to Nova Sonic")
             if self._stream_response:
                 for event in self._event_builder.create_prompt_end_block():
                     await self._send_raw_event(event)
@@ -780,18 +779,18 @@ class RealtimeSession(  # noqa: F811
             if self._current_generation and self._current_generation._done_fut:
                 try:
                     await asyncio.wait_for(self._current_generation._done_fut, timeout=2.0)
-                    logger.debug("[SESSION] Generation completed (completionEnd received)")
+                    logger.debug("generation completed (completionEnd received)")
                 except asyncio.TimeoutError:
-                    logger.warning("[SESSION] Timeout waiting for completionEnd, proceeding anyway")
+                    logger.warning("timeout waiting for completionEnd, proceeding anyway")
                     self._close_current_generation()
 
             await self._graceful_session_recycle()
 
         except asyncio.CancelledError:
-            logger.debug("[SESSION] Recycle timer cancelled")
+            logger.debug("recycle timer cancelled")
             raise
         except Exception as e:
-            logger.error(f"[SESSION] Error in recycle timer: {e}")
+            logger.error("failed to recycle Nova Sonic session", exc_info=e)
 
     async def _graceful_session_recycle(self) -> None:
         """Gracefully recycle the session, preserving conversation state."""
@@ -800,23 +799,26 @@ class RealtimeSession(  # noqa: F811
         # the primitive is what stops a recycle already past its caller's check from
         # rebuilding the session after aclose() has torn it down.
         if self._closing:
-            logger.debug("[SESSION] Session closing, skipping recycle")
+            logger.debug("session closing, skipping recycle")
             return
 
-        logger.info("[SESSION] Starting graceful session recycle")
+        logger.info("starting graceful session recycle")
 
         # Step 1: Drain any pending tool results
-        logger.debug("[SESSION] Draining pending tool results...")
+        logger.debug("draining pending tool results")
         while True:
             try:
                 tool_result = self._tool_results_ch.recv_nowait()
-                logger.debug(f"[TOOL] Draining pending result: {tool_result['tool_use_id']}")
+                logger.debug(
+                    "draining pending Nova Sonic tool result",
+                    extra={"tool_use_id": tool_result["tool_use_id"]},
+                )
                 await self._send_tool_events(tool_result["tool_use_id"], tool_result["tool_result"])
             except utils.aio.channel.ChanEmpty:
-                logger.debug("[SESSION] No more pending tool results")
+                logger.debug("no more pending tool results")
                 break
             except Exception as e:
-                logger.warning(f"[SESSION] Error draining tool result: {e}")
+                logger.warning("failed to drain pending Nova Sonic tool results", exc_info=e)
                 break
 
         # Step 2: Signal tasks to stop
@@ -829,7 +831,7 @@ class RealtimeSession(  # noqa: F811
                 # See if we can figure out how to make this more graceful
                 await asyncio.wait_for(self._response_task, timeout=1.0)
             except asyncio.TimeoutError:
-                logger.debug("[SESSION] Response task timeout, cancelling...")
+                logger.debug("response task timeout, cancelling")
                 self._response_task.cancel()
                 try:
                     await self._response_task
@@ -850,7 +852,7 @@ class RealtimeSession(  # noqa: F811
                 if not self._stream_response.input_stream.closed:
                     await self._stream_response.input_stream.close()
             except Exception as e:
-                logger.debug(f"[SESSION] Error closing stream (expected): {e}")
+                logger.debug("failed to close Nova Sonic input stream", exc_info=e)
 
         # Step 6: Reset state for new session
         self._stream_response = None
@@ -862,14 +864,14 @@ class RealtimeSession(  # noqa: F811
         )
         self._tool_results_ch = utils.aio.Chan[dict[str, str]]()
         self._audio_input_chan = utils.aio.Chan[bytes]()
-        logger.debug("[SESSION] Created fresh tool results and audio input channels")
+        logger.debug("created fresh tool results and audio input channels")
         self._audio_end_turn_received = False
         self._stream_ready.clear()
 
         # Step 7: Start new session with preserved state
         await self.initialize_streams(is_restart=True)
 
-        logger.info("[SESSION] Session recycled successfully")
+        logger.info("session recycled successfully")
 
     @utils.log_exceptions(logger=logger)
     async def _send_raw_event(self, event_json: str) -> None:
@@ -887,7 +889,7 @@ class RealtimeSession(  # noqa: F811
 
         # Log the full JSON being sent (skip audio events to avoid log spam)
         if '"audioInput"' not in event_json:
-            logger.debug("[SEND] sending event", extra={"lk.pii.event_json": event_json})
+            logger.debug("sending event", extra={"lk.pii.event_json": event_json})
 
         event = InvokeModelWithBidirectionalStreamInputChunk(
             value=BidirectionalInputPayloadPart(bytes_=event_json.encode("utf-8"))
@@ -896,7 +898,7 @@ class RealtimeSession(  # noqa: F811
         try:
             await self._stream_response.input_stream.send(event)
         except Exception as e:
-            logger.exception("Error sending event")
+            logger.exception("error sending event")
             err_msg = getattr(e, "message", str(e))
             request_id = None
             try:
@@ -960,7 +962,7 @@ class RealtimeSession(  # noqa: F811
                 )
                 tools.append(tool)
             tool_choice = self._tool_choice_adapter(self._realtime_model._opts.tool_choice)
-            logger.debug(f"TOOL CHOICE: {tool_choice}")
+            logger.debug("configured Nova Sonic tool choice", extra={"tool_choice": tool_choice})
             tool_cfg = ToolConfiguration(tools=tools, toolChoice=tool_choice)
 
             # recommended to set greedy inference configs for tool calls
@@ -983,11 +985,11 @@ class RealtimeSession(  # noqa: F811
         """
         try:
             if not self._bedrock_client:
-                logger.info("Creating Bedrock client")
+                logger.info("creating Bedrock client")
                 await self._initialize_client()
             assert self._bedrock_client is not None, "bedrock_client is None"
 
-            logger.info("Initializing Bedrock stream")
+            logger.info("initializing Bedrock stream")
             t0 = time.perf_counter()
             self._stream_response = (
                 await self._bedrock_client.invoke_model_with_bidirectional_stream(
@@ -1023,24 +1025,26 @@ class RealtimeSession(  # noqa: F811
                         await asyncio.wait_for(asyncio.gather(*pending_events), timeout=0.5)
                 except asyncio.TimeoutError:
                     if self._tools_ready and not self._tools_ready.done():
-                        logger.warning("Tools not ready after 500ms, continuing without them")
+                        logger.warning("tools not ready after 500ms, continuing without them")
 
                     if self._instructions_ready and not self._instructions_ready.done():
                         logger.warning(
-                            "Instructions not received after 500ms, proceeding with default instructions"  # noqa: E501
+                            "instructions not received after 500ms, proceeding with default instructions"
                         )
                     if self._chat_ctx_ready and not self._chat_ctx_ready.done():
                         logger.warning(
-                            "Chat context not received after 500ms, proceeding with empty chat context"  # noqa: E501
+                            "chat context not received after 500ms, proceeding with empty chat context"
                         )
 
-            logger.info(
-                f"Initializing Bedrock session with realtime options: {self._realtime_model._opts}"
-            )
+            logger.info("initializing Nova Sonic session")
             # there is a 40-message limit on the chat context
             if len(self._chat_ctx.items) > MAX_MESSAGES:
                 logger.warning(
-                    f"Chat context has {len(self._chat_ctx.items)} messages, truncating to {MAX_MESSAGES}"  # noqa: E501
+                    "chat context exceeds the Nova Sonic limit; truncating it",
+                    extra={
+                        "message_count": len(self._chat_ctx.items),
+                        "max_messages": MAX_MESSAGES,
+                    },
                 )
                 self._chat_ctx.truncate(max_items=MAX_MESSAGES)
 
@@ -1052,7 +1056,7 @@ class RealtimeSession(  # noqa: F811
                     restart_ctx = self._chat_ctx.copy()
                     dummy_msg = llm.ChatMessage(role="user", content=["[Resuming conversation]"])
                     restart_ctx.items.insert(0, dummy_msg)
-                    logger.debug("[SESSION] Added dummy USER message to start of chat history")
+                    logger.debug("added dummy USER message to start of chat history")
 
             # On restart, if the last message is from the user, send it as
             # interactive text instead of non-interactive history. This triggers
@@ -1071,7 +1075,7 @@ class RealtimeSession(  # noqa: F811
                     restart_ctx = restart_ctx.copy()
                     restart_ctx.items.pop()
                     logger.debug(
-                        "[SESSION] Popped last user message for interactive send",
+                        "popped last user message for interactive send",
                         extra={"lk.pii.user_text": f"{interactive_user_text[:60]}..."},
                     )
 
@@ -1121,14 +1125,14 @@ class RealtimeSession(  # noqa: F811
             if interactive_user_text:
                 await self._stream_ready.wait()
                 logger.debug(
-                    "[SESSION] Sending interactive user text",
+                    "sending interactive user text",
                     extra={"lk.pii.user_text": f"{interactive_user_text[:60]}..."},
                 )
                 await self._send_text_message(interactive_user_text, interactive=True)
 
-            logger.debug("Stream initialized successfully")
+            logger.debug("stream initialized successfully")
         except Exception as e:
-            logger.debug(f"Failed to initialize stream: {str(e)}")
+            logger.debug("failed to initialize Nova Sonic stream", exc_info=e)
             raise
         return self
 
@@ -1144,17 +1148,19 @@ class RealtimeSession(  # noqa: F811
         for the framework to start listening before the tool call is emitted.
         """
         if self._current_generation is None:
-            logger.debug("[GEN] emit_generation_event called but no generation exists - ignoring")
+            logger.debug("emit_generation_event called but no generation exists - ignoring")
             return
 
         # Log whether this is first or re-emission for tool call
         if self._current_generation._emitted:
             logger.debug(
-                f"[GEN] EMITTING generation_created (re-emit for tool call) for response_id={self._current_generation.response_id}"
+                "reporting Nova Sonic generation after a tool call",
+                extra={"response_id": self._current_generation.response_id},
             )
         else:
             logger.debug(
-                f"[GEN] EMITTING generation_created for response_id={self._current_generation.response_id}"
+                "reported Nova Sonic generation",
+                extra={"response_id": self._current_generation.response_id},
             )
 
         self._current_generation._emitted = True
@@ -1180,7 +1186,7 @@ class RealtimeSession(  # noqa: F811
             await event_handler(event_data)
             self._turn_tracker.feed(event_data)
         else:
-            logger.warning(f"No event handler found for event type: {event_type}")
+            logger.debug("ignored an unhandled Nova Sonic event", extra={"event_type": event_type})
 
     async def _handle_completion_start_event(self, event_data: dict) -> None:
         """Handle completionStart - create new generation for this completion cycle."""
@@ -1198,7 +1204,7 @@ class RealtimeSession(  # noqa: F811
             completion_id = "unknown"  # Will be set from events
             response_id = str(uuid.uuid4())
 
-            logger.debug(f"[GEN] Creating NEW generation, response_id={response_id}")
+            logger.debug("created Nova Sonic generation", extra={"response_id": response_id})
             self._current_generation = _ResponseGeneration(
                 completion_id=completion_id,
                 message_ch=utils.aio.Chan(),
@@ -1209,13 +1215,18 @@ class RealtimeSession(  # noqa: F811
             generation_created = True
         else:
             logger.debug(
-                f"[GEN] Generation already exists: response_id={self._current_generation.response_id}, emitted={self._current_generation._emitted}"
+                "Nova Sonic generation already exists",
+                extra={
+                    "response_id": self._current_generation.response_id,
+                    "event_emitted": self._current_generation._emitted,
+                },
             )
 
         # Always ensure message structure exists (even if generation already exists)
         if self._current_generation.message_gen is None:
             logger.debug(
-                f"[GEN] Creating message structure for response_id={self._current_generation.response_id}"
+                "created message for Nova Sonic generation",
+                extra={"response_id": self._current_generation.response_id},
             )
             msg_gen = _MessageGeneration(
                 message_id=self._current_generation.response_id,
@@ -1238,12 +1249,13 @@ class RealtimeSession(  # noqa: F811
             )
         else:
             logger.debug(
-                f"[GEN] Message structure already exists for response_id={self._current_generation.response_id}"
+                "message already exists for Nova Sonic generation",
+                extra={"response_id": self._current_generation.response_id},
             )
 
         # Only emit generation event if we created a new generation
         if generation_created:
-            logger.debug("[GEN] New generation created - calling emit_generation_event()")
+            logger.debug("new generation created - calling emit_generation_event()")
             self.emit_generation_event()
 
     # will be completely ignoring post-ASR text events
@@ -1259,7 +1271,7 @@ class RealtimeSession(  # noqa: F811
         if role == "ASSISTANT":
             additional_fields = event_data["event"]["contentStart"].get("additionalModelFields", "")
             if "SPECULATIVE" in additional_fields:
-                logger.debug("[GEN] ASSISTANT SPECULATIVE text received")
+                logger.debug("assistant SPECULATIVE text received")
                 self._create_response_generation()  # reuses existing if present
 
         # CRITICAL: Check if generation exists before accessing
@@ -1270,7 +1282,7 @@ class RealtimeSession(  # noqa: F811
             content_id = event_data["event"]["contentStart"].get("contentId")
             if content_id:
                 self._no_gen_content_roles[content_id] = role
-            logger.debug("No generation exists - ignoring content_start event")
+            logger.debug("no generation exists - ignoring content_start event")
             return
 
         content_id = event_data["event"]["contentStart"]["contentId"]
@@ -1313,13 +1325,16 @@ class RealtimeSession(  # noqa: F811
             idx = self._chat_ctx.find_insertion_index(created_at=time.time()) - 1
             if idx >= 0 and (item := self._chat_ctx.items[idx]).type == "message":
                 item.interrupted = True
-                logger.debug("Barge-in detected - marked message as interrupted")
+                logger.debug("barge-in detected - marked message as interrupted")
 
             # Close generation on barge-in unless tools are pending
             if not self._pending_tools:
                 self._close_current_generation()
             else:
-                logger.debug(f"Keeping generation open - {len(self._pending_tools)} pending tools")
+                logger.debug(
+                    "keeping Nova Sonic generation open for pending tools",
+                    extra={"pending_tool_count": len(self._pending_tools)},
+                )
             return
 
         content_type = self._current_generation.content_id_map.get(content_id)
@@ -1347,7 +1362,7 @@ class RealtimeSession(  # noqa: F811
             b) 1kB message size limit
         """
         logger.debug(
-            "Updating chat context", extra={"role": role, "lk.pii.text_content": text_content}
+            "updating chat context", extra={"role": role, "lk.pii.text_content": text_content}
         )
 
         # Start a new message when the user contentId changes (new utterance)
@@ -1437,13 +1452,15 @@ class RealtimeSession(  # noqa: F811
             llm.FunctionCall(call_id=tool_use_id, name=tool_name, arguments=args)
         )
         self._pending_tools.add(tool_use_id)
-        logger.debug(f"Tool call emitted: {tool_name} (id={tool_use_id})")
+        logger.debug(
+            "emitted Nova Sonic tool call", extra={"tool": tool_name, "tool_use_id": tool_use_id}
+        )
 
         # CRITICAL: Close generation after tool call emission
         # The LiveKit framework expects the generation to close so it can call update_chat_ctx()
         # with the tool results. A new generation will be created when Nova Sonic sends the next
         # ASSISTANT SPECULATIVE text event with the tool response.
-        logger.debug("Closing generation to allow tool result delivery")
+        logger.debug("closing generation to allow tool result delivery")
         self._close_current_generation()
 
     async def _handle_tool_output_content_end_event(self, event_data: dict) -> None:
@@ -1486,7 +1503,7 @@ class RealtimeSession(  # noqa: F811
         stop_reason = event_data.get("event", {}).get("contentEnd", {}).get("stopReason")
         if stop_reason == "END_TURN":
             self._audio_end_turn_received = True
-            logger.debug("[SESSION] AUDIO END_TURN received - assistant finished speaking")
+            logger.debug("audio END_TURN received - assistant finished speaking")
             self._close_current_generation()
 
     def _close_current_generation(self) -> None:
@@ -1519,7 +1536,8 @@ class RealtimeSession(  # noqa: F811
             self._current_generation._done_fut.set_result(None)
 
         logger.debug(
-            f"[GEN] CLOSED generation response_id={response_id}, was_emitted={was_emitted}"
+            "closed Nova Sonic generation",
+            extra={"response_id": response_id, "event_emitted": was_emitted},
         )
         self._current_generation = None
 
@@ -1617,7 +1635,7 @@ class RealtimeSession(  # noqa: F811
                     result = await output_stream.receive()
                     if result is None:
                         # Stream closed, exit gracefully
-                        logger.debug("[SESSION] Stream returned None, exiting")
+                        logger.debug("stream returned None, exiting")
                         break
                     if result.value and result.value.bytes_:
                         try:
@@ -1631,24 +1649,20 @@ class RealtimeSession(  # noqa: F811
                                 extra={"lk.pii.response_data": f"{response_data}"},
                             )
                     else:
-                        logger.warning("No response received")
+                        logger.warning("no response received")
                 except concurrent.futures.InvalidStateError:
                     # Future was cancelled during shutdown - expected when AWS CRT
                     # tries to deliver data to cancelled futures
-                    logger.debug(
-                        "[SESSION] Future cancelled during receive (expected during shutdown)"
-                    )
+                    logger.debug("future cancelled during receive (expected during shutdown)")
                     break
                 except AttributeError as ae:
                     # Result is None during shutdown
                     if "'NoneType' object has no attribute" in str(ae):
-                        logger.debug(
-                            "[SESSION] Stream closed during receive (expected during shutdown)"
-                        )
+                        logger.debug("stream closed during receive (expected during shutdown)")
                         break
                     raise
                 except asyncio.CancelledError:
-                    logger.info("Response processing task cancelled")
+                    logger.info("response processing task cancelled")
                     self._close_current_generation()
                     raise
                 except ValidationException as ve:
@@ -1656,20 +1670,26 @@ class RealtimeSession(  # noqa: F811
                     # failures. Recover by restarting the Sonic session instead of tearing
                     # down the LiveKit session.
                     if _is_recoverable_validation_error(ve):
-                        logger.warning(f"Validation error: {ve}\nAttempting to recover...")
+                        logger.warning(
+                            "Amazon Nova Sonic response validation failed; attempting recovery",
+                            exc_info=ve,
+                        )
                         await self._restart_session(ve)
                     elif "Tool Response parsing error" in ve.message:
                         # Tool parsing errors are recoverable - log and continue
-                        logger.warning(f"Tool response parsing error (recoverable): {ve}")
+                        logger.warning("failed to parse Nova Sonic tool response", exc_info=ve)
 
                         # Close current generation to unblock the model
                         if self._current_generation:
-                            logger.debug("Closing generation due to tool parsing error")
+                            logger.debug("closing generation due to tool parsing error")
                             self._close_current_generation()
 
                         # Clear pending tools since they failed
                         if self._pending_tools:
-                            logger.debug(f"Clearing {len(self._pending_tools)} pending tools")
+                            logger.debug(
+                                "clearing pending Nova Sonic tool calls",
+                                extra={"pending_tool_count": len(self._pending_tools)},
+                            )
                             self._pending_tools.clear()
 
                         self.emit(
@@ -1689,7 +1709,7 @@ class RealtimeSession(  # noqa: F811
                         )
                         # Don't raise - continue processing
                     else:
-                        logger.error(f"Validation error: {ve}")
+                        logger.error("Nova Sonic validation failed", exc_info=ve)
                         self.emit(
                             "error",
                             llm.RealtimeModelError(
@@ -1714,13 +1734,15 @@ class RealtimeSession(  # noqa: F811
                     InvalidEventBytes,
                 ) as re:
                     logger.warning(
-                        f"Retryable error: {re}\nAttempting to recover...", exc_info=True
+                        "Amazon Nova Sonic response failed; attempting recovery",
+                        exc_info=True,
                     )
                     await self._restart_session(re)
                     break
                 except ModelTimeoutException as mte:
                     logger.warning(
-                        f"Model timeout error: {mte}\nAttempting to recover...", exc_info=True
+                        "Amazon Nova Sonic response timed out; attempting recovery",
+                        exc_info=True,
                     )
                     await self._restart_session(mte)
                     break
@@ -1734,7 +1756,7 @@ class RealtimeSession(  # noqa: F811
                     break
                 except Exception as e:
                     err_msg = getattr(e, "message", str(e))
-                    logger.error(f"Response processing error: {err_msg} (type: {type(e)})")
+                    logger.error("failed to process Nova Sonic response", exc_info=e)
                     request_id = None
                     try:
                         request_id = err_msg.split(" ")[0].split("=")[1]
@@ -1772,7 +1794,7 @@ class RealtimeSession(  # noqa: F811
         )
 
         if restart_attempts >= DEFAULT_MAX_SESSION_RESTART_ATTEMPTS:
-            logger.error("Max restart attempts reached for this turn, exiting")
+            logger.error("max restart attempts reached for this turn, exiting")
             err_msg = getattr(ex, "message", str(ex))
             request_id = None
             try:
@@ -1809,7 +1831,11 @@ class RealtimeSession(  # noqa: F811
         await asyncio.sleep(min(delay, DEFAULT_MAX_SESSION_RESTART_DELAY))
         await self.initialize_streams(is_restart=True)
         logger.info(
-            f"Turn restarted successfully ({restart_attempts}/{DEFAULT_MAX_SESSION_RESTART_ATTEMPTS})"
+            "restarted Nova Sonic turn",
+            extra={
+                "attempt": restart_attempts,
+                "max_attempts": DEFAULT_MAX_SESSION_RESTART_ATTEMPTS,
+            },
         )
 
     @property
@@ -1827,7 +1853,7 @@ class RealtimeSession(  # noqa: F811
             self._instructions_ready = asyncio.get_running_loop().create_future()
         if not self._instructions_ready.done():
             self._instructions_ready.set_result(True)
-        logger.debug("Instructions updated", extra={"lk.pii.instructions": instructions})
+        logger.debug("instructions updated", extra={"lk.pii.instructions": instructions})
 
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
         """Inject chat history and handle incremental user messages."""
@@ -1853,7 +1879,10 @@ class RealtimeSession(  # noqa: F811
                 and self._chat_ctx.items[0].role == "assistant"
             ):
                 removed = self._chat_ctx.items.pop(0)
-                logger.debug("Stripped leading assistant message from context: %s", removed.id)
+                logger.debug(
+                    "removed leading assistant message from chat context",
+                    extra={"item_id": removed.id},
+                )
             # Mark all initial context messages as already sent so the loop below
             # doesn't re-send them as interactive=true text. These messages are already
             # sent as non-interactive history via create_prompt_start_block during
@@ -1862,7 +1891,7 @@ class RealtimeSession(  # noqa: F811
                 if item.type == "message":
                     self._sent_message_ids.add(item.id)
             logger.debug(
-                "Chat context updated", extra={"lk.pii.chat_ctx_items": self._chat_ctx.items}
+                "chat context updated", extra={"lk.pii.chat_ctx_items": self._chat_ctx.items}
             )
             self._chat_ctx_ready.set_result(True)
 
@@ -1879,7 +1908,7 @@ class RealtimeSession(  # noqa: F811
                 if not item.reply_required:
                     logger.warning(
                         "a tool result wants no reply, but Nova Sonic will answer it anyway. "
-                        "Sending it regardless, since an unanswered tool use keeps the turn open.",
+                        "Sending it regardless, since an unanswered tool use keeps the turn open",
                         extra={"function": item.name, "call_id": item.call_id},
                     )
 
@@ -1908,7 +1937,7 @@ class RealtimeSession(  # noqa: F811
                 if item.id not in self._audio_message_ids:
                     if item.raw_text_content and item.raw_text_content.strip():
                         logger.debug(
-                            "Sending user message as interactive text",
+                            "sending user message as interactive text",
                             extra={"lk.pii.text_content": item.raw_text_content},
                         )
                         # Send interactive text to Nova Sonic (triggers generation)
@@ -1941,7 +1970,7 @@ class RealtimeSession(  # noqa: F811
                     self._chat_ctx.items.append(item)
                 else:
                     logger.debug(
-                        "Skipping user message (already in context from audio)",
+                        "skipping user message (already in context from audio)",
                         extra={"lk.pii.text_content": item.raw_text_content},
                     )
                     self._sent_message_ids.add(item.id)
@@ -1990,7 +2019,7 @@ class RealtimeSession(  # noqa: F811
                 self._tools_ready = asyncio.get_running_loop().create_future()
             if not self._tools_ready.done():
                 self._tools_ready.set_result(True)
-                logger.debug("Tool list has been injected (initial)")
+                logger.debug("tool list has been injected (initial)")
                 return
 
         # If tools actually changed and session is active, schedule a deferred recycle.
@@ -1998,8 +2027,11 @@ class RealtimeSession(  # noqa: F811
         # callback, and the tool result is still being delivered to the current session.
         if old_tools != new_tools and self._is_sess_active.is_set():
             logger.info(
-                f"[SESSION] Tools changed (added={new_tools - old_tools}, "
-                f"removed={old_tools - new_tools}), scheduling deferred session recycle"
+                "Nova Sonic tools changed; scheduling session recycle",
+                extra={
+                    "added_tools": new_tools - old_tools,
+                    "removed_tools": old_tools - new_tools,
+                },
             )
             recycle_task = self._deferred_tool_recycle_task
             if recycle_task is None or recycle_task.done():
@@ -2015,7 +2047,7 @@ class RealtimeSession(  # noqa: F811
             # reads self._tools when it fires, so it already carries this update; a second
             # task would only race it through _graceful_session_recycle.
         else:
-            logger.debug("Tool list updated locally")
+            logger.debug("tool list updated locally")
 
     async def _deferred_tool_recycle(self) -> None:
         """Wait for in-flight tool results to be delivered, then recycle."""
@@ -2026,10 +2058,10 @@ class RealtimeSession(  # noqa: F811
                 await asyncio.sleep(0.15)
 
                 if self._closing or not self._is_sess_active.is_set():
-                    logger.debug("[SESSION] Session no longer active, skipping tool recycle")
+                    logger.debug("session no longer active, skipping tool recycle")
                     return
 
-                logger.info("[SESSION] Recycling session for updated tools")
+                logger.info("recycling session for updated tools")
                 self._tool_recycle_running = True
                 try:
                     # Clear pending tools so stale results from update_chat_ctx are ignored
@@ -2039,7 +2071,7 @@ class RealtimeSession(  # noqa: F811
                         try:
                             discarded = self._tool_results_ch.recv_nowait()
                             logger.debug(
-                                "[SESSION] Discarding stale tool result",
+                                "discarding stale tool result",
                                 extra={"lk.pii.tool_use_id": discarded["tool_use_id"]},
                             )
                         except utils.aio.channel.ChanEmpty:
@@ -2058,7 +2090,7 @@ class RealtimeSession(  # noqa: F811
         except Exception:
             # Nothing awaits this task, so retrieve the failure here and log it through the
             # plugin logger instead of letting asyncio dump the traceback on collection.
-            logger.exception("[SESSION] Deferred tool recycle failed")
+            logger.exception("deferred tool recycle failed")
 
     def update_options(self, *, tool_choice: NotGivenOr[llm.ToolChoice | None] = NOT_GIVEN) -> None:
         """Live update of inference options is not supported by Sonic yet."""
@@ -2097,7 +2129,7 @@ class RealtimeSession(  # noqa: F811
         # ValidationException: "Chat history should be sent completely before streaming audio."
         await self._stream_ready.wait()
         await self._send_raw_event(self._event_builder.create_audio_content_start_event())
-        logger.info("Starting audio input processing loop")
+        logger.info("starting audio input processing loop")
 
         # Wait for session to be marked active before entering the loop.
         # Without this, the while-condition below evaluates to False immediately
@@ -2148,10 +2180,10 @@ class RealtimeSession(  # noqa: F811
                                     try:
                                         tool_result = json.dumps({"tool_result": tool_result})
                                     except Exception:
-                                        logger.exception("Failed to parse tool result")
+                                        logger.exception("failed to parse tool result")
 
                             logger.debug(
-                                "Sending tool result", extra={"lk.pii.tool_result": tool_result}
+                                "sending tool result", extra={"lk.pii.tool_result": tool_result}
                             )
                             await self._send_tool_events(tool_use_id, tool_result)
                             # Create new task for next tool result
@@ -2162,7 +2194,7 @@ class RealtimeSession(  # noqa: F811
                             break
 
             except asyncio.CancelledError:
-                logger.info("Audio processing loop cancelled")
+                logger.info("audio processing loop cancelled")
                 # Cancel pending tasks
                 for task in pending:
                     task.cancel()
@@ -2170,7 +2202,7 @@ class RealtimeSession(  # noqa: F811
                 self._tool_results_ch.close()
                 raise
             except Exception:
-                logger.exception("Error processing audio")
+                logger.exception("error processing audio")
 
     # for debugging purposes only
     def _log_significant_audio(self, audio_bytes: bytes) -> None:
@@ -2254,7 +2286,7 @@ class RealtimeSession(  # noqa: F811
             logger.warning(
                 "generate_reply() is not supported by this model (requires mixed modalities). "
                 "Skipping generate_reply call. Use modalities='mixed' or Nova Sonic 2.0 "
-                "to enable this feature."
+                "to enable this feature"
             )
 
             # Return a completed future with empty streams so the caller doesn't hang
@@ -2279,7 +2311,7 @@ class RealtimeSession(  # noqa: F811
         # Nova 2.0: Only send if instructions provided
         if is_given(instructions):
             logger.info(
-                "generate_reply: sending instructions",
+                "sending reply instructions",
                 extra={"lk.pii.instructions": instructions},
             )
 
@@ -2336,11 +2368,11 @@ class RealtimeSession(  # noqa: F811
         # No instructions: Return pending generation if exists, otherwise create empty future that never resolves
         # (Framework will timeout naturally if no generation happens)
         if self._pending_generation_fut is not None:
-            logger.debug("generate_reply: no instructions, returning existing pending generation")
+            logger.debug("reusing the pending generation because no instructions were provided")
             return self._pending_generation_fut
 
         logger.debug(
-            "generate_reply: no instructions and no pending generation, returning empty future"
+            "skipped reply generation because there were no instructions or pending generation"
         )
         return asyncio.Future[llm.GenerationCreatedEvent]()
 
@@ -2397,7 +2429,7 @@ class RealtimeSession(  # noqa: F811
                 raise
 
         logger.info(
-            "Sent text message",
+            "sent text message",
             extra={"interactive": interactive, "lk.pii.text": text[:50]},
         )
 
@@ -2427,7 +2459,7 @@ class RealtimeSession(  # noqa: F811
         """
         logger.info(
             "Nova Sonic handles interruption automatically via barge-in detection. "
-            "The model detects when users start speaking and stops generation automatically."
+            "The model detects when users start speaking and stops generation automatically"
         )
 
     def truncate(
@@ -2536,4 +2568,4 @@ class RealtimeSession(  # noqa: F811
         logger.debug(
             "chat context at session end", extra={"lk.pii.chat_ctx_items": self._chat_ctx.items}
         )
-        logger.info("Session end")
+        logger.info("session end")

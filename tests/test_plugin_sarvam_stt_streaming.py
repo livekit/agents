@@ -1044,7 +1044,7 @@ async def test_streaming_logs_include_server_request_id_after_session_begin(
     assert len(partial_records) == 1
     assert partial_records[0].request_id == "srv_custom-id_v9"
     assert partial_records[0].session_id == "sess_4594d4503cd4"
-    assert partial_records[0].raw_data["text"] == "नमस्ते"
+    assert getattr(partial_records[0], "lk.pii.event_payload")["text"] == "नमस्ते"
 
 
 @pytest.mark.asyncio
@@ -1075,7 +1075,11 @@ async def test_streaming_logs_partial_and_final_transcripts(
 
     messages = [record.getMessage() for record in caplog.records]
     assert "Sarvam realtime STT transcript.partial" in messages
-    assert "Sarvam realtime STT transcript.final" in messages
+    assert any(
+        record.getMessage() == "received a Sarvam realtime STT event"
+        and record.event == "transcript.final"
+        for record in caplog.records
+    )
 
 
 @pytest.mark.asyncio
@@ -1097,7 +1101,8 @@ async def test_streaming_info_logs_essential_data_without_raw_payload(
     info_records = [
         record
         for record in caplog.records
-        if record.getMessage() == "Sarvam realtime STT transcript.final"
+        if record.getMessage() == "received a Sarvam realtime STT event"
+        and record.event == "transcript.final"
     ]
     assert len(info_records) == 1
     assert not hasattr(info_records[0], "text")
@@ -1115,8 +1120,8 @@ async def test_streaming_info_logs_essential_data_without_raw_payload(
         if record.getMessage() == "Sarvam realtime STT raw event"
     ]
     assert len(debug_records) == 1
-    assert debug_records[0].raw_data == final_payload
-    assert debug_records[0].raw_data["text"] == "hello"
+    assert getattr(debug_records[0], "lk.pii.event_payload") == final_payload
+    assert getattr(debug_records[0], "lk.pii.event_payload")["text"] == "hello"
 
 
 @pytest.mark.asyncio
@@ -1330,7 +1335,7 @@ async def test_streaming_error_handling_distinguishes_fatal_and_non_fatal() -> N
 
 
 @pytest.mark.asyncio
-async def test_streaming_error_logs_include_raw_sarvam_payload(
+async def test_streaming_error_logs_protect_provider_text_and_payload(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     stream = _make_stream()
@@ -1344,11 +1349,15 @@ async def test_streaming_error_logs_include_raw_sarvam_payload(
     }
 
     with caplog.at_level(logging.DEBUG, logger=stt_streaming.logger.name):
-        with pytest.raises(APIStatusError):
+        with pytest.raises(APIStatusError) as caught:
             await stream._handle_message(raw_error)
+    assert caught.value.status_code == 1003
+    assert caught.value.request_id == "req_123"
 
     info_records = [
-        record for record in caplog.records if record.getMessage() == "Sarvam realtime STT error"
+        record
+        for record in caplog.records
+        if record.getMessage() == "received a Sarvam realtime STT error"
     ]
     assert len(info_records) == 1
     assert info_records[0].error_code == "invalid_subscription_key"
@@ -1361,17 +1370,10 @@ async def test_streaming_error_logs_include_raw_sarvam_payload(
         if record.getMessage() == "Sarvam realtime STT raw event"
     ]
     assert len(raw_records) == 1
-    assert raw_records[0].raw_data == raw_error
+    assert getattr(raw_records[0], "lk.pii.event_payload") == raw_error
 
-    error_records = [
-        record
-        for record in caplog.records
-        if record.getMessage() == "Fatal Sarvam realtime STT error"
-    ]
-    assert len(error_records) == 1
-    assert error_records[0].request_id == "req_123"
-    assert error_records[0].error_code == "invalid_subscription_key"
-    assert error_records[0].raw_message == raw_error
+    assert getattr(info_records[0], "lk.pii.error") == raw_error["message"]
+    assert not any(record.levelno >= logging.ERROR for record in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -1490,7 +1492,7 @@ async def test_streaming_process_messages_logs_realtime_rejection_close(
 
 
 @pytest.mark.asyncio
-async def test_streaming_connect_logs_handshake_failure(
+async def test_streaming_connect_propagates_handshake_failure(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     stream = _make_stream()
@@ -1507,17 +1509,11 @@ async def test_streaming_connect_logs_handshake_failure(
     stream._session = SimpleNamespace(ws_connect=_raise_response_error)
 
     with caplog.at_level(logging.ERROR, logger=stt_streaming.logger.name):
-        with pytest.raises(stt_streaming.aiohttp.ClientResponseError):
+        with pytest.raises(stt_streaming.aiohttp.ClientResponseError) as caught:
             await stream._connect_ws()
 
-    records = [
-        record
-        for record in caplog.records
-        if record.getMessage() == "Sarvam realtime STT WebSocket handshake failed"
-    ]
-    assert len(records) == 1
-    assert records[0].status_code == 403
-    assert "API-SUBSCRIPTION-KEY" not in getattr(records[0], "lk.pii.url")
+    assert caught.value.status == 403
+    assert not any(record.levelno >= logging.ERROR for record in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -2180,7 +2176,7 @@ async def test_config_updated_log_keeps_applied_values_under_a_pii_key(
         await stream._handle_message(
             {"event": "config.updated", "applied": ["keyterms=['Vistaar']", "mode=translate"]}
         )
-    record = next(r for r in caplog.records if "config.updated" in r.getMessage())
+    record = next(r for r in caplog.records if getattr(r, "event", None) == "config.updated")
     assert not hasattr(record, "applied")
     assert getattr(record, "lk.pii.applied") == ["keyterms=['Vistaar']", "mode=translate"]
     assert record.applied_keys == ["keyterms", "mode"]

@@ -1,6 +1,14 @@
 [tool.uv]
-constraint-dependencies = ['onnxruntime<1.24; python_version < "3.11"']
+constraint-dependencies = [
+    'onnxruntime<1.24; python_version < "3.11"',
+    # Fail resolution if a dependency requires orjson while these CVEs are unpatched.
+    # https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/
+    "orjson<0",
+]
 default-groups = ["dev", "typing"]
+# Dev and typing dependencies (scipy-stubs, pandas-stubs) need Python 3.12, so
+# the lock only resolves for 3.12 and newer.
+environments = ["python_version >= '3.12'"]
 # Universal resolution only checks that a wheel exists for the Python version.
 # A release that publishes wheels for one platform and no sdist (bithuman 2.12.2
 # is win_amd64-only) would otherwise lock and then fail `uv sync` on the others.
@@ -38,6 +46,7 @@ livekit-plugins-fal = { workspace = true }
 livekit-plugins-finesse = { workspace = true }
 livekit-plugins-fireworksai = { workspace = true }
 livekit-plugins-fishaudio = { workspace = true }
+livekit-plugins-fonadalabs = { workspace = true }
 livekit-plugins-gladia = { workspace = true }
 livekit-plugins-gnani = { workspace = true }
 livekit-plugins-google = { workspace = true }
@@ -65,6 +74,7 @@ livekit-plugins-nvidia = { workspace = true }
 livekit-plugins-openai = { workspace = true }
 livekit-plugins-palabra = { workspace = true }
 livekit-plugins-perplexity = { workspace = true }
+livekit-plugins-plivo = { workspace = true }
 livekit-plugins-protoface = { workspace = true }
 livekit-plugins-resemble = { workspace = true }
 livekit-plugins-reson8 = { workspace = true }
@@ -81,17 +91,17 @@ livekit-plugins-smallestai = { workspace = true }
 livekit-plugins-simplismart = { workspace = true }
 livekit-plugins-soniox = { workspace = true }
 livekit-plugins-speechify = { workspace = true }
-livekit-plugins-browser = { workspace = true }
 livekit-plugins-speechmatics = { workspace = true }
 livekit-plugins-spatialreal-ai = { workspace = true }
+livekit-plugins-stepfun = { workspace = true }
 livekit-plugins-spatius = { workspace = true }
 livekit-plugins-spitch = { workspace = true }
 livekit-plugins-synthesia = { workspace = true }
 livekit-plugins-tavus = { workspace = true }
 livekit-plugins-telnyx = { workspace = true }
 livekit-plugins-thunderphone = { workspace = true }
-livekit-plugins-trugen = { workspace = true }
 livekit-plugins-turn-detector = { workspace = true }
+livekit-plugins-typecast = { workspace = true }
 livekit-plugins-typesafe = { workspace = true }
 livekit-plugins-ultravox = { workspace = true }
 livekit-plugins-upliftai = { workspace = true }
@@ -100,11 +110,12 @@ livekit-plugins-vlmrun = { workspace = true }
 livekit-plugins-gradium = { workspace = true }
 livekit-plugins-xai = { workspace = true }
 livekit-plugins-phonic = { workspace = true }
+livekit-plugins-polyai = { workspace = true }
 livekit-plugins-did = { workspace = true }
 livekit-plugins-zoom-ai = { workspace = true }
 
 [tool.uv.workspace]
-members = ["livekit-plugins/*", "livekit-agents", "examples/avatar", "examples/drive_thru", "examples/expressive_agent", "examples/frontdesk", "examples/healthcare", "examples/homepage/livekit-expert", "examples/hotel_receptionist", "examples/inference", "examples/survey", "examples/voice_agents"]
+members = ["livekit-plugins/*", "livekit-agents", "examples/avatar", "examples/data_capture_sim", "examples/drive_thru", "examples/expressive_agent", "examples/frontdesk", "examples/healthcare", "examples/homepage/livekit-expert", "examples/hotel_receptionist", "examples/inference", "examples/other", "examples/primitives", "examples/survey", "examples/telephony", "examples/voice_agents", "examples/warm-transfer"]
 exclude = [
     "livekit-plugins/community",
     "livekit-plugins/livekit-blockguard",

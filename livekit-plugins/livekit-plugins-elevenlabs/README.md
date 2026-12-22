@@ -54,15 +54,44 @@ Set `turn_handling={"turn_detection": "stt"}` on `AgentSession` to use the
 server's commits as turn boundaries. `server_vad` is optional and configures the
 VAD fallback. Other models do not support `turn_prediction`.
 
+For `scribe_v3_live` with `turn_prediction`, the plugin requests word timestamps
+by default so LiveKit can measure the endpointing delay from the last word.
+Pass `include_timestamps=False` when creating the STT instance to opt out.
+
+Set `end_of_turn_threshold` to change the turn probability at which Scribe
+commits the turn, from 0.7 to 0.95. The server defaults to 0.9, and lower values
+end the turn sooner.
+
+To start the LLM before Scribe commits, set `eager_end_of_turn_threshold`, from
+0.3 to 0.95 and at most `end_of_turn_threshold`. Scribe then reports when the
+turn has probably ended and when the user resumes, and the plugin passes both on
+as a preflight and an interim transcript. Keep preemptive generation enabled on
+`AgentSession`.
+
+```python
+stt = elevenlabs.STT(
+    model="scribe_v3_live",
+    commit_strategy="turn_prediction",
+    end_of_turn_threshold=0.8,
+    eager_end_of_turn_threshold=0.5,
+    vad=silero.VAD.load(),
+)
+```
+
+`preflight_threshold` is a deprecated alias for `eager_end_of_turn_threshold`.
+Values under 0.3 are raised to 0.3.
+
 > **Warning:** With `scribe_v3_live` and `turn_prediction`, the server can force
 > a segment commit after approximately 36 seconds of audio while the user is
 > still speaking. Without a local `vad` passed to `elevenlabs.STT`, the plugin
 > treats that commit as end of speech and can trigger an early agent response.
 
 The optional local `vad` helps detect forced segment commits during long turns.
-The plugin keeps the turn open when the last turn probability is below 0.9,
+The plugin keeps the turn open when the last turn probability is below
+`end_of_turn_threshold`,
 34–38 seconds of audio have been sent since the previous server commit, and
-local VAD still detects speech. The plugin emits the final transcript immediately.
+local VAD still detects speech. The plugin still emits a final transcript for
+that segment.
 This is a heuristic because the provider does not report why it committed.
 
 If no new segment text arrives, the plugin emits end of speech after the server

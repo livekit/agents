@@ -18,7 +18,7 @@ import pytest
 from aiohttp import web
 
 from livekit import api, rtc
-from livekit.agents import AgentServer, JobContext, JobExecutorType, utils
+from livekit.agents import AgentServer, JobContext, JobExecutorType, WorkerPermissions, utils
 from livekit.agents.cli import proto
 from livekit.agents.cli.cli import _run_worker
 from livekit.agents.inference_runner import _InferenceRunner
@@ -827,6 +827,49 @@ async def test_registration_bearer(token_mode: bool) -> None:
         assert claims.video is not None and claims.video.agent
 
 
+async def test_register_sends_sensitive_data_permission() -> None:
+    registered: asyncio.Future[agent.WorkerMessage] = asyncio.get_running_loop().create_future()
+
+    async def agent_ws(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        async for packet in ws:
+            if not registered.done():
+                registered.set_result(agent.WorkerMessage.FromString(packet.data))
+            reply = agent.ServerMessage(register=_register_response("AW_t", agent_protocol=2))
+            await ws.send_bytes(reply.SerializeToString())
+        return ws
+
+    async with _fake_livekit(agent_ws) as port:
+        server = AgentServer(
+            ws_url=f"ws://127.0.0.1:{port}",
+            api_key="devkey",
+            api_secret="secret" * 6,
+            num_idle_processes=0,
+            permissions=WorkerPermissions(
+                can_receive_sensitive_data=[models.SensitivityClass.SC_CALL_INPUT]
+            ),
+        )
+        server.rtc_session()(_noop_entrypoint)
+        server._simulation = True  # skip the health HTTP server
+        task = asyncio.create_task(server.run(devmode=True))
+        try:
+            message = await asyncio.wait_for(registered, timeout=10)
+        finally:
+            await server.aclose()
+            await task
+
+    assert list(message.register.allowed_permissions.can_receive_sensitive_data) == [
+        models.SensitivityClass.SC_CALL_INPUT
+    ]
+
+
+def test_worker_permissions_keeps_positional_hidden() -> None:
+    perms = WorkerPermissions(True, True, True, True, [], True)
+    assert perms.hidden is True
+    assert perms.can_receive_sensitive_data == []
+
+
 def test_token_mode_needs_no_key_or_secret() -> None:
     with patch.dict(os.environ, _NO_KEY_ENV):
         assert AgentServer()._token_mode
@@ -1239,7 +1282,12 @@ async def test_hot_reload_reports_a_job_token_request_that_timed_out(
         await server._reload_jobs([running])
 
     server._proc_pool.launch_job.assert_not_called()
-    assert "job ended on reload: the LiveKit server did not answer" in caplog.text
+    record = next(
+        record for record in caplog.records if record.getMessage() == "job ended on reload"
+    )
+    assert record.job_id == "AJ_reload"
+    assert record.exc_info is not None
+    assert "the LiveKit server did not answer" in str(record.exc_info[1])
     assert "reload is only supported" not in caplog.text
 
 

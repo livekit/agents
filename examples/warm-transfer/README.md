@@ -45,7 +45,7 @@ result = await WarmTransferTask(
 **Run the agent**
 
 ```python
-python warm_transfer.py dev
+uv run warm_transfer.py dev
 ```
 
 ## Twilio connector transfers with the original caller ID

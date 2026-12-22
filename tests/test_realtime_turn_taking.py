@@ -156,7 +156,9 @@ def test_update_options_warns_when_server_td_would_flip(
         session.update_options(turn_detection=changed_to)
 
     assert warns is any(
-        r.levelno == logging.WARNING and "resolved at session start" in r.getMessage()
+        r.levelno == logging.WARNING
+        and "changing session turn detection does not change server-side realtime turn detection"
+        == r.getMessage()
         for r in caplog.records
     )
 

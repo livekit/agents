@@ -121,7 +121,7 @@ class GetDtmfTask(AgentTask[GetDtmfResult]):
                 self.session.interrupt()
 
                 dmtf_str = format_dtmf(self._curr_dtmf_inputs)
-                logger.debug("Generating DTMF reply", extra={"lk.pii.dtmf_inputs": dmtf_str})
+                logger.debug("generating DTMF reply", extra={"lk.pii.dtmf_inputs": dmtf_str})
 
                 # if input not fully received (i.e. timeout), return None
                 if len(self._curr_dtmf_inputs) != num_digits:

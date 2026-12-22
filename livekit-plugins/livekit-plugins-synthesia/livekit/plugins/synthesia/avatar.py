@@ -28,6 +28,7 @@ from livekit.agents import (
     APIConnectOptions,
     get_job_context,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 from livekit.agents.types import ATTRIBUTE_PUBLISH_ON_BEHALF
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 
@@ -348,7 +349,7 @@ class AvatarSession(BaseAvatarSession):
             logger.error(
                 "avatar failed to start",
                 extra={
-                    "error": type(e).__name__,
+                    ATTR_ERROR_TYPE: type(e).__name__,
                     "type": error.type.value if error.type else None,
                     "status": error.status,
                     "request_id": error.request_id,

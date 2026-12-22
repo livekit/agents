@@ -32,6 +32,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import mimetypes
 import os
 import time
 from dataclasses import dataclass, field, replace
@@ -47,6 +48,7 @@ from livekit.agents import (
     tts as tts_module,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import (
     NOT_GIVEN,
     NotGivenOr,
@@ -189,7 +191,10 @@ class _Qwen3Backend:
             raise ValueError("`voice` is required: the Base checkpoint has no presets.")
 
         if speed != 1.0:
-            logger.warning("progressive PCM requires speed=1.0; overriding %s", speed)
+            logger.warning(
+                "progressive PCM requires speed 1.0; overriding the configured speed",
+                extra={"actual_speed": speed},
+            )
             speed = 1.0
 
         self._api_key = api_key
@@ -210,7 +215,7 @@ class _Qwen3Backend:
             extra_config=dict(extra_config or {}),
         )
 
-        self._ref_audio_b64: str | None = None
+        self._ref_audio_data_url: str | None = None
         self._warm: _WarmSocket | None = None
         self._warm_lock = asyncio.Lock()
         self._keepalive_task: asyncio.Task[None] | None = None
@@ -249,14 +254,16 @@ class _Qwen3Backend:
         ref = self._opts.ref_audio
         if not ref or ref.startswith(("http://", "https://")):
             return ref
-        if self._ref_audio_b64 is None:
+        if self._ref_audio_data_url is None:
             if not os.path.isfile(ref):
-                logger.error("ref_audio %r is neither a URL nor a file", ref)
+                logger.error("reference audio is neither a supported URL nor a file")
                 self._opts.ref_audio = None
                 return None
+            media_type = mimetypes.guess_type(ref)[0] or "application/octet-stream"
             with open(ref, "rb") as f:
-                self._ref_audio_b64 = base64.b64encode(f.read()).decode()
-        return self._ref_audio_b64
+                encoded_audio = base64.b64encode(f.read()).decode("ascii")
+            self._ref_audio_data_url = f"data:{media_type};base64,{encoded_audio}"
+        return self._ref_audio_data_url
 
     def _build_session_config(self) -> dict[str, Any]:
         """Doubles as the identity of the config applied to a parked socket.
@@ -314,7 +321,7 @@ class _Qwen3Backend:
 
         ws = await self._ensure_session().ws_connect(
             self._model_endpoint,
-            headers={"Authorization": f"Api-Key {self._api_key}"},
+            headers={"Authorization": f"Bearer {self._api_key}"},
             max_msg_size=_WS_MAX_MSG_SIZE,
             compress=0,
         )
@@ -412,10 +419,12 @@ class _Qwen3Backend:
                 if event.get("type") == "session.done":
                     return True
                 if event.get("type") == "error":
-                    logger.warning("keepalive rejected: %s", event.get("message"))
+                    logger.warning(
+                        "Baseten rejected a keepalive", extra={ATTR_LK_ERROR: event.get("message")}
+                    )
                     return False
         except Exception as e:  # noqa: BLE001
-            logger.debug("keepalive failed (%s); dropping socket", e)
+            logger.debug("keepalive failed; dropping socket", exc_info=e)
             return False
 
     async def _shutdown_ws(self, ws: aiohttp.ClientWebSocketResponse, *, notify: bool) -> None:
@@ -535,9 +544,11 @@ class Qwen3SynthesizeStream(tts_module.SynthesizeStream):
                     rate = int(event.get("sample_rate", SAMPLE_RATE))
                     if rate != SAMPLE_RATE:
                         logger.warning(
-                            "server sample_rate=%d, expected %d; audio will be mistimed",
-                            rate,
-                            SAMPLE_RATE,
+                            "Baseten sent an unexpected audio sample rate; audio timing may be incorrect",
+                            extra={
+                                "actual_sample_rate_hz": rate,
+                                "expected_sample_rate_hz": SAMPLE_RATE,
+                            },
                         )
                     if not segment_open:
                         open_segment()
@@ -546,8 +557,8 @@ class Qwen3SynthesizeStream(tts_module.SynthesizeStream):
                 elif etype == "audio.done":
                     if event.get("error"):
                         logger.error(
-                            "synthesis failed for sentence %s",
-                            event.get("sentence_index"),
+                            "Baseten TTS could not synthesize a sentence",
+                            extra={"sentence_index": event.get("sentence_index")},
                         )
                     elif self._opts.word_timestamps:
                         self._emit_timestamps(
@@ -659,7 +670,7 @@ async def _control(model_endpoint: str, api_key: str | None, message: dict) -> d
     async with aiohttp.ClientSession() as session:
         async with session.ws_connect(
             model_endpoint,
-            headers={"Authorization": f"Api-Key {api_key}"},
+            headers={"Authorization": f"Bearer {api_key}"},
             max_msg_size=_WS_MAX_MSG_SIZE,
         ) as ws:
             await ws.send_str(json.dumps(message))

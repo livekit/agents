@@ -14,20 +14,24 @@
 
 """VLM Run plugin for LiveKit Agents
 
-Vision-language models from the VLM Run gateway, through its OpenAI-compatible chat
-completions API, and typed decisions through its System One API.
+VLM Run's realtime vision models on the gateway's WebSocket API, as an LLM (``vlmrun.LLM``),
+and typed decisions through its System One API.
+
+``vlmrun.LLM`` replaced the 1.9.x HTTP chat-completions class, which is now
+``openai.LLM.with_vlmrun()`` from ``livekit-plugins-openai``.
 """
 
 from .decision_model import DecisionModel
 from .llm import LLM
-from .models import ChatModels, DecisionModels
+from .models import ChatModels, DecisionModels, VisionModels
 from .version import __version__
 
 __all__ = [
-    "LLM",
     "DecisionModel",
+    "LLM",
     "ChatModels",
     "DecisionModels",
+    "VisionModels",
     "__version__",
 ]
 

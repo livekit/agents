@@ -7,6 +7,7 @@ import json
 import logging
 import multiprocessing as mp
 import os
+import pickle
 import socket
 import threading
 import time
@@ -25,6 +26,7 @@ import pytest
 from livekit import api
 from livekit.agents import JobContext, JobProcess, ipc, job, utils
 from livekit.agents.ipc.log_queue import LogQueueHandler, LogQueueListener
+from livekit.agents.llm import LLMError
 from livekit.agents.utils.aio import duplex_unix
 from livekit.agents.voice.events import CloseReason
 from livekit.protocol import agent, models
@@ -778,6 +780,95 @@ async def test_start_job_error_reports_failure_and_exits():
     assert job_proc.failed
 
 
+@pytest.mark.virtual_time
+@pytest.mark.no_concurrent
+@pytest.mark.parametrize(
+    ("connect_delay", "warns"),
+    [
+        (None, True),
+        (1.0, True),
+        (0.0, False),
+    ],
+    ids=["no-attempt", "pending-attempt", "connected"],
+)
+async def test_job_room_connection_warning(
+    connect_delay: float | None,
+    warns: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from livekit.agents.ipc import job_proc_lazy_main, proto
+
+    async def entrypoint(ctx: JobContext) -> None:
+        if connect_delay is not None:
+            await asyncio.sleep(9.5)
+            await ctx.connect()
+        await asyncio.sleep(11)
+        ctx.shutdown()
+
+    async def connect_room(*args: object, **kwargs: object) -> None:
+        assert connect_delay is not None
+        await asyncio.sleep(connect_delay)
+
+    room = MagicMock(
+        remote_participants={}, connect=AsyncMock(side_effect=connect_room), disconnect=AsyncMock()
+    )
+    room.local_participant.sid = "PA_agent"
+    room.local_participant.identity = "agent"
+    monkeypatch.setattr(job_proc_lazy_main.rtc, "Room", lambda: room)
+    monkeypatch.setattr(time, "monotonic", asyncio.get_running_loop().time)
+    monkeypatch.delenv("LIVEKIT_TOKEN", raising=False)
+
+    job_proc = job_proc_lazy_main._JobProc(
+        _initialize_proc,
+        entrypoint,
+        None,
+        session_end_timeout=1,
+        executor_type=job.JobExecutorType.THREAD,
+    )
+    job_proc._client = MagicMock(send=AsyncMock())
+    job_proc._inf_client = job_proc_lazy_main._InfClient(job_proc._client)
+    job_proc._job_token_client = job_proc_lazy_main._JobTokenClient(job_proc._client)
+    job_proc._job_proc = MagicMock()
+
+    start_req = proto.StartJobRequest()
+    start_req.running_job = _generate_fake_job()
+    start_req.running_job.fake_job = False
+    cch = utils.aio.Chan[ipc.channel.Message]()
+    cch.send_nowait(start_req)
+    await job_proc.entrypoint(cch)
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith(
+            "the room connection was not established within 10 seconds"
+        )
+    ]
+    assert not job_proc.failed
+    if not warns:
+        assert not warnings
+    else:
+        assert len(warnings) == 1
+        warning = warnings[0]
+        assert warning.msg == (
+            "the room connection was not established within 10 seconds "
+            "after the job entrypoint started"
+        )
+        assert not warning.args
+        if connect_delay is None:
+            assert warning.__dict__["connect_started"] is False
+            assert "connect_elapsed_s" not in warning.__dict__
+            assert warning.__dict__["hint"] == (
+                "check whether the entrypoint reached job_ctx.connect() or started an "
+                "AgentSession with RoomIO"
+            )
+        else:
+            assert warning.__dict__["connect_started"] is True
+            assert warning.__dict__["connect_elapsed_s"] == 0.5
+            assert warning.__dict__["hint"] == "check the logs for connection timeouts or retries"
+
+
 def _create_thread_proc(
     *,
     close_timeout: float,
@@ -938,6 +1029,96 @@ async def test_thread_job_loop_is_closed_after_the_runner_exits():
     assert proc.status == ipc.job_executor.JobStatus.SUCCESS
     assert len(_job_loops) == 1
     assert _job_loops[0].is_closed()
+
+
+def test_log_queue_preserves_exception_text_and_later_records() -> None:
+    class BrokenError(Exception):
+        def __str__(self) -> str:
+            raise ValueError("cannot format error")
+
+    class LocalValue:
+        def __str__(self) -> str:
+            raise ValueError("cannot format value")
+
+    received: list[logging.LogRecord] = []
+    parent, child = socket.socketpair()
+    listener = LogQueueListener(duplex_unix._Duplex.open(parent), received.append)
+    listener.start()
+    handler = LogQueueHandler(duplex_unix._Duplex.open(child))
+    logger = logging.Logger("test_ipc_extras")
+    logger.addHandler(handler)
+    error = api.TwirpError("unavailable", "failed to dial", status=503)
+    model_error = LLMError(timestamp=0, label="test", error=error, recoverable=False)
+    lock = threading.Lock()
+    try:
+        logger.error("dial", extra={"error": error, "details": [model_error], "attempt": 2})
+        logger.info("lock", extra={"lock": lock, "attempt": 3})
+        logger.info("unprintable", extra={"errors": [BrokenError()], "value": LocalValue()})
+        logger.info("after")
+    finally:
+        handler.close()
+        handler.thread.join(timeout=2)
+        listener.stop()
+
+    assert [r.msg for r in received] == ["dial", "lock", "unprintable", "after"]
+    assert received[0].error == str(error)
+    assert received[0].details[0].error == str(error)
+    assert received[0].attempt == 2
+    assert model_error.error is error
+    assert received[1].lock == str(lock)
+    assert received[1].attempt == 3
+    assert received[2].errors == ["<BrokenError>"]
+    assert received[2].value == "<LocalValue>"
+
+
+@pytest.mark.parametrize(
+    ("bad_records", "first_error"),
+    [
+        ([], None),
+        (["handle"], "ValueError"),
+        (["decode", "handle"], "UnpicklingError"),
+        (["handle", "decode", "handle"], "ValueError"),
+    ],
+)
+def test_log_listener_reports_first_failure_and_summarizes_repeated_failures(
+    bad_records: list[str], first_error: str | None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    received = threading.Event()
+
+    def prepare(record: logging.LogRecord) -> None:
+        if record.msg == "handle":
+            raise ValueError("cannot prepare record")
+        received.set()
+
+    parent, child = socket.socketpair()
+    listener = LogQueueListener(duplex_unix._Duplex.open(parent), prepare)
+    sender = duplex_unix._Duplex.open(child)
+    for msg in [*bad_records, "after"]:
+        if msg == "decode":
+            sender.send_bytes(b"invalid pickle")
+        else:
+            record = logging.LogRecord("test", logging.INFO, __file__, 1, msg, (), None)
+            sender.send_bytes(pickle.dumps(record))
+    listener.start()
+    try:
+        assert received.wait(timeout=2)
+        stderr = capsys.readouterr().err
+        if first_error is None:
+            assert not stderr
+        else:
+            assert stderr.count("ipc_log_listener") == 1
+            assert first_error in stderr
+    finally:
+        sender.close()
+        listener.stop()
+
+    summary = capsys.readouterr().err
+    if len(bad_records) > 1:
+        assert (
+            summary == f"ipc_log_listener: failed to process {len(bad_records)} records in total.\n"
+        )
+    else:
+        assert not summary
 
 
 def test_log_queue_drains_before_stop():

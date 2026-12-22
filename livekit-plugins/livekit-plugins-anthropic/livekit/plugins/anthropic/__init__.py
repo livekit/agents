@@ -20,7 +20,7 @@ See https://docs.livekit.io/agents/integrations/llm/anthropic/ for more informat
 from .computer_tool import ComputerTool
 from .llm import LLM, LLMStream
 from .log import logger
-from .models import ChatModels
+from .models import ChatModels, Effort
 from .tools import AnthropicTool, ComputerUse
 from .version import __version__
 
@@ -31,6 +31,7 @@ __all__ = [
     "ComputerTool",
     "ComputerUse",
     "ChatModels",
+    "Effort",
     "logger",
     "__version__",
 ]

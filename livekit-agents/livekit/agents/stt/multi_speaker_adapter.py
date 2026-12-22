@@ -107,7 +107,10 @@ class MultiSpeakerAdapter(STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> SpeechEvent:
-        return await self._stt.recognize(buffer, language=language, conn_options=conn_options)
+        # retries are handled by STT.recognize on this adapter, don't multiply them
+        return await self._stt.recognize(
+            buffer, language=language, conn_options=replace(conn_options, max_retry=0)
+        )
 
     def stream(
         self,
@@ -129,7 +132,7 @@ class MultiSpeakerAdapterWrapper(RecognizeStream):
         language: NotGivenOr[str],
         conn_options: APIConnectOptions,
     ):
-        super().__init__(stt=stt, conn_options=conn_options)
+        super().__init__(stt=stt, conn_options=conn_options, num_channels=None)
         self._wrapped_stt = wrapped_stt
         self._language = language
 
@@ -292,7 +295,7 @@ class _PrimarySpeakerDetector:
 
         if self._suppress_background and not self._detect_primary:
             logger.warning(
-                "Suppressing background speaker is not supported when `detect_primary_speaker` is False"
+                "suppressing background speaker is not supported when `detect_primary_speaker` is False"
             )
             self._suppress_background = False
 

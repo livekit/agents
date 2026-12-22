@@ -202,7 +202,7 @@ class RealtimeModel(llm.RealtimeModel):
             if voice != DEFAULT_VOICE:
                 logger.warning(
                     "both `voice` and `external_voice` were provided; "
-                    "`external_voice` takes precedence and `voice` will be ignored."
+                    "`external_voice` takes precedence and `voice` will be ignored"
                 )
 
         self._opts = _UltravoxOptions(
@@ -360,7 +360,7 @@ class RealtimeSession(
             self._send_client_event(SetOutputMediumEvent(medium=output_medium))
 
         if is_given(tool_choice):
-            logger.warning("tool choice updates are not supported by Ultravox.")
+            logger.warning("tool choice updates are not supported by Ultravox")
 
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
         """Update chat context using Ultravox deferred messages.
@@ -379,16 +379,20 @@ class RealtimeSession(
 
         #  debug: count of created items
         if lk_ultravox_debug:
-            logger.debug(f"[ultravox] update_chat_ctx: to_create={len(diff_ops.to_create)}")
+            logger.debug(
+                "updating Ultravox chat context",
+                extra={"created_message_count": len(diff_ops.to_create)},
+            )
 
         if not diff_ops.to_create:
             if lk_ultravox_debug:
-                logger.debug("[ultravox] No new context items to inject")
+                logger.debug("no new context items to inject")
             return
 
         if diff_ops.to_remove:
             logger.warning(
-                f"[ultravox] Ignoring {len(diff_ops.to_remove)} message deletions (not supported by Ultravox)"
+                "Ultravox does not support deleting messages; ignored deletions",
+                extra={"ignored_message_count": len(diff_ops.to_remove)},
             )
 
         # Process new items only (Ultravox doesn't support deletions)
@@ -416,9 +420,12 @@ class RealtimeSession(
                 # Bridge tool result back to Ultravox using the original invocationId
                 if lk_ultravox_debug:
                     logger.debug(
-                        f"[ultravox] bridging tool result: invocationId={item.call_id} "
-                        f"is_error={getattr(item, 'is_error', False)} "
-                        f"result_len={len(str(getattr(item, 'output', '') or ''))}"
+                        "bridging a tool result to Ultravox",
+                        extra={
+                            "call_id": item.call_id,
+                            "is_error": getattr(item, "is_error", False),
+                            "result_length": len(str(getattr(item, "output", "") or "")),
+                        },
                     )
 
                 tool_result = ClientToolResultEvent(
@@ -439,7 +446,9 @@ class RealtimeSession(
 
                 #  debug: tool result bridged
                 if lk_ultravox_debug:
-                    logger.debug(f"[ultravox] tool_result_bridged: id={item.call_id}")
+                    logger.debug(
+                        "bridged a tool result to Ultravox", extra={"call_id": item.call_id}
+                    )
 
         # Update local chat context
         self._chat_ctx = chat_ctx.copy()
@@ -486,7 +495,7 @@ class RealtimeSession(
 
     def push_video(self, frame: rtc.VideoFrame) -> None:
         """Push video frames (not supported by Ultravox)."""
-        logger.warning("push_video is not supported by Ultravox.")
+        logger.warning("push_video is not supported by Ultravox")
 
     def _send_client_event(self, event: UltravoxEvent | dict[str, Any]) -> None:
         """Send an event to the Ultravox WebSocket."""
@@ -512,7 +521,7 @@ class RealtimeSession(
         # Cancel prior pending generation if exists
         if self._pending_generation_fut and not self._pending_generation_fut.done():
             logger.warning(
-                "generate_reply called while another generation is pending, cancelling previous."
+                "generate_reply called while another generation is pending, cancelling previous"
             )
             # clear the slot before cancelling so the done callback doesn't treat it
             # as an external cancellation and signal the server.
@@ -656,7 +665,7 @@ class RealtimeSession(
         audio_transcript: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
         """Ultravox has no server-side truncate; we simply ignore the request."""
-        logger.warning("truncate is not supported by Ultravox.")
+        logger.warning("truncate is not supported by Ultravox")
 
     async def aclose(self) -> None:
         """Close the session and clean up resources."""
@@ -791,7 +800,7 @@ class RealtimeSession(
                     break
 
             except Exception as e:
-                logger.error(f"Ultravox WebSocket error: {e}", exc_info=True)
+                logger.error("Ultravox WebSocket error", exc_info=True)
 
                 # Determine if error is recoverable based on type
                 is_recoverable = False
@@ -853,8 +862,8 @@ class RealtimeSession(
                     await ws_conn.send_str(json.dumps(msg_dict))
                     if lk_ultravox_debug:
                         logger.debug(">>>", extra={"lk.pii.event": msg_dict})
-            except Exception as e:
-                logger.error(f"Error sending message: {e}", exc_info=True)
+            except Exception:
+                logger.error("failed to send Ultravox message", exc_info=True)
                 break
 
         self._closing = True
@@ -879,8 +888,8 @@ class RealtimeSession(
                     event = parse_ultravox_event(data)
                     self._handle_ultravox_event(event)
 
-                except Exception as e:
-                    logger.error(f"Error handling message: {e}", exc_info=True)
+                except Exception:
+                    logger.error("failed to handle Ultravox message", exc_info=True)
 
             elif msg.type == aiohttp.WSMsgType.BINARY:
                 self._handle_audio_data(msg.data)
@@ -896,13 +905,13 @@ class RealtimeSession(
                 # Unexpected close
                 raise APIConnectionError(message="Ultravox S2S connection closed unexpectedly")
             elif msg.type == aiohttp.WSMsgType.ERROR:
-                logger.error(f"Ultravox WebSocket error: {ws_conn.exception()}")
+                logger.error("Ultravox WebSocket error", exc_info=ws_conn.exception())
                 break
 
     def _start_new_generation(self, *, created_ts: float | None = None) -> None:
         """Start a new response generation."""
         if self._current_generation and not self._current_generation._done:
-            logger.warning("starting new generation while another is active. Finalizing previous.")
+            logger.warning("starting new generation while another is active. Finalizing previous")
             self._interrupt_current_generation()
 
         response_id = utils.shortuuid("ultravox-turn-")
@@ -934,7 +943,7 @@ class RealtimeSession(
         self.emit("generation_created", generation_ev)
 
         if lk_ultravox_debug:
-            logger.debug(f"[ultravox] start_generation id={response_id}")
+            logger.debug("started an Ultravox generation", extra={"response_id": response_id})
 
     def _interrupt_current_generation(self) -> None:
         if not self._current_generation:
@@ -978,14 +987,23 @@ class RealtimeSession(
         elif isinstance(event, DebugEvent):
             self._handle_debug_event(event)
         else:
-            logger.warning("Unhandled Ultravox event", extra={"lk.pii.event": event})
+            logger.warning("unhandled Ultravox event", extra={"lk.pii.event": event})
 
     def _handle_transcript_event(self, event: TranscriptEvent) -> None:
         """Handle transcript events from Ultravox."""
         if lk_ultravox_debug:
             kind = "delta" if event.delta else ("text" if event.text else "empty")
             logger.debug(
-                f"[ultravox] transcript role={event.role} medium={event.medium} ord={event.ordinal} final={event.final} kind={kind} text_len={len(event.text or '')} delta_len={len(event.delta or '')}"
+                "received an Ultravox transcript event",
+                extra={
+                    "role": event.role,
+                    "medium": event.medium,
+                    "ordinal": event.ordinal,
+                    "is_final": event.final,
+                    "kind": kind,
+                    "text_length": len(event.text or ""),
+                    "delta_length": len(event.delta or ""),
+                },
             )
 
         if event.role == "user":
@@ -1123,7 +1141,7 @@ class RealtimeSession(
     def _handle_state_event(self, event: StateEvent) -> None:
         """Handle state events from Ultravox."""
         if lk_ultravox_debug:
-            logger.debug(f"Ultravox state: {event.state}")
+            logger.debug("Ultravox state changed", extra={"state": event.state})
 
         if event.state == "listening":
             # interrupt current generation if any
@@ -1166,8 +1184,12 @@ class RealtimeSession(
         """Handle tool invocation events from Ultravox."""
         if lk_ultravox_debug:
             logger.debug(
-                f"[ultravox] tool_invocation received: tool={event.tool_name} "
-                f"invocationId={event.invocation_id} params_keys={list(event.parameters.keys())}"
+                "received an Ultravox tool invocation",
+                extra={
+                    "tool_name": event.tool_name,
+                    "invocation_id": event.invocation_id,
+                    "parameter_names": list(event.parameters.keys()),
+                },
             )
 
         # Emit FunctionCall to maintain framework compatibility
@@ -1185,18 +1207,22 @@ class RealtimeSession(
         self._current_generation.function_ch.send_nowait(function_call)
 
         if lk_ultravox_debug:
-            logger.debug(f"[ultravox] emitted FunctionCall id={event.invocation_id}")
+            logger.debug(
+                "emitted an Ultravox function call", extra={"invocation_id": event.invocation_id}
+            )
 
         if lk_ultravox_debug and self._current_generation is not None:
             gen_id = self._current_generation.response_id
             logger.debug(
-                f"[ultravox] tool_invocation trace: id={event.invocation_id} gen_id={gen_id}"
+                "associated an Ultravox tool invocation with a generation",
+                extra={"invocation_id": event.invocation_id, "generation_id": gen_id},
             )
 
         # Always close tool turn immediately upon invocation
         if lk_ultravox_debug:
             logger.debug(
-                f"[ultravox] close_on_invocation: closing generation for tool id={event.invocation_id}"
+                "closing generation for an Ultravox tool invocation",
+                extra={"invocation_id": event.invocation_id},
             )
         self._interrupt_current_generation()
 
@@ -1210,7 +1236,7 @@ class RealtimeSession(
             )
         )
         if lk_ultravox_debug:
-            logger.debug(f"Ultravox latency: {latency:.3f}s")
+            logger.debug("measured Ultravox response latency", extra={"latency_s": latency})
 
     def _handle_playback_clear_buffer_event(self, event: PlaybackClearBufferEvent) -> None:
         """Handle playback clear buffer events from Ultravox.
@@ -1223,7 +1249,7 @@ class RealtimeSession(
     def _handle_debug_event(self, event: DebugEvent) -> None:
         """Handle debug events from Ultravox."""
         if lk_ultravox_debug:
-            logger.debug("[ultravox] Debug", extra={"lk.pii.message": event.message})
+            logger.debug("debug", extra={"lk.pii.message": event.message})
 
     def _handle_audio_data(self, audio_data: bytes) -> None:
         """Handle binary audio data from Ultravox."""
@@ -1249,13 +1275,13 @@ class RealtimeSession(
             )
             current_gen.audio_ch.send_nowait(frame)
         except Exception as e:
-            logger.error(f"Error processing audio data: {e}")
+            logger.error("failed to process audio data", exc_info=e)
 
     def commit_audio(self) -> None:
-        logger.warning("commit audio is not supported by Ultravox.")
+        logger.warning("commit audio is not supported by Ultravox")
 
     def clear_audio(self) -> None:
-        logger.warning("clear audio is not supported by Ultravox.")
+        logger.warning("clear audio is not supported by Ultravox")
 
     def _resample_audio(self, frame: rtc.AudioFrame) -> Iterator[rtc.AudioFrame]:
         """Resample audio frame to the required sample rate."""
@@ -1286,7 +1312,8 @@ class RealtimeSession(
                 (result[:200] + "...") if isinstance(result, str) and len(result) > 200 else result
             )
             logger.debug(
-                f"[ultravox] send_tool_result: call_id={call_id}", extra={"lk.pii.result": preview}
+                "sending a tool result to Ultravox",
+                extra={"lk.pii.result": preview, "call_id": call_id},
             )
 
         event = ClientToolResultEvent(

@@ -92,9 +92,8 @@ class TurnDetector(_BaseStreamingTurnDetector):
             if missing:
                 if auto:
                     logger.warning(
-                        "LIVEKIT_INFERENCE_URL is set but %s missing; "
-                        "falling back to the turn-detector-v1-mini model",
-                        ", ".join(missing),
+                        "using the local turn detector because inference credentials are missing",
+                        extra={"missing_credentials": missing},
                     )
                     resolved_model = "turn-detector-v1-mini"
                 else:
@@ -123,8 +122,8 @@ class TurnDetector(_BaseStreamingTurnDetector):
 
         if not local_fallback and resolved_model == "turn-detector-v1-mini":
             logger.warning(
-                "local_fallback=False has no effect on the %s model, which runs locally by design",
-                resolved_model,
+                "local_fallback=False has no effect on a model that runs locally",
+                extra={"model": resolved_model},
             )
 
         self._warn_threshold_override()
@@ -154,17 +153,19 @@ class TurnDetector(_BaseStreamingTurnDetector):
         thresholds = self._opts.thresholds
         if is_given(overrides := thresholds.overrides):
             logger.warning(
-                "a non-default turn detection threshold was provided "
-                "(unlikely_threshold=%s); the server provides calibrated defaults and "
-                "overriding them may be suboptimal",
-                overrides,
+                "non-default turn detection threshold may be suboptimal",
+                extra={
+                    "unlikely_threshold": overrides,
+                    "hint": "omit the override to use the calibrated server threshold",
+                },
             )
         if is_given(bc_overrides := thresholds.backchannel_overrides):
             logger.warning(
-                "a non-default backchannel threshold was provided "
-                "(backchannel_threshold=%s); the server provides calibrated defaults and "
-                "overriding them may be suboptimal",
-                bc_overrides,
+                "non-default backchannel threshold may be suboptimal",
+                extra={
+                    "backchannel_threshold": bc_overrides,
+                    "hint": "omit the override to use the calibrated server threshold",
+                },
             )
 
     def update_options(

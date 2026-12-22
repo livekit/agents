@@ -375,6 +375,32 @@ async def test_commit_strategy_controls_connection_and_manual_flush(
     assert instance.capabilities.manual_flush is (expected == "manual")
 
 
+@pytest.mark.parametrize(
+    ("model", "strategy", "timestamp_options", "expected"),
+    [
+        ("scribe_v3_live", "turn_prediction", {}, True),
+        ("scribe_v3_live", "turn_prediction", {"include_timestamps": False}, False),
+        ("scribe_v3_live", "vad", {}, False),
+        ("scribe_v3_live", "manual", {}, False),
+        ("scribe_v2_realtime", "vad", {}, False),
+        ("scribe_v2_realtime", "vad", {"include_timestamps": True}, True),
+    ],
+)
+async def test_timestamp_setting_controls_connection_and_alignment(
+    model, strategy, timestamp_options, expected
+) -> None:
+    instance = elevenlabs_stt.STT(
+        api_key="test-key", model=model, commit_strategy=strategy, **timestamp_options
+    )
+    stream = _new_stream()
+    stream._opts = instance._opts
+
+    query = URL(await _connect_ws_url(stream)).query
+
+    assert query.get("include_timestamps") == ("true" if expected else None)
+    assert instance.capabilities.aligned_transcript == ("word" if expected else False)
+
+
 async def test_turn_prediction_passes_vad_fallback_options() -> None:
     options = {
         "vad_silence_threshold_secs": 2.0,
@@ -400,6 +426,30 @@ def test_turn_prediction_rejects_unsupported_models(model: str) -> None:
         instance.update_options(commit_strategy="turn_prediction", server_vad={})
     assert instance._opts.commit_strategy is NOT_GIVEN
     assert instance._opts.server_vad is NOT_GIVEN
+
+
+@pytest.mark.parametrize("threshold", [0.0, -0.1, float("nan")])
+def test_preflight_threshold_must_be_positive(threshold: float) -> None:
+    with pytest.raises(ValueError, match="preflight_threshold must be greater than 0"):
+        elevenlabs_stt.STT(
+            api_key="test-key",
+            model="scribe_v3_live",
+            commit_strategy="turn_prediction",
+            preflight_threshold=threshold,
+        )
+
+
+@pytest.mark.parametrize("strategy", ["manual", "vad"])
+def test_preflight_threshold_requires_turn_prediction(
+    strategy: elevenlabs_stt.CommitStrategy,
+) -> None:
+    with pytest.raises(ValueError, match="preflight_threshold requires commit_strategy"):
+        elevenlabs_stt.STT(
+            api_key="test-key",
+            model="scribe_v3_live",
+            commit_strategy=strategy,
+            preflight_threshold=0.7,
+        )
 
 
 @pytest.mark.parametrize("include_timestamps", [False, True])
@@ -606,6 +656,82 @@ def test_secondary_languages_ignored_for_batch_model(caplog: pytest.LogCaptureFi
     assert "only supported for realtime models" in caplog.text
 
 
+def test_multilang_mode_defaults_to_false() -> None:
+    instance = elevenlabs_stt.STT(api_key="test-key", model="scribe_v3_live")
+
+    assert instance._opts.multilang_mode is False
+
+
+def test_multilang_mode_can_be_enabled_for_scribe_v3_live() -> None:
+    instance = elevenlabs_stt.STT(api_key="test-key", model="scribe_v3_live", multilang_mode=True)
+
+    assert instance._opts.multilang_mode is True
+
+
+@pytest.mark.parametrize("model", ["scribe_v1", "scribe_v2", "scribe_v2_realtime", "scribe_v3"])
+def test_multilang_mode_rejects_unsupported_models(model: str) -> None:
+    with pytest.raises(ValueError, match="multilang_mode is only supported for scribe_v3_live"):
+        elevenlabs_stt.STT(api_key="test-key", model=model, multilang_mode=True)
+
+    assert elevenlabs_stt.STT(api_key="test-key", model=model, multilang_mode=False)
+
+
+async def test_connect_ws_includes_multilang_mode() -> None:
+    stream = _new_stream()
+    stream._opts.multilang_mode = True
+
+    assert URL(await _connect_ws_url(stream)).query["multilang_mode"] == "true"
+
+
+async def test_connect_ws_omits_multilang_mode_by_default() -> None:
+    assert "multilang_mode" not in await _connect_ws_url(_new_stream())
+
+
+async def test_update_options_sets_multilang_mode_and_reconnects_active_stream() -> None:
+    instance = elevenlabs_stt.STT(api_key="test-key", model="scribe_v3_live")
+    stream = _new_stream()
+    stream._opts = instance._opts
+    stream._reconnect_event = asyncio.Event()
+    instance._streams.add(stream)
+
+    instance.update_options(multilang_mode=True)
+    assert instance._opts.multilang_mode is True
+    assert stream._reconnect_event.is_set()
+    assert URL(await _connect_ws_url(stream)).query["multilang_mode"] == "true"
+
+    stream._reconnect_event.clear()
+    instance.update_options(multilang_mode=False)
+    assert stream._reconnect_event.is_set()
+    assert "multilang_mode" not in await _connect_ws_url(stream)
+
+
+async def test_stream_update_options_applies_multilang_mode_to_every_stream() -> None:
+    # streams share the STT's options, so a change on one stream must reconnect the others too
+    instance = elevenlabs_stt.STT(api_key="test-key", model="scribe_v3_live")
+    streams = [_new_stream(), _new_stream()]
+    for stream in streams:
+        stream._opts = instance._opts
+        stream._stt = instance
+        stream._reconnect_event = asyncio.Event()
+        instance._streams.add(stream)
+
+    streams[0].update_options(multilang_mode=True)
+    assert instance._opts.multilang_mode is True
+    for stream in streams:
+        assert stream._reconnect_event.is_set()
+        assert URL(await _connect_ws_url(stream)).query["multilang_mode"] == "true"
+
+
+def test_update_options_rejects_multilang_mode_on_unsupported_models() -> None:
+    instance = _stt()
+    with pytest.raises(ValueError, match="multilang_mode is only supported for scribe_v3_live"):
+        instance.update_options(multilang_mode=True)
+    assert instance._opts.multilang_mode is False
+
+    instance.update_options(multilang_mode=False)
+    assert instance._opts.multilang_mode is False
+
+
 async def test_connect_ws_requests_language_detection_when_no_language_is_pinned() -> None:
     url = await _connect_ws_url(_new_stream(language=None))
 
@@ -774,6 +900,222 @@ def _live_stream(
     # patched before the _run task gets its first tick, so no real socket is opened
     stream._connect_ws = _fake_connect  # type: ignore[method-assign]
     return stream
+
+
+def _turn_prediction_stt(**kwargs: Any) -> elevenlabs_stt.STT:
+    return elevenlabs_stt.STT(
+        api_key="test-key", model="scribe_v3_live", commit_strategy="turn_prediction", **kwargs
+    )
+
+
+def _attached_stream(instance: elevenlabs_stt.STT) -> elevenlabs_stt.SpeechStream:
+    stream = _new_stream()
+    stream._opts = instance._opts
+    stream._stt = instance
+    instance._streams.add(stream)
+    return stream
+
+
+async def test_connect_ws_sends_turn_thresholds() -> None:
+    instance = _turn_prediction_stt(end_of_turn_threshold=0.8, eager_end_of_turn_threshold=0.5)
+    query = URL(await _connect_ws_url(_attached_stream(instance))).query
+
+    assert query["end_of_turn_threshold"] == "0.8"
+    assert query["eager_end_of_turn_threshold"] == "0.5"
+
+
+async def test_connect_ws_omits_turn_thresholds_by_default() -> None:
+    url = await _connect_ws_url(_attached_stream(_turn_prediction_stt()))
+
+    assert "end_of_turn_threshold" not in url
+
+
+@pytest.mark.parametrize("option", ["end_of_turn_threshold", "eager_end_of_turn_threshold"])
+@pytest.mark.parametrize("strategy", [NOT_GIVEN, "manual", "vad"])
+def test_turn_thresholds_require_turn_prediction(option: str, strategy: Any) -> None:
+    with pytest.raises(ValueError, match=f"{option} requires commit_strategy"):
+        elevenlabs_stt.STT(
+            api_key="test-key", model="scribe_v3_live", commit_strategy=strategy, **{option: 0.8}
+        )
+
+
+@pytest.mark.parametrize(
+    "thresholds",
+    [
+        {"eager_end_of_turn_threshold": 0.95},  # above the server's default of 0.9
+        {"eager_end_of_turn_threshold": 0.8, "end_of_turn_threshold": 0.7},
+        {"eager_end_of_turn_threshold": float("nan")},
+    ],
+)
+def test_eager_threshold_cannot_exceed_end_of_turn_threshold(thresholds: dict) -> None:
+    with pytest.raises(ValueError, match="must be less than or equal to end_of_turn_threshold"):
+        _turn_prediction_stt(**thresholds)
+
+
+def test_eager_threshold_may_equal_end_of_turn_threshold() -> None:
+    instance = _turn_prediction_stt(end_of_turn_threshold=0.8, eager_end_of_turn_threshold=0.8)
+
+    assert instance._opts.eager_end_of_turn_threshold == 0.8
+
+
+@pytest.mark.parametrize(("preflight", "eager"), [(0.7, 0.7), (0.9, 0.9), (0.1, 0.3)])
+def test_preflight_threshold_is_a_deprecated_alias_for_the_eager_threshold(
+    preflight: float, eager: float, caplog: pytest.LogCaptureFixture
+) -> None:
+    # the server accepts no eager threshold under 0.3, so a lower value is raised to it
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.elevenlabs"):
+        instance = _turn_prediction_stt(preflight_threshold=preflight)
+
+    assert instance._opts.eager_end_of_turn_threshold == eager
+    assert "`preflight_threshold` parameter is deprecated" in caplog.text
+
+
+def test_eager_threshold_takes_precedence_over_preflight_threshold(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="livekit.plugins.elevenlabs"):
+        instance = _turn_prediction_stt(eager_end_of_turn_threshold=0.5, preflight_threshold=0.7)
+
+    assert instance._opts.eager_end_of_turn_threshold == 0.5
+    assert "`preflight_threshold` will be ignored" in caplog.text
+
+
+def test_preflight_threshold_cannot_exceed_end_of_turn_threshold() -> None:
+    with pytest.raises(ValueError, match="must be less than or equal to end_of_turn_threshold"):
+        _turn_prediction_stt(end_of_turn_threshold=0.7, preflight_threshold=0.8)
+
+
+async def test_update_options_sets_turn_thresholds_and_reconnects_active_stream() -> None:
+    instance = _turn_prediction_stt()
+    stream = _attached_stream(instance)
+
+    instance.update_options(end_of_turn_threshold=0.8, eager_end_of_turn_threshold=0.5)
+    assert stream._reconnect_event.is_set()
+    query = URL(await _connect_ws_url(stream)).query
+    assert query["end_of_turn_threshold"] == "0.8"
+    assert query["eager_end_of_turn_threshold"] == "0.5"
+
+    # streams share the STT's options, so a change on one stream goes through the STT
+    stream._reconnect_event.clear()
+    stream.update_options(eager_end_of_turn_threshold=0.6)
+    assert stream._reconnect_event.is_set()
+    assert instance._opts.eager_end_of_turn_threshold == 0.6
+
+
+def test_update_options_validates_turn_thresholds_before_changing_options() -> None:
+    instance = _turn_prediction_stt(end_of_turn_threshold=0.8, eager_end_of_turn_threshold=0.5)
+    stream = _attached_stream(instance)
+
+    with pytest.raises(ValueError, match="must be less than or equal to end_of_turn_threshold"):
+        # the stored eager threshold is checked against the new end of turn threshold
+        instance.update_options(end_of_turn_threshold=0.4, no_verbatim=True)
+    with pytest.raises(ValueError, match="requires commit_strategy"):
+        instance.update_options(commit_strategy="vad", eager_end_of_turn_threshold=0.6)
+
+    assert instance._opts.end_of_turn_threshold == 0.8
+    assert instance._opts.eager_end_of_turn_threshold == 0.5
+    assert instance._opts.no_verbatim is False
+    assert instance._opts.resolved_commit_strategy == "turn_prediction"
+    assert not stream._reconnect_event.is_set()
+
+
+async def test_turn_thresholds_are_not_sent_after_leaving_turn_prediction() -> None:
+    # the server rejects the session when they come with another commit strategy
+    instance = _turn_prediction_stt(end_of_turn_threshold=0.8, eager_end_of_turn_threshold=0.5)
+    stream = _attached_stream(instance)
+
+    instance.update_options(commit_strategy="vad")
+
+    assert "end_of_turn_threshold" not in await _connect_ws_url(stream)
+
+
+@pytest.mark.virtual_time
+async def test_eager_end_of_turn_and_turn_resumed_drive_preflight() -> None:
+    ws = _FakeWS()
+    stream = _live_stream(
+        ws,
+        model="scribe_v3_live",
+        commit_strategy="turn_prediction",
+        eager_end_of_turn_threshold=0.5,
+    )
+    try:
+        for message in (
+            # nothing to reply to before the turn has started
+            {"message_type": "eager_end_of_turn", "text": "move it", "turn_probability": 0.6},
+            {**_partial_transcript("move it to Wednesday"), "turn_probability": 0.3},
+            {
+                "message_type": "eager_end_of_turn",
+                "text": "move it to Wednesday",
+                "turn_probability": 0.55,
+            },
+            {"message_type": "turn_resumed", "text": "move it to Wednesday instead"},
+            {**_partial_transcript("move it to Wednesday instead of"), "turn_probability": 0.2},
+            {
+                "message_type": "eager_end_of_turn",
+                "text": "move it to Wednesday instead of Thursday",
+                "turn_probability": 0.7,
+            },
+            _committed_transcript("move it to Wednesday instead of Thursday"),
+            _committed_transcript("move it to Wednesday instead of Thursday", with_timestamps=True),
+        ):
+            ws.received.put_nowait(message)
+
+        events = [await asyncio.wait_for(anext(stream), timeout=1) for _ in range(8)]
+        event_type = stt.SpeechEventType
+        assert [
+            (event.type, event.alternatives[0].text if event.alternatives else "")
+            for event in events
+        ] == [
+            (event_type.START_OF_SPEECH, ""),
+            (event_type.INTERIM_TRANSCRIPT, "move it to Wednesday"),
+            (event_type.PREFLIGHT_TRANSCRIPT, "move it to Wednesday"),
+            (event_type.INTERIM_TRANSCRIPT, "move it to Wednesday instead"),
+            (event_type.INTERIM_TRANSCRIPT, "move it to Wednesday instead of"),
+            (event_type.PREFLIGHT_TRANSCRIPT, "move it to Wednesday instead of Thursday"),
+            (event_type.FINAL_TRANSCRIPT, "move it to Wednesday instead of Thursday"),
+            (event_type.END_OF_SPEECH, "move it to Wednesday instead of Thursday"),
+        ]
+    finally:
+        await stream.aclose()
+
+
+def test_eager_end_of_turn_waits_for_the_previous_segment_final() -> None:
+    # the preflight is appended to the finals the session already has, so one sent between
+    # the two copies of a commit would be missing that segment
+    stream = _new_stream(commit_strategy="turn_prediction", include_timestamps=True)
+    stream._opts.model_id = "scribe_v3_live"
+    eager = {"message_type": "eager_end_of_turn", "text": "and then", "turn_probability": 0.6}
+
+    stream._process_stream_event(_partial_transcript("first segment"))
+    stream._process_stream_event(_committed_transcript("first segment"))
+    stream._process_stream_event(eager)
+    assert stt.SpeechEventType.PREFLIGHT_TRANSCRIPT not in [e.type for e in stream._event_ch.events]
+
+    stream._process_stream_event(_committed_transcript("first segment", with_timestamps=True))
+    stream._process_stream_event(_partial_transcript("and then"))
+    stream._process_stream_event(eager)
+    assert stream._event_ch.events[-1].type == stt.SpeechEventType.PREFLIGHT_TRANSCRIPT
+
+
+def test_forced_commit_guard_follows_end_of_turn_threshold() -> None:
+    opts = _turn_prediction_stt(end_of_turn_threshold=0.7)._opts
+    detection = TurnDetection(opts=opts, vad=None, on_end_of_speech=lambda: None)
+    detection._vad_speaking = True
+
+    def _is_forced_commit(probability: float) -> bool:
+        detection._audio_duration_since_commit = 36.0
+        detection._last_turn_probability = probability
+        return detection._classify_commit(has_text=True)[0]
+
+    assert _is_forced_commit(0.6) is True
+    # at or above the configured threshold the server committed because the turn ended
+    assert _is_forced_commit(0.75) is False
+
+    # the threshold is not sent under another strategy, so the guard is back to the default
+    opts.commit_strategy = "vad"
+    assert _is_forced_commit(0.75) is True
+    opts.commit_strategy = "turn_prediction"
+    assert _is_forced_commit(0.75) is False
 
 
 # Scribe rejects a commit with less audio than this since the previous one
@@ -1313,6 +1655,7 @@ async def test_stream_closes_dangling_partial_after_optional_committed_turn(
         await _wait_until(lambda: bool(ws.sent))
         if after_commit:
             ws.received.put_nowait(_committed_transcript("Tell me a story."))
+            ws.received.put_nowait(_committed_transcript("Tell me a story.", with_timestamps=True))
             await _wait_until(
                 lambda: any(event.type == stt.SpeechEventType.END_OF_SPEECH for event in events)
             )
@@ -1332,8 +1675,9 @@ async def test_stream_closes_dangling_partial_after_optional_committed_turn(
         ]
         assert events[-1].alternatives == []
 
-        ws.received.put_nowait(_committed_transcript(""))
-        ws.received.put_nowait(_committed_transcript("Next real turn"))
+        for text in ("", "Next real turn"):
+            ws.received.put_nowait(_committed_transcript(text))
+            ws.received.put_nowait(_committed_transcript(text, with_timestamps=True))
         await _wait_until(
             lambda: any(
                 event.type == stt.SpeechEventType.FINAL_TRANSCRIPT
@@ -1508,6 +1852,10 @@ async def test_reconnect_balances_old_turn_before_new_partial(
         )
         if old_final_delivered:
             sockets[0].received.put_nowait(_committed_transcript("old turn"))
+            if commit_strategy == "turn_prediction":
+                sockets[0].received.put_nowait(
+                    _committed_transcript("old turn", with_timestamps=True)
+                )
             await _wait_until(
                 lambda: bool(events) and events[-1].type != stt.SpeechEventType.INTERIM_TRANSCRIPT
             )
@@ -2012,7 +2360,8 @@ def test_provider_error_content_stays_in_pii_attributes(
     assert exc.value.__suppress_context__
     assert len(caplog.records) == 1
     record = caplog.records[0]
-    assert record.getMessage() == f"ElevenLabs STT error [{message_type}]"
+    assert record.getMessage() == "ElevenLabs STT returned an error"
+    assert record.__dict__["message_type"] == message_type
     assert record.__dict__["lk.pii.data"] == payload
     assert record.exc_info is None
 

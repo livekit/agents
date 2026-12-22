@@ -111,7 +111,9 @@ class Agent:
         self._expressive: NotGivenOr[bool | ExpressiveOptions] = expressive
 
         self._allow_interruptions: NotGivenOr[bool] = NOT_GIVEN
-        self._interruption_detection: NotGivenOr[Literal["adaptive", "vad"]] = NOT_GIVEN
+        self._interruption_detection: NotGivenOr[
+            Literal["adaptive", "vad"] | inference.InterruptionDetector
+        ] = NOT_GIVEN
         if is_given(raw_interruption := turn_handling.get("interruption", NOT_GIVEN)):
             if "enabled" in raw_interruption:
                 self._allow_interruptions = raw_interruption["enabled"]
@@ -136,7 +138,7 @@ class Agent:
         if self._mcp_servers:
             logger.warning(
                 "passing MCP servers to AgentSession or Agent is deprecated "
-                "and will be removed in a future version. Use `MCPToolset` instead."
+                "and will be removed in a future version. Use `MCPToolset` instead"
             )
         self._activity: AgentActivity | None = None
 
@@ -179,7 +181,9 @@ class Agent:
         return _ReadOnlyChatContext(self._chat_ctx.items)
 
     @property
-    def interruption_detection(self) -> NotGivenOr[Literal["adaptive", "vad"]]:
+    def interruption_detection(
+        self,
+    ) -> NotGivenOr[Literal["adaptive", "vad"] | inference.InterruptionDetector]:
         return self._interruption_detection
 
     @property
@@ -348,6 +352,10 @@ class Agent:
 
         This is a good opportunity to update the chat context or edit the new message before it is
         sent to the LLM.
+
+        In a pipeline session, raise ``StopResponse`` to discard this turn. The session cancels
+        any preemptive reply for the turn and leaves the message out of conversation history.
+        The session may still emit ``user_input_transcribed``.
         """
         pass
 
@@ -1023,7 +1031,8 @@ class AgentTask(Agent, Generic[TaskResult_T]):
             # if the asyncio.Task running the InlineTask completes before the InlineTask itself, log
             # an error and attempt to recover by terminating the InlineTask.
             logger.error(
-                f"The asyncio.Task finished before {self.__class__.__name__} was completed."
+                "task ended before the agent task completed",
+                extra={"agent_task": self.__class__.__name__},
             )
 
             self.complete(
@@ -1051,8 +1060,11 @@ class AgentTask(Agent, Generic[TaskResult_T]):
                 and not old_activity.llm.capabilities.manual_function_calls
             ):
                 logger.error(
-                    f"Realtime model '{old_activity.llm.label}' does not support resuming function calls from chat context, "
-                    "using AgentTask inside a function tool may have unexpected behavior."
+                    "realtime model cannot resume tool calls from chat context",
+                    extra={
+                        "model": old_activity.llm.label,
+                        "hint": "avoid using AgentTask inside a tool with this model",
+                    },
                 )
 
             # TODO(theomonnom): could the RunResult watcher & the blocked_tasks share the same logic?
@@ -1130,7 +1142,9 @@ class AgentTask(Agent, Generic[TaskResult_T]):
                         try:
                             await asyncio.shield(pending_on_enter_task)
                         except BaseException:
-                            logger.exception("error in on_enter task of agent %s", self.id)
+                            logger.exception(
+                                "agent on_enter task failed", extra={"agent_id": self.id}
+                            )
 
                     if session._closing and self._activity is None:
                         # the activity never started (session closing), skip the handoff;
@@ -1138,8 +1152,8 @@ class AgentTask(Agent, Generic[TaskResult_T]):
                         pass
                     elif session.current_agent != self:
                         logger.warning(
-                            f"{self.__class__.__name__} completed, but the agent has changed in the meantime. "
-                            "Ignoring handoff to the previous agent, likely due to `AgentSession.update_agent` being invoked."
+                            "agent task completed after the active agent changed; skipping handoff",
+                            extra={"agent_task": self.__class__.__name__},
                         )
                         await old_activity.aclose()
                     else:
