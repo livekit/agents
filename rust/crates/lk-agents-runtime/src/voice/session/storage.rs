@@ -107,7 +107,7 @@ impl SessionStorage {
             namespace.storage().await?,
             thread_id.clone(),
             self.partition_key.clone(),
-            history,
+            history.clone(),
             cx.clone(),
             activation,
         )
@@ -119,7 +119,7 @@ impl SessionStorage {
             activation: store.activation(),
             owns_activation: false,
             session_sink: parking_lot::Mutex::new(Some(session_sink)),
-            history: store.initial_history(),
+            history: history.or_else(|| store.initial_history()),
             partition_key: Some(Partition {
                 namespace: Arc::clone(namespace),
                 thread_id: thread_id.clone(),
