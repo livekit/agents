@@ -271,6 +271,17 @@ XAIChatModels = Literal[
     "grok-2-1212",
 ]
 
+# The VLM Run gateway's chat models that accept text-only requests
+# (GET https://gateway.vlm.run/openai/models: task "chat" and capabilities.supports_text_only)
+VLMRunChatModels = Literal[
+    "qwen/qwen3.8-27b",
+    "qwen/qwen4-35b-a3b",
+    "qwen/qwen3.5-0.8b",
+    "google/gemma4-26b-a4b-it",
+    "google/diffusiongemma-26b-a4b-it",
+    "thinkingmachines/inkling-2-mini",
+]
+
 SambaNovaChatModels = Literal[
     "DeepSeek-R1-0528",
     "DeepSeek-V3-0324",

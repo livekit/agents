@@ -552,3 +552,175 @@ async def test_realtime_unheard_results_note_keeps_items_only_the_model_has() ->
     (synced,) = session.update_chat_ctx.call_args.args
     assert [i.id for i in synced.items][0] == caller_turn.id
     assert synced.items[-1].text_content == "note"
+
+
+class _VLMRunTransport(httpx2.AsyncBaseTransport):
+    def __init__(self) -> None:
+        self.requests: list[httpx2.Request] = []
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        await request.aread()
+        self.requests.append(request)
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, content=_SSE, request=request
+        )
+
+
+@pytest.fixture
+def vlmrun_transport(monkeypatch: pytest.MonkeyPatch) -> _VLMRunTransport:
+    from livekit.plugins.openai import llm as openai_llm
+
+    transport = _VLMRunTransport()
+
+    class _Client(httpx2.AsyncClient):
+        def __init__(self, **kwargs: Any) -> None:
+            kwargs.pop("limits", None)
+            super().__init__(transport=transport, **kwargs)
+
+    monkeypatch.setattr(openai_llm.httpx, "AsyncClient", _Client)
+    monkeypatch.setenv("VLMRUN_API_KEY", "vlm-env")
+    return transport
+
+
+async def _vlmrun_request(
+    transport: _VLMRunTransport, ctx: ChatContext, **chat_kwargs: Any
+) -> httpx2.Request:
+    llm = LLM.with_vlmrun()
+    try:
+        async with llm.chat(chat_ctx=ctx, **chat_kwargs) as stream:
+            async for _ in stream:
+                pass
+    finally:
+        await llm.aclose()
+    return transport.requests[-1]
+
+
+def _user_ctx() -> ChatContext:
+    ctx = ChatContext()
+    ctx.add_message(role="user", content="hi")
+    return ctx
+
+
+async def test_with_vlmrun_route_key_and_client_header(vlmrun_transport: _VLMRunTransport) -> None:
+    req = await _vlmrun_request(vlmrun_transport, _user_ctx())
+    assert str(req.url) == "https://gateway.vlm.run/openai/chat/completions"
+    assert req.headers["authorization"] == "Bearer vlm-env"
+    assert req.headers["x-vlmrun-client"].startswith("livekit-agents/")
+    body = json.loads(req.content)
+    assert body["model"] == "qwen/qwen4-35b-a3b", "default model"
+    assert "temperature" not in body, "unset sampling fields are not sent"
+
+
+def test_with_vlmrun_lists_the_gateway_chat_models() -> None:
+    from typing import get_args
+
+    from livekit.plugins.openai.models import VLMRunChatModels
+
+    # task "chat" on GET https://gateway.vlm.run/openai/models, 2026-12-14; the hosted
+    # Gemini, Kimi, MiniMax and Muse models are left out for now, at VLM Run's request
+    models = get_args(VLMRunChatModels)
+    assert "qwen/qwen4-35b-a3b" in models
+    assert not [
+        m for m in models if m.startswith(("google/gemini", "moonshotai/", "minimax/", "meta/"))
+    ]
+
+
+def test_with_vlmrun_requires_a_key_only_without_a_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    import openai
+
+    monkeypatch.delenv("VLMRUN_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="VLMRUN_API_KEY"):
+        LLM.with_vlmrun()
+    client = openai.AsyncClient(api_key="vlm-own", base_url="https://gateway.vlm.run/openai")
+    assert LLM.with_vlmrun(client=client)._client is client
+
+
+async def test_with_vlmrun_greeting_gets_a_placeholder_user_turn(
+    vlmrun_transport: _VLMRunTransport,
+) -> None:
+    ctx = ChatContext()
+    ctx.add_message(role="system", content="Greet the user.")
+    ctx.add_message(role="assistant", content="Hello!")
+    messages = json.loads((await _vlmrun_request(vlmrun_transport, ctx)).content)["messages"]
+    assert [m["role"] for m in messages] == ["system", "user", "assistant"]
+    assert messages[1]["content"] == "(empty)"
+    assert len(ctx.items) == 2, "the caller's context is not modified"
+
+
+async def test_with_vlmrun_later_instructions_stay_after_the_history(
+    vlmrun_transport: _VLMRunTransport,
+) -> None:
+    ctx = ChatContext()
+    ctx.add_message(role="system", content="Be terse.")
+    ctx.add_message(role="user", content="hi")
+    ctx.add_message(role="assistant", content="hello")
+    ctx.add_message(role="system", content="Say goodbye.")
+    messages = json.loads((await _vlmrun_request(vlmrun_transport, ctx)).content)["messages"]
+    assert [m["role"] for m in messages] == ["system", "user", "assistant", "user"]
+    assert "Say goodbye." in messages[-1]["content"]
+
+
+async def test_with_vlmrun_timeout_outlasts_the_gateway_first_token_deadline(
+    vlmrun_transport: _VLMRunTransport,
+) -> None:
+    from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS
+
+    req = await _vlmrun_request(vlmrun_transport, _user_ctx())
+    assert req.extensions["timeout"]["read"] > 60
+    req = await _vlmrun_request(
+        vlmrun_transport, _user_ctx(), conn_options=DEFAULT_API_CONNECT_OPTIONS
+    )
+    assert req.extensions["timeout"]["read"] > 60, "an AgentSession passes the framework default"
+    req = await _vlmrun_request(
+        vlmrun_transport, _user_ctx(), conn_options=APIConnectOptions(timeout=10.0)
+    )
+    assert req.extensions["timeout"]["read"] == 10.0, "an explicit timeout is kept"
+    req = await _vlmrun_request(vlmrun_transport, _user_ctx(), conn_options=APIConnectOptions())
+    assert req.extensions["timeout"]["read"] == APIConnectOptions().timeout, (
+        "an explicit APIConnectOptions() equal to the default keeps the framework timeout"
+    )
+
+
+async def test_with_vlmrun_developer_message_goes_out_as_the_system_preamble(
+    vlmrun_transport: _VLMRunTransport,
+) -> None:
+    # the gateway answers role "developer" with 400 "Input should be 'system', 'user', ..."
+    ctx = ChatContext()
+    ctx.add_message(role="developer", content="Be terse.")
+    ctx.add_message(role="user", content="hi")
+    messages = json.loads((await _vlmrun_request(vlmrun_transport, ctx)).content)["messages"]
+    assert [m["role"] for m in messages] == ["system", "user"]
+    assert messages[0]["content"] == "Be terse."
+
+
+def test_with_vlmrun_rejects_a_sampling_field_the_model_does_not_take(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLMRUN_API_KEY", "vlm-env")
+    model = "google/diffusiongemma-26b-a4b-it"
+    with pytest.raises(ValueError, match="does not accept 'temperature'"):
+        LLM.with_vlmrun(model=model, temperature=0.2)
+    LLM.with_vlmrun(model=model, top_p=0.9)
+    LLM.with_vlmrun(model="qwen/qwen3.8-27b", temperature=0.2, top_p=0.9)
+
+
+async def test_with_vlmrun_sends_tools_without_strict_schemas(
+    vlmrun_transport: _VLMRunTransport,
+) -> None:
+    from livekit.agents.llm import function_tool
+
+    @function_tool
+    async def look_up(city: str, days: int = 1) -> str:
+        """Look up the weather.
+
+        Args:
+            city: The city.
+            days: How many days.
+        """
+        return "sunny"
+
+    req = await _vlmrun_request(vlmrun_transport, _user_ctx(), tools=[look_up])
+    (tool,) = json.loads(req.content)["tools"]
+    assert tool["function"]["name"] == "look_up"
+    assert not tool["function"].get("strict"), "the gateway's models take plain JSON schemas"
+    assert tool["function"]["parameters"]["required"] == ["city"], "days keeps its default"
