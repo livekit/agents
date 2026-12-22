@@ -4,7 +4,7 @@ from dotenv import load_dotenv
 from support_agent import SUMMARY_INSTRUCTIONS, SupportAgent, start_session
 
 from livekit.agents import AgentServer, JobContext, cli
-from livekit.agents.workflows import WarmTransferResult, WarmTransferTask
+from livekit.agents.beta.workflows import WarmTransferResult, WarmTransferTask
 
 load_dotenv()
 
