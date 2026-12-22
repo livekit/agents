@@ -41,6 +41,8 @@ const RESPONSE_CAPACITY: usize = 64;
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
 /// How often a subscription to an open task looks again for a stream not created yet, for up to
 /// `SETTLE`.
+/// An SSE comment: a client ignores it, and writing it tells whether the client is still there.
+const KEEP_ALIVE_COMMENT: &str = ": keep-alive\n\n";
 const CREATE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What a sent message's turn runs its handler in.
@@ -392,10 +394,13 @@ impl Inner {
         let created_by = self.clock.now().saturating_add(SETTLE);
         let mut offset = offset.unwrap_or_else(|| task_streams::START.to_owned());
         let mut last = Last::Other;
+        // Whether the response has begun. Until it has, a read does not wait: a refusal, a bad
+        // offset or a stream that never appears is answered as an error before any event.
+        let mut started = false;
         loop {
             let batch = tokio::select! {
                 () = sender.closed() => return Ok(()),
-                batch = streams.read(&task.id, &offset, live) => batch,
+                batch = streams.read(&task.id, &offset, live && started) => batch,
             };
             let batch = match batch {
                 Ok(batch) => batch,
@@ -427,6 +432,18 @@ impl Inner {
                     _ => Last::Other,
                 };
                 sender.send(Ok(wire::success(id.clone(), record, Some(&cursor)))).await;
+                started = true;
+            }
+            // Nothing yet, and the task goes on: the response begins with a keep-alive, so the
+            // caller has its head while the stream is waited on.
+            if !started && live && idle && !batch.closed {
+                let comment = DoorFrame {
+                    json: String::new(),
+                    sse: KEEP_ALIVE_COMMENT.into(),
+                    is_error: false,
+                };
+                sender.send(Ok(comment)).await;
+                started = true;
             }
             offset = batch.next;
             let row = if batch.closed || idle || matches!(last, Last::Question(_)) {

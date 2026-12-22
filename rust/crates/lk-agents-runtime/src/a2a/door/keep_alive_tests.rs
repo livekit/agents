@@ -2,11 +2,19 @@
 
 use super::*;
 
+// A gate each: one test's turn must not be let go by the other's.
 static IDLE_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+static END_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
 
 host!(IdleHost, |_ctx, turn| {
     turn.progress("started".into()).await;
     IDLE_GATE.acquire().await.unwrap().forget();
+    HandlerOutput { output: Some(json!("done")), ..Default::default() }
+});
+
+host!(EndHost, |_ctx, turn| {
+    turn.progress("started".into()).await;
+    END_GATE.acquire().await.unwrap().forget();
     HandlerOutput { output: Some(json!("done")), ..Default::default() }
 });
 
@@ -51,16 +59,22 @@ async fn a_subscription_resuming_at_a_quiet_end_notices_its_client_left() {
 /// A subscription to a running task with nothing new, from its start or from its last cursor,
 /// whose client leaves after the replayed events, if any.
 async fn quiet_subscription_left(at_end: bool) {
+    let (host, gate): (Arc<dyn TurnHost>, _) =
+        if at_end { (Arc::new(EndHost), &END_GATE) } else { (Arc::new(IdleHost), &IDLE_GATE) };
     let store = Backend::streaming_store().await;
     let clock = Arc::new(lk_agents_abi::VirtualClock::new());
     let mut env = lk_agents_net::env::ProcessEnv::current_runtime();
     env.clock = clock.clone();
-    let door =
-        Door::new(&env, store.namespace.clone(), config(), Arc::new(IdleHost), None).unwrap();
+    let door = Door::new(&env, store.namespace.clone(), config(), host, None).unwrap();
     let sent = door.dispatch(body("SendStreamingMessage", json!({"message": {"messageId": "go", "role": "ROLE_USER", "parts": [{"text": "go"}]}})), principal(true), None, None, None, None, None).await;
     let task = frame_of(&sent.next().await.unwrap().unwrap()).1["task"].clone();
     // Started: the task's stream holds its events, and nothing follows until the gate opens.
-    let (cursor, _) = frame_of(&sent.next().await.unwrap().unwrap());
+    let cursor = loop {
+        let (cursor, result) = frame_of(&sent.next().await.unwrap().unwrap());
+        if result.to_string().contains("started") {
+            break cursor;
+        }
+    };
 
     let authorization = thread_authorization("customer:42");
     let mut params = json!({"id": task["id"], "contextId": task["contextId"]});
@@ -93,8 +107,12 @@ async fn quiet_subscription_left(at_end: bool) {
             tokio::task::yield_now().await;
         }
         leaving.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Resuming at the end, the response begins at once: no time passes. Otherwise it
+        // writes again only once `KEEP_ALIVE` passes with nothing to send.
         loop {
-            clock.advance(Duration::from_secs(1));
+            if !at_end {
+                clock.advance(Duration::from_secs(1));
+            }
             tokio::task::yield_now().await;
         }
     };
@@ -106,8 +124,9 @@ async fn quiet_subscription_left(at_end: bool) {
     })
     .await
     .expect("the subscription ends once its client left");
-    assert!(ended.is_err(), "a write after the client left failed");
-    IDLE_GATE.add_permits(1);
+    let failed = ended.expect_err("a write after the client left fails").to_string();
+    assert!(failed.contains("the client left"), "{failed}");
+    gate.add_permits(1);
     while sent.next().await.unwrap().is_some() {}
     door.aclose().await;
     store.close().await;

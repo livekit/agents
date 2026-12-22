@@ -168,7 +168,9 @@ once as without durable streams; one that stays behind for five seconds in all i
 an error, and resumes from its last cursor. A resent message's caller has no cursor and is
 detached at once, as without durable streams. An answer another answer beat is paced the same
 way, but its events have no cursor either: once detached, it recovers with `GetTask`. An event stream with nothing to send for 15 seconds sends an SSE comment
-(`: keep-alive`), so a subscription whose caller left ends even while its task is quiet. Without durable streams, events have no cursor: reconnect with
+(`: keep-alive`), so a subscription whose caller left ends even while its task is quiet; a
+subscription with nothing to replay to a running task begins with one, once the task, the
+stream and the offset are known good, so a refusal is still one JSON body. Without durable streams, events have no cursor: reconnect with
 `GetTask` to recover the current state/output, not past chunks. A public tool feed needs its own authorization,
 filtering and reconnect contract; the admin journal is not that feed.
 

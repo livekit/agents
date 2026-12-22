@@ -17,7 +17,6 @@ type Headers = Vec<(Vec<u8>, Vec<u8>)>;
 /// An event stream with nothing to send this long writes an SSE comment: a client that left is
 /// noticed only by a write failing, so a subscription to a quiet task still ends with its caller.
 const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
-const KEEP_ALIVE_COMMENT: &[u8] = b": keep-alive\n\n";
 
 enum Route {
     Card,
@@ -147,41 +146,19 @@ async fn rpc<E: HttpExchange>(
             Some(cx),
         )
         .await;
-    // A refusal comes before any wait. A streaming method quiet past `KEEP_ALIVE` (a subscription
-    // resuming at the end of a quiet task) starts its event stream with a keep-alive, so a client
-    // that leaves before the first event is noticed too.
-    // The node's deadline for the response head, when it sets one, comes first.
-    let head_by = match serving.request.timeout_ms {
-        0 => KEEP_ALIVE,
-        ms => KEEP_ALIVE.min(std::time::Duration::from_millis(ms) / 2),
+    let first = match responses.next().await {
+        Ok(Some(first)) => first,
+        Ok(None) => return Err(HostError::new("the A2A door produced no response")),
+        Err(DoorError::Auth(refused)) => return refuse(exchange, &refused).await,
+        Err(DoorError::Storage(error)) => return Err(HostError::new(error.to_string())),
     };
-    let first = if responses.streaming() {
-        lk_agents_abi::timeout(&*door.env.clock, head_by, responses.next()).await.ok()
-    } else {
-        Some(responses.next().await)
-    };
-    let mut pending = match first {
-        Some(first) => {
-            let first = match first {
-                Ok(Some(first)) => first,
-                Ok(None) => return Err(HostError::new("the A2A door produced no response")),
-                Err(DoorError::Auth(refused)) => return refuse(exchange, &refused).await,
-                Err(DoorError::Storage(error)) => return Err(HostError::new(error.to_string())),
-            };
-            if !responses.streaming() || first.is_error {
-                return answer(exchange, 200, first.json, headers).await;
-            }
-            Some(first)
-        }
-        None => None,
-    };
+    if !responses.streaming() || first.is_error {
+        return answer(exchange, 200, first.json, headers).await;
+    }
     headers.push((b"content-type".to_vec(), b"text/event-stream".to_vec()));
     headers.push((b"cache-control".to_vec(), b"no-cache".to_vec()));
     send(exchange, ExchangeMessage::Start { status: 200, headers }).await?;
-    if pending.is_none() {
-        send(exchange, ExchangeMessage::Body { data: KEEP_ALIVE_COMMENT.to_vec(), more: true })
-            .await?;
-    }
+    let mut pending = Some(first);
     loop {
         let frame = match pending.take() {
             Some(frame) => frame,
@@ -193,7 +170,7 @@ async fn rpc<E: HttpExchange>(
                     {
                         Ok(next) => break next,
                         Err(_) => {
-                            let data = KEEP_ALIVE_COMMENT.to_vec();
+                            let data = super::KEEP_ALIVE_COMMENT.as_bytes().to_vec();
                             send(exchange, ExchangeMessage::Body { data, more: true }).await?;
                         }
                     }

@@ -106,7 +106,7 @@ async fn frozen(host: Arc<dyn TurnHost>) -> (Store, Door, Arc<lk_agents_abi::Vir
     let clock = Arc::new(lk_agents_abi::VirtualClock::new());
     let mut env = lk_agents_net::env::ProcessEnv::current_runtime();
     env.clock = clock.clone();
-    let store = Backend::streaming_store_with(&env).await;
+    let store = Backend::streaming_store_long_leased(&env).await;
     let door = Door::new(&env, store.namespace.clone(), config(), host, None).unwrap();
     (store, door, clock)
 }
@@ -739,6 +739,10 @@ async fn frames(door: &Door, method: &str, params: Value) -> Vec<(Option<String>
     let mut frames = Vec::new();
     let next = async {
         while let Some(frame) = response.next().await.unwrap() {
+            // A keep-alive carries no result.
+            if frame.json.is_empty() {
+                continue;
+            }
             let cursor =
                 frame.sse.lines().find_map(|line| line.strip_prefix("id: ")).map(str::to_owned);
             let envelope: JsonRpcResponse = serde_json::from_str(&frame.json).unwrap();
@@ -760,8 +764,7 @@ fn state(event: &Value) -> Option<&str> {
 /// the stored status all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscription_ends_at_a_terminal_task_whose_stream_is_open() {
-    let store = Backend::streaming_store().await;
-    let door = door(&store, Arc::new(AskingHost));
+    let (store, door, clock) = frozen(Arc::new(AskingHost)).await;
     let sent = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
     let task = sent[0].1["task"].clone();
     let reference = json!({"id": task["id"], "contextId": task["contextId"]});
@@ -769,7 +772,7 @@ async fn a_subscription_ends_at_a_terminal_task_whose_stream_is_open() {
     assert!(sent.iter().all(|(cursor, _)| cursor.is_some()));
     let canceled = frames(&door, "CancelTask", reference.clone()).await;
     assert_eq!(canceled[0].1["status"]["state"], "TASK_STATE_CANCELED");
-    let replay = frames(&door, "SubscribeToTask", reference).await;
+    let replay = frames_settled(&door, &clock, "SubscribeToTask", reference).await;
     let (kept, last) = replay.split_at(replay.len() - 1);
     assert_eq!(kept, &sent[..]);
     assert_eq!(last[0].0, None);
@@ -976,13 +979,13 @@ async fn a_replay_ending_at_an_answered_question_sends_the_stored_one() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answer_to_a_question_the_stream_lacks_closes_it_at_the_gap() {
     use lk_agents_abi::storage::Storage as _;
-    let store = Backend::streaming_store().await;
-    let door = door(&store, Arc::new(AskingTwiceHost));
+    let (store, door, clock) = frozen(Arc::new(AskingTwiceHost)).await;
     let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
     let task = asked[0].1["task"].clone();
     let answer = |id: &str| json!({"message": {"messageId": id, "contextId": task["contextId"], "taskId": task["id"], "role": "ROLE_USER", "parts": [{"text": "Ada"}]}});
     // The first answer's turn, on a worker that keeps no streams, asks the second question.
-    let env = lk_agents_net::env::ProcessEnv::current_runtime();
+    let mut env = lk_agents_net::env::ProcessEnv::current_runtime();
+    env.clock = clock.clone();
     let local = Some(lk_agents_abi::storage::LocalStorageOptions {
         directory: Some(store.dir.as_ref().unwrap().display().to_string()),
         project_id: "default".into(),
@@ -994,7 +997,7 @@ async fn an_answer_to_a_question_the_stream_lacks_closes_it_at_the_gap() {
     let other = Door::new(&env, plain.clone(), config(), Arc::new(AskingTwiceHost), None).unwrap();
     frames(&other, "SendStreamingMessage", answer("first")).await;
 
-    let second = frames(&door, "SendStreamingMessage", answer("second")).await;
+    let second = frames_settled(&door, &clock, "SendStreamingMessage", answer("second")).await;
     assert!(second.iter().all(|(cursor, _)| cursor.is_none()), "{second:?}");
     let kept = store.namespace.task_streams().await.unwrap().unwrap();
     let id = task["id"].as_str().unwrap();
@@ -1032,8 +1035,7 @@ async fn a_resent_message_does_not_write_its_task_stream_again() {
 /// stops at the gap, with the task's stored status.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_continuation_does_not_append_across_an_open_gap() {
-    let store = Backend::streaming_store().await;
-    let door = door(&store, Arc::new(AskingHost));
+    let (store, door, clock) = frozen(Arc::new(AskingHost)).await;
     let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
     let task = asked[0].1["task"].clone();
     let (id, context) = (task["id"].as_str().unwrap(), task["contextId"].as_str().unwrap());
@@ -1048,7 +1050,9 @@ async fn a_continuation_does_not_append_across_an_open_gap() {
     let answered = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "answer", "contextId": context, "taskId": id, "role": "ROLE_USER", "parts": [{"text": "Ada"}]}})).await;
     assert!(answered.iter().all(|(cursor, _)| cursor.is_none()), "{answered:?}");
     assert_eq!(state(&answered.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
-    let replay = frames(&door, "SubscribeToTask", json!({"id": id, "contextId": context})).await;
+    let replay =
+        frames_settled(&door, &clock, "SubscribeToTask", json!({"id": id, "contextId": context}))
+            .await;
     let (kept, last) = replay.split_at(replay.len() - 1);
     assert_eq!(kept.len(), asked.len() + 1);
     assert_eq!(kept[..asked.len()], asked[..]);
@@ -1094,6 +1098,25 @@ host!(GatedHost, |_ctx, turn| {
     LIVE_GATE.acquire().await.unwrap().forget();
     HandlerOutput { output: Some(json!("done")), ..Default::default() }
 });
+
+/// [`frames`], the clock moving along while the response is waited on, for one that waits out
+/// `SETTLE`. Its store's leases are long, so they are not outrun.
+async fn frames_settled(
+    door: &Door,
+    clock: &lk_agents_abi::VirtualClock,
+    method: &str,
+    params: Value,
+) -> Vec<(Option<String>, Value)> {
+    let response = frames(door, method, params);
+    tokio::pin!(response);
+    loop {
+        tokio::select! {
+            biased;
+            frames = &mut response => return frames,
+            () = tokio::task::yield_now() => clock.advance(Duration::from_millis(100)),
+        }
+    }
+}
 
 /// A frame's cursor and result.
 fn frame_of(frame: &lk_agents_abi::a2a::door::DoorFrame) -> (Option<String>, Value) {
