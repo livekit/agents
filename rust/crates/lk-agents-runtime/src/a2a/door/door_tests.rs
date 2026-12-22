@@ -101,6 +101,16 @@ fn door(store: &Store, host: Arc<dyn TurnHost>) -> Door {
     Door::new(&env, store.namespace.clone(), config(), host, None).unwrap()
 }
 
+/// A streaming store and a door on a virtual clock that moves only when the test moves it.
+async fn frozen(host: Arc<dyn TurnHost>) -> (Store, Door, Arc<lk_agents_abi::VirtualClock>) {
+    let clock = Arc::new(lk_agents_abi::VirtualClock::new());
+    let mut env = lk_agents_net::env::ProcessEnv::current_runtime();
+    env.clock = clock.clone();
+    let store = Backend::streaming_store_with(&env).await;
+    let door = Door::new(&env, store.namespace.clone(), config(), host, None).unwrap();
+    (store, door, clock)
+}
+
 fn config() -> DoorConfig {
     DoorConfig {
         partition_key: "desk".into(),
@@ -772,16 +782,14 @@ async fn a_subscription_ends_at_a_terminal_task_whose_stream_is_open() {
 /// question at once: it does not wait out a long-poll first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subscription_resuming_at_the_question_ends_at_once() {
-    let store = Backend::streaming_store().await;
-    let door = door(&store, Arc::new(AskingHost));
+    // On a clock that never moves, a long-poll would never end.
+    let (store, door, _clock) = frozen(Arc::new(AskingHost)).await;
     let sent = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
     let task = sent[0].1["task"].clone();
     let (question, at) = sent.last().unwrap();
     assert_eq!(state(at), Some("TASK_STATE_INPUT_REQUIRED"));
     let resume = json!({"id": task["id"], "contextId": task["contextId"], "offset": question.clone().unwrap()});
-    let started = std::time::Instant::now();
     let resumed = frames(&door, "SubscribeToTask", resume).await;
-    assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
     assert_eq!(resumed.len(), 1);
     assert_eq!(resumed[0].0, None);
     assert_eq!(state(&resumed[0].1), Some("TASK_STATE_INPUT_REQUIRED"));
@@ -1055,8 +1063,8 @@ async fn a_continuation_does_not_append_across_an_open_gap() {
 /// sent as the observer makes room, never detached for arriving at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_kept_batch_waits_for_a_slow_reader_instead_of_detaching_it() {
-    let store = Backend::streaming_store().await;
-    let door = door(&store, Arc::new(BurstHost));
+    // On a clock that never moves, the reader is slow only in turns, never for `ROOM_WAIT`.
+    let (store, door, _clock) = frozen(Arc::new(BurstHost)).await;
     let response = door
         .dispatch(body("SendStreamingMessage", json!({"message": {"messageId": "go", "role": "ROLE_USER", "parts": [{"text": "go"}]}})), principal(true), None, None, None, None, None)
         .await;
@@ -1066,7 +1074,10 @@ async fn a_kept_batch_waits_for_a_slow_reader_instead_of_detaching_it() {
             let envelope: JsonRpcResponse = serde_json::from_str(&frame.json).unwrap();
             assert!(envelope.error.is_none(), "{:?}", envelope.error);
             results.push(serde_json::to_value(envelope.result.unwrap()).unwrap());
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            // Slow: the writer fills the response while the reader stands aside.
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
         }
     };
     tokio::time::timeout(Duration::from_secs(60), read).await.expect("the response ends");

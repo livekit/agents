@@ -187,16 +187,22 @@ async fn a_question_kept_while_its_answer_waits_is_found() {
     };
     writer.append(&[status("TASK_STATE_WORKING", "started")], false).await.unwrap();
     // On a clock that never moves, a question missed would never settle: the test would time out.
-    let clock = lk_agents_abi::VirtualClock::new();
-    let waiting = async { question(&streams, "AST_late", Some("q1"), &clock).await };
-    let asking = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        writer.append(&[status("TASK_STATE_INPUT_REQUIRED", "q1")], false).await.unwrap().remove(0)
-    };
-    let (found, cursor) =
-        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(waiting, asking) })
-            .await
-            .expect("the question is found when it arrives");
+    let clock = Watched::default();
+    let waiting = question(&streams, "AST_late", Some("q1"), &clock);
+    tokio::pin!(waiting);
+    // Until the continuation read to the end without its question and waits for what follows.
+    while clock.waits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("the continuation settled before its question was kept"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    let asked = status("TASK_STATE_INPUT_REQUIRED", "q1");
+    let cursor = writer.append(&[asked], false).await.unwrap().remove(0);
+    let found = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the question is found when it arrives");
     assert!(matches!(found, Question::At(at) if at == cursor));
     store.close().await;
 }

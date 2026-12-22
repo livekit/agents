@@ -53,25 +53,61 @@ async fn a_second_writer_continues_the_stream_and_a_closed_one_refuses_appends()
     assert_eq!(values(&all), [json!("asked"), json!("answered")]);
 }
 
+/// A virtual clock that counts the waits parked on it: a live read at the end of its stream
+/// parks one.
+#[derive(Default)]
+struct Watched {
+    clock: lk_agents_abi::VirtualClock,
+    waits: std::sync::atomic::AtomicUsize,
+}
+
+impl lk_agents_abi::Clock for Watched {
+    fn now(&self) -> lk_agents_abi::Ts {
+        self.clock.now()
+    }
+    fn wait_until(&self, at: lk_agents_abi::Ts) -> lk_agents_abi::BoxFuture<'_, ()> {
+        self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.clock.wait_until(at)
+    }
+    fn wall(&self) -> std::time::SystemTime {
+        self.clock.wall()
+    }
+}
+
 /// A live read waits at the end until an append, in this process or in another one sharing the
-/// directory.
-#[tokio::test]
+/// directory: the one here wakes it at once, the other at its next poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_read_wakes_at_an_append_here_or_in_another_process() {
     let dir = TempDir::new("streams_");
-    let (here, elsewhere) = (streams(&dir).await, streams(&dir).await);
+    let clock = std::sync::Arc::new(Watched::default());
+    let mut env = lk_agents_net::env::ProcessEnv::current_runtime();
+    env.clock = clock.clone();
+    let workers =
+        || crate::backends::sqlite::connection::Workers::threads(env.background().unwrap());
+    let here = LocalStreams::open(&dir.0, workers()).await.unwrap();
+    let elsewhere = LocalStreams::open(&dir.0, workers()).await.unwrap();
     let mut writer = here.writer("AST_a", "AT_t");
     let mut cursor = writer.append(&[json!(0)], false).await.unwrap().remove(0);
 
     for (n, reader) in [&here, &elsewhere].into_iter().enumerate() {
-        let read = tokio::spawn({
-            let (reader, cursor) = (reader.clone(), cursor.clone());
-            async move { reader.read("AST_a", &cursor, true).await }
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!read.is_finished(), "the read waits at the end");
+        let parked = clock.waits.load(std::sync::atomic::Ordering::SeqCst);
+        let from = cursor.clone();
+        let read = reader.read("AST_a", &from, true);
+        tokio::pin!(read);
+        // Until the read found nothing and waits.
+        while clock.waits.load(std::sync::atomic::Ordering::SeqCst) == parked {
+            tokio::select! {
+                biased;
+                batch = &mut read => panic!("a live read at the end answered {batch:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
         cursor = writer.append(&[json!(n)], false).await.unwrap().remove(0);
-
-        let batch = tokio::time::timeout(Duration::from_secs(2), read).await.unwrap().unwrap();
+        // An append here wakes the read at once; another process's is seen at the next poll.
+        if n == 1 {
+            clock.clock.advance(POLL);
+        }
+        let batch = tokio::time::timeout(Duration::from_secs(2), read).await.unwrap();
         assert_eq!(values(&batch.unwrap()), [json!(n)]);
     }
 }

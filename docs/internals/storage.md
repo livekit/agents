@@ -638,6 +638,7 @@ API, at one base URL derived from `LIVEKIT_URL`
 | the data plane, a WebSocket  | `/v0/agentstore/db`         |
 | threads, `ThreadService`     | `/v0/projects/p_/threads`   |
 | databases, `DatabaseService` | `/v0/projects/p_/databases` |
+| task streams, with durable streams on | `/v0/agentstore/streams` |
 
 `p_` is the project of the request's token. The worker mints its own tokens
 from the project's key and secret: the data plane takes a token for the one
@@ -647,6 +648,13 @@ databases services a short-lived one per request. HTTP requests carry it as
 `Authorization: Bearer`; the data plane carries it as `access_token` on
 the WebSocket upgrade, so a proxy admits the connection before the first
 frame, and again in its `Hello`.
+
+With durable streams on (`LIVEKIT_AGENT_DURABLE_STREAMS=1`), each A2A task's stream is
+`/v0/agentstore/streams/<task id>`; `LIVEKIT_AGENT_STREAMS_URL` replaces that collection's URL,
+to reach streams on another host. Each request carries a token minted for it, good for one
+hour, for the one stream: a reader's has read on it; a writer's also has write on it and on its
+thread, since the writer names the thread the stream belongs to and deleting the thread deletes
+the stream.
 
 The threads service owns lifecycle operations and expiry. Updates through
 `UpdateThread` move expiry according to `idle_ttl`; managed turn commits do not
