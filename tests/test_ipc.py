@@ -7,6 +7,7 @@ import json
 import logging
 import multiprocessing as mp
 import os
+import pickle
 import socket
 import threading
 import time
@@ -25,6 +26,7 @@ import pytest
 from livekit import api
 from livekit.agents import JobContext, JobProcess, ipc, job, utils
 from livekit.agents.ipc.log_queue import LogQueueHandler, LogQueueListener
+from livekit.agents.llm import LLMError
 from livekit.agents.utils.aio import duplex_unix
 from livekit.agents.voice.events import CloseReason
 from livekit.protocol import agent, models
@@ -1027,6 +1029,55 @@ async def test_thread_job_loop_is_closed_after_the_runner_exits():
     assert proc.status == ipc.job_executor.JobStatus.SUCCESS
     assert len(_job_loops) == 1
     assert _job_loops[0].is_closed()
+
+
+def test_log_queue_preserves_exception_text_and_later_records() -> None:
+    received: list[logging.LogRecord] = []
+    parent, child = socket.socketpair()
+    listener = LogQueueListener(duplex_unix._Duplex.open(parent), received.append)
+    listener.start()
+    handler = LogQueueHandler(duplex_unix._Duplex.open(child))
+    logger = logging.Logger("test_ipc_extras")
+    logger.addHandler(handler)
+    error = api.TwirpError("unavailable", "failed to dial", status=503)
+    model_error = LLMError(timestamp=0, label="test", error=error, recoverable=False)
+    lock = threading.Lock()
+    try:
+        logger.error("dial", extra={"error": error, "details": [model_error], "attempt": 2})
+        logger.info("lock", extra={"lock": lock, "attempt": 3})
+        logger.info("after")
+    finally:
+        handler.close()
+        handler.thread.join(timeout=2)
+        listener.stop()
+
+    assert [r.msg for r in received] == ["dial", "lock", "after"]
+    assert received[0].error == str(error)
+    assert received[0].details[0].error == str(error)
+    assert received[0].attempt == 2
+    assert model_error.error is error
+    assert received[1].lock == str(lock)
+    assert received[1].attempt == 3
+
+
+def test_log_listener_continues_after_bad_records() -> None:
+    received: list[str] = []
+
+    def prepare(record: logging.LogRecord) -> None:
+        if record.msg == "bad":
+            raise ValueError("cannot prepare record")
+        received.append(record.getMessage())
+
+    parent, child = socket.socketpair()
+    listener = LogQueueListener(duplex_unix._Duplex.open(parent), prepare)
+    sender = duplex_unix._Duplex.open(child)
+    sender.send_bytes(b"invalid pickle")
+    for msg in ("bad", "after"):
+        sender.send_bytes(pickle.dumps(logging.makeLogRecord({"msg": msg, "name": "test"})))
+    sender.close()
+    listener.start()
+    listener.stop()
+    assert received == ["after"]
 
 
 def test_log_queue_drains_before_stop():

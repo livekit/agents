@@ -1,15 +1,32 @@
 from __future__ import annotations
 
 import copy
+import io
 import logging
 import pickle
 import queue
 import sys
 import threading
 from collections.abc import Callable
+from typing import Any
 
 from .. import utils
 from ..utils.aio import duplex_unix
+
+
+class _LogPickler(pickle.Pickler):
+    def reducer_override(self, obj: object) -> Any:
+        # Some exceptions serialize successfully but need constructor arguments
+        # that pickle cannot restore. This also covers errors inside model events.
+        if isinstance(obj, BaseException):
+            return str, (str(obj),)
+        return NotImplemented
+
+
+def _serialize(obj: object) -> bytes:
+    buffer = io.BytesIO()
+    _LogPickler(buffer).dump(obj)
+    return buffer.getvalue()
 
 
 class LogQueueListener:
@@ -59,8 +76,13 @@ class LogQueueListener:
             except utils.aio.duplex_unix.DuplexClosed:
                 break
 
-            record = pickle.loads(data)
-            self.handle(record)
+            try:
+                record = pickle.loads(data)
+                self.handle(record)
+            except Exception:
+                # Each frame contains one record. Keep draining the socket so
+                # the child can flush its queue and exit.
+                continue
 
 
 class LogQueueHandler(logging.Handler):
@@ -112,7 +134,18 @@ class LogQueueHandler(logging.Handler):
             if hasattr(record, "websocket"):
                 record.websocket = None
 
-            self._send_q.put_nowait(pickle.dumps(record))
+            try:
+                data = _serialize(record)
+            except Exception:
+                # Only probe individual fields when the whole record fails.
+                for key, value in vars(record).items():
+                    try:
+                        _serialize(value)
+                    except Exception:
+                        vars(record)[key] = str(value)
+                data = _serialize(record)
+
+            self._send_q.put_nowait(data)
 
         except Exception:
             self.handleError(record)
