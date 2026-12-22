@@ -515,6 +515,7 @@ class STT(stt.STT):
         profanity_filter: NotGivenOr[bool] = NOT_GIVEN,
         model: NotGivenOr[SpeechModels] = NOT_GIVEN,
         location: NotGivenOr[str] = NOT_GIVEN,
+        min_confidence_threshold: NotGivenOr[float] = NOT_GIVEN,
         denoiser_config: NotGivenOr[cloud_speech_v2.DenoiserConfig] = NOT_GIVEN,
         adaptation: NotGivenOr[
             cloud_speech_v2.SpeechAdaptation | resource_v1.SpeechAdaptation
@@ -559,6 +560,8 @@ class STT(stt.STT):
             self._location = location
             # if location is changed, fetch a new client and recognizer as per the new location
             self._pool.invalidate()
+        if is_given(min_confidence_threshold):
+            self._config.min_confidence_threshold = min_confidence_threshold
         if is_given(denoiser_config):
             self._config.denoiser_config = denoiser_config
         if is_given(adaptation):
@@ -619,6 +622,7 @@ class STT(stt.STT):
                 spoken_punctuation=spoken_punctuation,
                 profanity_filter=profanity_filter,
                 model=model,
+                min_confidence_threshold=min_confidence_threshold,
                 denoiser_config=denoiser_config,
                 adaptation=adaptation,
                 keywords=keywords,
