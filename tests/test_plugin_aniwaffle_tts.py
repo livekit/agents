@@ -4,6 +4,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import re
 import runpy
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -710,12 +711,86 @@ async def test_stream_divides_text_like_the_tokenizer(
             '<happy>He left for work this morning.</happy>|"See you tonight," he said.',
         ),
         (
+            '<happy>"I will see you tonight!"</happy>He left for work this morning. "<sad>But I am sad.</sad>"',
+            '<happy>"I will see you tonight!"</happy>|He left for work this morning. |"<sad>But I am sad.</sad>"',
+        ),
+        (
             '"I will see you tonight," he said. "Do not be late!" Then he left for work.',
             '"I will see you tonight," he said. |"Do not be late!" Then he left for work.',
+        ),
+        # closing punctuation belongs to the sentence before it, also after a tag
+        (
+            '"<happy>I will see you tonight!</happy>" he said. (<sad>But not for long.</sad>) Bye.',
+            '"<happy>I will see you tonight!</happy>" |he said. (<sad>But not for long.</sad>) |Bye.',
+        ),
+        (
+            "(最新版をご覧になってはいかがでしょうか。)",
+            "(最新版をご覧になってはいかがでしょうか。)",
+        ),
+        (
+            "“最新版をご覧になってはいかがでしょうか。”",
+            "“最新版をご覧になってはいかがでしょうか。”",
+        ),
+        (
+            "本当に明日の朝までに終わるんでしょうか？！",
+            "本当に明日の朝までに終わるんでしょうか？！",
+        ),
+        (
+            "明日はみんなで海に行けるから楽しみですね！♪",
+            "明日はみんなで海に行けるから楽しみですね！♪",
+        ),
+        # and counts towards the length of its sentence
+        (
+            "今から『吾輩は猫である』を読み上げます。聞いてください。",
+            "今から『吾輩は猫である』を読み上げます。|聞いてください。",
+        ),
+        # a symbol stays inside its span, and otherwise goes with the next word
+        (
+            "<happy>明日みんなで海に行けるなんて、楽しみだね！♪</happy><sad>でも、天気が心配だ。</sad>",
+            "<happy>明日みんなで海に行けるなんて、楽しみだね！♪</happy>|<sad>でも、天気が心配だ。</sad>",
+        ),
+        (
+            "<happy>I will see you tonight!</happy> :D How are you doing today?",
+            "<happy>I will see you tonight!</happy> |:D How are you doing today?",
+        ),
+        # other sentence ends before a tag
+        (
+            "<sad>I thought you were going to stay…</sad><happy>Oh, you are still here!</happy>",
+            "<sad>I thought you were going to stay…</sad>|<happy>Oh, you are still here!</happy>",
+        ),
+        (
+            "<sad>'I will see you tonight.'</sad><happy>But I will be happy!</happy>",
+            "<sad>'I will see you tonight.'</sad>|<happy>But I will be happy!</happy>",
+        ),
+        # tags do not count towards the length of a sentence
+        (
+            "<happy>はい、もちろん！</happy>明日の朝九時に会おう。待ってるよ。じゃあね。",
+            "<happy>はい、もちろん！</happy>明日の朝九時に会おう。待ってるよ。|じゃあね。",
+        ),
+        # text with nothing to speak is not sent alone
+        (
+            "明日もまた、よろしくお願いいたしますね！(^^)",
+            "明日もまた、よろしくお願いいたしますね！",
+        ),
+        (
+            "明日もまた、よろしくお願いいたしますね！<sad>",
+            "明日もまた、よろしくお願いいたしますね！",
+        ),
+        (
+            "明日もまた、よろしくお願いいたしますね！<3 wins>",
+            r"明日もまた、よろしくお願いいたしますね！|\<3 wins>",
+        ),
+        ("……", "……"),
+        # a quote after a space opens, whatever came before it
+        (
+            '"The 27" monitor is great!" <happy>"I will buy it now!"</happy><sad>But I cannot.</sad>',
+            '"The 27" monitor is great!" |<happy>"I will buy it now!"</happy>|<sad>But I cannot.</sad>',
         ),
         # an unfinished tag at the end is part of the last sentence
         ("Use x <limit in the first check", r"Use x \<limit in the first check"),
         ("That is all for today. <3", r"That is all for today. \<3"),
+        ("Use x <limit [laughing]", r"Use x \<limit [laughing]"),
+        ("<happy>See you at [home!</happy>", r"<happy>See you at \[home!</happy>"),
     ],
 )
 @pytest.mark.parametrize("chunked", [False, True])
@@ -728,6 +803,27 @@ async def test_stream_keeps_markup_with_its_sentence(
     assert "".join(fake.texts()) == expected + "|"
 
 
+@pytest.mark.parametrize("chunked", [False, True])
+async def test_stream_tags_do_not_change_where_the_tokenizer_divides(chunked: bool) -> None:
+    text = (
+        '«I will see you tonight?!» "<sad>The whole trip costs about fifty dollars!</sad>" '
+        '(<happy>It is such a lovely day.</happy>) <sad>"He left for work this morning."</sad> Bye.'
+    )
+    plain = re.sub(r"</?\w+>", "", text)
+    sentences = EACH_SENTENCE.stream()
+    for chunk in list(plain) if chunked else [plain]:
+        sentences.push_text(chunk)
+    sentences.end_input()
+    expected = ["".join(sentence.token.split()) async for sentence in sentences]
+
+    fake = FakeAniwaffle()
+    async with serve(fake, tokenizer=EACH_SENTENCE) as tts:
+        await _speak(tts, *(list(text) if chunked else [text]))
+    parts = re.sub(r"</?\w+>", "", "".join(fake.texts())).split("|")[:-1]
+    assert ["".join(part.split()) for part in parts] == expected
+    assert len(parts) > 2
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
@@ -736,7 +832,7 @@ async def test_stream_keeps_markup_with_its_sentence(
             "<happy>はい。</happy><sad>だめ。</sad>明日また話そうね。",
             "<happy>はい。</happy>|<sad>だめ。</sad>|明日また話そうね。",
         ),
-        # closing brackets stay with the text before them, also at the end of a span
+        # closing punctuation stays with the text before it, also around the end of a span
         (
             "<happy>「やった！」</happy>次は君の番だよ。",
             "<happy>「やった！」</happy>|次は君の番だよ。",
@@ -745,6 +841,41 @@ async def test_stream_keeps_markup_with_its_sentence(
         (
             "「はい。」「いいえ。」「そうですか。」わかりました。",
             "「はい。」|「いいえ。」|「そうですか。」|わかりました。",
+        ),
+        ("『「はい。」』え？！本当に？", "『「はい。」』|え？！|本当に？"),
+        ("「<happy>やった！</happy>」次は君だよ。", "「<happy>やった！</happy>」|次は君だよ。"),
+        # and an opening one with the text after it, also before a span
+        (
+            "「三時に会議があるそうです。」“<sad>もう行かないといけません。</sad>”またね。",
+            "「三時に会議があるそうです。」|“<sad>もう行かないといけません。</sad>”|またね。",
+        ),
+        # a straight quote closes or opens
+        (
+            '"はい。"と答えた。"<sad>だめ。</sad>""どうして？"わからない。',
+            '"はい。"|と答えた。|"<sad>だめ。</sad>"|"どうして？"|わからない。',
+        ),
+        (
+            '27"のモニターです。"大きいね。"と言った。',
+            '27"のモニターです。|"大きいね。"|と言った。',
+        ),
+        (
+            '彼は"はいと言った。 "そうですね。"と答えた。',
+            '彼は"はいと言った。 |"そうですね。"|と答えた。',
+        ),
+        (
+            "'はい。''<sad>だめ。</sad>'\nわからないんです。",
+            "'はい。'|'<sad>だめ。</sad>'\n|わからないんです。",
+        ),
+        (
+            '"面白い！ [laughing]"と言った。"次は君だ。"と続けた。',
+            '"面白い！ |[laughing]"と言った。|"次は君だ。"|と続けた。',
+        ),
+        ("やった！♪\n次は君だよ。", "やった！♪\n|次は君だよ。"),
+        ("楽しみですね！:D 次は君の番だよ。", "楽しみですね！|:D 次は君の番だよ。"),
+        # an opening bracket starts the next sentence, and 「？！」 has nothing to speak
+        (
+            "彼は言った。「……そうですね。」「？！」$5でした。……とても安いです。",
+            "彼は言った。|「……そうですね。」|「？！」$5でした。|……とても安いです。",
         ),
     ],
 )

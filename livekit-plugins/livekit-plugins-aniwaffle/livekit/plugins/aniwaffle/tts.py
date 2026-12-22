@@ -20,6 +20,7 @@ import binascii
 import json
 import os
 import re
+import unicodedata
 import weakref
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -336,6 +337,7 @@ class SynthesizeStream(tts.SynthesizeStream):
             await ws.send_json({"event": "start", "request": self._opts.request()})
             sentences = self._tts._sentence_tokenizer.stream()
             sent = False
+            silent = ""  # text with nothing to speak, for the next part
 
             async def _read_input() -> None:
                 has_input = False
@@ -352,9 +354,12 @@ class SynthesizeStream(tts.SynthesizeStream):
                 finally:
                     await sentences.aclose()  # also ends the loop below after an error
 
-            async def _send_text(text: str) -> None:
-                nonlocal sent
-                if text.strip():
+            async def _send_text(text: str, *, last: bool = False) -> None:
+                nonlocal sent, silent
+                text, silent = silent + text, ""
+                if not _speaks(text) and (sent or not last):
+                    silent = text  # sent alone, it would add a short noise
+                elif text.strip():
                     self._mark_started()
                     sent = True
                     await ws.send_json({"event": "text", "text": text})
@@ -367,7 +372,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                 await read
             finally:
                 await utils.aio.cancel_and_wait(read)
-            await _send_text(markup.rest())
+            await _send_text(markup.rest(), last=True)
             if sent:
                 stopping = True
                 await asyncio.wait_for(ws.send_json({"event": "stop"}), timeout)
@@ -508,9 +513,14 @@ _HTML_TAGS = _HTML_FLAGS.keys() | set(
 )
 # Waffle reads these as markup unless escaped
 _ESCAPES = {"\\": "\\\\", "<": "\\<", "[": "\\["}
-# Brackets that cannot start a sentence. The tokenizer would divide 「はい。」 before the last one,
-# so it does not get them.
-_CLOSERS = frozenset("」』）】〉》］")
+# Stand in for tags in the words for the tokenizer, where some of them become a space.
+# A sound counts as a closing tag.
+_OPEN_TAG, _CLOSE_TAG = _TAGS = ("\x1f", "\x1e")
+# The tokenizer divides right after each of these. After other sentence ends it needs a space.
+_FULL_STOPS = "。！？"
+_STOPS = _FULL_STOPS + ".!?…‼‽⁇⁈⁉؟۔।॥｡．"
+# Characters that belong to the text before them, besides closing quotes and brackets
+_CLOSERS = _FULL_STOPS + ",:;!?、，\"'" + _CLOSE_TAG
 
 
 def _valid_attributes(name: str, suffix: str) -> bool:
@@ -538,9 +548,78 @@ class _Piece:
     trailing: bool = False  # belongs to the text before it
 
 
+def _speaks(text: str) -> bool:
+    return any(ch.isalnum() for ch in re.sub(r"(?<!\\)<[^<>]*>", "", text))
+
+
 def _visible(text: str) -> int:
     # Tokenizers may trim or join whitespace, so positions are counted without it
     return len("".join(text.split()))
+
+
+class _SentenceEnds:
+    """Prepares the spoken words for the sentence tokenizer, which divides right after every 。, ！
+    and ？. That would leave the end of 「はい。」 or え？！ to the next sentence, and a tag would do the
+    same in "Yes!</happy>)". So hold a sentence end back until a space or a word follows, and let
+    the tokenizer divide there. It gets as many visible characters as there are in the text."""
+
+    def __init__(self) -> None:
+        self._held = ""  # a sentence end, or a tag after one, and the punctuation that follows
+        self._ended = False  # a sentence has ended, and no space or word has followed
+        self._quoted = False  # inside straight double quotes
+        self._prev = ""
+
+    def push(self, words: str) -> str:
+        result = ""
+        for ch in words:
+            follows = self._follows_sentence(ch)
+            if ch in _FULL_STOPS or (self._held and not follows) or (self._ended and ch in _TAGS):
+                self._held += ch
+            elif ch not in _TAGS:
+                result += self._release(ch) + ch
+            self._ended = ch in _STOPS or (self._ended and not follows)
+            if ch != _OPEN_TAG or not self._prev.isspace():  # a quote after " <happy>" opens
+                self._prev = ch
+        return result
+
+    def end(self) -> str:
+        return self._release("")
+
+    def _follows_sentence(self, ch: str) -> bool:
+        """Whether a sentence end is over when ``ch`` comes after it."""
+        if ch in _TAGS:
+            return False
+        if ch == '"':
+            if self._prev.isspace() and self._prev not in _TAGS:
+                self._quoted = True
+            elif self._quoted or not self._prev.isdigit():  # not an inch mark
+                self._quoted = not self._quoted
+            return self._quoted
+        return ch.isspace() or ch.isalnum() or unicodedata.category(ch) in ("Ps", "Pi")
+
+    def _release(self, following: str) -> str:
+        held, self._held = self._held, ""
+        if not held:
+            return ""
+        size = len(held)
+        touching = following and not following.isspace()
+        if touching:
+            # The punctuation after the last closing character is part of the next word, as in $5
+            if held.rstrip(_OPEN_TAG).endswith((":", ";", "'")):
+                size = len(held.rstrip(_OPEN_TAG)) - 1  # as in :D
+            while size and not _is_closer(held[size - 1]):
+                size -= 1
+        ending = "".join(held[:size].split())
+        if any(ch in _FULL_STOPS for ch in ending):
+            # Only the length matters here, and that there is one place to divide
+            ending = "、" * (len(ending) - 1) + "。"
+        elif touching:
+            ending += " "  # stands in for the tag
+        return ending + "".join(held[size:].split())
+
+
+def _is_closer(ch: str) -> bool:
+    return ch in _CLOSERS or unicodedata.category(ch) in ("Pe", "Pf")
 
 
 class _MarkupFilter:
@@ -552,30 +631,35 @@ class _MarkupFilter:
 
     Where a sentence ends is up to the sentence tokenizer. It gets the spoken words from
     ``push``, and ``take`` returns the same words with their markup, whole spans at a time.
+    The two are matched by counting visible characters.
     """
 
     def __init__(self, *, stereo: bool) -> None:
         self._ranks = {**_SPAN_RANKS, **_POSITION_RANKS} if stereo else _SPAN_RANKS
         self._open: list[str] = []
         self._pending = ""  # a tag that may still be arriving
+        self._ends = _SentenceEnds()
         self._pieces = deque[_Piece]()  # filtered text that has not been taken
         self._taken = ""  # taken from the pieces, but inside a span or a bracketed phrase
         self._depth = 0  # spans open at the end of that text
         self._due = 0  # visible characters to take; negative inside a bracketed phrase
 
     def push(self, text: str) -> str:
-        """Filter the next piece of text. Returns its spoken words, without markup."""
+        """Filter the next piece of text. Returns spoken words for the tokenizer."""
+        return self._ends.push(self._filter(text))
+
+    def _filter(self, text: str) -> str:
         text = self._pending + text
         self._pending = ""
         words = ""
         pos = 0
         for match in _MARKUP_RE.finditer(text):
             words += self._text(text[pos : match.start()])
+            pos = match.end()
             if match.lastgroup == "pending":
                 self._pending = match.group(0)
-                return words
+                break
             words += self._tag(match)
-            pos = match.end()
         return words + self._text(text[pos:])
 
     def take(self, sentence: str) -> str:
@@ -595,12 +679,15 @@ class _MarkupFilter:
 
     def end(self) -> str:
         """End the text and close the spans still open. Returns the last spoken words."""
-        words = self._text(self._pending)  # an unfinished tag is literal text
-        self._pending = ""
+        words = ""
+        while pending := self._pending:
+            # The tag stays unfinished, so its first character is literal text
+            self._pending = ""
+            words += self._text(pending[0]) + self._filter(pending[1:])
         while self._open:
             self._close()
         self._keep_sounds()
-        return words
+        return self._ends.push(words) + self._ends.end()
 
     def rest(self) -> str:
         """Return the filtered text that has not been taken."""
@@ -623,13 +710,10 @@ class _MarkupFilter:
         return name
 
     def _text(self, text: str) -> str:
-        words = ""
         for ch in text:
-            trailing = ch.isspace() or ch in _CLOSERS
-            self._pieces.append(_Piece(_ESCAPES.get(ch, ch), size=not trailing, trailing=trailing))
-            if ch not in _CLOSERS:
-                words += ch
-        return words
+            space = ch.isspace()
+            self._pieces.append(_Piece(_ESCAPES.get(ch, ch), size=not space, trailing=space))
+        return text
 
     def _tag(self, match: re.Match[str]) -> str:
         closing, name, suffix, sound, _ = match.groups()
@@ -637,14 +721,14 @@ class _MarkupFilter:
             sound = sound.strip().lower()
             if sound in _SOUNDS:
                 self._pieces.append(_Piece(f"[{sound}]"))
-                return " "
+                return _CLOSE_TAG
             if sound in _SKIP_CUES:
                 return ""
             # A literal phrase like [5 p.m. tomorrow] is one unit, never divided
             phrase = match.group(0)
             escaped = "".join(_ESCAPES.get(ch, ch) for ch in phrase)
             self._pieces.append(_Piece(escaped, size=_visible(phrase)))
-            return phrase
+            return re.sub(f"[{_FULL_STOPS}]", "、", phrase)
 
         name = name.lower()
         if suffix and not _valid_attributes(name, suffix):
@@ -653,15 +737,14 @@ class _MarkupFilter:
         rank = self._ranks.get(name)
         if rank is None or match.group(0).endswith("/>"):
             return ""
-        # A space stands in for each tag, as in "Yes!</happy><sad>But"
         if closing:
             if name not in self._open:
                 return ""
             while self._close() != name:
                 pass
-            return " "
+            return _CLOSE_TAG
         if self._open and self._ranks[self._open[-1]] >= rank:
             return ""
         self._open.append(name)
         self._pieces.append(_Piece(f"<{name}>", depth=1))
-        return " "
+        return _OPEN_TAG
