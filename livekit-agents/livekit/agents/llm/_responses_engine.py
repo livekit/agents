@@ -145,13 +145,12 @@ class ResponsesWebsocket:
             while True:
                 raw_msg = await _receive_before(loop, ws, deadline)
                 if raw_msg is None:
-                    # say where the stream stalled: no event at all points at the provider not
-                    # starting the response, a late one at a stall mid-response
+                    # Report what the client received, since we cannot tell why events stopped.
                     after = f"after {last_event!r}" if last_event else "before the first event"
                     raise APITimeoutError(
                         f"timed out waiting for a Responses WebSocket event: none for "
                         f"{receive_timeout:.1f}s {after} (model={msg.get('model')}, "
-                        f"{event_count} events, {loop.time() - sent_at:.1f}s since the request "
+                        f"events={event_count}, {loop.time() - sent_at:.1f}s since the request "
                         f"was sent)"
                     )
                 if raw_msg.type == aiohttp.WSMsgType.ERROR:

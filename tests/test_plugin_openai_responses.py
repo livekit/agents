@@ -13,7 +13,13 @@ from openai import AsyncOpenAI
 from openai.types import Reasoning
 from openai.types.responses import ResponseCreatedEvent, ResponseIncompleteEvent
 
-from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, llm as agents_llm
+from livekit.agents import (
+    APIConnectionError,
+    APIConnectOptions,
+    APIStatusError,
+    APITimeoutError,
+    llm as agents_llm,
+)
 from livekit.plugins.openai.responses.llm import (
     _WS_HEARTBEAT,
     LLM as ResponsesLLM,
@@ -1191,6 +1197,7 @@ class _GoesQuietWS(_RecordingWS):
 
     async def receive(self, timeout: float | None = None) -> _FakeWSMsg:
         if self._frames:
+            await asyncio.sleep(1.0)
             return _FakeWSMsg(json.dumps(self._frames.pop(0)))
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
@@ -1198,22 +1205,21 @@ class _GoesQuietWS(_RecordingWS):
 
 @pytest.mark.virtual_time
 @pytest.mark.parametrize(
-    ("frames", "where"),
+    ("frames", "where", "elapsed"),
     [
-        ([], "before the first event (model=gpt-4.1, 0 events"),
-        ([_RESPONSE_CREATED], "after 'response.created' (model=gpt-4.1, 1 events"),
+        ([], "before the first event (model=gpt-4.1, events=0", 2.0),
+        ([_RESPONSE_CREATED], "after 'response.created' (model=gpt-4.1, events=1", 3.0),
     ],
     ids=["silent", "after-created"],
 )
 async def test_ws_idle_timeout_says_where_the_stream_stalled(
-    frames: list[dict], where: str
+    frames: list[dict], where: str, elapsed: float
 ) -> None:
-    """The timeout names the last event seen, so a provider that never starts the
-    response reads differently from one that stalls partway."""
+    """Report the last event received and distinguish idle time from total time."""
     transport = _make_transport()
     _use_connections(transport, _GoesQuietWS(frames))
 
-    with pytest.raises(APIConnectionError) as exc_info:
+    with pytest.raises(APITimeoutError) as exc_info:
         async for _ in transport.generate_response(
             {"type": "response.create", "model": "gpt-4.1"}, receive_timeout=2.0
         ):
@@ -1221,5 +1227,5 @@ async def test_ws_idle_timeout_says_where_the_stream_stalled(
 
     message = str(exc_info.value)
     assert message.startswith("timed out waiting for a Responses WebSocket event: none for 2.0s ")
-    assert where in message
+    assert f"{where}, {elapsed:.1f}s since the request was sent)" in message
     assert "caused by" not in message
