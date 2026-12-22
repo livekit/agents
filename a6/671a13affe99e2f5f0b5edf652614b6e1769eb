@@ -1,0 +1,53 @@
+docs/internals/processes.md
+  s_71564176d06b4a::t_e9c4a3c244867d 143-145,166-169
+python/livekit-agents/livekit/_agents_forkserver.py
+  s_71564176d06b4a::t_5db5291df886ac 1-6
+python/livekit-agents/livekit/agents/_websocket.py
+  s_71564176d06b4a::t_89e4be36cfb0de 39,286-287
+python/livekit-agents/livekit/agents/ipc/__init__.py
+  s_71564176d06b4a::t_dc863086a31a22 183
+python/livekit-agents/livekit/agents/ipc/_preload_forkserver.py
+  s_71564176d06b4a::t_4d7084e3cb4616 7,50-59
+rust/ai_slop/lk-agents-codegen/src/adapter.rs
+  s_71564176d06b4a::t_5705c44ca659c0 543
+rust/ai_slop/lk-agents-codegen/src/decl/decl_tests.rs
+  s_71564176d06b4a::t_1d568cb462d5cf 137-138,151
+rust/crates/lk-agents-net/src/task.rs
+  s_71564176d06b4a::t_9031b5718d9ad3 123-128
+rust/crates/lk-agents-py/src/generated/agent.rs
+  s_71564176d06b4a::t_a922fc07fc5140 447,514,529,673,700,829,855,866
+rust/crates/lk-agents-py/src/generated/text_session.rs
+  s_71564176d06b4a::t_459b75c16e20af 174,201,432,459
+rust/crates/lk-agents-py/src/generated/voice.rs
+  s_71564176d06b4a::t_5ef3ed3f7d45d5 2787,3284,3305,3502,3535,3567,3861,3889,4016,4037,4070,4081,4103,4124,4278,4288,4336,4632,4914,5071
+rust/crates/lk-agents-py/src/py_calls.rs
+  s_71564176d06b4a::t_62131665b06920 886-895
+tests/e2e/forkserver_freeze.py
+  s_71564176d06b4a::t_fe11afe78a964d 9,14,21,33,44-45
+tests/e2e/test_job_regressions.py
+  s_71564176d06b4a::t_a0459071deac86 219-223
+tests/e2e/test_preload.py
+  s_71564176d06b4a::t_1f6569815e486c 265,284-285,288-293
+tests/e2e/test_room_io_regressions.py
+  s_71564176d06b4a::t_4076a0ec4b299f 158-163,165,172
+tests/host/test_callback_contexts.py
+  s_71564176d06b4a::t_d88d11844ae1d9 54,112-140
+tests/smoke/test_import_boundaries.py
+  s_71564176d06b4a::t_7e2e5b82fb6c45 164
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a6671a13affe99e2f5f0b5edf652614b6e1769eb",
+  "prompts": {},
+  "sessions": {
+    "s_71564176d06b4a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_71564176d06b4a",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
