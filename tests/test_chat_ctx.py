@@ -1,4 +1,5 @@
 import base64
+import json
 import random
 import tracemalloc
 from typing import Any
@@ -952,3 +953,120 @@ def test_developer_preamble_becomes_the_system_prompt(fmt: str):
     assert len(messages) == 1
     assert messages[0]["role"] == "user"
     assert "You are a helpful assistant." not in str(messages[0])
+
+
+def _anthropic_tool_result_content(output: str) -> Any:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=["look it up"])
+    chat_ctx.items.append(FunctionCall(call_id="call_1", name="lookup", arguments="{}"))
+    chat_ctx.items.append(
+        FunctionCallOutput(call_id="call_1", name="lookup", output=output, is_error=False)
+    )
+
+    messages, _ = chat_ctx.to_provider_format(format="anthropic")
+    blocks = [b for m in messages for b in m["content"] if b.get("type") == "tool_result"]
+    assert len(blocks) == 1
+    return blocks[0]["content"]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        # a tool answering with a JSON list of plain data, a common way to return records
+        '[{"name": "Pizza", "price": 10}]',
+        # str() of a list of numbers is valid JSON
+        "[1, 2, 3]",
+        '["a", "b"]',
+        "[]",
+        # one item that is not a content block spoils the whole list
+        '[{"type": "text", "text": "ok"}, {"name": "Pizza"}]',
+        '[{"type": "text"}]',
+        '[{"type": "image", "source": null}]',
+        '[{"type": "made_up", "text": "x"}]',
+        # Anthropic rejects an empty text block and a block missing a field its type requires
+        '[{"type": "text", "text": ""}, {"type": "text", "text": "ok"}]',
+        '[{"type": "text", "text": 5}]',
+        '[{"type": "search_result", "source": "https://example.com"}]',
+        '[{"type": "image", "source": "https://example.com/a.png"}]',
+    ],
+)
+def test_anthropic_tool_result_keeps_a_json_list_of_data_as_text(output: str):
+    # Anthropic takes a list here only when it holds content blocks, and rejects anything else
+    assert _anthropic_tool_result_content(output) == output
+
+
+def test_anthropic_tool_result_sends_content_blocks_as_blocks():
+    image = {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": "aGk="},
+    }
+    output = json.dumps([{"type": "text", "text": "a screenshot"}, image])
+
+    assert _anthropic_tool_result_content(output) == [
+        {"type": "text", "text": "a screenshot"},
+        image,
+    ]
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "tool_reference", "tool_name": "lookup_order"},
+        {"type": "browser_state", "tabs": [{"url": "https://example.com", "title": "Example"}]},
+        {
+            "type": "search_result",
+            "source": "https://example.com",
+            "title": "Example",
+            "content": [{"type": "text", "text": "a result"}],
+        },
+        {
+            "type": "document",
+            "source": {"type": "text", "media_type": "text/plain", "data": "hi"},
+            "title": "notes",
+        },
+    ],
+)
+def test_anthropic_tool_result_sends_every_block_type_it_takes(block: dict[str, Any]):
+    assert _anthropic_tool_result_content(json.dumps([block])) == [block]
+
+
+def test_anthropic_tool_result_keeps_the_fields_of_a_block():
+    # fields such as an image's transformations or a text's citations reach Anthropic untouched
+    image = {
+        "type": "image",
+        "source": {"type": "url", "url": "https://example.com/a.png"},
+        "transformations": {"crop": {"x": 0, "y": 0, "width": 10, "height": 10}},
+        "cache_control": {"type": "ephemeral"},
+    }
+
+    assert _anthropic_tool_result_content(json.dumps([image])) == [image]
+
+
+def test_anthropic_tool_result_drops_fields_a_block_does_not_take():
+    # the MCP resolver serializes each content item with MCP's own fields
+    output = json.dumps(
+        [
+            {"type": "text", "text": "first", "annotations": None, "_meta": None},
+            {"type": "text", "text": "second", "annotations": {"priority": 1}},
+        ]
+    )
+
+    assert _anthropic_tool_result_content(output) == [
+        {"type": "text", "text": "first"},
+        {"type": "text", "text": "second"},
+    ]
+
+
+@pytest.mark.parametrize(("is_error", "status"), [(False, "success"), (True, "error")])
+def test_aws_tool_result_status_follows_the_output(is_error: bool, status: str):
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=["look it up"])
+    chat_ctx.items.append(FunctionCall(call_id="call_1", name="lookup", arguments="{}"))
+    chat_ctx.items.append(
+        FunctionCallOutput(call_id="call_1", name="lookup", output="boom", is_error=is_error)
+    )
+
+    messages, _ = chat_ctx.to_provider_format(format="aws")
+    results = [b["toolResult"] for m in messages for b in m["content"] if "toolResult" in b]
+
+    assert [r["status"] for r in results] == [status]
