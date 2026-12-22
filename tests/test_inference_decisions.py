@@ -203,7 +203,7 @@ async def test_region_restriction_is_sent_with_the_request() -> None:
     ("region", "expected"),
     [
         (None, "openai/gpt-6-luna-decisions"),
-        ("us", "microsoft/decision-1"),
+        ("us", "openai-us/gpt-6-luna-decisions"),
         ("eu", "openai-eu/gpt-6-luna-decisions"),
     ],
 )

@@ -38,6 +38,7 @@ from ._utils import (
 
 DecisionModels = Literal[
     "openai/gpt-6-luna-decisions",
+    "openai-us/gpt-6-luna-decisions",
     "openai-eu/gpt-6-luna-decisions",
     "google/gemini-decision-2",
     "microsoft/decision-1",
@@ -45,9 +46,9 @@ DecisionModels = Literal[
 ]
 
 _DEFAULT_MODEL = "openai/gpt-6-luna-decisions"
-# the default model's provider has no region of its own, so a restricted request needs another
+# the same model, from the provider ids that serve it in one region
 _REGION_DEFAULT_MODELS: dict[RegionRestriction, str] = {
-    "us": "microsoft/decision-1",
+    "us": "openai-us/gpt-6-luna-decisions",
     "eu": "openai-eu/gpt-6-luna-decisions",
 }
 
@@ -93,7 +94,7 @@ class DecisionModel(BaseDecisionModel):
         Args:
             model: Gateway model id, ``"<provider>/<model>"``. Defaults to
                 ``"openai/gpt-6-luna-decisions"``, or with ``region_restrictions`` to
-                ``"microsoft/decision-1"`` for ``"us"`` and
+                ``"openai-us/gpt-6-luna-decisions"`` for ``"us"`` and
                 ``"openai-eu/gpt-6-luna-decisions"`` for ``"eu"``. Other regions have no default.
             fallback: Gateway model ids to try in order when ``model`` fails. The gateway
                 does this inside the same request. Leave it unset to use the gateway's
