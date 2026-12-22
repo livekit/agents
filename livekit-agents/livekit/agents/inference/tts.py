@@ -6,6 +6,7 @@ import json
 import os
 import re
 import weakref
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, TypedDict, cast, get_args, overload
 from urllib.parse import urlencode
@@ -38,6 +39,8 @@ from ..types import (
 from ..utils import is_given
 from ._utils import (
     HEADER_SESSION_ID,
+    RegionRestriction,
+    _resolve_region_restrictions,
     create_access_token,
     create_api_error_from_response,
     create_inference_request_id,
@@ -351,6 +354,7 @@ class _TTSOptions:
     fallback: NotGivenOr[list[FallbackModel]]
     disable_system_default_fallback: bool
     conn_options: NotGivenOr[APIConnectOptions]
+    region_restriction: RegionRestriction | None = None
 
 
 def _build_session_create_payload(opts: _TTSOptions) -> dict[str, Any]:
@@ -427,6 +431,7 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[CartesiaOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
@@ -447,6 +452,7 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[DeepgramOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
@@ -467,6 +473,7 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[RimeOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
@@ -487,6 +494,7 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[InworldOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
@@ -507,6 +515,7 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[XaiOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
@@ -527,6 +536,7 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[FishAudioOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
@@ -547,6 +557,7 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[AssemblyaiOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
@@ -567,6 +578,7 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[GoogleOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
@@ -587,6 +599,7 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
@@ -616,6 +629,7 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
             | GoogleOptions
         ] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         disable_system_default_fallback: bool = False,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None:
@@ -635,6 +649,9 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
             fallback (FallbackModelType | list[FallbackModelType], optional): Fallback models that
                 LiveKit Inference tries in order if the primary model fails. Pass a single entry
                 or a list. Each entry is a "provider/model[:voice]" string or a FallbackModel.
+            region_restrictions: Region whose provider endpoints may serve this model, such as
+                ``"eu"``. It also covers fallback models. A request that no endpoint there
+                can serve fails. See :data:`RegionRestriction`.
             disable_system_default_fallback (bool, optional): Opt out of LiveKit Inference's
                 system-default fallback models. Models in ``fallback`` still apply.
             conn_options (APIConnectOptions, optional): Connection options for request attempts.
@@ -695,6 +712,7 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
             api_secret=lk_api_secret,
             extra_kwargs=resolved_extra_kwargs,
             fallback=fallback_models,
+            region_restriction=_resolve_region_restrictions(region_restrictions),
             disable_system_default_fallback=disable_system_default_fallback,
             conn_options=conn_options if is_given(conn_options) else DEFAULT_API_CONNECT_OPTIONS,
         )
@@ -760,7 +778,7 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
             base_url = base_url.replace("http", "ws", 1)
 
         headers = {
-            **get_inference_headers(),
+            **get_inference_headers(region_restriction=self._opts.region_restriction),
             "Authorization": f"Bearer {create_access_token(self._opts.api_key, self._opts.api_secret)}",
         }
         session_id = headers.get(HEADER_SESSION_ID)

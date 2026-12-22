@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Literal
 
 import aiohttp
@@ -28,6 +28,8 @@ from ..utils import http_context, is_given
 from ._utils import (
     HEADER_DECISIONS_MODEL_FALLBACK,
     HEADER_REQUEST_ID,
+    RegionRestriction,
+    _resolve_region_restrictions,
     create_access_token,
     get_default_inference_url,
     get_inference_headers,
@@ -73,6 +75,7 @@ class DecisionModel(BaseDecisionModel):
         model: DecisionModels | str = "openai/gpt-6-luna-decisions",
         *,
         fallback: NotGivenOr[list[DecisionModels | str] | DecisionModels | str] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         base_url: NotGivenOr[str] = NOT_GIVEN,
         api_key: NotGivenOr[str] = NOT_GIVEN,
         api_secret: NotGivenOr[str] = NOT_GIVEN,
@@ -85,6 +88,9 @@ class DecisionModel(BaseDecisionModel):
                 does this inside the same request. Leave it unset to use the gateway's
                 default for ``model``; an empty list turns that default off. To fall back
                 to a model outside the gateway, use ``llm.DecisionModelFallbackAdapter``.
+            region_restrictions: Region whose provider endpoints may serve this model, such as
+                ``"eu"``. It also covers fallback models. A request that no endpoint there
+                can serve fails. See :data:`RegionRestriction`.
             base_url: Inference gateway base URL. Defaults to the environment's
                 gateway (see ``get_default_inference_url``).
             api_key: Gateway API key (see the class docstring for resolution).
@@ -99,6 +105,7 @@ class DecisionModel(BaseDecisionModel):
         self._fallback: NotGivenOr[list[str]] = NOT_GIVEN
         if is_given(fallback):
             self._fallback = [fallback] if isinstance(fallback, str) else list(fallback)
+        self._region_restriction = _resolve_region_restrictions(region_restrictions)
         self._base_url = base_url if is_given(base_url) else get_default_inference_url()
         self._api_key, self._api_secret = resolve_credentials(
             api_key if is_given(api_key) else None,
@@ -118,7 +125,7 @@ class DecisionModel(BaseDecisionModel):
         # Minted per request: a retry must not reuse a token that may have expired.
         return {
             **extra_headers,
-            **get_inference_headers(),
+            **get_inference_headers(region_restriction=self._region_restriction),
             "Authorization": f"Bearer {create_access_token(self._api_key, self._api_secret)}",
             "Content-Type": "application/json",
         }

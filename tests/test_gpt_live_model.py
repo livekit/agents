@@ -2596,7 +2596,7 @@ async def test_inference_connects_to_the_gateway_with_a_livekit_token(
         inference_gpt_live, "create_access_token", lambda key, secret: f"{next(tokens)}:{key}"
     )
     async with _live_server() as (base, seen):
-        model = _inference_model(base_url=f"{base}/v1", provider="openai")
+        model = _inference_model(base_url=f"{base}/v1", provider="openai", region_restrictions="eu")
         assert model.provider == "livekit"
         await _connect(model, seen)
 
@@ -2604,6 +2604,7 @@ async def test_inference_connects_to_the_gateway_with_a_livekit_token(
     assert parse_qs(seen.query) == {"model": ["openai/gpt-live-1"]}
     assert seen.headers["Authorization"] == "Bearer token-one:lk-key"
     assert seen.headers["X-LiveKit-Inference-Provider"] == "openai"
+    assert seen.headers["X-LiveKit-Deployment-Tags"] == "eu"
     assert "OpenAI-Service-Tier" not in seen.headers
     assert seen.start["session"]["model"] == "openai/gpt-live-1"
     assert seen.start["session"]["delegation"]["responses"]["model"] == "gpt-5.6-luna"

@@ -19,6 +19,7 @@ from livekit import api
 from livekit.agents import inference
 from livekit.agents.inference._utils import (
     HEADER_SESSION_ID,
+    _resolve_region_restrictions,
     create_access_token,
     create_api_error_from_response,
     create_inference_request_id,
@@ -65,6 +66,32 @@ def test_handshake_error_preserves_retry_policy(
 
 def test_inference_class_has_public_import() -> None:
     assert inference.InferenceClass is inference_utils.InferenceClass
+
+
+@pytest.mark.parametrize(
+    ("value", "resolved"),
+    [(None, None), ([], None), ("eu", "eu"), (["eu"], "eu"), (["us", "us"], "us")],
+)
+def test_region_restrictions_resolve_to_one_region(value: object, resolved: str | None) -> None:
+    assert _resolve_region_restrictions(value) == resolved  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [
+        ("EU", "unsupported region_restrictions"),
+        (["eu", "mars"], "unsupported region_restrictions"),
+        (["us", "eu"], "one region per model"),
+    ],
+)
+def test_region_restrictions_the_gateway_cannot_enforce_raise(value: object, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        inference.LLM(
+            "openai/gpt-4.1",
+            api_key="key",
+            api_secret="secret",
+            region_restrictions=value,  # type: ignore[arg-type]
+        )
 
 
 def test_public_inference_exports_resolve() -> None:

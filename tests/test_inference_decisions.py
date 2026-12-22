@@ -191,6 +191,14 @@ async def test_extra_headers_go_out_below_the_sdk_headers_on_that_call_only() ->
     assert HEADER_CLIENT_FEATURE not in untagged
 
 
+async def test_region_restriction_is_sent_with_the_request() -> None:
+    captured: dict[str, Any] = {}
+    async with _gateway(_json_handler(response_body(), captured=captured)) as (url, session):
+        await _model(url, session, region_restrictions="eu").evaluate(input="", decisions=QUESTIONS)
+
+    assert captured["headers"]["X-LiveKit-Deployment-Tags"] == "eu"
+
+
 async def test_request_id_comes_from_gateway_header() -> None:
     async with _gateway(_json_handler(response_body())) as (url, session):
         response = await _model(url, session).evaluate(input="", decisions=QUESTIONS)

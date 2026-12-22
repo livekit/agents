@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict, overload
 from urllib.parse import urlencode
@@ -12,7 +13,9 @@ from livekit.agents import llm
 from livekit.agents._exceptions import APIStatusError
 from livekit.agents.inference._utils import (
     HEADER_INFERENCE_PROVIDER,
+    RegionRestriction,
     _resolve_provider,
+    _resolve_region_restrictions,
     create_access_token,
     create_api_error_from_response,
     get_default_inference_url,
@@ -94,6 +97,7 @@ class _InferenceOptions:
     provider: str | None
     api_key: str
     api_secret: str
+    region_restriction: RegionRestriction | None = None
 
 
 class DuplexModel(_GPTLiveModel):
@@ -105,6 +109,7 @@ class DuplexModel(_GPTLiveModel):
         model: OpenAIDuplexModels,
         *,
         provider: NotGivenOr[str | None] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
         api_secret: str | None = None,
@@ -122,6 +127,7 @@ class DuplexModel(_GPTLiveModel):
         model: str,
         *,
         provider: NotGivenOr[str | None] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
         api_secret: str | None = None,
@@ -138,6 +144,7 @@ class DuplexModel(_GPTLiveModel):
         model: DuplexModels | str,
         *,
         provider: NotGivenOr[str | None] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
         api_secret: str | None = None,
@@ -153,6 +160,9 @@ class DuplexModel(_GPTLiveModel):
             provider: Deprecated. Provider pinning will no longer be supported on
                 March 1, 2027. Omit this argument to let LiveKit route requests and
                 use fallback providers.
+            region_restrictions: Region whose provider endpoints may serve this model, such as
+                ``"eu"``. It also covers fallback models. A request that no endpoint there
+                can serve fails. See :data:`RegionRestriction`.
             voice: Output voice, ``marin`` by default for GPT-Live.
             extra_kwargs: Model-specific options; :class:`OpenAIDuplexOptions` for GPT-Live.
                 Delegated work runs on the default service tier only.
@@ -193,6 +203,7 @@ class DuplexModel(_GPTLiveModel):
         )
         self._inference_opts = _InferenceOptions(
             provider=_resolve_provider(provider=provider),
+            region_restriction=_resolve_region_restrictions(region_restrictions),
             api_key=resolved_api_key,
             api_secret=resolved_api_secret,
         )
@@ -224,7 +235,7 @@ class DuplexSession(_GPTLiveSession):
         opts = self._inference_model._inference_opts
         url, _ = super()._create_ws_url_and_headers()
         url = f"{url}?{urlencode({'model': self._opts.model})}"
-        headers = get_inference_headers()
+        headers = get_inference_headers(region_restriction=opts.region_restriction)
         # signed per connection, so a reconnect never presents an expired token
         headers["Authorization"] = f"Bearer {create_access_token(opts.api_key, opts.api_secret)}"
         if opts.provider:

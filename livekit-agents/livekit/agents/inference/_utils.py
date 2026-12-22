@@ -3,8 +3,8 @@ from __future__ import annotations
 import datetime
 import os
 import platform
-from collections.abc import Mapping
-from typing import Literal
+from collections.abc import Mapping, Sequence
+from typing import Literal, get_args
 
 import aiohttp
 
@@ -21,6 +21,11 @@ InferenceClass = Literal["priority", "standard", "low"]
 """Scheduling class for a request. ``low`` yields to voice traffic, so it is only
 appropriate for work no caller is waiting on."""
 
+RegionRestriction = Literal["us", "eu", "india", "japan"]
+"""Region that a model's provider endpoint must be in. It does not choose the LiveKit
+Inference gateway that receives the request, so it is not a data residency setting for the
+whole request."""
+
 DEFAULT_INFERENCE_URL = "https://agent-gateway.livekit.cloud/v1"
 STAGING_INFERENCE_URL = "https://agent-gateway.staging.livekit.cloud/v1"
 
@@ -32,6 +37,7 @@ HEADER_SESSION_ID = "X-LiveKit-Session-ID"
 HEADER_WORKER_TOKEN = "X-LiveKit-Worker-Token"
 HEADER_INFERENCE_PROVIDER = "X-LiveKit-Inference-Provider"
 HEADER_INFERENCE_PRIORITY = "X-LiveKit-Inference-Priority"
+HEADER_DEPLOYMENT_TAGS = "X-LiveKit-Deployment-Tags"
 HEADER_REQUEST_ID = "X-LiveKit-Request-Id"
 # Names the SDK feature that made a request (e.g. "AMD"). Absent on ordinary agent requests.
 HEADER_CLIENT_FEATURE = "X-LiveKit-Client-Feature"
@@ -45,6 +51,24 @@ HEADER_DECISIONS_MODEL_FALLBACK = "X-LiveKit-Inference-Decisions-Model-Fallback"
 )
 def _resolve_provider(*, provider: NotGivenOr[str | None] = NOT_GIVEN) -> str | None:
     return provider if is_given(provider) else None
+
+
+def _resolve_region_restrictions(
+    region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None,
+) -> RegionRestriction | None:
+    if not region_restrictions:
+        return None
+    regions = (
+        [region_restrictions] if isinstance(region_restrictions, str) else [*region_restrictions]
+    )
+    # the gateway ignores a tag it does not know, which would lift the restriction silently
+    supported = get_args(RegionRestriction)
+    if unknown := [region for region in regions if region not in supported]:
+        raise ValueError(f"unsupported region_restrictions {unknown}; use one of {supported}")
+    # the gateway matches endpoints that carry every tag, and none is in two regions
+    if len(set(regions)) > 1:
+        raise ValueError("region_restrictions takes one region per model")
+    return regions[0]
 
 
 def _terminal_denial(headers: Mapping[str, str] | None) -> bool:
@@ -141,7 +165,9 @@ def resolve_credentials(
     return resolved_api_key or "", resolved_api_secret or ""
 
 
-def get_inference_headers(*, inference_class: str | None = None) -> dict[str, str]:
+def get_inference_headers(
+    *, inference_class: str | None = None, region_restriction: str | None = None
+) -> dict[str, str]:
     """Build identification headers for inference requests.
 
     Always includes User-Agent with SDK version and Python version.
@@ -153,12 +179,16 @@ def get_inference_headers(*, inference_class: str | None = None) -> dict[str, st
     ``inference_class`` is the class the caller configured, if any; it lands in
     X-LiveKit-Inference-Priority. A job can override it through
     :attr:`JobContext.inference_headers`. The SDK-owned session ID remains reserved.
+
+    ``region_restriction`` lands in X-LiveKit-Deployment-Tags.
     """
     headers: dict[str, str] = {
         HEADER_USER_AGENT: (f"LiveKit Agents/{__version__} (python {platform.python_version()})"),
     }
     if inference_class:
         headers[HEADER_INFERENCE_PRIORITY] = inference_class
+    if region_restriction:
+        headers[HEADER_DEPLOYMENT_TAGS] = region_restriction
 
     try:
         from ..job import get_job_context
