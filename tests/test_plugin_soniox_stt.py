@@ -582,6 +582,43 @@ async def test_final_transcript_endpoint_before_translation_keeps_source_texts(m
     assert sd.target_texts == ["Hola mundo."]
 
 
+async def test_untranslated_only_utterance_does_not_leak_into_next_transcript():
+    """Speech outside the language pair ("none" tokens) gets no translation,
+    so its endpoint must close the utterance instead of retaining the source
+    side for the next translated utterance."""
+    from livekit.plugins.soniox.stt import TranslationConfig
+
+    stream = _make_stream(
+        translation=TranslationConfig(type="two_way", language_a="en", language_b="de")
+    )
+
+    messages = [
+        {
+            "tokens": [
+                _final_token("Bonjour.", "fr", translation_status="none"),
+                END_TOKEN_FINAL,
+            ],
+            "total_audio_proc_ms": 500,
+        },
+        {
+            "tokens": [
+                _final_token("Hello.", "en", translation_status="original"),
+                _final_token("Hallo.", "de", translation_status="translation"),
+                END_TOKEN_FINAL,
+            ],
+            "total_audio_proc_ms": 900,
+        },
+    ]
+
+    events = await _drive_recv(stream, messages, expect_events=3)
+    finals = [e for e in events if e.type == SpeechEventType.FINAL_TRANSCRIPT]
+    assert len(finals) == 1
+    sd = finals[0].alternatives[0]
+    assert sd.text == "Hallo."
+    assert sd.source_languages == [LanguageCode("en")]
+    assert sd.source_texts == ["Hello."]
+
+
 # --- "none" untranslated chunk ---------------------------------------------
 
 
