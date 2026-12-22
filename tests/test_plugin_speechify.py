@@ -2,20 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 
 import httpx2 as httpx
 import pytest
-from speechify.core.pagination import AsyncPager
-from speechify.types.error_detail import ErrorDetail
-from speechify.types.get_voice import GetVoice
-from speechify.types.get_voices_model import GetVoicesModel
-from speechify.types.list_voices_response import ListVoicesResponse
-from speechify.types.nested_chunk import NestedChunk
-from speechify.types.speech_stream_event import (
-    SpeechStreamEvent_SpeechChunk,
-    SpeechStreamEvent_SpeechDone,
-    SpeechStreamEvent_SpeechError,
-)
 
 from livekit.agents import (
     APIConnectionError,
@@ -29,109 +19,81 @@ from livekit.plugins.speechify import tts as sfy_tts
 pytestmark = pytest.mark.unit
 
 _PCM = b"\x00\x7f" * (24000 * 2)  # 0.5s of 24 kHz mono PCM silence
+_AUDIO = base64.b64encode(_PCM).decode("ascii")
 
 
-class _FakeAudio:
-    def __init__(self) -> None:
-        self.stream_calls: list[dict] = []
-        self.speech_calls: list[dict] = []
-        self.streams_read_to_end = 0
-
-    async def stream_with_timestamps(self, **kwargs: object) -> object:
-        self.stream_calls.append(kwargs)
-        yield SpeechStreamEvent_SpeechChunk(
-            type="speech.chunk",
-            audio=base64.b64encode(_PCM).decode("ascii"),
-            speech_marks=[
-                NestedChunk(
-                    type="word", value="Hello", start=0, end=5, start_time=0, end_time=320.0
-                )
-            ],
-        )
-        yield SpeechStreamEvent_SpeechChunk(
-            type="speech.chunk",
-            audio=None,
-            speech_marks=[
-                NestedChunk(
-                    type="word", value="world", start=6, end=11, start_time=340.0, end_time=700.0
-                )
-            ],
-        )
-        yield SpeechStreamEvent_SpeechDone(
-            type="speech.done", billable_characters_count=11, audio_duration_ms=700
-        )
-        # only reached when the caller keeps reading after speech.done
-        self.streams_read_to_end += 1
-
-    async def speech(self, **kwargs: object) -> _FakeSpeechResponse:
-        self.speech_calls.append(kwargs)
-        return _FakeSpeechResponse()
-
-    async def stream(self, **kwargs: object) -> object:
-        raise AssertionError("raw /v1/audio/stream should not be called")
+def _word(value: str, start_time: float | None, end_time: float | None) -> dict:
+    return {
+        "type": "word",
+        "value": value,
+        "start": 0,
+        "end": len(value),
+        "start_time": start_time,
+        "end_time": end_time,
+    }
 
 
-class _FakeSpeechResponse:
-    audio_data: str = base64.b64encode(_PCM).decode("ascii")
-    speech_marks = type("Marks", (), {"chunks": []})
+_EVENTS: list[dict] = [
+    {"type": "speech.chunk", "audio": _AUDIO, "speech_marks": [_word("Hello", 0, 320.0)]},
+    {"type": "speech.chunk", "speech_marks": [_word("world", 340.0, 700.0)]},
+    {"type": "speech.done", "billable_characters_count": 11, "audio_duration_ms": 700},
+]
 
 
-def _sdk_voice(voice_id: str, gender: str, *models: str) -> GetVoice:
-    return GetVoice(
-        id=voice_id,
-        display_name=voice_id,
-        gender=gender,
-        locale="en-US",
-        models=[GetVoicesModel(name=m, languages=[]) for m in models],
-        type="shared",
-    )
+def _voice(voice_id: str, gender: str, *models: str) -> dict:
+    return {
+        "id": voice_id,
+        "display_name": voice_id,
+        "gender": gender,
+        "locale": "en-US",
+        "models": [{"name": m, "languages": []} for m in models],
+        "type": "shared",
+    }
 
 
-class _FakeVoices:
-    # Two pages chained by get_next, the way the SDK pages GET /v1/voices.
-    pages = [
-        [_sdk_voice("dominic_32", "male", "simba-3.2", "simba-3.5")],
-        [_sdk_voice("sam", "not_specified", "simba-3.0")],
-    ]
+class _SSE(httpx.AsyncByteStream):
+    def __init__(self, events: list[dict]) -> None:
+        self._events = events
+        self.read_to_end = False
 
-    async def list(self, **kwargs: object) -> AsyncPager[GetVoice, ListVoicesResponse]:
-        return self._page(0)
+    async def __aiter__(self):  # type: ignore[no-untyped-def]
+        for event in self._events:
+            yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+        self.read_to_end = True
 
-    def _page(self, i: int) -> AsyncPager[GetVoice, ListVoicesResponse]:
-        has_next = i + 1 < len(self.pages)
 
-        async def get_next() -> AsyncPager[GetVoice, ListVoicesResponse]:
-            return self._page(i + 1)
+class _FakeAPI:
+    """Answers the way the Speechify API does, and keeps what it was sent."""
 
-        return AsyncPager(
-            has_next=has_next,
-            items=self.pages[i],
-            get_next=get_next if has_next else None,
-            response=ListVoicesResponse(voices=self.pages[i], has_more=has_next),
+    def __init__(self, events: list[dict] = _EVENTS) -> None:
+        self.requests: list[httpx.Request] = []
+        self.sse = _SSE(events)
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        path = request.url.path
+        if path == "/v1/audio/stream/with-timestamps":
+            return httpx.Response(
+                200, stream=self.sse, headers={"Content-Type": "text/event-stream"}
+            )
+        if path == "/v1/audio/speech":
+            return httpx.Response(200, json={"audio_data": _AUDIO, "speech_marks": {"chunks": []}})
+        assert path == "/v1/voices"
+        if request.url.params.get("cursor") == "page-2":
+            last = [_voice("sam", "not_specified", "simba-3.0")]
+            return httpx.Response(200, json={"voices": last, "has_more": False})
+        first = [_voice("dominic_32", "male", "simba-3.2", "simba-3.5")]
+        return httpx.Response(
+            200, json={"voices": first, "has_more": True, "next_cursor": "page-2"}
         )
 
-
-class _ErrorAudio(_FakeAudio):
-    async def stream_with_timestamps(self, **kwargs: object) -> object:
-        self.stream_calls.append(kwargs)
-        yield SpeechStreamEvent_SpeechError(
-            type="speech.error",
-            error=ErrorDetail(code="speech_failed", message="boom"),
-            request_id="rid-1",
-        )
+    def sent(self, path: str) -> list[dict]:
+        return [json.loads(r.content) for r in self.requests if r.url.path == path]
 
 
-class _FakeClient:
-    def __init__(self) -> None:
-        self.audio = _FakeAudio()
-        self.voices = _FakeVoices()
-
-
+_STREAM = "/v1/audio/stream/with-timestamps"
+_SPEECH = "/v1/audio/speech"
 _NO_RETRY = APIConnectOptions(max_retry=0)
-
-
-def _make_tts(model: str, client: _FakeClient) -> sfy_tts.TTS:
-    return sfy_tts.TTS(model=model, client=client)  # type: ignore[arg-type]
 
 
 async def _run(t: sfy_tts.TTS, mode: str, conn_options: APIConnectOptions = _NO_RETRY) -> list:
@@ -144,18 +106,37 @@ async def _run(t: sfy_tts.TTS, mode: str, conn_options: APIConnectOptions = _NO_
     return [f async for f in stream]
 
 
-@pytest.mark.parametrize("mode", ["stream", "synthesize"])
-async def test_streaming_model_uses_sse_with_timestamps(mode: str) -> None:
-    client = _FakeClient()
-    frames = await _run(_make_tts("simba-3.2", client), mode)
+def _mock_http(monkeypatch: pytest.MonkeyPatch, handler: object) -> None:
+    real_init = httpx.AsyncClient.__init__
 
-    assert len(client.audio.stream_calls) == 1
-    kwargs = client.audio.stream_calls[0]
-    assert kwargs["input"] == "Hello world."
-    assert kwargs["voice_id"] == sfy_tts.DEFAULT_VOICE_ID
-    assert kwargs["output_format"] == "pcm_24000"
-    assert kwargs.get("model") == "simba-3.2"
-    assert client.audio.speech_calls == []
+    def init(self: httpx.AsyncClient, *args: object, **kwargs: object) -> None:
+        kwargs["transport"] = httpx.MockTransport(handler)  # type: ignore[arg-type]
+        real_init(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", init)
+
+
+@pytest.mark.parametrize("mode", ["stream", "synthesize"])
+async def test_streaming_model_uses_sse_with_timestamps(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    api = _FakeAPI()
+    _mock_http(monkeypatch, api)
+    frames = await _run(sfy_tts.TTS(api_key="sk-test", model="simba-3.2"), mode)
+
+    assert api.sent(_STREAM) == [
+        {
+            "input": "Hello world.",
+            "voice_id": sfy_tts.DEFAULT_VOICE_ID,
+            "output_format": "pcm_24000",
+            "model": "simba-3.2",
+        }
+    ]
+    assert len(api.requests) == 1
+    assert str(api.requests[0].url) == "https://api.speechify.ai" + _STREAM
+    assert api.requests[0].headers["Authorization"] == "Bearer sk-test"
+    assert api.requests[0].headers["Speechify-Version"] == sfy_tts.API_VERSION
+    assert api.requests[0].headers[sfy_tts.CALLER_HEADER] == "livekit"
 
     assert sum(f.frame.duration for f in frames) > 0.4
     transcripts = [t for f in frames for t in f.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, [])]
@@ -166,46 +147,75 @@ async def test_streaming_model_uses_sse_with_timestamps(mode: str) -> None:
     assert words["world"].start_time == pytest.approx(0.34)
 
     # the body is read past speech.done, so its connection can go back to the pool
-    assert client.audio.streams_read_to_end == 1
+    assert api.sse.read_to_end
 
 
 @pytest.mark.parametrize("mode", ["stream", "synthesize"])
-async def test_legacy_model_uses_speech_endpoint(mode: str) -> None:
-    client = _FakeClient()
-    frames = await _run(_make_tts("simba-english", client), mode)
+async def test_legacy_model_uses_speech_endpoint(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    api = _FakeAPI()
+    _mock_http(monkeypatch, api)
+    frames = await _run(sfy_tts.TTS(api_key="sk-test", model="simba-english"), mode)
 
-    assert client.audio.stream_calls == []
-    assert len(client.audio.speech_calls) == 1
-    assert client.audio.speech_calls[0]["audio_format"] == "pcm"
+    assert api.sent(_STREAM) == []
+    assert [body["audio_format"] for body in api.sent(_SPEECH)] == ["pcm"]
     assert sum(f.frame.duration for f in frames) > 0.4
 
 
-async def test_not_given_model_streams_without_model_param() -> None:
-    client = _FakeClient()
-    await _run(sfy_tts.TTS(model=NOT_GIVEN, client=client), "stream")  # type: ignore[arg-type]
+async def test_not_given_model_streams_without_model_param(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = _FakeAPI()
+    _mock_http(monkeypatch, api)
+    await _run(sfy_tts.TTS(api_key="sk-test", model=NOT_GIVEN), "stream")
 
     # the server defaults to simba-3.0, which streams
-    assert len(client.audio.stream_calls) == 1
-    assert "model" not in client.audio.stream_calls[0]
+    assert len(api.sent(_STREAM)) == 1
+    assert "model" not in api.sent(_STREAM)[0]
 
 
 @pytest.mark.parametrize("mode", ["stream", "synthesize"])
-async def test_speech_error_raises(mode: str) -> None:
-    client = _FakeClient()
-    client.audio = _ErrorAudio()
+async def test_speech_error_raises(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    error = {"code": "speech_failed", "message": "boom"}
+    _mock_http(
+        monkeypatch,
+        _FakeAPI([{"type": "speech.error", "error": error, "request_id": "rid-1"}]),
+    )
 
-    with pytest.raises(APIStatusError, match="boom"):
-        await _run(_make_tts("simba-3.2", client), mode)
+    with pytest.raises(APIStatusError, match="boom") as raised:
+        await _run(sfy_tts.TTS(api_key="sk-test"), mode)
+    assert raised.value.request_id == "rid-1"
 
 
-def _mock_http(monkeypatch: pytest.MonkeyPatch, handler: object) -> None:
-    real_init = httpx.AsyncClient.__init__
+@pytest.mark.parametrize("model", ["simba-3.2", "simba-english"])
+@pytest.mark.parametrize(
+    ("status", "retryable"), [(400, False), (401, False), (429, True), (500, True)]
+)
+async def test_refused_request_raises_the_api_message(
+    monkeypatch: pytest.MonkeyPatch, model: str, status: int, retryable: bool
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status,
+            json={"error": {"code": "refused", "message": "no such voice"}},
+            headers={"Speechify-Request-Id": "rid-2"},
+        )
 
-    def init(self: httpx.AsyncClient, *args: object, **kwargs: object) -> None:
-        kwargs["transport"] = httpx.MockTransport(handler)  # type: ignore[arg-type]
-        real_init(self, *args, **kwargs)  # type: ignore[arg-type]
+    _mock_http(monkeypatch, handler)
+    with pytest.raises(APIStatusError, match="no such voice") as raised:
+        await _run(sfy_tts.TTS(api_key="sk-test", model=model), "synthesize")
+    assert raised.value.status_code == status
+    assert raised.value.retryable is retryable
+    assert raised.value.request_id == "rid-2"
 
-    monkeypatch.setattr(httpx.AsyncClient, "__init__", init)
+
+async def test_refused_request_without_json_raises_its_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_http(monkeypatch, lambda request: httpx.Response(502, text="Bad Gateway"))
+    with pytest.raises(APIStatusError, match="Bad Gateway"):
+        await _run(sfy_tts.TTS(api_key="sk-test"), "synthesize")
 
 
 @pytest.mark.virtual_time
@@ -273,14 +283,9 @@ async def test_aclose_cancels_pending_prewarm(monkeypatch: pytest.MonkeyPatch) -
     assert task.cancelled()
 
 
-def test_prewarm_is_noop_with_injected_client() -> None:
-    t = _make_tts("simba-3.2", _FakeClient())
-    t.prewarm()
-    assert t._prewarm_task is None
-
-
-async def test_list_voices_reads_every_page() -> None:
-    voices = await _make_tts("simba-3.2", _FakeClient()).list_voices()
+async def test_list_voices_reads_every_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mock_http(monkeypatch, _FakeAPI())
+    voices = await sfy_tts.TTS(api_key="sk-test").list_voices()
 
     assert [v.id for v in voices] == ["dominic_32", "sam"]
     assert voices[0].models == ["simba-3.2", "simba-3.5"]
@@ -301,9 +306,9 @@ def test_supports_streaming_marks() -> None:
 
 def test_marks_to_timed_uses_start_end_time() -> None:
     marks = [
-        NestedChunk(type="word", value="a", start=0, end=1, start_time=0.0, end_time=100.0),
+        _word("a", 0.0, 100.0),
         # character-offset-only mark (no times) must be skipped, as in the batch path
-        NestedChunk(type="word", value="b", start=5, end=6, start_time=None, end_time=None),
+        _word("b", None, None),
     ]
     timed = sfy_tts._marks_to_timed(marks, offset=0.5)
     assert len(timed) == 1
