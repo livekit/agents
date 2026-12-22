@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -14,7 +15,17 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
 import livekit.agents.inference._utils as inference_utils
+import livekit.agents.inference.eot.transports as eot_transports
+import livekit.agents.inference.interruption as inference_interruption
+import livekit.agents.inference.llm as inference_llm
+import livekit.agents.inference.realtime.gpt_live as inference_gpt_live
+import livekit.agents.inference.realtime.openai as inference_realtime
+import livekit.agents.inference.responses as inference_responses
+import livekit.agents.inference.stt as inference_stt
+import livekit.agents.inference.tts as inference_tts
 import livekit.agents.job as job_module
+import livekit.agents.llm._realtime.gpt_live as gpt_live
+import livekit.agents.llm._realtime.openai as openai_realtime
 from livekit import api
 from livekit.agents import inference
 from livekit.agents.inference._utils import (
@@ -305,3 +316,30 @@ def test_inference_without_credentials_still_raises(monkeypatch: pytest.MonkeyPa
         monkeypatch.delenv(name, raising=False)
     with pytest.raises(ValueError, match="api_key is required"):
         inference_utils.resolve_credentials(None, None)
+
+
+@pytest.mark.parametrize(
+    ("options_cls", "secret_fields"),
+    [
+        (eot_transports._CloudTransportOptions, ("api_key", "api_secret")),
+        (inference_interruption.InterruptionOptions, ("api_key", "api_secret")),
+        (inference_llm._LLMOptions, ("api_key", "api_secret")),
+        (inference_gpt_live._InferenceOptions, ("api_key", "api_secret")),
+        (inference_realtime._InferenceOptions, ("api_key", "api_secret")),
+        (inference_responses._LLMOptions, ("api_key", "api_secret")),
+        (inference_stt.STTOptions, ("api_key", "api_secret")),
+        (inference_tts._TTSOptions, ("api_key", "api_secret")),
+        (gpt_live._LiveOptions, ("api_key", "entra_token")),
+        (openai_realtime._RealtimeOptions, ("api_key", "entra_token")),
+    ],
+)
+def test_credentials_are_hidden_from_options_repr(
+    options_cls: type, secret_fields: tuple[str, ...]
+) -> None:
+    opts = object.__new__(options_cls)
+    for f in dataclasses.fields(options_cls):
+        setattr(opts, f.name, f"value-of-{f.name}")
+
+    text = repr(opts)
+    for f in dataclasses.fields(options_cls):
+        assert (f"value-of-{f.name}" in text) is (f.name not in secret_fields)

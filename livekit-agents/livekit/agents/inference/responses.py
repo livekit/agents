@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 import aiohttp
@@ -112,8 +112,8 @@ class _LLMOptions:
     model: LLMModels | str
     provider: str | None
     base_url: str
-    api_key: str
-    api_secret: str
+    api_key: str = field(repr=False)
+    api_secret: str = field(repr=False)
     inference_class: InferenceClass | None
     extra_kwargs: dict[str, Any]
     prompt_cache_breakpoints: bool | Literal["auto"]

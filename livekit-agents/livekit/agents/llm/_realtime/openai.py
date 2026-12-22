@@ -9,7 +9,7 @@ import os
 import time
 import weakref
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, overload
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
@@ -244,11 +244,11 @@ class _RealtimeOptions:
     tracing: Tracing | None
     truncation: RealtimeTruncation | None
     reasoning: RealtimeReasoning | None
-    api_key: str | None
+    api_key: str | None = field(repr=False)
     base_url: str
     is_azure: bool
     azure_deployment: str | None
-    entra_token: str | None
+    entra_token: str | None = field(repr=False)
     api_version: str | None
     modalities: list[Literal["text", "audio"]]
     max_session_duration: float | None
