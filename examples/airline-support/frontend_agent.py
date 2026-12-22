@@ -52,7 +52,11 @@ async def phone(ctx: JobContext) -> None:
     routing = inference.LLM(LLM)
     ctx.add_shutdown_callback(routing.aclose)
     session = VoiceSession(
-        llm=LLM, context=binding, delegation=DelegationOptions(routing_model=routing)
+        stt=inference.STT(model="deepgram/nova-3", language="en"),
+        llm=LLM,
+        tts=inference.TTS(model="fishaudio/s2.1-pro", voice="51b44863613e405a896f7f4294c6e6d0"),
+        context=binding,
+        delegation=DelegationOptions(routing_model=routing),
     )
     await session.start(agent=voice, room=ctx.room)
     if not session.history.messages():
