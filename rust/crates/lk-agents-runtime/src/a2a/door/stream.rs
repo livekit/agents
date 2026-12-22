@@ -86,7 +86,8 @@ enum TaskStream {
     /// stream that ends at the task's question: one that lost a write it could not close has a
     /// gap no reader may cross.
     Ready(TaskStreams, bool),
-    Open(TaskStreams, StreamWriter),
+    /// Its writer; for a continuation, until its first append, the question's cursor it claims.
+    Open(TaskStreams, Box<StreamWriter>, Option<String>),
     /// Closed with the task's terminal status: nothing follows.
     Closed,
     /// An append failed, and may or may not have applied. The stream is closed in its place, so
@@ -383,33 +384,46 @@ async fn persist(
         return kept_none;
     };
     if let TaskStream::Ready(streams, continuing) = stream {
-        let tail = if *continuing { tail(streams, task_id).await } else { Tail::Question };
-        if tail != Tail::Question {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "A2A task stream does not end at the task's question; the continuation's events are not kept");
-            if tail == Tail::Open {
-                close_at_gap(streams, task_id, context).await;
+        let claim = if *continuing {
+            match tail(streams, task_id).await {
+                Tail::Question(at) => Some(at),
+                // Another answer's turn continues it, or a gap ends it: either way, not this
+                // one's to write, nor to close.
+                Tail::Closed | Tail::Open => {
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "A2A task stream does not end at the task's question; the continuation's events are not kept");
+                    *stream = TaskStream::Failed;
+                    return kept_none;
+                }
             }
-            *stream = TaskStream::Failed;
-            return kept_none;
-        }
+        } else {
+            None
+        };
         let writer = streams.writer(task_id, context, shortuuid("prd_"));
-        *stream = TaskStream::Open(streams.clone(), writer);
+        *stream = TaskStream::Open(streams.clone(), Box::new(writer), claim);
     }
-    let TaskStream::Open(streams, writer) = stream else { return kept_none };
+    let TaskStream::Open(streams, writer, claim) = stream else { return kept_none };
     if writer.task_id() != task_id {
         return kept_none;
     }
     let records: Result<Vec<_>, _> =
         run.iter().map(|queued| serde_json::to_value(&queued.event)).collect();
-    let appended = match records {
-        Ok(records) => writer.append(&records, close).await,
-        Err(error) => Err(lk_agents_storage::StorageError::NotSerializable(
+    let appended = match (records, claim.take()) {
+        (Ok(records), None) => writer.append(&records, close).await.map(Some),
+        // Of the answers continuing one question, only the first to append after it keeps its
+        // events there.
+        (Ok(records), Some(at)) => writer.append_after(&at, &records, close).await,
+        (Err(error), _) => Err(lk_agents_storage::StorageError::NotSerializable(
             "A2A event".into(),
             error.to_string(),
         )),
     };
     match appended {
-        Ok(cursors) => {
+        Ok(None) => {
+            log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "another answer continues the task's question; this continuation's events are not kept");
+            *stream = TaskStream::Failed;
+            kept_none
+        }
+        Ok(Some(cursors)) => {
             if close {
                 *stream = TaskStream::Closed;
             }
@@ -436,12 +450,12 @@ async fn close_at_gap(streams: &TaskStreams, task_id: &str, context: &str) {
 /// How a continued task's stream ends.
 #[derive(PartialEq)]
 enum Tail {
-    /// At the task's question, as the turn that asked it left it.
-    Question,
+    /// At the task's question, as the turn that asked it left it: its cursor.
+    Question(String),
     /// Closed, at a gap.
     Closed,
-    /// Open, after anything else: a gap whose close failed. Also a stream that is missing or
-    /// cannot be read.
+    /// Open, after anything else: another answer's continuation, or a gap whose close failed.
+    /// Also a stream that is missing or cannot be read.
     Open,
 }
 
@@ -454,7 +468,7 @@ async fn tail(streams: &TaskStreams, task_id: &str) -> Tail {
             Ok(batch) if batch.closed => return Tail::Closed,
             Ok(batch) if batch.records.is_empty() => break,
             Ok(mut batch) => {
-                last = batch.records.pop().map(|(_, record)| record);
+                last = batch.records.pop();
                 offset = batch.next;
             }
             Err(error) => {
@@ -463,10 +477,16 @@ async fn tail(streams: &TaskStreams, task_id: &str) -> Tail {
             }
         }
     }
-    let asked = last.as_ref().and_then(status_state).is_some_and(|state| {
-        matches!(state, a2a::TaskState::InputRequired | a2a::TaskState::AuthRequired)
-    });
-    if asked { Tail::Question } else { Tail::Open }
+    match last {
+        Some((at, record))
+            if status_state(&record).is_some_and(|state| {
+                matches!(state, a2a::TaskState::InputRequired | a2a::TaskState::AuthRequired)
+            }) =>
+        {
+            Tail::Question(at)
+        }
+        _ => Tail::Open,
+    }
 }
 
 /// The state `record` reports, when it is a status update.

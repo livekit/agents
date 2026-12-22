@@ -39,6 +39,9 @@ const RESPONSE_CAPACITY: usize = 64;
 /// How long a terminal task's open stream is watched for its turn's last events before a
 /// subscription ends with the stored status.
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often a subscription to an open task looks again for a stream not created yet, for up to
+/// `SETTLE`.
+const CREATE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What a sent message's turn runs its handler in.
 struct TurnCall {
@@ -374,19 +377,33 @@ impl Inner {
         };
         // The thread's read grant covers its tasks; the task must be the thread's, so a stream
         // is read only through the thread it belongs to.
-        if self.task_row(principal, task).await?.is_none() {
+        let Some(found) = self.task_row(principal, task).await? else {
             sender.send(Ok(rpc::got(id, task, None, None))).await;
             return Ok(());
-        }
+        };
+        // A task's row is stored before its stream's first event: an open task whose stream is
+        // not there yet may still be creating it.
+        let creating = !found.terminal();
+        // A task that ended is read through, not waited on: its turn's last events, if still on
+        // their way, are what `settled` waits for.
+        let live = !found.terminal();
+        let created_by = self.clock.now().saturating_add(SETTLE);
         let mut offset = offset.unwrap_or_else(|| task_streams::START.to_owned());
         let mut last = Last::Other;
         loop {
             let batch = tokio::select! {
                 () = sender.closed() => return Ok(()),
-                batch = streams.read(&task.id, &offset, true) => batch,
+                batch = streams.read(&task.id, &offset, live) => batch,
             };
             let batch = match batch {
                 Ok(batch) => batch,
+                Err(StorageError::NotFound(_)) if creating && self.clock.now() < created_by => {
+                    let poll = self.clock.now().saturating_add(CREATE_POLL).min(created_by);
+                    tokio::select! {
+                        () = sender.closed() => return Ok(()),
+                        () = self.clock.wait_until(poll) => continue,
+                    }
+                }
                 Err(StorageError::NotFound(_)) => {
                     sender.send(Ok(rpc::subscription_unsupported(id))).await;
                     return Ok(());

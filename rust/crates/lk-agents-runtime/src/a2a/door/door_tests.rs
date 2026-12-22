@@ -833,6 +833,60 @@ async fn a_subscription_ends_at_a_question_and_a_replay_follows_its_answer() {
     store.close().await;
 }
 
+static ANSWER_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+host!(GatedAskingHost, |ctx, turn| {
+    let start = ctx.batch.last().and_then(|message| message.parts.first()).is_some_and(|part| {
+        matches!(part, lk_agents_abi::a2a::client::MessagePart::TextPart { text, .. } if text == "start")
+    });
+    turn.progress("answering".into()).await;
+    if start {
+        HandlerOutput { input_required: Some("Your name?".into()), ..Default::default() }
+    } else {
+        ANSWER_GATE.acquire().await.unwrap().forget();
+        HandlerOutput { output: Some(json!("Hello")), ..Default::default() }
+    }
+});
+
+/// A second answer to a question, arriving while the first answer's turn writes the task's
+/// stream, keeps nothing there and closes nothing: a replay is the question and the first
+/// answer, through its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_answer_does_not_close_the_stream_the_first_writes() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(GatedAskingHost));
+    let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = asked[0].1["task"].clone();
+    let answer = |id: &str| {
+        body(
+            "SendStreamingMessage",
+            json!({"message": {"messageId": id, "contextId": task["contextId"], "taskId": task["id"], "role": "ROLE_USER", "parts": [{"text": "Ada"}]}}),
+        )
+    };
+    let first = door.dispatch(answer("one"), principal(true), None, None, None, None, None).await;
+    let mut answered = Vec::new();
+    // The first answer's turn is running: its submitted snapshot and progress are kept.
+    while answered.len() < 2 {
+        answered.push(frame_of(&first.next().await.unwrap().unwrap()));
+    }
+    let second = door.dispatch(answer("two"), principal(true), None, None, None, None, None).await;
+    // Its announce is sent once its stream was looked at.
+    second.next().await.unwrap();
+    ANSWER_GATE.add_permits(2);
+    while let Some(frame) = first.next().await.unwrap() {
+        answered.push(frame_of(&frame));
+    }
+    while second.next().await.unwrap().is_some() {}
+    assert!(answered.iter().all(|(cursor, _)| cursor.is_some()), "{answered:?}");
+    assert_eq!(state(&answered.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
+    let replay =
+        frames(&door, "SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]}))
+            .await;
+    assert_eq!(replay, [asked, answered].concat());
+    door.aclose().await;
+    store.close().await;
+}
+
 /// A resent message is answered from its task without a turn, and its answer is not kept again:
 /// the stream of a task that waits on a question, still open, holds the original's events once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -854,7 +908,8 @@ async fn a_resent_message_does_not_write_its_task_stream_again() {
 }
 
 /// A continuation keeps nothing on a stream that does not end at its question, as after a lost
-/// write whose close failed too: it closes the stream there, and a replay stops at the gap.
+/// write whose close failed too, nor closes it: another answer's turn may be writing it. A replay
+/// stops at the gap, with the task's stored status.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_continuation_does_not_append_across_an_open_gap() {
     let store = Backend::streaming_store().await;

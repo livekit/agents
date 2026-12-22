@@ -16,13 +16,18 @@ use crate::{StorageError, ThreadDbConnection};
 
 use super::{FileConnection, Workers};
 
-const SCHEMA: [&str; 3] = [
+const SCHEMA: [&str; 4] = [
     "CREATE TABLE IF NOT EXISTS streams (
   stream_id TEXT PRIMARY KEY,
   thread_id TEXT NOT NULL,
   closed INTEGER NOT NULL DEFAULT 0
 )",
     "CREATE INDEX IF NOT EXISTS streams_thread ON streams (thread_id)",
+    // The record each stream's last continuing writer claimed, as agentstore's `Stream-Seq`.
+    "CREATE TABLE IF NOT EXISTS stream_claims (
+  stream_id TEXT PRIMARY KEY,
+  after TEXT NOT NULL
+) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS stream_records (
   stream_id TEXT NOT NULL,
   seq INTEGER NOT NULL,
@@ -60,6 +65,16 @@ RETURNING seq
 }
 
 statement! {
+    /// Claims the record at `after` for one writer: a claim not above the stream's last fails
+    /// `NOT NULL`, which aborts its batch.
+    ClaimRecord<'a> { stream_id: &'a str, after: &'a str } => r#"
+INSERT INTO stream_claims (stream_id, after) VALUES (:stream_id, :after)
+ON CONFLICT (stream_id) DO UPDATE
+SET after = CASE WHEN excluded.after > stream_claims.after THEN excluded.after END
+"#
+}
+
+statement! {
     CloseStream<'a> { stream_id: &'a str } => r#"
 UPDATE streams SET closed = 1 WHERE stream_id = :stream_id
 "#
@@ -81,6 +96,13 @@ ORDER BY seq LIMIT :limit
 statement! {
     DeleteThreadRecords<'a> { thread_id: &'a str } => r#"
 DELETE FROM stream_records
+WHERE stream_id IN (SELECT stream_id FROM streams WHERE thread_id = :thread_id)
+"#
+}
+
+statement! {
+    DeleteThreadClaims<'a> { thread_id: &'a str } => r#"
+DELETE FROM stream_claims
 WHERE stream_id IN (SELECT stream_id FROM streams WHERE thread_id = :thread_id)
 "#
 }
@@ -201,6 +223,7 @@ impl LocalStreams {
         self.conn
             .batch(vec![
                 DeleteThreadRecords { thread_id }.bind(),
+                DeleteThreadClaims { thread_id }.bind(),
                 DeleteThreadStreams { thread_id }.bind(),
             ])
             .await?;
@@ -235,13 +258,40 @@ impl LocalWriter {
         records: &[Value],
         close: bool,
     ) -> Result<Vec<String>, StorageError> {
+        self.send(None, records, close).await
+    }
+
+    /// [`append`](Self::append) claiming the record at `after`, in the same transaction: `None`
+    /// when the stream's last claim is at it or later.
+    pub async fn append_after(
+        &mut self,
+        after: &str,
+        records: &[Value],
+        close: bool,
+    ) -> Result<Option<Vec<String>>, StorageError> {
+        match self.send(Some(after), records, close).await {
+            Ok(cursors) => Ok(Some(cursors)),
+            Err(StorageError::Invalid(why)) if why.contains("stream_claims.after") => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn send(
+        &mut self,
+        claim: Option<&str>,
+        records: &[Value],
+        close: bool,
+    ) -> Result<Vec<String>, StorageError> {
         if records.is_empty() && !close {
             return Ok(Vec::new());
         }
         let stream_id = self.task_id.as_str();
-        let mut statements = Vec::with_capacity(records.len() + 2);
+        let mut statements = Vec::with_capacity(records.len() + 3);
         if !self.created {
             statements.push(CreateStream { stream_id, thread_id: &self.thread_id }.bind());
+        }
+        if let Some(after) = claim {
+            statements.push(ClaimRecord { stream_id, after }.bind());
         }
         let first = statements.len();
         for record in records {

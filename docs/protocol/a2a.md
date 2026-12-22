@@ -153,7 +153,9 @@ thread clears.
 after that cursor, then follows the task until its terminal status, or until it waits on a
 question with nothing after it; without a cursor it starts at the task's first event. A question
 leaves the stream open, so after the answer a replay goes on with the answer's turn. A resent
-message is answered from its task and adds nothing to the stream. The caller needs read on the
+message is answered from its task and adds nothing to the stream, and of two answers to one
+question only the first to write keeps its events there; the other's are sent without an `id:`
+to its caller. The caller needs read on the
 thread. An event the stream failed to
 keep is still sent, without an `id:`, and the stream is closed there, so a reader never resumes
 across a gap. A task can also end without its stream closing, when it is canceled or its worker
@@ -367,7 +369,7 @@ do not need to manufacture them. See [threads](../threads.md) and
 | `InvalidParamsError`        | a message with no `messageId`, params that are not an object; a body over the transport's payload budget |
 | `TaskNotFoundError`         | an unknown task id; a `taskId` not in the message's thread; `tasks/*` with no `contextId` |
 | `TaskNotCancelableError`    | `tasks/cancel` on a terminal task |
-| `UnsupportedOperationError` | a message to a terminal task; a message to a thread whose turn runs, on an endpoint whose policy is `reject`; `SubscribeToTask` without durable streams, or for a task that kept no stream (use `GetTask`); `GetExtendedAgentCard` |
+| `UnsupportedOperationError` | a message to a terminal task; a message to a thread whose turn runs, on an endpoint whose policy is `reject`; `SubscribeToTask` without durable streams, or for a task that kept no stream (use `GetTask`; for an open task, answered once its stream has not appeared within 5 seconds); `GetExtendedAgentCard` |
 | `PushNotificationNotSupportedError` | any push notification config method |
 | `VersionNotSupportedError`  | an `A2A-Version` header other than `1.0` |
 | `InternalError`             | the endpoint's request budget is exhausted |

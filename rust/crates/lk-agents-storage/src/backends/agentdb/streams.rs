@@ -20,6 +20,9 @@ const THREAD: &str = "stream-thread";
 const PRODUCER_ID: &str = "producer-id";
 const PRODUCER_EPOCH: &str = "producer-epoch";
 const PRODUCER_SEQ: &str = "producer-seq";
+/// A writer's claim: agentstore refuses an append whose `Stream-Seq` is not above the stream's
+/// last, `409 Conflict`.
+const STREAM_SEQ: &str = "stream-seq";
 
 /// How long one append or create waits for its answer.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -170,6 +173,34 @@ impl StreamWriter {
         records: &[Value],
         close: bool,
     ) -> Result<Vec<String>, StorageError> {
+        self.send(None, records, close).await
+    }
+
+    /// [`append`](Self::append) claiming the record at `after`, as its `Stream-Seq`: offsets
+    /// have one width, so a later record's claim is above an earlier one's. `None` when
+    /// agentstore refuses it as no longer above the stream's last.
+    pub async fn append_after(
+        &mut self,
+        after: &str,
+        records: &[Value],
+        close: bool,
+    ) -> Result<Option<Vec<String>>, StorageError> {
+        match self.send(Some(after), records, close).await {
+            Ok(cursors) => Ok(Some(cursors)),
+            Err(StorageError::Invalid(why)) if why.contains(StatusCode::CONFLICT.as_str()) => {
+                log::debug!(target: lk_agents_abi::LOG_TARGET, taskId = self.task_id.as_str(), why = why.as_str(); "a task stream's record was claimed by another writer");
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn send(
+        &mut self,
+        claim: Option<&str>,
+        records: &[Value],
+        close: bool,
+    ) -> Result<Vec<String>, StorageError> {
         if records.is_empty() && !close {
             return Ok(Vec::new());
         }
@@ -193,6 +224,9 @@ impl StreamWriter {
             .body(body);
         if close {
             request = request.header(CLOSED, "true");
+        }
+        if let Some(claim) = claim {
+            request = request.header(STREAM_SEQ, claim);
         }
         let next = self.streams.exchange(request, WRITE_TIMEOUT, &self.task_id, true).await?.next;
         self.seq += 1;

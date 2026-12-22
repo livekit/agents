@@ -81,4 +81,19 @@ impl StreamWriter {
             Self::Local(writer) => writer.append(records, close).await,
         }
     }
+
+    /// [`append`](Self::append), as the one writer that continues the stream after its record
+    /// at `after`: `None`, appending nothing, when another writer already claimed that record,
+    /// or a later one. Writers that continue the same record race for it; exactly one wins.
+    pub async fn append_after(
+        &mut self,
+        after: &str,
+        records: &[Value],
+        close: bool,
+    ) -> Result<Option<Vec<String>>, StorageError> {
+        match self {
+            Self::Cloud(writer) => writer.append_after(after, records, close).await,
+            Self::Local(writer) => writer.append_after(after, records, close).await,
+        }
+    }
 }

@@ -116,3 +116,28 @@ async fn a_thread_deleted_without_streams_on_loses_its_streams_too() {
     kept.close().await;
     crate::Storage::close(&storage).await;
 }
+
+/// Of the writers that continue a stream after one record, the first to append keeps its records
+/// and the others append nothing; a later record is claimed again, as agentstore's `Stream-Seq`.
+#[tokio::test]
+async fn one_writer_continues_a_record_and_a_later_record_is_claimed_again() {
+    let dir = TempDir::new("streams_");
+    let streams = streams(&dir).await;
+    let question = streams.writer("AST_c", "AT_t").append(&[json!("asked")], false).await.unwrap();
+
+    let (mut first, mut second) =
+        (streams.writer("AST_c", "AT_t"), streams.writer("AST_c", "AT_t"));
+    let won = first.append_after(&question[0], &[json!("first")], false).await.unwrap();
+    let lost = second.append_after(&question[0], &[json!("second")], false).await.unwrap();
+    assert_eq!(won.as_deref(), Some(&["0000000000000002".to_owned()][..]));
+    assert_eq!(lost, None);
+    let asked = first.append(&[json!("asked again")], false).await.unwrap();
+    let next = second.append_after(&asked[0], &[json!("answered")], true).await.unwrap();
+
+    assert!(next.is_some());
+    let all = streams.read("AST_c", START, false).await.unwrap();
+    assert_eq!(
+        values(&all),
+        [json!("asked"), json!("first"), json!("asked again"), json!("answered")]
+    );
+}
