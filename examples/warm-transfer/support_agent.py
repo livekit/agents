@@ -6,8 +6,8 @@ from livekit.agents import (
     JobContext,
     room_io,
 )
-from livekit.agents.beta.workflows import WarmTransferResult
 from livekit.agents.llm import ToolError, function_tool
+from livekit.agents.workflows import WarmTransferResult
 from livekit.plugins import noise_cancellation
 
 logger = logging.getLogger("warm-transfer")

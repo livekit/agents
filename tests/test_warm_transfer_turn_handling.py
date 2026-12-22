@@ -10,14 +10,14 @@ import jwt
 import pytest
 
 from livekit.agents import JobContext, job
-from livekit.agents.beta.workflows import (
+from livekit.agents.ipc.job_proc_lazy_main import _JobTokenClient
+from livekit.agents.ipc.proto import CreateJobTokenRequest, CreateJobTokenResponse
+from livekit.agents.voice.turn import TurnHandlingOptions
+from livekit.agents.workflows import (
     TwilioConnectorWarmTransferTask,
     WarmTransferTask,
     warm_transfer,
 )
-from livekit.agents.ipc.job_proc_lazy_main import _JobTokenClient
-from livekit.agents.ipc.proto import CreateJobTokenRequest, CreateJobTokenResponse
-from livekit.agents.voice.turn import TurnHandlingOptions
 from livekit.protocol import agent, models
 
 pytestmark = pytest.mark.unit
@@ -308,3 +308,14 @@ async def test_cancel_before_the_transfer_starts_completes_it() -> None:
     task.cancel()
 
     assert task.done()
+
+
+def test_warm_transfer_exports() -> None:
+    from livekit.agents import workflows
+    from livekit.agents.beta import workflows as beta
+
+    assert workflows.WarmTransferTask is beta.WarmTransferTask
+    assert workflows.TwilioConnectorWarmTransferTask is beta.TwilioConnectorWarmTransferTask
+    assert workflows.WarmTransferResult is beta.WarmTransferResult
+    assert workflows.WorkflowInstructions is beta.WorkflowInstructions
+    assert not hasattr(workflows, "GetEmailTask")
