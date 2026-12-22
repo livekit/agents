@@ -1073,17 +1073,22 @@ def test_log_queue_preserves_exception_text_and_later_records() -> None:
 
 @pytest.mark.parametrize(
     ("bad_records", "first_error"),
-    [([], None), (["decode", "handle"], "UnpicklingError"), (["handle", "handle"], "ValueError")],
+    [
+        ([], None),
+        (["handle"], "ValueError"),
+        (["decode", "handle"], "UnpicklingError"),
+        (["handle", "decode", "handle"], "ValueError"),
+    ],
 )
-def test_log_listener_reports_only_first_failure(
+def test_log_listener_reports_first_failure_and_summarizes_repeated_failures(
     bad_records: list[str], first_error: str | None, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    received: list[str] = []
+    received = threading.Event()
 
     def prepare(record: logging.LogRecord) -> None:
         if record.msg == "handle":
             raise ValueError("cannot prepare record")
-        received.append(record.getMessage())
+        received.set()
 
     parent, child = socket.socketpair()
     listener = LogQueueListener(duplex_unix._Duplex.open(parent), prepare)
@@ -1094,16 +1099,26 @@ def test_log_listener_reports_only_first_failure(
         else:
             record = logging.LogRecord("test", logging.INFO, __file__, 1, msg, (), None)
             sender.send_bytes(pickle.dumps(record))
-    sender.close()
     listener.start()
-    listener.stop()
-    assert received == ["after"]
-    stderr = capsys.readouterr().err
-    if first_error is None:
-        assert not stderr
+    try:
+        assert received.wait(timeout=2)
+        stderr = capsys.readouterr().err
+        if first_error is None:
+            assert not stderr
+        else:
+            assert stderr.count("ipc_log_listener") == 1
+            assert first_error in stderr
+    finally:
+        sender.close()
+        listener.stop()
+
+    summary = capsys.readouterr().err
+    if len(bad_records) > 1:
+        assert (
+            summary == f"ipc_log_listener: failed to process {len(bad_records)} records in total.\n"
+        )
     else:
-        assert stderr.count("ipc_log_listener") == 1
-        assert first_error in stderr
+        assert not summary
 
 
 def test_log_queue_drains_before_stop():

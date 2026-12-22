@@ -56,7 +56,7 @@ class LogQueueListener:
         lger.callHandlers(record)
 
     def _monitor(self) -> None:
-        reported_failure = False
+        failure_count = 0
         while True:
             try:
                 data = self._duplex.recv_bytes()
@@ -67,15 +67,18 @@ class LogQueueListener:
                 record = pickle.loads(data)
                 self.handle(record)
             except Exception as exc:
-                if reported_failure:
-                    continue
-                reported_failure = True
-                # Bypass failing log handlers and keep draining even if stderr is closed.
-                with suppress(Exception):
-                    sys.stderr.write(
-                        f"ipc_log_listener: failed to process a record ({type(exc).__name__}). "
-                        "Further failures will be silent.\n"
-                    )
+                failure_count += 1
+                if failure_count == 1:
+                    self._report_failure(f"failed to process a record ({type(exc).__name__}).")
+
+        if failure_count > 1:
+            self._report_failure(f"failed to process {failure_count} records in total.")
+
+    @staticmethod
+    def _report_failure(message: str) -> None:
+        # Bypass failing log handlers and keep draining even if stderr is closed.
+        with suppress(Exception):
+            sys.stderr.write(f"ipc_log_listener: {message}\n")
 
 
 def _safe_str(value: object) -> str:
