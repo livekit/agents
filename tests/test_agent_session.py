@@ -2993,6 +2993,34 @@ async def test_session_close_during_a_handoff_runs_on_exit_once() -> None:
     assert exits == 1
 
 
+async def test_session_close_awaits_in_flight_handoff_task() -> None:
+    exit_started = asyncio.Event()
+    release_exit = asyncio.Event()
+
+    class DepartingAgent(Agent):
+        async def on_exit(self) -> None:
+            exit_started.set()
+            await release_exit.wait()
+
+    next_agent = Agent(instructions="new agent")
+    session = AgentSession(llm=FakeLLM())
+    await session.start(DepartingAgent(instructions="old agent"))
+    session.update_agent(next_agent)
+    handoff = session._update_activity_atask
+    assert handoff is not None
+
+    await exit_started.wait()
+    close_task = asyncio.create_task(session.aclose())
+    await asyncio.sleep(0)
+    release_exit.set()
+
+    await asyncio.wait_for(close_task, timeout=SESSION_TIMEOUT)
+    assert handoff.done()
+    assert session._update_activity_atask is None
+    assert session._next_activity is None
+    assert next_agent._activity is None
+
+
 class FlushMultiSegmentAgent(Agent):
     """Agent whose llm_node flushes the reply into two segments via FlushSentinel."""
 
