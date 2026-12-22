@@ -408,17 +408,35 @@ async def test_generate_reply_waits_for_sentence_replacement(case: str) -> None:
             assert _history(session)[-1][1].strip() == "Let me check."
 
 
-@pytest.mark.parametrize("wait", [False, True])
-async def test_transcript_only_commit_keeps_replacement_playing(wait: bool) -> None:
+@pytest.mark.parametrize(
+    "wait, tool", [(False, ""), (True, ""), (False, "lookup_order"), (True, "lookup_order")]
+)
+async def test_transcript_only_commit_keeps_replacement_playing(wait: bool, tool: str) -> None:
     from livekit.agents import LanguageCode, stt
 
     from .fake_stt import FakeSTT
     from .fake_vad import FakeVAD
 
+    contexts: list[llm.ChatContext] = []
+
+    class ManualAgent(Agent):
+        @function_tool
+        async def lookup_order(self) -> str:
+            """Look up the order."""
+            return "shipped"
+
+        async def llm_node(
+            self, chat_ctx: llm.ChatContext, tools: list[llm.Tool], model_settings: ModelSettings
+        ) -> AsyncIterable[llm.ChatChunk | str | FlushSentinel]:
+            contexts.append(chat_ctx.copy())
+            if len(contexts) == 1:
+                async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
+                    yield chunk
+
     audio = ManualOutput()
-    async with _playout_session(audio, wait=wait) as session:
+    async with _playout_session(audio, wait=wait, tool=tool) as session:
         await session.start(
-            Agent(
+            ManualAgent(
                 instructions="Help with orders.",
                 stt=FakeSTT(),
                 vad=FakeVAD(),
@@ -448,6 +466,26 @@ async def test_transcript_only_commit_keeps_replacement_playing(wait: bool) -> N
         await asyncio.wait_for(replacement, timeout=5)
         await asyncio.wait_for(reply, timeout=5)
         assert not reply.interrupted and not replacement.interrupted
+
+        if tool:
+            assert len(contexts) == 2
+            followup = contexts[1].items
+            assert ("output", "shipped") in _history(session)
+            assert any(
+                item.type == "function_call_output" and item.output == "shipped"
+                for item in followup
+            )
+            assert [
+                item.text_content
+                for item in followup
+                if item.type == "message" and item.role == "user"
+            ] == ["help"]
+            # A fresh reply still sees the transcript recorded during playback.
+            await asyncio.wait_for(session.generate_reply(), timeout=5)
+            assert any(
+                item.type == "message" and item.text_content == "never mind"
+                for item in contexts[2].items
+            )
 
 
 @pytest.mark.parametrize("protected", [True, False])

@@ -2131,14 +2131,16 @@ class AgentActivity(RecognitionHooks):
         force: bool = False,
         source: InterruptionSource = "programmatic",
         *,
-        skip_replacements: bool = False,
+        transcript_only_id: str | None = None,
     ) -> list[SpeechHandle]:
         interrupted_speeches: list[SpeechHandle] = []
         for speech in self._background_speeches:
             # A queued replacement may be behind protected speech. Let the queue
             # determine whether it can be interrupted.
             replacement = speech._playout_replacement
-            if skip_replacements and replacement is not None:
+            if transcript_only_id is not None and replacement is not None:
+                # Keep playing, but don't let a later tool step answer this new turn.
+                speech._excluded_transcript_ids += (transcript_only_id,)
                 continue
             if (
                 replacement is not None
@@ -3499,11 +3501,15 @@ class AgentActivity(RecognitionHooks):
 
         # A transcript-only commit leaves current speech playing, including a
         # replacement whose original reply is tracked in the background.
+        user_message_id = utils.shortuuid("item_")
         await asyncio.gather(
-            *self._interrupt_background_speeches(skip_replacements=info.skip_reply)
+            *self._interrupt_background_speeches(
+                transcript_only_id=user_message_id if info.skip_reply else None
+            )
         )
 
         user_message = llm.ChatMessage(
+            id=user_message_id,
             role="user",
             content=[info.new_transcript],
             transcript_confidence=info.transcript_confidence,
@@ -5129,6 +5135,9 @@ class AgentActivity(RecognitionHooks):
                 # tool_messages must be added first so merge() dedups them by id.
                 chat_ctx.items.extend(tool_messages)
                 chat_ctx.merge(self._agent._chat_ctx, exclude_instructions=True)
+                # Filter only this reply's snapshot. Later turns still need the transcript.
+                for item_id in speech_handle._excluded_transcript_ids:
+                    _remove_by_id(chat_ctx, item_id)
 
                 # refresh instructions in chat_ctx so that any update_instructions()
                 # calls made inside tool functions are reflected in the tool response

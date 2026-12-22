@@ -44,6 +44,7 @@ class SpeechHandle:
         self._id = speech_id
         self._allow_interruptions = allow_interruptions
         self._playout_replacement: SpeechHandle | None = None
+        self._excluded_transcript_ids: tuple[str, ...] = ()
         self._interruption_holds = 0
         self._interruption_holds_restore = allow_interruptions
         self._input_details = input_details
