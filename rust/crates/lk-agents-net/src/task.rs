@@ -120,6 +120,12 @@ pub fn in_host_context<F: Future + Send + 'static>(
     Box::pin(HOST_CONTEXT.scope(context, fut))
 }
 
+/// `f` run by the operation whose host context is `context`: a task it spawns on a
+/// [`TokioSpawner`] inherits it, as one its future spawns does.
+pub fn with_host_context<R>(context: HostRef, f: impl FnOnce() -> R) -> R {
+    HOST_CONTEXT.sync_scope(context, f)
+}
+
 /// `fut` in the current task's host context, for a task spawned with it.
 pub fn inherit<F: Future + Send + 'static>(fut: F) -> BoxFuture<'static, F::Output> {
     match host_context() {

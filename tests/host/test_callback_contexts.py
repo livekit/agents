@@ -48,12 +48,14 @@ from livekit.protocol import agent as agent_proto
 from tests.fakes import (
     FakeAudioInput,
     FakeAudioOutput,
+    FakeDuplex,
     FakeLLM,
     FakeSTT,
     FakeTTS,
     FakeVAD,
     Hang,
     tool_call,
+    until,
 )
 
 from .a2a_door import message_send
@@ -101,6 +103,35 @@ async def test_callbacks_run_on_the_callers_loop_with_its_context_vars() -> None
         for callback in ("instructions", "instructions", "tool")
         for label in ("first", "second")
     )
+
+
+def test_a_duplex_model_built_with_no_running_loop_opens_in_the_starts_context() -> None:
+    """A duplex model built with no running loop, as at import, opens its session on the loop
+    that started the session."""
+    model = FakeDuplex()
+    agent = Agent(instructions="Help.", llm=model)
+
+    async def start() -> None:
+        async with VoiceSession() as session:
+            await session.start(agent)
+
+    asyncio.run(start())
+
+    assert len(model.sessions) == 1
+
+
+def test_a_handoff_to_an_agent_built_with_no_running_loop_opens_its_duplex_model() -> None:
+    """An agent built with no running loop, as at import, takes the call it is handed."""
+    model = FakeDuplex()
+    second = Agent(instructions="Book.", llm=model)
+
+    async def hand_off() -> None:
+        async with VoiceSession() as session:
+            await session.start(Agent(instructions="Help.", llm=FakeDuplex()))
+            session.update_agent(second)
+            await until(lambda: model.sessions, "the second agent's model never opened")
+
+    asyncio.run(hand_off())
 
 
 async def test_a_node_generator_is_pulled_in_the_context_its_node_ran_in() -> None:
