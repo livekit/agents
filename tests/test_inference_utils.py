@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import aiohttp
@@ -27,6 +28,7 @@ from livekit.agents.inference._utils import (
     get_inference_headers,
 )
 from livekit.agents.inference.llm import LLMStream
+from livekit.agents.inference.responses import LLM as ResponsesLLM
 
 pytestmark = pytest.mark.unit
 
@@ -94,6 +96,74 @@ def test_region_restrictions_the_gateway_cannot_enforce_raise(value: object, mat
             api_secret="secret",
             region_restrictions=value,  # type: ignore[arg-type]
         )
+
+
+_GATEWAY = "agent-gateway.livekit.cloud/v1"
+_STAGING = "agent-gateway.staging.livekit.cloud/v1"
+_STAGING_ENV = {"LIVEKIT_URL": "wss://project.staging.livekit.cloud"}
+_CUSTOM_ENV = {"LIVEKIT_INFERENCE_URL": "https://custom.example/v1"}
+_HOSTED_ENV = {"LIVEKIT_INFERENCE_URL": "http://nearby/v1", "LIVEKIT_REMOTE_EOT_URL": "http://eot"}
+
+
+@pytest.mark.parametrize(
+    ("region", "env", "expected"),
+    [
+        (None, {}, f"https://{_GATEWAY}"),
+        ("us", {}, f"https://us.{_GATEWAY}"),
+        ("eu", {}, f"https://eu.{_GATEWAY}"),
+        ("india", {}, f"https://india.{_GATEWAY}"),
+        # no regional address there
+        ("japan", {}, f"https://{_GATEWAY}"),
+        ("us", _STAGING_ENV, f"https://us.{_STAGING}"),
+        ("eu", _STAGING_ENV, f"https://{_STAGING}"),
+        # a URL the user set wins
+        ("eu", _CUSTOM_ENV, "https://custom.example/v1"),
+        # LiveKit Cloud sets the URL on hosted agents
+        (None, _HOSTED_ENV, "http://nearby/v1"),
+        ("eu", _HOSTED_ENV, f"https://eu.{_GATEWAY}"),
+        ("japan", _HOSTED_ENV, "http://nearby/v1"),
+        ("eu", _HOSTED_ENV | _STAGING_ENV, "http://nearby/v1"),
+    ],
+)
+def test_region_restriction_selects_the_regional_gateway(
+    monkeypatch: pytest.MonkeyPatch, region: str | None, env: dict[str, str], expected: str
+) -> None:
+    for name in ("LIVEKIT_INFERENCE_URL", "LIVEKIT_URL", "LIVEKIT_REMOTE_EOT_URL"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    assert inference_utils.get_default_inference_url(region) == expected  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "args", "url"),
+    [
+        (inference.LLM, ("openai/gpt-4.1",), lambda m: m._opts.base_url),
+        (ResponsesLLM, ("openai/gpt-4.1",), lambda m: m._opts.base_url),
+        (inference.STT, ("deepgram/nova-3",), lambda m: m._opts.base_url),
+        (inference.TTS, ("cartesia/sonic-3",), lambda m: m._opts.base_url),
+        (inference.DecisionModel, (), lambda m: m._base_url),
+        (inference.RealtimeModel, ("openai/gpt-realtime",), lambda m: m._opts.base_url),
+        (inference.RealtimeModel, ("meta/muse-realtime-voice-1.0",), lambda m: m._opts.url),
+        (inference.DuplexModel, ("openai/gpt-live-1",), lambda m: m._opts.base_url),
+        (
+            inference.GeminiLiveDuplexModel,
+            ("google/gemini-live-duplex-1",),
+            lambda m: m._opts.base_url,
+        ),
+    ],
+)
+def test_models_use_the_regional_gateway_unless_given_a_base_url(
+    monkeypatch: pytest.MonkeyPatch, model_cls: Any, args: tuple[str, ...], url: Any
+) -> None:
+    for name in ("LIVEKIT_INFERENCE_URL", "LIVEKIT_URL", "LIVEKIT_REMOTE_EOT_URL"):
+        monkeypatch.delenv(name, raising=False)
+    options = {"region_restrictions": "eu", "api_key": "key", "api_secret": "secret"}
+
+    assert URL(url(model_cls(*args, **options))).host == "eu.agent-gateway.livekit.cloud"
+    custom = model_cls(*args, base_url="https://custom.example/v1", **options)
+    assert URL(url(custom)).host == "custom.example"
 
 
 def test_public_inference_exports_resolve() -> None:

@@ -228,7 +228,7 @@ class DuplexModel(_GPTLiveModel):
             delegation_recovery=recovery,
             resend_unheard_results=options.get("resend_unheard_results", False),
             api_key="livekit-inference",
-            base_url=base_url or get_default_inference_url(),
+            base_url=base_url or get_default_inference_url(region_restriction),
             http_session=http_session,
             max_session_duration=max_session_duration,
             conn_options=conn_options,

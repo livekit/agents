@@ -14,7 +14,7 @@ from .._exceptions import APIStatusError, create_api_error_from_http
 from .._token_mode import INFERENCE_CLAIMS, token_mode_token
 from ..types import NOT_GIVEN, NotGivenOr
 from ..utils.deprecation import deprecate_params
-from ..utils.misc import is_given, shortuuid
+from ..utils.misc import is_given, is_hosted, shortuuid
 from ..version import __version__
 
 InferenceClass = Literal["priority", "standard", "low"]
@@ -22,13 +22,20 @@ InferenceClass = Literal["priority", "standard", "low"]
 appropriate for work no caller is waiting on."""
 
 RegionRestriction = Literal["us", "eu", "india", "japan"]
-"""Region that a model's provider endpoint must be in. It does not choose the LiveKit
-Inference gateway that receives the request, so it is not a data residency setting for the
-whole request. A gateway far from the region may have no endpoint there for a model, LLMs
-above all, and then refuses the request: run the agent in or near the region."""
+"""Region that a model's provider endpoint must be in.
+
+It also chooses a LiveKit Inference gateway in that region, where there is a regional
+address: ``us``, ``eu`` and ``india``. ``japan`` has none, so its requests go to the
+nearest gateway, which may have no endpoint in Japan for a model and then refuses the
+request: run the agent in or near Japan. A ``base_url`` argument still decides the gateway
+when set, and so does ``LIVEKIT_INFERENCE_URL`` outside LiveKit Cloud hosting."""
 
 DEFAULT_INFERENCE_URL = "https://agent-gateway.livekit.cloud/v1"
 STAGING_INFERENCE_URL = "https://agent-gateway.staging.livekit.cloud/v1"
+
+# regions with a gateway address of their own, <region>.agent-gateway...
+_REGIONAL_GATEWAYS: frozenset[RegionRestriction] = frozenset(("us", "eu", "india"))
+_STAGING_REGIONAL_GATEWAYS: frozenset[RegionRestriction] = frozenset(("us", "india"))
 
 HEADER_USER_AGENT = "User-Agent"
 HEADER_ROOM_ID = "X-LiveKit-Room-ID"
@@ -126,23 +133,31 @@ def extract_quota_usage(headers: Mapping[str, str]) -> dict[str, str]:
     }
 
 
-def get_default_inference_url() -> str:
+def get_default_inference_url(region_restriction: RegionRestriction | None = None) -> str:
     """Get the default inference URL based on the environment.
 
     Priority:
     1. LIVEKIT_INFERENCE_URL if set
     2. If LIVEKIT_URL contains '.staging.livekit.cloud', use staging gateway
     3. Otherwise, use production gateway
+
+    A ``region_restriction`` whose region has its own gateway selects it in 2 and 3. It also
+    does for agents hosted on LiveKit Cloud, which sets LIVEKIT_INFERENCE_URL to a gateway
+    near the agent rather than one the user chose.
     """
+    if ".staging.livekit.cloud" in os.environ.get("LIVEKIT_URL", ""):
+        default_url, regions = STAGING_INFERENCE_URL, _STAGING_REGIONAL_GATEWAYS
+    else:
+        default_url, regions = DEFAULT_INFERENCE_URL, _REGIONAL_GATEWAYS
+
+    regional_url = None
+    if region_restriction in regions:
+        regional_url = default_url.replace("https://", f"https://{region_restriction}.", 1)
+
     inference_url = os.environ.get("LIVEKIT_INFERENCE_URL")
-    if inference_url:
+    if inference_url and not (regional_url and is_hosted()):
         return inference_url
-
-    livekit_url = os.environ.get("LIVEKIT_URL", "")
-    if ".staging.livekit.cloud" in livekit_url:
-        return STAGING_INFERENCE_URL
-
-    return DEFAULT_INFERENCE_URL
+    return regional_url or default_url
 
 
 def resolve_credentials(

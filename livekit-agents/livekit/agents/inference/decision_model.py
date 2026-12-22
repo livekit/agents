@@ -128,7 +128,9 @@ class DecisionModel(BaseDecisionModel):
             raise ValueError(
                 f"no default decision model is served in {self._region_restriction!r}; pass 'model'"
             )
-        self._base_url = base_url if is_given(base_url) else get_default_inference_url()
+        self._base_url = (
+            base_url if is_given(base_url) else get_default_inference_url(self._region_restriction)
+        )
         self._api_key, self._api_secret = resolve_credentials(
             api_key if is_given(api_key) else None,
             api_secret if is_given(api_secret) else None,
