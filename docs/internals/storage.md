@@ -716,9 +716,9 @@ A task row is the A2A `Task`: `id` is `task_id`, `contextId` the thread id,
 `message_id` is optional: it links the initiating incoming message for retry
 deduplication. Tasks initiated without an incoming message leave it `NULL`.
 `internal` holds framework transport metadata, including the pending question
-(`ask`), `deadline`, `parent`, durable references to the task's delivery
-streams, and `answered` when a handler answered the turn `Working`. The task id is minted by
-the framework, independent of any stream id. A row found `working` when a new run picks it up
+(`ask`), `deadline`, `parent`, and `answered` when a handler answered the turn `Working`.
+The task id is minted by the framework; with durable streams on, it is also the id of the
+task's stream, so the row keeps no reference to it. A row found `working` when a new run picks it up
 belonged to a worker that died, unless a handler answered it `Working`: no run holds that one.
 
 ## Journal

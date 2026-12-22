@@ -99,8 +99,9 @@ class Answer {
     if (parts && !this.text) this.bubble.textContent = parts.map((p) => p.text ?? "").join("");
   }
 
-  // Applies every event of `res` until it ends. Throws when the connection drops, and when the
-  // agent answers with a JSON-RPC error instead of an event stream (a refused subscription).
+  // Applies every event of `res` until it ends. Throws when the connection drops or the stream
+  // ends in an error (as when the agent detaches a reader that fell behind), both resumable, and
+  // when the agent answers with a JSON-RPC error instead of an event stream (a refusal).
   async read(res) {
     if (!res.headers.get("Content-Type")?.startsWith("text/event-stream")) {
       const { error } = await res.json();
@@ -122,7 +123,7 @@ class Answer {
         if (!line.startsWith("data:")) continue;
 
         const { result, error } = JSON.parse(line.slice(5));
-        if (error) throw Object.assign(new Error(error.message), { rpc: true });
+        if (error) throw new Error(error.message);
         this.apply(result);
         if (id) {
           if (!this.resumable) {
