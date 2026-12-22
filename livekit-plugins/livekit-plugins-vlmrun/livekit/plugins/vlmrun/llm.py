@@ -53,7 +53,7 @@ from ._gateway_ws import (
     ws_url,
 )
 from .log import logger
-from .models import ChatModels, RealtimeModels
+from .models import ChatModels, VisionModels
 
 if sys.version_info >= (3, 11):
     from asyncio import timeout_at
@@ -119,7 +119,7 @@ class LLM(llm.LLM):
     def __init__(
         self,
         *,
-        model: RealtimeModels | str = DEFAULT_MODEL,
+        model: VisionModels | str = DEFAULT_MODEL,
         api_key: NotGivenOr[str | None] = NOT_GIVEN,
         base_url: NotGivenOr[str | None] = NOT_GIVEN,
         max_tokens: int | None = None,

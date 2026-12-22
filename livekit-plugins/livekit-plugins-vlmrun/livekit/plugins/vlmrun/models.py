@@ -32,7 +32,7 @@ DecisionModels = Literal[
 
 # A hint for editors, not the full list: `model` takes any realtime model id. See
 # https://docs.vlm.run/gateway/realtime#supported-models for every model.
-RealtimeModels = Literal[
+VisionModels = Literal[
     "google/gemma4-e2b-it:realtime",
     "vlm-run/live-preview",
 ]

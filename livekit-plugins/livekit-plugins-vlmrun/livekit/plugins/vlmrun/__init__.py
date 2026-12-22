@@ -23,7 +23,7 @@ and typed decisions through its System One API.
 
 from .decision_model import DecisionModel
 from .llm import LLM
-from .models import ChatModels, DecisionModels, RealtimeModels
+from .models import ChatModels, DecisionModels, VisionModels
 from .version import __version__
 
 __all__ = [
@@ -31,7 +31,7 @@ __all__ = [
     "LLM",
     "ChatModels",
     "DecisionModels",
-    "RealtimeModels",
+    "VisionModels",
     "__version__",
 ]
 
