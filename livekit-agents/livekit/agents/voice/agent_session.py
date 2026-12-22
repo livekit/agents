@@ -1229,10 +1229,15 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
                 if self._session_host is not None:
                     await self._session_host.start()
-            except Exception as e:
-                trace_utils.record_exception(session_start_span, e)
-                # aclose skips a session that never started, so a failed start closes what it
+            except BaseException as e:
+                # a cancelled start is not a failure: the span records errors only
+                if isinstance(e, Exception):
+                    trace_utils.record_exception(session_start_span, e)
+                # aclose skips an unstarted session, so a failed or cancelled start closes what it
                 # opened; it takes back only its own I/O, RoomIO's endpoints and recorder wrappers
+                if run_state is not None and self._global_run_state is run_state:
+                    # a run no caller holds would make later runs look nested
+                    self._global_run_state = None
                 (
                     self.input.audio,
                     self.input.video,
