@@ -81,10 +81,6 @@ If you already told the user everything in these results, reply with an empty re
 Otherwise, summarize only what you have not said yet, with a natural transition.
 Never repeat information you have already told the user."""
 
-# answers a call whose first update already landed (a progress report, or the placeholder an
-# interrupted turn writes when it releases a still-running tool) and that was then cancelled
-CANCELLED_TOOL_OUTPUT = "The tool call was cancelled."
-
 
 class UpdatePromptArgs(TypedDict):
     """Args for the ``update`` template."""
@@ -397,10 +393,14 @@ class _ToolExecutor:
                 if not first_update_fut.done():
                     first_update_fut.set_result(None)
                 else:
-                    # the first update already answered the call — often the released-tool
-                    # placeholder promising a later result. cancellation means that result
-                    # will never arrive, so record that in history
-                    self._replace_cancelled_tool_output(run_ctx)
+                    # the model must not wait on a result that won't come
+                    final = run_ctx._make_update_output(
+                        ToolError("The tool call was cancelled."), call_id_suffix="_final"
+                    )
+                    final.fnc_call_out.reply_required = False
+                    pair = (final.fnc_call, final.fnc_call_out)
+                    run_ctx._updates.append(pair)
+                    await self._enqueue_reply(run_ctx, [pair[0], pair[1]])
                 raise  # _on_done emits the cancelled terminal
             except Exception as e:
                 output = e
@@ -523,44 +523,6 @@ class _ToolExecutor:
         exe_task.add_done_callback(_on_done)
 
         return await first_update_fut
-
-    def _replace_cancelled_tool_output(self, run_ctx: RunContext) -> None:
-        """Record cancellation for a tool cancelled after its first update landed."""
-        session = run_ctx.session
-        agent = self._owning_activity.agent if self._owning_activity is not None else session._agent
-
-        if len(run_ctx._updates) > 1:
-            # later reports already told the model the tool is still running, so keep them
-            # and append the same silent terminal pair a finished async tool would record
-            final = run_ctx._make_update_output(CANCELLED_TOOL_OUTPUT, call_id_suffix="_final")
-            final.fnc_call_out.is_error = True
-            final.fnc_call_out.reply_required = False
-            pair = (final.fnc_call, final.fnc_call_out)
-            run_ctx._updates.append(pair)
-            items: list[ChatItem] = [pair[0], pair[1]]
-            session.history.insert(items)
-            if agent is not None:
-                agent._chat_ctx.insert(items)
-            return
-
-        call_id = run_ctx.function_call.call_id
-
-        def _rewrite(chat_ctx: ChatContext) -> None:
-            for item in chat_ctx.items:
-                if item.type == "function_call_output" and item.call_id == call_id:
-                    item.output = CANCELLED_TOOL_OUTPUT
-                    item.is_error = True
-                    item.reply_required = False
-
-        _rewrite(session.history)
-        if agent is not None:
-            _rewrite(agent._chat_ctx)
-
-        for _, output in run_ctx._updates:
-            if output.call_id == call_id:
-                output.output = CANCELLED_TOOL_OUTPUT
-                output.is_error = True
-                output.reply_required = False
 
     async def cancel(self, call_id: str) -> bool:
         task = self._running_tasks.get(call_id)
