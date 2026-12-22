@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable, AsyncIterator, Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from types import TracebackType
-from typing import TYPE_CHECKING, ClassVar, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 
 from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict, Field
@@ -56,6 +58,25 @@ class TTSCapabilities:
     """Whether this TTS supports streaming (generally using websockets)"""
     aligned_transcript: bool = False
     """Whether this TTS supports aligned transcripts with word timestamps"""
+
+
+# set inside a FallbackAdapter's recovery probes and inherited by what they start, so a probe's
+# failure is not emitted on the instance; TTS.emit clears it while listeners run
+_in_recovery_probe: ContextVar[bool] = ContextVar("tts_fallback_in_recovery_probe", default=False)
+
+
+class _ProbeDispatch(threading.local):
+    # while TTS.emit runs listeners: whether the event came from a recovery probe (plain state,
+    # so a wrapper re-emitting synchronously keeps it and a task a listener starts does not)
+    from_probe: bool = False
+
+
+_probe_dispatch = _ProbeDispatch()
+
+
+def _event_from_probe() -> bool:
+    """Whether the event whose listeners are running came from a recovery probe."""
+    return _probe_dispatch.from_probe
 
 
 @dataclass
@@ -162,6 +183,32 @@ class TTS(
         # read this to batch into larger chunks (continuous prosody); False (the
         # default) means per-sentence chunking. See `_set_expressive`.
         self._expressive: bool = False
+
+    def emit(self, event: Literal["metrics_collected", "error"] | TEvent, *args: Any) -> None:
+        # listeners never run as part of a recovery probe (see `_in_recovery_probe`); they can
+        # still tell a probe's events apart through `_event_from_probe`
+        outer_from_probe = _probe_dispatch.from_probe
+        probe_token = _in_recovery_probe.set(False)
+        _probe_dispatch.from_probe = probe_token.old_value is True or outer_from_probe
+        try:
+            super().emit(event, *args)
+        finally:
+            _probe_dispatch.from_probe = outer_from_probe
+            _in_recovery_probe.reset(probe_token)
+
+    @property
+    def _supports_synthesize(self) -> bool:
+        """Whether ``synthesize()`` works. A streaming-only TTS returns False, and a
+        FallbackAdapter then checks its recovery with ``stream()``."""
+        return True
+
+    def _recovery_text(self) -> str:
+        """The text a FallbackAdapter synthesizes to check whether this TTS has recovered.
+
+        A short fixed phrase. A TTS that only accepts input in a specific format (such as
+        SSML) overrides this to return the phrase in that format.
+        """
+        return "Hello world, this is a recovery test."
 
     @property
     def markup(self) -> Markup:
@@ -299,6 +346,9 @@ class ChunkedStream(ABC):
         self._input_text = input_text
         self._tts = tts
         self._conn_options = conn_options
+        # created inside a FallbackAdapter recovery check: never retried, whatever the
+        # options a TTS built this stream with
+        self._in_recovery_check = _in_recovery_probe.get()
         # the full text is submitted to the provider at creation time
         self._started_time: float = time.perf_counter()
         self._event_ch = aio.Chan[SynthesizedAudio]()
@@ -407,7 +457,8 @@ class ChunkedStream(ABC):
             current_span, operation=None, provider=self._tts.provider, model=self._tts.model
         )
 
-        for i in range(self._conn_options.max_retry + 1):
+        max_retry = 0 if self._in_recovery_check else self._conn_options.max_retry
+        for i in range(max_retry + 1):
             output_emitter = AudioEmitter(label=self._tts.label, dst_ch=self._event_ch)
             try:
                 with _attempt_span(self._tts_attempt_span_name, self._tts) as attempt_span:
@@ -433,11 +484,7 @@ class ChunkedStream(ABC):
                 # request_id, signaling downstream that any partial audio is stale
                 await output_emitter.aclose()
 
-                should_retry = (
-                    e.retryable
-                    and self._conn_options.max_retry > 0
-                    and i < self._conn_options.max_retry
-                )
+                should_retry = e.retryable and max_retry > 0 and i < max_retry
 
                 if not should_retry:
                     self._emit_error(e, recoverable=False)
@@ -465,6 +512,8 @@ class ChunkedStream(ABC):
 
     def _emit_error(self, api_error: Exception, recoverable: bool) -> None:
         self._current_attempt_has_error = True
+        if _in_recovery_probe.get():
+            return
         self._tts.emit(
             "error",
             TTSError(
@@ -569,6 +618,9 @@ class SynthesizeStream(ABC):
         super().__init__()
         self._tts = tts
         self._conn_options = conn_options
+        # created inside a FallbackAdapter recovery check: never retried, whatever the
+        # options a TTS built this stream with
+        self._in_recovery_check = _in_recovery_probe.get()
         self._input_ch = aio.Chan[str | SynthesizeStream._FlushSentinel]()
         self._event_ch = aio.Chan[SynthesizedAudio]()
         self._tee = aio.itertools.tee(self._event_ch, 2)
@@ -620,7 +672,8 @@ class SynthesizeStream(ABC):
             current_span, operation=None, provider=self._tts.provider, model=self._tts.model
         )
 
-        for i in range(self._conn_options.max_retry + 1):
+        max_retry = 0 if self._in_recovery_check else self._conn_options.max_retry
+        for i in range(max_retry + 1):
             output_emitter = AudioEmitter(label=self._tts.label, dst_ch=self._event_ch)
             try:
                 with _attempt_span(self._tts_attempt_span_name, self._tts) as attempt_span:
@@ -650,10 +703,7 @@ class SynthesizeStream(ABC):
 
                 pushed_duration = output_emitter.pushed_duration()
                 should_retry = (
-                    e.retryable
-                    and pushed_duration == 0.0
-                    and self._conn_options.max_retry > 0
-                    and i < self._conn_options.max_retry
+                    e.retryable and pushed_duration == 0.0 and max_retry > 0 and i < max_retry
                 )
 
                 if not should_retry:
@@ -699,6 +749,8 @@ class SynthesizeStream(ABC):
 
     def _emit_error(self, api_error: Exception, recoverable: bool) -> None:
         self._current_attempt_has_error = True
+        if _in_recovery_probe.get():
+            return
         self._tts.emit(
             "error",
             TTSError(

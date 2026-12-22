@@ -116,6 +116,9 @@ class TTSMetrics(_BaseMetrics):
     segment_id: str | None = None
     speech_id: str | None = None
     metadata: Metadata | None = None
+    recovery: bool = False
+    """Whether this came from a FallbackAdapter recovery check rather than a request: it
+    counts toward usage but belongs to no speech."""
 
 
 class VADMetrics(_BaseMetrics):
