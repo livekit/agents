@@ -192,3 +192,30 @@ async def test_update_options_stt_swap_reconciles_keyterm_detection() -> None:
         assert detector._session is None
     finally:
         await session.aclose()
+
+
+async def test_update_options_paused_agent_keeps_detection_running() -> None:
+    keyterm_stt = _KeytermRecordingSTT()
+    agent = Agent(instructions="test", stt=keyterm_stt, vad=FakeVAD(), llm=FakeLLM(), tts=FakeTTS())
+    session = AgentSession(
+        turn_handling={"turn_detection": None},
+        stt_context_options={
+            "keyterms": ["Acme"],
+            "keyterm_detection": {"enabled": True, "llm": FakeLLM()},
+        },
+    )
+    await session.start(agent)
+    try:
+        detector = session._keyterm_detector
+        assert detector._session is session
+
+        session._activity._scheduling_paused = True
+        agent.update_options(stt=FakeSTT())
+        assert detector._session is session
+        assert detector._stt is keyterm_stt
+
+        session._activity._scheduling_paused = False
+        agent.update_options(stt=FakeSTT())
+        assert detector._session is None
+    finally:
+        await session.aclose()

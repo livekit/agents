@@ -428,6 +428,52 @@ async def test_swap_stt_to_none_stops_detection() -> None:
     await d.aclose()
 
 
+class _ClosableRecordingLLM(_RecordingLLM):
+    def __init__(self, *results: tuple[list[str], list[str], list[str]]) -> None:
+        super().__init__(*results)
+        self.closed = 0
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+
+async def test_swap_stt_reuses_detection_llm_and_closes_owned_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from livekit.agents.voice import keyterm_detection as kd
+
+    owned = _ClosableRecordingLLM()
+    calls = 0
+
+    def _factory(configured: object) -> LLM:
+        nonlocal calls
+        calls += 1
+        return owned
+
+    monkeypatch.setattr(kd, "_resolve_detection_llm", _factory)
+    session = _FakeSession()
+    d = _detector(enabled=True)
+    d.start(session, stt=_RecordingSTT())
+    assert calls == 1
+
+    d.swap_stt(_RecordingSTT(supports_keyterms=False), session=session)
+    d.swap_stt(_RecordingSTT(), session=session)
+    assert calls == 1
+    assert d._llm is owned
+
+    await d.aclose()
+    assert owned.closed == 1
+
+
+async def test_caller_supplied_llm_is_not_closed_on_aclose() -> None:
+    session = _FakeSession()
+    fake = _ClosableRecordingLLM()
+    d = _detector(enabled=True, llm=fake)
+    d.start(session, stt=_RecordingSTT())
+    await d.aclose()
+    assert fake.closed == 0
+
+
 async def test_static_terms_pushed_without_detection() -> None:
     stt = _RecordingSTT()
     session = _FakeSession()
