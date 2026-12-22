@@ -8,6 +8,7 @@ import queue
 import sys
 import threading
 from collections.abc import Callable
+from contextlib import suppress
 from typing import Any
 
 from .. import utils
@@ -55,6 +56,7 @@ class LogQueueListener:
         lger.callHandlers(record)
 
     def _monitor(self) -> None:
+        reported_failure = False
         while True:
             try:
                 data = self._duplex.recv_bytes()
@@ -64,10 +66,23 @@ class LogQueueListener:
             try:
                 record = pickle.loads(data)
                 self.handle(record)
-            except Exception:
-                # Each frame contains one record. Keep draining the socket so
-                # the child can flush its queue and exit.
-                continue
+            except Exception as exc:
+                if reported_failure:
+                    continue
+                reported_failure = True
+                # Bypass failing log handlers and keep draining even if stderr is closed.
+                with suppress(Exception):
+                    sys.stderr.write(
+                        f"ipc_log_listener: failed to process a record ({type(exc).__name__}). "
+                        "Further failures will be silent.\n"
+                    )
+
+
+def _safe_str(value: object) -> str:
+    try:
+        return str(value)
+    except Exception:
+        return f"<{type(value).__name__}>"
 
 
 class _LogPickler(pickle.Pickler):
@@ -75,7 +90,7 @@ class _LogPickler(pickle.Pickler):
         # Some exceptions serialize successfully but need constructor arguments
         # that pickle cannot restore. This also covers errors inside model events.
         if isinstance(obj, BaseException):
-            return str, (str(obj),)
+            return str, (_safe_str(obj),)
         return NotImplemented
 
     @classmethod
@@ -94,7 +109,7 @@ class _LogPickler(pickle.Pickler):
                 try:
                     cls._dumps(value)
                 except Exception:
-                    vars(record)[key] = str(value)
+                    vars(record)[key] = _safe_str(value)
             return cls._dumps(record)
 
 

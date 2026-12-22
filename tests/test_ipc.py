@@ -1032,6 +1032,14 @@ async def test_thread_job_loop_is_closed_after_the_runner_exits():
 
 
 def test_log_queue_preserves_exception_text_and_later_records() -> None:
+    class BrokenError(Exception):
+        def __str__(self) -> str:
+            raise ValueError("cannot format error")
+
+    class LocalValue:
+        def __str__(self) -> str:
+            raise ValueError("cannot format value")
+
     received: list[logging.LogRecord] = []
     parent, child = socket.socketpair()
     listener = LogQueueListener(duplex_unix._Duplex.open(parent), received.append)
@@ -1045,39 +1053,57 @@ def test_log_queue_preserves_exception_text_and_later_records() -> None:
     try:
         logger.error("dial", extra={"error": error, "details": [model_error], "attempt": 2})
         logger.info("lock", extra={"lock": lock, "attempt": 3})
+        logger.info("unprintable", extra={"errors": [BrokenError()], "value": LocalValue()})
         logger.info("after")
     finally:
         handler.close()
         handler.thread.join(timeout=2)
         listener.stop()
 
-    assert [r.msg for r in received] == ["dial", "lock", "after"]
+    assert [r.msg for r in received] == ["dial", "lock", "unprintable", "after"]
     assert received[0].error == str(error)
     assert received[0].details[0].error == str(error)
     assert received[0].attempt == 2
     assert model_error.error is error
     assert received[1].lock == str(lock)
     assert received[1].attempt == 3
+    assert received[2].errors == ["<BrokenError>"]
+    assert received[2].value == "<LocalValue>"
 
 
-def test_log_listener_continues_after_bad_records() -> None:
+@pytest.mark.parametrize(
+    ("bad_records", "first_error"),
+    [([], None), (["decode", "handle"], "UnpicklingError"), (["handle", "handle"], "ValueError")],
+)
+def test_log_listener_reports_only_first_failure(
+    bad_records: list[str], first_error: str | None, capsys: pytest.CaptureFixture[str]
+) -> None:
     received: list[str] = []
 
     def prepare(record: logging.LogRecord) -> None:
-        if record.msg == "bad":
+        if record.msg == "handle":
             raise ValueError("cannot prepare record")
         received.append(record.getMessage())
 
     parent, child = socket.socketpair()
     listener = LogQueueListener(duplex_unix._Duplex.open(parent), prepare)
     sender = duplex_unix._Duplex.open(child)
-    sender.send_bytes(b"invalid pickle")
-    for msg in ("bad", "after"):
-        sender.send_bytes(pickle.dumps(logging.makeLogRecord({"msg": msg, "name": "test"})))
+    for msg in [*bad_records, "after"]:
+        if msg == "decode":
+            sender.send_bytes(b"invalid pickle")
+        else:
+            record = logging.LogRecord("test", logging.INFO, __file__, 1, msg, (), None)
+            sender.send_bytes(pickle.dumps(record))
     sender.close()
     listener.start()
     listener.stop()
     assert received == ["after"]
+    stderr = capsys.readouterr().err
+    if first_error is None:
+        assert not stderr
+    else:
+        assert stderr.count("ipc_log_listener") == 1
+        assert first_error in stderr
 
 
 def test_log_queue_drains_before_stop():
