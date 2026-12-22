@@ -155,13 +155,17 @@ question with nothing after it; without a cursor it starts at the task's first e
 leaves the stream open, so after the answer a replay goes on with the answer's turn. A resent
 message is answered from its task and adds nothing to the stream, and of two answers to one
 question only the first to write keeps its events there; the other's are sent without an `id:`
-to its caller. The caller needs read on the
+to its caller. An answer whose question the stream does not hold within five seconds keeps
+nothing, and the stream is closed there. The caller needs read on the
 thread. An event the stream failed to
 keep is still sent, without an `id:`, and the stream is closed there, so a reader never resumes
 across a gap. A task can also end without its stream closing, when it is canceled or its worker
 is lost. Either way the subscription ends with the task's stored status, without an `id:`; a
 task that ended while the stream was open is noticed within one long-poll, and ends it after five
-more seconds with nothing new, so a turn's last events are not cut off. Without durable streams, events have no cursor: reconnect with
+more seconds with nothing new, so a turn's last events are not cut off. A caller whose response
+falls behind is sent each event as it makes room, rather than detached at once as without
+durable streams; one that stays behind for five seconds in all is detached with an error, and
+resumes from its last cursor. Without durable streams, events have no cursor: reconnect with
 `GetTask` to recover the current state/output, not past chunks. A public tool feed needs its own authorization,
 filtering and reconnect contract; the admin journal is not that feed.
 

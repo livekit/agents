@@ -26,7 +26,8 @@ const SCHEMA: [&str; 4] = [
     // The record each stream's last continuing writer claimed, as agentstore's `Stream-Seq`.
     "CREATE TABLE IF NOT EXISTS stream_claims (
   stream_id TEXT PRIMARY KEY,
-  after TEXT NOT NULL
+  after TEXT NOT NULL,
+  claimant TEXT NOT NULL
 ) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS stream_records (
   stream_id TEXT NOT NULL,
@@ -54,29 +55,36 @@ ON CONFLICT (stream_id) DO NOTHING
 }
 
 statement! {
-    /// One record after the stream's last, unless it is closed.
-    AppendRecord<'a> { stream_id: &'a str, body: String } => r#"
+    /// One record after the stream's last, unless it is closed, or `claimant` does not hold its
+    /// claim.
+    AppendRecord<'a> { stream_id: &'a str, body: String, claimant: Option<&'a str> } => r#"
 INSERT INTO stream_records (stream_id, seq, body)
 SELECT :stream_id,
   COALESCE((SELECT MAX(seq) FROM stream_records WHERE stream_id = :stream_id), 0) + 1, :body
 FROM streams WHERE stream_id = :stream_id AND closed = 0
+  AND (:claimant IS NULL OR EXISTS (
+    SELECT 1 FROM stream_claims WHERE stream_id = :stream_id AND claimant = :claimant))
 RETURNING seq
 "#
 }
 
 statement! {
-    /// Claims the record at `after` for one writer: a claim not above the stream's last fails
-    /// `NOT NULL`, which aborts its batch.
-    ClaimRecord<'a> { stream_id: &'a str, after: &'a str } => r#"
-INSERT INTO stream_claims (stream_id, after) VALUES (:stream_id, :after)
-ON CONFLICT (stream_id) DO UPDATE
-SET after = CASE WHEN excluded.after > stream_claims.after THEN excluded.after END
+    /// Claims the record at `after` for `claimant`, unless the stream's last claim is at it or
+    /// later: a row when it is claimed.
+    ClaimRecord<'a> { stream_id: &'a str, after: &'a str, claimant: &'a str } => r#"
+INSERT INTO stream_claims (stream_id, after, claimant) VALUES (:stream_id, :after, :claimant)
+ON CONFLICT (stream_id) DO UPDATE SET after = excluded.after, claimant = excluded.claimant
+WHERE excluded.after > stream_claims.after
+RETURNING after
 "#
 }
 
 statement! {
-    CloseStream<'a> { stream_id: &'a str } => r#"
+    /// Unless `claimant` does not hold the stream's claim.
+    CloseStream<'a> { stream_id: &'a str, claimant: Option<&'a str> } => r#"
 UPDATE streams SET closed = 1 WHERE stream_id = :stream_id
+  AND (:claimant IS NULL OR EXISTS (
+    SELECT 1 FROM stream_claims WHERE stream_id = :stream_id AND claimant = :claimant))
 "#
 }
 
@@ -165,6 +173,7 @@ impl LocalStreams {
             task_id: task_id.to_owned(),
             thread_id: thread_id.to_owned(),
             created: false,
+            claimant: crate::shortuuid("clm_"),
         }
     }
 
@@ -244,6 +253,8 @@ pub struct LocalWriter {
     task_id: String,
     thread_id: String,
     created: bool,
+    /// Its name in the stream's claims.
+    claimant: String,
 }
 
 impl LocalWriter {
@@ -258,7 +269,8 @@ impl LocalWriter {
         records: &[Value],
         close: bool,
     ) -> Result<Vec<String>, StorageError> {
-        self.send(None, records, close).await
+        let cursors = self.send(None, records, close).await?;
+        cursors.ok_or_else(|| StorageError::Invalid(format!("stream {}: refused", self.task_id)))
     }
 
     /// [`append`](Self::append) claiming the record at `after`, in the same transaction: `None`
@@ -269,11 +281,7 @@ impl LocalWriter {
         records: &[Value],
         close: bool,
     ) -> Result<Option<Vec<String>>, StorageError> {
-        match self.send(Some(after), records, close).await {
-            Ok(cursors) => Ok(Some(cursors)),
-            Err(StorageError::Invalid(why)) if why.contains("stream_claims.after") => Ok(None),
-            Err(error) => Err(error),
-        }
+        self.send(Some(after), records, close).await
     }
 
     async fn send(
@@ -281,30 +289,35 @@ impl LocalWriter {
         claim: Option<&str>,
         records: &[Value],
         close: bool,
-    ) -> Result<Vec<String>, StorageError> {
+    ) -> Result<Option<Vec<String>>, StorageError> {
         if records.is_empty() && !close {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let stream_id = self.task_id.as_str();
+        let claimant = claim.map(|_| self.claimant.as_str());
         let mut statements = Vec::with_capacity(records.len() + 3);
         if !self.created {
             statements.push(CreateStream { stream_id, thread_id: &self.thread_id }.bind());
         }
+        let claimed = statements.len();
         if let Some(after) = claim {
-            statements.push(ClaimRecord { stream_id, after }.bind());
+            statements.push(ClaimRecord { stream_id, after, claimant: &self.claimant }.bind());
         }
         let first = statements.len();
         for record in records {
             let body = serde_json::to_string(record).map_err(|e| {
                 StorageError::NotSerializable("stream record".into(), e.to_string())
             })?;
-            statements.push(AppendRecord { stream_id, body }.bind());
+            statements.push(AppendRecord { stream_id, body, claimant }.bind());
         }
         if close {
-            statements.push(CloseStream { stream_id }.bind());
+            statements.push(CloseStream { stream_id, claimant }.bind());
         }
         let result = self.streams.conn.batch(statements).await?;
         self.created = true;
+        if claim.is_some() && result.at(claimed)?.rows().is_empty() {
+            return Ok(None);
+        }
         let mut cursors = Vec::with_capacity(records.len());
         for i in first..first + records.len() {
             let row =
@@ -314,7 +327,7 @@ impl LocalWriter {
             cursors.push(format_offset(Cells::new(row, &["seq"])?.get(0)?));
         }
         self.streams.appended.modify(|n| *n += 1);
-        Ok(cursors)
+        Ok(Some(cursors))
     }
 }
 

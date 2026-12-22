@@ -57,20 +57,23 @@ impl TaskStreams {
     }
 
     /// `request`'s answer, its head and body, unless `limit` passes first on the clock. A `write`
-    /// that fails once sent may have applied: it is `Uncertain`.
+    /// that fails once sent may have applied: it is `Uncertain`. A claimed append's `409
+    /// Conflict` is an answer, its claim refused, not an error.
     async fn exchange(
         &self,
         request: RequestBuilder,
         limit: Duration,
         task_id: &str,
         write: bool,
+        claimed: bool,
     ) -> Result<Answer, StorageError> {
         let exchange = async {
             let response = send(request, write).await?;
             let status = response.status();
             let next = header(&response, NEXT_OFFSET);
             let closed = header(&response, CLOSED).is_some_and(|v| v.eq_ignore_ascii_case("true"));
-            let body = if status == StatusCode::NO_CONTENT {
+            let refused = claimed && status == StatusCode::CONFLICT;
+            let body = if status == StatusCode::NO_CONTENT || refused {
                 Vec::new()
             } else {
                 answered(response, task_id, write).await?
@@ -112,7 +115,7 @@ impl TaskStreams {
         }
         let request = self.request(Method::GET, task_id, &token).query(&query);
         let Answer { status, next, closed, body } =
-            self.exchange(request, READ_TIMEOUT, task_id, false).await?;
+            self.exchange(request, READ_TIMEOUT, task_id, false, false).await?;
         let next = next.unwrap_or_else(|| offset.to_owned());
         if status == StatusCode::NO_CONTENT {
             return Ok(StreamBatch { records: Vec::new(), next, closed });
@@ -173,7 +176,8 @@ impl StreamWriter {
         records: &[Value],
         close: bool,
     ) -> Result<Vec<String>, StorageError> {
-        self.send(None, records, close).await
+        let cursors = self.send(None, records, close).await?;
+        cursors.ok_or_else(|| StorageError::Invalid(format!("stream {}: refused", self.task_id)))
     }
 
     /// [`append`](Self::append) claiming the record at `after`, as its `Stream-Seq`: offsets
@@ -185,14 +189,7 @@ impl StreamWriter {
         records: &[Value],
         close: bool,
     ) -> Result<Option<Vec<String>>, StorageError> {
-        match self.send(Some(after), records, close).await {
-            Ok(cursors) => Ok(Some(cursors)),
-            Err(StorageError::Invalid(why)) if why.contains(StatusCode::CONFLICT.as_str()) => {
-                log::debug!(target: lk_agents_abi::LOG_TARGET, taskId = self.task_id.as_str(), why = why.as_str(); "a task stream's record was claimed by another writer");
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
+        self.send(Some(after), records, close).await
     }
 
     async fn send(
@@ -200,9 +197,9 @@ impl StreamWriter {
         claim: Option<&str>,
         records: &[Value],
         close: bool,
-    ) -> Result<Vec<String>, StorageError> {
+    ) -> Result<Option<Vec<String>>, StorageError> {
         if records.is_empty() && !close {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let token = self.streams.token(&self.task_id, &self.thread_id, true)?;
         if !self.created {
@@ -228,15 +225,22 @@ impl StreamWriter {
         if let Some(claim) = claim {
             request = request.header(STREAM_SEQ, claim);
         }
-        let next = self.streams.exchange(request, WRITE_TIMEOUT, &self.task_id, true).await?.next;
+        let answer = self
+            .streams
+            .exchange(request, WRITE_TIMEOUT, &self.task_id, true, claim.is_some())
+            .await?;
+        if answer.status == StatusCode::CONFLICT {
+            return Ok(None);
+        }
         self.seq += 1;
-        let next = next.unwrap_or_default();
-        cursors(&next, records.len()).ok_or_else(|| {
+        let next = answer.next.unwrap_or_default();
+        let cursors = cursors(&next, records.len()).ok_or_else(|| {
             StorageError::Unavailable(Unapplied::local(format!(
                 "stream {} answered offset {next:?}, not a record count",
                 self.task_id
             )))
-        })
+        })?;
+        Ok(Some(cursors))
     }
 
     /// Creates the stream, or finds it: a continued task appends to the stream it already has.
@@ -246,7 +250,7 @@ impl StreamWriter {
             .request(Method::PUT, &self.task_id, token)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(THREAD, &self.thread_id);
-        self.streams.exchange(request, WRITE_TIMEOUT, &self.task_id, true).await?;
+        self.streams.exchange(request, WRITE_TIMEOUT, &self.task_id, true, false).await?;
         self.created = true;
         Ok(())
     }

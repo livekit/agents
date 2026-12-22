@@ -420,14 +420,14 @@ impl Inner {
                 last = match stream::status_state(&record) {
                     Some(state) if state.is_terminal() => Last::Terminal,
                     Some(a2a::TaskState::InputRequired | a2a::TaskState::AuthRequired) => {
-                        Last::Question
+                        Last::Question(stream::status_message_id(&record))
                     }
                     _ => Last::Other,
                 };
                 sender.send(Ok(wire::success(id.clone(), record, Some(&cursor)))).await;
             }
             offset = batch.next;
-            let row = if batch.closed || idle || last == Last::Question {
+            let row = if batch.closed || idle || matches!(last, Last::Question(_)) {
                 self.task_row(principal, task).await?
             } else {
                 None
@@ -444,10 +444,13 @@ impl Inner {
             if batch.closed || ((terminal || questioned) && settled) {
                 // Whether the last event sent was the status it ends at. A stream closed under a
                 // task that neither ended nor waits says nothing current: its stored status does.
+                // A question is the task's only if it is the one stored: an answer's turn may
+                // have asked another, not yet in the stream.
                 let told = if terminal {
                     last == Last::Terminal
                 } else if questioned {
-                    last == Last::Question
+                    let stored = row.as_ref().and_then(|row| row.data.status_message.as_ref());
+                    matches!(&last, Last::Question(Some(asked)) if stored.is_some_and(|m| &m.message_id == asked))
                 } else {
                     false
                 };
@@ -589,13 +592,18 @@ impl Inner {
         lk_agents_core::delegation::remote::validate_partition_delegation(&metadata, &target)?;
         message.context_id = Some(context.clone());
         let thread = self.namespace.storage().await?.open(&context).await?;
-        let continuing = match message.task_id.clone() {
-            None => None,
+        // A continuation's task, and the id of the stored question it answers.
+        let (continuing, asked) = match message.task_id.clone() {
+            None => (None, None),
             Some(task_id) => {
                 let task = TaskRef { id: task_id, context_id: context.clone() };
-                let row = thread.task(&task.id).await;
-                match rpc::follow_up(id.clone(), &task, row?.as_ref(), &self.partition_key) {
-                    Ok(continuing) => continuing,
+                let row = thread.task(&task.id).await?;
+                let asked = row
+                    .as_ref()
+                    .and_then(|row| row.data.status_message.as_ref())
+                    .map(|message| message.message_id.clone());
+                match rpc::follow_up(id.clone(), &task, row.as_ref(), &self.partition_key) {
+                    Ok(continuing) => (continuing, asked),
                     Err(refused) => {
                         thread.close().await;
                         return Ok(vec![refused]);
@@ -616,6 +624,7 @@ impl Inner {
             continuing,
             streaming.then_some(sender.clone()),
             streams.map(|streams| stream::Keeping {
+                asked,
                 message_id: message.message_id.clone(),
                 streams,
                 spawner: &*self.runtime,
@@ -659,12 +668,12 @@ impl Inner {
 }
 
 /// What the last event a subscription sent was.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Last {
     /// A terminal status.
     Terminal,
-    /// A question: input or auth required.
-    Question,
+    /// A question: input or auth required, with its status message's id.
+    Question(Option<String>),
     /// Anything else, or nothing yet.
     Other,
 }

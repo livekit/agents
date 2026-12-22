@@ -887,6 +887,93 @@ async fn a_second_answer_does_not_close_the_stream_the_first_writes() {
     store.close().await;
 }
 
+host!(AskingTwiceHost, |ctx, turn| {
+    let start = ctx.batch.last().and_then(|message| message.parts.first()).is_some_and(|part| {
+        matches!(part, lk_agents_abi::a2a::client::MessagePart::TextPart { text, .. } if text == "start")
+    });
+    turn.progress("answering".into()).await;
+    let question = if start { "Your name?" } else { "Your city?" };
+    HandlerOutput { input_required: Some(question.into()), ..Default::default() }
+});
+
+/// A replay that reaches an answered question, while the task waits on a later one its stream
+/// does not hold yet, ends with the stored question, not the replayed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replay_ending_at_an_answered_question_sends_the_stored_one() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(AskingTwiceHost));
+    let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = asked[0].1["task"].clone();
+    // The answer's turn runs on a worker whose storage keeps no streams: the task's row asks the
+    // second question, its stream still ends at the first.
+    let env = lk_agents_net::env::ProcessEnv::current_runtime();
+    let local = Some(lk_agents_abi::storage::LocalStorageOptions {
+        directory: Some(store.dir.as_ref().unwrap().display().to_string()),
+        project_id: "default".into(),
+    });
+    use lk_agents_abi::storage::Storage as _;
+    let plain = Arc::new(
+        lk_agents_storage::storage::Namespace::new(&env, local, None, None, None, None, None, None)
+            .unwrap(),
+    );
+    let other = Door::new(&env, plain.clone(), config(), Arc::new(AskingTwiceHost), None).unwrap();
+    let answered = frames(&other, "SendStreamingMessage", json!({"message": {"messageId": "answer", "contextId": task["contextId"], "taskId": task["id"], "role": "ROLE_USER", "parts": [{"text": "Ada"}]}})).await;
+    let stored = answered.last().unwrap().1.clone();
+    assert_eq!(state(&stored), Some("TASK_STATE_INPUT_REQUIRED"));
+
+    let replay =
+        frames(&door, "SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]}))
+            .await;
+    let (kept, last) = replay.split_at(replay.len() - 1);
+    assert_eq!(kept, &asked[..]);
+    assert_eq!(last[0].0, None);
+    assert_eq!(
+        last[0].1["statusUpdate"]["status"]["message"]["messageId"],
+        stored["statusUpdate"]["status"]["message"]["messageId"]
+    );
+    other.aclose().await;
+    plain.aclose().await;
+    door.aclose().await;
+    store.close().await;
+}
+
+/// An answer to a question its task's stream does not hold keeps nothing and ends the stream
+/// there: the turn that asked it kept no events, and a later answer must not continue an earlier
+/// question across them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_to_a_question_the_stream_lacks_closes_it_at_the_gap() {
+    use lk_agents_abi::storage::Storage as _;
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(AskingTwiceHost));
+    let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = asked[0].1["task"].clone();
+    let answer = |id: &str| json!({"message": {"messageId": id, "contextId": task["contextId"], "taskId": task["id"], "role": "ROLE_USER", "parts": [{"text": "Ada"}]}});
+    // The first answer's turn, on a worker that keeps no streams, asks the second question.
+    let env = lk_agents_net::env::ProcessEnv::current_runtime();
+    let local = Some(lk_agents_abi::storage::LocalStorageOptions {
+        directory: Some(store.dir.as_ref().unwrap().display().to_string()),
+        project_id: "default".into(),
+    });
+    let plain = Arc::new(
+        lk_agents_storage::storage::Namespace::new(&env, local, None, None, None, None, None, None)
+            .unwrap(),
+    );
+    let other = Door::new(&env, plain.clone(), config(), Arc::new(AskingTwiceHost), None).unwrap();
+    frames(&other, "SendStreamingMessage", answer("first")).await;
+
+    let second = frames(&door, "SendStreamingMessage", answer("second")).await;
+    assert!(second.iter().all(|(cursor, _)| cursor.is_none()), "{second:?}");
+    let kept = store.namespace.task_streams().await.unwrap().unwrap();
+    let id = task["id"].as_str().unwrap();
+    let all = kept.read(id, lk_agents_storage::streams::START, false).await.unwrap();
+    assert!(all.closed, "the stream stayed open at the gap");
+    assert_eq!(all.records.len(), asked.len());
+    other.aclose().await;
+    plain.aclose().await;
+    door.aclose().await;
+    store.close().await;
+}
+
 /// A resent message is answered from its task without a turn, and its answer is not kept again:
 /// the stream of a task that waits on a question, still open, holds the original's events once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

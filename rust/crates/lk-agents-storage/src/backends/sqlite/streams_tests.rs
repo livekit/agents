@@ -128,9 +128,10 @@ async fn one_writer_continues_a_record_and_a_later_record_is_claimed_again() {
     let (mut first, mut second) =
         (streams.writer("AST_c", "AT_t"), streams.writer("AST_c", "AT_t"));
     let won = first.append_after(&question[0], &[json!("first")], false).await.unwrap();
-    let lost = second.append_after(&question[0], &[json!("second")], false).await.unwrap();
+    let lost = second.append_after(&question[0], &[json!("second")], true).await.unwrap();
     assert_eq!(won.as_deref(), Some(&["0000000000000002".to_owned()][..]));
     assert_eq!(lost, None);
+    assert!(!streams.read("AST_c", START, false).await.unwrap().closed, "a refused claim closed");
     let asked = first.append(&[json!("asked again")], false).await.unwrap();
     let next = second.append_after(&asked[0], &[json!("answered")], true).await.unwrap();
 

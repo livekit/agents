@@ -72,4 +72,9 @@ impl<T> Outbox<T> {
     pub fn capacity(&self) -> usize {
         self.0.capacity()
     }
+
+    /// Room the queue has when empty.
+    pub fn max_capacity(&self) -> usize {
+        self.0.max_capacity()
+    }
 }

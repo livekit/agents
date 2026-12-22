@@ -92,6 +92,7 @@ async fn a_kept_exact_output_succeeds_and_a_refused_one_is_not_kept() {
         let (sender, mut receiver) = outbox(8);
         let task_id = format!("AST_exact_{closed}");
         let keeping = Keeping {
+            asked: None,
             message_id: "input".into(),
             streams: streams.clone(),
             spawner: &*spawner,
@@ -115,5 +116,58 @@ async fn a_kept_exact_output_succeeds_and_a_refused_one_is_not_kept() {
         let kept = streams.read(&task_id, lk_agents_storage::streams::START, false).await.unwrap();
         assert_eq!(kept.records.len(), if closed { 1 } else { 2 });
     }
+    store.close().await;
+}
+
+/// An observer that reads, but never catches up, is detached once it has been behind for
+/// `ROOM_WAIT` in all: one frame read every 4 seconds does not pace the stream's writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_observer_that_stays_behind_is_detached_after_room_wait_in_all() {
+    let store = lk_agents_storage::testing::Backend::streaming_store().await;
+    let streams = store.namespace.task_streams().await.unwrap().unwrap();
+    let env = lk_agents_net::env::ProcessEnv::current_runtime();
+    let spawner = (env.spawner)().unwrap();
+    let owner = store.namespace.a2a_tasks();
+    let clock = Arc::new(lk_agents_abi::VirtualClock::new());
+    let (sender, mut receiver) = outbox(8);
+    let keeping = Keeping {
+        asked: None,
+        message_id: "input".into(),
+        streams: streams.clone(),
+        spawner: &*spawner,
+        owner: &owner,
+        clock: clock.clone(),
+    };
+    let publisher =
+        Publisher::new(JsonRpcId::Number(1), "AT_trip".into(), None, Some(sender), Some(keeping));
+    let task_id = "AST_behind".to_owned();
+    publisher.accepted(&TaskRow { task_id: task_id.clone(), ..task() }).await;
+    receiver.recv().await.unwrap().unwrap();
+    for i in 0..20 {
+        let text = i.to_string();
+        let progress =
+            TurnEvent::Progress { task_id: task_id.clone(), text, reply_required: false };
+        publisher.event(&progress).await;
+    }
+    drop(publisher);
+
+    let (mut read, mut detached) = (0, false);
+    loop {
+        // Each frame is read only once the writer has filled the outbox and waits on its room,
+        // or is done: the reader is slow, not just on the clock.
+        while receiver.len() < 7 && !receiver.is_closed() {
+            tokio::task::yield_now().await;
+        }
+        let Some(frame) = receiver.recv().await else { break };
+        let frame = frame.unwrap();
+        if frame.is_error {
+            detached = true;
+        } else {
+            read += 1;
+        }
+        clock.advance(Duration::from_secs(4));
+    }
+    assert!(detached, "a reader behind for {:?} in all stayed attached", ROOM_WAIT);
+    assert!(read < 20, "the writer went at the slow reader's pace: {read} read");
     store.close().await;
 }
