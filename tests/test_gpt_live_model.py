@@ -6,7 +6,7 @@ import contextlib
 import json
 import logging
 import time
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, Callable, Iterator
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -2401,6 +2401,44 @@ async def test_azure_carries_the_service_tier_too() -> None:
         await _connect(model, seen)
 
     assert seen.headers["OpenAI-Service-Tier"] == "ultrafast"
+
+
+@pytest.mark.usefixtures("_no_provider_env")
+@pytest.mark.parametrize(
+    "make_model,expected",
+    [
+        (lambda base: GPTLiveModel(api_key="sk-test", base_url=base), None),
+        (
+            lambda base: GPTLiveModel(api_key="sk-test", base_url=base, speech_eagerness="low"),
+            "low",
+        ),
+        (
+            lambda base: GPTLiveModel.with_azure(
+                azure_deployment="my-live",
+                azure_endpoint=base,
+                api_key="azure-key",
+                delegation="client",
+                speech_eagerness="low",
+            ),
+            "low",
+        ),
+        (
+            lambda base: _inference_model(
+                base_url=f"{base}/v1", extra_kwargs={"speech_eagerness": "low"}
+            ),
+            "low",
+        ),
+    ],
+    ids=["unset", "openai", "azure", "inference"],
+)
+@pytest.mark.real_time
+async def test_speech_eagerness_is_sent_at_startup_only_when_set(
+    make_model: Callable[[str], Any], expected: str | None
+) -> None:
+    async with _live_server() as (base, seen):
+        await _connect(make_model(base), seen)
+
+    assert seen.start["session"].get("speech_eagerness") == expected
 
 
 @pytest.mark.parametrize(
