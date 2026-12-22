@@ -105,6 +105,11 @@ class STTOptions:
     def version(self) -> int:
         return 2 if self.model in get_args(SpeechModelsV2) else 1
 
+    @property
+    def word_time_offsets(self) -> bool:
+        """`enable_word_time_offsets`, unless the current model can't return them."""
+        return self.enable_word_time_offsets and self.model != "chirp_3"
+
     def build_adaptation(
         self,
     ) -> cloud_speech_v2.SpeechAdaptation | resource_v1.SpeechAdaptation | None:
@@ -228,16 +233,12 @@ class STT(stt.STT):
         if not is_given(use_streaming):
             use_streaming = True
 
-        if model == "chirp_3":
-            if is_given(enable_word_time_offsets) and enable_word_time_offsets:
-                logger.warning(
-                    "Chirp 3 does not support word timestamps, setting 'enable_word_time_offsets' to False"
-                )
-            enable_word_time_offsets = False
-        elif is_given(enable_word_time_offsets):
-            enable_word_time_offsets = enable_word_time_offsets
-        else:
+        if not is_given(enable_word_time_offsets):
             enable_word_time_offsets = True
+        elif enable_word_time_offsets and model == "chirp_3":
+            logger.warning(
+                "Chirp 3 does not support word timestamps, ignoring 'enable_word_time_offsets'"
+            )
 
         if is_given(custom_prompt_config) and model != "chirp_3":
             logger.warning(
@@ -249,7 +250,6 @@ class STT(stt.STT):
             capabilities=stt.STTCapabilities(
                 streaming=use_streaming,
                 interim_results=True,
-                aligned_transcript="word" if enable_word_time_offsets and use_streaming else False,
                 # adaptation shadows keywords (see build_adaptation), so keyterms can't be applied
                 keyterms=not is_given(adaptation),
             )
@@ -301,6 +301,7 @@ class STT(stt.STT):
             endpointing_sensitivity=endpointing_sensitivity,
             custom_prompt_config=custom_prompt_config,
         )
+        self._update_aligned_transcript()
         # user-tuned (phrase, boost) pairs, kept separate so keyterm updates can't clobber them
         self._user_keywords: list[tuple[str, float]] = list(keywords) if is_given(keywords) else []
         self._session_keyterms: list[str] = []  # framework-managed; merged with user keywords
@@ -412,7 +413,7 @@ class STT(stt.STT):
                 features=cloud_speech_v2.RecognitionFeatures(
                     enable_automatic_punctuation=config.punctuate,
                     enable_spoken_punctuation=config.spoken_punctuation,
-                    enable_word_time_offsets=config.enable_word_time_offsets,
+                    enable_word_time_offsets=config.word_time_offsets,
                     enable_word_confidence=config.enable_word_confidence,
                     profanity_filter=config.profanity_filter,
                     custom_prompt_config=config.custom_prompt_config
@@ -432,7 +433,7 @@ class STT(stt.STT):
             adaptation=config.build_adaptation(),
             language_code=config.languages[0],
             alternative_language_codes=config.languages[1:],
-            enable_word_time_offsets=config.enable_word_time_offsets,
+            enable_word_time_offsets=config.word_time_offsets,
             enable_word_confidence=config.enable_word_confidence,
             enable_automatic_punctuation=config.punctuate,
             enable_spoken_punctuation=config.spoken_punctuation,
@@ -554,6 +555,7 @@ class STT(stt.STT):
             self._config.model = model
             if self._config.version != old_version:
                 self._pool.invalidate()
+            self._update_aligned_transcript()
 
         if is_given(location):
             self._location = location
@@ -627,6 +629,11 @@ class STT(stt.STT):
                 endpointing_sensitivity=endpointing_sensitivity,
                 custom_prompt_config=custom_prompt_config,
             )
+
+    def _update_aligned_transcript(self) -> None:
+        self._capabilities.aligned_transcript = (
+            "word" if self._config.word_time_offsets and self._capabilities.streaming else False
+        )
 
     def _get_merged_keywords(self) -> list[tuple[str, float]]:
         # Google biases via (phrase, boost) pairs; the session hook carries no per-term weight,
@@ -809,7 +816,7 @@ class SpeechStream(stt.SpeechStream):
                     model=self._config.model,
                     features=cloud_speech_v2.RecognitionFeatures(
                         enable_automatic_punctuation=self._config.punctuate,
-                        enable_word_time_offsets=self._config.enable_word_time_offsets,
+                        enable_word_time_offsets=self._config.word_time_offsets,
                         enable_spoken_punctuation=self._config.spoken_punctuation,
                         enable_word_confidence=self._config.enable_word_confidence,
                         profanity_filter=self._config.profanity_filter,
@@ -845,7 +852,7 @@ class SpeechStream(stt.SpeechStream):
                 adaptation=self._config.build_adaptation(),
                 language_code=self._config.languages[0],
                 alternative_language_codes=self._config.languages[1:],
-                enable_word_time_offsets=self._config.enable_word_time_offsets,
+                enable_word_time_offsets=self._config.word_time_offsets,
                 enable_word_confidence=self._config.enable_word_confidence,
                 enable_automatic_punctuation=self._config.punctuate,
                 enable_spoken_punctuation=self._config.spoken_punctuation,
