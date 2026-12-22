@@ -614,12 +614,32 @@ def test_markup_filter(text: str, stereo: bool, expected: str) -> None:
     [
         ("Hi. How are you? Fine", ["Hi. ", "How are you? ", "Fine"]),
         ("It costs 3.5 dollars.", ["It costs 3.5 dollars."]),
+        # a full stop in an abbreviation does not end the sentence
+        (
+            "Dr. Smith can see you at 3 p.m. on Monday. OK?",
+            ["Dr. Smith can see you at 3 p.m. on Monday. ", "OK?"],
+        ),
+        ("It ships from the U.S. warehouse today.", ["It ships from the U.S. warehouse today."]),
+        ("Ask Dr. <happy>Smith</happy>.", ["Ask Dr. <happy>Smith</happy>."]),
+        ("Sure. <happy>Yes!</happy>", ["Sure. ", "<happy>Yes!</happy>"]),
+        ("Meet Mr. [Smith] now. [laughing] Bye", ["Meet Mr. \\[Smith] now. ", "[laughing] Bye"]),
+        ("元気です. 次", ["元気です. ", "次"]),
         ("「やった！」って。次", ["「やった！」って。", "次"]),
         ("<sad>だめ。むり。</sad>うん", ["<sad>だめ。むり。</sad>", "うん"]),
     ],
 )
 def test_markup_filter_splits_at_sentence_ends(text: str, parts: list[str]) -> None:
     assert _MarkupFilter(stereo=False).push(text) == parts
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 7])
+def test_markup_filter_splits_the_same_in_chunks(size: int) -> None:
+    text = "Dr. Smith left at 3 p.m. on Monday. Mr. [Lee] stayed. <sad>Oh no. I see.</sad> Hi! Bye. Now."
+    markup = _MarkupFilter(stereo=False)
+    chunks = [text[i : i + size] for i in range(0, len(text), size)]
+    streamed = "".join("|".join(markup.push(chunk)) for chunk in chunks) + markup.end()
+    assert streamed == "|".join(_MarkupFilter(stereo=False).push(text))
+    assert streamed.count("|") == 5
 
 
 @pytest.mark.parametrize(

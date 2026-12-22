@@ -33,6 +33,7 @@ from livekit.agents import (
     APIError,
     APIStatusError,
     APITimeoutError,
+    tokenize,
     tts,
     utils,
 )
@@ -487,6 +488,8 @@ _SENTENCE_ENDS = frozenset("。！？!?…♪\n")
 # closing quotes and brackets: a sentence end before one counts only if a space follows,
 # so 「やった！」って。 stays one sentence
 _CLOSERS = frozenset("」』）)】\"'”’")
+# Tells a full stop that ends a sentence from one in "Dr. Smith" or "3 p.m. on Monday"
+_SENTENCES = tokenize.blingfire.SentenceTokenizer(min_sentence_len=1, retain_format=True)
 
 
 def _valid_attributes(name: str, suffix: str) -> bool:
@@ -520,6 +523,8 @@ class _MarkupFilter:
         self._open: list[str] = []
         self._pending = ""  # a tag that may still be arriving
         self._end = 0  # 2 at a sentence end, 1 where a following space would make one
+        self._period = False  # that end is a full stop, which may belong to an abbreviation
+        self._sentence = ""  # the words since the last split, without markup
 
     def push(self, text: str) -> list[str]:
         """Filter the next piece of text. Returns what can be sent now, split where a flush
@@ -547,39 +552,55 @@ class _MarkupFilter:
         self._open.clear()
         return "".join(parts) + closing
 
-    def _split(self, parts: list[str]) -> None:
-        """Start a new part if the text so far ends a sentence outside any span."""
-        if self._end == 2 and not self._open:
+    def _split(self, parts: list[str], following: str) -> None:
+        """Start a new part if the text so far ends a sentence outside any span.
+
+        ``following`` is the next character. Looking no further keeps the split the same
+        however the reply is divided into tokens.
+        """
+        if self._end == 2 and not self._open and self._ends_sentence(following):
             parts.append("")
+            self._sentence = ""
         self._end = 0
+        self._period = False
+
+    def _ends_sentence(self, following: str) -> bool:
+        if not self._period:
+            return True
+        return _SENTENCES.tokenize(self._sentence + following)[-1].strip() == following
 
     def _text(self, text: str, parts: list[str]) -> None:
         for ch in text:
             if ch in _SENTENCE_ENDS:
                 self._end = 2
+                self._period = False
             elif ch == ".":
-                self._end = max(self._end, 1)  # a sentence end only if a space follows
+                # a sentence end only if a space follows and it is not an abbreviation
+                self._period = self._period or not self._end
+                self._end = max(self._end, 1)
             elif ch in _CLOSERS:
                 self._end = min(self._end, 1)
             elif ch.isspace():
                 if self._end == 1:
                     self._end = 2
             else:
-                self._split(parts)
+                self._split(parts, ch)
             parts[-1] += _ESCAPES.get(ch, ch)
+            self._sentence += ch
 
     def _tag(self, match: re.Match[str], parts: list[str]) -> None:
         closing, name, suffix, sound, _ = match.groups()
         if sound is not None:
             sound = sound.strip().lower()
             if sound in _SOUNDS:
-                self._split(parts)
+                self._split(parts, "[")
                 parts[-1] += f"[{sound}]"
             elif sound not in _SKIP_CUES:
                 # A literal phrase like [5 p.m. tomorrow] is one unit. Honor
                 # any sentence boundary before it, but never flush inside it.
-                self._split(parts)
+                self._split(parts, "[")
                 parts[-1] += "".join(_ESCAPES.get(ch, ch) for ch in match.group(0))
+                self._sentence += match.group(0)
             return
 
         name = name.lower()
@@ -596,6 +617,7 @@ class _MarkupFilter:
                     parts[-1] += f"</{top}>"
                 parts[-1] += f"</{name}>"
         elif not self._open or self._ranks[self._open[-1]] < rank:
-            self._split(parts)
+            # The words inside the span are not known yet. Assume they start with a capital.
+            self._split(parts, "A")
             self._open.append(name)
             parts[-1] += f"<{name}>"
