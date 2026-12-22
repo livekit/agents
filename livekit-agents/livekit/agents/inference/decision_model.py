@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Literal
 
 import aiohttp
@@ -28,6 +28,8 @@ from ..utils import http_context, is_given
 from ._utils import (
     HEADER_DECISIONS_MODEL_FALLBACK,
     HEADER_REQUEST_ID,
+    RegionRestriction,
+    _resolve_region_restrictions,
     create_access_token,
     get_default_inference_url,
     get_inference_headers,
@@ -36,10 +38,18 @@ from ._utils import (
 
 DecisionModels = Literal[
     "openai/gpt-6-luna-decisions",
+    "openai-eu/gpt-6-luna-decisions",
     "google/gemini-decision-2",
     "microsoft/decision-1",
     "microsoft-eu/decision-1",
 ]
+
+_DEFAULT_MODEL = "openai/gpt-6-luna-decisions"
+# the default model's provider has no region of its own, so a restricted request needs another
+_REGION_DEFAULT_MODELS: dict[RegionRestriction, str] = {
+    "us": "microsoft/decision-1",
+    "eu": "openai-eu/gpt-6-luna-decisions",
+}
 
 
 class _GatewayError(BaseModel):
@@ -70,9 +80,10 @@ class DecisionModel(BaseDecisionModel):
 
     def __init__(
         self,
-        model: DecisionModels | str = "openai/gpt-6-luna-decisions",
+        model: NotGivenOr[DecisionModels | str] = NOT_GIVEN,
         *,
         fallback: NotGivenOr[list[DecisionModels | str] | DecisionModels | str] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         base_url: NotGivenOr[str] = NOT_GIVEN,
         api_key: NotGivenOr[str] = NOT_GIVEN,
         api_secret: NotGivenOr[str] = NOT_GIVEN,
@@ -80,11 +91,18 @@ class DecisionModel(BaseDecisionModel):
     ) -> None:
         """
         Args:
-            model: Gateway model id, ``"<provider>/<model>"``.
+            model: Gateway model id, ``"<provider>/<model>"``. Defaults to
+                ``"openai/gpt-6-luna-decisions"``, or with ``region_restrictions`` to
+                ``"microsoft/decision-1"`` for ``"us"`` and
+                ``"openai-eu/gpt-6-luna-decisions"`` for ``"eu"``. Other regions have no default.
             fallback: Gateway model ids to try in order when ``model`` fails. The gateway
                 does this inside the same request. Leave it unset to use the gateway's
                 default for ``model``; an empty list turns that default off. To fall back
                 to a model outside the gateway, use ``llm.DecisionModelFallbackAdapter``.
+            region_restrictions: Region whose provider endpoints may serve this model, such as
+                ``"eu"``. It also covers fallback models. A request that no endpoint there
+                can serve fails. See :data:`RegionRestriction`. A ``model`` you name must have a
+                provider in that region, such as ``"microsoft-eu/decision-1"`` for ``"eu"``.
             base_url: Inference gateway base URL. Defaults to the environment's
                 gateway (see ``get_default_inference_url``).
             api_key: Gateway API key (see the class docstring for resolution).
@@ -95,10 +113,20 @@ class DecisionModel(BaseDecisionModel):
         super().__init__(
             capabilities=DecisionCapabilities(decision_kinds=["probability", "choice", "score"])
         )
-        self._model = model
         self._fallback: NotGivenOr[list[str]] = NOT_GIVEN
         if is_given(fallback):
             self._fallback = [fallback] if isinstance(fallback, str) else list(fallback)
+        self._region_restriction = _resolve_region_restrictions(region_restrictions)
+        if is_given(model):
+            self._model: str = model
+        elif self._region_restriction is None:
+            self._model = _DEFAULT_MODEL
+        elif self._region_restriction in _REGION_DEFAULT_MODELS:
+            self._model = _REGION_DEFAULT_MODELS[self._region_restriction]
+        else:
+            raise ValueError(
+                f"no default decision model is served in {self._region_restriction!r}; pass 'model'"
+            )
         self._base_url = base_url if is_given(base_url) else get_default_inference_url()
         self._api_key, self._api_secret = resolve_credentials(
             api_key if is_given(api_key) else None,
@@ -118,7 +146,7 @@ class DecisionModel(BaseDecisionModel):
         # Minted per request: a retry must not reuse a token that may have expired.
         return {
             **extra_headers,
-            **get_inference_headers(),
+            **get_inference_headers(region_restriction=self._region_restriction),
             "Authorization": f"Bearer {create_access_token(self._api_key, self._api_secret)}",
             "Content-Type": "application/json",
         }

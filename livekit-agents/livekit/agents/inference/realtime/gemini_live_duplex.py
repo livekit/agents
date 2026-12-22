@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from urllib.parse import urlencode, urlparse, urlunparse
 
@@ -9,7 +10,9 @@ from livekit.agents import llm
 from livekit.agents._exceptions import APIError
 from livekit.agents.inference._utils import (
     HEADER_INFERENCE_PROVIDER,
+    RegionRestriction,
     _resolve_provider,
+    _resolve_region_restrictions,
     create_access_token,
     create_api_error_from_response,
     get_default_inference_url,
@@ -38,6 +41,7 @@ class _InferenceOptions:
     provider: str | None
     api_key: str
     api_secret: str
+    region_restriction: RegionRestriction | None = None
 
 
 class GeminiLiveDuplexModel(_GeminiLiveDuplexModel):
@@ -52,6 +56,7 @@ class GeminiLiveDuplexModel(_GeminiLiveDuplexModel):
         model: GoogleDuplexModels | str,
         *,
         provider: NotGivenOr[str | None] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
         api_secret: str | None = None,
@@ -72,6 +77,9 @@ class GeminiLiveDuplexModel(_GeminiLiveDuplexModel):
             provider: Deprecated. Provider pinning will no longer be supported on
                 March 1, 2027. Omit this argument to let LiveKit route requests and
                 use fallback providers.
+            region_restrictions: Region whose provider endpoints may serve this model, such as
+                ``"eu"``. It also covers fallback models. A request that no endpoint there
+                can serve fails. See :data:`RegionRestriction`.
             base_url: LiveKit Inference URL; defaults to ``LIVEKIT_INFERENCE_URL`` or the
                 LiveKit Cloud gateway.
             api_key: LiveKit API key; defaults to the LiveKit environment.
@@ -103,6 +111,7 @@ class GeminiLiveDuplexModel(_GeminiLiveDuplexModel):
         self._inference_opts = _InferenceOptions(
             model=model,
             provider=_resolve_provider(provider=provider),
+            region_restriction=_resolve_region_restrictions(region_restrictions),
             api_key=resolved_api_key,
             api_secret=resolved_api_secret,
         )
@@ -132,7 +141,7 @@ class GeminiLiveDuplexSession(_GeminiLiveDuplexSession):
     def _create_ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
         opts = self._inference_model._inference_opts
         url = f"{self._opts.base_url}?{urlencode({'model': opts.model})}"
-        headers = get_inference_headers()
+        headers = get_inference_headers(region_restriction=opts.region_restriction)
         # signed per connection, so a reconnect never presents an expired token
         headers["Authorization"] = f"Bearer {create_access_token(opts.api_key, opts.api_secret)}"
         if opts.provider:
