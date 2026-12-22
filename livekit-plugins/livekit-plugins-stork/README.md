@@ -2,6 +2,8 @@
 
 Agent Framework plugin for [Stork Live](https://www.stork.ai/live?utm_source=livekit) avatars.
 
+See the [Stork Live docs](https://docs.livekit.io/agents/models/avatar/plugins/stork/) for more information.
+
 ## Client-side rendering
 
 A Stork Live avatar is drawn by the user's browser, and the lip movement is worked out

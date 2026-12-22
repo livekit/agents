@@ -9,7 +9,7 @@ description = "Agent Framework plugin for Stork Live avatars"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10.0"
-authors = [{ name = "LiveKit", email = "support@livekit.io" }]
+authors = [{ name = "LiveKit", email = "hello@livekit.io" }]
 keywords = ["voice", "ai", "realtime", "audio", "video", "livekit", "webrtc", "avatar", "stork"]
 classifiers = [
     "Intended Audience :: Developers",
@@ -22,7 +22,7 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
 ]
 dependencies = [
-    "livekit-agents>=1.9.1",
+    "livekit-agents>=1.9.7",
 ]
 
 [project.urls]

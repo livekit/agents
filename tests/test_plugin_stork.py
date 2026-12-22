@@ -54,6 +54,11 @@ def test_avatar_values(monkeypatch):
         "https://x.example/me.json?v=2",
         "https://x.example/me#top",
         "https://[x.example/me",
+        "https://x.example",
+        "https://x.example/",
+        "https://x.example/dir/",
+        "https://x.example/dir/.json",
+        "https://x.json",
     ]:
         with pytest.raises(stork.StorkException):
             stork.AvatarSession(avatar=bad)
@@ -90,3 +95,33 @@ def test_start_before_the_room_is_connected():
         assert "connection_state_changed" not in room.handlers
 
     asyncio.run(run())
+
+
+def test_close_cancels_a_pending_publish():
+    async def run(started: bool):
+        room = FakeRoom(connected=False)
+        sent = []
+        release = asyncio.Event()
+
+        async def set_attributes(attrs):
+            if attrs[stork.ATTRIBUTE_AVATAR]:
+                await release.wait()
+            sent.append(attrs[stork.ATTRIBUTE_AVATAR])
+
+        room.local_participant.set_attributes = set_attributes
+        avatar = stork.AvatarSession(avatar="a")
+        await avatar.start(object(), room)
+        room._connected = True
+        room.handlers["connection_state_changed"](rtc.ConnectionState.CONN_CONNECTED)
+        task = avatar._publish_task
+        assert task is not None
+        if started:
+            await asyncio.sleep(0)  # the publish is now waiting on the room
+        await avatar.aclose()
+        release.set()
+        await asyncio.sleep(0)
+        assert task.cancelled()
+        assert sent == [""]  # cleared, and not announced again afterwards
+
+    asyncio.run(run(started=False))
+    asyncio.run(run(started=True))
