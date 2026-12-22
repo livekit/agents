@@ -461,3 +461,38 @@ async def test_next_segment_primes_again() -> None:
     await asyncio.sleep(0.01)
     await out.capture_frame(_frame(2))
     assert not _read(out).any()
+
+
+@pytest.mark.parametrize(
+    ("argv", "dev_mode"),
+    [
+        (["start", "agent.py", "--dev"], True),
+        (["console", "agent.py", "--connect-addr", "127.0.0.1:9000"], True),
+        (["start", "agent.py"], False),
+        (["start", "agent.py", "--simulation"], False),
+    ],
+)
+def test_thin_cli_sets_dev_mode(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str], dev_mode: bool
+) -> None:
+    # `lk agent dev` runs `start --dev` and `lk agent console` runs `console`;
+    # both must enable dev mode like the legacy `dev` and `console` commands.
+    from livekit.agents import __main__ as thin_cli
+    from livekit.agents.utils import is_dev_mode
+
+    # setenv first so monkeypatch records the original state and undoes the
+    # write main() makes; delenv alone records nothing when the var is absent.
+    monkeypatch.setenv("LIVEKIT_DEV_MODE", "0")
+    monkeypatch.delenv("LIVEKIT_DEV_MODE")
+    seen_at_import: list[bool] = []
+
+    def _discover(entrypoint: str | None) -> Any:
+        seen_at_import.append(is_dev_mode())
+        return object()
+
+    monkeypatch.setattr(thin_cli, "_discover_server", _discover)
+    monkeypatch.setattr(thin_cli, "_dispatch", lambda server, args: None)
+
+    assert thin_cli.main(argv) == 0
+    assert seen_at_import == [dev_mode]
+    assert is_dev_mode() is dev_mode

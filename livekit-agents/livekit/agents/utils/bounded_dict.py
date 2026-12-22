@@ -44,9 +44,8 @@ class BoundedDict(OrderedDict[K, V]):
                 setattr(value, field_name, field_value)
             else:
                 logger.warning(
-                    "field %s is not set on value of type %s, skipping",
-                    field_name,
-                    type(value).__name__,
+                    "skipped value with a missing field",
+                    extra={"field": field_name, "value_type": type(value).__name__},
                 )
         return value
 

@@ -35,6 +35,9 @@ def to_chat_ctx(
     system_messages: list[str] = []
     current_role: str | None = None
     parts: list[dict] = []
+    # Some outputs carry no name (e.g. history converted from OpenAI Realtime), but Gemini
+    # requires one on every function_response, so use the name of the matching call.
+    call_names: dict[str, str] = {}
 
     for msg in itertools.chain(*(group.flatten() for group in group_tool_calls(chat_ctx))):
         if (
@@ -72,6 +75,7 @@ def to_chat_ctx(
                     # str or Instructions
                     parts.append({"text": str(content)})
         elif msg.type == "function_call":
+            call_names[msg.call_id] = msg.name
             fc_part: dict[str, Any] = {
                 "function_call": {
                     "id": msg.call_id,
@@ -89,7 +93,7 @@ def to_chat_ctx(
                 {
                     "function_response": {
                         "id": msg.call_id,
-                        "name": msg.name,
+                        "name": msg.name or call_names.get(msg.call_id, ""),
                         "response": response,
                     }
                 }
@@ -121,7 +125,7 @@ def _to_image_part(image: llm.ImageContent) -> dict[str, Any]:
         if img.mime_type:
             mime_type = img.mime_type
         else:
-            logger.debug("No media type provided for image, defaulting to image/jpeg.")
+            logger.debug("no media type provided for image, defaulting to image/jpeg")
             mime_type = "image/jpeg"
         return {"file_data": {"file_uri": img.external_url, "mime_type": mime_type}}
 

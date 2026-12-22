@@ -208,16 +208,15 @@ class DynamicEndpointing(BaseEndpointing):
                 prev_val = self.min_delay
                 self._utterance_pause.apply(1.0, pause)
                 logger.debug(
-                    "min endpointing delay updated: %s -> %s",
-                    prev_val,
-                    self.min_delay,
+                    "updated minimum endpointing delay",
                     extra={
                         "reason": "immediate interruption",
-                        "pause": pause,
-                        "interruption_delay": interruption_delay,
-                        "turn_delay": turn_delay,
-                        "max_delay": self.max_delay,
-                        "min_delay": self.min_delay,
+                        "previous_min_delay_s": prev_val,
+                        "min_delay_s": self.min_delay,
+                        "max_delay_s": self.max_delay,
+                        "pause_s": pause,
+                        "interruption_delay_s": interruption_delay,
+                        "turn_delay_s": turn_delay,
                     },
                 )
 
@@ -234,14 +233,13 @@ class DynamicEndpointing(BaseEndpointing):
                 prev_val = self.min_delay
                 self._utterance_pause.apply(1.0, pause)
                 logger.debug(
-                    "min endpointing delay updated: %s -> %s",
-                    prev_val,
-                    self.min_delay,
+                    "updated minimum endpointing delay",
                     extra={
                         "reason": "pause between utterances",
-                        "pause": pause,
-                        "max_delay": self.max_delay,
-                        "min_delay": self.min_delay,
+                        "previous_min_delay_s": prev_val,
+                        "min_delay_s": self.min_delay,
+                        "max_delay_s": self.max_delay,
+                        "pause_s": pause,
                     },
                 )
 

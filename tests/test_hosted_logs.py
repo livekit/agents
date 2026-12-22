@@ -210,7 +210,12 @@ def test_thread_job_output_closes_and_warns_when_a_rename_fails(
     finally:
         _hosted_logs.current_job_output.reset(token)
     assert out._stream.closed
-    assert "failed to rename the hosted log file" in caplog.text
+    assert any(
+        record.getMessage()
+        == "hosted log file operation failed; dropping the rest of the job output"
+        and record.operation == "rename"
+        for record in caplog.records
+    )
     assert _jobs(hosted_env) == ["job-AJ_1.log"]
 
 
@@ -228,7 +233,12 @@ def test_thread_job_output_closes_and_warns_when_the_flush_fails(
     monkeypatch.setattr(out._stream, "flush", fail)
     out.decide(logs=True, redaction=False)
     assert out._closed
-    assert "failed to write the hosted log file" in caplog.text
+    assert any(
+        record.getMessage()
+        == "hosted log file operation failed; dropping the rest of the job output"
+        and record.operation == "write"
+        for record in caplog.records
+    )
 
 
 def test_install_thread_router_filters_every_root_handler(

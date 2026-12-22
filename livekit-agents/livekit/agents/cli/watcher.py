@@ -82,7 +82,7 @@ class WatchClient:
                     jobs_resp = msg.get_running_jobs_response
                     if jobs_resp.jobs:
                         running_jobs = [proto.running_job_from_proto(j) for j in jobs_resp.jobs]
-                        logger.info(f"reloading {len(running_jobs)} job(s)")
+                        logger.info("reloading jobs", extra={"job_count": len(running_jobs)})
                         # not awaited here: in token mode the reload waits for registration,
                         # which can need a token that comes later on this channel (Credentials)
                         self._reload_task = self._loop.create_task(self._reload_jobs(running_jobs))

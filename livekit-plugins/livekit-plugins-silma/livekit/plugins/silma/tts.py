@@ -623,7 +623,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                 continue
 
             if msg.type != aiohttp.WSMsgType.TEXT:
-                logger.warning("unexpected SILMA TTS message type %s", msg.type)
+                logger.debug(
+                    "ignored an unexpected SILMA TTS message", extra={"message_type": msg.type}
+                )
                 continue
 
             try:
@@ -648,7 +650,7 @@ class SynthesizeStream(tts.SynthesizeStream):
             elif status == "completed":
                 return
             elif status not in ("started", "streaming", None):
-                logger.debug("unhandled SILMA TTS status %r", status)
+                logger.debug("ignored an unhandled SILMA TTS status", extra={"status": status})
 
     async def _read_close_code(self, ws: aiohttp.ClientWebSocketResponse) -> int | None:
         """Read the close code that follows a ``failed`` event.

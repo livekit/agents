@@ -295,8 +295,8 @@ class _TaskCompletionJudge:
 
         if not instructions:
             logger.warning(
-                "task_completion_judge: no instructions found in chat context. "
-                "Evaluation may be less accurate without knowing the agent's goal."
+                "task completion evaluation found no agent instructions; "
+                "the result may be less accurate"
             )
 
         criteria = (

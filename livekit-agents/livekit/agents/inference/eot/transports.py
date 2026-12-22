@@ -236,8 +236,8 @@ class _CloudTransport:
             - msg.client_created_at.ToMilliseconds()
         ) > 500 and msg.client_created_at.ToMilliseconds() > 0:
             logger.warning(
-                "turn detection transport latency is too high: %sms",
-                transport_latency,
+                "turn detection transport latency is too high",
+                extra={"latency_ms": transport_latency},
             )
 
     def _process_message(self, msg: ServerMessage) -> None:
@@ -313,7 +313,10 @@ class _CloudTransport:
                     retryable=False,
                 )
             case _:
-                logger.warning("unexpected turn detector message: %s", msg.WhichOneof("message"))
+                logger.debug(
+                    "ignored an unexpected turn detector message",
+                    extra={"message_type": msg.WhichOneof("message")},
+                )
 
     async def run(self) -> None:
         max_retries = self._conn_options.max_retry
@@ -331,10 +334,9 @@ class _CloudTransport:
 
                 retry_interval = self._conn_options._interval_for_retry(self._num_retries)
                 logger.warning(
-                    "livekit turn detector connection failed: %s, retrying in %ss",
-                    e,
-                    retry_interval,
-                    extra={"attempt": self._num_retries},
+                    "LiveKit turn detector connection failed; retrying",
+                    extra={"attempt": self._num_retries, "retry_interval_s": retry_interval},
+                    exc_info=e,
                 )
                 await asyncio.sleep(retry_interval)
                 self._num_retries += 1
@@ -387,7 +389,10 @@ class _CloudTransport:
                     )
 
                 if ws_msg.type != aiohttp.WSMsgType.BINARY:
-                    logger.warning("unexpected turn detector message type %s", ws_msg.type)
+                    logger.debug(
+                        "ignored an unexpected turn detector message",
+                        extra={"message_type": ws_msg.type},
+                    )
                     continue
 
                 server_msg = ServerMessage()

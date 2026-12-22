@@ -24,6 +24,7 @@ from livekit.agents import (
     tts,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 
@@ -271,7 +272,7 @@ class WebSocketClient:
             return self.connected
 
         except Exception as e:
-            logger.error(f"Connection failed: {e}")
+            logger.error("connection failed", exc_info=e)
             return False
 
     async def synthesize(
@@ -303,14 +304,15 @@ class WebSocketClient:
             message["phraseReplacementConfigId"] = self.opts.phrase_replacement_config_id
 
         logger.debug(
-            f"Sending synthesis request {request_id[:8]}", extra={"lk.pii.text": text[:50]}
+            "sending an UpliftAI synthesis request",
+            extra={"lk.pii.text": text[:50], "request_id": request_id[:8]},
         )
 
         try:
             if self.sio is not None:
                 await self.sio.emit("synthesize", message, namespace=WEBSOCKET_NAMESPACE)
         except Exception as e:
-            logger.error(f"Failed to emit synthesis: {e}")
+            logger.error("failed to emit synthesis", exc_info=e)
             del self.audio_callbacks[request_id]
             del self.active_requests[request_id]
             raise
@@ -333,7 +335,7 @@ class WebSocketClient:
 
         if message_type == "ready":
             self.connected = True
-            logger.debug(f"Ready with session: {data.get('sessionId')}")
+            logger.debug("started an UpliftAI session", extra={"session_id": data.get("sessionId")})
 
         elif message_type == "audio":
             request_id = data.get("requestId")
@@ -355,7 +357,10 @@ class WebSocketClient:
         elif message_type == "error":
             request_id = data.get("requestId", "unknown")
             error_msg = data.get("message", str(data))
-            logger.error(f"Error for {request_id}: {error_msg}")
+            logger.error(
+                "UpliftAI synthesis request failed",
+                extra={"request_id": request_id, ATTR_LK_ERROR: error_msg},
+            )
 
             if request_id in self.audio_callbacks:
                 await self.audio_callbacks[request_id].put(None)
@@ -412,7 +417,7 @@ class ChunkedStream(tts.ChunkedStream):
                     output_emitter.push(audio_data)
 
                 except asyncio.TimeoutError:
-                    logger.warning("Audio timeout")
+                    logger.warning("audio timeout")
                     break
 
             output_emitter.flush()
@@ -533,5 +538,5 @@ class SynthesizeStream(tts.SynthesizeStream):
             output_emitter.end_input()
 
         except Exception as e:
-            logger.error(f"Segment synthesis error: {e}")
+            logger.error("failed to synthesize segment", exc_info=e)
             raise APIError(f"Segment synthesis failed: {str(e)}") from e

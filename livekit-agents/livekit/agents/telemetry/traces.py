@@ -65,10 +65,11 @@ from opentelemetry.util.types import AttributeValue
 from livekit import api
 from livekit.protocol import metrics as proto_metrics
 
+from .._exceptions import APIError
 from .._hosted_logs import logs_handed_off
 from .._proto import encode_chat_item
 from .._token_mode import token_mode_token
-from ..log import TRACE_LEVEL, logger
+from ..log import TRACE_LEVEL, _api_error_log_fields, logger
 from ..types import (
     ATTRIBUTE_REDACTION_ENABLED,
     ATTRIBUTE_SIMULATION_ENABLED,
@@ -128,7 +129,7 @@ def _describe_option_object(obj: object) -> str:
     try:
         options = describe()
     except Exception:
-        logger.debug("describe_options() failed on %s", name, exc_info=True)
+        logger.debug("failed to describe model options", exc_info=True, extra={"model": name})
         return name
     parts: list[str] = []
     for key, value in options.items():
@@ -588,6 +589,18 @@ class _TraceLevelLoggingHandler(LoggingHandler):
 
     def _translate(self, record: logging.LogRecord) -> OTelLogRecord:
         log_record = super()._translate(record)
+        # Preserve independently useful API metadata. Rendering the entire exception can
+        # also include response bodies and chained provider errors.
+        if record.exc_info and (exception := record.exc_info[1]) is not None:
+            attributes = dict(log_record.attributes or {})
+            if isinstance(exception, APIError):
+                for key, value in _api_error_log_fields(exception).items():
+                    attributes.setdefault(key, value)
+            elif isinstance(exception, aiohttp.ClientResponseError):
+                attributes.setdefault("status_code", exception.status)
+            elif isinstance(exception, OSError) and exception.errno is not None:
+                attributes.setdefault("errno", exception.errno)
+            log_record.attributes = attributes
         if telemetry_utils.redaction_enabled() and log_record.attributes:
             attributes = dict(log_record.attributes)
             if trace_types.ATTR_EXCEPTION_MESSAGE in attributes:
@@ -811,7 +824,9 @@ def _run_bounded(action: str, targets: list[tuple[str, Callable[[], Any]]], time
         try:
             fn()
         except Exception:
-            logger.exception("telemetry %s failed (%s)", action, name)
+            logger.exception(
+                "telemetry operation failed", extra={"operation": action, "operation_name": name}
+            )
 
     threads = [
         threading.Thread(
@@ -830,7 +845,10 @@ def _run_bounded(action: str, targets: list[tuple[str, Callable[[], Any]]], time
         t.join(max(0.0, deadline - time.monotonic()))
 
     if any(t.is_alive() for t in threads):
-        logger.warning("telemetry %s exceeded %.1fs; continuing", action, timeout)
+        logger.warning(
+            "telemetry operation timed out; continuing",
+            extra={"operation": action, "timeout_s": timeout},
+        )
 
 
 # (pid, detected resource): service.instance.id is per process, so a fork detects again
@@ -999,8 +1017,7 @@ class _CloudTelemetry:
                 self._observability_url = observability_url
             elif observability_url != self._observability_url:
                 logger.warning(
-                    "observability endpoint changed across jobs; keeping %s",
-                    self._observability_url,
+                    "observability endpoint changed across jobs; keeping the first endpoint"
                 )
             url = self._observability_url
 
@@ -1500,9 +1517,11 @@ async def _upload_session_report(
         except Exception as e:
             audio_bytes = b""
             logger.warning(
-                "failed to read audio recording for session report upload, "
-                "uploading without the audio part (path=%s)",
-                report.audio_recording_path,
+                "failed to read audio recording; uploading the session report without audio"
+            )
+            logger.debug(
+                "failed to read audio recording",
+                extra={"path": report.audio_recording_path},
                 exc_info=e,
             )
 
@@ -1572,11 +1591,13 @@ async def _upload_session_report(
             break
         retry_delay, failure = retry
         logger.warning(
-            "recording upload failed (%s, attempt %d/%d), retrying in %.1fs",
-            failure,
-            attempt + 1,
-            _RECORDING_UPLOAD_MAX_RETRIES + 1,
-            retry_delay,
+            "recording upload failed; retrying",
+            extra={
+                "failure": failure,
+                "attempt": attempt + 1,
+                "max_attempts": _RECORDING_UPLOAD_MAX_RETRIES + 1,
+                "retry_delay_s": retry_delay,
+            },
         )
         await asyncio.sleep(retry_delay)
 
