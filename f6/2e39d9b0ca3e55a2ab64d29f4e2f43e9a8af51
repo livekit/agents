@@ -1,0 +1,44 @@
+rust/crates/lk-agents-core/src/delegation/remote/cancel.rs
+  s_88b3bc58345f45::t_7ba568c639c28b 230-232
+  s_88b3bc58345f45::t_2d7b10909905ff 8
+rust/crates/lk-agents-core/src/delegation/remote/cancel_tests.rs
+  s_88b3bc58345f45::t_7ba568c639c28b 131,271-287,296
+rust/crates/lk-agents-storage/src/backends/agentdb/mod.rs
+  s_88b3bc58345f45::t_7ba568c639c28b 177-178,546
+  s_88b3bc58345f45::t_f52ceff0e1a8a3 176
+tests/host/a2a_peer.py
+  s_88b3bc58345f45::t_9d5c8c0e902d2a 44,100
+rust/crates/lk-agents-net/src/dev_token.rs
+  s_88b3bc58345f45::t_7ba568c639c28b 3-4,10-21,96-98,130,134-139,146,161,167-168,175-179,181-182,184,186-187
+  s_88b3bc58345f45::t_c006184b3cdac6 180,183,185
+tests/host/test_dev_tokens.py
+  s_88b3bc58345f45::t_9d5c8c0e902d2a 24-27,31,40,43,197-200,202-204,206-207,209-276,278-290,293-294
+  s_88b3bc58345f45::t_9b7bda838c87db 22-23,30,32,41-42,201,205,208,277,291-292
+rust/crates/lk-agents-abi/src/delegation/remote.rs
+  s_88b3bc58345f45::t_7ba568c639c28b 141-150
+rust/crates/lk-agents-core/src/delegation/remote/journal/mod.rs
+  s_88b3bc58345f45::t_7ba568c639c28b 77,79-82
+  s_88b3bc58345f45::t_94f6b4793d7c80 78
+rust/crates/lk-agents-net/src/a2a_client/mod.rs
+  s_88b3bc58345f45::t_597e98e88ad775 54,93-104,131,426-436,443,451,456,460,682
+rust/crates/lk-agents-runtime/src/delegation/remote/control.rs
+  s_88b3bc58345f45::t_5a34427ead5437 26,223-225,227,241,244,247,259,265-268,275,283,295-305,370-377,389-390
+rust/crates/lk-agents-runtime/src/delegation/remote/mod.rs
+  s_88b3bc58345f45::t_f792f558f3feca 1,66,161,163,165,167,173-177,179,197-201,905-917,1121-1130,1156-1163
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f62e39d9b0ca3e55a2ab64d29f4e2f43e9a8af51",
+  "prompts": {},
+  "sessions": {
+    "s_88b3bc58345f45": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2996c-56cf-75e3-8a6b-9d1d1d8619e1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
