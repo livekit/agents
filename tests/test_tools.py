@@ -239,6 +239,17 @@ class TestToolContext:
         assert provider1 in all_tools
         assert provider2 in all_tools
 
+    def test_provider_tools_and_toolsets_return_copies(self):
+        provider = DummyProviderTool("provider1")
+        toolset = MockToolset1()
+        ctx = ToolContext([provider, toolset])
+
+        ctx.provider_tools.clear()
+        ctx.toolsets.clear()
+
+        assert ctx.provider_tools == [provider]
+        assert ctx.toolsets == [toolset]
+
     def test_toolset_with_regular_tools(self):
         toolset = MockToolset1()  # contains mock_tool_1, mock_tool_2
         ctx = ToolContext([toolset, mock_tool_3])
