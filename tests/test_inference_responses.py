@@ -218,6 +218,7 @@ async def test_text_and_usage_streamed(monkeypatch: pytest.MonkeyPatch) -> None:
         ({}, "user-agent", "LiveKit Agents/"),
         ({"provider": "azure"}, "x-livekit-inference-provider", "azure"),
         ({"inference_class": "priority"}, "x-livekit-inference-priority", "priority"),
+        ({"region_restrictions": "eu"}, "x-livekit-deployment-tags", "eu"),
     ],
 )
 async def test_rest_headers(
@@ -804,6 +805,7 @@ async def test_ws_dial_url_and_fresh_token(monkeypatch: pytest.MonkeyPatch) -> N
     [
         ({"provider": "azure"}, "X-LiveKit-Inference-Provider", "azure"),
         ({"inference_class": "priority"}, "X-LiveKit-Inference-Priority", "priority"),
+        ({"region_restrictions": "eu"}, "X-LiveKit-Deployment-Tags", "eu"),
         ({"extra_kwargs": {"extra_headers": {"X-Deployment": "blue"}}}, "X-Deployment", "blue"),
     ],
 )

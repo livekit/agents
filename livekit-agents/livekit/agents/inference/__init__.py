@@ -14,7 +14,7 @@ from ._realtime_models import (
     is_realtime_model,
     is_translation_model,
 )
-from ._utils import InferenceClass
+from ._utils import InferenceClass, RegionRestriction
 from .decision_model import DecisionModel, DecisionModels
 from .eot import TurnDetector, TurnDetectorModels, TurnDetectorVersions
 from .interruption import (
@@ -91,6 +91,7 @@ __all__ = [
     "FallbackActivatedEvent",
     "LLMModels",
     "InferenceClass",
+    "RegionRestriction",
     "VADModels",
     "AdaptiveInterruptionDetector",
     "InterruptionDetector",

@@ -211,6 +211,22 @@ async def test_openai_environment_does_not_enable_azure_mode(
     await session.aclose()
 
 
+async def test_region_restriction_is_sent_on_the_dial(paused_realtime_main: None) -> None:
+    http_session = _FakeHTTPSession()
+    session = RealtimeModel(
+        "openai/gpt-realtime",
+        api_key="key",
+        api_secret="secret",
+        region_restrictions="eu",
+        http_session=http_session,  # type: ignore[arg-type]
+    ).session()
+
+    await session._create_ws_conn()
+
+    assert http_session.connections[0][1]["X-LiveKit-Deployment-Tags"] == "eu"
+    await session.aclose()
+
+
 async def test_connection_refreshes_livekit_auth_and_custom_headers(
     monkeypatch: pytest.MonkeyPatch,
     paused_realtime_main: None,
@@ -221,7 +237,9 @@ async def test_connection_refreshes_livekit_auth_and_custom_headers(
         "create_access_token",
         lambda key, secret: f"{next(tokens)}:{key}:{secret}",
     )
-    monkeypatch.setattr(inference_realtime, "get_inference_headers", lambda: {"X-Test": "custom"})
+    monkeypatch.setattr(
+        inference_realtime, "get_inference_headers", lambda **_kwargs: {"X-Test": "custom"}
+    )
     http_session = _FakeHTTPSession()
     model = RealtimeModel(
         "openai/gpt-realtime",

@@ -191,6 +191,34 @@ async def test_extra_headers_go_out_below_the_sdk_headers_on_that_call_only() ->
     assert HEADER_CLIENT_FEATURE not in untagged
 
 
+async def test_region_restriction_is_sent_with_the_request() -> None:
+    captured: dict[str, Any] = {}
+    async with _gateway(_json_handler(response_body(), captured=captured)) as (url, session):
+        await _model(url, session, region_restrictions="eu").evaluate(input="", decisions=QUESTIONS)
+
+    assert captured["headers"]["X-LiveKit-Deployment-Tags"] == "eu"
+
+
+@pytest.mark.parametrize(
+    ("region", "expected"),
+    [
+        (None, "openai/gpt-6-luna-decisions"),
+        ("us", "microsoft/decision-1"),
+        ("eu", "openai-eu/gpt-6-luna-decisions"),
+    ],
+)
+def test_default_model_is_served_in_the_region(region: Any, expected: str) -> None:
+    credentials = {"api_key": "test-key", "api_secret": "test-secret"}
+    assert DecisionModel(region_restrictions=region, **credentials).model == expected
+    named = DecisionModel("microsoft-eu/decision-1", region_restrictions=region, **credentials)
+    assert named.model == "microsoft-eu/decision-1"
+
+
+def test_region_without_a_default_model_needs_one_named() -> None:
+    with pytest.raises(ValueError, match="no default decision model"):
+        DecisionModel(region_restrictions="japan", api_key="k", api_secret="s")
+
+
 async def test_request_id_comes_from_gateway_header() -> None:
     async with _gateway(_json_handler(response_body())) as (url, session):
         response = await _model(url, session).evaluate(input="", decisions=QUESTIONS)
