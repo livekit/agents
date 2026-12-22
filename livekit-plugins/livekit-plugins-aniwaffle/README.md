@@ -51,6 +51,16 @@ such as `<happy>一緒に行こう！</happy>`. Check the transcript shown to yo
 for visible tags. For the Japan endpoint, set `base_url="https://jp.aniwaffle.com"`.
 Other endpoints require an explicit key.
 
+Replies are divided by LiveKit's `blingfire.SentenceTokenizer`, which joins short
+sentences. To start speaking after the first one, for example with short Japanese
+sentences, pass a tokenizer that keeps them apart:
+
+```python
+from livekit.agents import tokenize
+
+speech = aniwaffle.TTS(tokenizer=tokenize.blingfire.SentenceTokenizer(min_sentence_len=1))
+```
+
 For coding assistants, put a speech transform **before** `filter_markdown`.
 The default filter removes backticks before the plugin sees the text. The
 [English example](examples/voice_agent.py) names angle and square brackets in

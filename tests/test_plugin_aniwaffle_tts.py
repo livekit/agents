@@ -19,6 +19,7 @@ from livekit.agents import (
     APIError,
     APIStatusError,
     APITimeoutError,
+    tokenize,
 )
 from livekit.agents.tts import SynthesizedAudio
 from livekit.agents.voice.transcription.filters import filter_emoji, filter_markdown
@@ -28,6 +29,8 @@ from livekit.plugins.aniwaffle.tts import _MarkupFilter
 pytestmark = pytest.mark.unit
 
 NO_RETRY = APIConnectOptions(max_retry=0, timeout=2.0)
+# the default tokenizer joins short sentences
+EACH_SENTENCE = tokenize.blingfire.SentenceTokenizer(min_sentence_len=1)
 
 
 class FakeAniwaffle:
@@ -44,7 +47,7 @@ class FakeAniwaffle:
         self.events: list[dict[str, Any]] = []
         self.pcm = b"\x01\x00" * 24000
         self.bodies: list[dict[str, Any]] = []
-        self.text_ready = asyncio.Event()
+        self.flushed = asyncio.Event()
         self.closed = 0
         self.auto_reply = True
         self.socket: FakeSocket
@@ -114,8 +117,8 @@ class FakeSocket:
         self.api.events.append(event)
         if event["event"] == "start":
             self.request = event["request"]
-        elif event["event"] == "text":
-            self.api.text_ready.set()
+        elif event["event"] == "flush":
+            self.api.flushed.set()
         elif event["event"] == "stop" and self.api.auto_reply:
             if self.api.disconnect:
                 self.inbox.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1000, ""))
@@ -156,7 +159,9 @@ async def _speak(
     tts: aniwaffle.TTS, *chunks: str, conn_options: APIConnectOptions = NO_RETRY
 ) -> list[SynthesizedAudio]:
     stream = tts.stream(conn_options=conn_options)
-    for chunk in chunks:
+    for i, chunk in enumerate(chunks):
+        if i:
+            await asyncio.sleep(0)  # let the stream send what it can between tokens
         stream.push_text(chunk)
     stream.end_input()
     async with stream:
@@ -165,7 +170,7 @@ async def _speak(
 
 async def test_stream_flushes_at_sentence_ends_outside_spans() -> None:
     fake = FakeAniwaffle()
-    async with serve(fake) as tts:
+    async with serve(fake, tokenizer=EACH_SENTENCE) as tts:
         chunks = ["<hap", "py>やった！", "本当に", "ありがとう。", "</happy>", "また明日ね。"]
         frames = await _speak(tts, *chunks)
     assert sum(ev.frame.duration for ev in frames) == pytest.approx(0.06)
@@ -177,26 +182,19 @@ async def test_stream_flushes_at_sentence_ends_outside_spans() -> None:
             "output_format": "pcm_24000",
         },
     }
-    # the span stays open across its two sentences, so the only flush is after it closes
-    assert fake.texts() == [
-        "<happy>やった！",
-        "本当に",
-        "ありがとう。",
-        "</happy>",
-        "|",
-        "また明日ね。",
-    ]
+    # the span stays open across its two sentences, so the first flush is after it closes
+    assert fake.texts() == ["<happy>やった！本当にありがとう。</happy>", "|", "また明日ね。", "|"]
     assert fake.events[-1] == {"event": "stop"}
 
 
 async def test_stream_closes_spans_left_open() -> None:
     fake = FakeAniwaffle()
-    async with serve(fake) as tts:
+    async with serve(fake, tokenizer=EACH_SENTENCE) as tts:
         await _speak(tts, "Sure. <whispering>It's a ", "secret. Don't tell")
     assert "".join(t for t in fake.texts() if t != "|") == (
         "Sure. <whispering>It's a secret. Don't tell</whispering>"
     )
-    assert fake.texts().count("|") == 1  # only after "Sure. "
+    assert fake.texts().count("|") == 2  # after "Sure. " and at the end
 
 
 async def test_empty_reply_is_silent_and_sends_no_stop() -> None:
@@ -214,7 +212,7 @@ async def test_flush_before_text_does_not_end_the_stream() -> None:
             stream.push_text("Hello.")
             stream.end_input()
             assert [ev async for ev in stream]
-    assert fake.texts() == ["Hello."]
+    assert fake.texts() == ["Hello.", "|"]
     assert fake.events.count({"event": "stop"}) == 1
 
 
@@ -222,13 +220,26 @@ async def test_interruption_closes_the_socket_without_stop() -> None:
     fake = FakeAniwaffle()
     async with serve(fake) as tts:
         stream = tts.stream(conn_options=NO_RETRY)
-        stream.push_text("Half a sentence that")
-        await fake.text_ready.wait()
+        stream.push_text("This is a whole sentence. This is half of")
+        await fake.flushed.wait()
         await stream.aclose()
         assert fake.closed == 1
-    # text reaches the API as it arrives; closing the socket ends the request ungenerated
-    assert fake.texts() == ["Half a sentence that"]
+    # the first sentence is generated before the reply ends; closing the socket stops that
+    assert fake.texts() == ["This is a whole sentence. ", "|"]
     assert {"event": "stop"} not in fake.events
+
+
+async def test_tokenizer_error_ends_the_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    tokenizer = tokenize.blingfire.SentenceTokenizer()
+    sentences = tokenizer.stream()
+    monkeypatch.setattr(sentences, "push_text", Mock(side_effect=RuntimeError))
+    monkeypatch.setattr(sentences, "end_input", Mock(side_effect=RuntimeError))
+    monkeypatch.setattr(tokenizer, "stream", lambda: sentences)
+    fake = FakeAniwaffle()
+    async with serve(fake, tokenizer=tokenizer) as tts:
+        with pytest.raises(APIConnectionError):
+            await asyncio.wait_for(_speak(tts, "Hello there."), 5)
+    assert fake.closed == 1
 
 
 async def test_stereo_model_returns_two_channels() -> None:
@@ -237,7 +248,7 @@ async def test_stereo_model_returns_two_channels() -> None:
         assert tts.num_channels == 2
         frames = await _speak(tts, "<left:near>こっちだよ。</left:near>")
     assert {ev.frame.num_channels for ev in frames} == {2}
-    assert fake.texts() == ["<left:near>こっちだよ。</left:near>"]
+    assert fake.texts() == ["<left:near>こっちだよ。</left:near>", "|"]
 
 
 @pytest.mark.virtual_time
@@ -255,8 +266,8 @@ async def test_stream_idle_timeout_starts_at_stop(more_audio: bool, finish: bool
 
     async with serve(fake) as tts:
         async with tts.stream(conn_options=NO_RETRY) as stream:
-            stream.push_text("A slow reply.")
-            await fake.text_ready.wait()
+            stream.push_text("The first sentence is complete. The LLM is slow")
+            await fake.flushed.wait()
             audio(1)
             first = await anext(stream)
             assert first.frame.duration > 0
@@ -289,8 +300,8 @@ async def test_finish_before_stop_rejects_partial_audio() -> None:
     fake.auto_reply = False
     async with serve(fake) as tts:
         async with tts.stream(conn_options=NO_RETRY) as stream:
-            stream.push_text("First. Next")
-            await fake.text_ready.wait()
+            stream.push_text("The first sentence is complete. Next")
+            await fake.flushed.wait()
             fake.socket.emit(
                 "audio", seq=1, format="pcm_24000", audio=base64.b64encode(fake.pcm).decode()
             )
@@ -440,7 +451,10 @@ async def test_literal_text_and_markup(text: str, expected: str, streaming: bool
     ("text", "expected"),
     [
         ("First. Meet at [5 p.m. tomorrow]. Next.", r"First. |Meet at \[5 p.m. tomorrow]. |Next."),
-        ("次は。[東京駅。北口！]です。次。", r"次は。|\[東京駅。北口！]です。|次。"),
+        (
+            "次は。[東京駅。北口！]です。次は渋谷駅です。",
+            r"次は。|\[東京駅。北口！]です。|次は渋谷駅です。",
+        ),
         ("[x. <a b]> hi. Next.", r"\[x. \<a b]> hi. |Next."),
         (r"[A < B! C\D] here. Next.", r"\[A \< B! C\\D] here. |Next."),
     ],
@@ -450,12 +464,12 @@ async def test_stream_flushes_around_bracketed_phrases(
     text: str, expected: str, chunked: bool
 ) -> None:
     fake = FakeAniwaffle()
-    async with serve(fake) as tts:
+    async with serve(fake, tokenizer=EACH_SENTENCE) as tts:
         chunks = list(text) if chunked else [text]
         await _speak(tts, *chunks)
 
-    # fake.texts() inserts a pipe for each flush, including one between tokens.
-    assert "".join(fake.texts()) == expected
+    # fake.texts() inserts a pipe for each flush
+    assert "".join(fake.texts()) == expected + "|"
     assert fake.events[-1] == {"event": "stop"}
 
 
@@ -476,7 +490,7 @@ async def test_openers_inside_markup_do_not_steal_a_later_token(
     fake = FakeAniwaffle()
     async with serve(fake) as tts:
         await _speak(tts, first, second)
-    assert "".join(fake.texts()) == expected
+    assert "".join(fake.texts()) == expected + "|"
 
 
 @pytest.mark.parametrize(
@@ -492,8 +506,10 @@ def test_tag_name_and_attributes_have_separate_limits(tag: str, expected: str) -
     text = f"See <{tag}>the guide</a>."
     for chunks in ([text], list(text)):
         markup = _MarkupFilter(stereo=False)
-        result = "".join("".join(markup.push(chunk)) for chunk in chunks) + markup.end()
-        assert result == f"See {expected}the guide."
+        for chunk in chunks:
+            markup.push(chunk)
+        markup.end()
+        assert markup.rest() == f"See {expected}the guide."
 
 
 async def test_synthesize_posts_filtered_text() -> None:
@@ -606,65 +622,125 @@ def test_rejects_invalid_base_urls(url: str) -> None:
 )
 def test_markup_filter(text: str, stereo: bool, expected: str) -> None:
     markup = _MarkupFilter(stereo=stereo)
-    assert "".join(markup.push(text)) + markup.end() == expected
+    markup.push(text)
+    markup.end()
+    assert markup.rest() == expected
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize(
+    "tokenizer", [tokenize.blingfire.SentenceTokenizer(), EACH_SENTENCE], ids=["default", "each"]
+)
+async def test_stream_divides_text_like_the_tokenizer(
+    tokenizer: tokenize.SentenceTokenizer, chunked: bool
+) -> None:
+    text = (
+        "No. Never mind. Dr. Smith can see you at 3 p.m. on Monday. Meet me at 3 p.m. New York "
+        "time. He left the U.S. Embassy.\nIt costs 3.5 dollars! はい。わかりました。今日はいい天気"
+        "ですね。散歩に行きましょう。"
+    )
+    chunks = list(text) if chunked else [text]
+    sentences = tokenizer.stream()
+    for chunk in chunks:
+        sentences.push_text(chunk)
+    sentences.end_input()
+    expected = ["".join(sentence.token.split()) async for sentence in sentences]
+
+    fake = FakeAniwaffle()
+    async with serve(fake, tokenizer=tokenizer) as tts:
+        await _speak(tts, *chunks)
+    *parts, last = "".join(fake.texts()).split("|")
+    assert last == ""
+    assert ["".join(part.split()) for part in parts] == expected
+    assert "".join(parts) == text
+    assert len(parts) > 3
 
 
 @pytest.mark.parametrize(
-    ("text", "parts"),
+    ("text", "expected"),
     [
-        ("Hi. How are you? Fine", ["Hi. ", "How are you? ", "Fine"]),
-        ("It costs 3.5 dollars.", ["It costs 3.5 dollars."]),
-        # a full stop in an abbreviation does not end the sentence
+        # whole short sentences and abbreviations with the default tokenizer
+        ("No. Never mind.", "No. Never mind."),
+        ("Meet me at 3 p.m. New York time.", "Meet me at 3 p.m. New York time."),
+        # one span per sentence does not hold the reply back
         (
-            "Dr. Smith can see you at 3 p.m. on Monday. OK?",
-            ["Dr. Smith can see you at 3 p.m. on Monday. ", "OK?"],
+            "<happy>Yes, of course I will!</happy> <sad>But I am so sorry about it.</sad> "
+            "<happy>Anyway, let us go now!</happy> Bye.",
+            "<happy>Yes, of course I will!</happy> |<sad>But I am so sorry about it.</sad> "
+            "|<happy>Anyway, let us go now!</happy> |Bye.",
         ),
-        ("It ships from the U.S. warehouse today.", ["It ships from the U.S. warehouse today."]),
-        ("Ask Dr. <happy>Smith</happy>.", ["Ask Dr. <happy>Smith</happy>."]),
-        ("Sure. <happy>Yes!</happy>", ["Sure. ", "<happy>Yes!</happy>"]),
-        ("Meet Mr. [Smith] now. [laughing] Bye", ["Meet Mr. \\[Smith] now. ", "[laughing] Bye"]),
-        ("元気です. 次", ["元気です. ", "次"]),
-        # the word after the full stop tells a short answer from an abbreviation
-        ("No. Never mind.", ["No. ", "Never mind."]),
-        ("No. 5 is ready.", ["No. 5 is ready."]),
-        ("I left at 3 p.m. He waved.", ["I left at 3 p.m. ", "He waved."]),
-        ("It opens at 3 p.m. Monday to Friday.", ["It opens at 3 p.m. Monday to Friday."]),
-        ("「やった！」って。次", ["「やった！」って。", "次"]),
-        ("<sad>だめ。むり。</sad>うん", ["<sad>だめ。むり。</sad>", "うん"]),
+        (
+            "<happy>Yes, of course I will!</happy><sad>But I am so sorry about it.</sad>",
+            "<happy>Yes, of course I will!</happy>|<sad>But I am so sorry about it.</sad>",
+        ),
+        # a tag separates sentences that have no space between them
+        (
+            "That sounds like a great idea!<sad>But I am busy today.</sad>",
+            "That sounds like a great idea!|<sad>But I am busy today.</sad>",
+        ),
+        (
+            "That sounds like a great idea![laughing]But I am busy today.",
+            "That sounds like a great idea!|[laughing]But I am busy today.",
+        ),
+        # a span is never divided
+        (
+            "<sad>I am so sorry about that. It was my fault, really.</sad> Shall we go for lunch?",
+            "<sad>I am so sorry about that. It was my fault, really.</sad> |Shall we go for lunch?",
+        ),
+        # a sound belongs to the sentence after it
+        (
+            "I really like your new hat. [laughing] Where did you get it?",
+            "I really like your new hat. |[laughing] Where did you get it?",
+        ),
+        ("[laughing]", "[laughing]"),
+        # unless it ends a span or the reply
+        (
+            "<happy>That is such wonderful news! [laughing]</happy> <sad>But I have to go home now. "
+            "[sighing] </sad>That is so funny, my friend. [laughing]",
+            "<happy>That is such wonderful news! [laughing]</happy> |<sad>But I have to go home now. "
+            "[sighing] </sad>|That is so funny, my friend. [laughing]",
+        ),
+        # an opening quote belongs to the sentence after it
+        (
+            'He left for work this morning. "See you tonight," he said.',
+            'He left for work this morning. |"See you tonight," he said.',
+        ),
+        # an unfinished tag at the end is part of the last sentence
+        ("Use x <limit in the first check", r"Use x \<limit in the first check"),
+        ("That is all for today. <3", r"That is all for today. \<3"),
     ],
 )
-def test_markup_filter_splits_at_sentence_ends(text: str, parts: list[str]) -> None:
-    assert _MarkupFilter(stereo=False).push(text) == parts
-
-
-@pytest.mark.parametrize("size", [1, 2, 3, 7])
-def test_markup_filter_splits_the_same_in_chunks(size: int) -> None:
-    text = "Dr. Smith left at 3 p.m. on Monday. Mr. [Lee] stayed. <sad>Oh no. I see.</sad> Hi! Bye. Now."
-    markup = _MarkupFilter(stereo=False)
-    chunks = [text[i : i + size] for i in range(0, len(text), size)]
-    streamed = "".join("|".join(markup.push(chunk)) for chunk in chunks) + markup.end()
-    assert streamed == "|".join(_MarkupFilter(stereo=False).push(text))
-    assert streamed.count("|") == 5
+@pytest.mark.parametrize("chunked", [False, True])
+async def test_stream_keeps_markup_with_its_sentence(
+    text: str, expected: str, chunked: bool
+) -> None:
+    fake = FakeAniwaffle()
+    async with serve(fake) as tts:
+        await _speak(tts, *(list(text) if chunked else [text]))
+    assert "".join(fake.texts()) == expected + "|"
 
 
 @pytest.mark.parametrize(
-    ("text", "streamed"),
+    ("text", "expected"),
     [
-        # a tag split across chunks is held back until it is complete
-        ("<happy>だよ。</happy>次", "<happy>だよ。</happy>|次"),
-        # a "<" or "[" that cannot start a tag goes out at once, so the flush is not delayed
-        ("1 < 2 だよ。次", "1 \\< 2 だよ。|次"),
-        ("<3 だよ。次", "\\<3 だよ。|次"),
-        ("[ " + "あ" * 32 + "。次", "\\[ " + "あ" * 32 + "。|次"),
-        # a word is held back only while it decides whether the sentence has ended
-        ("No. Never mind.", "No. |Never mind."),
+        ("だめ。[laughing]うん、いいよ。", "だめ。|[laughing]うん、いいよ。"),
+        (
+            "<happy>はい。</happy><sad>だめ。</sad>明日また話そうね。",
+            "<happy>はい。</happy>|<sad>だめ。</sad>|明日また話そうね。",
+        ),
+        # closing quotes stay with the text before them
+        ("「やった！」って言った。次は君の番だよ。", "「やった！」|って言った。|次は君の番だよ。"),
+        (
+            "「はい。」「いいえ。」「そうですか。」わかりました。",
+            "「はい。」|「いいえ。」|「そうですか。」|わかりました。",
+        ),
     ],
 )
-def test_markup_filter_streams_in_chunks(text: str, streamed: str) -> None:
-    markup = _MarkupFilter(stereo=False)
-    chunks = [text[i : i + 3] for i in range(0, len(text), 3)]
-    assert "".join("|".join(markup.push(chunk)) for chunk in chunks) == streamed
-    assert markup.end() == ""
+async def test_stream_divides_short_japanese_sentences(text: str, expected: str) -> None:
+    fake = FakeAniwaffle()
+    async with serve(fake, tokenizer=EACH_SENTENCE) as tts:
+        await _speak(tts, *text)
+    assert "".join(fake.texts()) == expected + "|"
 
 
 @pytest.mark.parametrize("chunked", [False, True])

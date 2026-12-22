@@ -21,6 +21,7 @@ import json
 import os
 import re
 import weakref
+from collections import deque
 from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import urlsplit
@@ -96,6 +97,7 @@ class TTS(tts.TTS):
         sample_rate: TTSSampleRates = 24000,
         api_key: str | None = None,
         base_url: str = BASE_URL,
+        tokenizer: NotGivenOr[tokenize.SentenceTokenizer] = NOT_GIVEN,
         http_session: aiohttp.ClientSession | None = None,
     ) -> None:
         """
@@ -115,6 +117,9 @@ class TTS(tts.TTS):
                 variable.
             base_url (str): HTTPS API base URL. Custom endpoints require an explicit key.
                 HTTP is only supported on loopback for local testing.
+            tokenizer (tokenize.SentenceTokenizer): Decides where a streamed reply is divided for
+                synthesis. It must keep the words as they are. Tagged spans are never divided.
+                Defaults to `livekit.agents.tokenize.blingfire.SentenceTokenizer`.
             http_session (aiohttp.ClientSession): Optional aiohttp session to use for requests.
         """
         if sample_rate not in (24000, 44100, 48000):
@@ -151,6 +156,9 @@ class TTS(tts.TTS):
             sample_rate=sample_rate,
             api_key=api_key,
             base_url=base_url,
+        )
+        self._sentence_tokenizer = (
+            tokenizer if is_given(tokenizer) else tokenize.blingfire.SentenceTokenizer()
         )
         self._session = http_session
         self._streams = weakref.WeakSet[SynthesizeStream]()
@@ -221,7 +229,9 @@ class ChunkedStream(tts.ChunkedStream):
             mime_type="audio/pcm",
         )
         markup = _MarkupFilter(stereo=self._opts.num_channels == 2)
-        text = "".join(markup.push(self._input_text)) + markup.end()
+        markup.push(self._input_text)
+        markup.end()
+        text = markup.rest()
         if not text.strip():
             return  # the API rejects blank text, and there is nothing to say
 
@@ -272,8 +282,8 @@ class ChunkedStream(tts.ChunkedStream):
 
 class SynthesizeStream(tts.SynthesizeStream):
     """Streams one reply over a `WSS /v1/tts/stream` connection, which carries one request.
-    Text is forwarded as it arrives and flushed at sentence ends outside any tag span, so audio
-    starts while the reply is still being written."""
+    The sentence tokenizer divides the text, and a flush after each part lets audio start while
+    the reply is still being written."""
 
     def __init__(self, *, tts: TTS, conn_options: APIConnectOptions) -> None:
         super().__init__(tts=tts, conn_options=conn_options)
@@ -324,26 +334,40 @@ class SynthesizeStream(tts.SynthesizeStream):
             """Forward the reply's text and return whether there was any."""
             nonlocal stopping
             await ws.send_json({"event": "start", "request": self._opts.request()})
+            sentences = self._tts._sentence_tokenizer.stream()
             sent = False
-            has_input = False
-            async for data in self._input_ch:
-                if isinstance(data, self._FlushSentinel):
-                    if has_input:
-                        break  # a stream carries one non-empty segment
-                    continue
-                has_input = True  # markup may buffer the entire first token
-                for i, text in enumerate(markup.push(data)):
-                    if i:
-                        await ws.send_json({"event": "flush"})
-                    if text:
-                        self._mark_started()
-                        sent = True
-                        await ws.send_json({"event": "text", "text": text})
 
-            text = markup.end()
-            if text:
-                sent = True
-                await ws.send_json({"event": "text", "text": text})
+            async def _read_input() -> None:
+                has_input = False
+                try:
+                    async for data in self._input_ch:
+                        if isinstance(data, self._FlushSentinel):
+                            if has_input:
+                                break  # a stream carries one non-empty segment
+                            continue
+                        has_input = True
+                        sentences.push_text(markup.push(data))
+                    sentences.push_text(markup.end())
+                    sentences.end_input()
+                finally:
+                    await sentences.aclose()  # also ends the loop below after an error
+
+            async def _send_text(text: str) -> None:
+                nonlocal sent
+                if text.strip():
+                    self._mark_started()
+                    sent = True
+                    await ws.send_json({"event": "text", "text": text})
+                    await ws.send_json({"event": "flush"})  # generate this part now
+
+            read = asyncio.create_task(_read_input())
+            try:
+                async for sentence in sentences:
+                    await _send_text(markup.take(sentence.token))
+                await read
+            finally:
+                await utils.aio.cancel_and_wait(read)
+            await _send_text(markup.rest())
             if sent:
                 stopping = True
                 await asyncio.wait_for(ws.send_json({"event": "stop"}), timeout)
@@ -484,13 +508,8 @@ _HTML_TAGS = _HTML_FLAGS.keys() | set(
 )
 # Waffle reads these as markup unless escaped
 _ESCAPES = {"\\": "\\\\", "<": "\\<", "[": "\\["}
-_SENTENCE_ENDS = frozenset("。！？!?…♪\n")
-# closing quotes and brackets: a sentence end before one counts only if a space follows,
-# so 「やった！」って。 stays one sentence
+# Closing quotes and brackets stay with the text right before them
 _CLOSERS = frozenset("」』）)】\"'”’")
-# Tells a full stop that ends a sentence from one in "Dr. Smith" or "3 p.m. on Monday"
-_SENTENCES = tokenize.blingfire.SentenceTokenizer(min_sentence_len=1, retain_format=True)
-_WORD_RE = re.compile(r"[A-Za-z\u00c0-\u024f]{1,32}")
 
 
 def _valid_attributes(name: str, suffix: str) -> bool:
@@ -510,124 +529,144 @@ def _valid_attributes(name: str, suffix: str) -> bool:
     return True
 
 
+@dataclass
+class _Piece:
+    text: str  # as sent to Waffle
+    size: int = 0  # how many visible characters of the spoken words it covers
+    depth: int = 0  # 1 if it opens a span, -1 if it closes one
+    trailing: bool = False  # belongs to the text before it
+
+
+def _visible(text: str) -> int:
+    # Tokenizers may trim or join whitespace, so positions are counted without it
+    return len("".join(text.split()))
+
+
 class _MarkupFilter:
     """Makes LLM text safe to send to Waffle, which rejects (and so does not speak) text with
     unknown tags, unclosed spans or spans nested out of order.
 
     Keep Waffle tags and escape literal text, including bracketed phrases. Drop unknown
-    XML tags and spans that would nest out of order. Split at sentence ends outside
-    spans, where a stream can flush.
+    XML tags and spans that would nest out of order.
+
+    Where a sentence ends is up to the sentence tokenizer. It gets the spoken words from
+    ``push``, and ``take`` returns the same words with their markup, whole spans at a time.
     """
 
     def __init__(self, *, stereo: bool) -> None:
         self._ranks = {**_SPAN_RANKS, **_POSITION_RANKS} if stereo else _SPAN_RANKS
         self._open: list[str] = []
-        self._pending = ""  # a tag, or a word after a full stop, that may still be arriving
-        self._end = 0  # 2 at a sentence end, 1 where a following space would make one
-        self._period = False  # that end is a full stop, which may belong to an abbreviation
-        self._sentence = ""  # the words since the last split, without markup
+        self._pending = ""  # a tag that may still be arriving
+        self._space = False  # the last character was whitespace
+        self._pieces = deque[_Piece]()  # filtered text that has not been taken
+        self._taken = ""  # taken from the pieces, but inside a span or a bracketed phrase
+        self._depth = 0  # spans open at the end of that text
+        self._due = 0  # visible characters to take; negative once more than that were taken
 
-    def push(self, text: str) -> list[str]:
-        """Filter the next piece of text. Returns what can be sent now, split where a flush
-        may go between the parts."""
+    def push(self, text: str) -> str:
+        """Filter the next piece of text. Returns its spoken words, without markup."""
         text = self._pending + text
         self._pending = ""
-        parts = [""]
+        words = ""
         pos = 0
         for match in _MARKUP_RE.finditer(text):
-            self._text(text[pos : match.start()], parts)
+            words += self._text(text[pos : match.start()])
             if match.lastgroup == "pending":
                 self._pending = match.group(0)
-                return parts
-            self._tag(match, parts)
+                return words
+            words += self._tag(match)
             pos = match.end()
-        self._text(text[pos:], parts, more=True)
-        return parts
+        return words + self._text(text[pos:])
+
+    def take(self, sentence: str) -> str:
+        """Return the filtered text up to the end of ``sentence``, the next one from the
+        tokenizer. Returns nothing while a span or a bracketed phrase continues after it, and
+        the text then comes with a later sentence."""
+        self._due += _visible(sentence)
+        while self._pieces and self._due > 0:
+            self._take_piece()
+        inside_phrase = self._due < 0
+        while self._pieces and self._pieces[0].trailing:
+            self._take_piece()
+        if inside_phrase or self._depth:
+            return ""
+        text, self._taken = self._taken, ""
+        return text
+
+    def _take_piece(self) -> None:
+        piece = self._pieces.popleft()
+        self._taken += piece.text
+        self._depth += piece.depth
+        self._due -= piece.size
 
     def end(self) -> str:
-        """Return the rest of the text, closing the spans still open."""
-        parts = [""]
-        self._text(self._pending, parts)  # an unfinished tag is literal text
+        """End the text and close the spans still open. Returns the last spoken words."""
+        words = self._text(self._pending)  # an unfinished tag is literal text
         self._pending = ""
-        closing = "".join(f"</{name}>" for name in reversed(self._open))
-        self._open.clear()
-        return "".join(parts) + closing
+        while self._open:
+            self._close()
+        self._keep_sounds()
+        return words
 
-    def _split(self, parts: list[str], following: str) -> None:
-        """Start a new part if the text so far ends a sentence outside any span.
+    def rest(self) -> str:
+        """Return the filtered text that has not been taken."""
+        text = self._taken + "".join(piece.text for piece in self._pieces)
+        self._taken = ""
+        self._pieces.clear()
+        return text
 
-        ``following`` is the start of the text that comes next.
-        """
-        if self._end == 2 and not self._open and self._ends_sentence(following):
-            parts.append("")
-            self._sentence = ""
-        self._end = 0
-        self._period = False
+    def _keep_sounds(self) -> None:
+        # Sounds at the end of a span or of the reply stay with the words before them
+        for piece in reversed(self._pieces):
+            if piece.size or piece.depth > 0:
+                break
+            piece.trailing = True
 
-    def _ends_sentence(self, following: str) -> bool:
-        if not self._period:
-            return True
-        last = _SENTENCES.tokenize(self._sentence + following)[-1]
-        return last.strip() == following.strip()
+    def _close(self) -> str:
+        self._keep_sounds()
+        name = self._open.pop()
+        self._pieces.append(_Piece(f"</{name}>", depth=-1, trailing=True))
+        return name
 
-    def _text(self, text: str, parts: list[str], *, more: bool = False) -> None:
-        for i, ch in enumerate(text):
-            if ch in _SENTENCE_ENDS:
-                self._end = 2
-                self._period = False
-            elif ch == ".":
-                # a sentence end only if a space follows and it is not an abbreviation
-                self._period = self._period or not self._end
-                self._end = max(self._end, 1)
-            elif ch in _CLOSERS:
-                self._end = min(self._end, 1)
-            elif ch.isspace():
-                if self._end == 1:
-                    self._end = 2
-            else:
-                following = ch
-                if self._end == 2 and not self._open and not self._ends_sentence(ch):
-                    # "No. N" may go on as "No. Never mind.", so decide on the whole word
-                    word = _WORD_RE.match(text, i)
-                    if word:
-                        if more and word.end() == len(text) and len(word.group()) < 32:
-                            self._pending = text[i:]
-                            return
-                        following = word.group() + " "
-                self._split(parts, following)
-            parts[-1] += _ESCAPES.get(ch, ch)
-            self._sentence += ch
+    def _text(self, text: str) -> str:
+        for ch in text:
+            space = ch.isspace()
+            trailing = space or (ch in _CLOSERS and not self._space)
+            self._pieces.append(_Piece(_ESCAPES.get(ch, ch), size=not space, trailing=trailing))
+            self._space = space
+        return text
 
-    def _tag(self, match: re.Match[str], parts: list[str]) -> None:
+    def _tag(self, match: re.Match[str]) -> str:
         closing, name, suffix, sound, _ = match.groups()
         if sound is not None:
             sound = sound.strip().lower()
             if sound in _SOUNDS:
-                self._split(parts, "[")
-                parts[-1] += f"[{sound}]"
-            elif sound not in _SKIP_CUES:
-                # A literal phrase like [5 p.m. tomorrow] is one unit. Honor
-                # any sentence boundary before it, but never flush inside it.
-                self._split(parts, "[")
-                parts[-1] += "".join(_ESCAPES.get(ch, ch) for ch in match.group(0))
-                self._sentence += match.group(0)
-            return
+                self._pieces.append(_Piece(f"[{sound}]"))
+                return " "
+            if sound in _SKIP_CUES:
+                return ""
+            # A literal phrase like [5 p.m. tomorrow] is one unit, never divided
+            phrase = match.group(0)
+            escaped = "".join(_ESCAPES.get(ch, ch) for ch in phrase)
+            self._pieces.append(_Piece(escaped, size=_visible(phrase)))
+            return phrase
 
         name = name.lower()
         if suffix and not _valid_attributes(name, suffix):
-            self._text(match.group(0), parts)
-            return
+            return self._text(match.group(0))
 
         rank = self._ranks.get(name)
         if rank is None or match.group(0).endswith("/>"):
-            return
+            return ""
+        # A space stands in for each tag, as in "Yes!</happy><sad>But"
         if closing:
-            if name in self._open:
-                while (top := self._open.pop()) != name:
-                    parts[-1] += f"</{top}>"
-                parts[-1] += f"</{name}>"
-        elif not self._open or self._ranks[self._open[-1]] < rank:
-            # The words inside the span are not known yet. Assume they start with a capital.
-            self._split(parts, "A")
-            self._open.append(name)
-            parts[-1] += f"<{name}>"
+            if name not in self._open:
+                return ""
+            while self._close() != name:
+                pass
+            return " "
+        if self._open and self._ranks[self._open[-1]] >= rank:
+            return ""
+        self._open.append(name)
+        self._pieces.append(_Piece(f"<{name}>", depth=1))
+        return " "
