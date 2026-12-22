@@ -7,7 +7,7 @@ import pickle
 import queue
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence, Set, ValuesView
 from contextlib import suppress
 from typing import Any
 
@@ -110,10 +110,27 @@ class _LogPickler(pickle.Pickler):
             # Only probe individual fields when the whole record fails.
             for key, value in vars(record).items():
                 try:
-                    cls._dumps(value)
-                except Exception:
-                    vars(record)[key] = _safe_str(value)
+                    vars(record)[key] = cls._picklable(value)
+                except RecursionError:  # a container that holds itself
+                    vars(record)[key] = f"<{type(value).__name__}>"
             return cls._dumps(record)
+
+    @classmethod
+    def _picklable(cls, value: object) -> Any:
+        try:
+            cls._dumps(value)
+            return value
+        except Exception:
+            # Go through a container instead of using its str(): that has the repr of each
+            # item, and the repr of an aiohttp error has the request headers.
+            if isinstance(value, Mapping):
+                return {
+                    k if cls._picklable(k) is k else _safe_str(k): cls._picklable(v)
+                    for k, v in value.items()
+                }
+            if isinstance(value, (Sequence, Set, ValuesView)):
+                return [cls._picklable(v) for v in value]
+            return _safe_str(value)
 
 
 class LogQueueHandler(logging.Handler):
