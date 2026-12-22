@@ -880,31 +880,28 @@ owns pacing, question grouping and progress batching.
 
 In voice, the session applies these presentation rules:
 
-- A reply can combine a brief answer or result with a related pending question when cognitive
-  load stays low. Exact output and verbatim material keep their separate delivery and order.
-- The person hears at most two underlying questions before their next turn. Closely related
-  questions can share a prompt, including across tasks or backends, when answering them
-  together has low cognitive load and their destinations remain clear. Each answer is tracked
+- Questions, progress and results are separate presentations. Exact output and verbatim material
+  keep their own delivery and order.
+- The person hears at most two questions before their next turn. Waiting questions of the same
+  remote or local expert share a prompt; another expert's questions wait. Each answer is tracked
   separately; unanswered parts remain pending. [Question grouping](delegation.md#q1-several-tasks-ask-together)
   defines eligibility and partial-answer handling.
 - Until the person speaks after a heard question, routine progress waits. Results and exact
   output are still presented.
-- Waiting questions follow arrival order, subject to related-question grouping and follow-up
-  priority. Passed questions remain open; the application's
-  [reminder and refusal policy](delegation.md#q2-the-person-passes-a-question) determines
-  whether and when they are asked again.
-- A ready follow-up can lead the next prompt under the
-  [follow-up priority rule](delegation.md#q5-the-answered-task-asks-a-follow-up). Its window
-  does not hold the floor or delay another ready question.
+- Waiting questions follow arrival order, subject to grouping and follow-up priority. A
+  [passed question](delegation.md#q2-the-person-passes-a-question) remains open and is asked once
+  more, only after another question prompt.
+- After an answer is sent, other questions wait up to three seconds for the
+  [answered task's follow-up](delegation.md#q5-the-answered-task-asks-a-follow-up), which goes first.
 - Results ready together are presented in one reply; each still resolves its own call.
 - A progress announcement not yet heard when its task asks or finishes is withdrawn; the other
   tasks' updates it carried are presented later.
 
 ### Routing the person's reply
 
-Recognition can run alongside frontend generation and only considers established presentations.
-Delegation execution waits for routing admission; a call with established answer intent can
-use the [single-question fast path](delegation.md#single-question-fast-path). The session validates
+Recognition only considers established presentations. A pipeline reply waits for it; a realtime
+model can speak meanwhile.
+Delegation execution waits for [routing admission](delegation.md#when-the-routing-model-runs). The session validates
 the exact human message and selected occurrences before reserving a response. A transcript
 revision requires recognition again before its revised words authorize forwarding. Private
 routing observations stay in model context and out of the person's perceived history.

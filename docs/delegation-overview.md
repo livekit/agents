@@ -6,14 +6,17 @@ This page provides a high level overview of delegations in Agents 2.0. [Delegati
 
 Two agents work together. The **fast brain** (the *frontend* in other docs) talks to the person.
 The **slow brain** (the *backend* or *remote agent*) does the work. The fast brain delegates with a
-tool call and keeps talking while the slow brain works.
+tool call and keeps talking while the slow brain works. Delegation is one kind of tool call: the
+fast brain can also have [tools of its own](#the-fast-brains-own-tools).
 
 ```mermaid
 flowchart LR
     P([Person])
     F["Fast brain<br/>conversation"]
+    T["Its own tools<br/>optional"]
     S["Slow brain<br/>reasoning, tools, data"]
     P <-->|speech or text| F
+    F <-->|tool call, output| T
     F -->|"request (tool call)"| S
     S -->|progress, questions, result| F
 ```
@@ -28,13 +31,43 @@ several can run at the same time.
 | Listens, takes turns, handles interruptions | Reasons about the request |
 | Decides **whether** to delegate, and to which agent | Decides **how** to do the work |
 | Decides **what** to ask, and writes the request in full | Checks the request and asks for missing details |
-| Tracks the tasks it started | Runs tools and reads or changes systems |
+| Calls its own tools, if it has any | Calls its own tools, which the fast brain cannot see |
+| Tracks the tasks it started | Does work that takes many steps or a long time |
 | Words questions and results for the person | Supplies the facts, and exact text when wording matters |
 | Never claims a result it did not receive | Owns business rules, approvals and the outcome |
 
+### The fast brain's own tools
+
+The application chooses the fast brain's tools. It can have none, or several beside its slow
+brains:
+
+```python
+front_desk = Agent(
+    instructions="...",
+    tools=[
+        get_opening_hours,        # its own tool: runs directly and returns its output
+        EndCallTool(),            # its own tool: controls the call
+        back_office.as_tool(),    # delegation: starts a task on the slow brain
+    ],
+)
+```
+
+| | Own tool | Delegation |
+| --- | --- | --- |
+| Good for | One quick lookup or action with clear arguments, or control of the call | Reasoning, several steps, long work, business decisions |
+| Arguments | The tool's own fields | A `request` in natural language |
+| What comes back | One output | Updates, questions and a result, over time |
+| Later messages | None | Answers, corrections and cancellation, by `task_id` |
+
+**This differs from OpenAI's GPT-Live.** There, function tools belong to the backend model, and the
+voice model reaches them only through delegation. Here, the fast brain is a full agent. It chooses
+between an answer, its own tools and one or more slow brains. A model trained only to answer or
+delegate does not cover this design.
+
 ## When to delegate
 
-The application decides the scope. These defaults fit most applications:
+The application decides the scope. If one of the fast brain's own tools does the job, it calls that
+tool and does not delegate. For everything else, these defaults fit most applications:
 
 | Delegate | Answer directly |
 | --- | --- |
@@ -56,8 +89,9 @@ in one or both of these places:
 - **The fast brain's instructions**, for example: "Anything about a booking goes to the back
   office. Only pleasantries are yours."
 
-Each slow brain is a separate tool, so the model selects one the same way it selects any tool. A
-model must follow both sources and must not assume one fixed scope.
+Each slow brain is a separate tool, listed beside the fast brain's own tools. The model selects one
+the same way it selects any tool. A model must follow both sources and must not assume one fixed
+scope.
 
 ## What each side sees
 
@@ -193,9 +227,10 @@ Interrupting the fast brain's speech, or ending the call, does not cancel a task
 
 ## Example traces
 
-These examples show the data that passes between the two brains on a call. They were recorded from
-the framework without a frontend routing model. The framework text is exact. The words of both
-brains are scripted, to show good behavior. Task IDs are shortened to `T1` and `T2`.
+These examples show the data that passes between the two brains on a call. The fast brain in them
+has no tools of its own. They were recorded from the framework without a frontend routing model. The
+framework text is exact. The words of both brains are scripted, to show good behavior. Task IDs are
+shortened to `T1` and `T2`.
 
 **The fast brain writes the request.** The framework does not forward the person's words or the
 conversation. The fast brain decides what the slow brain needs to know, and the slow brain's model
@@ -303,7 +338,9 @@ slow brain receives the person's exact words instead of `request`. See
 
 A model that is good at delegation:
 
-- delegates when the description or instructions say so, and answers directly otherwise
+- chooses correctly between an answer, its own tool and delegation, as the descriptions and
+  instructions say
+- does not delegate work that its own tool can do, or force a request into a tool that does not fit
 - selects the correct agent when there are several
 - writes a request that is complete without the conversation, and adds no invented details
 - passes the correct `task_id` for answers, corrections and cancellations
