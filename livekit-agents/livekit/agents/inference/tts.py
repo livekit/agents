@@ -675,7 +675,10 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
             num_channels=1,
         )
 
-        lk_base_url = base_url if is_given(base_url) else get_default_inference_url()
+        region_restriction = _resolve_region_restrictions(region_restrictions)
+        lk_base_url = (
+            base_url if is_given(base_url) else get_default_inference_url(region_restriction)
+        )
 
         lk_api_key = (
             api_key
@@ -712,7 +715,7 @@ class TTS(tts.TTS[Literal["fallback_activated"]]):
             api_secret=lk_api_secret,
             extra_kwargs=resolved_extra_kwargs,
             fallback=fallback_models,
-            region_restriction=_resolve_region_restrictions(region_restrictions),
+            region_restriction=region_restriction,
             disable_system_default_fallback=disable_system_default_fallback,
             conn_options=conn_options if is_given(conn_options) else DEFAULT_API_CONNECT_OPTIONS,
         )

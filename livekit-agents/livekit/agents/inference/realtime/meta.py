@@ -58,18 +58,19 @@ class RealtimeModel(_RealtimeModel):
         """
         if not kwargs.keys().isdisjoint({"access_token", "url"}):
             raise ValueError("LiveKit Inference supplies the Meta credential and the URL")
+        region_restriction = _resolve_region_restrictions(region_restrictions)
         resolved_key, resolved_secret = resolve_credentials(api_key, api_secret)
         super().__init__(
             model=model.removeprefix(_INFERENCE_MODEL_PREFIX),
             access_token=_INFERENCE_ACCESS_TOKEN,
-            url=_inference_url(base_url or get_default_inference_url()),
+            url=_inference_url(base_url or get_default_inference_url(region_restriction)),
             **kwargs,
         )
         self._opts.inference = _InferenceOptions(
             api_key=resolved_key,
             api_secret=resolved_secret,
             provider=provider,
-            region_restriction=_resolve_region_restrictions(region_restrictions),
+            region_restriction=region_restriction,
         )
 
     @classmethod

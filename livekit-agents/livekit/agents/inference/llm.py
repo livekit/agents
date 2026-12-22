@@ -469,7 +469,8 @@ class LLM(llm.LLM):
 
         _reject_responses_reasoning(extra_kwargs or {})
         reasoning_effort = _to_reasoning_effort(reasoning) if is_given(reasoning) else None
-        lk_base_url = base_url if base_url else get_default_inference_url()
+        region_restriction = _resolve_region_restrictions(region_restrictions)
+        lk_base_url = base_url if base_url else get_default_inference_url(region_restriction)
 
         lk_api_key, lk_api_secret = resolve_credentials(api_key, api_secret)
 
@@ -483,7 +484,7 @@ class LLM(llm.LLM):
             extra_kwargs=extra_kwargs or {},
             prompt_cache_breakpoints=prompt_cache_breakpoints,
             reasoning_effort=reasoning_effort,
-            region_restriction=_resolve_region_restrictions(region_restrictions),
+            region_restriction=region_restriction,
         )
         self._check_reasoning()
         self._client = openai.AsyncClient(
