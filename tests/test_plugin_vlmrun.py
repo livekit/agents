@@ -16,7 +16,6 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from livekit import rtc
 from livekit.agents import (
     Agent,
-    AgentSession,
     APIError,
     APIStatusError,
     APITimeoutError,
@@ -336,16 +335,16 @@ def _refused_upgrade(status: int) -> Any:
     return make
 
 
-def _redirect(edge: str = "wss://edge.example/v1/ws") -> _FakeWS:
-    return _FakeWS(
-        {
-            "type": "session.redirect",
-            "url": edge,
-            "client_secret": "edge-secret",
-            "expires_at": 0,
-            "fallback": "wss://gateway.vlm.run/v1/ws?edge=none",
-        }
-    )
+def _redirect(edge: str = "wss://edge.example/v1/ws", *, fallback: bool = True) -> _FakeWS:
+    event = {
+        "type": "session.redirect",
+        "url": edge,
+        "client_secret": "edge-secret",
+        "expires_at": 0,
+    }
+    if fallback:
+        event["fallback"] = "wss://gateway.vlm.run/v1/ws?edge=none"
+    return _FakeWS(event)
 
 
 def _opened(http: MagicMock) -> list[tuple[str, str]]:
@@ -529,8 +528,19 @@ async def test_llm_without_any_image_ends_the_turn_with_no_reply_and_one_warning
     assert "openai.LLM.with_vlmrun()" in warning.hint
 
 
-@pytest.mark.parametrize("answered", [True, False])
-async def test_llm_turn_without_an_image_reads_the_conversation_s_latest(answered: bool) -> None:
+@pytest.mark.parametrize(
+    ("answered", "role", "text", "prompt"),
+    [
+        (True, "user", "what color?", "User: what color?"),
+        (False, "user", "what color?", "User: what color?"),
+        # what generate_reply(instructions=...) sends
+        (True, "system", "Greet the user.", "Greet the user."),
+    ],
+    ids=["answered", "unanswered", "no-user-message"],
+)
+async def test_llm_reply_without_a_new_image_reads_the_conversation_s_latest(
+    answered: bool, role: llm.ChatRole, text: str, prompt: str
+) -> None:
     older, latest = _jpeg(1), _jpeg(2)
     ws = _AnsweringWS(_CREATED)
     model, _ = _vision_llm(ws)
@@ -539,28 +549,13 @@ async def test_llm_turn_without_an_image_reads_the_conversation_s_latest(answere
     ctx.add_message(role="user", content=["and this?", llm.ImageContent(image=_jpeg_url(latest))])
     if answered:
         ctx.add_message(role="assistant", content="a mug")
-    ctx.add_message(role="user", content="what color?")
+    ctx.add_message(role=role, content=text)
     try:
         assert await _ask(model, ctx) == ["a cup"]
         assert _frames(ws) == [latest]
-        assert _creates(ws)[0]["prompt"] == "Describe the camera.\nUser: what color?"
-    finally:
-        await model.aclose()
-
-
-async def test_llm_reply_with_no_user_message_reads_the_latest_image() -> None:
-    ws = _AnsweringWS(_CREATED, answers=("welcome back",))
-    model, _ = _vision_llm(ws)
-    ctx = _vision_ctx("what is this?")
-    ctx.add_message(role="assistant", content="a cup")
-    # what generate_reply(instructions=...) sends
-    ctx.add_message(role="system", content="Greet the user.")
-    try:
-        assert await _ask(model, ctx) == ["welcome back"]
-        assert _creates(ws)[0]["prompt"] == "Describe the camera.\nGreet the user.", (
-            "an answered question is not asked again"
+        assert _creates(ws)[0]["prompt"] == f"Describe the camera.\n{prompt}", (
+            "an earlier question is not asked again"
         )
-        assert len(_frames(ws)) == 1
     finally:
         await model.aclose()
 
@@ -606,24 +601,20 @@ def test_llm_warns_only_for_1_9_arguments(caplog: pytest.LogCaptureFixture) -> N
     assert "openai.LLM.with_vlmrun()" in record.hint
 
 
-async def test_llm_refuses_an_image_url_it_would_have_to_fetch() -> None:
-    model, http = _vision_llm()
-    with pytest.raises(APIError, match="data: URL") as exc:
-        await _ask(model, _vision_ctx("what is this?", image="https://example.com/a.jpg"))
-    assert not exc.value.retryable
-    http.ws_connect.assert_not_called()
-
-
 async def test_llm_sends_a_data_url_image_as_jpeg() -> None:
     jpeg = _jpeg()
-    ws = _AnsweringWS(_CREATED, answers=("a pixel", "a frame"))
+    png = _PIXEL.partition(",")[2]
+    wrapped = "data:image/png;base64," + "\n".join(png[i : i + 20] for i in range(0, len(png), 20))
+    ws = _AnsweringWS(_CREATED, answers=("a pixel", "a frame", "a pixel"))
     model, _ = _vision_llm(ws)
     try:
         await _ask(model, _vision_ctx("what is this?", image=_PIXEL))
         await _ask(model, _vision_ctx("and this?", image=_jpeg_url(jpeg)))
-        png_frame, jpeg_frame = _frames(ws)
+        await _ask(model, _vision_ctx("and now?", image=wrapped))
+        png_frame, jpeg_frame, wrapped_frame = _frames(ws)
         assert png_frame[:2] == b"\xff\xd8", "a PNG is re-encoded as JPEG"
         assert jpeg_frame == jpeg, "a JPEG is sent as it is"
+        assert wrapped_frame == png_frame, "line breaks in the base64 are ignored"
     finally:
         await model.aclose()
 
@@ -646,36 +637,29 @@ async def test_llm_tools_are_ignored_with_one_warning(caplog: pytest.LogCaptureF
 
 
 @pytest.mark.parametrize(
-    "open_",
+    ("open_", "status"),
     [
-        _refused_by_error(error_type="authentication_error", message="needs a key"),
-        _refused_by_error(
-            error_type="rate_limit_error", message="daily sessions spent", retry_after=36000
+        (_refused_by_error(error_type="authentication_error", message="needs a key"), None),
+        (
+            _refused_by_error(
+                error_type="rate_limit_error", message="daily sessions spent", retry_after=36000
+            ),
+            None,
         ),
-        _refused_upgrade(401),
+        (_refused_upgrade(401), 401),
+        (_refused_upgrade(404), 404),
     ],
-    ids=["auth-error", "daily-cap-1008", "upgrade-401"],
+    ids=["auth-error", "daily-cap-1008", "upgrade-401", "bad-gateway-url-404"],
 )
-async def test_llm_refusal_at_open_is_not_retried(open_: Any) -> None:
+async def test_llm_refusal_at_open_is_not_retried(open_: Any, status: int | None) -> None:
     http_session = MagicMock(spec=aiohttp.ClientSession)
     http_session.ws_connect = AsyncMock(side_effect=lambda *a, **k: open_())
     model = vlmrun.LLM(api_key="vlm-test", http_session=http_session)
     with pytest.raises(APIError) as exc:
         await _ask(model, _vision_ctx("what is this?"), max_retry=3)
     assert not exc.value.retryable
+    assert (exc.value.status_code if isinstance(exc.value, APIStatusError) else None) == status
     assert http_session.ws_connect.call_count == 1
-
-
-@pytest.mark.virtual_time
-async def test_llm_try_later_at_open_is_retried() -> None:
-    full = _FakeWS()
-    full.push_error(1013, error_type="rate_limit_error", message="sessions are all open")
-    model, http = _vision_llm(full, _AnsweringWS(_CREATED))
-    try:
-        assert await _ask(model, _vision_ctx("what is this?"), max_retry=1) == ["a cup"]
-        assert http.ws_connect.call_count == 2
-    finally:
-        await model.aclose()
 
 
 def _opened_at(*sockets: Any) -> tuple[MagicMock, list[float]]:
@@ -693,14 +677,19 @@ def _opened_at(*sockets: Any) -> tuple[MagicMock, list[float]]:
 
 
 @pytest.mark.virtual_time
-async def test_llm_try_later_waits_out_the_gateway_s_retry_after() -> None:
+@pytest.mark.parametrize("retry_after", [None, 6])
+async def test_llm_try_later_waits_out_the_gateway_s_retry_after(retry_after: int | None) -> None:
     full = _FakeWS()
-    full.push_error(1013, error_type="rate_limit_error", message="busy", retry_after=6)
+    wait = {} if retry_after is None else {"retry_after": retry_after}
+    full.push_error(1013, error_type="rate_limit_error", message="busy", **wait)
     http, times = _opened_at(full, _AnsweringWS(_CREATED))
     model = vlmrun.LLM(api_key="vlm-test", http_session=http)
     try:
         assert await _ask(model, _vision_ctx("what is this?"), max_retry=1) == ["a cup"]
-        assert times[1] - times[0] >= 6, "the retry opened before the gateway's retry_after"
+        assert len(times) == 2
+        assert times[1] - times[0] >= (retry_after or 0), (
+            "the retry opened before the gateway's retry_after"
+        )
     finally:
         await model.aclose()
 
@@ -854,12 +843,15 @@ async def test_llm_redirect_opens_the_edge_with_its_secret() -> None:
 
 
 @pytest.mark.virtual_time
-async def test_llm_failed_edge_is_retried_on_the_fallback_with_the_api_key() -> None:
+@pytest.mark.parametrize("closes", [True, False], ids=["close-1013", "never-answers"])
+async def test_llm_failed_edge_is_retried_on_the_fallback_with_the_api_key(closes: bool) -> None:
     edge = _FakeWS()
-    edge.push_close(1013)
+    if closes:
+        edge.push_close(1013)
     model, http = _vision_llm(_redirect(), edge, _AnsweringWS(_CREATED))
     try:
-        assert await _ask(model, _vision_ctx("what is this?"), max_retry=1) == ["a cup"]
+        answer = await _ask(model, _vision_ctx("what is this?"), max_retry=1, timeout=5.0)
+        assert answer == ["a cup"]
         assert _opened(http)[2] == ("wss://gateway.vlm.run/v1/ws?edge=none", "Bearer vlm-test")
     finally:
         await model.aclose()
@@ -933,34 +925,26 @@ def _edge_busy_by_upgrade(status: int) -> Any:
 
 @pytest.mark.virtual_time
 @pytest.mark.parametrize(
-    "edge",
-    [_edge_busy_by_error, _edge_busy_by_upgrade(503), _edge_busy_by_upgrade(499)],
-    ids=["close-1013", "upgrade-503", "upgrade-499"],
+    ("edge", "fallback"),
+    [
+        (_edge_busy_by_error, True),
+        (_edge_busy_by_upgrade(503), True),
+        (_edge_busy_by_upgrade(499), True),
+        (_edge_busy_by_error, False),
+    ],
+    ids=["close-1013", "upgrade-503", "upgrade-499", "no-fallback"],
 )
-async def test_llm_edge_s_retry_after_does_not_hold_back_the_fallback(edge: Any) -> None:
-    http, times = _opened_at(_redirect(), edge(), _AnsweringWS(_CREATED))
+async def test_llm_edge_s_retry_after_does_not_hold_back_the_retry(
+    edge: Any, fallback: bool
+) -> None:
+    http, times = _opened_at(_redirect(fallback=fallback), edge(), _AnsweringWS(_CREATED))
     model = vlmrun.LLM(api_key="vlm-test", http_session=http)
+    url = "wss://gateway.vlm.run/v1/ws" + ("?edge=none" if fallback else "")
     try:
         answer = await _ask(model, _vision_ctx("what is this?"), max_retry=1, timeout=10.0)
-        assert answer == ["a cup"], "the fallback answered despite the edge's 60 s retry_after"
-        assert _opened(http)[2] == ("wss://gateway.vlm.run/v1/ws?edge=none", "Bearer vlm-test")
-        assert times[2] - times[1] < 1, "the fallback opened without waiting for the edge"
-    finally:
-        await model.aclose()
-
-
-@pytest.mark.virtual_time
-async def test_llm_edge_s_retry_after_does_not_hold_back_the_gateway_without_a_fallback() -> None:
-    redirect = _FakeWS(
-        {"type": "session.redirect", "url": "wss://edge.example/v1/ws", "client_secret": "s"}
-    )
-    http, times = _opened_at(redirect, _edge_busy_by_error(), _AnsweringWS(_CREATED))
-    model = vlmrun.LLM(api_key="vlm-test", http_session=http)
-    try:
-        answer = await _ask(model, _vision_ctx("what is this?"), max_retry=1, timeout=10.0)
-        assert answer == ["a cup"], "the gateway answered despite the edge's 60 s retry_after"
-        assert _opened(http)[2] == ("wss://gateway.vlm.run/v1/ws", "Bearer vlm-test")
-        assert times[2] - times[1] < 1, "the gateway opened without waiting for the edge"
+        assert answer == ["a cup"], "the retry was answered despite the edge's 60 s retry_after"
+        assert _opened(http)[2] == (url, "Bearer vlm-test")
+        assert times[2] - times[1] < 1, "the retry opened without waiting for the edge"
     finally:
         await model.aclose()
 
@@ -1130,24 +1114,13 @@ async def test_llm_slow_close_does_not_delay_the_open_or_outlive_aclose(opening:
     assert not [t for t in asyncio.all_tasks() if "close_soon" in t.get_name()]
 
 
-async def test_llm_turn_cancelled_while_opening_closes_its_socket() -> None:
-    ws = _FakeWS({"type": "session.queued", "position": 2})
-    model, _ = _vision_llm(ws, _AnsweringWS(_CREATED))
-    turn = asyncio.create_task(_ask(model, _vision_ctx("what is this?")))
-    await _until(lambda: ws.inbox.empty() and _creates(ws))
-    await utils.aio.cancel_and_wait(turn)
-    try:
-        assert await _ask(model, _vision_ctx("and now?")) == ["a cup"], "the lock is free"
-        assert ws.closed
-    finally:
-        await model.aclose()
-
-
-# the cancel lands at each step of the event's way to the turn
+# the cancel lands before any event (None), or at each step of the event's way to the turn
 @pytest.mark.virtual_time
-@pytest.mark.parametrize("steps", range(6))
+@pytest.mark.parametrize("steps", [None, *range(6)])
 @pytest.mark.parametrize("waiting_for", ["queue", "read slot"])
-async def test_llm_cancel_as_an_event_arrives_frees_the_lock(waiting_for: str, steps: int) -> None:
+async def test_llm_cancel_of_a_waiting_turn_frees_the_lock(
+    waiting_for: str, steps: int | None
+) -> None:
     in_queue = waiting_for == "queue"
     ws = _FakeWS({"type": "session.queued", "position": 2} if in_queue else _CREATED)
     model, _ = _vision_llm(ws, _AnsweringWS(_CREATED))
@@ -1159,8 +1132,11 @@ async def test_llm_cancel_as_an_event_arrives_frees_the_lock(waiting_for: str, s
         turn = model.chat(chat_ctx=_vision_ctx("and now?"))
         await asyncio.sleep(1)
         assert model._lock.locked()
-        ws.push({"type": "session.queued", "position": 1} if in_queue else _reply_delta(0, "late"))
-        for _ in range(steps):
+        if steps is not None:
+            ws.push(
+                {"type": "session.queued", "position": 1} if in_queue else _reply_delta(0, "late")
+            )
+        for _ in range(steps or 0):
             await asyncio.sleep(0)
         start = loop.time()
         await turn.aclose()
@@ -1169,17 +1145,6 @@ async def test_llm_cancel_as_an_event_arrives_frees_the_lock(waiting_for: str, s
         if in_queue:
             assert await _ask(model, _vision_ctx("and then?")) == ["a cup"]
             assert ws.closed
-    finally:
-        await model.aclose()
-
-
-@pytest.mark.virtual_time
-async def test_llm_edge_that_never_answers_is_retried_on_the_fallback() -> None:
-    model, http = _vision_llm(_redirect(), _FakeWS(), _AnsweringWS(_CREATED))
-    try:
-        answer = await _ask(model, _vision_ctx("what is this?"), max_retry=1, timeout=5.0)
-        assert answer == ["a cup"]
-        assert _opened(http)[2] == ("wss://gateway.vlm.run/v1/ws?edge=none", "Bearer vlm-test")
     finally:
         await model.aclose()
 
@@ -1196,13 +1161,16 @@ async def test_llm_error_without_a_close_is_reported_when_the_open_times_out() -
         await model.aclose()
 
 
-async def test_llm_aclose_during_a_turn_opens_no_new_session() -> None:
+@pytest.mark.parametrize("reader_started", [False, True])
+async def test_llm_aclose_during_a_turn_opens_no_new_session(reader_started: bool) -> None:
     first = _FakeWS(_CREATED)
     model, http = _vision_llm(first, _AnsweringWS(_CREATED))
     turn = asyncio.create_task(_ask(model, _vision_ctx("what is this?"), max_retry=1))
     await _until(lambda: _frames(first))
+    if reader_started:
+        await asyncio.sleep(0)  # so its end fails the turn as retryable
     await model.aclose()
-    with pytest.raises(APIError, match="closed"):
+    with pytest.raises(APIError, match="vlmrun.LLM is closed"):
         await asyncio.wait_for(turn, 1)
     assert http.ws_connect.call_count == 1 and model._session is None
 
@@ -1253,10 +1221,11 @@ async def test_llm_session_that_ends_while_a_turn_keeps_to_max_fps_is_reopened()
         (_jpeg_url(b""), "could not read the image"),
         (_jpeg_url(b"not an image"), "could not read the image"),
         (_jpeg_url(_jpeg(64)[:-20]), "could not read the image"),
+        ("https://example.com/a.jpg", "cannot fetch a URL"),
     ],
-    ids=["not-base64", "not-an-image", "empty-jpeg", "corrupt-jpeg", "truncated-jpeg"],
+    ids=["not-base64", "not-an-image", "empty-jpeg", "corrupt-jpeg", "truncated-jpeg", "http-url"],
 )
-async def test_llm_unreadable_image_fails_without_a_retry(image: str, match: str) -> None:
+async def test_llm_unusable_image_fails_without_a_retry(image: str, match: str) -> None:
     model, http = _vision_llm()
     with pytest.raises(APIError, match=match) as exc:
         await _ask(model, _vision_ctx("what is this?", image=image), max_retry=3)
@@ -1269,18 +1238,6 @@ async def test_llm_malformed_gateway_message_is_an_api_error() -> None:
     model, _ = _vision_llm(ws)
     with pytest.raises(APIError, match="session failed"):
         await _ask(model, _vision_ctx("what is this?"))
-
-
-async def test_llm_turn_retried_after_aclose_opens_no_new_session() -> None:
-    first = _FakeWS(_CREATED)
-    model, http = _vision_llm(first, _AnsweringWS(_CREATED))
-    turn = asyncio.create_task(_ask(model, _vision_ctx("what is this?"), max_retry=1))
-    await _until(lambda: _frames(first))
-    await asyncio.sleep(0)  # the reader starts, so its end fails the turn as retryable
-    await model.aclose()
-    with pytest.raises(APIError, match="vlmrun.LLM is closed"):
-        await asyncio.wait_for(turn, 1)
-    assert http.ws_connect.call_count == 1 and model._session is None
 
 
 async def test_llm_session_opened_after_aclose_is_closed() -> None:
@@ -1301,27 +1258,6 @@ async def test_llm_session_opened_after_aclose_is_closed() -> None:
     with pytest.raises(APIError, match="vlmrun.LLM is closed"):
         await asyncio.wait_for(turn, 1)
     assert ws.closed and model._session is None and http_session.ws_connect.call_count == 1
-
-
-async def test_llm_bad_gateway_url_is_not_retried() -> None:
-    http_session = MagicMock(spec=aiohttp.ClientSession)
-    http_session.ws_connect = AsyncMock(side_effect=lambda *a, **k: _refused_upgrade(404)())
-    model = vlmrun.LLM(api_key="vlm-test", http_session=http_session)
-    with pytest.raises(APIStatusError) as exc:
-        await _ask(model, _vision_ctx("what is this?"), max_retry=3)
-    assert exc.value.status_code == 404 and not exc.value.retryable
-    assert http_session.ws_connect.call_count == 1
-
-
-async def test_llm_reads_a_data_url_with_line_breaks() -> None:
-    png = _PIXEL.partition(",")[2]
-    wrapped = "data:image/png;base64," + "\n".join(png[i : i + 20] for i in range(0, len(png), 20))
-    ws = _AnsweringWS(_CREATED)
-    model, _ = _vision_llm(ws)
-    try:
-        assert await _ask(model, _vision_ctx("what is this?", image=wrapped)) == ["a cup"]
-    finally:
-        await model.aclose()
 
 
 @pytest.mark.virtual_time
@@ -1365,102 +1301,67 @@ async def test_llm_in_an_agent_session_reads_the_stt_transcript_with_the_frame()
 
 @pytest.mark.virtual_time
 @pytest.mark.no_concurrent
-async def test_llm_agent_session_outlives_turns_without_an_image(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    from .fake_session import FakeActions, create_session, run_session
-
-    class CameraOff(Agent):
-        async def on_enter(self) -> None:
-            self.session.generate_reply(instructions="Greet the user.")
-
-    turns = 6  # AgentSession closes on the fourth final error in a row
-    actions = FakeActions()
-    for i in range(turns):
-        actions.add_user_speech(0.5 + 5 * i, 2.5 + 5 * i, f"question {i}")
-    session = create_session(actions, turn_handling={"preemptive_generation": {"enabled": False}})
-    model, http = _vision_llm()
-    closed: list[CloseReason] = []
-    session.on("close", lambda ev: closed.append(ev.reason))
-    agent = CameraOff(instructions="Answer about the camera.", llm=model)
-    await asyncio.wait_for(run_session(session, agent), 120)
-    await model.aclose()
-    assert closed == [CloseReason.USER_INITIATED], "only run_session closed it"
-    asked = [m.text_content for m in agent.chat_ctx.messages() if m.role == "user"]
-    assert asked == [f"question {i}" for i in range(turns)]
-    assert len(_no_image_warnings(caplog)) == 1
-    http.ws_connect.assert_not_called()
-
-
-@pytest.mark.virtual_time
-@pytest.mark.no_concurrent
 @pytest.mark.parametrize(
     ("image", "error"),
     [
+        (None, None),
         ("https://example.com/a.jpg", "cannot fetch a URL"),
         ("data:image/png;base64,not-base64!", "could not read the image"),
         (_jpeg_url(b"not an image"), "could not read the image"),
-        (None, "larger than VLM Run accepts"),
+        (_frame(), "larger than VLM Run accepts"),
     ],
-    ids=["url", "undecodable", "corrupt-jpeg", "too-large"],
+    ids=["no-image", "url", "undecodable", "corrupt-jpeg", "too-large"],
 )
-async def test_llm_agent_session_outlives_an_unusable_image(
-    image: str | None, error: str, caplog: pytest.LogCaptureFixture
+async def test_llm_agent_session_outlives_turns_without_a_usable_image(
+    image: str | rtc.VideoFrame | None, error: str | None, caplog: pytest.LogCaptureFixture
 ) -> None:
     from .fake_session import FakeActions, create_session, run_session
 
-    class OneBadImage(Agent):
+    class Camera(Agent):
+        async def on_enter(self) -> None:
+            self.session.generate_reply(instructions="Greet the user.")
+
         async def on_user_turn_completed(
             self, turn_ctx: llm.ChatContext, new_message: llm.ChatMessage
         ) -> None:
-            if new_message.text_content == "question 0":
-                new_message.content.append(llm.ImageContent(image=image or _frame()))
+            if image is not None and new_message.text_content == "question 0":
+                new_message.content.append(llm.ImageContent(image=image))
 
-    turns = 6  # AgentSession closes on the fourth final error in a row
+    # AgentSession closes on the fourth final error in a row, so ask more often than that, both
+    # about the message with the image and in later turns
+    asks = 5
+    questions = [f"question {i}" for i in range(1 + asks)]
     actions = FakeActions()
-    for i in range(turns):
-        actions.add_user_speech(0.5 + 5 * i, 2.5 + 5 * i, f"question {i}")
+    for i, question in enumerate(questions):
+        actions.add_user_speech(0.5 + 5 * i, 2.5 + 5 * i, question)
     session = create_session(actions, turn_handling={"preemptive_generation": {"enabled": False}})
-    model, _ = _vision_llm(_FakeWS({**_CREATED, "max_frame_bytes": 1}))
+    model, http = _vision_llm(_FakeWS({**_CREATED, "max_frame_bytes": 1}))
     errors: list[str] = []
     model.on("error", lambda ev: errors.append(str(ev.error)))
     closed: list[CloseReason] = []
     session.on("close", lambda ev: closed.append(ev.reason))
-    agent = OneBadImage(instructions="Answer about the camera.", llm=model)
-    await asyncio.wait_for(run_session(session, agent), 120)
+    agent = Camera(instructions="Answer about the camera.", llm=model)
+
+    def asked() -> list[str | None]:
+        return [m.text_content for m in agent.chat_ctx.messages() if m.role == "user"]
+
+    run = asyncio.create_task(run_session(session, agent))
+    await asyncio.sleep(4.5)
+    assert asked() == questions[:1], "the reprompts are about the message with the image"
+    for _ in range(asks):
+        await session.generate_reply(instructions="Ask if the user is still there.")
+    assert asked() == questions[:1]
+    await asyncio.wait_for(run, 120)
     await model.aclose()
     assert closed == [CloseReason.USER_INITIATED], "only run_session closed it"
-    asked = [m.text_content for m in agent.chat_ctx.messages() if m.role == "user"]
-    assert asked == [f"question {i}" for i in range(turns)]
-    assert len(errors) == 1 and error in errors[0], "only the image's own turn fails"
-    assert len(_unusable_image_warnings(caplog)) == 1
-
-
-@pytest.mark.virtual_time
-@pytest.mark.no_concurrent
-async def test_llm_agent_session_outlives_reprompts_about_an_unusable_image(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    model, http = _vision_llm()
-    errors: list[str] = []
-    model.on("error", lambda ev: errors.append(str(ev.error)))
-    session = AgentSession(llm=model)
-    closed: list[CloseReason] = []
-    session.on("close", lambda ev: closed.append(ev.reason))
-    await session.start(Agent(instructions="Answer about the camera."))
-    bad = llm.ImageContent(image="https://example.com/a.jpg")
-    await session.generate_reply(
-        user_input=llm.ChatMessage(role="user", content=["what is this?", bad])
-    )
-    for _ in range(5):  # AgentSession closes on the fourth final error in a row
-        await session.generate_reply(instructions="Ask if the user is still there.")
-    assert not closed
-    await session.aclose()
-    await model.aclose()
-    assert closed == [CloseReason.USER_INITIATED]
-    assert len(errors) == 1 and "cannot fetch a URL" in errors[0], "one image raises once"
-    assert len(_unusable_image_warnings(caplog)) == 1
-    http.ws_connect.assert_not_called()
+    assert asked() == questions
+    assert len(_no_image_warnings(caplog)) == 1
+    if error is None:
+        assert not errors
+    else:
+        assert len(errors) == 1 and error in errors[0], "one image raises once, in its own turn"
+    assert len(_unusable_image_warnings(caplog)) == len(errors)
+    assert http.ws_connect.call_count == (1 if isinstance(image, rtc.VideoFrame) else 0)
 
 
 async def test_llm_unusable_earlier_image_hides_no_other_error_and_opens_no_more_sessions(
