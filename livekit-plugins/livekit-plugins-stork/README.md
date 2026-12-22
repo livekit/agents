@@ -39,7 +39,8 @@ await avatar.start(session, room=ctx.room)
 await session.start(room=ctx.room, agent=...)  # leave audio output enabled
 ```
 
-`avatar` can also be the https address of an avatar file of your own. When it is omitted,
+`avatar` can also be the https address of an avatar file of your own. Its host must allow your
+page to fetch it (CORS). When it is omitted,
 the plugin reads `STORK_AVATAR` from the environment, then uses `"a"`.
 `await avatar.set_avatar("c")` switches the face during a call.
 

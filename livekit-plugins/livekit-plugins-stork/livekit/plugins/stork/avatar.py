@@ -134,7 +134,7 @@ def _check_avatar(avatar: str) -> str:
             url = urlsplit(avatar)
         except ValueError as e:
             raise StorkException(f"the avatar address is not a valid URL: {e}") from e
-        if url.query or url.fragment or not url.netloc:
+        if "?" in avatar or "#" in avatar or not url.netloc:
             # the browser adds ".json" and ".bin" to the end of the address, so nothing may follow the path
             raise StorkException(
                 "the avatar address must not have a query string or fragment; "
