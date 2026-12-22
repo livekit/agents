@@ -1090,6 +1090,14 @@ class _ScriptedChunkedStream(FakeChunkedStream):
         output_emitter.flush()
 
 
+class _SlowScriptedChunkedStream(_ScriptedChunkedStream):
+    """Keeps synthesizing briefly after its audio, like a provider sending a long sentence."""
+
+    async def _run(self, output_emitter: AudioEmitter) -> None:
+        await super()._run(output_emitter)
+        await asyncio.sleep(0.05)
+
+
 class _ScriptedSynthesizeStream(FakeSynthesizeStream):
     def __init__(self, *, response: _Response, finish: asyncio.Event | None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -2042,6 +2050,69 @@ async def test_partial_audio_failure_starts_a_recovery_check(streamed: bool) -> 
         assert status.available
     finally:
         await adapter.aclose()
+
+
+async def test_replaces_chunked_sentence_that_fails_before_caller_reads_audio() -> None:
+    primary = _ScriptedTTS("primary", ["partial"])
+    fallback = _ScriptedTTS("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], max_retry_per_tts=0, recovery_delay=60.0)
+    errors = _record_errors(adapter)
+    try:
+        stream = adapter.synthesize("hello world.")
+        await asyncio.wait_for(stream._synthesize_task, timeout=5)
+        async with stream:
+            frames = [event.frame async for event in stream]
+
+        assert _served_by(frames, primary, fallback) == "fallback"
+        assert fallback.requests == 1
+        assert errors == []
+    finally:
+        await adapter.aclose()
+
+
+async def test_replaces_prefetched_sentence_that_fails_while_previous_is_read() -> None:
+    primary = _ScriptedTTS("primary", [])
+    fallback = _ScriptedTTS("fallback", [])
+
+    def synthesize(
+        text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+    ) -> FakeChunkedStream:
+        primary.requests += 1
+        primary.texts.append(text)
+        stream_type = _ScriptedChunkedStream if "second" in text else _SlowScriptedChunkedStream
+        return stream_type(
+            tts=primary,
+            input_text=text,
+            conn_options=conn_options,
+            response="partial" if "second" in text else "ok",
+            finish=None,
+        )
+
+    primary.synthesize = synthesize  # type: ignore[method-assign]
+    fallback_adapter = FallbackAdapter(
+        [primary, fallback], max_retry_per_tts=0, recovery_delay=60.0
+    )
+    errors = _record_errors(fallback_adapter)
+    adapter = StreamAdapter(tts=fallback_adapter)
+    try:
+        async with adapter.stream() as stream:
+            stream.push_text("The first sentence takes a while to synthesize. ")
+            stream.push_text("The second sentence fails after its first frame.")
+            stream.end_input()
+            frames = [event.frame async for event in stream]
+
+        samples = np.concatenate(
+            [np.frombuffer(bytes(frame.data), dtype=np.int16) for frame in frames]
+        )
+        # Exactly one sentence from each instance: none of the failed primary sentence leaked.
+        assert np.count_nonzero(samples == primary.tag) == primary.sample_rate
+        assert np.count_nonzero(samples == fallback.tag) == fallback.sample_rate
+        assert fallback.requests == 1
+        assert "second" in fallback.texts[0]
+        assert errors == []
+    finally:
+        await adapter.aclose()
+        await fallback_adapter.aclose()
 
 
 @_streamed

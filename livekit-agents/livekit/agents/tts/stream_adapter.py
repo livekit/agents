@@ -174,28 +174,47 @@ class StreamAdapterWrapper(SynthesizeStream):
             from ..voice.io import TimedString
 
             duration = 0.0
-            async for ev in sent_stream:
-                output_emitter.push_timed_transcript(
-                    TimedString(text=ev.token, start_time=duration)
-                )
+            previous: asyncio.Task[None] | None = None
+            tasks: list[asyncio.Task[None]] = []
 
-                if not (text := ev.token.strip()):
-                    continue
-
-                if lowering:
-                    # re-normalize: a marker split across two input chunks isn't caught
-                    # by the per-chunk pass above
-                    if not (text := markup.convert(markup.normalize(text)).strip()):
-                        continue
+            async def _synthesize_sentence(
+                text: str, token: str, previous: asyncio.Task[None] | None
+            ) -> None:
+                nonlocal duration
 
                 self._mark_started()
                 async with self._tts._wrapped_tts.synthesize(
                     text, conn_options=self._wrapped_tts_conn_options
                 ) as tts_stream:
+                    if previous is not None:
+                        await previous
+
+                    output_emitter.push_timed_transcript(
+                        TimedString(text=token, start_time=duration)
+                    )
                     async for audio in tts_stream:
                         output_emitter.push_frame(audio.frame)
                         duration += audio.frame.duration
                     output_emitter.flush()
+
+            try:
+                async for ev in sent_stream:
+                    if not (text := ev.token.strip()):
+                        continue
+
+                    if lowering:
+                        # re-normalize: a marker split across two input chunks isn't caught
+                        # by the per-chunk pass above
+                        if not (text := markup.convert(markup.normalize(text)).strip()):
+                            continue
+
+                    task = asyncio.create_task(_synthesize_sentence(text, ev.token, previous))
+                    tasks.append(task)
+                    previous = task
+
+                await asyncio.gather(*tasks)
+            finally:
+                await utils.aio.cancel_and_wait(*tasks)
 
         tasks = [
             asyncio.create_task(_forward_input()),
