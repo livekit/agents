@@ -9,7 +9,7 @@ import contextvars
 import gzip
 import json
 from collections.abc import AsyncIterable, AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TypedDict
 
@@ -35,6 +35,7 @@ from livekit.agents import (
     SessionState,
     TextSession,
     VoiceSession,
+    _core,
     llm,
     persisted,
     telemetry,
@@ -366,6 +367,44 @@ async def test_a_plain_context_starts_a_new_conversation_each_run() -> None:
     assert first.output == "One." and second.output == "Two."
     assert app.session.kind == "empty"
     assert (await store.load_session()).kind == "empty"
+
+
+async def test_a_second_call_on_a_thread_starts_with_the_first_calls_history(
+    thread_storage: Storage,
+) -> None:
+    """A bound call's `history` holds the thread's saved conversation once `start()` returns, and
+    its next turn continues that conversation without repeating it."""
+    thread_id = (await thread_storage.threads.create_thread()).thread_id
+    model = FakeLLM(["First.", "Second."])
+
+    @asynccontextmanager
+    async def call() -> AsyncIterator[VoiceSession[None]]:
+        activation = await _core._core_ContextStores(thread_storage.threads).bound(
+            thread_id, "desk"
+        )
+        thread = Thread(thread_storage, thread_id, partition_key="desk")
+        store = ContextStore(activation=activation, thread=thread)
+        async with VoiceSession(llm=model, context=store.bind()) as session:
+            await session.start(Agent(name="desk", instructions="Help."))
+            yield session
+        store._close()
+
+    def said(history: llm.ChatContext) -> list[str | None]:
+        return [m.text_content for m in history.messages() if m.role != "system"]
+
+    async with call() as first:
+        assert said(first.history) == []
+        await first.generate_reply(user_input="hello")
+
+    async with call() as second:
+        assert said(second.history) == ["hello", "First."]
+        await second.generate_reply(user_input="again")
+
+    conversation = ["hello", "First.", "again", "Second."]
+    assert said(second.history) == conversation
+    assert said(model.requests[1]) == conversation[:3]
+    saved = await Thread(thread_storage, thread_id).partition("desk").history()
+    assert said(saved) == conversation
 
 
 @pytest.mark.parametrize("application", [None, object()], ids=["no context", "plain object"])
