@@ -1,10 +1,8 @@
 //! A task's durable stream on agentstore: the A2A events a task published, in order, each at an
 //! offset a reader resumes after. The stream's id is the task's (`AST_...`).
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use lk_agents_abi::Clock;
 use lk_agents_abi::storage::Unacknowledged;
 
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
@@ -35,8 +33,6 @@ pub struct TaskStreams {
     base: String,
     minter: TokenMinter,
     http: Client,
-    /// Bounds each request's wait.
-    clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for TaskStreams {
@@ -47,16 +43,11 @@ impl std::fmt::Debug for TaskStreams {
 
 impl TaskStreams {
     /// `base` is the streams collection, such as `https://host/v0/agentstore/streams`.
-    pub fn new(
-        base: impl Into<String>,
-        minter: TokenMinter,
-        http: Client,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
-        Self { base: base.into().trim_end_matches('/').to_owned(), minter, http, clock }
+    pub fn new(base: impl Into<String>, minter: TokenMinter, http: Client) -> Self {
+        Self { base: base.into().trim_end_matches('/').to_owned(), minter, http }
     }
 
-    /// `request`'s answer, its head and body, unless `limit` passes first on the clock. A `write`
+    /// `request`'s answer, its head and body, unless `limit` passes first. A `write`
     /// that fails once sent may have applied: it is `Uncertain`. A claimed append's `409
     /// Conflict` is an answer, its claim refused, not an error.
     async fn exchange(
@@ -67,25 +58,20 @@ impl TaskStreams {
         write: bool,
         claimed: bool,
     ) -> Result<Answer, StorageError> {
-        let exchange = async {
-            let response = send(request, write).await?;
-            let status = response.status();
-            let next = header(&response, NEXT_OFFSET);
-            let closed = header(&response, CLOSED).is_some_and(|v| v.eq_ignore_ascii_case("true"));
-            let refused = claimed && status == StatusCode::CONFLICT;
-            let body = if status == StatusCode::NO_CONTENT || refused {
-                Vec::new()
-            } else {
-                answered(response, task_id, write).await?
-            };
-            Ok(Answer { status, next, closed, body })
-        };
-        // A write dropped mid-request by the deadline is left Uncertain, and its stream is closed
-        // after it: an append carries its producer's sequence, so agentstore applies it once even
+        // The request's own timeout covers its answer's body too. A write it ends is left
+        // Uncertain: an append carries its producer's sequence, so agentstore applies it once even
         // when it did arrive, and no later append of that producer is attempted.
-        lk_agents_abi::timeout(&*self.clock, limit, exchange).await.unwrap_or_else(|_| {
-            Err(lost(write, format!("stream {task_id}: no answer within {limit:?}")))
-        })
+        let response = send(request.timeout(limit), write).await?;
+        let status = response.status();
+        let next = header(&response, NEXT_OFFSET);
+        let closed = header(&response, CLOSED).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let refused = claimed && status == StatusCode::CONFLICT;
+        let body = if status == StatusCode::NO_CONTENT || refused {
+            Vec::new()
+        } else {
+            answered(response, task_id, write).await?
+        };
+        Ok(Answer { status, next, closed, body })
     }
 
     /// One publisher's writer of `task_id`'s stream, which belongs to `thread_id`.
