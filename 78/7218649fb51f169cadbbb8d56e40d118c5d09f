@@ -1,0 +1,21 @@
+tests/smoke/test_native.py
+  s_bec001ba6a927b::t_a397a9b9b8fa74 232,234-241
+docs/voice-tasks.md
+  s_bec001ba6a927b::t_a397a9b9b8fa74 253
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "787218649fb51f169cadbbb8d56e40d118c5d09f",
+  "prompts": {},
+  "sessions": {
+    "s_bec001ba6a927b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29fb6-c94b-7ea1-b430-78cc430971eb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
