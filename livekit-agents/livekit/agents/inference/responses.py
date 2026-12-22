@@ -182,11 +182,12 @@ class LLM(llm.LLM):
         """
         super().__init__()
 
+        region_restriction = _resolve_region_restrictions(region_restrictions)
         lk_api_key, lk_api_secret = resolve_credentials(api_key, api_secret)
         self._opts = _LLMOptions(
             model=model,
             provider=_resolve_provider(provider=provider),
-            base_url=base_url if base_url else get_default_inference_url(),
+            base_url=base_url if base_url else get_default_inference_url(region_restriction),
             api_key=lk_api_key,
             api_secret=lk_api_secret,
             inference_class=inference_class,
@@ -194,7 +195,7 @@ class LLM(llm.LLM):
             prompt_cache_breakpoints=prompt_cache_breakpoints,
             use_websocket=use_websocket,
             reasoning=_reasoning_fields(reasoning) if is_given(reasoning) else NOT_GIVEN,
-            region_restriction=_resolve_region_restrictions(region_restrictions),
+            region_restriction=region_restriction,
         )
         self._check_reasoning()
         self._ws: ResponsesWebsocket | None = None

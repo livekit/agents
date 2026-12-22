@@ -96,11 +96,12 @@ class GeminiLiveDuplexModel(_GeminiLiveDuplexModel):
             raise ValueError(
                 "model must be provider-prefixed, for example 'google/gemini-live-duplex-1'"
             )
+        region_restriction = _resolve_region_restrictions(region_restrictions)
         resolved_api_key, resolved_api_secret = resolve_credentials(api_key, api_secret)
         super().__init__(
             # the gateway pins the model too; interaction.create names it as Google does
             model=model.split("/", 1)[1],
-            base_url=_interactions_url(base_url or get_default_inference_url()),
+            base_url=_interactions_url(base_url or get_default_inference_url(region_restriction)),
             voice=voice,
             language=language,
             thinking_level=thinking_level,
@@ -111,7 +112,7 @@ class GeminiLiveDuplexModel(_GeminiLiveDuplexModel):
         self._inference_opts = _InferenceOptions(
             model=model,
             provider=_resolve_provider(provider=provider),
-            region_restriction=_resolve_region_restrictions(region_restrictions),
+            region_restriction=region_restriction,
             api_key=resolved_api_key,
             api_secret=resolved_api_secret,
         )

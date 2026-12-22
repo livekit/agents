@@ -167,6 +167,7 @@ class RealtimeModel(_RealtimeModel):
                 "It has no effect on realtime sessions"
             )
 
+        region_restriction = _resolve_region_restrictions(region_restrictions)
         resolved_api_key, resolved_api_secret = resolve_credentials(api_key, api_secret)
 
         is_xai = model.startswith("xai/")
@@ -212,7 +213,7 @@ class RealtimeModel(_RealtimeModel):
             truncation=truncation,
             reasoning=reasoning,
             api_key="livekit-inference",
-            base_url=base_url or get_default_inference_url(),
+            base_url=base_url or get_default_inference_url(region_restriction),
             http_session=http_session,
             max_session_duration=resolved_max_session_duration,
             conn_options=conn_options,
@@ -231,7 +232,7 @@ class RealtimeModel(_RealtimeModel):
             _fish.apply_fish_capabilities(self, turn_detection_given=is_given(turn_detection))
         self._inference_opts = _InferenceOptions(
             provider=_resolve_provider(provider=provider),
-            region_restriction=_resolve_region_restrictions(region_restrictions),
+            region_restriction=region_restriction,
             api_key=resolved_api_key,
             api_secret=resolved_api_secret,
             is_xai=is_xai,

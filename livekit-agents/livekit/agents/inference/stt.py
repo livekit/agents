@@ -1023,7 +1023,10 @@ class STT(stt.STT):
             ),
         )
 
-        lk_base_url = base_url if is_given(base_url) else get_default_inference_url()
+        region_restriction = _resolve_region_restrictions(region_restrictions)
+        lk_base_url = (
+            base_url if is_given(base_url) else get_default_inference_url(region_restriction)
+        )
 
         lk_api_key = (
             api_key
@@ -1055,7 +1058,7 @@ class STT(stt.STT):
             api_secret=lk_api_secret,
             extra_kwargs=dict(extra_kwargs) if is_given(extra_kwargs) else {},
             fallback=fallback_models,
-            region_restriction=_resolve_region_restrictions(region_restrictions),
+            region_restriction=region_restriction,
             conn_options=conn_options if is_given(conn_options) else DEFAULT_API_CONNECT_OPTIONS,
             external_endpointing=external_endpointing,
         )
