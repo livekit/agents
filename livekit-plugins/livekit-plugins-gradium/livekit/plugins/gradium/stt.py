@@ -18,12 +18,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import collections
+import copy
 import dataclasses
 import json
 import os
 import weakref
 from dataclasses import dataclass
-from typing import Any, Literal, TypeAlias, get_args
+from typing import Any, Literal, TypeAlias, TypedDict, get_args
 
 import aiohttp
 
@@ -71,13 +72,54 @@ def _api_error(msg_data: dict[str, Any]) -> APIStatusError:
     )
 
 
+class STTKeywords(TypedDict, total=False):
+    """The `keywords` option of `STTJsonConfig`."""
+
+    # Terms to favor in the transcript. Matching is token by token, case and accent
+    # sensitive: split multi-word names and list each variant. Up to 500 words.
+    words: list[str]
+    # How strongly to favor them, from -6 to 6, in log-probability space; 3 is the
+    # recommended value, and a negative one de-boosts the words.
+    boost: float
+
+
+class STTJsonConfig(TypedDict, total=False):
+    """The model options of the setup message's `json_config` documented by Gradium.
+
+    The server may accept more: `extra_json_config` also takes a plain dict, so a key newer
+    than this plugin passes without a type change. A PEP 728 `extra_items=Any` TypedDict
+    would express both in one type, but mypy doesn't support it yet.
+    """
+
+    # Language of the audio, or "any" to detect it; on the translating models, the output
+    # language. The plugin always sends one, as the server rejects a setup without it:
+    # `target_language` when only that is set, else "en". `STT.stream(language=...)`
+    # overrides it for one stream. The transcripts report it as their language.
+    language: str
+    # Output language of the translating models, an alias of `language` for them; ignored by
+    # the others. `STT.stream(language=...)` overrides it too when it is set.
+    target_language: str
+    # Sampling temperature, from 0.0 (greedy) to 1.5.
+    temp: float
+    # From -4.0 to 4.0: negative emits text sooner, positive later.
+    padding_bonus: float
+    # Frames of audio, 80 ms each, the model waits for before emitting text: a higher delay
+    # gives a more accurate transcript, but words arrive later and the flush at the end of
+    # a turn has more to return. The range depends on the model; the server default is 10.
+    delay_in_frames: int
+    keywords: STTKeywords
+
+
 @dataclass
 class STTOptions:
     sample_rate: int = SUPPORTED_SAMPLE_RATE
     buffer_size_seconds: float = 0.08
     encoding: str = "pcm_s16le"
-    temperature: float | None = None
+    # Sent as the `language` key of json_config. Kept apart from `json_config` because
+    # `STT.stream(language=...)` overrides it and the transcripts report it.
     language: LanguageCode = LanguageCode("en")
+    # Every other key of the setup's json_config.
+    json_config: dict[str, Any] = dataclasses.field(default_factory=dict)
     vad_threshold: float = 0.9
     vad_bucket: int | None = 2
     # Positive VAD steps (80 ms each) since the trip, or since the last new word, that the
@@ -89,16 +131,90 @@ class STTOptions:
     # When to preview the words of the turn as a PREFLIGHT_TRANSCRIPT so the session can
     # start generating before the turn is finalized; None disables the preview.
     preflight_trigger: PreflightTrigger | None = "vad_trip"
-    # Words or phrases to favor in the transcript, such as product names or jargon.
-    keywords: list[str] | None = None
-    # How strongly to favor the keywords, the server defaults to 2.0.
-    keyword_boost: float | None = None
     # Lowest level of the server's log messages to receive; None asks for none.
     log_level: LogLevel | None = None
 
 
 # how long a failed end_of_stream write waits for the server's own close
 _STOP_WRITE_GRACE = 0.1
+
+
+def _merge_json_config(
+    extra_json_config: STTJsonConfig | dict[str, Any] | None,
+    *,
+    language: NotGivenOr[str],
+    temperature: float | None,
+    keywords: list[str] | None,
+    keyword_boost: float | None,
+) -> tuple[LanguageCode, dict[str, Any]]:
+    """Merge the deprecated option parameters into `extra_json_config`.
+
+    A parameter that is set wins over the key it maps to, with a warning when the two
+    disagree. Returns the language and the rest of the json_config, a deep copy, so later
+    changes to the caller's objects don't reach new streams.
+    """
+    config: dict[str, Any] = copy.deepcopy(dict(extra_json_config or {}))
+
+    def _deprecated(param: str, key: str) -> None:
+        logger.warning(
+            "deprecated Gradium STT parameter, set it in extra_json_config instead",
+            extra={"parameter": param, "json_config_key": key},
+        )
+
+    def _conflict(param: str, path: str) -> None:
+        # no values: keyword lists can hold customer names or proprietary terms
+        logger.warning(
+            "Gradium STT parameter overrides extra_json_config",
+            extra={"parameter": param, "json_config_key": path},
+        )
+
+    def _override(target: dict[str, Any], key: str, value: Any, param: str, path: str) -> None:
+        if key in target and target[key] != value:
+            _conflict(param, path)
+        target[key] = value
+
+    # the language always goes through LanguageCode, as the transcripts report it
+    extra_language = config.pop("language", None)
+    if is_given(language):
+        _deprecated("language", "language")
+        resolved = LanguageCode(language)
+        if extra_language is not None and LanguageCode(extra_language) != resolved:
+            _conflict("language", "language")
+    elif extra_language is not None:
+        resolved = LanguageCode(extra_language)
+    else:
+        # On a translating model `language` and `target_language` are aliases for the output
+        # language: with only the latter set, the "en" default would ask for two different
+        # outputs and the transcripts would report English. Other models ignore
+        # `target_language`, so it only replaces a default that was a guess anyway.
+        resolved = LanguageCode(config.get("target_language") or "en")
+
+    if temperature is not None:
+        _deprecated("temperature", "temp")
+        _override(config, "temp", temperature, "temperature", "temp")
+
+    if keywords is not None or keyword_boost is not None:
+        extra_keywords = config.get("keywords")
+        kw: dict[str, Any] = dict(extra_keywords) if isinstance(extra_keywords, dict) else {}
+        if keywords is not None:
+            _deprecated("keywords", "keywords")
+            _override(kw, "words", list(keywords), "keywords", "keywords.words")
+        if keyword_boost is not None:
+            _deprecated("keyword_boost", "keywords")
+            _override(kw, "boost", keyword_boost, "keyword_boost", "keywords.boost")
+        # as before the deprecation, no words sends no keywords, the boost alone is moot
+        if kw.get("words"):
+            config["keywords"] = kw
+        else:
+            config.pop("keywords", None)
+
+    # fail here, where the bad value was passed, rather than on every stream's connect
+    try:
+        json.dumps(config)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"extra_json_config is not JSON serializable: {e}") from e
+
+    return resolved, config
 
 
 class STT(stt.STT):
@@ -119,10 +235,11 @@ class STT(stt.STT):
         vad_start_threshold: float | None = None,
         preflight_trigger: PreflightTrigger | None = "vad_trip",
         temperature: float | None = None,
-        language: str = "en",
+        language: NotGivenOr[str] = NOT_GIVEN,
         keywords: list[str] | None = None,
         keyword_boost: float | None = None,
         log_level: LogLevel | None = None,
+        extra_json_config: STTJsonConfig | dict[str, Any] | None = None,
     ):
         """
         Create a Gradium STT.
@@ -150,6 +267,23 @@ class STT(stt.STT):
                 unknown or deprecated setup option: the lowest level to receive ("debug",
                 "info", "warning" or "error"). They are written to the
                 `livekit.plugins.gradium` logger at their own level. Off by default.
+            extra_json_config: The model options of the setup message's `json_config`,
+                such as `{"language": "fr", "delay_in_frames": 16}`. `STTJsonConfig`
+                documents the known keys; any other key is sent as given, for options
+                newer than this plugin. The server validates the keys it knows and ignores
+                the others, so check the spelling. `language` defaults to
+                `target_language` when that is set, as the two name the output language of
+                the translating models, else to "en". Raises
+                `ValueError` if the config is not JSON serializable.
+            temperature: Deprecated, use `extra_json_config={"temp": ...}`.
+            language: Deprecated, use `extra_json_config={"language": ...}`, or
+                `stream(language=...)` for a single stream.
+            keywords: Deprecated, use `extra_json_config={"keywords": {"words": [...]}}`.
+            keyword_boost: Deprecated, use
+                `extra_json_config={"keywords": {"words": [...], "boost": ...}}`.
+
+            A deprecated parameter that is set takes precedence over the key it maps to in
+            `extra_json_config`, with a warning when the two disagree.
         """
         if preflight_trigger is not None and preflight_trigger not in get_args(PreflightTrigger):
             raise ValueError(
@@ -196,6 +330,14 @@ class STT(stt.STT):
         self._model_endpoint = model_endpoint
         self._model_name = model_name
 
+        resolved_language, json_config = _merge_json_config(
+            extra_json_config,
+            language=language,
+            temperature=temperature,
+            keywords=keywords,
+            keyword_boost=keyword_boost,
+        )
+
         self._opts = STTOptions(
             sample_rate=sample_rate,
             buffer_size_seconds=buffer_size_seconds,
@@ -204,10 +346,8 @@ class STT(stt.STT):
             vad_confirm_steps=vad_confirm_steps,
             vad_start_threshold=vad_start_threshold,
             preflight_trigger=preflight_trigger,
-            temperature=temperature,
-            language=LanguageCode(language),
-            keywords=list(keywords) if keywords is not None else None,
-            keyword_boost=keyword_boost,
+            language=resolved_language,
+            json_config=json_config,
             log_level=log_level,
         )
 
@@ -249,6 +389,13 @@ class STT(stt.STT):
         config = dataclasses.replace(self._opts)
         if is_given(language):
             config.language = LanguageCode(language)
+            if "target_language" in config.json_config:
+                # an alias of `language` on the translating models: overriding only one would
+                # ask for two output languages; the other models ignore it
+                config.json_config = {
+                    **config.json_config,
+                    "target_language": config.language.language,
+                }
         stream = SpeechStream(
             stt=self,
             conn_options=conn_options,
@@ -716,27 +863,29 @@ class SpeechStream(stt.SpeechStream):
                     await ws.close()
 
     async def _connect_ws(self) -> aiohttp.ClientWebSocketResponse:
-        ws = await self._session.ws_connect(
-            self._model_endpoint, headers=ws_headers(self._api_key), autoping=False
-        )
-
-        # Build and send the setup payload as the first message
+        # Build the setup payload, the first message, before opening the socket: a
+        # serialization error then leaves no socket behind
         setup_msg: dict[str, Any] = {
             "type": "setup",
             "model_name": self._model_name,
             "input_format": "pcm",
         }
-        json_config: dict[str, Any] = {"language": self._opts.language.language}
-        if self._opts.temperature is not None:
-            json_config["temp"] = self._opts.temperature
-        if self._opts.keywords:
-            keywords: dict[str, Any] = {"words": self._opts.keywords}
-            if self._opts.keyword_boost is not None:
-                keywords["boost"] = self._opts.keyword_boost
-            json_config["keywords"] = keywords
-        setup_msg["json_config"] = json_config
+        setup_msg["json_config"] = {
+            "language": self._opts.language.language,
+            **self._opts.json_config,
+        }
         if self._opts.log_level is not None:
             setup_msg["log_level"] = self._opts.log_level
 
-        await ws.send_str(json.dumps(setup_msg))
+        setup_payload = json.dumps(setup_msg)
+
+        ws = await self._session.ws_connect(
+            self._model_endpoint, headers=ws_headers(self._api_key), autoping=False
+        )
+        try:
+            await ws.send_str(setup_payload)
+        except BaseException:
+            # the caller only closes a socket it got back
+            await ws.close()
+            raise
         return ws
