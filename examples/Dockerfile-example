@@ -1,50 +1,52 @@
-# This is an example Dockerfile that builds a minimal container for running LK Agents
 # syntax=docker/dockerfile:1
-ARG PYTHON_VERSION=3.11.6
-FROM python:${PYTHON_VERSION}-slim
+#
+# Shared Dockerfile for every example under examples/. Byte-identical
+# across the tree — each example's entry script is named `agent.py`,
+# so there's no per-example variation left.
+ARG PYTHON_VERSION=3.13
+FROM python:${PYTHON_VERSION}-slim AS base
 
-# Prevents Python from writing pyc files.
-ENV PYTHONDONTWRITEBYTECODE=1
-
-# Keeps Python from buffering stdout and stderr to avoid situations where
-# the application crashes without emitting any logs due to buffering.
 ENV PYTHONUNBUFFERED=1
 
-# Create a non-privileged user that the app will run under.
-# See https://docs.docker.com/develop/develop-images/dockerfile_best-practices/#user
+COPY --from=ghcr.io/astral-sh/uv:0.13.4 /uv /usr/local/bin/uv
+
 ARG UID=10001
 RUN adduser \
     --disabled-password \
     --gecos "" \
-    --home "/home/appuser" \
+    --home "/app" \
     --shell "/sbin/nologin" \
     --uid "${UID}" \
     appuser
 
-# Install gcc, g++ and other build dependencies.
-RUN apt-get update && \
-    apt-get install -y \
+RUN apt-get update && apt-get install -y \
+    git \
+    git-lfs \
     gcc \
     g++ \
     python3-dev \
-    libglib2.0-0 \
-    && rm -rf /var/lib/apt/lists/*
+  && rm -rf /var/lib/apt/lists/*
 
+# Enable git-lfs so git dependencies smudge LFS-tracked binaries
+# (e.g. silero's bundled VAD onnx) instead of leaving pointer files.
+# --system so the unprivileged appuser below inherits the filters.
+RUN git lfs install --system
+
+WORKDIR /app
 USER appuser
 
-RUN mkdir -p /home/appuser/.cache
-RUN chown -R appuser /home/appuser/.cache
+# The example directory is the whole build context, so pyproject.toml has to
+# resolve on its own here — no workspace, no lockfile. A deploy from this repo
+# repoints the livekit-* dependencies at the ref being deployed first:
+#   python scripts/pin_example_to_ref.py examples/<name> --ref <git-ref>
+COPY pyproject.toml ./
+RUN uv sync --no-cache
+ENV PATH="/app/.venv/bin:${PATH}"
 
-WORKDIR /home/appuser
-
-COPY requirements.txt .
-RUN python -m pip install --user --no-cache-dir -r requirements.txt
-
-# ensure that any dependent models are downloaded at build-time
+# Pre-download model weights plugins ship (silero VAD, turn-detector, …)
+# so the container is ready to take traffic without a cold-download stall.
 RUN python -m livekit.agents download-files
 
 COPY . .
 
-# Run the application.
-ENTRYPOINT ["python", "myagent.py"]
-CMD ["start"]
+CMD ["python", "agent.py", "start"]

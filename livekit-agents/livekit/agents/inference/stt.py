@@ -551,6 +551,34 @@ def _required_sample_rate(model: NotGivenOr[STTModels | str]) -> int | None:
     return None
 
 
+# AssemblyAI retires these on 2027-02-01 and routes universal-streaming to a model it
+# advises against for voice agents.
+# UPDATE_ALL_INSTANCES(ASSEMBLYAI_RETIRING_STT): livekit-plugins-assemblyai stt.py
+_ASSEMBLYAI_RETIREMENT_DATE = "2027-02-01"
+_DEPRECATED_MODELS: dict[str, str] = {
+    "assemblyai/universal-streaming": "assemblyai/assemblyai-stt-3-7-realtime-agent",
+    "assemblyai/universal-streaming-multilingual": "assemblyai/assemblyai-stt-3-7-realtime-agent",
+    "assemblyai/universal-3-5-pro": "assemblyai/assemblyai-stt-3-7-realtime-agent",
+}
+
+
+def _warn_if_deprecated(model: NotGivenOr[STTModels | str]) -> None:
+    if not (is_given(model) and isinstance(model, str)):
+        return
+    replacement = _DEPRECATED_MODELS.get(model)
+    if replacement is not None:
+        logger.warning(
+            "STT model is deprecated; after its retirement date LiveKit Inference serves it "
+            "with the replacement model, billed at the replacement's price",
+            extra={
+                "model": model,
+                "replacement_model": replacement,
+                "retirement_date": _ASSEMBLYAI_RETIREMENT_DATE,
+                "hint": f"use model='{replacement}'",
+            },
+        )
+
+
 def _warn_if_sample_rate_refused(model: NotGivenOr[STTModels | str], sample_rate: int) -> None:
     required = _required_sample_rate(model)
     if required is not None and sample_rate != required:
@@ -953,6 +981,8 @@ class STT(stt.STT):
         models = [model]
         if is_given(fallback_models):
             models.extend(item["model"] for item in fallback_models)
+        for item in models:
+            _warn_if_deprecated(item)
         aligned_transcript: Literal["word", False] = (
             "word" if all(_aligned_transcript_for_model(item) for item in models) else False
         )
@@ -1097,6 +1127,7 @@ class STT(stt.STT):
                 if is_given(parsed_language) and not is_given(language):
                     language = parsed_language
 
+            _warn_if_deprecated(model)
             self._opts.model = model
             self._vad = _resolve_vad_for_model(
                 model,

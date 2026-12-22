@@ -222,3 +222,89 @@ async def test_human_agent_room_token_is_signed_here_in_key_mode(
     assert "name" not in payload
     assert payload["video"] == _HUMAN_AGENT_ROOM_GRANTS
     assert worker.claims == []
+
+
+# -- the caller's session closes mid-transfer (the caller hung up on hold)
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("phase", ["ringing", "briefing"])
+async def test_session_close_ends_the_human_agent_leg(
+    monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    from livekit.agents import Agent, AgentSession
+    from livekit.agents.llm import ToolError
+
+    from .fake_llm import FakeLLM
+
+    monkeypatch.setattr(
+        warm_transfer,
+        "BackgroundAudioPlayer",
+        lambda *a, **k: Mock(start=AsyncMock(), aclose=AsyncMock()),
+    )
+    monkeypatch.setattr(
+        warm_transfer, "get_job_context", lambda: SimpleNamespace(room=Mock(name="caller-room"))
+    )
+
+    dialing = asyncio.Event()
+    answered = asyncio.Event()
+    dial_cancelled = asyncio.Event()
+    human_agent_sess = Mock(name="human_agent_session")
+
+    async def dial(self: WarmTransferTask) -> Any:
+        dialing.set()
+        try:
+            # create_sip_participant(wait_until_answered=True) holds here while it rings
+            await answered.wait()
+        except asyncio.CancelledError:
+            dial_cancelled.set()
+            raise
+        return human_agent_sess
+
+    monkeypatch.setattr(WarmTransferTask, "_dial_human_agent", dial)
+
+    class Caller(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="caller agent")
+            self.error: ToolError | None = None
+            self.transfer = create_task("sip")
+
+        async def on_enter(self) -> None:
+            try:
+                await self.transfer
+            except ToolError as e:
+                self.error = e
+
+    session = AgentSession(llm=FakeLLM())
+    caller = Caller()
+    await session.start(caller)
+    await asyncio.wait_for(dialing.wait(), timeout=5)
+    hold_audio = caller.transfer._hold_audio_handle
+    assert hold_audio is not None
+    if phase == "briefing":
+        answered.set()
+
+        async def session_taken() -> None:
+            while caller.transfer._human_agent_sess is None:  # on_enter takes the session
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(session_taken(), timeout=5)
+
+    # the close must not wait for the human agent to pick up
+    await asyncio.wait_for(session.aclose(), timeout=5)
+
+    if phase == "ringing":
+        assert dial_cancelled.is_set()
+        human_agent_sess.shutdown.assert_not_called()
+    else:
+        human_agent_sess.shutdown.assert_called_once()
+    assert isinstance(caller.error, ToolError)
+    hold_audio.stop.assert_called_once()
+
+
+async def test_cancel_before_the_transfer_starts_completes_it() -> None:
+    task = create_task("sip")
+
+    task.cancel()
+
+    assert task.done()

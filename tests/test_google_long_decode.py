@@ -132,6 +132,7 @@ class TestModelDetection:
             ("gemini-4-carbon", True),
             ("gemini-4-hydrogen", True),
             ("gemini-4-neon", True),
+            ("gemini-helium", True),
             ("gemini-3-pro-preview", False),
             ("gemini-2.5-flash", False),
             ("gemma-4-27b-it", False),
@@ -248,6 +249,11 @@ class TestRequestShaping:
         extra = await _request_config(_llm())
         assert extra["max_output_tokens"] == LONG_DECODE_MIN_OUTPUT_TOKENS
 
+    async def test_helium_is_shaped_like_gemini_4(self) -> None:
+        extra = await _request_config(_llm("gemini-helium", temperature=0.8))
+        assert "temperature" not in extra
+        assert extra["max_output_tokens"] == LONG_DECODE_MIN_OUTPUT_TOKENS
+
     async def test_an_explicit_ceiling_is_left_alone(self) -> None:
         # a voice agent wanting short replies keeps them; the risk is logged, not overridden
         extra = await _request_config(_llm(max_output_tokens=256))
@@ -265,7 +271,9 @@ class TestRequestShaping:
         assert cfg.thinking_budget is None
         assert cfg.thinking_level == types.ThinkingLevel.HIGH
 
-    @pytest.mark.parametrize("model", ["gemini-4-hydrogen", "gemini-4-neon"])
+    @pytest.mark.parametrize(
+        "model", ["gemini-4-hydrogen", "gemini-4-neon", "gemini-helium", "gemini-4-helium"]
+    )
     @pytest.mark.parametrize("level", ["xhigh", "XHIGH"])
     async def test_xhigh_goes_out_upper_case_where_supported(self, model: str, level: str) -> None:
         extra = await _request_config(
@@ -278,7 +286,9 @@ class TestRequestShaping:
         "thinking_config",
         [{"thinking_level": "xhigh"}, types.ThinkingConfig(thinking_level="xhigh")],
     )
-    @pytest.mark.parametrize("model", ["gemini-4-hydrogen", "gemini-4-neon"])
+    @pytest.mark.parametrize(
+        "model", ["gemini-4-hydrogen", "gemini-4-neon", "gemini-helium", "gemini-4-helium"]
+    )
     async def test_a_per_call_xhigh_goes_out_upper_case_where_supported(
         self, model: str, thinking_config: types.ThinkingConfigOrDict
     ) -> None:
@@ -297,6 +307,14 @@ class TestRequestShaping:
     ) -> None:
         with pytest.raises(ValueError, match="xhigh"):
             await _request_config(_llm(), extra_kwargs={"thinking_config": thinking_config})
+
+    @pytest.mark.parametrize("level", ["minimal", "MINIMAL"])
+    async def test_minimal_goes_out_upper_case_on_helium(self, level: str) -> None:
+        extra = await _request_config(
+            _llm("gemini-helium", thinking_config=types.ThinkingConfig(thinking_level=level))
+        )
+        cfg = extra["thinking_config"]
+        assert cfg.model_dump(mode="json", exclude_none=True) == {"thinking_level": "MINIMAL"}
 
     @pytest.mark.parametrize("model", [ARGON, "gemini-4-carbon", "gemini-3-pro-preview"])
     def test_xhigh_is_rejected_where_unsupported(self, model: str) -> None:
