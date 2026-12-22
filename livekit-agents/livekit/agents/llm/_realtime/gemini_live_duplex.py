@@ -26,6 +26,8 @@ import numpy as np
 from livekit import rtc
 from livekit.agents import APIConnectionError, APIError, LanguageCode, llm, utils
 from livekit.agents.log import logger
+from livekit.agents.metrics import RealtimeModelMetrics
+from livekit.agents.metrics.base import Metadata
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -90,8 +92,9 @@ _MAX_INLINED_SCHEMA_DEPTH = 64
 # the model's own silence: digital zeros at connect, then noise up to this RMS between turns.
 # An adaptive gate would learn the zeros as its floor and never close on the noise.
 _OUTPUT_SILENCE_RMS = 0.0007
-# events for the interaction a dropped connection carried; the next one never issued them
-_STALE_ON_RECONNECT = frozenset({"input.audio.append", "input.video.append"})
+# events for the interaction a dropped connection carried: the next one never heard that input,
+# and is created with the tools an update carried
+_STALE_ON_RECONNECT = frozenset({"input.audio.append", "input.video.append", "interaction.update"})
 
 DEFAULT_IMAGE_ENCODE_OPTIONS = images.EncodeOptions(
     format="JPEG",
@@ -108,6 +111,8 @@ lk_google_debug = resolve_env_int("LK_GOOGLE_DEBUG")
 class _Transcript:
     source: Literal["user", "model"]
     message_id: str
+    # the turn's place in the history, filled in when it ends
+    item: llm.ChatMessage
     text: str = ""
     started_at: float = field(default_factory=time.time)
 
@@ -141,9 +146,9 @@ class GeminiLiveDuplexModel(llm.DuplexModel):
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
         """
-        Instructions, voice and tools are fixed once the session starts: the API has no
-        mid-session update, no context seeding, and no text input, so the model greets the caller
-        only if its instructions tell it to.
+        Instructions, voice and provider tools are fixed once the session starts; function tools
+        can change. The model takes no text mid-session: the conversation so far is seeded when an
+        interaction is created, and the model greets the caller only if its instructions say to.
 
         Args:
             model: Model name, sent as ``models/<model>``.
@@ -163,9 +168,13 @@ class GeminiLiveDuplexModel(llm.DuplexModel):
                 user_transcription=True,
                 # the bundled reasoning model speaks the result of a call on its own
                 auto_tool_reply_generation=True,
+                # the reasoning model waits on the result, so it goes out as soon as the tool
+                # returns rather than after the filler that carried the call
+                eager_tool_outputs=True,
                 mutable_chat_context=False,
                 mutable_instructions=False,
-                mutable_tools=False,
+                # function tools can change mid-session; Google Search and instructions cannot
+                mutable_tools=True,
             )
         )
         if is_given(language) and LanguageCode(language) != LanguageCode(_SUPPORTED_LANGUAGE):
@@ -243,7 +252,7 @@ class GeminiLiveDuplexSession(
             INPUT_SAMPLE_RATE, NUM_CHANNELS, samples_per_channel=_KEEPALIVE_SAMPLES
         )
 
-        # interaction.create carries the whole configuration; nothing changes after it
+        # interaction.create carries the whole configuration; only function tools change after it
         self._create_sent = False
         self._created_fut: asyncio.Future[None] = asyncio.Future()
         self._interaction_id: str | None = None
@@ -266,8 +275,12 @@ class GeminiLiveDuplexSession(
         # the framework's call_id of each queued result, by the interaction's
         self._result_lk_ids: dict[str, str] = {}
         self._tools_warned = False
-        # the tools interaction.create carried, as compared by _update_tools
-        self._sent_tools: set[str] = set()
+        # the conversation so far, seeded into every interaction this session creates
+        self._history = llm.ChatContext.empty()
+        # the server announced it will close the connection; that close is no failure
+        self._draining = False
+        # the interaction's cumulative usage as last reported
+        self._usage: dict[str, Any] = {}
         self._reconnecting = False
         # the main task is connecting or backing off, so closing need not wait for it
         self._between_interactions = True
@@ -297,7 +310,10 @@ class GeminiLiveDuplexSession(
         ):
             event["tools"] = tools
         self._tools_warned = True
-        self._sent_tools = _tool_set(tools)
+        # a new interaction knows nothing of the conversation unless it is told at creation
+        if steps := _input_steps(self._history):
+            event["input"] = steps
+            event["input_mode"] = "silent"
 
         generation_config: dict[str, Any] = {}
         if self._opts.voice or self._opts.language:
@@ -341,15 +357,24 @@ class GeminiLiveDuplexSession(
                 except APIError as e:
                     self._between_interactions = True
                     created_at, self._created_at = self._created_at, None
+                    draining, self._draining = self._draining, False
+                    if self._closing:
+                        # the framework is done with the session; there is nothing to retry for
+                        return
                     if (
                         created_at is not None
                         and time.perf_counter() - created_at >= _STABLE_INTERACTION
                     ):
                         self._num_retries = 0
+                    if draining and created_at is not None:
+                        # the server retired the connection; a new interaction picks up the
+                        # conversation at once, with no retry spent
+                        logger.info("Gemini Live Duplex moving to a new interaction")
+                        self._reconnecting = True
+                        self._drop_interaction(lost=True)
+                        self._created_fut = asyncio.Future()
+                        continue
                     retries_left = 0 < max_retries and self._num_retries < max_retries
-                    if self._closing:
-                        # the framework is done with the session; there is nothing to retry for
-                        return
                     if not (e.retryable and retries_left):
                         self._emit_error(e, recoverable=False)
                         if e.retryable and max_retries > 0:
@@ -415,10 +440,11 @@ class GeminiLiveDuplexSession(
         )
 
     def _reset_for_reconnect(self) -> None:
-        # there is no session resumption: a new connection is a new interaction, starting over
+        # a new connection is a new interaction, seeded with the conversation's text; what it
+        # heard and the calls it had open are gone
         logger.warning(
-            "Gemini Live Duplex reconnected as a new interaction; the model does not remember "
-            "the conversation so far",
+            "Gemini Live Duplex reconnected as a new interaction; it knows the conversation so "
+            "far, but not calls still running",
             extra={"interaction_id": self._interaction_id},
         )
         self._bstream.clear()
@@ -626,9 +652,11 @@ class GeminiLiveDuplexSession(
                 self._reconnecting = False
                 self._reset_for_reconnect()
                 self.emit("session_reconnected", llm.RealtimeSessionReconnectedEvent())
-            self._interaction_id = (
-                event.get("interaction_id") or event.get("id") or self._interaction_id
-            )
+            interaction_id = event.get("interaction_id") or event.get("id") or self._interaction_id
+            if interaction_id != self._interaction_id:
+                # usage is cumulative per interaction, so a new one counts from zero
+                self._usage = {}
+            self._interaction_id = interaction_id
             if self._created_at is None:
                 self._created_at = time.perf_counter()
             if not self._created_fut.done():
@@ -648,10 +676,17 @@ class GeminiLiveDuplexSession(
             self._handle_function_call(event)
         elif etype == "error":
             self._handle_error(event)
-        elif etype in ("output.audio.start", "interaction.status_update"):
-            logger.debug(
-                "Gemini Live Duplex event", extra={"type": etype, "status": event.get("status")}
-            )
+        elif etype == "interaction.requires_reconnection":
+            # a clean close follows; the next interaction is seeded with the conversation
+            logger.debug("Gemini Live Duplex connection is draining")
+            self._draining = True
+        elif etype in (
+            "interaction.status_update",
+            "interaction.completed",
+            "interaction.cancelled",
+        ):
+            if isinstance(usage := event.get("usage"), dict):
+                self._handle_usage(usage, cancelled=etype == "interaction.cancelled")
         elif lk_google_debug:
             logger.debug("unhandled Gemini Live Duplex event", extra={"type": etype})
 
@@ -684,7 +719,12 @@ class GeminiLiveDuplexSession(
         elif (previous := self._transcripts.pop(transcript_id, None)) is not None:
             self._end_transcript(previous)
         transcript = self._transcripts[transcript_id] = _Transcript(
-            source=source, message_id=utils.shortuuid("speech_")
+            source=source,
+            message_id=utils.shortuuid("speech_"),
+            # placed when it starts, so overlapping turns keep the order they were spoken in
+            item=self._history.add_message(
+                role="user" if source == "user" else "assistant", content=[]
+            ),
         )
         if transcript.source == "user":
             self.emit("input_speech_started", llm.InputSpeechStartedEvent())
@@ -713,6 +753,8 @@ class GeminiLiveDuplexSession(
             self.emit("transcript_delta", llm.DuplexOutputTranscriptDelta(text=text))
 
     def _end_transcript(self, transcript: _Transcript) -> None:
+        if text := transcript.text.strip():
+            transcript.item.content = [text]
         if transcript.source != "user":
             return
         if transcript.text:
@@ -742,14 +784,13 @@ class GeminiLiveDuplexSession(
         lk_call_id = utils.shortuuid("call_")
         self._calls[lk_call_id] = (call_id, self._epoch)
         arguments = event.get("arguments")
-        self.emit(
-            "function_call",
-            llm.FunctionCall(
-                call_id=lk_call_id,
-                name=name,
-                arguments=arguments if isinstance(arguments, str) else json.dumps(arguments or {}),
-            ),
+        fnc_call = llm.FunctionCall(
+            call_id=lk_call_id,
+            name=name,
+            arguments=arguments if isinstance(arguments, str) else json.dumps(arguments or {}),
         )
+        self._history.items.append(fnc_call)
+        self.emit("function_call", fnc_call)
 
     def _handle_error(self, event: dict[str, Any]) -> None:
         error = event.get("error", event)
@@ -764,6 +805,58 @@ class GeminiLiveDuplexSession(
         if kind != "request":
             raise api_error
         self._emit_error(api_error, recoverable=True)
+
+    def _handle_usage(self, usage: dict[str, Any], *, cancelled: bool) -> None:
+        # reported cumulatively per interaction, so only the delta goes to the collectors
+        previous, self._usage = self._usage, usage
+
+        def _delta(key: str) -> int:
+            now, before = usage.get(key), previous.get(key)
+            if not isinstance(now, (int, float)):
+                return 0
+            return max(0, int(now) - (int(before) if isinstance(before, (int, float)) else 0))
+
+        def _by_modality(key: str) -> dict[str, int]:
+            tokens = {"audio_tokens": 0, "text_tokens": 0, "image_tokens": 0}
+            for counts, sign in ((usage.get(key), 1), (previous.get(key), -1)):
+                for entry in counts if isinstance(counts, list) else []:
+                    name = f"{str(entry.get('modality', '')).lower()}_tokens"
+                    if name in tokens and isinstance(entry.get("tokens"), int):
+                        tokens[name] += sign * entry["tokens"]
+            return {name: max(0, n) for name, n in tokens.items()}
+
+        # duplex bills per second of the session, with video at its own rate
+        seconds = _delta("total_audio_seconds") + _delta("total_audio_video_seconds")
+        # thoughts and tool prompts bill as output and input, and count in the total
+        input_tokens = _delta("total_input_tokens") + _delta("total_tool_use_tokens")
+        output_tokens = _delta("total_output_tokens") + _delta("total_thought_tokens")
+        total_tokens = _delta("total_tokens")
+        if not (seconds or input_tokens or output_tokens or total_tokens):
+            return
+        self.emit(
+            "metrics_collected",
+            RealtimeModelMetrics(
+                timestamp=time.time(),
+                request_id=self._interaction_id or "",
+                label=self._duplex_model_impl.label,
+                session_duration=float(seconds),
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=total_tokens,
+                cancelled=cancelled,
+                input_token_details=RealtimeModelMetrics.InputTokenDetails(
+                    **_by_modality("input_tokens_by_modality"),
+                    cached_tokens=_delta("total_cached_tokens"),
+                ),
+                output_token_details=RealtimeModelMetrics.OutputTokenDetails(
+                    **_by_modality("output_tokens_by_modality")
+                ),
+                metadata=Metadata(
+                    model_name=self._duplex_model_impl.model,
+                    model_provider=self._duplex_model_impl.provider,
+                ),
+            ),
+        )
 
     def _emit_error(self, error: Exception, recoverable: bool) -> None:
         self.emit(
@@ -893,24 +986,32 @@ class GeminiLiveDuplexSession(
 
     async def _update_tools(self, tools: list[llm.Tool]) -> None:
         new_tools = llm.ToolContext(tools)
-        # compared as sent, so a changed schema or provider tool counts too
-        if self._create_sent and (
-            _tool_set(
-                _build_tools(
-                    new_tools.flatten(), warn=False, provider_tool=self._provider_tool_schema
+        if self._create_sent and new_tools != self._tools:
+            # the server refuses to add or remove a hosted tool mid-session
+            if {t.id for t in new_tools.provider_tools} != {
+                t.id for t in self._tools.provider_tools
+            }:
+                raise llm.RealtimeError(
+                    "Gemini Live Duplex hosted tools such as Google Search are immutable after "
+                    "the interaction starts; only function tools can change"
                 )
+            tools_wire = _build_tools(
+                new_tools.flatten(), warn=False, provider_tool=self._provider_tool_schema
             )
-            != self._sent_tools
-        ):
-            raise llm.RealtimeError(
-                "Gemini Live Duplex tools are immutable after the interaction starts"
-            )
+            self.send_event({"event_type": "interaction.update", "tools": tools_wire})
         self._tools = new_tools
 
     async def _append_items(self, items: list[llm.ChatItem]) -> None:
-        # tool results answer the model's calls; there is no other way to add to its context
+        # tool results answer the model's calls; before the interaction exists, the conversation
+        # seeds it, and after that there is no other way to add to its context
         dropped: list[str] = []
         for item in items:
+            if not self._create_sent and (
+                isinstance(item, (llm.FunctionCall, llm.FunctionCallOutput))
+                or (isinstance(item, llm.ChatMessage) and item.role in ("user", "assistant"))
+            ):
+                self._history.items.append(item)
+                continue
             if isinstance(item, llm.FunctionCallOutput) and (self._closing or self._msg_ch.closed):
                 call = self._calls.pop(item.call_id, None)
                 _log_dropped_result(item.name, item.call_id, call[0] if call else None, lost=False)
@@ -920,6 +1021,7 @@ class GeminiLiveDuplexSession(
                     _log_dropped_result(item.name, item.call_id, call_id, lost=True)
                     continue
                 self._result_lk_ids[call_id] = item.call_id
+                self._history.items.append(item)
                 if not item.reply_required:
                     logger.warning(
                         "a tool result wants no reply, but Gemini Live Duplex may speak about it "
@@ -1007,9 +1109,36 @@ def _log_dropped_result(
         )
 
 
-def _tool_set(tools: list[dict[str, Any]]) -> set[str]:
-    """The tools as sent, in any order."""
-    return {json.dumps(t, sort_keys=True) for t in tools}
+def _input_steps(chat_ctx: llm.ChatContext) -> list[dict[str, Any]]:
+    """The conversation as the ``input`` steps that seed a new interaction."""
+    outputs = {
+        item.call_id: item for item in chat_ctx.items if isinstance(item, llm.FunctionCallOutput)
+    }
+    steps: list[dict[str, Any]] = []
+    for item in chat_ctx.items:
+        if isinstance(item, llm.ChatMessage) and (text := (item.text_content or "").strip()):
+            kind = "user_input" if item.role == "user" else "model_output"
+            steps.append({"type": kind, "content": [{"type": "text", "text": text}]})
+        elif isinstance(item, llm.FunctionCall) and (output := outputs.get(item.call_id)):
+            # a call goes in only with its result, as the new interaction never ran it
+            steps.append(
+                {
+                    "type": "function_call",
+                    "id": item.call_id,
+                    "name": item.name,
+                    "arguments": _to_result(item.arguments or "{}"),
+                }
+            )
+            steps.append(
+                {
+                    "type": "function_result",
+                    "call_id": item.call_id,
+                    "name": item.name,
+                    "is_error": output.is_error,
+                    "result": _to_result(output.output),
+                }
+            )
+    return steps
 
 
 _SCHEMA_DEFS = ("$defs", "definitions")
