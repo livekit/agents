@@ -391,11 +391,13 @@ async def test_a_dropped_stream_resumes_on_another_server_from_its_cursor(
     """A caller drops A's stream after the progress update; B resumes from that cursor, waits for
     the rest while the task runs, and ends at its terminal status. The resumed events are the
     stream's, read from the start, after the cursor: none lost, none twice."""
-    release = asyncio.Event()
+    halfway, finish = asyncio.Event(), asyncio.Event()
 
     async def handler(ctx: A2ASessionContext) -> str:
         await ctx.update("working on it")
-        await release.wait()
+        await halfway.wait()
+        await ctx.update("halfway")
+        await finish.wait()
         return "done"
 
     http_a, http_b = await two_servers(handler)
@@ -417,10 +419,18 @@ async def test_a_dropped_stream_resumes_on_another_server_from_its_cursor(
     assert cursor is not None and all(c is not None for c, _ in seen)
 
     params = {"id": task_id, "contextId": ctx_id, "offset": cursor}
-    resumed = asyncio.create_task(collect(http_b, "SubscribeToTask", params))
-    await asyncio.sleep(0.5)
-    release.set()
-    rest = await asyncio.wait_for(resumed, 30)
+    rest: list[tuple[str | None, dict[str, Any]]] = []
+
+    async def follow() -> None:
+        async with aclosing(sse(http_b, "SubscribeToTask", params)) as events:
+            async for event in events:
+                rest.append(event)
+                # B reached the stream's end: what the task says from here, B follows live.
+                finish.set()
+
+    resumed = asyncio.create_task(follow())
+    halfway.set()
+    await asyncio.wait_for(resumed, 30)
     replay = await collect(http_b, "SubscribeToTask", {"id": task_id, "contextId": ctx_id})
 
     assert [c for c, _ in replay] == [f"{i:016d}" for i in range(1, len(replay) + 1)]

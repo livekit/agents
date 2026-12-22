@@ -78,3 +78,41 @@ async fn a_closed_or_slow_observer_cannot_produce_a_successful_exact_handoff() {
         assert!(receiver.recv().await.is_none(), "a refused exact frame was still handed off");
     }
 }
+
+/// With a stream, an exact output for a live observer is kept and succeeds; one for an observer
+/// that closed fails and is not kept, so no replay says what its source will say again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_exact_output_succeeds_and_a_refused_one_is_not_kept() {
+    let store = lk_agents_storage::testing::Backend::streaming_store().await;
+    let streams = store.namespace.task_streams().await.unwrap().unwrap();
+    let env = lk_agents_net::env::ProcessEnv::current_runtime();
+    let spawner = (env.spawner)().unwrap();
+    let owner = store.namespace.a2a_tasks();
+    for closed in [false, true] {
+        let (sender, mut receiver) = outbox(8);
+        let task_id = format!("AST_exact_{closed}");
+        let keeping = Keeping {
+            streams: streams.clone(),
+            spawner: &*spawner,
+            owner: &owner,
+            clock: env.clock.clone(),
+        };
+        let publisher = Publisher::new(
+            JsonRpcId::Number(1),
+            "AT_trip".into(),
+            None,
+            Some(sender),
+            Some(keeping),
+        );
+        publisher.accepted(&TaskRow { task_id: task_id.clone(), ..task() }).await;
+        receiver.recv().await.unwrap().unwrap();
+        if closed {
+            receiver.close();
+        }
+        assert_eq!(publisher.exact(&task_id, &exact()).await.is_ok(), !closed);
+        publisher.flush().await;
+        let kept = streams.read(&task_id, lk_agents_storage::streams::START, false).await.unwrap();
+        assert_eq!(kept.records.len(), if closed { 1 } else { 2 });
+    }
+    store.close().await;
+}

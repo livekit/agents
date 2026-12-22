@@ -200,8 +200,9 @@ impl Publisher {
     }
 
     /// A source-owned exact output. Success means this local A2A observer boundary accepted
-    /// the frame, not that a frontend spoke it. Missing or detached observers are failures, and
-    /// an output refused before it is kept is not in the task's stream.
+    /// the frame, or the task's stream kept it for the observer to resume, not that a frontend
+    /// spoke it. Missing, closed or detached observers are failures, and an output refused before
+    /// it is kept is not in the task's stream.
     pub async fn exact(
         &self,
         task_id: &str,
@@ -211,6 +212,9 @@ impl Publisher {
             TurnEvent::Exact { task_id: task_id.into(), message: Box::new(message.clone()) };
         let sent = {
             let mut shared = self.shared.lock();
+            if shared.observer.as_ref().is_some_and(Sender::is_closed) {
+                shared.observer = None;
+            }
             if shared.observer.is_none() {
                 return Err(HostError::new("the exact A2A output has no live observer"));
             }
@@ -301,7 +305,9 @@ async fn write(
                 Job::Flush(done) => flushes.push(done),
             }
         }
-        let gone = shared.lock().observer.is_none();
+        // An exact output is kept only for an observer still reading: one that left, or closed,
+        // has no use for it.
+        let gone = shared.lock().observer.as_ref().is_none_or(Sender::is_closed);
         batch.retain_mut(|queued| {
             let refused = queued.exact && gone;
             if refused && let Some(sent) = queued.sent.take() {
@@ -335,8 +341,11 @@ async fn write(
                 cursor.as_deref(),
                 queued.exact,
             );
+            // A kept exact output was delivered to the stream, whatever its observer did since:
+            // a replay sends it, so its source must not say it again.
+            let kept_exact = queued.exact && cursor.is_some();
             if let Some(sent) = queued.sent {
-                let _ = sent.send(taken);
+                let _ = sent.send(taken || kept_exact);
             }
         }
         for done in flushes.drain(..) {
