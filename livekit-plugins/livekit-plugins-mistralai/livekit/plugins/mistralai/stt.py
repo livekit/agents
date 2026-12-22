@@ -35,9 +35,10 @@ from mistralai.extra.exceptions import RealtimeTranscriptionException
 from mistralai.extra.realtime import RealtimeConnection, RealtimeTranscription
 
 from .log import logger
-from .models import STTModels
+from .models import STTModels, warn_if_deprecated_model
 
 DEFAULT_MODEL: STTModels = "voxtral-mini-transcribe-realtime-3"
+_V3_REALTIME_RE = re.compile(r"-transcribe-realtime-3(-|$)")
 
 SAMPLE_RATE: int = 16000
 NUM_CHANNELS: int = 1
@@ -66,7 +67,7 @@ def _handshake_status_error(e: RealtimeTranscriptionException) -> APIStatusError
 
 
 class TurnDetection(TypedDict, total=False):
-    """Server-side turn detection settings of the Voxtral 3 realtime models.
+    """Server-side turn detection settings for realtime STT models.
 
     All fields are optional, the server applies its defaults to the ones left out.
     The thresholds must satisfy ``start_threshold >= eager_end_threshold > end_threshold``
@@ -80,20 +81,12 @@ class TurnDetection(TypedDict, total=False):
     end_timeout_ms: int | None
 
 
-def _is_realtime(model: str) -> bool:
-    return "realtime" in model
-
-
-def _is_voxtral_3(model: str) -> bool:
-    return re.search(r"-transcribe(-realtime)?-3(-|$)", model) is not None
-
-
 @dataclass
 class _STTOptions:
-    model: STTModels | str
-    language: LanguageCode | None
-    context_bias: list[str] | None
-    target_streaming_delay_ms: int | None
+    model: STTModels | str = ""
+    language: LanguageCode | None = None
+    context_bias: list[str] | None = None
+    target_streaming_delay_ms: int | None = None
     diarize: bool = False
     turn_detection: TurnDetection | None = None
 
@@ -119,89 +112,63 @@ class STT(stt.STT):
             api_key: Your Mistral AI API key. If not provided, will use the MISTRAL_API_KEY environment variable.
             model: The Mistral AI model to use for transcription, default is the realtime "voxtral-mini-transcribe-realtime-3".
             language: The optional language code to use for better transcription accuracy if language is already known (e.g., "fr" for French).
-                Used with batch models and the Voxtral 3 realtime model.
             context_bias: Up to 100 words or phrases to guide the model toward good spelling or names or domain-specific vocabulary.
-                Used with batch models and the Voxtral 3 realtime model.
-            target_streaming_delay_ms: Target streaming delay in milliseconds for realtime mode. Only used with realtime models.
-            diarize: Label each piece of text with its speaker (``speaker_id``). Supported by the batch models and
-                the Voxtral 3 realtime model, but not by earlier realtime models.
-                Voxtral 3 doesn't support diarization together with its server-side turn detection, so enabling
-                ``diarize`` disables ``turn_detection`` by default, and passing both raises a ``ValueError``.
+            target_streaming_delay_ms: Target streaming delay in milliseconds for realtime mode.
+            diarize: Label each piece of text with its speaker (``speaker_id``).
+                Diarization can't be used together with server-side turn detection, so enabling ``diarize``
+                disables ``turn_detection`` by default, and passing both raises a ``ValueError``.
                 The plugin then emits no start and end of speech events, and the voice pipeline can't use
                 ``turn_detection="stt"``, unless a ``vad`` is given to provide them.
                 The realtime model numbers the speakers within one transcript only: the numbering restarts after
                 each flush, so the speakers of different transcripts can't be compared.
-            turn_detection: Server-side turn detection of the Voxtral 3 realtime model, which provides the start and
+            turn_detection: Server-side turn detection for realtime transcription, which provides the start and
                 end of speech events and finalizes the transcript of each turn. Enabled with the server defaults
                 when not provided, unless ``diarize`` is enabled or a ``vad`` is given, which it can't be used with.
-                Pass a :class:`TurnDetection` dict to tune it, or ``None`` to disable it. Only supported by the
-                Voxtral 3 realtime model.
-            vad: Optional Voice Activity Detector run by the plugin on the realtime models: its end of speech
+                Pass a :class:`TurnDetection` dict to tune it, or ``None`` to disable it.
+            vad: Optional Voice Activity Detector run by the plugin in realtime mode: its end of speech
                 flushes the audio to get the final transcript, and its start and end of speech are emitted as speech
                 events, which the voice pipeline needs for ``turn_detection="stt"`` when the server doesn't provide
-                them (earlier realtime models, or Voxtral 3 with ``diarize``). It takes precedence over the
-                server-side turn detection of Voxtral 3, which is disabled by default, and can't be used with an
-                explicit ``turn_detection``. Only used with realtime models.
+                them (e.g. with ``diarize`` or ``turn_detection=None``). It takes precedence over server-side turn
+                detection, which is disabled by default, and can't be used with an explicit ``turn_detection``.
 
         Note:
-            Realtime models without server-side turn detection or a ``vad`` (earlier models, or Voxtral 3 with
-            ``turn_detection=None`` or ``diarize``) have no endpointing. The voice pipeline (`AgentSession`)
-            requests a flush from its own VAD and turn detection to get the final transcripts. A stream used on its
-            own needs to be flushed with `stream.flush()`.
+            Realtime models without server-side turn detection or a ``vad`` (e.g. with ``turn_detection=None`` or
+            ``diarize``) have no endpointing. The voice pipeline (`AgentSession`) requests a flush from its own VAD
+            and turn detection to get the final transcripts. A stream used on its own needs to be flushed with
+            `stream.flush()`.
         """
         resolved_model = model if is_given(model) else DEFAULT_MODEL
-        is_realtime = _is_realtime(resolved_model)
+        is_realtime = "realtime" in resolved_model
 
-        diarize_enabled = is_given(diarize) and diarize
-        if diarize_enabled and is_realtime and not _is_voxtral_3(resolved_model):
-            raise ValueError("diarization is not supported by this realtime model")
-
-        server_turn_detection: TurnDetection | None = None
-        if is_realtime and _is_voxtral_3(resolved_model):
-            if is_given(turn_detection):
-                server_turn_detection = (
-                    turn_detection.copy() if turn_detection is not None else None
-                )
-            elif not diarize_enabled and vad is None:
-                server_turn_detection = {}
-        elif is_given(turn_detection) and turn_detection is not None:
-            raise ValueError("turn detection is only supported by the latest realtime model")
-
-        if diarize_enabled and server_turn_detection is not None:
-            raise ValueError("diarization and turn detection can't be used together")
-        if vad is not None and server_turn_detection is not None:
-            raise ValueError("a vad and turn detection can't be used together")
+        mistral_api_key = api_key if is_given(api_key) else os.environ.get("MISTRAL_API_KEY")
+        if not client and not mistral_api_key:
+            raise ValueError("Mistral AI API key is required. Set MISTRAL_API_KEY or pass api_key")
 
         super().__init__(
             capabilities=stt.STTCapabilities(
                 streaming=is_realtime,
                 interim_results=is_realtime,
-                diarization=diarize_enabled,
+                diarization=False,
                 aligned_transcript=False,
                 offline_recognize=not is_realtime,
-                manual_flush=is_realtime and server_turn_detection is None and vad is None,
+                manual_flush=False,
             )
         )
-        self._opts = _STTOptions(
-            model=resolved_model,
-            language=LanguageCode(language) if is_given(language) else None,
-            context_bias=list(context_bias) if is_given(context_bias) and context_bias else None,
-            target_streaming_delay_ms=target_streaming_delay_ms
-            if is_given(target_streaming_delay_ms)
-            else None,
-            diarize=diarize_enabled,
-            turn_detection=server_turn_detection,
-        )
-
-        mistral_api_key = api_key if is_given(api_key) else os.environ.get("MISTRAL_API_KEY")
-        if not client and not mistral_api_key:
-            raise ValueError("Mistral AI API key is required. Set MISTRAL_API_KEY or pass api_key")
+        self._opts = _STTOptions()
         self._client = client or Mistral(api_key=mistral_api_key)
         self._vad = vad if is_realtime else None
         self._streams: weakref.WeakSet[SpeechStream] = weakref.WeakSet()
         self._pool = utils.ConnectionPool[RealtimeConnection](
             connect_cb=self._connect_ws,
             close_cb=self._close_ws,
+        )
+        self.update_options(
+            model=resolved_model,
+            language=language,
+            context_bias=context_bias,
+            target_streaming_delay_ms=target_streaming_delay_ms,
+            diarize=diarize,
+            turn_detection=turn_detection,
         )
 
     async def _connect_ws(self, timeout: float) -> RealtimeConnection:
@@ -233,16 +200,14 @@ class STT(stt.STT):
         fields: dict[str, Any] = {}
         if self._opts.target_streaming_delay_ms is not None:
             fields["target_streaming_delay_ms"] = self._opts.target_streaming_delay_ms
-
-        if _is_realtime(self._opts.model) and _is_voxtral_3(self._opts.model):
-            if self._opts.language:
-                fields["language"] = str(self._opts.language)
-            if self._opts.context_bias:
-                fields["context_bias"] = self._opts.context_bias
-            if self._opts.diarize:
-                fields["diarize"] = True
-            if self._opts.turn_detection is not None:
-                fields["turn_detection"] = dict(self._opts.turn_detection)
+        if self._opts.language:
+            fields["language"] = str(self._opts.language)
+        if self._opts.context_bias:
+            fields["context_bias"] = self._opts.context_bias
+        if self._opts.diarize:
+            fields["diarize"] = True
+        if self._opts.turn_detection is not None:
+            fields["turn_detection"] = dict(self._opts.turn_detection)
         return fields
 
     async def _close_ws(self, conn: RealtimeConnection) -> None:
@@ -252,7 +217,7 @@ class STT(stt.STT):
             ws.keepalive_task.cancel()
 
     def prewarm(self) -> None:
-        if _is_realtime(self._opts.model):
+        if self._capabilities.streaming:
             self._pool.prewarm()
 
     async def aclose(self) -> None:
@@ -288,47 +253,43 @@ class STT(stt.STT):
             model: The Mistral AI model to use for transcription. It must be of the same kind
                 (batch or realtime) as the current one, since the kind is fixed at construction.
             language: The optional language code to use for better transcription accuracy if language is already known (e.g., "fr" for French).
-                Used with batch models and the Voxtral 3 realtime model.
             context_bias: Up to 100 words or phrases to guide the model toward good spelling or names or domain-specific vocabulary.
-                Used with batch models and the Voxtral 3 realtime model.
-            target_streaming_delay_ms: Target streaming delay in milliseconds for realtime mode. Only used with realtime models.
-            diarize: Label each piece of text with its speaker. Not supported by earlier realtime models.
-                Voxtral 3 doesn't support diarization together with its server-side turn detection: changing
-                ``diarize`` on the Voxtral 3 realtime model also resets the turn detection to its default, which is
-                disabled with ``diarize`` (or a ``vad``) and enabled otherwise, unless ``turn_detection`` is given.
+            target_streaming_delay_ms: Target streaming delay in milliseconds for realtime mode.
+            diarize: Label each piece of text with its speaker.
+                Diarization can't be used together with server-side turn detection: changing ``diarize`` on a
+                realtime model also resets turn detection to its default, which is disabled with ``diarize``
+                (or a ``vad``) and enabled otherwise, unless ``turn_detection`` is given.
                 Without turn detection, the plugin emits no start and end of speech events, so the voice pipeline
                 can't use ``turn_detection="stt"`` unless the STT was created with a ``vad``.
-            turn_detection: Server-side turn detection of the Voxtral 3 realtime model. Only supported by that
-                model, and not together with ``diarize`` or a ``vad``.
+            turn_detection: Server-side turn detection settings for realtime transcription. Can't be used
+                together with ``diarize`` or a ``vad``.
 
         Raises:
             ValueError: If the model is not of the same kind as the current one, or if the options
                 are not supported by the model or can't be used together.
         """
+        if is_given(model):
+            warn_if_deprecated_model(model)
         resolved_model = model if is_given(model) else self._opts.model
         resolved_diarize = diarize if is_given(diarize) else self._opts.diarize
-        was_voxtral_3_realtime = _is_realtime(self._opts.model) and _is_voxtral_3(self._opts.model)
-        is_voxtral_3_realtime = _is_realtime(resolved_model) and _is_voxtral_3(resolved_model)
+        was_v3 = _V3_REALTIME_RE.search(self._opts.model) is not None
+        is_v3 = _V3_REALTIME_RE.search(resolved_model) is not None
 
         new_turn_detection: TurnDetection | None = None
         if is_given(turn_detection):
             new_turn_detection = turn_detection.copy() if turn_detection is not None else None
-        elif is_voxtral_3_realtime:
-            if was_voxtral_3_realtime and resolved_diarize == self._opts.diarize:
+        elif is_v3:
+            if was_v3 and resolved_diarize == self._opts.diarize:
                 new_turn_detection = self._opts.turn_detection
             elif not resolved_diarize and self._vad is None:
                 new_turn_detection = {}
 
-        if _is_realtime(resolved_model) != self.capabilities.streaming:
+        if ("realtime" in resolved_model) != self.capabilities.streaming:
             raise ValueError(
                 f"can't switch from {self._opts.model} to {resolved_model}: this STT was created "
                 f"with a {'realtime' if self.capabilities.streaming else 'batch'} model, "
                 "create a new STT to use the other kind"
             )
-        if new_turn_detection is not None and not is_voxtral_3_realtime:
-            raise ValueError("turn detection is only supported by latest realtime model")
-        if resolved_diarize and _is_realtime(resolved_model) and not is_voxtral_3_realtime:
-            raise ValueError("diarization is not supported by this realtime model")
         if resolved_diarize and new_turn_detection is not None:
             raise ValueError("diarization and turn detection can't be used together")
         if self._vad is not None and new_turn_detection is not None:
@@ -349,15 +310,10 @@ class STT(stt.STT):
                 and target_streaming_delay_ms != self._opts.target_streaming_delay_ms
             )
             or (
-                is_voxtral_3_realtime
-                and (
-                    (
-                        is_given(language)
-                        and (LanguageCode(language) if language else None) != self._opts.language
-                    )
-                    or new_context_bias != self._opts.context_bias
-                )
+                is_given(language)
+                and (LanguageCode(language) if language else None) != self._opts.language
             )
+            or new_context_bias != self._opts.context_bias
         )
 
         self._opts.model = resolved_model
@@ -436,7 +392,7 @@ class STT(stt.STT):
                 status_code=e.status_code,
                 request_id=e.headers.get("x-request-id"),
                 body=e.body,
-                retryable=e.status_code != 429,
+                retryable=e.status_code == 408 or e.status_code >= 500,
             ) from e
         except Exception as e:
             raise APIConnectionError() from e
@@ -489,15 +445,10 @@ class SpeechStream(stt.RecognizeStream):
         self._detected_language = LanguageCode(language) if is_given(language) else LanguageCode("")
 
     async def _apply_stream_language(self, connection: RealtimeConnection) -> None:
-        """Apply this stream's language override to a Voxtral 3 realtime connection."""
+        """Apply this stream's language override to the realtime connection."""
         # the language of the stream overrides the one of the session, which can still be
         # changed as no audio was sent on the connection yet
-        if (
-            self._language
-            and self._language != self._opts.language
-            and _is_realtime(self._opts.model)
-            and _is_voxtral_3(self._opts.model)
-        ):
+        if self._language and self._language != self._opts.language:
             await connection._websocket.send(
                 json.dumps({"type": "session.update", "session": {"language": str(self._language)}})
             )
@@ -535,7 +486,7 @@ class SpeechStream(stt.RecognizeStream):
                 data_bytes = data.data.tobytes()
                 bytes_per_second = SAMPLE_RATE * NUM_CHANNELS * 2
                 self._audio_duration += len(data_bytes) / bytes_per_second
-                for frame in audio_bstream.write(data.data.tobytes()):
+                for frame in audio_bstream.write(data_bytes):
                     await self._send_audio(connection, frame.data.tobytes())
 
         if vad_stream is not None:
@@ -704,7 +655,7 @@ class SpeechStream(stt.RecognizeStream):
         )
 
     async def _on_turn_event(self, connection: RealtimeConnection, event_type: str | None) -> None:
-        """Server-side turn detection (Voxtral 3 realtime)."""
+        """Handle server-side turn detection events."""
         if event_type in ("turn.start", "turn.eager_end", "turn.resume", "turn.end"):
             self._mark_provider_progress()
 
@@ -809,7 +760,7 @@ class SpeechStream(stt.RecognizeStream):
                 status_code=e.status_code,
                 request_id=e.headers.get("x-request-id"),
                 body=e.body,
-                retryable=e.status_code != 429,
+                retryable=e.status_code == 408 or e.status_code >= 500,
             ) from e
         except RealtimeTranscriptionException as e:
             if (status_error := _handshake_status_error(e)) is not None:
