@@ -18,7 +18,7 @@ import openai
 import pytest
 
 from livekit.agents import APIConnectOptions, APIStatusError
-from livekit.agents.llm import CacheBreakpoint, ChatContext
+from livekit.agents.llm import CacheBreakpoint, ChatContext, Tool, function_tool
 from livekit.agents.llm.chat_context import Instructions
 from livekit.agents.voice.generation import mark_instructions_cache_boundary, update_instructions
 from livekit.plugins.openai import LLM, STT, TTS, responses
@@ -92,8 +92,18 @@ async def test_chat_cache_breakpoints_resolve_per_model_and_host(make_llm, enabl
         await llm.aclose()
 
 
-async def _chat_wire_body(model: str, **kwargs: Any) -> dict[str, Any]:
+@function_tool
+async def ping() -> str:
+    """Ping."""
+    return "pong"
+
+
+async def _chat_wire_body(
+    model: str | None = None, *, tools: list[Tool] | None = None, **kwargs: Any
+) -> dict[str, Any]:
     captured: dict[str, Any] = {}
+    if model is not None:
+        kwargs["model"] = model
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured.update(json.loads(request.content))
@@ -102,8 +112,8 @@ async def _chat_wire_body(model: str, **kwargs: Any) -> dict[str, Any]:
     client = openai.AsyncClient(
         api_key="k", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
-    llm = LLM(model=model, client=client, **kwargs)
-    stream = llm.chat(chat_ctx=_chat_ctx())
+    llm = LLM(client=client, **kwargs)
+    stream = llm.chat(chat_ctx=_chat_ctx(), tools=tools)
     try:
         async for _ in stream:
             pass
@@ -112,6 +122,14 @@ async def _chat_wire_body(model: str, **kwargs: Any) -> dict[str, Any]:
         await llm.aclose()
         await client.close()
     return captured
+
+
+async def test_chat_wire_default_model_accepts_function_tools() -> None:
+    body = await _chat_wire_body(tools=[ping])
+
+    assert body["model"] == "gpt-6-luna"
+    assert body["reasoning_effort"] == "none"
+    assert [tool["function"]["name"] for tool in body["tools"]] == ["ping"]
 
 
 async def test_chat_wire_carries_breakpoint_and_cache_options_for_gpt_5_6() -> None:
@@ -180,9 +198,11 @@ def _responses_ctx() -> ChatContext:
 
 
 async def _responses_body(
-    model: str, ctx: ChatContext | None = None, **kwargs: Any
+    model: str | None = None, ctx: ChatContext | None = None, **kwargs: Any
 ) -> dict[str, Any]:
     captured: dict[str, Any] = {}
+    if model is not None:
+        kwargs["model"] = model
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured.update(json.loads(request.content))
@@ -194,7 +214,7 @@ async def _responses_body(
         max_retries=0,
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
-    llm = responses.LLM(model=model, client=client, use_websocket=False, **kwargs)
+    llm = responses.LLM(client=client, use_websocket=False, **kwargs)
     stream = llm.chat(chat_ctx=ctx or _responses_ctx(), conn_options=APIConnectOptions(max_retry=0))
     try:
         with pytest.raises(APIStatusError):
@@ -215,6 +235,13 @@ def _tagged_parts(body: dict[str, Any]) -> list[dict[str, Any]]:
         for part in item["content"]
         if "prompt_cache_breakpoint" in part
     ]
+
+
+async def test_responses_wire_default_model() -> None:
+    body = await _responses_body()
+
+    assert body["model"] == "gpt-6-luna"
+    assert body["reasoning"] == {"effort": "none"}
 
 
 async def test_responses_wire_tags_the_instructions_for_gpt_5_6() -> None:
