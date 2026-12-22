@@ -19,6 +19,8 @@ InputRole = Literal["developer", "user", "assistant"]
 """The roles startup history accepts; there is no ``system``."""
 ServiceTier = Literal["auto", "default", "flex", "priority", "ultrafast"]
 """Processing tier the session asks the service for, sent as the ``OpenAI-Service-Tier`` header."""
+SpeechEagerness = Literal["low", "medium", "high"]
+"""How readily the model starts to reply when the caller pauses."""
 
 # shared parts
 
@@ -114,6 +116,7 @@ class SessionConfig(BaseModel):
     instructions: str | None = None
     input: list[InputItem] | None = None
     audio: AudioConfig | None = None
+    speech_eagerness: SpeechEagerness | None = None
     delegation: Delegation | None = None
     triggers: list[DecisionsTrigger] | None = None
 
