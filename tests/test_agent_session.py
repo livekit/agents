@@ -3082,6 +3082,42 @@ async def test_a_failed_start_closes_what_it_opened_and_keeps_the_callers_io() -
     assert session.input.audio is audio_input
 
 
+async def test_a_cancelled_start_closes_what_it_opened(monkeypatch: pytest.MonkeyPatch) -> None:
+    from livekit.agents.voice import room_io
+
+    from .fake_realtime import FakeRealtimeSession
+
+    bringing_up = asyncio.Event()
+
+    async def hang(self: FakeRealtimeSession, chat_ctx: ChatContext) -> None:
+        bringing_up.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(FakeRealtimeSession, "update_chat_ctx", hang)
+    model = FakeRealtimeModel()
+    session = AgentSession(llm=model)
+    start = asyncio.create_task(
+        session.start(
+            Agent(instructions="hi"),
+            capture_run=True,
+            room=rtc.Room(),
+            room_options=room_io.RoomOptions(audio_input=False, audio_output=False),
+        )
+    )
+    await bringing_up.wait()
+    opened = session._room_io
+    assert opened is not None and session._activity is not None
+
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    assert session._room_io is None and session._activity is None
+    assert session._global_run_state is None
+    assert model.active_session.closed
+    assert opened._init_atask is not None and opened._init_atask.done()
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
 def _user_lines(chat_ctx: ChatContext) -> list[str | None]:
     return [
         item.text_content
