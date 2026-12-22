@@ -136,6 +136,8 @@ class STT(stt.STT):
         self._client = client or Mistral(api_key=mistral_api_key)
         self._vad = vad if is_realtime else None
         self._streams: weakref.WeakSet[SpeechStream] = weakref.WeakSet()
+        self._update_lock = asyncio.Lock()
+        self._update_seq = 0
         self._pool = utils.ConnectionPool[RealtimeConnection](
             connect_cb=self._connect_ws,
             close_cb=self._close_ws,
@@ -325,6 +327,30 @@ class STT(stt.STT):
             for stream in self._streams:
                 stream._reconnect_event.set()
 
+    async def update_turn_detection(self, turn_detection: TurnDetection | None) -> None:
+        """Update server-side ``turn_detection`` thresholds mid-session without reconnecting."""
+        if turn_detection is not None:
+            if self._opts.diarize:
+                raise ValueError("diarization and turn detection can't be used together")
+            if self._vad is not None:
+                raise ValueError("a vad and turn detection can't be used together")
+
+        new_td = turn_detection.copy() if turn_detection is not None else None
+        self._opts.turn_detection = new_td
+        self._capabilities.manual_flush = (
+            self.capabilities.streaming and new_td is None and self._vad is None
+        )
+        self._update_seq += 1
+        seq = self._update_seq
+        async with self._update_lock:
+            if seq != self._update_seq:
+                return
+            if self.capabilities.streaming:
+                self._pool.invalidate()
+            turn_end_timeout = self._turn_end_timeout()
+            for stream in list(self._streams):
+                await stream._update_turn_detection(new_td, turn_end_timeout=turn_end_timeout)
+
     async def _recognize_impl(
         self,
         buffer: AudioBuffer,
@@ -432,6 +458,8 @@ class SpeechStream(stt.RecognizeStream):
         self._pending_flushes = 0
         self._flushed_with_flush_now = False
         self._turn_end_timeout = stt._turn_end_timeout()
+        self._retune_rollback: float | None = None
+        self._connection: RealtimeConnection | None = None
         self._activity = asyncio.Event()
         self._current_text = ""
         self._preflight_text = ""
@@ -519,11 +547,31 @@ class SpeechStream(stt.RecognizeStream):
                         )
                     )
 
+    async def _update_turn_detection(
+        self, turn_detection: TurnDetection | None, *, turn_end_timeout: float
+    ) -> None:
+        previous_timeout = self._turn_end_timeout
+        self._turn_end_timeout = turn_end_timeout
+        self._activity.set()
+        if self._connection is None or turn_detection is None:
+            return
+        if self._retune_rollback is None:
+            self._retune_rollback = previous_timeout
+        payload = {
+            **_TURN_DETECTION_DEFAULTS,
+            **{k: v for k, v in turn_detection.items() if v is not None},
+        }
+        await self._connection._websocket.send(
+            json.dumps({"type": "session.update", "session": {"turn_detection": payload}})
+        )
+
     async def _recv_task(self, connection: RealtimeConnection) -> None:
+        self._connection = connection
         self._request_id = connection.request_id
         self._current_text = ""
         self._preflight_text = ""
         self._flushed_with_flush_now = False
+        self._retune_rollback = None
         self._activity.clear()
         watchdog = (
             asyncio.create_task(self._end_stalled_turns(connection))
@@ -554,6 +602,7 @@ class SpeechStream(stt.RecognizeStream):
                 raise
             return
         finally:
+            self._connection = None
             if watchdog is not None:
                 await utils.aio.gracefully_cancel(watchdog)
         if self._pending_flushes:
@@ -564,6 +613,8 @@ class SpeechStream(stt.RecognizeStream):
             try:
                 await asyncio.wait_for(self._activity.wait(), self._turn_end_timeout)
                 self._activity.clear()
+                if self._opts.turn_detection is None:
+                    return
                 continue
             except (asyncio.TimeoutError, TimeoutError):
                 pass
@@ -618,6 +669,15 @@ class SpeechStream(stt.RecognizeStream):
         elif event_type == "error":
             error = event.get("error") or {}
             code = error.get("code")
+            if code == _SESSION_FIELD_REJECTED_CODE and self._retune_rollback is not None:
+                self._turn_end_timeout = self._retune_rollback
+                self._retune_rollback = None
+                self._activity.set()
+                self._pool.remove(connection)
+                logger.warning(
+                    "mid-session turn_detection update rejected by server; keeping previous thresholds"
+                )
+                return
             # a retry would restart the session, so report it like the LLM does: not retryable
             raise APIStatusError(
                 message=str(error.get("message")),
@@ -846,6 +906,14 @@ _DEFAULT_MIN_SILENCE_MS = 500
 _DEFAULT_END_TIMEOUT_MS = 3000
 _MAX_STREAMING_DELAY_MS = 1200
 _TURN_END_GRACE_S = 1.0
+_SESSION_FIELD_REJECTED_CODE = 3051
+_TURN_DETECTION_DEFAULTS: dict[str, Any] = {
+    "start_threshold": 0.5,
+    "eager_end_threshold": 0.5,
+    "end_threshold": 0.33,
+    "min_silence_ms": _DEFAULT_MIN_SILENCE_MS,
+    "end_timeout_ms": _DEFAULT_END_TIMEOUT_MS,
+}
 
 
 def _handshake_status_error(e: RealtimeTranscriptionException) -> APIStatusError | None:
