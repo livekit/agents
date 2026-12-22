@@ -328,10 +328,9 @@ delivery boundary; a transport exposes the final question without wording it aga
 Bound conversations retain their input state through the store, while application fields
 still use explicit saves. See [response routing](text-session.md#responses-to-requests-for-input)
 and [persistence](persistence.md).
-`InputRequired` accepts the question, `verbatim=False` and a per-question `required` attribute;
-it does not accept a tool to invoke with the person's next message.
-[Question requirements](delegation.md#question-requirements) defines `required`, its propagation
-and the unspecified default. Reminder and refusal behavior belongs to the application.
+`InputRequired` accepts the question and `verbatim=False`; it does not accept a tool to invoke
+with the person's next message. On a call, the session's
+[reminder rule](delegation.md#q2-the-person-passes-a-question) applies to unanswered questions.
 
 ### Wording and verbatim
 

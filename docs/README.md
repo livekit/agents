@@ -11,7 +11,7 @@ These documents define the intended API and behavior.
 2. [Tools](tools.md): tool execution, human input, approvals, and agents as tools.
 3. [Context](context.md): declare application data and construct runtime dependencies.
 4. [Persistence](persistence.md): load/save fields, bind session state, and choose transaction boundaries.
-5. [Conversation state](session-state.md) and [delegation](delegation.md): inspect local and remote work and keep the frontend responsive.
+5. [Conversation state](session-state.md) and delegation ([overview](delegation-overview.md), [behavior](delegation.md)): inspect local and remote work and keep the frontend responsive.
 6. Choose [TextSession](text-session.md) for request-scoped text conversations or [VoiceSession](voice-session.md) for a live call.
 
 For the proposed replacement of `AsyncToolset` with `@task`, read
@@ -35,6 +35,7 @@ To expose and call your application, read [server entrypoints](server.md) and
 | [context.md](context.md) | Runtime dependencies, persisted field declarations, context scopes, and schema evolution |
 | [persistence.md](persistence.md) | Explicit load/save, session binding and snapshots, durability, transactions, and concurrent updates |
 | [session-state.md](session-state.md) | Shared conversation state, local agent/call views, perceived and private histories, remote observation views and input lifecycles |
+| [delegation-overview.md](delegation-overview.md) | A short introduction to delegation for readers who do not work on the framework: roles, visibility, the tool call and message flow |
 | [delegation.md](delegation.md) | Responsive frontend behavior, response recognition, remote task selection, progress/exact delivery and remote work recovery |
 | [text-session.md](text-session.md) | Text execution, local agents as tools, approval and continuation across requests |
 | [voice-session.md](voice-session.md) | Audio and turn configuration, agent replacement, frontend expert events, and reply routing |
