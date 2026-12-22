@@ -126,6 +126,11 @@ class TTS(tts.TTS):
     ) -> ChunkedStream:
         return ChunkedStream(tts=self, text=text, conn_options=conn_options)
 
+    def _recovery_text(self) -> str:
+        # SSML input must have a <speak> root
+        text = super()._recovery_text()
+        return f"<speak>{text}</speak>" if self._opts.text_type == "ssml" else text
+
     def update_options(
         self,
         *,

@@ -30,6 +30,21 @@ def silence_frame(duration: float, sample_rate: int, num_channels: int = 1) -> r
     )
 
 
+def downmix_to_mono(frame: rtc.AudioFrame) -> rtc.AudioFrame:
+    """Average the channels of ``frame`` into one, returning a mono frame unchanged."""
+    if frame.num_channels == 1:
+        return frame
+
+    data = np.frombuffer(frame.data, dtype=np.int16).reshape(-1, frame.num_channels)
+    return rtc.AudioFrame(
+        data=data.mean(axis=1).astype(np.int16).tobytes(),
+        sample_rate=frame.sample_rate,
+        num_channels=1,
+        samples_per_channel=frame.samples_per_channel,
+        userdata=frame.userdata,
+    )
+
+
 def silence_frame_like(frame: rtc.AudioFrame) -> rtc.AudioFrame:
     """Create a zeroed ``rtc.AudioFrame`` matching the shape of ``frame``."""
     return rtc.AudioFrame(
@@ -117,7 +132,7 @@ class AudioByteStream:
         self._buf = bytearray()
 
         if progressive:
-            min_samples = sample_rate * self._MIN_PROGRESSIVE_MS // 1000
+            min_samples = max(1, sample_rate * self._MIN_PROGRESSIVE_MS // 1000)
             self._initial_bytes_per_frame = min(
                 min_samples * self._bytes_per_sample, self._target_bytes_per_frame
             )
@@ -372,6 +387,7 @@ class AudioArrayBuffer:
     def reset(self) -> None:
         self._start_idx = 0
         self._buffer.fill(0)
+        self._resampler = None
 
     def __len__(self) -> int:
         return self._start_idx

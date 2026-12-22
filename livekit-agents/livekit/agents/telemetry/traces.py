@@ -65,15 +65,18 @@ from opentelemetry.util.types import AttributeValue
 from livekit import api
 from livekit.protocol import metrics as proto_metrics
 
+from .._exceptions import APIError
+from .._hosted_logs import logs_handed_off
 from .._proto import encode_chat_item
-from ..log import TRACE_LEVEL, logger
+from .._token_mode import token_mode_token
+from ..log import TRACE_LEVEL, _api_error_log_fields, logger
 from ..types import (
     ATTRIBUTE_REDACTION_ENABLED,
     ATTRIBUTE_SIMULATION_ENABLED,
     recording_enabled,
 )
 from ..utils import is_given
-from . import pii, trace_types, utils as telemetry_utils
+from . import gen_ai, pii, trace_types, utils as telemetry_utils
 
 if TYPE_CHECKING:
     from ..llm import ChatItem
@@ -126,7 +129,7 @@ def _describe_option_object(obj: object) -> str:
     try:
         options = describe()
     except Exception:
-        logger.debug("describe_options() failed on %s", name, exc_info=True)
+        logger.debug("failed to describe model options", exc_info=True, extra={"model": name})
         return name
     parts: list[str] = []
     for key, value in options.items():
@@ -165,7 +168,16 @@ def _serialize_session_options(options: AgentSessionOptions) -> dict[str, Any]:
 
 
 _USE_SPAN_SIGNATURE = inspect.signature(trace_api.use_span)
+_START_SPAN_SIGNATURE = inspect.signature(Tracer.start_span)
 _START_AS_CURRENT_SPAN_SIGNATURE = inspect.signature(Tracer.start_as_current_span)
+
+
+def _with_conversation_id(
+    attributes: Mapping[str, AttributeValue] | None,
+) -> Mapping[str, AttributeValue] | None:
+    if (conversation_id := gen_ai._conversation_id()) is None:
+        return attributes
+    return {trace_types.ATTR_GEN_AI_CONVERSATION_ID: conversation_id, **(attributes or {})}
 
 
 class _DynamicTracer(Tracer):
@@ -182,7 +194,9 @@ class _DynamicTracer(Tracer):
         )
 
     def start_span(self, *args: Any, **kwargs: Any) -> Span:
-        return self._tracer.start_span(*args, **kwargs)
+        bound = _START_SPAN_SIGNATURE.bind(self._tracer, *args, **kwargs)
+        bound.arguments["attributes"] = _with_conversation_id(bound.arguments.get("attributes"))
+        return self._tracer.start_span(*bound.args[1:], **bound.kwargs)
 
     @_agnosticcontextmanager
     def use_span(self, *args: Any, **kwargs: Any) -> Iterator[Span]:
@@ -214,7 +228,7 @@ class _DynamicTracer(Tracer):
         it and becomes the accidental parent of unrelated spans those tasks emit for the rest
         of the session. The parent is ``context`` when given, else the ambient context; the
         exception, if any, is recorded redaction-aware and the span is ended."""
-        span = self._tracer.start_span(name, context=context, attributes=attributes)
+        span = self.start_span(name, context=context, attributes=attributes)
         try:
             yield span
         except Exception as e:
@@ -226,6 +240,7 @@ class _DynamicTracer(Tracer):
     @_agnosticcontextmanager
     def start_as_current_span(self, *args: Any, **kwargs: Any) -> Iterator[Span]:
         bound = _START_AS_CURRENT_SPAN_SIGNATURE.bind(self._tracer, *args, **kwargs)
+        bound.arguments["attributes"] = _with_conversation_id(bound.arguments.get("attributes"))
         record_exception = bound.arguments.get("record_exception", True)
         set_status_on_exception = bound.arguments.get("set_status_on_exception", True)
         bound.arguments.update(record_exception=False, set_status_on_exception=False)
@@ -307,7 +322,11 @@ class _AuthRefreshingSession(requests.Session):
         if _upload_gate.disabled:
             return self._make_ok_response()
 
-        self.headers.update(self._header_provider())
+        # OTel passes OTEL_EXPORTER_OTLP_*HEADERS per request, and per-request headers beat
+        # session headers, so an app's Authorization (e.g. Langfuse) would replace the token
+        headers = requests.structures.CaseInsensitiveDict(kwargs.get("headers") or {})
+        headers.update(self._header_provider())
+        kwargs["headers"] = headers
         resp = super().request(*args, **kwargs)
         if _upload_gate.is_disabled_response(resp.status_code, resp.content):
             _upload_gate.disable()
@@ -570,6 +589,18 @@ class _TraceLevelLoggingHandler(LoggingHandler):
 
     def _translate(self, record: logging.LogRecord) -> OTelLogRecord:
         log_record = super()._translate(record)
+        # Preserve independently useful API metadata. Rendering the entire exception can
+        # also include response bodies and chained provider errors.
+        if record.exc_info and (exception := record.exc_info[1]) is not None:
+            attributes = dict(log_record.attributes or {})
+            if isinstance(exception, APIError):
+                for key, value in _api_error_log_fields(exception).items():
+                    attributes.setdefault(key, value)
+            elif isinstance(exception, aiohttp.ClientResponseError):
+                attributes.setdefault("status_code", exception.status)
+            elif isinstance(exception, OSError) and exception.errno is not None:
+                attributes.setdefault("errno", exception.errno)
+            log_record.attributes = attributes
         if telemetry_utils.redaction_enabled() and log_record.attributes:
             attributes = dict(log_record.attributes)
             if trace_types.ATTR_EXCEPTION_MESSAGE in attributes:
@@ -687,6 +718,42 @@ def set_tracer_provider(
 _TOKEN_TTL = timedelta(hours=6)
 _TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
 
+# token mode: job id -> its observability token, None when it has none (not fetched yet,
+# or expired). The pipeline is one per process, and so is the job, but for jobs that run
+# in threads: those share it.
+_job_token_sources: dict[str, Callable[[], str | None]] = {}
+_ended_token_jobs: set[str] = set()
+
+
+def _set_job_token_source(job_id: str, source: Callable[[], str | None]) -> None:
+    # a job that ended is not removed at once: its token serves the last exports. Drop it
+    # here, once the token has expired. A job that still runs is kept: it can be without
+    # a token for a moment, while it waits to ask again
+    # jobs in threads call this at the same time: iterate a copy
+    for ended in list(_ended_token_jobs):
+        ended_source = _job_token_sources.get(ended)
+        if ended_source is None or ended_source() is None:
+            _job_token_sources.pop(ended, None)
+            _ended_token_jobs.discard(ended)
+    _job_token_sources[job_id] = source
+
+
+def _end_job_token_source(job_id: str) -> None:
+    """The job ``job_id`` ended: its token is used until it expires, and no longer renewed."""
+    if job_id in _job_token_sources:
+        _ended_token_jobs.add(job_id)
+
+
+def _job_observability_token(job_id: str | None = None) -> str:
+    """The token of the job ``job_id`` if it has one, else of the newest job that does."""
+    sources = list(_job_token_sources.values())
+    if job_id in _job_token_sources:
+        sources.append(_job_token_sources[job_id])
+    for source in reversed(sources):
+        if (token := source()) is not None:
+            return token
+    raise RuntimeError("no observability token: in token mode the job gets it from the server")
+
 
 class _AuthHeaderProvider:
     def __init__(self) -> None:
@@ -696,6 +763,9 @@ class _AuthHeaderProvider:
         self._refresh()
 
     def _refresh(self) -> None:
+        if token_mode_token() is not None:
+            return  # no secret to sign with: __call__ sends the job's token
+
         access_token = (
             api.AccessToken()
             .with_observability_grants(api.ObservabilityGrants(write=True))
@@ -705,6 +775,10 @@ class _AuthHeaderProvider:
         self._expires_at = datetime.now(timezone.utc) + _TOKEN_TTL
 
     def __call__(self) -> dict[str, str]:
+        if token_mode_token() is not None:
+            # the job renews its token in the background: send the current one
+            return {"Authorization": f"Bearer {_job_observability_token()}"}
+
         now = datetime.now(timezone.utc)
         if now >= self._expires_at - _TOKEN_REFRESH_MARGIN:
             with self._lock:
@@ -750,7 +824,9 @@ def _run_bounded(action: str, targets: list[tuple[str, Callable[[], Any]]], time
         try:
             fn()
         except Exception:
-            logger.exception("telemetry %s failed (%s)", action, name)
+            logger.exception(
+                "telemetry operation failed", extra={"operation": action, "operation_name": name}
+            )
 
     threads = [
         threading.Thread(
@@ -769,7 +845,28 @@ def _run_bounded(action: str, targets: list[tuple[str, Callable[[], Any]]], time
         t.join(max(0.0, deadline - time.monotonic()))
 
     if any(t.is_alive() for t in threads):
-        logger.warning("telemetry %s exceeded %.1fs; continuing", action, timeout)
+        logger.warning(
+            "telemetry operation timed out; continuing",
+            extra={"operation": action, "timeout_s": timeout},
+        )
+
+
+# (pid, detected resource): service.instance.id is per process, so a fork detects again
+_detected_resource: tuple[int, Resource] | None = None
+
+
+def _resource(attributes: Mapping[str, AttributeValue]) -> Resource:
+    """``Resource.create(attributes)``, with the resource detectors run once per process.
+
+    ``Resource.create`` starts and joins a thread per detector on every call. On the event
+    loop, under GIL contention, each thread handoff waits for the GIL: a call took 85 ms with
+    two busy Python threads (0.1 ms idle). The job process warms this up before its first job.
+    """
+    global _detected_resource
+    pid = os.getpid()
+    if _detected_resource is None or _detected_resource[0] != pid:
+        _detected_resource = (pid, Resource.create())
+    return _detected_resource[1].merge(Resource(dict(attributes)))
 
 
 class _CloudTelemetry:
@@ -870,7 +967,7 @@ class _CloudTelemetry:
                 self._observability_url = observability_url
             if self._session is None:
                 self._session = _AuthRefreshingSession(_AuthHeaderProvider())
-            resource = Resource.create({SERVICE_NAME: "livekit-agents", **base_metadata})
+            resource = _resource({SERVICE_NAME: "livekit-agents", **base_metadata})
             self._ensure_trace_pipeline(resource, self._observability_url)
             if self._span_gate is not None:
                 self._span_gate.open_job(job_id)
@@ -920,15 +1017,14 @@ class _CloudTelemetry:
                 self._observability_url = observability_url
             elif observability_url != self._observability_url:
                 logger.warning(
-                    "observability endpoint changed across jobs; keeping %s",
-                    self._observability_url,
+                    "observability endpoint changed across jobs; keeping the first endpoint"
                 )
             url = self._observability_url
 
             if self._session is None:
                 self._session = _AuthRefreshingSession(_AuthHeaderProvider())
 
-            resource = Resource.create({SERVICE_NAME: "livekit-agents", **base_metadata})
+            resource = _resource({SERVICE_NAME: "livekit-agents", **base_metadata})
 
             if enable_traces:
                 self._ensure_trace_pipeline(resource, url)
@@ -943,7 +1039,7 @@ class _CloudTelemetry:
                 self._ensure_log_pipeline(url)
                 if self._log_metadata_processor is not None:
                     self._log_metadata_processor.set_metadata(session_metadata)
-                if self._log_handler is not None:
+                if self._log_handler is not None and not logs_handed_off():
                     root = logging.getLogger()
                     if self._log_handler not in root.handlers:
                         root.addHandler(self._log_handler)
@@ -955,7 +1051,7 @@ class _CloudTelemetry:
             process_metadata = {
                 k: v for k, v in base_metadata.items() if k not in ("room_id", "job_id")
             }
-            meter_resource = Resource.create({SERVICE_NAME: "livekit-agents", **process_metadata})
+            meter_resource = _resource({SERVICE_NAME: "livekit-agents", **process_metadata})
             self._ensure_meter_provider(meter_resource, url)
 
             if not self._atexit_registered:
@@ -1040,7 +1136,7 @@ class _CloudTelemetry:
             # an SDK provider the integrator set up — adopt it
             self._logger_provider = current
         else:
-            owned = LoggerProvider(shutdown_on_exit=False)
+            owned = LoggerProvider(resource=_resource({}), shutdown_on_exit=False)
             self._exit_targets.append(("LoggerProvider", owned.shutdown))
             set_logger_provider(owned)
             self._logger_provider = owned
@@ -1382,18 +1478,29 @@ async def _upload_session_report(
         return
 
     # emit recording
-    access_token = (
-        api.AccessToken()
-        .with_observability_grants(api.ObservabilityGrants(write=True))
-        .with_ttl(timedelta(hours=6))
-    )
-    jwt = access_token.to_jwt()
+    if token_mode_token() is not None:
+        # token mode: no secret to sign with, the job keeps a token from the server current
+        jwt = _job_observability_token(report.job_id)
+    else:
+        jwt = (
+            api.AccessToken()
+            .with_observability_grants(api.ObservabilityGrants(write=True))
+            .with_ttl(timedelta(hours=6))
+            .to_jwt()
+        )
 
     header_msg = proto_metrics.MetricsRecordingHeader(
         room_id=report.room_id,
         job_id=report.job_id,
         simulated=bool(metadata.get(ATTRIBUTE_SIMULATION_ENABLED, False)),
         redaction_enabled=bool(metadata.get(ATTRIBUTE_REDACTION_ENABLED, False)),
+        duration=int((report.duration or 0) * 1000),
+        # Agent evals read this to pick sessions. Schema: evalschema/session-summary.schema.json
+        # in livekit/cloud-protocol.
+        session_summary=json.dumps(
+            report.to_dict(include_chat_history=False, include_events=False),
+            separators=(",", ":"),
+        ),
     )
     header_msg.start_time.FromMilliseconds(int((report.audio_recording_started_at or 0) * 1000))
     header_bytes = header_msg.SerializeToString()
@@ -1410,9 +1517,11 @@ async def _upload_session_report(
         except Exception as e:
             audio_bytes = b""
             logger.warning(
-                "failed to read audio recording for session report upload, "
-                "uploading without the audio part (path=%s)",
-                report.audio_recording_path,
+                "failed to read audio recording; uploading the session report without audio"
+            )
+            logger.debug(
+                "failed to read audio recording",
+                extra={"path": report.audio_recording_path},
                 exc_info=e,
             )
 
@@ -1482,11 +1591,13 @@ async def _upload_session_report(
             break
         retry_delay, failure = retry
         logger.warning(
-            "recording upload failed (%s, attempt %d/%d), retrying in %.1fs",
-            failure,
-            attempt + 1,
-            _RECORDING_UPLOAD_MAX_RETRIES + 1,
-            retry_delay,
+            "recording upload failed; retrying",
+            extra={
+                "failure": failure,
+                "attempt": attempt + 1,
+                "max_attempts": _RECORDING_UPLOAD_MAX_RETRIES + 1,
+                "retry_delay_s": retry_delay,
+            },
         )
         await asyncio.sleep(retry_delay)
 

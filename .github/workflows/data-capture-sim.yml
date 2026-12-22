@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
@@ -52,8 +52,9 @@ jobs:
           LIVEKIT_URL: ${{ secrets.LIVEKIT_URL }}
           LIVEKIT_API_KEY: ${{ secrets.LIVEKIT_API_KEY }}
           LIVEKIT_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
+          LIVEKIT_LEGACY_AUTH: "1"
         # `uv run` puts the synced workspace venv on PATH so lk resolves the
         # local livekit-agents checkout rather than a published SDK.
         run: |
-          uv run lk agent simulate examples/data_capture_sim/agent.py \
+          uv run lk agent simulate text examples/data_capture_sim/agent.py \
             --scenarios examples/data_capture_sim/scenarios.yaml

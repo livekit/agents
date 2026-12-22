@@ -209,44 +209,30 @@ async def test_voice_trace_initialization_and_update_use_hook(
         await session.aclose()
 
 
-@pytest.mark.parametrize("metadata", METADATA[1:])
-@pytest.mark.parametrize("dev_mode", [False, True])
-async def test_amd_warning_redacts_identity_but_keeps_compatibility_comparison(
-    metadata: MetricsMetadata,
-    dev_mode: bool,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize("metadata", METADATA)
+@pytest.mark.virtual_time
+async def test_amd_initialization_logs_only_stt_metadata(
+    metadata: MetricsMetadata | None, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setenv("LIVEKIT_DEV_MODE", "1" if dev_mode else "0")
-    monkeypatch.delenv("LIVEKIT_REMOTE_EOT_URL", raising=False)
-    for name in (
-        "LIVEKIT_API_KEY",
-        "LIVEKIT_API_SECRET",
-        "LIVEKIT_INFERENCE_API_KEY",
-        "LIVEKIT_INFERENCE_API_SECRET",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    provider = _MetadataSTT(metadata)
-    session = AgentSession(turn_handling={"turn_detection": None})
-    # Only AMD's compatibility check is under test, not session setup warnings.
-    caplog.clear()
-    monkeypatch.setattr(amd_detector, "EVALUATED_STT_MODELS", {provider.model})
-    with caplog.at_level(logging.WARNING, logger="livekit.agents"):
-        amd_detector.AMD(session, llm=FakeLLM(), stt=provider)
-    assert not caplog.records
-
-    monkeypatch.setattr(amd_detector, "EVALUATED_STT_MODELS", set())
-    with caplog.at_level(logging.WARNING, logger="livekit.agents"):
-        amd_detector.AMD(session, llm=FakeLLM(), stt=provider)
-    assert "hasn't been evaluated" in caplog.text
-    assert provider.model not in caplog.text
-    assert (metadata.get("model_name") or "unknown") in caplog.text
-
-
-def test_amd_llm_warning_keeps_existing_identity(caplog: pytest.LogCaptureFixture) -> None:
-    with caplog.at_level(logging.WARNING, logger="livekit.agents"):
-        amd_detector._warn_if_not_evaluated("configured-llm", set(), model_kind="llm")
-    assert "configured-llm" in caplog.text
+    provider = _provider(metadata)
+    session = AgentSession(llm=FakeLLM(), tts=FakeTTS(), turn_handling={"turn_detection": "manual"})
+    await session.start(Agent(instructions="test"))
+    try:
+        with caplog.at_level(logging.INFO, logger="livekit.agents"):
+            async with amd_detector.AMD(
+                session, llm=FakeLLM(), stt=provider, machine_silence_threshold=0
+            ):
+                (record,) = (r for r in caplog.records if r.message == "initialized AMD models")
+                expected = provider.metrics_metadata
+                assert record.__dict__["stt"] == (
+                    f"{expected.get('model_provider') or 'unknown'}/"
+                    f"{expected.get('model_name') or 'unknown'}"
+                )
+                if metadata is not None:
+                    assert provider.model not in str(record.__dict__)
+                    assert provider.provider not in str(record.__dict__)
+    finally:
+        await session.aclose()
 
 
 @pytest.mark.parametrize("metadata", METADATA)

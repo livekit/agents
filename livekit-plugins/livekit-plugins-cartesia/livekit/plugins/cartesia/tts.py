@@ -36,6 +36,7 @@ from livekit.agents import (
     tts,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 from livekit.agents.voice.io import TimedString
@@ -70,6 +71,8 @@ class _TTSOptions:
     emotion: list[TTSVoiceEmotion | str] | None
     volume: float | None
     word_timestamps: bool
+    add_phoneme_timestamps: bool
+    use_normalized_timestamps: bool
     api_key: str
     language: LanguageCode | None
     base_url: str
@@ -97,6 +100,8 @@ class TTS(tts.TTS):
         volume: float | None = None,
         sample_rate: int = 24000,
         word_timestamps: bool = True,
+        add_phoneme_timestamps: bool = False,
+        use_normalized_timestamps: bool = False,
         pronunciation_dict_id: str | None = None,
         http_session: aiohttp.ClientSession | None = None,
         tokenizer: NotGivenOr[tokenize.SentenceTokenizer] = NOT_GIVEN,
@@ -119,6 +124,8 @@ class TTS(tts.TTS):
             volume (float, optional): Volume of the speech, with sonic-3, the value is valid between 0.5 and 2.0
             sample_rate (int, optional): The audio sample rate in Hz. Defaults to 24000.
             word_timestamps (bool, optional): Whether to add word timestamps to the output. Defaults to True.
+            add_phoneme_timestamps (bool, optional): Whether to add phoneme-level timestamps to the output. Defaults to False.
+            use_normalized_timestamps (bool, optional): Whether to use normalized timestamps. Defaults to False.
             pronunciation_dict_id (str, optional): The pronunciation dictionary ID to use for custom pronunciations. Defaults to None.
             api_key (str, optional): The Cartesia API key. If not provided, it will be read from the CARTESIA_API_KEY environment variable.
             http_session (aiohttp.ClientSession | None, optional): An existing aiohttp ClientSession to use. If not provided, a new session will be created.
@@ -157,6 +164,8 @@ class TTS(tts.TTS):
             api_key=cartesia_api_key,
             base_url=base_url,
             word_timestamps=word_timestamps,
+            add_phoneme_timestamps=add_phoneme_timestamps,
+            use_normalized_timestamps=use_normalized_timestamps,
             api_version=api_version,
             pronunciation_dict_id=pronunciation_dict_id,
         )
@@ -180,23 +189,6 @@ class TTS(tts.TTS):
             self._stream_pacer = tts.SentenceStreamPacer()
         elif isinstance(text_pacing, tts.SentenceStreamPacer):
             self._stream_pacer = text_pacing
-
-        if word_timestamps:
-            if "preview" not in self._opts.model and (
-                self._opts.language is not None
-                and self._opts.language.language
-                not in {
-                    "en",
-                    "de",
-                    "es",
-                    "fr",
-                }
-            ):
-                # https://docs.cartesia.ai/api-reference/tts/compare-tts-endpoints
-                logger.warning(
-                    "word_timestamps is only supported for languages en, de, es, and fr with `sonic` models"
-                    " or all languages with `preview` models"
-                )
 
     class Markup(tts.TTS.Markup):
         # markup delegation lives in the base class, keyed on _provider_key()
@@ -238,7 +230,7 @@ class TTS(tts.TTS):
 
         c_request_id = ws._response.headers.get(REQUEST_ID_HEADER)
         logger.debug(
-            "Established new Cartesia TTS WebSocket connection",
+            "established new Cartesia TTS WebSocket connection",
             extra={"cartesia_request_id": c_request_id},
         )
         return ws
@@ -265,6 +257,8 @@ class TTS(tts.TTS):
         emotion: NotGivenOr[TTSVoiceEmotion | str | list[TTSVoiceEmotion | str]] = NOT_GIVEN,
         volume: NotGivenOr[float] = NOT_GIVEN,
         pronunciation_dict_id: NotGivenOr[str] = NOT_GIVEN,
+        add_phoneme_timestamps: NotGivenOr[bool] = NOT_GIVEN,
+        use_normalized_timestamps: NotGivenOr[bool] = NOT_GIVEN,
         api_version: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
         """
@@ -280,6 +274,8 @@ class TTS(tts.TTS):
             speed (TTSVoiceSpeed | float, optional): Voice Control - Speed (https://docs.cartesia.ai/user-guides/voice-control)
             emotion (list[TTSVoiceEmotion], optional): Voice Control - Emotion (https://docs.cartesia.ai/user-guides/voice-control)
             pronunciation_dict_id (str, optional): The pronunciation dictionary ID to use for custom pronunciations.
+            add_phoneme_timestamps (bool, optional): Whether to add phoneme-level timestamps to the output.
+            use_normalized_timestamps (bool, optional): Whether to use normalized timestamps.
         """
         if is_given(model):
             self._opts.model = model
@@ -296,6 +292,10 @@ class TTS(tts.TTS):
             self._opts.volume = volume
         if is_given(pronunciation_dict_id):
             self._opts.pronunciation_dict_id = pronunciation_dict_id
+        if is_given(add_phoneme_timestamps):
+            self._opts.add_phoneme_timestamps = add_phoneme_timestamps
+        if is_given(use_normalized_timestamps):
+            self._opts.use_normalized_timestamps = use_normalized_timestamps
         if is_given(api_version) and api_version != self._opts.api_version:
             self._opts.api_version = api_version
             # cartesia_version is a query parameter on the websocket URL, so a pooled
@@ -328,8 +328,11 @@ class TTS(tts.TTS):
     def _check_generation_config(self) -> None:
         if _is_sonic_3(self._opts.model):
             if self._opts.speed:
-                if not isinstance(self._opts.speed, float):
-                    raise ValueError("speed must be a float for sonic-3")
+                # an int such as 1 is a valid speed too; bool is an int subclass, so exclude it
+                if isinstance(self._opts.speed, bool) or not isinstance(
+                    self._opts.speed, (int, float)
+                ):
+                    raise ValueError("speed must be a number for sonic-3")
                 if not 0.6 <= self._opts.speed <= 2.0:
                     logger.warning("speed must be between 0.6 and 2.0 for sonic-3")
             if self._opts.volume is not None and not 0.5 <= self._opts.volume <= 2.0:
@@ -339,12 +342,13 @@ class TTS(tts.TTS):
             or self._opts.model != MODEL_ID_WITH_EMBEDDINGS_AND_EXPERIMENTAL_CONTROLS
         ):
             logger.warning(
-                f"speed and emotion controls are only supported for model '{MODEL_ID_WITH_EMBEDDINGS_AND_EXPERIMENTAL_CONTROLS}', and API version '{API_VERSION_WITH_EMBEDDINGS_AND_EXPERIMENTAL_CONTROLS}', "
-                "see https://docs.cartesia.ai/developer-tools/changelog for details",
+                "Cartesia model or API version does not support speed and emotion controls",
                 extra={
                     "model": self._opts.model,
                     "speed": self._opts.speed,
                     "emotion": self._opts.emotion,
+                    "supported_model": MODEL_ID_WITH_EMBEDDINGS_AND_EXPERIMENTAL_CONTROLS,
+                    "supported_api_version": API_VERSION_WITH_EMBEDDINGS_AND_EXPERIMENTAL_CONTROLS,
                 },
             )
 
@@ -475,7 +479,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                     aiohttp.WSMsgType.CLOSING,
                 ):
                     logger.error(
-                        "Cartesia connection closed unexpectedly. Include the cartesia_context_id to support@cartesia.ai for help debugging.",
+                        "Cartesia connection closed unexpectedly. Include the cartesia_context_id to support@cartesia.ai for help debugging",
                         extra={"cartesia_context_id": cartesia_context_id},
                     )
                     raise APIStatusError(
@@ -486,7 +490,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected Cartesia message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Cartesia message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 data = json.loads(msg.data)
@@ -533,10 +539,12 @@ class SynthesizeStream(tts.SynthesizeStream):
                         output_emitter.push_timed_transcript(
                             TimedString(text=word, start_time=start, end_time=end)
                         )
+                elif data.get("phoneme_timestamps"):
+                    pass  # phoneme_timestamps are received but not surfaced by the output emitter
                 elif data.get("type") == "error":
                     logger.error(
-                        "Cartesia returned error. Include the cartesia_context_id to support@cartesia.ai for help debugging.",
-                        extra={"cartesia_context_id": cartesia_context_id, "error": data},
+                        "Cartesia returned error. Include the cartesia_context_id to support@cartesia.ai for help debugging",
+                        extra={"cartesia_context_id": cartesia_context_id, ATTR_LK_ERROR: data},
                     )
                     raise APIError(f"Cartesia returned error: {data}")
                 elif data.get("type") == "flush_done":
@@ -571,7 +579,7 @@ class SynthesizeStream(tts.SynthesizeStream):
             raise
         except Exception as e:
             logger.exception(
-                "Cartesia connection error. Include the cartesia_context_id to support@cartesia.ai for help debugging.",
+                "Cartesia connection error. Include the cartesia_context_id to support@cartesia.ai for help debugging",
                 extra={"cartesia_context_id": cartesia_context_id},
             )
             raise APIConnectionError() from e
@@ -626,5 +634,9 @@ def _to_cartesia_options(opts: _TTSOptions, *, streaming: bool) -> dict[str, Any
 
     if streaming:
         options["add_timestamps"] = opts.word_timestamps
+        if opts.add_phoneme_timestamps:
+            options["add_phoneme_timestamps"] = True
+        if opts.use_normalized_timestamps:
+            options["use_normalized_timestamps"] = True
 
     return options

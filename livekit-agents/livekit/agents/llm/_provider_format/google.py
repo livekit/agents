@@ -25,16 +25,26 @@ def to_chat_ctx(
     *,
     inject_dummy_user_message: bool = True,
     thought_signatures: dict[str, bytes] | None = None,
+    merge_dynamic_instructions: bool = True,
 ) -> tuple[list[dict], GoogleFormatData]:
-    chat_ctx = convert_mid_conversation_instructions(chat_ctx)
+    chat_ctx = convert_mid_conversation_instructions(
+        chat_ctx, merge_dynamic_instructions=merge_dynamic_instructions
+    )
 
     turns: list[dict] = []
     system_messages: list[str] = []
     current_role: str | None = None
     parts: list[dict] = []
+    # Some outputs carry no name (e.g. history converted from OpenAI Realtime), but Gemini
+    # requires one on every function_response, so use the name of the matching call.
+    call_names: dict[str, str] = {}
 
     for msg in itertools.chain(*(group.flatten() for group in group_tool_calls(chat_ctx))):
-        if msg.type == "message" and msg.role == "system" and (text := msg.raw_text_content):
+        if (
+            msg.type == "message"
+            and msg.role in ("system", "developer")
+            and (text := msg.raw_text_content)
+        ):
             system_messages.append(text)
             continue
 
@@ -57,7 +67,7 @@ def to_chat_ctx(
             for content in msg.content:
                 if isinstance(content, llm.ImageContent):
                     parts.append(_to_image_part(content))
-                elif isinstance(content, llm.AudioContent):
+                elif isinstance(content, (llm.AudioContent, llm.CacheBreakpoint)):
                     pass
                 elif content and isinstance(content, dict):
                     parts.append({"text": json.dumps(content)})
@@ -65,6 +75,7 @@ def to_chat_ctx(
                     # str or Instructions
                     parts.append({"text": str(content)})
         elif msg.type == "function_call":
+            call_names[msg.call_id] = msg.name
             fc_part: dict[str, Any] = {
                 "function_call": {
                     "id": msg.call_id,
@@ -82,7 +93,7 @@ def to_chat_ctx(
                 {
                     "function_response": {
                         "id": msg.call_id,
-                        "name": msg.name,
+                        "name": msg.name or call_names.get(msg.call_id, ""),
                         "response": response,
                     }
                 }
@@ -96,9 +107,9 @@ def to_chat_ctx(
         if turn["role"] == "tool":
             turn["role"] = "user"
 
-    # Gemini requires the last message to end with user's turn before they can generate
-    # allow tool role since we update it to user in the previous step
-    if inject_dummy_user_message and current_role not in ("user", "tool"):
+    # Gemini needs the last serialized turn to be a user turn. An input message
+    # with no serializable parts may not have produced a turn.
+    if inject_dummy_user_message and (not turns or turns[-1]["role"] != "user"):
         turns.append({"role": "user", "parts": [{"text": "."}]})
 
     return turns, GoogleFormatData(system_messages=system_messages)
@@ -114,7 +125,7 @@ def _to_image_part(image: llm.ImageContent) -> dict[str, Any]:
         if img.mime_type:
             mime_type = img.mime_type
         else:
-            logger.debug("No media type provided for image, defaulting to image/jpeg.")
+            logger.debug("no media type provided for image, defaulting to image/jpeg")
             mime_type = "image/jpeg"
         return {"file_data": {"file_uri": img.external_url, "mime_type": mime_type}}
 
@@ -147,8 +158,8 @@ def to_fnc_ctx(
         if use_parameters_json_schema:
             schema["parameters_json_schema"] = json_schema or None
         else:
-            # Gemini Live doesn't support parameters_json_schema, use the simplified JSON Schema
-            # instead, see: https://github.com/googleapis/python-genai/issues/1147
+            # older Gemini Live models don't support parameters_json_schema, use the simplified
+            # JSON Schema instead, see: https://github.com/googleapis/python-genai/issues/1147
             from livekit.plugins.google.utils import _GeminiJsonSchema
 
             schema["parameters"] = _GeminiJsonSchema(json_schema or {}).simplify() or None

@@ -56,6 +56,7 @@ format-check: ## Check code formatting without making changes
 
 lint: ## Run ruff linter
 	@echo "$(BOLD)$(CYAN)Running linter...$(RESET)"
+	@uv run python scripts/check_exception_logging.py
 	@if uv run ruff check .; then \
 		echo "$(BOLD)$(GREEN)✓ No linting issues found$(RESET)"; \
 	else \
@@ -84,7 +85,7 @@ fix: format lint-fix ## Run format and lint checks and fix issues automatically 
 
 unit-tests: ## Run hermetic tests: the `unit` and `audio_eot` categories (no cloud accounts)
 	@echo "$(BOLD)$(CYAN)Running unit tests...$(RESET)"
-	PYTHONPATH="$$PWD" uv run pytest --unit --audio_eot $(PYTEST_ARGS)
+	PYTHONPATH="$$PWD" uv run pytest --unit --audio_eot --durations=15 $(PYTEST_ARGS)
 
 # ============================================
 # Development Workflows

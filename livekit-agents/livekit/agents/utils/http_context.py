@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import functools
 import os
 import ssl
 from collections.abc import AsyncIterator, Callable
+from typing import Any
+from urllib.request import proxy_bypass_environment  # type: ignore[attr-defined]
 
 import aiohttp
 import certifi
+from yarl import URL
 
 from ..log import logger
 
@@ -50,16 +54,52 @@ def _create_ssl_context() -> ssl.SSLContext:
     Falls back to certifi when no system trust store is resolvable (e.g. minimal
     containers without ca-certificates); ``SSL_CERT_FILE`` / ``SSL_CERT_DIR``
     take precedence.
-    """
-    cafile = os.environ.get("SSL_CERT_FILE")
-    capath = os.environ.get("SSL_CERT_DIR")
-    if cafile or capath:
-        return ssl.create_default_context(cafile=cafile, capath=capath)
 
-    ctx = ssl.create_default_context()
-    if not _has_system_trust_store():
-        ctx.load_verify_locations(cafile=certifi.where())
+    Building a context parses the whole CA bundle, so the process builds one per
+    trust configuration and every job's session shares it. An ``SSLContext`` is
+    safe to share across threads and event loops. Like aiohttp's own default
+    context, it is not reloaded: a CA bundle replaced at the same path takes
+    effect when the process restarts.
+    """
+    return _ssl_context_for(os.environ.get("SSL_CERT_FILE"), os.environ.get("SSL_CERT_DIR"))
+
+
+@functools.cache
+def _ssl_context_for(cafile: str | None, capath: str | None) -> ssl.SSLContext:
+    if cafile or capath:
+        ctx = ssl.create_default_context(cafile=cafile, capath=capath)
+    else:
+        ctx = ssl.create_default_context()
+        if not _has_system_trust_store():
+            ctx.load_verify_locations(cafile=certifi.where())
+    ctx.set_alpn_protocols(["http/1.1"])
     return ctx
+
+
+def _env_proxy_request_class(proxy: str) -> type[aiohttp.ClientRequest]:
+    env_proxy = URL(proxy)
+
+    class _EnvProxyClientRequest(aiohttp.ClientRequest):
+        """Uses the env proxy for a request with no proxy of its own, unless NO_PROXY lists the host."""
+
+        def update_proxy(self, proxy: URL | None, *args: Any, **kwargs: Any) -> None:
+            host = self.url.host
+            if proxy is None and not (host and proxy_bypass_environment(host)):
+                proxy = env_proxy
+            super().update_proxy(proxy, *args, **kwargs)
+
+    return _EnvProxyClientRequest
+
+
+def _create_session(
+    http_proxy: str | None, from_env: bool, connector: aiohttp.BaseConnector
+) -> aiohttp.ClientSession:
+    # NO_PROXY covers only the env proxy; an explicit one, session or request, is always used
+    if http_proxy and from_env:
+        return aiohttp.ClientSession(
+            connector=connector, request_class=_env_proxy_request_class(http_proxy)
+        )
+    return aiohttp.ClientSession(proxy=http_proxy or None, connector=connector)
 
 
 def _new_session_ctx() -> _ClientFactory:
@@ -73,16 +113,17 @@ def _new_session_ctx() -> _ClientFactory:
             from ..job import get_job_context
 
             try:
-                http_proxy = get_job_context().proc.http_proxy
+                proc = get_job_context().proc
+                http_proxy, from_env = proc.http_proxy, proc.http_proxy_from_env
             except RuntimeError:
-                http_proxy = None
+                http_proxy, from_env = None, False
 
             connector = aiohttp.TCPConnector(
                 limit_per_host=50,
                 keepalive_timeout=120,  # the default is only 15s
                 ssl=_create_ssl_context(),
             )
-            g_session = aiohttp.ClientSession(proxy=http_proxy, connector=connector)
+            g_session = _create_session(http_proxy, from_env, connector)
         return g_session
 
     _ContextVar.set(_new_session)
