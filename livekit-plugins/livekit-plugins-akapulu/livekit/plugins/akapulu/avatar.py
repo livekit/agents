@@ -33,6 +33,7 @@ from livekit.agents import (
     get_job_context,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 
@@ -258,7 +259,11 @@ class AvatarSession(BaseAvatarSession):
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 logger.warning(
                     "failed to call akapulu api",
-                    extra={"attempt": attempt + 1, "error": str(exc)},
+                    extra={
+                        "attempt": attempt + 1,
+                        ATTR_LK_ERROR: str(exc),
+                        ATTR_ERROR_TYPE: type(exc).__name__,
+                    },
                 )
                 if attempt >= self._conn_options.max_retry:
                     raise APIConnectionError("Failed to call Akapulu API") from exc
