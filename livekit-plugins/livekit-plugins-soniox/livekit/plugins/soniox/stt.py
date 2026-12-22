@@ -606,7 +606,7 @@ class SpeechStream(stt.SpeechStream):
         final_original = _TokenAccumulator()
         is_speaking = False
 
-        def send_endpoint_transcript() -> None:
+        def send_endpoint_transcript(*, force: bool = False) -> None:
             nonlocal is_speaking
             if final.text:
                 # Translation mode determines the role of each accumulator:
@@ -655,6 +655,12 @@ class SpeechStream(stt.SpeechStream):
                 # Reset speaking state, so the next transcript will send START_OF_SPEECH again.
                 is_speaking = False
             else:
+                if not force and is_translation_mode and final_original.text:
+                    # The endpoint landed before the translation tokens: keep
+                    # the pending source side so the next frame's translation
+                    # pairs with it instead of dropping `source_texts`. The
+                    # utterance is not closed yet.
+                    return
                 final_original.reset()
                 if is_speaking:
                     # All tokens of the segment were retracted (non-final
@@ -783,7 +789,7 @@ class SpeechStream(stt.SpeechStream):
 
                     # 3) on error or finish, flush any remaining final tokens.
                     if content.get("finished") or has_error:
-                        send_endpoint_transcript()
+                        send_endpoint_transcript(force=True)
 
                     # 4) report processed audio for every frame; gating on
                     #    endpoint/finish frames dropped whatever never reached one.

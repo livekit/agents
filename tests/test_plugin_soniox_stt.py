@@ -545,6 +545,43 @@ async def test_final_transcript_one_way_translation_single_target_run():
     assert sd.target_texts == ["Hola mundo."]
 
 
+@pytest.mark.parametrize("marker", ["<end>", "<fin>"])
+async def test_final_transcript_endpoint_before_translation_keeps_source_texts(marker):
+    """An endpoint marker landing before the translation tokens must not drop
+    the pending source side: the next frame's translation pairs with it."""
+    from livekit.plugins.soniox.stt import TranslationConfig
+
+    stream = _make_stream(translation=TranslationConfig(type="one_way", target_language="es"))
+
+    messages = [
+        {
+            "tokens": [
+                _final_token("Hello world.", "en", translation_status="original"),
+                {"text": marker, "is_final": True},
+            ],
+            "total_audio_proc_ms": 500,
+        },
+        {
+            "tokens": [
+                _final_token("Hola mundo.", "es", translation_status="translation"),
+                END_TOKEN_FINAL,
+            ],
+            "total_audio_proc_ms": 700,
+        },
+    ]
+
+    events = await _drive_recv(stream, messages, expect_events=3)
+    finals = [e for e in events if e.type == SpeechEventType.FINAL_TRANSCRIPT]
+    assert len(finals) == 1
+    assert events[-1].type == SpeechEventType.END_OF_SPEECH
+    sd = finals[0].alternatives[0]
+    assert sd.text == "Hola mundo."
+    assert sd.source_languages == [LanguageCode("en")]
+    assert sd.source_texts == ["Hello world."]
+    assert sd.target_languages == [LanguageCode("es")]
+    assert sd.target_texts == ["Hola mundo."]
+
+
 # --- "none" untranslated chunk ---------------------------------------------
 
 
