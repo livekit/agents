@@ -439,6 +439,7 @@ class SpeechStream(stt.RecognizeStream):
         self._audio_pending = False
         self._audio_ended = False
         self._pending_flushes = 0
+        self._flushed_with_flush_now = False
         self._current_text = ""
         self._preflight_text = ""
         self._language = LanguageCode(language) if is_given(language) else None
@@ -462,7 +463,11 @@ class SpeechStream(stt.RecognizeStream):
             return
         self._audio_pending = False
         self._pending_flushes += 1
-        await connection.flush_audio()
+        opts = getattr(self, "_opts", None)
+        if opts is not None and not opts.diarize and _V3_REALTIME_RE.search(opts.model) is not None:
+            await connection.flush_now()
+        else:
+            await connection.flush_audio()
 
     async def _send_task(
         self, connection: RealtimeConnection, vad_stream: vad.VADStream | None
@@ -525,6 +530,7 @@ class SpeechStream(stt.RecognizeStream):
         self._request_id = connection.request_id
         self._current_text = ""
         self._preflight_text = ""
+        self._flushed_with_flush_now = False
 
         try:
             async for message in connection._websocket:
@@ -536,7 +542,10 @@ class SpeechStream(stt.RecognizeStream):
 
                 if isinstance(event, dict):
                     await self._on_event(connection, event)
-                    if event.get("type") == "transcription.done" and self._pending_flushes:
+                    if (
+                        event.get("type") in ("transcription.done", "transcription.flush_done")
+                        and self._pending_flushes
+                    ):
                         self._pending_flushes -= 1
         except ConnectionClosed:
             # No transcription.done answers input_audio.end: the server answers each flush,
@@ -566,6 +575,10 @@ class SpeechStream(stt.RecognizeStream):
         elif event_type == "transcription.segment":
             self._mark_provider_progress()
             self._on_text(event.get("text") or "", speaker_id=event.get("speaker_id"))
+
+        elif event_type == "transcription.flush_done":
+            self._mark_provider_progress()
+            self._on_flush_done()
 
         elif event_type == "transcription.done":
             self._mark_provider_progress()
@@ -602,7 +615,32 @@ class SpeechStream(stt.RecognizeStream):
             )
         )
 
+    def _on_flush_done(self) -> None:
+        text = self._current_text
+        self._current_text = ""
+        self._preflight_text = ""
+        self._flushed_with_flush_now = True
+        if text or not self._audio_ended:
+            self._event_ch.send_nowait(
+                stt.SpeechEvent(
+                    type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+                    request_id=self._request_id,
+                    alternatives=[
+                        stt.SpeechData(
+                            text=text,
+                            language=self._detected_language,
+                        )
+                    ],
+                )
+            )
+
     def _on_done(self, event: dict[str, Any]) -> None:
+        if self._flushed_with_flush_now and not self._current_text.strip():
+            self._current_text = ""
+            self._preflight_text = ""
+            self._emit_usage(event)
+            return
+
         self._current_text = ""
         self._preflight_text = ""
         segments = [
@@ -641,6 +679,9 @@ class SpeechStream(stt.RecognizeStream):
                 )
             )
 
+        self._emit_usage(event)
+
+    def _emit_usage(self, event: dict[str, Any]) -> None:
         usage = event.get("usage") or {}
         self._event_ch.send_nowait(
             stt.SpeechEvent(
