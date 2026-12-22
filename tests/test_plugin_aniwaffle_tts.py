@@ -624,6 +624,11 @@ def test_markup_filter(text: str, stereo: bool, expected: str) -> None:
         ("Sure. <happy>Yes!</happy>", ["Sure. ", "<happy>Yes!</happy>"]),
         ("Meet Mr. [Smith] now. [laughing] Bye", ["Meet Mr. \\[Smith] now. ", "[laughing] Bye"]),
         ("元気です. 次", ["元気です. ", "次"]),
+        # the word after the full stop tells a short answer from an abbreviation
+        ("No. Never mind.", ["No. ", "Never mind."]),
+        ("No. 5 is ready.", ["No. 5 is ready."]),
+        ("I left at 3 p.m. He waved.", ["I left at 3 p.m. ", "He waved."]),
+        ("It opens at 3 p.m. Monday to Friday.", ["It opens at 3 p.m. Monday to Friday."]),
         ("「やった！」って。次", ["「やった！」って。", "次"]),
         ("<sad>だめ。むり。</sad>うん", ["<sad>だめ。むり。</sad>", "うん"]),
     ],
@@ -651,6 +656,8 @@ def test_markup_filter_splits_the_same_in_chunks(size: int) -> None:
         ("1 < 2 だよ。次", "1 \\< 2 だよ。|次"),
         ("<3 だよ。次", "\\<3 だよ。|次"),
         ("[ " + "あ" * 32 + "。次", "\\[ " + "あ" * 32 + "。|次"),
+        # a word is held back only while it decides whether the sentence has ended
+        ("No. Never mind.", "No. |Never mind."),
     ],
 )
 def test_markup_filter_streams_in_chunks(text: str, streamed: str) -> None:

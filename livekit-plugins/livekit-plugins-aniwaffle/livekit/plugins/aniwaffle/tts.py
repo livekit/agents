@@ -490,6 +490,7 @@ _SENTENCE_ENDS = frozenset("。！？!?…♪\n")
 _CLOSERS = frozenset("」』）)】\"'”’")
 # Tells a full stop that ends a sentence from one in "Dr. Smith" or "3 p.m. on Monday"
 _SENTENCES = tokenize.blingfire.SentenceTokenizer(min_sentence_len=1, retain_format=True)
+_WORD_RE = re.compile(r"[A-Za-z\u00c0-\u024f]{1,32}")
 
 
 def _valid_attributes(name: str, suffix: str) -> bool:
@@ -521,7 +522,7 @@ class _MarkupFilter:
     def __init__(self, *, stereo: bool) -> None:
         self._ranks = {**_SPAN_RANKS, **_POSITION_RANKS} if stereo else _SPAN_RANKS
         self._open: list[str] = []
-        self._pending = ""  # a tag that may still be arriving
+        self._pending = ""  # a tag, or a word after a full stop, that may still be arriving
         self._end = 0  # 2 at a sentence end, 1 where a following space would make one
         self._period = False  # that end is a full stop, which may belong to an abbreviation
         self._sentence = ""  # the words since the last split, without markup
@@ -540,7 +541,7 @@ class _MarkupFilter:
                 return parts
             self._tag(match, parts)
             pos = match.end()
-        self._text(text[pos:], parts)
+        self._text(text[pos:], parts, more=True)
         return parts
 
     def end(self) -> str:
@@ -555,8 +556,7 @@ class _MarkupFilter:
     def _split(self, parts: list[str], following: str) -> None:
         """Start a new part if the text so far ends a sentence outside any span.
 
-        ``following`` is the next character. Looking no further keeps the split the same
-        however the reply is divided into tokens.
+        ``following`` is the start of the text that comes next.
         """
         if self._end == 2 and not self._open and self._ends_sentence(following):
             parts.append("")
@@ -567,10 +567,11 @@ class _MarkupFilter:
     def _ends_sentence(self, following: str) -> bool:
         if not self._period:
             return True
-        return _SENTENCES.tokenize(self._sentence + following)[-1].strip() == following
+        last = _SENTENCES.tokenize(self._sentence + following)[-1]
+        return last.strip() == following.strip()
 
-    def _text(self, text: str, parts: list[str]) -> None:
-        for ch in text:
+    def _text(self, text: str, parts: list[str], *, more: bool = False) -> None:
+        for i, ch in enumerate(text):
             if ch in _SENTENCE_ENDS:
                 self._end = 2
                 self._period = False
@@ -584,7 +585,16 @@ class _MarkupFilter:
                 if self._end == 1:
                     self._end = 2
             else:
-                self._split(parts, ch)
+                following = ch
+                if self._end == 2 and not self._open and not self._ends_sentence(ch):
+                    # "No. N" may go on as "No. Never mind.", so decide on the whole word
+                    word = _WORD_RE.match(text, i)
+                    if word:
+                        if more and word.end() == len(text) and len(word.group()) < 32:
+                            self._pending = text[i:]
+                            return
+                        following = word.group() + " "
+                self._split(parts, following)
             parts[-1] += _ESCAPES.get(ch, ch)
             self._sentence += ch
 
