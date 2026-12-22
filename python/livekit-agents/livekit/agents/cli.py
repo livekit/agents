@@ -322,6 +322,8 @@ def _run_console(
                     exit_code = 1
                 return
             await server._simulate_job("console-room", agent_identity="console", fake_job=True)
+            # The voice job can still call A2A endpoints on this worker until it exits.
+            await server._ensure_runtime().join_jobs()
             await server._drain(None)
         finally:
             shutdown.begin()
