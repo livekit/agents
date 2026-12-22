@@ -5,6 +5,7 @@ import logging
 import time
 from collections.abc import AsyncIterable, AsyncIterator
 
+import numpy as np
 import pytest
 
 from livekit import rtc
@@ -160,6 +161,41 @@ async def test_timed_fragments_forward_the_last_word_while_the_segment_is_open(
 
     expected = "".join(text for text, _, _ in fragments)
     assert await _await_text(collector, expected) == expected
+
+
+@pytest.mark.parametrize("step", [40, 80, 120], ids=["overlap", "adjacent", "gap"])
+@pytest.mark.parametrize("chunk", [17, 80, 275], ids=["fragmented", "window", "burst"])
+async def test_speaking_rate_windows_ignore_frame_boundaries(
+    monkeypatch: pytest.MonkeyPatch, step: int, chunk: int
+) -> None:
+    window = 80
+    pcm = np.arange(275, dtype=np.int16)
+    stream = SpeakingRateDetector(
+        window_size=window / SAMPLE_RATE, step_size=step / SAMPLE_RATE
+    ).stream()
+    windows: list[np.ndarray] = []
+
+    def capture(audio: np.ndarray, sample_rate: int) -> float:
+        windows.append(audio.copy())
+        return 0.0
+
+    monkeypatch.setattr(stream, "_compute_speaking_rate", capture)
+    expected = [pcm[start : start + window] for start in range(0, len(pcm) - window // 2, step)]
+    try:
+        for offset in range(0, len(pcm), chunk):
+            samples = pcm[offset : offset + chunk]
+            stream.push_frame(rtc.AudioFrame(samples.tobytes(), SAMPLE_RATE, 1, len(samples)))
+        stream.end_input()
+        events = []
+        async for event in stream:
+            events.append(event)
+            # An exact hop used to emit the same window forever.
+            assert len(events) <= len(expected)
+        assert len(events) == len(expected)
+        for actual, reference in zip(windows, expected, strict=True):
+            np.testing.assert_array_equal(actual, reference.astype(np.float32) / 32767)
+    finally:
+        await stream.aclose()
 
 
 async def test_speaking_rate_stream_end_input_twice_does_not_raise() -> None:
