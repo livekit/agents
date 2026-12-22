@@ -41,7 +41,7 @@ from ..utils import aio, http_context, log_exceptions, shortuuid
 from ..voice.events import CloseReason
 from .channel import Message
 from .inference_executor import InferenceExecutor
-from .proc_client import _dump_stack_traces_impl, _ProcClient
+from .proc_client import _dump_stack_traces_impl, _ProcClient, _protect_from_sigterm
 from .proto import (
     CreateJobTokenRequest,
     CreateJobTokenResponse,
@@ -85,7 +85,9 @@ def proc_main(args: ProcStartArgs) -> None:
     import logging
 
     from .log_queue import LogQueueHandler
-    from .proc_client import _ProcClient
+
+    # The forkserver may have imported this module before the child had its name.
+    _protect_from_sigterm()
 
     root_logger = logging.getLogger()
     for name, level in args.logger_levels.items():
