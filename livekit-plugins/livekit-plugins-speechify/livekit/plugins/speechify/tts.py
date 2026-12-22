@@ -56,6 +56,8 @@ DEFAULT_BASE_URL = "https://api.speechify.ai"
 # Pinned so the wire format does not move under the plugin. From 2026-09-21 the API
 # rejects the legacy simba-english and simba-multilingual models.
 API_VERSION = "2026-09-13"
+_MAX_RETRIES = 2
+_MAX_RETRY_DELAY = 60.0
 CALLER_HEADER = "Speechify-Caller"
 CALLER_VERSION_HEADER = "Speechify-Caller-Version"
 # Unauthenticated, so warming the connection never presents the API key.
@@ -232,17 +234,29 @@ class TTS(tts.TTS):
             timeout=self._client.timeout if timeout is None else timeout,
         )
 
+    async def _send_json(self, request: httpx.Request) -> dict[str, Any]:
+        """Send ``request`` and return its JSON body, retrying a temporary refusal.
+
+        The framework can't retry a sentence once an earlier one has played, so a
+        429 in the middle of a reply has to be waited out here.
+        """
+        response = await self._client.send(request)
+        for attempt in range(_MAX_RETRIES):
+            if response.status_code < 500 and response.status_code not in (408, 409, 429):
+                break
+            await asyncio.sleep(_retry_delay(response, attempt))
+            response = await self._client.send(request)
+        await _raise_for_status(response)
+        body: dict[str, Any] = response.json()
+        return body
+
     async def list_voices(self) -> list[Voice]:
         """List the voices available for the configured Speechify account."""
         voices: list[Voice] = []
         params: dict[str, str] = {}
         try:
             while True:
-                response = await self._client.send(
-                    self._request("GET", "/v1/voices", params=params)
-                )
-                await _raise_for_status(response)
-                page = response.json()
+                page = await self._send_json(self._request("GET", "/v1/voices", params=params))
                 voices.extend(_parse_voice(v) for v in page["voices"])
                 if not page.get("has_more"):
                     return voices
@@ -371,6 +385,16 @@ def _marks_to_timed(chunks: Iterable[dict[str, Any]], offset: float) -> list[Tim
     return out
 
 
+def _retry_delay(response: httpx.Response, attempt: int) -> float:
+    try:
+        delay = float(response.headers.get("Retry-After", ""))
+    except ValueError:
+        delay = 0.0
+    if delay <= 0:
+        delay = 2.0**attempt
+    return min(delay, _MAX_RETRY_DELAY)
+
+
 async def _raise_for_status(response: httpx.Response) -> None:
     if response.is_success:
         return
@@ -411,7 +435,7 @@ async def _synthesize_text(
     ``offset`` (seconds) shifts the word timestamps onto the emitter's timeline.
     """
     if not _supports_streaming_marks(opts.model):
-        response = await tts_._client.send(
+        speech = await tts_._send_json(
             tts_._request(
                 "POST",
                 "/v1/audio/speech",
@@ -419,8 +443,6 @@ async def _synthesize_text(
                 timeout=conn_options.timeout,
             )
         )
-        await _raise_for_status(response)
-        speech = response.json()
         audio = base64.b64decode(speech["audio_data"])
         timed = _marks_to_timed((speech.get("speech_marks") or {}).get("chunks") or [], offset)
         if timed:

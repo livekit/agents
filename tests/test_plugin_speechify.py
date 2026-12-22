@@ -188,6 +188,34 @@ async def test_speech_error_raises(monkeypatch: pytest.MonkeyPatch, mode: str) -
     assert raised.value.request_id == "rid-1"
 
 
+@pytest.mark.virtual_time
+async def test_legacy_reply_waits_out_a_rate_limit_between_sentences(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = _FakeAPI()
+    refusals = [429, 503]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if api.requests and refusals:
+            return httpx.Response(refusals.pop(0), headers={"Retry-After": "1"}, json={})
+        return api(request)
+
+    _mock_http(monkeypatch, handler)
+    stream = sfy_tts.TTS(api_key="sk-test", model="simba-english").stream(conn_options=_NO_RETRY)
+    stream.push_text(
+        "This is the first sentence of the reply. And this is the second one, right after."
+    )
+    stream.end_input()
+    frames = [f async for f in stream]
+
+    assert not refusals
+    inputs = [body["input"] for body in api.sent(_SPEECH)]
+    assert len(inputs) == 2
+    assert inputs[0].startswith("This is the first") and inputs[1].startswith("And this")
+    assert sum(f.frame.duration for f in frames) == pytest.approx(4.0, abs=0.1)
+
+
+@pytest.mark.virtual_time
 @pytest.mark.parametrize("model", ["simba-3.2", "simba-english"])
 @pytest.mark.parametrize(
     ("status", "retryable"), [(400, False), (401, False), (429, True), (500, True)]
