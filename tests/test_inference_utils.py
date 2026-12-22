@@ -133,6 +133,32 @@ def test_region_restriction_selects_the_regional_gateway(
     assert inference_utils.get_default_inference_url(region) == expected  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    ("region", "url", "warns"),
+    [
+        ("eu", "http://nearby/v1", True),
+        ("eu", f"https://us.{_GATEWAY}", True),
+        ("eu", f"https://eu.{_GATEWAY}", False),
+        (None, "http://nearby/v1", False),
+        ("eu", "", False),
+    ],
+)
+def test_region_restriction_warns_when_a_set_url_keeps_the_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    region: str | None,
+    url: str,
+    warns: bool,
+) -> None:
+    monkeypatch.delenv("LIVEKIT_URL", raising=False)
+    monkeypatch.setenv("LIVEKIT_INFERENCE_URL", url)
+
+    with caplog.at_level("WARNING", logger="livekit.agents"):
+        inference_utils.get_default_inference_url(region)  # type: ignore[arg-type]
+
+    assert ("pass its URL as base_url" in caplog.text) is warns
+
+
 def test_region_without_a_staging_gateway_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LIVEKIT_INFERENCE_URL", raising=False)
     for name, value in _STAGING_ENV.items():

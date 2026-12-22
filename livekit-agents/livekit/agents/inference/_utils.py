@@ -12,6 +12,7 @@ from livekit import api
 
 from .._exceptions import APIStatusError, create_api_error_from_http
 from .._token_mode import INFERENCE_CLAIMS, token_mode_token
+from ..log import logger
 from ..types import NOT_GIVEN, NotGivenOr
 from ..utils.deprecation import deprecate_params
 from ..utils.misc import is_given, shortuuid
@@ -145,6 +146,13 @@ def get_default_inference_url(region_restriction: RegionRestriction | None = Non
     """
     inference_url = os.environ.get("LIVEKIT_INFERENCE_URL")
     if inference_url:
+        if region_restriction and f"//{region_restriction}.agent-gateway." not in inference_url:
+            logger.warning(
+                "region_restrictions does not change the gateway because LIVEKIT_INFERENCE_URL is "
+                "set; requests fail if that gateway has no endpoint in the region. To use the "
+                "region's gateway, pass its URL as base_url",
+                extra={"region_restriction": region_restriction},
+            )
         return inference_url
 
     staging = ".staging.livekit.cloud" in os.environ.get("LIVEKIT_URL", "")
