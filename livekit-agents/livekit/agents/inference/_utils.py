@@ -24,7 +24,8 @@ appropriate for work no caller is waiting on."""
 RegionRestriction = Literal["us", "eu", "india", "japan"]
 """Region that a model's provider endpoint must be in. It does not choose the LiveKit
 Inference gateway that receives the request, so it is not a data residency setting for the
-whole request."""
+whole request. A gateway far from the region may have no endpoint there for a model, LLMs
+above all, and then refuses the request: run the agent in or near the region."""
 
 DEFAULT_INFERENCE_URL = "https://agent-gateway.livekit.cloud/v1"
 STAGING_INFERENCE_URL = "https://agent-gateway.staging.livekit.cloud/v1"
