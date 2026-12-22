@@ -2127,13 +2127,19 @@ class AgentActivity(RecognitionHooks):
             await self._authorization_allowed.wait()
 
     def _interrupt_background_speeches(
-        self, force: bool = False, source: InterruptionSource = "programmatic"
+        self,
+        force: bool = False,
+        source: InterruptionSource = "programmatic",
+        *,
+        skip_replacements: bool = False,
     ) -> list[SpeechHandle]:
         interrupted_speeches: list[SpeechHandle] = []
         for speech in self._background_speeches:
             # A queued replacement may be behind protected speech. Let the queue
             # determine whether it can be interrupted.
             replacement = speech._playout_replacement
+            if skip_replacements and replacement is not None:
+                continue
             if (
                 replacement is not None
                 and replacement is not self._current_speech
@@ -3491,8 +3497,11 @@ class AgentActivity(RecognitionHooks):
         #  but keep the user message)
         #  - generate a reply to the user input
 
-        # interrupt all background speeches and wait for them to finish to update the chat context
-        await asyncio.gather(*self._interrupt_background_speeches(force=False))
+        # A transcript-only commit leaves current speech playing, including a
+        # replacement whose original reply is tracked in the background.
+        await asyncio.gather(
+            *self._interrupt_background_speeches(skip_replacements=info.skip_reply)
+        )
 
         user_message = llm.ChatMessage(
             role="user",

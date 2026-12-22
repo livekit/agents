@@ -408,6 +408,48 @@ async def test_generate_reply_waits_for_sentence_replacement(case: str) -> None:
             assert _history(session)[-1][1].strip() == "Let me check."
 
 
+@pytest.mark.parametrize("wait", [False, True])
+async def test_transcript_only_commit_keeps_replacement_playing(wait: bool) -> None:
+    from livekit.agents import LanguageCode, stt
+
+    from .fake_stt import FakeSTT
+    from .fake_vad import FakeVAD
+
+    audio = ManualOutput()
+    async with _playout_session(audio, wait=wait) as session:
+        await session.start(
+            Agent(
+                instructions="Help with orders.",
+                stt=FakeSTT(),
+                vad=FakeVAD(),
+                turn_handling={"turn_detection": "manual"},
+            )
+        )
+        reply = await _play_allowed_sentence(session, audio)
+        await asyncio.wait_for(audio.playing.wait(), timeout=5)
+        replacement = session.current_speech
+        assert replacement is not None and replacement is not reply and not replacement.done()
+        assert session._activity is not None
+        recognition = session._activity._audio_recognition
+        assert recognition is not None
+        await recognition._on_stt_event(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+                alternatives=[stt.SpeechData(text="never mind", language=LanguageCode("en"))],
+            )
+        )
+        result = await asyncio.wait_for(
+            session.commit_user_turn(skip_reply=True, return_handle=True), timeout=5
+        )
+        assert result == ("never mind", None)
+        assert ("user", "never mind") in _history(session)
+        assert not replacement.interrupted and not replacement.done()
+        audio.finish()
+        await asyncio.wait_for(replacement, timeout=5)
+        await asyncio.wait_for(reply, timeout=5)
+        assert not reply.interrupted and not replacement.interrupted
+
+
 @pytest.mark.parametrize("protected", [True, False])
 async def test_interrupt_respects_replacement_queue_order(protected: bool) -> None:
     audio = ManualOutput()
