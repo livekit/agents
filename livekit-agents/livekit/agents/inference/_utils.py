@@ -14,7 +14,7 @@ from .._exceptions import APIStatusError, create_api_error_from_http
 from .._token_mode import INFERENCE_CLAIMS, token_mode_token
 from ..types import NOT_GIVEN, NotGivenOr
 from ..utils.deprecation import deprecate_params
-from ..utils.misc import is_given, is_hosted, shortuuid
+from ..utils.misc import is_given, shortuuid
 from ..version import __version__
 
 InferenceClass = Literal["priority", "standard", "low"]
@@ -26,8 +26,10 @@ RegionRestriction = Literal["us", "eu", "india"]
 
 These are the regions with a gateway address of their own, such as
 ``https://eu.agent-gateway.livekit.cloud/v1``. The staging environment has ``us`` and
-``india`` only. A ``base_url`` argument still decides the gateway when set, and so does
-``LIVEKIT_INFERENCE_URL`` outside LiveKit Cloud hosting."""
+``india`` only. A ``base_url`` argument or ``LIVEKIT_INFERENCE_URL`` still decides the gateway
+when set, and that gateway refuses a model it has no endpoint for in the region. LiveKit Cloud
+sets ``LIVEKIT_INFERENCE_URL`` on the agents it hosts, so pass ``base_url`` there to pick the
+region's gateway."""
 
 DEFAULT_INFERENCE_URL = "https://agent-gateway.livekit.cloud/v1"
 STAGING_INFERENCE_URL = "https://agent-gateway.staging.livekit.cloud/v1"
@@ -139,11 +141,10 @@ def get_default_inference_url(region_restriction: RegionRestriction | None = Non
     3. Otherwise, use production gateway
 
     With a ``region_restriction``, 2 and 3 use that region's gateway, and raise ``ValueError``
-    if the environment has none there. Agents hosted on LiveKit Cloud then skip 1, because
-    the platform sets LIVEKIT_INFERENCE_URL to a gateway near the agent.
+    if the environment has none there.
     """
     inference_url = os.environ.get("LIVEKIT_INFERENCE_URL")
-    if inference_url and not (region_restriction and is_hosted()):
+    if inference_url:
         return inference_url
 
     staging = ".staging.livekit.cloud" in os.environ.get("LIVEKIT_URL", "")

@@ -115,13 +115,10 @@ _HOSTED_ENV = {"LIVEKIT_INFERENCE_URL": "http://nearby/v1", "LIVEKIT_REMOTE_EOT_
         ("india", {}, f"https://india.{_GATEWAY}"),
         ("us", _STAGING_ENV, f"https://us.{_STAGING}"),
         ("india", _STAGING_ENV, f"https://india.{_STAGING}"),
-        # a URL the user set wins
+        # LIVEKIT_INFERENCE_URL always wins, also when LiveKit Cloud sets it on hosted agents
         ("eu", _CUSTOM_ENV, "https://custom.example/v1"),
-        # LiveKit Cloud sets the URL on hosted agents
         (None, _HOSTED_ENV, "http://nearby/v1"),
-        ("eu", _HOSTED_ENV, f"https://eu.{_GATEWAY}"),
-        # a blank value does not mark the agent as hosted
-        ("eu", _CUSTOM_ENV | {"LIVEKIT_REMOTE_EOT_URL": ""}, "https://custom.example/v1"),
+        ("eu", _HOSTED_ENV, "http://nearby/v1"),
         ("eu", _STAGING_ENV | _CUSTOM_ENV, "https://custom.example/v1"),
     ],
 )
@@ -136,13 +133,9 @@ def test_region_restriction_selects_the_regional_gateway(
     assert inference_utils.get_default_inference_url(region) == expected  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("env", [_STAGING_ENV, _STAGING_ENV | _HOSTED_ENV])
-def test_region_without_a_staging_gateway_raises(
-    monkeypatch: pytest.MonkeyPatch, env: dict[str, str]
-) -> None:
-    for name in ("LIVEKIT_INFERENCE_URL", "LIVEKIT_REMOTE_EOT_URL"):
-        monkeypatch.delenv(name, raising=False)
-    for name, value in env.items():
+def test_region_without_a_staging_gateway_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LIVEKIT_INFERENCE_URL", raising=False)
+    for name, value in _STAGING_ENV.items():
         monkeypatch.setenv(name, value)
 
     with pytest.raises(ValueError, match="staging has no gateway in 'eu'"):
