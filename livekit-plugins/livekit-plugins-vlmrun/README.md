@@ -104,6 +104,14 @@ In 1.9.x, `vlmrun.LLM` sent chat completions over HTTP. That class is now
 llm = openai.LLM.with_vlmrun(model="qwen/qwen3.8-27b")  # was: vlmrun.LLM()
 ```
 
+For a custom gateway, pass `base_url` with the `/openai` suffix. In 1.9.x it was the gateway root,
+and `with_vlmrun()` does not add the suffix or read `VLMRUN_GATEWAY_BASE_URL` or
+`VLMRUN_GATEWAY_URL`:
+
+```python
+llm = openai.LLM.with_vlmrun(base_url="https://gateway.example.com/openai")
+```
+
 `vlmrun.LLM` still accepts the 1.9.x constructor parameters, with a warning; a future release
 will drop them. `max_completion_tokens` sets `max_tokens`; the others (`client`, `temperature`,
 `top_p`, `parallel_tool_calls`, `tool_choice`, `extra_body`, `max_retries`) are ignored, so an API
