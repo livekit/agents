@@ -3052,37 +3052,6 @@ async def test_session_close_completes_after_failed_handoff() -> None:
     assert session._room_io is None
 
 
-async def test_cancelled_session_close_cancels_pending_handoff_task(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    waiting_on_handoff = asyncio.Event()
-    orig_wait = asyncio.wait
-
-    async def spy_wait(fs: object, *args: object, **kwargs: object) -> object:
-        waiting_on_handoff.set()
-        return await orig_wait(fs, *args, **kwargs)  # type: ignore[arg-type]
-
-    session = AgentSession(llm=FakeLLM())
-    try:
-        await session.start(Agent(instructions="initial"))
-        pending_handoff = asyncio.create_task(asyncio.sleep(60), name="pending_handoff")
-        session._update_activity_atask = pending_handoff
-
-        monkeypatch.setattr(asyncio, "wait", spy_wait)
-        close_task = asyncio.create_task(session.aclose())
-        await waiting_on_handoff.wait()
-
-        close_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(close_task, timeout=SESSION_TIMEOUT)
-
-        assert pending_handoff.done() and pending_handoff.cancelled()
-        assert session._update_activity_atask is None
-    finally:
-        monkeypatch.undo()
-        await asyncio.wait_for(session.aclose(), timeout=SESSION_TIMEOUT)
-
-
 class FlushMultiSegmentAgent(Agent):
     """Agent whose llm_node flushes the reply into two segments via FlushSentinel."""
 

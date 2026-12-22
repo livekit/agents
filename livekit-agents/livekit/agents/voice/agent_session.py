@@ -1570,16 +1570,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         if (
             handoff_task := self._update_activity_atask
         ) is not None and handoff_task is not asyncio.current_task():
-            try:
-                await asyncio.wait([handoff_task])
-            except asyncio.CancelledError:
-                await utils.aio.cancel_and_wait(handoff_task)
-                raise
-            finally:
-                if handoff_task.done() and not handoff_task.cancelled():
-                    handoff_task.exception()
-                if self._update_activity_atask is handoff_task:
-                    self._update_activity_atask = None
+            handoff_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            await asyncio.wait([handoff_task])
+            if self._update_activity_atask is handoff_task:
+                self._update_activity_atask = None
 
         # the final usage of every realtime session must land before the session closes;
         # asyncio.wait, unlike gather, never cancels a provider's own close
