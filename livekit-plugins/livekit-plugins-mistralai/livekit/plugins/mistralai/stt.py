@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+import time
 import weakref
 from dataclasses import dataclass
 from typing import Any, TypedDict
@@ -457,6 +458,7 @@ class SpeechStream(stt.RecognizeStream):
         self._audio_ended = False
         self._pending_flushes = 0
         self._flushed_with_flush_now = False
+        self._silence_start: float | None = None
         self._turn_end_timeout = stt._turn_end_timeout()
         self._retune_rollback: float | None = None
         self._connection: RealtimeConnection | None = None
@@ -571,6 +573,7 @@ class SpeechStream(stt.RecognizeStream):
         self._current_text = ""
         self._preflight_text = ""
         self._flushed_with_flush_now = False
+        self._silence_start = None
         self._retune_rollback = None
         self._activity.clear()
         watchdog = (
@@ -688,7 +691,7 @@ class SpeechStream(stt.RecognizeStream):
             )
 
         elif isinstance(event_type, str) and event_type.startswith("turn."):
-            await self._on_turn_event(connection, event_type)
+            await self._on_turn_event(connection, event_type, event)
 
     def _on_text(self, text: str, *, speaker_id: str | None = None) -> None:
         self._current_text += text
@@ -786,12 +789,21 @@ class SpeechStream(stt.RecognizeStream):
             )
         )
 
-    async def _on_turn_event(self, connection: RealtimeConnection, event_type: str | None) -> None:
+    async def _on_turn_event(
+        self,
+        connection: RealtimeConnection,
+        event_type: str | None,
+        event: dict[str, Any] | None = None,
+    ) -> None:
         """Handle server-side turn detection events."""
         if event_type in ("turn.start", "turn.eager_end", "turn.resume", "turn.end"):
             self._mark_provider_progress()
 
+        raw_time = event.get("time_s") if event is not None else None
+        turn_time = float(raw_time) if isinstance(raw_time, (int, float)) else None
+
         if event_type == "turn.start":
+            self._silence_start = None
             if not self._speaking:
                 self._speaking = True
                 self._event_ch.send_nowait(
@@ -799,6 +811,7 @@ class SpeechStream(stt.RecognizeStream):
                 )
 
         elif event_type == "turn.eager_end":
+            self._silence_start = turn_time
             if self._speaking and self._current_text and self._current_text != self._preflight_text:
                 self._preflight_text = self._current_text
                 self._event_ch.send_nowait(
@@ -815,6 +828,7 @@ class SpeechStream(stt.RecognizeStream):
                 )
 
         elif event_type == "turn.resume":
+            self._silence_start = None
             # the user kept talking after the eager end: re-emit the transcript as an interim.
             # it matches the preflight, so the pipeline keeps the preemptive generation until
             # the transcript moves past it
@@ -822,10 +836,24 @@ class SpeechStream(stt.RecognizeStream):
                 self._on_text("")
 
         elif event_type == "turn.end":
+            speech_end_time = None
+            silence_start = getattr(self, "_silence_start", None)
+            if turn_time is not None and silence_start is not None:
+                silence = max(turn_time - silence_start, 0.0)
+                opts = getattr(self, "_opts", None)
+                streaming_delay = (
+                    (opts.target_streaming_delay_ms or 0) / 1000 if opts is not None else 0.0
+                )
+                speech_end_time = time.time() - silence - streaming_delay
             await self._flush_audio(connection)
             if self._speaking:
                 self._speaking = False
-                self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH))
+                self._event_ch.send_nowait(
+                    stt.SpeechEvent(
+                        type=stt.SpeechEventType.END_OF_SPEECH,
+                        speech_end_time=speech_end_time,
+                    )
+                )
 
     @utils.log_exceptions(logger=logger)
     async def _run(self) -> None:
