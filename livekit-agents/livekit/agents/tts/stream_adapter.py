@@ -102,6 +102,9 @@ class StreamAdapter(TTS[Literal["fallback_activated"]]):
     def prewarm(self) -> None:
         self._wrapped_tts.prewarm()
 
+    def _recovery_text(self) -> str:
+        return self._wrapped_tts._recovery_text()
+
     def _on_metrics_collected(self, *args: Any, **kwargs: Any) -> None:
         self.emit("metrics_collected", *args, **kwargs)
 
