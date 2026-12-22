@@ -1144,7 +1144,9 @@ class RealtimeSession(
         t0 = time.perf_counter()
         try:
             ws = await asyncio.wait_for(
-                self._realtime_model._ensure_http_session().ws_connect(url=url, headers=headers),
+                self._realtime_model._ensure_http_session().ws_connect(
+                    url=url, headers=headers, autoping=False
+                ),
                 self._opts.conn_options.timeout,
             )
             self._report_connection_acquired(time.perf_counter() - t0)
@@ -1180,6 +1182,10 @@ class RealtimeSession(
 
     async def _run_ws(self, ws_conn: aiohttp.ClientWebSocketResponse) -> None:
         closing = False
+        # notices a socket that dropped without a close frame, which receive() alone never does
+        monitor = utils.aio.websocket.WebSocketMonitor(
+            ws_conn, liveness_timeout=self._opts.conn_options.liveness_timeout
+        )
 
         @utils.log_exceptions(logger=logger)
         async def _send_task() -> None:
@@ -1213,7 +1219,20 @@ class RealtimeSession(
         @utils.log_exceptions(logger=logger)
         async def _recv_task() -> None:
             while True:
-                msg = await ws_conn.receive()
+                try:
+                    msg = await monitor.receive()
+                except APIConnectionError as e:
+                    if closing:
+                        return
+                    reason = (
+                        "closed unexpectedly"
+                        if isinstance(e, utils.aio.websocket.WebSocketCloseError)
+                        else "lost"
+                    )
+                    raise APIConnectionError(
+                        message=f"{self._realtime_model._provider_label} connection {reason}"
+                    ) from e
+
                 if msg.type in (
                     aiohttp.WSMsgType.CLOSED,
                     aiohttp.WSMsgType.CLOSE,

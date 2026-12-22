@@ -53,7 +53,7 @@ class _Gateway:
     def __init__(self) -> None:
         self.sockets: list[_Socket] = []
 
-    async def ws_connect(self, *, url: str, headers: dict[str, str]) -> _Socket:
+    async def ws_connect(self, *, url: str, headers: dict[str, str], **_kwargs: object) -> _Socket:
         socket = _Socket()
         self.sockets.append(socket)
         return socket
