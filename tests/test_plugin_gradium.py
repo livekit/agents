@@ -722,13 +722,19 @@ async def test_full_duplex_lowers_expressive_markup_for_each_speaker():
         (0, "[playful] That was **too loud**[[wow]] today."),
         (1, '[laughter] <break time="0.5s"/> Sorry.'),
     ]
-    echoed_word = {"type": "text", "text": "**loud**", "start_s": 0.1, "stop_s": 0.4}
-    tts, _, ws = _make_full_duplex_tts([READY, echoed_word, AUDIO, EOS])
+    echoed_words = [
+        {"type": "text", "text": "**loud**", "start_s": 0.1, "stop_s": 0.4, "stream_id": 0},
+        {"type": "text", "text": "Sorry.", "start_s": 1.0, "stop_s": 1.4, "stream_id": 1},
+    ]
+    tts, _, ws = _make_full_duplex_tts([READY, *echoed_words, AUDIO, EOS])
     timed = []
     async for ev in tts.synthesize(script, conn_options=CONN_OPTS):
         timed.extend(ev.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, []))
     assert _sent_lines(ws) == expected
-    assert [(str(word), word.start_time, word.end_time) for word in timed] == [("loud ", 0.1, 0.4)]
+    assert [(str(w), w.start_time, w.end_time, w.speaker_id) for w in timed] == [
+        ("loud ", 0.1, 0.4, "0"),
+        ("Sorry. ", 1.0, 1.4, "1"),
+    ]
 
     for chunks in [(script,), tuple(script)]:
         tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])

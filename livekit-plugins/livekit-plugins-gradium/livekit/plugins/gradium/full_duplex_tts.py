@@ -377,9 +377,11 @@ class FullDuplexTTS(tts.TTS):
                 if type_ == "audio":
                     output_emitter.push(base64.b64decode(data["audio"]))
                 elif type_ == "text":
-                    output_emitter.push_timed_transcript(
-                        _timed_text({**data, "text": data["text"].replace("**", "")})
-                    )
+                    word = _timed_text({**data, "text": data["text"].replace("**", "")})
+                    # `stream_id` is the speaker's number, as sent in `speaker_id`
+                    if (stream_id := data.get("stream_id")) is not None:
+                        word.speaker_id = str(stream_id)
+                    output_emitter.push_timed_transcript(word)
                 elif type_ == "end_of_stream":
                     return
                 elif type_ == "error":
