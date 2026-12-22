@@ -190,6 +190,17 @@ class STT(stt.STT):
             fields["turn_detection"] = dict(self._opts.turn_detection)
         return fields
 
+    def _turn_end_timeout(self) -> float:
+        td = self._opts.turn_detection or {}
+        silence_ms = td.get("min_silence_ms")
+        if silence_ms is None:
+            silence_ms = _DEFAULT_MIN_SILENCE_MS
+        end_timeout_ms = td.get("end_timeout_ms")
+        if end_timeout_ms is None:
+            end_timeout_ms = _DEFAULT_END_TIMEOUT_MS
+        delay_ms = self._opts.target_streaming_delay_ms or _MAX_STREAMING_DELAY_MS
+        return (silence_ms + end_timeout_ms + delay_ms) / 1000 + _TURN_END_GRACE_S
+
     async def _close_ws(self, conn: RealtimeConnection) -> None:
         await conn.close()
         ws = conn._websocket
@@ -420,6 +431,8 @@ class SpeechStream(stt.RecognizeStream):
         self._audio_ended = False
         self._pending_flushes = 0
         self._flushed_with_flush_now = False
+        self._turn_end_timeout = stt._turn_end_timeout()
+        self._activity = asyncio.Event()
         self._current_text = ""
         self._preflight_text = ""
         self._language = LanguageCode(language) if is_given(language) else None
@@ -511,9 +524,16 @@ class SpeechStream(stt.RecognizeStream):
         self._current_text = ""
         self._preflight_text = ""
         self._flushed_with_flush_now = False
+        self._activity.clear()
+        watchdog = (
+            asyncio.create_task(self._end_stalled_turns(connection))
+            if self._opts.turn_detection is not None
+            else None
+        )
 
         try:
             async for message in connection._websocket:
+                self._activity.set()
                 try:
                     event = json.loads(message)
                 except ValueError:
@@ -533,8 +553,39 @@ class SpeechStream(stt.RecognizeStream):
             if not self._audio_ended or self._pending_flushes:
                 raise
             return
+        finally:
+            if watchdog is not None:
+                await utils.aio.gracefully_cancel(watchdog)
         if self._pending_flushes:
             raise APIConnectionError("Mistral STT closed before it answered every flush")
+
+    async def _end_stalled_turns(self, connection: RealtimeConnection) -> None:
+        while True:
+            try:
+                await asyncio.wait_for(self._activity.wait(), self._turn_end_timeout)
+                self._activity.clear()
+                continue
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+            if self._pending_flushes:
+                logger.warning("realtime STT did not answer flush in time; resetting turn")
+                self._pending_flushes = 0
+                if self._current_text:
+                    self._on_flush_done()
+                if self._speaking:
+                    self._speaking = False
+                    self._event_ch.send_nowait(
+                        stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH)
+                    )
+                continue
+            if not self._speaking:
+                continue
+            logger.warning("realtime STT turn.end missing; forcing flush")
+            try:
+                await self._flush_audio(connection)
+            except Exception:
+                logger.warning("failed to flush stalled realtime STT turn", exc_info=True)
+                return
 
     async def _on_event(self, connection: RealtimeConnection, event: dict[str, Any]) -> None:
         event_type = event.get("type")
@@ -789,6 +840,12 @@ class SpeechStream(stt.RecognizeStream):
             raise APIConnectionError() from e
         except Exception as e:
             raise APIConnectionError() from e
+
+
+_DEFAULT_MIN_SILENCE_MS = 500
+_DEFAULT_END_TIMEOUT_MS = 3000
+_MAX_STREAMING_DELAY_MS = 1200
+_TURN_END_GRACE_S = 1.0
 
 
 def _handshake_status_error(e: RealtimeTranscriptionException) -> APIStatusError | None:
