@@ -74,6 +74,8 @@ class OpenAIResponsesOptions(TypedDict, total=False):
 
 
 class OpenAIDuplexOptions(TypedDict, total=False):
+    speech_eagerness: types.SpeechEagerness
+    """How readily the model starts to reply when the caller pauses, as in ``GPTLiveModel``."""
     delegation: Literal["responses", "client", "decisions"]
     """Where delegated work goes, fixed for the life of the session. ``responses`` (the default)
     runs it on a backend model, so ``@function_tool`` works as usual; ``client`` hands it to the
@@ -176,6 +178,7 @@ class DuplexModel(_GPTLiveModel):
         super().__init__(
             model=model,
             voice=voice if is_given(voice) else DEFAULT_VOICE,
+            speech_eagerness=options.get("speech_eagerness", NOT_GIVEN),
             delegation=options.get("delegation", "responses"),
             responses_options=responses_options if responses_options is not None else NOT_GIVEN,
             decisions_options=options.get("decisions_options", NOT_GIVEN),

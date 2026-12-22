@@ -28,7 +28,7 @@ classifiers = [
 ]
 dependencies = [
     "certifi>=2025.6.15",
-    "livekit==1.2.1",
+    "livekit==1.3.0",
     "livekit-api>=2.1.0,<3",
     "livekit-local-inference>=0.3.0,<0.4",
     "livekit-protocol==2.1.0",
@@ -159,6 +159,7 @@ gradium = ["livekit-plugins-gradium>=1.9.6"]
 xai = ["livekit-plugins-xai>=1.9.6"]
 zoom-ai = ["livekit-plugins-zoom-ai>=1.9.6"]
 phonic = ["livekit-plugins-phonic>=1.9.6"]
+polyai = ["livekit-plugins-polyai>=1.9.6"]
 did = ["livekit-plugins-did>=1.9.6"]
 fonadalabs = ["livekit-plugins-fonadalabs>=1.9.6"]
 
