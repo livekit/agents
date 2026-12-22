@@ -446,9 +446,9 @@ impl Inner {
                 sender.send(Ok(wire::success(id.clone(), record, Some(&cursor)))).await;
                 started = true;
             }
-            // Nothing yet, and the task goes on: the response begins with a keep-alive, so the
-            // caller has its head while the stream is waited on.
-            if !started && live && idle && !batch.closed {
+            // Nothing yet: the response begins with a keep-alive, so the caller has its head
+            // while the stream is waited on, or a terminal task's last events are settled for.
+            if !started && idle && !batch.closed {
                 let comment = DoorFrame {
                     json: String::new(),
                     sse: KEEP_ALIVE_COMMENT.into(),

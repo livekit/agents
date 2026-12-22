@@ -197,3 +197,45 @@ async fn a_subscription_during_an_answers_turn_follows_it() {
     door.aclose().await;
     store.close().await;
 }
+
+/// A subscription resuming at the end of a canceled task's open stream begins at once, before it
+/// waits out `SETTLE` for the task's last events: a node's deadline for the head may be shorter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_settling_a_terminal_task_begins_at_once() {
+    let (store, door, clock) = frozen(Arc::new(AskingHost)).await;
+    let sent = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = sent[0].1["task"].clone();
+    let reference = json!({"id": task["id"], "contextId": task["contextId"]});
+    frames(&door, "CancelTask", reference.clone()).await;
+    let mut resume = reference;
+    resume["offset"] = json!(sent.last().unwrap().0.clone().unwrap());
+    let subscription = door
+        .dispatch(body("SubscribeToTask", resume), principal(true), None, None, None, None, None)
+        .await;
+    // The clock has not moved: nothing has been settled yet.
+    let first = tokio::time::timeout(Duration::from_secs(5), subscription.next())
+        .await
+        .expect("the response begins before the task is settled")
+        .unwrap()
+        .unwrap();
+    assert!(first.json.is_empty(), "a keep-alive: {}", first.json);
+    let rest = async {
+        let mut last = None;
+        while let Some(frame) = subscription.next().await.unwrap() {
+            last = Some(frame_of(&frame));
+        }
+        last
+    };
+    tokio::pin!(rest);
+    let last = loop {
+        tokio::select! {
+            biased;
+            last = &mut rest => break last.unwrap(),
+            () = tokio::task::yield_now() => clock.advance(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(last.0, None);
+    assert_eq!(state(&last.1), Some("TASK_STATE_CANCELED"));
+    door.aclose().await;
+    store.close().await;
+}
