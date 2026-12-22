@@ -30,10 +30,10 @@ from livekit.agents.beta.workflows import (
     GetNameTask,
     GetPhoneNumberTask,
     TaskGroup,
+    WarmTransferTask,
 )
 from livekit.agents.llm import ToolError, function_tool
 from livekit.agents.voice import UserStateChangedEvent
-from livekit.agents.workflows import WarmTransferTask
 
 logger = logging.getLogger("HealthcareAgent")
 
