@@ -39,10 +39,10 @@ const RESPONSE_CAPACITY: usize = 64;
 /// How long a terminal task's open stream is watched for its turn's last events before a
 /// subscription ends with the stored status.
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
-/// How often a subscription to an open task looks again for a stream not created yet, for up to
-/// `SETTLE`.
 /// An SSE comment: a client ignores it, and writing it tells whether the client is still there.
 const KEEP_ALIVE_COMMENT: &str = ": keep-alive\n\n";
+/// How often a subscription to an open task looks again for a stream not created yet, for up to
+/// `SETTLE`.
 const CREATE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What a sent message's turn runs its handler in.
@@ -386,13 +386,30 @@ impl Inner {
         // A task's row is stored before its stream's first event: an open task whose stream is
         // not there yet may still be creating it.
         let creating = !found.terminal();
-        // A task that ended, or waits on a question, is read through, not waited on: its turn's
-        // last events, if still on their way, are what `settled` waits for, and a reader resuming
-        // at the question gets it at once. A task an answer set running again is waited on.
-        let waits = |state: TaskState| state.is_terminal() || state == TaskState::InputRequired;
-        let mut live = !waits(found.status);
         let created_by = self.clock.now().saturating_add(SETTLE);
         let mut offset = offset.unwrap_or_else(|| task_streams::START.to_owned());
+        // What the stream holds last, up to where this subscription reads: from a cursor, the
+        // record there. A task waits on a question only while that is the question: events after
+        // it are its answer's turn, running while the task's row still says it waits.
+        let mut at = Last::Other;
+        if !found.terminal()
+            && let Some(before) = previous(&offset)
+            && let Ok(batch) = streams.read(&task.id, &before, false).await
+            && let Some((cursor, record)) = batch.records.first()
+            && cursor == &offset
+        {
+            at = stream::last_of(record);
+        }
+        // A task that ended, or waits on the question the stream ends at, is read through, not
+        // waited on: its turn's last events, if still on their way, are what `settled` waits for,
+        // and a reader resuming at the question gets it at once. Otherwise the stream is waited
+        // on.
+        let waits = |state: TaskState, at: &Last| {
+            state.is_terminal()
+                || (state == TaskState::InputRequired && matches!(at, Last::Question(_)))
+        };
+        let mut live = !waits(found.status, &at);
+        // What the last event this subscription sent was.
         let mut last = Last::Other;
         // Whether the response has begun. Until it has, a read does not wait: a refusal, a bad
         // offset or a stream that never appears is answered as an error before any event.
@@ -424,13 +441,8 @@ impl Inner {
             };
             let idle = batch.records.is_empty();
             for (cursor, record) in batch.records {
-                last = match stream::status_state(&record) {
-                    Some(state) if state.is_terminal() => Last::Terminal,
-                    Some(a2a::TaskState::InputRequired | a2a::TaskState::AuthRequired) => {
-                        Last::Question(stream::status_message_id(&record))
-                    }
-                    _ => Last::Other,
-                };
+                last = stream::last_of(&record);
+                at = last.clone();
                 sender.send(Ok(wire::success(id.clone(), record, Some(&cursor)))).await;
                 started = true;
             }
@@ -446,16 +458,18 @@ impl Inner {
                 started = true;
             }
             offset = batch.next;
-            let row = if batch.closed || idle || matches!(last, Last::Question(_)) {
+            let row = if batch.closed || idle || matches!(at, Last::Question(_)) {
                 self.task_row(principal, task).await?
             } else {
                 None
             };
             let stored = row.as_ref().map(|row| row.status);
             let terminal = stored.is_some_and(TaskState::is_terminal);
-            let questioned = stored == Some(TaskState::InputRequired);
+            // Waiting on the question the stream ends at: not on one its answer's turn follows.
+            let questioned =
+                stored == Some(TaskState::InputRequired) && matches!(at, Last::Question(_));
             if let Some(state) = stored {
-                live = !waits(state);
+                live = !waits(state, &at);
             }
             // A terminal or waiting task ends the subscription once nothing follows in the
             // stream: its last events may still be on their way, and an earlier question,
@@ -689,7 +703,14 @@ impl Inner {
     }
 }
 
-/// What the last event a subscription sent was.
+/// The cursor before `cursor`: offsets are fixed-width record counts. `None` for the start, or
+/// a cursor not of that form.
+fn previous(cursor: &str) -> Option<String> {
+    let before = cursor.parse::<u64>().ok()?.checked_sub(1)?;
+    Some(format!("{before:0width$}", width = cursor.len()))
+}
+
+/// What a stream record is, as a subscription tells events apart.
 #[derive(Clone, PartialEq)]
 enum Last {
     /// A terminal status.

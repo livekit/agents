@@ -1,4 +1,5 @@
-//! A quiet event stream's keep-alive: a client that left is noticed by a write failing.
+//! A subscription while its task runs: it follows an answer's turn, and a client that left a
+//! quiet one is noticed by its keep-alive's write failing.
 
 use super::*;
 
@@ -128,6 +129,71 @@ async fn quiet_subscription_left(at_end: bool) {
     assert!(failed.contains("the client left"), "{failed}");
     gate.add_permits(1);
     while sent.next().await.unwrap().is_some() {}
+    door.aclose().await;
+    store.close().await;
+}
+
+static REPLY_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+host!(GatedReplyHost, |ctx, turn| {
+    let start = ctx.batch.last().and_then(|message| message.parts.first()).is_some_and(|part| {
+        matches!(part, lk_agents_abi::a2a::client::MessagePart::TextPart { text, .. } if text == "start")
+    });
+    turn.progress("answering".into()).await;
+    if start {
+        HandlerOutput { input_required: Some("Your name?".into()), ..Default::default() }
+    } else {
+        REPLY_GATE.acquire().await.unwrap().forget();
+        HandlerOutput { output: Some(json!("Hello")), ..Default::default() }
+    }
+});
+
+/// A subscription while an answer's turn runs follows that turn: the task's row still says it
+/// waits on the question, but the stream goes on past it, so the subscription does not end at
+/// the answered question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_during_an_answers_turn_follows_it() {
+    let (store, door, _clock) = frozen(Arc::new(GatedReplyHost)).await;
+    let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = asked[0].1["task"].clone();
+    let answer = door.dispatch(body("SendStreamingMessage", json!({"message": {"messageId": "answer", "contextId": task["contextId"], "taskId": task["id"], "role": "ROLE_USER", "parts": [{"text": "Ada"}]}})), principal(true), None, None, None, None, None).await;
+    // The answer's turn runs, and waits: its progress is kept.
+    while !frame_of(&answer.next().await.unwrap().unwrap()).1.to_string().contains("answering") {}
+
+    let subscription = door
+        .dispatch(
+            body("SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]})),
+            principal(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+    let mut followed = Vec::new();
+    // Past the question, to the answer's progress: then the turn may end.
+    loop {
+        let frame = subscription.next().await.unwrap().unwrap();
+        if frame.json.is_empty() {
+            continue;
+        }
+        let (cursor, result) = frame_of(&frame);
+        let progress = followed.len() > asked.len() && result.to_string().contains("answering");
+        followed.push((cursor, result));
+        if progress {
+            break;
+        }
+    }
+    REPLY_GATE.add_permits(1);
+    while let Some(frame) = subscription.next().await.unwrap() {
+        if !frame.json.is_empty() {
+            followed.push(frame_of(&frame));
+        }
+    }
+    let last = &followed.last().unwrap().1;
+    assert_eq!(state(last), Some("TASK_STATE_COMPLETED"), "{followed:?}");
+    while answer.next().await.unwrap().is_some() {}
     door.aclose().await;
     store.close().await;
 }

@@ -44,8 +44,8 @@ macro_rules! host {
 }
 
 // After `host!`, which its tests use.
-#[path = "keep_alive_tests.rs"]
-mod keep_alive;
+#[path = "subscription_tests.rs"]
+mod subscription;
 
 host!(Host, |_ctx, turn| {
     turn.progress("working".into()).await;

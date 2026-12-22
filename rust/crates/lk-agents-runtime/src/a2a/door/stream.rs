@@ -577,12 +577,11 @@ async fn question(
             return Question::Closed;
         }
         for (cursor, record) in &batch.records {
-            let questioned = status_state(record).is_some_and(|state| {
-                matches!(state, a2a::TaskState::InputRequired | a2a::TaskState::AuthRequired)
-            });
-            if questioned
-                && asked.is_none_or(|asked| status_message_id(record).as_deref() == Some(asked))
-            {
+            let this = matches!(
+                last_of(record),
+                super::Last::Question(id) if asked.is_none_or(|asked| id.as_deref() == Some(asked))
+            );
+            if this {
                 found = Some(cursor.clone());
                 taken = false;
             } else if found.is_some() {
@@ -600,19 +599,21 @@ async fn question(
     }
 }
 
-/// The id of the message `record`'s status carries, when it is a status update with one.
-pub(super) fn status_message_id(record: &serde_json::Value) -> Option<String> {
+/// What `record` is, as a subscription tells events apart, decoded once.
+pub(super) fn last_of(record: &serde_json::Value) -> super::Last {
     match StreamResponse::deserialize(record) {
-        Ok(StreamResponse::StatusUpdate(update)) => update.status.message.map(|m| m.message_id),
-        _ => None,
-    }
-}
-
-/// The state `record` reports, when it is a status update.
-pub(super) fn status_state(record: &serde_json::Value) -> Option<a2a::TaskState> {
-    match StreamResponse::deserialize(record) {
-        Ok(StreamResponse::StatusUpdate(update)) => Some(update.status.state),
-        _ => None,
+        Ok(StreamResponse::StatusUpdate(update)) if update.status.state.is_terminal() => {
+            super::Last::Terminal
+        }
+        Ok(StreamResponse::StatusUpdate(update))
+            if matches!(
+                update.status.state,
+                a2a::TaskState::InputRequired | a2a::TaskState::AuthRequired
+            ) =>
+        {
+            super::Last::Question(update.status.message.map(|m| m.message_id))
+        }
+        _ => super::Last::Other,
     }
 }
 
