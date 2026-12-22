@@ -15,7 +15,6 @@ from .._generated.workflow_prompts import (
     ASK_DIGITS_INSTRUCTIONS,
     ASK_EMAIL_INSTRUCTIONS,
 )
-from .._generated.workflows import WorkflowInstructions as WorkflowInstructions
 from ..llm.tool_context import (
     Completed,
     ToolError,
@@ -23,15 +22,10 @@ from ..llm.tool_context import (
 from ..voice import Agent
 from ..voice.agent_session import VoiceSession, VoiceTask, _live_binding
 from ..voice.events import RunContext
-from ..workflows import TwilioConnectorWarmTransfer, WarmTransfer, WarmTransferResult
 
 __all__ = [
     "GetDtmfTask",
     "GetEmailTask",
-    "TwilioConnectorWarmTransfer",
-    "WarmTransfer",
-    "WarmTransferResult",
-    "WorkflowInstructions",
     "is_expired",
     "normalize_date_of_birth",
     "receive_dtmf",

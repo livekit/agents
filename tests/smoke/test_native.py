@@ -229,9 +229,14 @@ def test_warm_transfer_exports() -> None:
     from livekit.agents import workflows
     from livekit.agents.beta import workflows as beta
 
-    assert workflows.WarmTransfer is beta.WarmTransfer
-    assert workflows.TwilioConnectorWarmTransfer is beta.TwilioConnectorWarmTransfer
-    assert workflows.WarmTransferResult is beta.WarmTransferResult
+    assert issubclass(workflows.TwilioConnectorWarmTransfer, workflows.WarmTransfer)
     assert workflows.WarmTransferResult.__module__ == workflows.__name__
-    assert workflows.WorkflowInstructions is beta.WorkflowInstructions
+    assert workflows.WorkflowInstructions(extra="Brief the agent").extra == "Brief the agent"
+    for name in (
+        "WarmTransfer",
+        "TwilioConnectorWarmTransfer",
+        "WarmTransferResult",
+        "WorkflowInstructions",
+    ):
+        assert not hasattr(beta, name)
     assert not hasattr(workflows, "GetEmailTask")

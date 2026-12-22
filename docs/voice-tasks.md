@@ -250,7 +250,7 @@ the live session. The frontend event queue is in-process and requires no DB.
 ## Prebuilt building blocks
 
 Import warm transfers and `WorkflowInstructions` from `livekit.agents.workflows`.
-Existing imports from `livekit.agents.beta.workflows` still work.
+In 2.0, these names are no longer available from `livekit.agents.beta.workflows`.
 
 Call `await WarmTransfer(sip_call_to, ...).run()` or
 `await TwilioConnectorWarmTransfer(phone_number, ...).run()` from a tool.
