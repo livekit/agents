@@ -6,6 +6,7 @@ fn project() -> Project {
         api_key: "key".into(),
         api_secret: "secret".into(),
         endpoints: String::new(),
+        broker: None,
     }
 }
 

@@ -21,6 +21,7 @@ fn channel() -> (Arc<Driver>, mpsc::Receiver<Command>) {
                 api_key: String::new(),
                 api_secret: String::new(),
                 endpoints: String::new(),
+                broker: None,
             },
             None,
             None,

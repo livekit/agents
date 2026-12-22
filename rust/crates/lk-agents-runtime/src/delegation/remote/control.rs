@@ -255,7 +255,7 @@ impl CurrentScope {
         Ok(Some(Self {
             proof: RemoteControlScope {
                 project_origin: origin,
-                project_issuer: project.api_key.clone(),
+                project_issuer: project.issuer(),
                 caller_identity: DELEGATE.into(),
                 thread_id,
             },
@@ -263,7 +263,14 @@ impl CurrentScope {
         }))
     }
 
-    fn token(self, endpoint: &str) -> Result<String, AgentClientError> {
+    async fn token(self, endpoint: &str) -> Result<String, AgentClientError> {
+        if let Some(broker) = self.project.broker {
+            return broker
+                .delegate(endpoint, Some(&self.proof.thread_id), None)
+                .await
+                .map(|grant| grant.token().to_owned())
+                .map_err(super::protocol);
+        }
         RemoteInteraction::_core_remote_token(
             endpoint.into(),
             self.project.url,
@@ -355,7 +362,7 @@ async fn perform(
     let operation =
         policy::operation(&target.task, recovery, lk_agents_net::strings::shortuuid("request_"))
             .map_err(AgentClientError::from)?;
-    let token = current.token(&target.endpoint)?;
+    let token = current.token(&target.endpoint).await?;
     let client = Arc::new(
         match http {
             None => AgentClient::new(env, target.endpoint.clone(), Some(token), Default::default()),

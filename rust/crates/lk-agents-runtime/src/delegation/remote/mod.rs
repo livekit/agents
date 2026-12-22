@@ -62,6 +62,7 @@ struct State {
     policy: Policy,
     call: FunctionCall,
     livekit: bool,
+    dev_grant: Option<lk_agents_net::dev_token::DelegateGrant>,
     project: Project,
     partition_chain: Vec<lk_agents_abi::a2a::remote::DelegationPartition>,
     control_scope: Option<lk_agents_abi::delegation::remote::RemoteControlScope>,
@@ -98,6 +99,7 @@ impl Port for RemoteInteraction {
             policy,
             call: function_call,
             livekit: false,
+            dev_grant: None,
             project,
             partition_chain: Vec::new(),
             control_scope: None,
@@ -160,14 +162,28 @@ impl Port for RemoteInteraction {
             (state.policy.snapshot().id.endpoint, state.project.clone())
         };
         let configured_token = token.clone();
-        let token = <Self as lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_remote_token(
-            endpoint.clone(),
-            project.url,
-            project.api_key,
-            project.api_secret,
-            token,
-            thread_id.clone(),
-        )?;
+        let token = if configured_token.is_none()
+            && let Some(project) = project.serving(&endpoint)?
+            && let Some(broker) = project.broker
+        {
+            let session = owner.as_ref().and_then(|owner| owner.delegation_session());
+            let grant = broker
+                .delegate(&endpoint, thread_id.as_deref(), session.as_deref())
+                .await
+                .map_err(protocol)?;
+            let token = grant.token().to_owned();
+            self.inner.0.lock().dev_grant = Some(grant);
+            Some(token)
+        } else {
+            <Self as lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_remote_token(
+                endpoint.clone(),
+                project.url,
+                project.api_key,
+                project.api_secret,
+                token,
+                thread_id.clone(),
+            )?
+        };
         let shared = if configured_token.is_none() && token.is_some() {
             thread_id.map(|thread| (thread, token.clone()))
         } else {
@@ -856,12 +872,18 @@ impl Interaction {
                         "sharing a thread needs the endpoint on the configured project".into(),
                     )
                 })?;
-                let assertion = lk_agents_net::a2a_client::authority::AuthorityAssertion::Grant {
-                    project_url: &project.url,
-                    api_key: &project.api_key,
-                    api_secret: &project.api_secret,
-                    token,
-                };
+                use lk_agents_net::a2a_client::authority::AuthorityAssertion;
+                let assertion =
+                    if let Some(grant) = state.dev_grant.as_ref().filter(|g| g.token() == token) {
+                        AuthorityAssertion::Broker(grant)
+                    } else {
+                        AuthorityAssertion::Grant {
+                            project_url: &project.url,
+                            api_key: &project.api_key,
+                            api_secret: &project.api_secret,
+                            token,
+                        }
+                    };
                 let now = std::time::SystemTime::now();
                 Some(
                     lk_agents_net::a2a_client::authority::verify(
@@ -882,7 +904,7 @@ impl Interaction {
                     .map_err(protocol)?
                     .origin()
                     .ascii_serialization(),
-                project_issuer: project.api_key,
+                project_issuer: project.issuer(),
                 caller_identity: DELEGATE.into(),
                 thread_id: thread_id.clone().expect("verified sharing has a caller thread"),
             })
@@ -1077,67 +1099,6 @@ impl lk_agents_abi::a2a::client::MessageContent for RemoteInteraction {
     }
 }
 
-impl lk_agents_abi::a2a::remote::RemoteConfiguration for RemoteInteraction {
-    fn _core_remote_id(endpoint: String, id: Option<String>) -> Result<String, AgentClientError> {
-        configuration::remote_id(&configuration::endpoint(&endpoint)?, id)
-    }
-
-    fn _core_delegation_chain(
-        metadata: Map<String, Value>,
-    ) -> Result<Vec<lk_agents_abi::a2a::remote::DelegationPartition>, AgentClientError> {
-        lk_agents_core::delegation::remote::partition_chain(&metadata)
-    }
-
-    fn _core_delegation_tool(
-        name: String,
-        description: String,
-    ) -> Result<lk_agents_abi::a2a::client::AgentCard, AgentClientError> {
-        Ok(lk_agents_core::a2a::client::delegation_tool(name, description)?)
-    }
-
-    fn _core_cancel_tool(name: String) -> lk_agents_abi::a2a::client::AgentCard {
-        lk_agents_core::a2a::client::cancel_tool(&name)
-    }
-
-    fn _core_remote_token(
-        endpoint: String,
-        project_url: String,
-        api_key: String,
-        api_secret: String,
-        token: Option<String>,
-        thread_id: Option<String>,
-    ) -> Result<Option<String>, AgentClientError> {
-        use lk_agents_abi::a2a::auth::{AuthGrant, Credentials as CredentialsApi};
-
-        if token.is_some() {
-            return Ok(token);
-        }
-        let project = Project::new(project_url, api_key, api_secret);
-        let Some(project) = project.serving(&endpoint)? else {
-            return Ok(None);
-        };
-        let credentials =
-            lk_agents_net::a2a_auth::Credentials::new(project.api_key, project.api_secret);
-        match thread_id.filter(|id| !id.is_empty()) {
-            // An endpoint call alone grants no thread access.
-            Some(thread_id) => credentials.thread_grant_token(
-                AuthGrant {
-                    thread_ids: vec![thread_id],
-                    read: true,
-                    write: true,
-                    ..AuthGrant::default()
-                },
-                DELEGATE.into(),
-                3600,
-            ),
-            // No thread to share: enough to read the card.
-            None => credentials.project_token(DELEGATE.into(), 3600),
-        }
-        .map(Some)
-        .map_err(protocol)
-    }
-}
-
 /// The identity of the tokens a remote tool mints for itself.
 const DELEGATE: &str = "delegate";
 
@@ -1149,6 +1110,7 @@ struct Project {
     api_key: String,
     api_secret: String,
     endpoints: String,
+    broker: Option<lk_agents_net::dev_token::Broker>,
 }
 
 impl Project {
@@ -1156,15 +1118,24 @@ impl Project {
     fn new(url: String, api_key: String, api_secret: String) -> Self {
         let endpoints =
             lk_agents_net::env::server_setting("LIVEKIT_AGENT_ENDPOINTS_URL").unwrap_or_default();
-        Self { url, api_key, api_secret, endpoints }
+        let broker = lk_agents_net::dev_token::Broker::from_env(&url, &api_key, &api_secret);
+        Self { url, api_key, api_secret, endpoints, broker }
+    }
+
+    fn issuer(&self) -> String {
+        if self.broker.is_some() { format!("lk-dev:{}", self.url) } else { self.api_key.clone() }
     }
 
     /// The project with its URL as an HTTP origin, when `endpoint` is on that origin or is one
     /// of the server's own endpoints, wherever its listener is: the project's credentials sign
     /// for both, and the receiving endpoint authorizes the grant as it does any caller's.
     fn serving(&self, endpoint: &str) -> Result<Option<Self>, AgentClientError> {
-        let Project { url, api_key, api_secret, endpoints } = self;
-        if api_key.is_empty() || api_secret.is_empty() {
+        let Project { url, api_key, api_secret, endpoints, broker } = self;
+        if let Some(broker) = broker {
+            if !broker.serves(endpoint) {
+                return Ok(None);
+            }
+        } else if api_key.is_empty() || api_secret.is_empty() {
             return Ok(None);
         }
         let destination = url::Url::parse(endpoint).map_err(protocol)?;
@@ -1173,8 +1144,10 @@ impl Project {
             api_key: api_key.clone(),
             api_secret: api_secret.clone(),
             endpoints: endpoints.clone(),
+            broker: broker.clone(),
         };
-        if let Some(own) = http_url(endpoints)
+        if broker.is_none()
+            && let Some(own) = http_url(endpoints)
             && own.origin() == destination.origin()
             && destination
                 .path()

@@ -2,7 +2,9 @@
 
 use lk_agents_abi::a2a::client::AgentClientError;
 
-use super::Project;
+use serde_json::{Map, Value};
+
+use super::{DELEGATE, Project, RemoteInteraction, protocol};
 
 // Intentionally neither Debug nor serializable: a custom bearer or worker secret never
 // reaches a snapshot, generated host record, diagnostic or endpoint-only credential registry.
@@ -71,6 +73,93 @@ pub(super) fn remote_id(endpoint: &str, id: Option<String>) -> Result<String, Ag
         }
         Some(id) => Ok(id),
         None => Ok(endpoint.into()),
+    }
+}
+
+impl lk_agents_abi::a2a::remote::RemoteConfiguration for RemoteInteraction {
+    fn _core_remote_id(endpoint: String, id: Option<String>) -> Result<String, AgentClientError> {
+        remote_id(&self::endpoint(&endpoint)?, id)
+    }
+
+    fn _core_delegation_chain(
+        metadata: Map<String, Value>,
+    ) -> Result<Vec<lk_agents_abi::a2a::remote::DelegationPartition>, AgentClientError> {
+        lk_agents_core::delegation::remote::partition_chain(&metadata)
+    }
+
+    fn _core_delegation_tool(
+        name: String,
+        description: String,
+    ) -> Result<lk_agents_abi::a2a::client::AgentCard, AgentClientError> {
+        Ok(lk_agents_core::a2a::client::delegation_tool(name, description)?)
+    }
+
+    fn _core_cancel_tool(name: String) -> lk_agents_abi::a2a::client::AgentCard {
+        lk_agents_core::a2a::client::cancel_tool(&name)
+    }
+
+    fn _core_dev_delegation(
+        endpoint: String,
+        project_url: String,
+        api_key: String,
+        api_secret: String,
+    ) -> bool {
+        lk_agents_net::dev_token::Broker::from_env(&project_url, &api_key, &api_secret)
+            .is_some_and(|broker| broker.serves(&endpoint))
+    }
+
+    async fn _core_dev_card_token(
+        endpoint: String,
+        project_url: String,
+        api_key: String,
+        api_secret: String,
+    ) -> Result<Option<String>, AgentClientError> {
+        let project = Project::new(project_url, api_key, api_secret);
+        let Some(broker) = project.serving(&endpoint)?.and_then(|p| p.broker) else {
+            return Ok(None);
+        };
+        broker.card(&endpoint).await.map(Some).map_err(protocol)
+    }
+
+    fn _core_remote_token(
+        endpoint: String,
+        project_url: String,
+        api_key: String,
+        api_secret: String,
+        token: Option<String>,
+        thread_id: Option<String>,
+    ) -> Result<Option<String>, AgentClientError> {
+        use lk_agents_abi::a2a::auth::{AuthGrant, Credentials as CredentialsApi};
+
+        if token.is_some() {
+            return Ok(token);
+        }
+        let project = Project::new(project_url, api_key, api_secret);
+        let Some(project) = project.serving(&endpoint)? else {
+            return Ok(None);
+        };
+        if project.broker.is_some() {
+            return Ok(None);
+        }
+        let credentials =
+            lk_agents_net::a2a_auth::Credentials::new(project.api_key, project.api_secret);
+        match thread_id.filter(|id| !id.is_empty()) {
+            // An endpoint call alone grants no thread access.
+            Some(thread_id) => credentials.thread_grant_token(
+                AuthGrant {
+                    thread_ids: vec![thread_id],
+                    read: true,
+                    write: true,
+                    ..AuthGrant::default()
+                },
+                DELEGATE.into(),
+                3600,
+            ),
+            // No thread to share: enough to read the card.
+            None => credentials.project_token(DELEGATE.into(), 3600),
+        }
+        .map(Some)
+        .map_err(protocol)
     }
 }
 

@@ -597,6 +597,7 @@ impl Conn {
             .0
             .minter
             .mint(&self.0.opts.database_id)
+            .await
             .map_err(|e| WsdbError::Io(e.to_string()))?;
         // the token also rides the upgrade, so a proxy in front of agent-db can admit the socket;
         // a header, never the URL, which proxies log

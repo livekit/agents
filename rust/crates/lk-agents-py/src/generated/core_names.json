@@ -168,6 +168,8 @@
     "_core_create_room_session",
     "_core_delegation_chain",
     "_core_delegation_tool",
+    "_core_dev_card_token",
+    "_core_dev_delegation",
     "_core_evaluation_score",
     "_core_judgment_failed",
     "_core_judgment_passed",

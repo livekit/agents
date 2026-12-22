@@ -886,6 +886,38 @@ pub fn _core_cancel_tool<'py>(
     crate::generated::records::a2a_client::agent_card_to_py(py, out)
 }
 
+/// Whether a call without a thread can delegate through the CLI.
+#[pyfunction]
+#[pyo3(signature = (endpoint, project_url, api_key, api_secret))]
+pub fn _core_dev_delegation(
+    py: Python<'_>,
+    endpoint: ::std::string::String,
+    project_url: ::std::string::String,
+    api_key: ::std::string::String,
+    api_secret: ::std::string::String,
+) -> PyResult<bool> {
+    crate::py_calls::check_pid()?;
+    let out = py.detach(|| <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_dev_delegation(endpoint, project_url, api_key, api_secret));
+    ::pyo3::PyResult::Ok(out)
+}
+
+/// Discover a delegated endpoint in dev mode without granting thread access.
+#[pyfunction]
+#[pyo3(signature = (endpoint, project_url, api_key, api_secret))]
+pub fn _core_dev_card_token<'py>(
+    py: Python<'py>,
+    endpoint: ::std::string::String,
+    project_url: ::std::string::String,
+    api_key: ::std::string::String,
+    api_secret: ::std::string::String,
+) -> PyResult<Bound<'py, PyAny>> {
+    crate::py_calls::check_pid()?;
+    crate::py_calls::future_into_py(py, async move {
+        let out = <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_dev_card_token(endpoint, project_url, api_key, api_secret).await.map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+        Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any(out, py))
+    })
+}
+
 /// Resolve an endpoint credential: `token` as given; else, for an endpoint on the server's
 /// project's origin (`project_url`, signed with `api_key`/`api_secret`; empty when there is
 /// none), a grant for the caller's `thread_id`, or a project credential without one.

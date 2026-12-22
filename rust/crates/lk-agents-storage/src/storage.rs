@@ -62,12 +62,7 @@ impl Config {
         Ok(Config::Local { directory, lease, project_id })
     }
 
-    fn cloud(
-        url: &str,
-        key: String,
-        secret: String,
-        lease: LeaseTiming,
-    ) -> Result<Self, StorageError> {
+    fn cloud(url: &str, minter: TokenMinter, lease: LeaseTiming) -> Result<Self, StorageError> {
         let mut opts = AgentDbOptions::new(url);
         opts.lease = lease;
         if !opts.url.starts_with("http://") && !opts.url.starts_with("https://") {
@@ -76,7 +71,7 @@ impl Config {
                 opts.url
             )));
         }
-        Ok(Config::Cloud { opts, minter: TokenMinter::new(key, secret)? })
+        Ok(Config::Cloud { opts, minter })
     }
 }
 
@@ -358,22 +353,25 @@ impl HostStorageClass for Namespace {
                 let setting = |value: Option<String>, name: &str| {
                     value.or_else(|| std::env::var(name).ok()).filter(|value| !value.is_empty())
                 };
-                let (Some(url), Some(key), Some(secret)) = (
-                    setting(url, "LIVEKIT_URL"),
-                    setting(api_key, "LIVEKIT_API_KEY"),
-                    setting(api_secret, "LIVEKIT_API_SECRET"),
-                ) else {
+                let url = setting(url, "LIVEKIT_URL").unwrap_or_default();
+                let key = setting(api_key, "LIVEKIT_API_KEY").unwrap_or_default();
+                let secret = setting(api_secret, "LIVEKIT_API_SECRET").unwrap_or_default();
+                let minter = if let Some(broker) =
+                    lk_agents_net::dev_token::Broker::from_env(&url, &key, &secret)
+                {
+                    TokenMinter::Dev(broker)
+                } else if url.is_empty() || key.is_empty() || secret.is_empty() {
                     return Err(StorageError::Invalid(
-                        "AgentDBStorage needs the project's LIVEKIT_URL, LIVEKIT_API_KEY and \
-                         LIVEKIT_API_SECRET"
-                            .into(),
+                        "AgentDBStorage needs the project's LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET or a signed-in lk agent dev".into(),
                     ));
+                } else {
+                    TokenMinter::new(key, secret)?
                 };
                 let lease = lease(
                     env_seconds(lease_ttl, "LIVEKIT_AGENTDB_LEASE_TTL")?,
                     env_seconds(renew_interval, "LIVEKIT_AGENTDB_RENEW_INTERVAL")?,
                 )?;
-                Config::cloud(&url, key, secret, lease)?
+                Config::cloud(&url, minter, lease)?
             }
         };
         let (backend, a2a_tasks) = (OnceCell::new(), Arc::default());

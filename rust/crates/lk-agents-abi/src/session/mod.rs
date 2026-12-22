@@ -109,6 +109,8 @@ pub enum SessionRecovery {
 /// Serialized conversation authority. No host policy callback or saved command capability.
 #[crate::host(native(refused = "expected the active native conversation owner"))]
 pub trait SessionCommands: std::any::Any + Send + Sync {
+    /// Local conversation identity for scoped delegation without a caller thread.
+    fn delegation_session(&self) -> Option<String>;
     fn checkpoint(&self) -> crate::BoxFuture<'_, Result<Value, crate::storage::StorageError>>;
     /// Safe lifetime signal for I/O already admitted by this serialized owner.
     fn ended(&self) -> crate::BoxFuture<'_, ()>;
