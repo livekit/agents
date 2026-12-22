@@ -4895,17 +4895,11 @@ requires-dist = [
 name = "livekit-plugins-vlmrun"
 source = { editable = "livekit-plugins/livekit-plugins-vlmrun" }
 dependencies = [
-    { name = "httpx2" },
     { name = "livekit-agents", extra = ["images", "openai"] },
-    { name = "openai" },
 ]
 
 [package.metadata]
-requires-dist = [
-    { name = "httpx2", specifier = ">=2.12,<3" },
-    { name = "livekit-agents", extras = ["images", "openai"], editable = "livekit-agents" },
-    { name = "openai", specifier = ">=3.28,<4" },
-]
+requires-dist = [{ name = "livekit-agents", extras = ["images", "openai"], editable = "livekit-agents" }]
 
 [[package]]
 name = "livekit-plugins-xai"

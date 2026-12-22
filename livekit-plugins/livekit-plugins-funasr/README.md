@@ -1,25 +1,64 @@
-# LiveKit Plugins FunASR
+# Local speech recognition with FunASR
 
-Agent Framework plugin for local speech-to-text with [FunASR](https://github.com/modelscope/FunASR) models such as [SenseVoice](https://github.com/FunAudioLLM/SenseVoice).
+Use [SenseVoiceSmall](https://github.com/QwenAudio/SenseVoice) to transcribe
+English, Mandarin, Cantonese, Japanese or Korean on the agent host. The
+[FunASR](https://github.com/modelscope/FunASR) recognizer returns a final
+transcript for each utterance. No speech service API key is required.
 
-SenseVoice is an open-source, fully-local, non-autoregressive multilingual ASR model (Chinese, Cantonese, English, Japanese, Korean and more) with leading Chinese accuracy and fast inference. The model runs locally, so no API key is required.
+## Try a recording from this checkout
 
-## Installation
+From the root of the LiveKit Agents repository, install the local plugin and
+its dependencies. Run these commands in a fresh checkout if you want to
+keep your existing project environment unchanged.
 
 ```bash
-pip install livekit-plugins-funasr
+uv sync --locked --package livekit-plugins-funasr --no-default-groups --inexact
+git lfs pull --include="tests/change-sophie.wav"
 ```
 
-## Usage
+Save the following as `transcribe.py` in the repository root and run
+`uv run --no-sync python transcribe.py`. To use your own recording, replace
+the sample path with a short 16-bit PCM WAV file and skip the Git LFS step.
 
 ```python
+import asyncio
+import wave
+
+from livekit import rtc
 from livekit.plugins import funasr
 
-stt = funasr.STT(model="iic/SenseVoiceSmall")
+
+async def main():
+    with wave.open("tests/change-sophie.wav", "rb") as wav:
+        frame = rtc.AudioFrame(
+            data=wav.readframes(wav.getnframes()),
+            sample_rate=wav.getframerate(),
+            num_channels=wav.getnchannels(),
+            samples_per_channel=wav.getnframes(),
+        )
+
+    recognizer = funasr.STT(device="cpu")
+    try:
+        result = await recognizer.recognize(frame)
+        best = result.alternatives[0]
+        print(best.language, best.text)
+    finally:
+        await recognizer.aclose()
+
+
+asyncio.run(main())
 ```
 
-The first run downloads the model from ModelScope/Hugging Face. Use `language=None` (default) for automatic language detection, or set e.g. `language="zh"`.
+The first recognition call downloads `iic/SenseVoiceSmall` from ModelScope
+unless it is cached. For offline use, pass the path to a local model directory
+as `model`. Omit `language` for automatic detection or specify a language such
+as `language="zh"`.
 
-CPU inference works with the default installation. For GPU inference, install a
-PyTorch and torchaudio build that matches your CUDA runtime, then pass
-`device="cuda"`.
+## Use in an agent
+
+Pass `funasr.STT()` as the `stt` argument to `AgentSession` and supply a voice
+activity detector through `vad` to mark utterance boundaries. The plugin does
+not produce interim transcripts.
+
+For GPU inference, use compatible PyTorch and torchaudio builds for your
+CUDA runtime and pass `device="cuda"`.
