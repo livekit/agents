@@ -1,0 +1,19 @@
+livekit-agents/livekit/agents/ipc/log_queue.py
+  s_cf9cb97b53d871::t_96eb1d2716a186 73-100,134-135,138-141,145
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "192294c90d2d0c0815b6e3aa27f623e5ce934434",
+  "prompts": {},
+  "sessions": {
+    "s_cf9cb97b53d871": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29edc-7f05-7863-8279-d8c8327dd323",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
