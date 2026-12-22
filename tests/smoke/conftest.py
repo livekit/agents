@@ -186,8 +186,16 @@ def load_example(
         monkeypatch.setattr(voice, "llm_from_model_string", lambda _: model)
 
         def route(history: llm.ChatContext) -> llm.FunctionToolCall:
-            candidates = json.loads(last_input(history) or "{}")["candidates"]
-            assert len(candidates) == 1, "this story answers one presented input request"
+            prompt = json.loads(last_input(history) or "{}")
+            [candidate] = prompt["candidates"]
+            if "proposed_call" in prompt:
+                [response] = candidate["responses"]
+                return tool_call(
+                    "route_remote_call",
+                    action="respond",
+                    candidate=candidate["index"],
+                    response=response["index"],
+                )
             return tool_call("route_input_response", candidates=[0], unclear=False)
 
         monkeypatch.setattr(inference, "LLM", lambda *_args, **_kwargs: FakeLLM(route))

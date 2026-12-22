@@ -9,6 +9,7 @@ from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 from a2a.types import a2a_pb2 as pb
@@ -341,3 +342,100 @@ async def test_a_missing_booking_reference_is_asked_and_the_claim_continues(
     )
     assert "booking reference" in question and "booking reference" in asked_again
     assert [(p.booking_ref, p.eur) for p in airline.skyline.payments] == [("SKY5C1", 400)]
+
+
+@pytest.mark.parametrize("audio", [False, True])
+async def test_frontdesk_reads_the_appointment_back_and_books_only_after_yes(
+    audio: bool,
+    load_example: LoadExample,
+    source_module: Callable[[str, Path], ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+    no_livekit_credentials: None,
+    tmp_path: Path,
+) -> None:
+    from contextlib import AsyncExitStack
+    from types import SimpleNamespace
+
+    from livekit.agents import AgentServer, VoiceSession, inference
+    from livekit.agents.storage import ContextStore, SQLiteStorage
+    from tests.e2e.resources import serving
+    from tests.fakes import FakeAudioOutput, FakeRealtime, FakeTTS, until
+
+    model = FakeLLM()
+    backend = load_example("frontdesk", model)
+    monkeypatch.setitem(sys.modules, "backend_agent", backend)
+    frontend = source_module("frontdesk_frontend", EXAMPLES / "frontdesk/frontend_agent.py")
+    slot = backend.cal.slots[0]
+    email = "patient@example.com"
+    book = {"slot_id": slot.id, "email": email}
+    script(
+        model,
+        [
+            tool_call("schedule_appointment", **book),
+            tool_call("schedule_appointment", **book),
+            "Booked.",
+        ],
+    )
+    read_back = (
+        f"Please confirm: an appointment on {backend.spoken(slot.start)}, "
+        f"confirmation to {email}. Yes or no?"
+    )
+    tts = FakeTTS(streaming=False)
+    monkeypatch.setattr(inference, "TTS", lambda **kwargs: tts)
+
+    forwarded: set[str] = set()
+
+    def reply(history: llm.ChatContext, instructions: str | None) -> str | llm.FunctionToolCall:
+        text = next(
+            (
+                i.text_content
+                for i in reversed(history.items)
+                if i.type == "message" and i.role == "user"
+            ),
+            None,
+        )
+        if instructions and "Booked." in instructions:
+            return "Booked."
+        if not instructions and text and text not in forwarded:
+            forwarded.add(text)
+            return tool_call("backend", request=text)
+        return "Hello."
+
+    monkeypatch.setattr(frontend.openai.realtime, "RealtimeModel", lambda: FakeRealtime(reply))
+    call: VoiceSession
+
+    def session(**kwargs: Any) -> VoiceSession:
+        nonlocal call
+        call = VoiceSession(vad=None, **kwargs)
+        if audio:
+            call.output.audio = FakeAudioOutput()
+        return call
+
+    monkeypatch.setattr(frontend, "VoiceSession", session)
+    server = AgentServer(agent_name="dentist", storage=SQLiteStorage(directory=tmp_path))
+    server.add(backend.back_office)
+    async with serving(server), AsyncExitStack() as stack:
+        ctx = SimpleNamespace(
+            store=ContextStore(), room=None, add_shutdown_callback=stack.push_async_callback
+        )
+        await frontend.phone(ctx)
+        stack.push_async_callback(call.aclose)
+        call.generate_reply(user_input=f"Book the first opening, my email is {email}.")
+        await until(
+            lambda: any(
+                i.type == "message" and i.text_content == read_back for i in call.history.items
+            ),
+            "the appointment was not read back",
+        )
+        assert backend.cal.appointments == []
+        await call.wait_for_idle()
+        if audio:
+            assert " ".join(tts.texts) == read_back
+        call.generate_reply(user_input="Yes")
+        await until(
+            lambda: any(
+                i.type == "message" and i.text_content == "Booked." for i in call.history.items
+            ),
+            "the approval never reached the back office",
+        )
+        assert [(a.slot.id, a.email) for a in backend.cal.appointments] == [(slot.id, email)]
