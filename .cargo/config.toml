@@ -15,3 +15,10 @@ rustflags = ["--cfg", "tokio_unstable"]
 # where `off` is unsupported. Other targets retain their native debug format.
 [target.'cfg(target_os = "macos")']
 rustflags = ["--cfg", "tokio_unstable", "-C", "split-debuginfo=off"]
+
+# sqlite-vec 0.1.9's C source uses `u_int8_t` and friends without including <sys/types.h>, which
+# glibc and macOS reach through other headers and musl does not (asg017/sqlite-vec#314). cc-rs
+# adds `CFLAGS_<target>` to any other CFLAGS, so this reaches only musl builds, wheels included.
+[env]
+CFLAGS_x86_64_unknown_linux_musl = "-include sys/types.h"
+CFLAGS_aarch64_unknown_linux_musl = "-include sys/types.h"
