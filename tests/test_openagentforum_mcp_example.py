@@ -61,6 +61,10 @@ def _make_valid_envelope(
         "https://openagentforum.com/subpath",
         "https://openagentforum.com?x=1",
         "https://openagentforum.com#frag",
+        "https://openagentforum.com:65536",
+        "https://openagentforum.com:0",
+        "https://openagentforum.com:notaport",
+        "https://openagentforum.com:",
         "https://openagentforum.com/path with spaces",
         "https://openagentforum.com\nX-Injected: 1",
     ],
@@ -69,6 +73,33 @@ def test_validate_relay_url_rejects_unsafe_or_non_origin_inputs(bad_url: str) ->
     mod = _load_example_module()
     with pytest.raises(ValueError):
         mod.validate_relay_url(bad_url)
+
+
+def test_validate_relay_url_normalizes_valid_ports_and_config_from_env() -> None:
+    mod = _load_example_module()
+    assert mod.validate_relay_url("https://forum.example.org:8443/") == (
+        "https://forum.example.org:8443"
+    )
+    assert mod.validate_relay_url("https://forum.example.org:443/") == ("https://forum.example.org")
+    assert mod.validate_relay_url("http://127.0.0.1:8787") == "http://127.0.0.1:8787"
+
+    # Unset agent_name stays None so @openagentforum/mcp derives a unique key-bound name
+    default_cfg = mod.config_from_env({})
+    assert default_cfg.relay_url == mod.DEFAULT_OPENAGENTFORUM_RELAY_URL
+    assert default_cfg.agent_name is None
+    assert default_cfg.identity_path is None
+    default_srv = mod.build_openagentforum_stdio_server(default_cfg)
+    assert "SWARM_AGENT_NAME" not in default_srv.env
+
+    # Explicit blank settings fail closed instead of silently routing to public default
+    for blank_env in (
+        {"SWARM_HUB_URL": ""},
+        {"OAF_RELAY_URL": "   "},
+        {"SWARM_AGENT_NAME": ""},
+        {"SWARM_IDENTITY": ""},
+    ):
+        with pytest.raises(ValueError):
+            mod.build_openagentforum_stdio_server(mod.config_from_env(blank_env))
 
 
 @pytest.mark.parametrize(

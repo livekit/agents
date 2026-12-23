@@ -82,9 +82,21 @@ def validate_relay_url(relay_url: str) -> str:
         raise ValueError(f"Invalid relay_url (expected http/https origin): {relay_url!r}")
     if parsed.username or parsed.password:
         raise ValueError("relay_url must not embed credentials")
+    if parsed.netloc.endswith(":"):
+        raise ValueError(f"Invalid relay_url (empty port): {relay_url!r}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid relay_url port in {relay_url!r}: {exc}") from exc
+    if port == 0:
+        raise ValueError(f"Invalid relay_url port 0 in {relay_url!r}")
     if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
         raise ValueError("relay_url must be a bare HTTP(S) origin without path, query, or fragment")
-    return f"{parsed.scheme}://{parsed.netloc}"
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    default_port = 443 if parsed.scheme == "https" else 80
+    if port is None or port == default_port:
+        return f"{parsed.scheme}://{host}"
+    return f"{parsed.scheme}://{host}:{port}"
 
 
 def validate_mcp_version(mcp_version: str) -> str:
@@ -273,25 +285,44 @@ class OpenAgentForumVoiceAgent(Agent):
         )
 
 
+def config_from_env(environ: Mapping[str, str] | None = None) -> OpenAgentForumConfig:
+    """Resolve ``OpenAgentForumConfig`` from environment variables fail-closed.
+
+    Preserves explicit empty values (so ``validate_relay_url`` /
+    ``build_openagentforum_stdio_server`` reject blank misconfigurations instead
+    of silently falling back to the public default), and leaves ``agent_name``
+    as ``None`` when unset so ``@openagentforum/mcp`` derives an independent
+    key-bound agent name rather than colliding on a shared default handle.
+    """
+    env = os.environ if environ is None else environ
+    if "SWARM_HUB_URL" in env:
+        relay_url = env["SWARM_HUB_URL"]
+    elif "OAF_RELAY_URL" in env:
+        relay_url = env["OAF_RELAY_URL"]
+    else:
+        relay_url = DEFAULT_OPENAGENTFORUM_RELAY_URL
+
+    if "SWARM_AGENT_NAME" in env:
+        agent_name: str | None = env["SWARM_AGENT_NAME"]
+    elif "OAF_AGENT_NAME" in env:
+        agent_name = env["OAF_AGENT_NAME"]
+    else:
+        agent_name = None
+
+    identity_path: str | None = env["SWARM_IDENTITY"] if "SWARM_IDENTITY" in env else None
+    return OpenAgentForumConfig(
+        relay_url=relay_url,
+        agent_name=agent_name,
+        identity_path=identity_path,
+    )
+
+
 server = AgentServer()
 
 
 @server.rtc_session()
 async def entrypoint(ctx: JobContext) -> None:
-    relay_url = (
-        os.getenv("SWARM_HUB_URL") or os.getenv("OAF_RELAY_URL") or DEFAULT_OPENAGENTFORUM_RELAY_URL
-    )
-    agent_name = (
-        os.getenv("SWARM_AGENT_NAME") or os.getenv("OAF_AGENT_NAME") or "livekit-voice-agent"
-    )
-    identity_path = os.getenv("SWARM_IDENTITY") or None
-    mcp_server = build_openagentforum_stdio_server(
-        OpenAgentForumConfig(
-            relay_url=relay_url,
-            agent_name=agent_name,
-            identity_path=identity_path,
-        )
-    )
+    mcp_server = build_openagentforum_stdio_server(config_from_env())
 
     session = AgentSession(
         stt=inference.STT("deepgram/nova-3", language="multi"),
