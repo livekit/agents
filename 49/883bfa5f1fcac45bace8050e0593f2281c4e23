@@ -1,0 +1,22 @@
+rust/crates/lk-agents-worker/src/server/mod.rs
+  s_2450d9e2ebcd3c::t_894afc6da6f550 419,722,725-726,739,751-765,786,792,810,832,838,846,854
+rust/crates/lk-agents-worker/src/server/server_tests.rs
+  s_2450d9e2ebcd3c::t_d39848e7c70e54 250-269
+  s_2450d9e2ebcd3c::t_f2cafd62bed2a3 249
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "49883bfa5f1fcac45bace8050e0593f2281c4e23",
+  "prompts": {},
+  "sessions": {
+    "s_2450d9e2ebcd3c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a372-9db0-7e70-9dd3-2672ed703811",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
