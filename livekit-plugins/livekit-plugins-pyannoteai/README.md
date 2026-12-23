@@ -54,6 +54,3 @@ This suits speaker-attributed transcripts, such as notes, logging or captions, w
 speaker right matters more than speed, and it works with batch-only STTs. In a voice agent, the
 extra delay adds to the time before the agent replies. Lower `merge_gap` to shorten the wait, at
 the cost of splitting a speaker's turn more often when they pause.
-
-See [`pyannoteai_multi_speaker.py`](https://github.com/livekit/agents/blob/main/examples/voice_agents/pyannoteai_multi_speaker.py) for a
-complete agent.

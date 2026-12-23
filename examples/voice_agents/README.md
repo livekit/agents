@@ -23,7 +23,6 @@ session = AgentSession(
 ### Getting Started
 
 - [`basic_agent.py`](./basic_agent.py) - A fundamental voice agent with STT, turn detection, preemptive generation, and metrics collection; switch its LLM to `inference.responses.LLM` for OpenAI models over the Responses API
-- [`pyannoteai_multi_speaker.py`](./pyannoteai_multi_speaker.py) - Several people on one microphone: pyannoteAI Live-1 speaker diarization for any STT, with `MultiSpeakerAdapter` answering the primary speaker
 
 ### Guardrails
 
