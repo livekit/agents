@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+import math
+import time
+from collections.abc import Mapping
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+
 
 class UnexpectedModelBehavior(RuntimeError):
     """Raised when the model behaves in a way the run cannot recover from,
@@ -60,6 +66,10 @@ class APIStatusError(APIError):
     request_id: str | None
     """The request ID of the API response, if available."""
 
+    retry_after: float | None
+    """Seconds to wait before retrying, parsed from a ``Retry-After`` response header when
+    available."""
+
     def __init__(
         self,
         message: str,
@@ -68,6 +78,7 @@ class APIStatusError(APIError):
         request_id: str | None = None,
         body: object | None = None,
         retryable: bool | None = None,
+        retry_after: float | None = None,
     ) -> None:
         if retryable is None:
             retryable = True
@@ -83,6 +94,7 @@ class APIStatusError(APIError):
 
         self.status_code = status_code
         self.request_id = request_id
+        self.retry_after = retry_after
 
     def __str__(self) -> str:
         parts = [
@@ -92,17 +104,23 @@ class APIStatusError(APIError):
         ]
         if self.request_id:
             parts.append(f"request_id={self.request_id}")
+        if self.retry_after is not None:
+            parts.append(f"retry_after={self.retry_after}")
         if self.body:
             parts.append(f"body={self.body}")
         return ", ".join(parts)
 
     def __repr__(self) -> str:
+        retry_after_part = (
+            f", retry_after={self.retry_after!r}" if self.retry_after is not None else ""
+        )
         return (
             f"{self.__class__.__name__}({self.message!r}, "
             f"status_code={self.status_code!r}, "
             f"request_id={self.request_id!r}, "
             f"body={self.body!r}, "
-            f"retryable={self.retryable!r})"
+            f"retryable={self.retryable!r}"
+            f"{retry_after_part})"
         )
 
 
@@ -166,12 +184,89 @@ class CLIError(Exception):
     pass
 
 
+def _get_header_ci(headers: Mapping[str, str], name: str) -> str | None:
+    val = headers.get(name)
+    if val is not None:
+        return val
+    target = name.lower()
+    for key, value in headers.items():
+        if key.lower() == target:
+            return value
+    return None
+
+
+def parse_retry_after(value: str | None, *, now: float | None = None) -> float | None:
+    """Parse an HTTP ``Retry-After`` header value into a delay in seconds.
+
+    Supports both delta-seconds (e.g. ``"5"`` or ``"1.5"``) and HTTP-date formats
+    per RFC 9110 §10.2.3. Past HTTP-dates clamp to ``0.0``; negative, non-finite, or
+    unparseable values return ``None``.
+    """
+    if value is None:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+
+    try:
+        seconds = float(raw)
+    except ValueError:
+        pass
+    else:
+        return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+    try:
+        dt = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    current = time.time() if now is None else now
+    return max(0.0, dt.timestamp() - current)
+
+
+def retry_after_from_headers(
+    headers: Mapping[str, str] | None,
+    *,
+    status_code: int | None = None,
+    now: float | None = None,
+) -> float | None:
+    """Extract a retry delay in seconds from HTTP response headers.
+
+    When ``status_code`` is given, only 429 and 503 responses are inspected.
+    Checks standard ``Retry-After`` first, falling back to ``retry-after-ms``
+    (used by OpenAI-compatible gateways) when absent.
+    """
+    if not headers:
+        return None
+    if status_code is not None and status_code not in (429, 503):
+        return None
+
+    raw = _get_header_ci(headers, "retry-after")
+    if raw is not None:
+        parsed = parse_retry_after(raw, now=now)
+        if parsed is not None:
+            return parsed
+
+    raw_ms = _get_header_ci(headers, "retry-after-ms")
+    if raw_ms is not None:
+        try:
+            ms = float(raw_ms.strip())
+        except ValueError:
+            return None
+        if math.isfinite(ms) and ms >= 0:
+            return ms / 1000.0
+
+    return None
+
+
 def create_api_error_from_http(
     message: str = "",
     *,
     status: int,
     request_id: str | None = None,
     body: object | None = None,
+    retry_after: float | None = None,
 ) -> APIStatusError:
     """Create an APIStatusError from an HTTP status code.
 
@@ -195,4 +290,5 @@ def create_api_error_from_http(
         status_code=status,
         request_id=request_id,
         body=body,
+        retry_after=retry_after,
     )

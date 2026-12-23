@@ -2,18 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import math
+import random
 import sys
 import time
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, Callable
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 
 from opentelemetry import trace
 
-from .._exceptions import APIConnectionError, APIError
+from .._exceptions import APIConnectionError, APIError, APIStatusError
 from ..log import logger
 from ..telemetry import gen_ai as gen_ai_telemetry, trace_types
 from ..types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, APIConnectOptions, NotGivenOr
+from ..utils import aio
 from .chat_context import ChatContext, MetricsMetadata
 from .llm import LLM, ChatChunk, LLMStream
 from .tool_context import Tool, ToolChoice
@@ -33,6 +36,31 @@ class _LLMStatus:
     available: bool
     recovering_task: asyncio.Task[None] | None
     selection_id: int = 0
+    # the backoff window after the latest failed recovery check (before jitter; 0 until a
+    # check fails), and the loop time before which no new check starts
+    recovery_window: float = 0.0
+    next_check_at: float = 0.0
+    # counts restorations; a check started in an earlier unavailable episode has no say
+    recovery_generation: int = 0
+
+
+def _extract_retry_after(error: BaseException) -> float | None:
+    """Find the first positive finite ``retry_after`` delay along an exception chain."""
+    seen: set[int] = set()
+    cur: BaseException | None = error
+    for _ in range(10):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        if (
+            isinstance(cur, APIStatusError)
+            and cur.retry_after is not None
+            and math.isfinite(cur.retry_after)
+            and cur.retry_after > 0
+        ):
+            return float(cur.retry_after)
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return None
 
 
 @dataclass
@@ -59,6 +87,8 @@ class FallbackAdapter(
         retry_interval: float = 0.5,
         retry_on_chunk_sent: bool = False,
         sticky: bool = False,
+        recovery_delay: float = 1.0,
+        max_recovery_delay: float = 30.0,
     ) -> None:
         """FallbackAdapter is an LLM that can fallback to a different LLM if the current LLM fails.
 
@@ -77,12 +107,26 @@ class FallbackAdapter(
             sticky (bool, optional): Keep using the current LLM until it fails, even if a
                 higher-priority LLM recovers. On failure, try the remaining LLMs in the given
                 order. Defaults to False.
+            recovery_delay (float, optional): Base backoff in seconds between recovery checks
+                of an unavailable instance: after the n-th consecutive failed check, the next
+                waits ``recovery_delay`` times 2^(n-1) (randomized to between half and all of
+                it). A finite number of 0 or more; 0 disables exponential backoff. Defaults to 1.0.
+            max_recovery_delay (float, optional): Upper bound in seconds on that wait. A
+                finite number of 0 or more. Defaults to 30.0.
 
         Raises:
-            ValueError: If no LLM instances are provided.
+            ValueError: If no LLM instances are provided, or if ``recovery_delay`` or
+                ``max_recovery_delay`` is negative or not finite.
         """
         if len(llm) < 1:
             raise ValueError("at least one LLM instance must be provided.")
+
+        for name, value in (
+            ("recovery_delay", recovery_delay),
+            ("max_recovery_delay", max_recovery_delay),
+        ):
+            if not (math.isfinite(value) and value >= 0):
+                raise ValueError(f"{name} must be a finite number of 0 or more, got {value}")
 
         super().__init__()
 
@@ -93,7 +137,12 @@ class FallbackAdapter(
         self._retry_interval = retry_interval
         self._retry_on_chunk_sent = retry_on_chunk_sent
         self._sticky = sticky
+        self._recovery_delay = recovery_delay
+        self._max_recovery_delay = max_recovery_delay
+        # the jitter source; tests replace it
+        self._random: Callable[[], float] = random.random
         self._attempt_id = 0
+        self._closed = False
 
         self._status = [
             _LLMStatus(available=True, recovering_task=None) for _ in self._llm_instances
@@ -173,7 +222,43 @@ class FallbackAdapter(
         if self._llm_instances:
             self._llm_instances[0].prewarm(loop=loop)
 
+    def _next_recovery_window(self, window: float) -> float:
+        """The backoff window after one more failed check, given the current one:
+        ``recovery_delay`` after the first, then doubled, capped at ``max_recovery_delay``."""
+        return min(window * 2 if window else self._recovery_delay, self._max_recovery_delay)
+
+    def _jittered(self, window: float) -> float:
+        """Equal jitter: half to all of the window."""
+        return window * (0.5 + self._random() / 2)
+
+    @staticmethod
+    def _reset_recovery_backoff(status: _LLMStatus) -> None:
+        status.recovery_window = 0.0
+        status.next_check_at = 0.0
+        status.recovery_generation += 1
+
+    def _record_request_failure(self, status: _LLMStatus, error: BaseException) -> None:
+        retry_after = _extract_retry_after(error)
+        if retry_after is not None:
+            now = asyncio.get_running_loop().time()
+            status.next_check_at = max(status.next_check_at, now + retry_after)
+
+    def _record_recovery_failure(self, status: _LLMStatus, error: BaseException) -> None:
+        status.recovery_window = self._next_recovery_window(status.recovery_window)
+        delay = self._jittered(status.recovery_window)
+        retry_after = _extract_retry_after(error)
+        if retry_after is not None and retry_after > delay:
+            delay = retry_after
+        if delay > 0:
+            now = asyncio.get_running_loop().time()
+            status.next_check_at = max(status.next_check_at, now + delay)
+
     async def aclose(self) -> None:
+        self._closed = True
+        for llm_status in self._status:
+            if llm_status.recovering_task is not None:
+                await aio.cancel_and_wait(llm_status.recovering_task)
+
         for llm_instance in self._llm_instances:
             llm_instance.off("metrics_collected", self._on_metrics_collected)
 
@@ -321,29 +406,55 @@ class FallbackLLMStream(LLMStream):
             raise
 
     def _try_recovery(self, llm: LLM) -> None:
+        if self._fallback_adapter._closed:
+            return
+
         llm_status = self._fallback_adapter._status[
             self._fallback_adapter._llm_instances.index(llm)
         ]
-        if llm_status.recovering_task is None or llm_status.recovering_task.done():
+        if llm_status.available:
+            return
+        if llm_status.recovering_task is not None and not llm_status.recovering_task.done():
+            return
+        if asyncio.get_running_loop().time() < llm_status.next_check_at:
+            return
 
-            async def _recover_llm_task(llm: LLM) -> None:
-                # the probe is never served, so it must not carry the turn's llm_node
-                # attributes; this task runs in its own context copy, so the turn keeps them
-                gen_ai_telemetry._llm_request_attributes.set(None)
-                try:
-                    async for _ in self._try_generate(llm=llm, check_recovery=True):
-                        pass
+        generation = llm_status.recovery_generation
 
-                    llm_status.available = True
-                    logger.info("LLM recovered", extra={"llm": llm.label})
-                    self._fallback_adapter.emit(
-                        "llm_availability_changed",
-                        AvailabilityChangedEvent(llm=llm, available=True),
-                    )
-                except Exception:
+        async def _recover_llm_task(llm: LLM) -> None:
+            # the probe is never served, so it must not carry the turn's llm_node
+            # attributes; this task runs in its own context copy, so the turn keeps them
+            gen_ai_telemetry._llm_request_attributes.set(None)
+            try:
+                async for _ in self._try_generate(llm=llm, check_recovery=True):
+                    pass
+            except Exception as e:
+                if (
+                    self._fallback_adapter._closed
+                    or llm_status.available
+                    or llm_status.recovery_generation != generation
+                ):
+                    # a sticky request restored it while this check ran; if it has failed
+                    # again since, that is a new episode this result says nothing about
                     return
+                self._fallback_adapter._record_recovery_failure(llm_status, e)
+                return
 
-            llm_status.recovering_task = asyncio.create_task(_recover_llm_task(llm))
+            if self._fallback_adapter._closed:
+                return
+            if llm_status.recovery_generation != generation and not llm_status.available:
+                # restored and then failed again while this check ran: the newer failure stands
+                return
+            self._fallback_adapter._reset_recovery_backoff(llm_status)
+            if not llm_status.available:
+                llm_status.available = True
+                logger.info("LLM recovered", extra={"llm": llm.label})
+                self._fallback_adapter.emit(
+                    "llm_availability_changed",
+                    AvailabilityChangedEvent(llm=llm, available=True),
+                )
+
+        llm_status.recovering_task = asyncio.create_task(_recover_llm_task(llm))
 
     async def _run(self) -> None:
         start_time = time.time()
@@ -374,12 +485,20 @@ class FallbackLLMStream(LLMStream):
                     # Restore this selection after concurrent failures without outranking
                     # a newer selection that has not failed.
                     llm_status.selection_id = max(llm_status.selection_id, attempt_id)
-                    if self._fallback_adapter._sticky and not llm_status.available:
-                        llm_status.available = True
-                        self._fallback_adapter.emit(
-                            "llm_availability_changed",
-                            AvailabilityChangedEvent(llm=llm, available=True),
-                        )
+                    if not self._fallback_adapter._closed:
+                        if self._fallback_adapter._sticky and not llm_status.available:
+                            llm_status.available = True
+                            self._fallback_adapter._reset_recovery_backoff(llm_status)
+                            self._fallback_adapter.emit(
+                                "llm_availability_changed",
+                                AvailabilityChangedEvent(llm=llm, available=True),
+                            )
+                        elif llm_status.recovery_window > 0 or llm_status.next_check_at > 0:
+                            # Do not bump recovery_generation here: the instance is still
+                            # marked unavailable, so an in-flight probe must still be able
+                            # to restore it upon succeeding.
+                            llm_status.recovery_window = 0.0
+                            llm_status.next_check_at = 0.0
 
                     # request-side attributes named the instance expected to serve; the
                     # response side names the one that did (from `llm`, not the adapter:
@@ -398,7 +517,7 @@ class FallbackLLMStream(LLMStream):
                         )
                     self._caller_span.set_attributes(response_attrs)
                     return
-                except Exception:  # exceptions already logged inside _try_generate
+                except Exception as err:  # exceptions already logged inside _try_generate
                     llm_status.selection_id = 0
                     if llm_status.available:
                         llm_status.available = False
@@ -406,6 +525,7 @@ class FallbackLLMStream(LLMStream):
                             "llm_availability_changed",
                             AvailabilityChangedEvent(llm=llm, available=False),
                         )
+                    self._fallback_adapter._record_request_failure(llm_status, err)
 
                     if text_sent or tool_calls_sent:
                         extra = {"text_sent": text_sent, "tool_calls_sent": tool_calls_sent}
