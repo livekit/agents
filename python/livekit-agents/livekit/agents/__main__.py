@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import os
 import runpy
 import sys
 from pathlib import Path
 
 from . import _core
-from ._generated.cli import CliParseResultDisplay
+from ._generated.cli import CliArgsConsole, CliParseResultDisplay
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -27,6 +28,10 @@ def main(argv: list[str] | None = None) -> int:
         return parsed.exit_code
     if not entrypoint.is_file():
         parser.error(f"entrypoint is not a file: {entrypoint}")
+
+    # Entrypoints may choose storage and build models at import time.
+    if isinstance(parsed.args, CliArgsConsole) or parsed.args.dev:
+        os.environ["LIVEKIT_DEV_MODE"] = "1"
 
     previous_argv, previous_path = sys.argv, sys.path.copy()
     try:
