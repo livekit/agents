@@ -123,8 +123,6 @@ pub trait InferenceModels {
     #[host(function)]
     fn eot_select(
         version: Option<String>,
-        hosted: bool,
-        dev: bool,
         url: String,
         key: String,
         secret: String,

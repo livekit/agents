@@ -84,8 +84,6 @@ def llm_unsupported_params(
 
 def eot_select(
     version: str | None,
-    hosted: bool,
-    dev: bool,
     url: str,
     key: str,
     secret: str,

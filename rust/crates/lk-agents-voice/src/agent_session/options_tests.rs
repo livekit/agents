@@ -13,12 +13,7 @@ fn an_unhonourable_mode_falls_as_automatic_selection() {
     );
 }
 
-fn gate(
-    allow_interruptions: bool,
-    asked: Option<InterruptionMode>,
-    hosted: bool,
-    dev_mode: bool,
-) -> InterruptionGateVerdict {
+fn gate(allow_interruptions: bool, asked: Option<InterruptionMode>) -> InterruptionGateVerdict {
     <InterruptionGateRules as InterruptionGateFunctions>::resolve_interruption_detector(
         Some(true),
         Some(true),
@@ -29,28 +24,15 @@ fn gate(
         allow_interruptions,
         asked,
         None,
-        hosted,
-        dev_mode,
     )
 }
 
 #[test]
 fn the_interruption_gate_names_its_reason() {
-    assert!(gate(true, None, false, true).build);
-    assert!(gate(true, Some(InterruptionMode::Adaptive), true, false).build);
-    assert_eq!(gate(false, None, false, true).reason.as_deref(), Some("interruptions_disabled"));
-    assert_eq!(
-        gate(true, Some(InterruptionMode::Vad), false, true).reason.as_deref(),
-        Some("asked_vad")
-    );
-    // Hosted on Cloud, production keeps adaptive interruption on by default (1.x `is_hosted()`).
-    let hosted = gate(true, None, true, false);
-    assert!(hosted.build, "{:?}", hosted.reason);
-    let production = gate(true, None, false, false);
-    assert_eq!(production.reason.as_deref(), Some("production_default"));
-    assert_eq!(production.level, Some(DiagnosticLevel::Info));
-    assert_eq!(production.message.as_deref(), Some(ADAPTIVE_OFF_IN_PRODUCTION));
-
+    assert!(gate(true, None).build);
+    assert!(gate(true, Some(InterruptionMode::Adaptive)).build);
+    assert_eq!(gate(false, None).reason.as_deref(), Some("interruptions_disabled"));
+    assert_eq!(gate(true, Some(InterruptionMode::Vad)).reason.as_deref(), Some("asked_vad"));
     // No aligned streaming STT: adaptive asked for is warned about, unasked is silent.
     let cannot = |asked| {
         <InterruptionGateRules as InterruptionGateFunctions>::resolve_interruption_detector(
@@ -63,8 +45,6 @@ fn the_interruption_gate_names_its_reason() {
             true,
             asked,
             None,
-            false,
-            true,
         )
     };
     let warned = cannot(Some(InterruptionMode::Adaptive));
@@ -74,7 +54,7 @@ fn the_interruption_gate_names_its_reason() {
     // A realtime model detecting turns itself leaves nothing to gatekeep with.
     let realtime =
         <InterruptionGateRules as InterruptionGateFunctions>::resolve_interruption_detector(
-            None, None, true, true, true, None, true, None, None, false, true,
+            None, None, true, true, true, None, true, None, None,
         );
     assert_eq!(realtime.reason.as_deref(), Some("cannot_gatekeep"));
 }

@@ -19,7 +19,7 @@ from ..types import (
     NotGiven,
     NotGivenOr,
 )
-from ..utils import is_dev_mode, is_given, is_hosted
+from ..utils import is_given
 from ..version import __version__
 
 if TYPE_CHECKING:
@@ -112,8 +112,8 @@ class TurnDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
     ) -> None:
         """
         Args:
-            version: ``"v1"`` (cloud) or ``"v1-mini"`` (local); by default cloud when hosted or
-                in dev mode, else local.
+            version: ``"v1"`` (cloud) or ``"v1-mini"`` (local); defaults to cloud when inference
+                credentials are available and local otherwise.
             unlikely_threshold: Overrides of the server's end-of-turn thresholds, one value or
                 one per language.
             backchannel_threshold: Overrides of the backchannel thresholds.
@@ -131,8 +131,6 @@ class TurnDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
         self._api_secret = default_api_secret(api_secret if is_given(api_secret) else None)
         selected = _core.eot_select(
             version if is_given(version) else None,
-            is_hosted(),
-            is_dev_mode(),
             self._base_url,
             self._api_key,
             self._api_secret,

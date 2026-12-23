@@ -58,9 +58,6 @@ pub const RECORDING_ALL_OFF: RecordingOptions = RecordingOptions {
 /// Said only when the caller asked for `adaptive`.
 pub const INTERRUPTION_DETECTION_INCOMPATIBLE: &str = "interruption_detection is provided, but it's not compatible with the current configuration and will be disabled";
 
-pub const ADAPTIVE_OFF_IN_PRODUCTION: &str =
-    "adaptive interruption is disabled by default in production mode";
-
 /// The layer a `CoreStep::ConfigApplied` reports. `Session` is construction plus
 /// `update_options`; `Override` is an `override_options` layer pushed or released.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Vocabulary)]
@@ -448,14 +445,6 @@ pub struct SttGate {
     pub streaming: bool,
 }
 
-/// Where the session runs: hosted, dev mode, or self-hosted production (adaptive is opt-in).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Deployment {
-    Hosted,
-    Dev,
-    Production,
-}
-
 /// The facts the interruption detector's gate reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InterruptionGateInputs {
@@ -470,7 +459,6 @@ pub struct InterruptionGateInputs {
     /// `interruption_detection` as the agent and the session said it, explicitly (`None` is
     /// `NOT_GIVEN`): either saying `Vad` refuses, neither saying anything is the default.
     pub asked: [Option<InterruptionMode>; 2],
-    pub deployment: Deployment,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,7 +474,7 @@ pub enum InterruptionGate {
     /// `reason` is the name the host reads back (`InterruptionGateVerdict::reason`):
     /// `cannot_gatekeep` (no aligned streaming STT, no VAD, `manual` / `realtime_llm`, or a
     /// server-detected realtime model), `interruptions_disabled`, `asked_vad` (the agent or the
-    /// session said `"vad"`), or `production_default` (nobody asked, self-hosted production).
+    /// session said `"vad"`).
     VadOnly {
         reason: &'static str,
         diagnostic: Option<DiagnosticEvent>,
@@ -509,9 +497,7 @@ impl InterruptionGate {
     }
 }
 
-/// `VadOnly` when nothing can gatekeep (warned
-/// only if `adaptive` was asked), `allow_interruptions = false`, either layer said `"vad"`, or
-/// neither said anything in production. Then `Build`.
+/// Build adaptive detection when the pipeline supports it and interruptions allow it.
 pub fn resolve_interruption_detector(inputs: &InterruptionGateInputs) -> InterruptionGate {
     let InterruptionGateInputs {
         stt,
@@ -520,7 +506,6 @@ pub fn resolve_interruption_detector(inputs: &InterruptionGateInputs) -> Interru
         turn_detection,
         allow_interruptions,
         asked,
-        deployment,
     } = *inputs;
     let can_gatekeep = match realtime {
         Some(rt) => !rt.server_turn_detection,
@@ -528,7 +513,6 @@ pub fn resolve_interruption_detector(inputs: &InterruptionGateInputs) -> Interru
     };
     let asked_adaptive = asked.contains(&Some(InterruptionMode::Adaptive));
     let asked_vad = asked.contains(&Some(InterruptionMode::Vad));
-    let nobody_asked = asked.iter().all(Option::is_none);
     if !can_gatekeep
         || !has_vad
         || matches!(turn_detection, Some(TurnDetection::Manual | TurnDetection::RealtimeLlm))
@@ -544,12 +528,6 @@ pub fn resolve_interruption_detector(inputs: &InterruptionGateInputs) -> Interru
     }
     if asked_vad {
         return InterruptionGate::VadOnly { reason: "asked_vad", diagnostic: None };
-    }
-    if nobody_asked && deployment == Deployment::Production {
-        return InterruptionGate::VadOnly {
-            reason: "production_default",
-            diagnostic: Some(DiagnosticEvent::info(ADAPTIVE_OFF_IN_PRODUCTION)),
-        };
     }
     InterruptionGate::Build
 }
@@ -601,8 +579,6 @@ impl lk_agents_abi::voice::session_options::InterruptionGateFunctions for Interr
         allow_interruptions: bool,
         agent_mode: Option<InterruptionMode>,
         session_mode: Option<InterruptionMode>,
-        hosted: bool,
-        dev_mode: bool,
     ) -> InterruptionGateVerdict {
         let inputs = InterruptionGateInputs {
             stt: match (stt_aligned_transcript, stt_streaming) {
@@ -617,13 +593,6 @@ impl lk_agents_abi::voice::session_options::InterruptionGateFunctions for Interr
             turn_detection,
             allow_interruptions,
             asked: [agent_mode, session_mode],
-            deployment: if hosted {
-                Deployment::Hosted
-            } else if dev_mode {
-                Deployment::Dev
-            } else {
-                Deployment::Production
-            },
         };
         resolve_interruption_detector(&inputs).verdict()
     }

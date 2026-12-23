@@ -79,8 +79,10 @@ fn a_model_needs_no_key_and_a_request_outside_a_job_fails_clearly() {
         String::new(),
     )
     .unwrap();
-    let eot = lk_agents_inference::eot::select(Some("v1"), false, false, "https://x", "", "", true);
-    assert_eq!(eot.unwrap().model, lk_agents_abi::tokenize::language::TurnDetectorModel::V1);
+    for version in [None, Some("v1")] {
+        let eot = lk_agents_inference::eot::select(version, "https://x", "", "", true);
+        assert_eq!(eot.unwrap().model, lk_agents_abi::tokenize::language::TurnDetectorModel::V1);
+    }
 
     let error = lk_agents_net::token::inference_bearer(None, "", "").unwrap_err();
     assert!(error.message.contains("no running job in token mode"), "{error}");

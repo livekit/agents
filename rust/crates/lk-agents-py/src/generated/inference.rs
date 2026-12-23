@@ -246,12 +246,10 @@ pub fn llm_unsupported_params(
 
 /// The turn detector a host constructs.
 #[pyfunction]
-#[pyo3(signature = (version, hosted, dev, url, key, secret, local_fallback))]
+#[pyo3(signature = (version, url, key, secret, local_fallback))]
 pub fn eot_select<'py>(
     py: Python<'py>,
     version: ::std::option::Option<::std::string::String>,
-    hosted: bool,
-    dev: bool,
     url: ::std::string::String,
     key: ::std::string::String,
     secret: ::std::string::String,
@@ -261,8 +259,6 @@ pub fn eot_select<'py>(
         .detach(|| {
             <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::eot_select(
                 version,
-                hosted,
-                dev,
                 url,
                 key,
                 secret,

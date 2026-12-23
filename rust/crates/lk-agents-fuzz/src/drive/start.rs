@@ -68,7 +68,6 @@ impl Run {
                     turn_detection: turn_detection(setup.turn),
                     allow_interruptions: true,
                     asked: [None, Some(InterruptionMode::Adaptive)],
-                    deployment: Deployment::Dev,
                 }),
                 InterruptionGate::Build
             );

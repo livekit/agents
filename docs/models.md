@@ -43,6 +43,11 @@ for Speechmatics and OpenAI. Its stream is a `SpeechStream`.
 
 `inference.TurnDetector()` is an end-of-turn model for
 `VoiceSession(turn_handling={"turn_detection": ...})`.
+With inference credentials, the default is cloud `v1` in every deployment mode.
+Without credentials, the default is local `v1-mini`. Set `version="v1-mini"` to keep detection local.
+Compatible sessions default to adaptive interruption with inference credentials and VAD
+without them. Set the interruption mode to `"vad"` to use VAD even with credentials.
+
 On a call with adaptive interruption, the session runs an
 `inference.AdaptiveInterruptionDetector`, which reports `voice.events.OverlappingSpeechEvent`s and fails
 with `InterruptionDetectionError`. A realtime model's `inference_class` is an
