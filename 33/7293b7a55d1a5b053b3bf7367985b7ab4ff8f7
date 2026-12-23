@@ -1,0 +1,28 @@
+tests/host/test_server_storage.py
+  s_88b3bc58345f45::t_314f25c2a871ca 7,23,44,54-68
+  s_88b3bc58345f45::t_589b7e06f1cd02 1-6,8-22,24-43,45-53
+docs/server.md
+  s_88b3bc58345f45::t_f1bba8b1f46511 203
+docs/threads.md
+  s_88b3bc58345f45::t_cab80a6aa1b6d1 152-154
+examples/frontdesk/main.py
+  s_88b3bc58345f45::t_96a90c17901848 11
+python/livekit-agents/livekit/agents/worker.py
+  s_88b3bc58345f45::t_eb9d4adac55067 138-139,170,172
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "337293b7a55d1a5b053b3bf7367985b7ab4ff8f7",
+  "prompts": {},
+  "sessions": {
+    "s_88b3bc58345f45": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2996c-56cf-75e3-8a6b-9d1d1d8619e1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
