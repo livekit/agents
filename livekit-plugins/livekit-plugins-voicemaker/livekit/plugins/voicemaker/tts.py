@@ -36,7 +36,7 @@ from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGive
 from livekit.agents.utils import is_given
 
 from .log import logger
-from .models import TTSEncoding, TTSEngines, TTSMasterSettings, TTSProEngines
+from .models import TTSEncoding, TTSEngines, TTSMasterSettings, TTSModels
 from .version import __version__
 
 DEFAULT_BASE_URL = "https://developer.voicemaker.in"
@@ -77,6 +77,7 @@ class Voice:
 @dataclass
 class _TTSOptions:
     voice_id: str
+    model: NotGivenOr[TTSModels | str]
     language: str
     engine: TTSEngines | str
     encoding: TTSEncoding
@@ -87,7 +88,6 @@ class _TTSOptions:
     volume: int
     pitch: int
     accent_code: NotGivenOr[str]
-    pro_engine: NotGivenOr[TTSProEngines | str]
     stability: NotGivenOr[int]
     similarity: NotGivenOr[int]
     style: NotGivenOr[int]
@@ -100,6 +100,7 @@ class TTS(tts.TTS):
         self,
         *,
         voice_id: str = DEFAULT_VOICE_ID,
+        model: NotGivenOr[TTSModels | str] = NOT_GIVEN,
         language: str = DEFAULT_LANGUAGE,
         engine: TTSEngines | str = DEFAULT_ENGINE,
         encoding: TTSEncoding = "pcm",
@@ -110,7 +111,6 @@ class TTS(tts.TTS):
         volume: int = 0,
         pitch: int = 0,
         accent_code: NotGivenOr[str] = NOT_GIVEN,
-        pro_engine: NotGivenOr[TTSProEngines | str] = NOT_GIVEN,
         stability: NotGivenOr[int] = NOT_GIVEN,
         similarity: NotGivenOr[int] = NOT_GIVEN,
         style: NotGivenOr[int] = NOT_GIVEN,
@@ -136,6 +136,11 @@ class TTS(tts.TTS):
         Args:
             voice_id: Voicemaker voice id, e.g. ``ai3-Jony`` or ``proplus-Richard``.
                 See ``list_voices()`` or https://developer.voicemaker.in/apidocs.
+            model: Model of the voice. ProPlus voices: ``highres`` (their default),
+                ``turbo``, ``expressive`` or ``expressive-v2``. Pro2: ``static``
+                (default), ``dynamic`` or ``dynamic-v2``. Aura: ``aura-flash``
+                (default) or ``aura-prime``. AI1: ``neural`` (default) or, for some
+                voices, ``generative``. Other voices have a single model.
             language: Language code of the voice, e.g. ``en-US``. Use
                 ``multi-lang`` for Pro multilingual voices.
             engine: ``neural`` or ``standard``.
@@ -148,8 +153,6 @@ class TTS(tts.TTS):
             volume: Volume, ``-20`` to ``20``.
             pitch: Pitch, ``-100`` to ``100``.
             accent_code: Accent or language override, e.g. ``fr-FR`` or ``auto``.
-            pro_engine: ProPlus engine: ``turbo``, ``highres``, ``expressive`` or
-                ``expressive-v2``.
             stability: ProPlus and custom Pro voices, ``0`` to ``100``.
             similarity: ProPlus and custom Pro voices, ``0`` to ``100``.
             style: ProPlus voices.
@@ -181,6 +184,7 @@ class TTS(tts.TTS):
         self._session = http_session
         self._opts = _TTSOptions(
             voice_id=voice_id,
+            model=model,
             language=_normalize_language(language),
             engine=engine,
             encoding=encoding,
@@ -191,7 +195,6 @@ class TTS(tts.TTS):
             volume=volume,
             pitch=pitch,
             accent_code=accent_code,
-            pro_engine=pro_engine,
             stability=stability,
             similarity=similarity,
             style=style,
@@ -201,8 +204,12 @@ class TTS(tts.TTS):
 
     @property
     def model(self) -> str:
-        # Voice ids start with the model family: "ai3-Jony", "proplus-Richard".
-        return self._opts.voice_id.split("-", 1)[0]
+        # The voice family, and the model when one is set: "ai3", "proplus-turbo".
+        family = _voice_family(self._opts.voice_id)
+        model = self._opts.model
+        if not is_given(model):
+            return family
+        return model if model.startswith(f"{family}-") else f"{family}-{model}"
 
     @property
     def provider(self) -> str:
@@ -224,6 +231,7 @@ class TTS(tts.TTS):
         self,
         *,
         voice_id: NotGivenOr[str] = NOT_GIVEN,
+        model: NotGivenOr[TTSModels | str | None] = NOT_GIVEN,
         language: NotGivenOr[str] = NOT_GIVEN,
         engine: NotGivenOr[TTSEngines | str] = NOT_GIVEN,
         effect: NotGivenOr[str] = NOT_GIVEN,
@@ -232,7 +240,6 @@ class TTS(tts.TTS):
         volume: NotGivenOr[int] = NOT_GIVEN,
         pitch: NotGivenOr[int] = NOT_GIVEN,
         accent_code: NotGivenOr[str | None] = NOT_GIVEN,
-        pro_engine: NotGivenOr[TTSProEngines | str | None] = NOT_GIVEN,
         stability: NotGivenOr[int | None] = NOT_GIVEN,
         similarity: NotGivenOr[int | None] = NOT_GIVEN,
         style: NotGivenOr[int | None] = NOT_GIVEN,
@@ -241,12 +248,22 @@ class TTS(tts.TTS):
     ) -> None:
         """Update the synthesis options. Options left out keep their current value.
 
-        Pass ``None`` for ``accent_code``, ``pro_engine``, ``stability``,
-        ``similarity``, ``style``, ``speaker_boost`` or ``normalization`` to stop
-        sending it, for example after switching from a ProPlus voice to another voice.
+        Pass ``None`` for ``model``, ``accent_code``, ``stability``, ``similarity``,
+        ``style``, ``speaker_boost`` or ``normalization`` to stop sending it, for
+        example after switching from a ProPlus voice to another voice. ``model`` is
+        also dropped when ``voice_id`` changes to a voice of another family, which has
+        other models.
         """
+        if (
+            is_given(voice_id)
+            and not is_given(model)
+            and _voice_family(voice_id) != _voice_family(self._opts.voice_id)
+        ):
+            model = None
+
         updates: dict[str, Any] = {
             "voice_id": voice_id,
+            "model": model,
             "language": _normalize_language(language) if is_given(language) else NOT_GIVEN,
             "engine": engine,
             "effect": effect,
@@ -255,7 +272,6 @@ class TTS(tts.TTS):
             "volume": volume,
             "pitch": pitch,
             "accent_code": accent_code,
-            "pro_engine": pro_engine,
             "stability": stability,
             "similarity": similarity,
             "style": style,
@@ -344,6 +360,11 @@ class TTS(tts.TTS):
         return ChunkedStream(tts=self, input_text=text, conn_options=conn_options)
 
 
+def _voice_family(voice_id: str) -> str:
+    # Voice ids start with the voice family: "ai3-Jony", "proplus-Richard".
+    return voice_id.split("-", 1)[0]
+
+
 def _normalize_language(language: str) -> str:
     # "multi-lang" is a Voicemaker value, not a BCP-47 tag: LanguageCode would
     # turn it into "multi-Lang".
@@ -408,7 +429,7 @@ def _build_payload(text: str, opts: _TTSOptions) -> dict[str, Any]:
     }
     optional: dict[str, Any] = {
         "AccentCode": opts.accent_code,
-        "ProEngine": opts.pro_engine,
+        "model": opts.model,
         "Stability": opts.stability,
         "Similarity": opts.similarity,
         "Style": opts.style,

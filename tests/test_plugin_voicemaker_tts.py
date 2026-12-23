@@ -138,14 +138,14 @@ async def test_synthesize_streams_audio() -> None:
     assert body["OutputFormat"] == "wav"
     assert body["SampleRate"] == "24000"
     assert body["MasterSpeed"] == "0"
-    assert "ProEngine" not in body
+    assert "model" not in body
 
 
 async def test_options_are_sent() -> None:
     fake = FakeVoicemaker()
     async with serve(fake, voice_id="proplus-Richard", language="multi-lang") as tts:
-        tts.update_options(pro_engine="turbo", stability=60, speed=10)
-        assert tts.model == "proplus"
+        tts.update_options(model="turbo", stability=60, speed=10)
+        assert tts.model == "proplus-turbo"
         assert tts.provider == "Voicemaker"
         async for _ in tts.synthesize("Hi.", conn_options=NO_RETRY):
             pass
@@ -153,23 +153,47 @@ async def test_options_are_sent() -> None:
     body = fake.received[0]
     assert body["VoiceId"] == "proplus-Richard"
     assert body["LanguageCode"] == "multi-lang"
-    assert body["ProEngine"] == "turbo"
+    assert body["model"] == "turbo"
     assert body["Stability"] == 60
     assert body["MasterSpeed"] == "10"
 
 
 async def test_cleared_options_are_not_sent() -> None:
     fake = FakeVoicemaker()
-    async with serve(fake, voice_id="proplus-Richard", pro_engine="turbo", stability=60) as tts:
-        tts.update_options(voice_id="ai3-Jony", pro_engine=None, stability=None)
+    async with serve(fake, voice_id="proplus-Richard", model="turbo", stability=60) as tts:
+        tts.update_options(voice_id="ai3-Jony", model=None, stability=None)
         assert tts.model == "ai3"
         async for _ in tts.synthesize("Hi.", conn_options=NO_RETRY):
             pass
 
     body = fake.received[0]
     assert body["VoiceId"] == "ai3-Jony"
-    assert "ProEngine" not in body
+    assert "model" not in body
     assert "Stability" not in body
+
+
+async def test_model_follows_the_voice_family() -> None:
+    fake = FakeVoicemaker()
+    async with serve(fake, voice_id="proplus-Richard", model="turbo") as tts:
+        for options in (
+            {"speed": 10},
+            {"voice_id": "proplus-SakshiT"},
+            {"voice_id": "ai3-Jony"},
+            {"voice_id": "pro2-Avery", "model": "dynamic"},
+            {"model": None},
+        ):
+            tts.update_options(**options)  # type: ignore[arg-type]
+            async for _ in tts.synthesize("Hi.", conn_options=NO_RETRY):
+                pass
+
+    # Kept within a family, dropped with a voice of another one.
+    assert [body.get("model") for body in fake.received] == [
+        "turbo",
+        "turbo",
+        None,
+        "dynamic",
+        None,
+    ]
 
 
 async def test_error_status_is_raised() -> None:
@@ -259,16 +283,20 @@ def test_bad_encoding() -> None:
 
 
 @pytest.mark.parametrize(
-    ("voice_id", "model"),
+    ("voice_id", "options", "model"),
     [
-        ("ai3-Jony", "ai3"),
-        ("pro1-Catherine", "pro1"),
-        ("proplus-Richard", "proplus"),
-        ("flashx-Ara", "flashx"),
+        ("ai3-Jony", {}, "ai3"),
+        ("pro1-Catherine", {}, "pro1"),
+        ("proplus-Richard", {}, "proplus"),
+        ("flashx-Ara", {}, "flashx"),
+        ("proplus-Richard", {"model": "turbo"}, "proplus-turbo"),
+        ("pro2-Avery", {"model": "dynamic-v2"}, "pro2-dynamic-v2"),
+        ("aura-Edward", {"model": "aura-prime"}, "aura-prime"),
     ],
 )
-def test_model_is_the_voice_family(voice_id: str, model: str) -> None:
-    assert voicemaker.TTS(api_key="key", voice_id=voice_id).model == model
+def test_reported_model(voice_id: str, options: dict[str, str], model: str) -> None:
+    tts = voicemaker.TTS(api_key="key", voice_id=voice_id, **options)  # type: ignore[arg-type]
+    assert tts.model == model
 
 
 @pytest.mark.parametrize(

@@ -16,7 +16,24 @@ from typing import Literal
 
 TTSEngines = Literal["neural", "standard"]
 
-TTSProEngines = Literal["turbo", "highres", "expressive", "expressive-v2"]
+# Which of these a voice offers depends on its family, see ``TTS(model=...)``.
+TTSModels = Literal[
+    # ProPlus
+    "highres",
+    "turbo",
+    "expressive",
+    "expressive-v2",
+    # Pro2
+    "static",
+    "dynamic",
+    "dynamic-v2",
+    # Aura
+    "aura-flash",
+    "aura-prime",
+    # AI1
+    "neural",
+    "generative",
+]
 
 TTSEncoding = Literal["pcm", "mp3", "wav"]
 

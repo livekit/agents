@@ -25,3 +25,9 @@ session = AgentSession(
     # ... stt, llm, etc.
 )
 ```
+
+Some voices come in several models, for example ProPlus voices:
+
+```python
+tts = voicemaker.TTS(voice_id="proplus-Richard", model="turbo", language="multi-lang")
+```
