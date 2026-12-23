@@ -1109,9 +1109,10 @@ class LLM(llm.LLM):
         """
 
         api_key = api_key or os.environ.get("GMI_API_KEY")
-        if api_key is None:
+        if not api_key:
             raise ValueError(
-                "GMI Cloud API key is required, either as argument or set GMI_API_KEY environment variable"  # noqa: E501
+                "GMI Cloud API key is required, either as argument or set "
+                "GMI_API_KEY environment variable"
             )
 
         return LLM(

@@ -789,7 +789,11 @@ async def test_with_gmi_arguments_override_the_defaults(
     assert body["temperature"] == 0.3
 
 
-def test_with_gmi_requires_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("GMI_API_KEY", raising=False)
+@pytest.mark.parametrize("env_key", [None, ""], ids=["unset", "empty"])
+def test_with_gmi_requires_a_key(monkeypatch: pytest.MonkeyPatch, env_key: str | None) -> None:
+    if env_key is None:
+        monkeypatch.delenv("GMI_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("GMI_API_KEY", env_key)
     with pytest.raises(ValueError, match="GMI_API_KEY"):
         LLM.with_gmi()
