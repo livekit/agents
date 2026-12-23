@@ -274,7 +274,6 @@ class LLM(OpenAILLM):
             user=user,
             temperature=temperature,
             top_p=top_p,
-            parallel_tool_calls=parallel_tool_calls,
             tool_choice=tool_choice,
             reasoning_effort=effective_reasoning_effort,
             extra_headers=merged_headers,
@@ -285,6 +284,9 @@ class LLM(OpenAILLM):
         # Track the API key and version for runtime model switching
         self._sarvam_api_key = sarvam_api_key
         self._sarvam_api_version = _api_version(validated_model)
+
+        # Applied in chat(): the base class would also send it on turns without tools
+        self._sarvam_parallel_tool_calls = parallel_tool_calls
 
     # ------------------------------------------------------------------
     # Public overrides
@@ -346,7 +348,8 @@ class LLM(OpenAILLM):
           for ``sarvam-105b`` when the caller didn't set it.
         * Rejects images sent to non-vision models (client-side ``ValueError``).
         * Rejects ``tool_choice`` without a non-empty ``tools`` array.
-        * Strips function calls from the history when the turn declares no tools.
+        * Strips function calls from the history, and ``parallel_tool_calls``, when the turn
+          declares no tools.
         """
         model = self._opts.model
 
@@ -369,6 +372,12 @@ class LLM(OpenAILLM):
                     "tool_choice requires a non-empty tools array. "
                     "Provide tools or set tool_choice to 'none' or 'auto'."
                 )
+
+        # --- parallel_tool_calls without tools ---
+        if not effective_tools:
+            parallel_tool_calls = NOT_GIVEN
+        elif not is_given(parallel_tool_calls):
+            parallel_tool_calls = self._sarvam_parallel_tool_calls
 
         # --- Orphan tool history when this turn declares no tools ---
         # Sarvam rejects tool messages that no `tools` array can match ("Tool messages

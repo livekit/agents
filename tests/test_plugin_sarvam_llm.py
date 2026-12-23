@@ -268,6 +268,16 @@ async def test_parallel_tool_calls_is_sent(
     assert body.get("parallel_tool_calls") is expected
 
 
+@pytest.mark.parametrize("tools", [None, []])
+@pytest.mark.parametrize("chat_kwargs", [{}, {"parallel_tool_calls": False}])
+async def test_parallel_tool_calls_is_not_sent_without_tools(
+    chat_kwargs: dict[str, Any], tools: list[Any] | None
+) -> None:
+    llm = SarvamLLM(api_key="sk_test", parallel_tool_calls=False)
+    body = await _sent_body(llm, tools=tools, **chat_kwargs)
+    assert "parallel_tool_calls" not in body
+
+
 def test_optional_fields_omitted_when_unset() -> None:
     llm = _llm()
     assert not is_given(llm._opts.extra_body) or "wiki_grounding" not in llm._opts.extra_body
