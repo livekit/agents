@@ -400,6 +400,83 @@ def test_hyphenate_word():
         assert hyphenated == HYPHENATOR_EXPECTED[i]
 
 
+@pytest.mark.parametrize(
+    ("word", "spoken"),
+    [
+        # quantities
+        ("42", "for-ty two"),
+        ("250", "two hun-dred fif-ty"),
+        ("2,340", "two thou-sand three hun-dred for-ty"),
+        ("18,999", "eigh-teen thou-sand nine hun-dred nine-ty nine"),
+        ("2000", "two thou-sand"),
+        ("1,000,000", "one mil-lion"),
+        ("4,765.50", "four thou-sand sev-en hun-dred six-ty five point five ze-ro"),
+        ("1,250.00", "one thou-sand two hun-dred fif-ty"),
+        # read digit by digit
+        ("482913", "four eight two nine one three"),
+        ("4829137650", "four eight two nine one three sev-en six five ze-ro"),
+        ("555-0132", "five five five ze-ro one three two"),
+        # times and dates
+        ("11:15", "e-lev-en fif-teen"),
+        ("10:00", "ten"),
+        ("15/03/2028", "fif-teen ze-ro three twen-ty twen-ty eight"),
+    ],
+)
+def test_hyphenate_number_by_spoken_syllables(word: str, spoken: str):
+    # the English patterns only know letters and left a number whole, so it paced as a
+    # single syllable however long it takes to say
+    for text in (word, f" {word},"):
+        pieces = basic.hyphenate_word(text)
+        assert "".join(pieces) == text
+        assert abs(len(pieces) - len(spoken.replace("-", " ").split())) <= 1
+
+
+@pytest.mark.parametrize(
+    ("word", "syllables"),
+    [
+        ("1st", 1),
+        ("2nd", 1),
+        ("3rd", 1),
+        ("5th", 1),
+        ("5TH", 1),
+        ("7th,", 2),
+        ("21st", 3),
+        ("5th-floor", 2),
+        # not an ending: these letters are read out
+        ("5pm", 2),
+        ("5three", 2),
+    ],
+)
+def test_hyphenate_ordinal_ending_adds_no_syllable(word: str, syllables: int):
+    pieces = basic.hyphenate_word(word)
+    assert len(pieces) == syllables
+    assert "".join(pieces) == word
+
+
+@pytest.mark.parametrize(
+    ("word", "syllables"),
+    [
+        # 15 digits can still be a quantity: "one hun-dred tril-lion"
+        pytest.param("1" + "0" * 14, 5, id="15 digits"),
+        # a longer run is read digit by digit, "ze-ro" has two syllables
+        pytest.param("1" + "0" * 15, 31, id="16 digits"),
+        # int() raises ValueError on more than 4300 digits
+        pytest.param("1" + "0" * 5000, 10001, id="5001 digits"),
+    ],
+)
+def test_hyphenate_long_number_digit_by_digit(word: str, syllables: int):
+    pieces = basic.hyphenate_word(word)
+    assert len(pieces) == syllables
+    assert "".join(pieces) == word
+
+
+@pytest.mark.parametrize(
+    "word", ["$1,250.00", "0,000", "3-1,000", "1,00,000", "1.9.7", ":00", "COVID-19", "٣٤"]
+)
+def test_hyphenate_number_joins_back(word: str):
+    assert "".join(basic.hyphenate_word(word)) == word
+
+
 REPLACE_TEXT = (
     "This is a test. Hello world, I'm creating this agents..     framework. Once again "
     "framework.  A.B.C"
