@@ -325,11 +325,9 @@ class AvatarSession(BaseAvatarSession):
         if self._cut_off is not None or agent is None or output is None:
             return
         reply = agent.current_speech
-        if (
-            reply is not None
-            and self._speaks_through(output)
-            and (output.in_reply or agent.agent_state == "speaking")
-        ):
+        # with its sound turned off, an agent is also "speaking" while it writes
+        speaking = agent.agent_state == "speaking" and agent.output.audio_enabled
+        if reply is not None and self._speaks_through(output) and (output.in_reply or speaking):
             over = self._cut_off = asyncio.Event()
             reply.add_done_callback(lambda _: over.set())
             reply.interrupt(force=True)

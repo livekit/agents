@@ -383,16 +383,19 @@ async def test_agent_goes_on_with_its_own_voice(
     assert _no_listeners(agent)
 
 
+@pytest.mark.parametrize("sound_on", [True, False])
 async def test_reply_the_avatar_was_still_playing_is_cut_off_at_once(
-    avatar: selviaai.AvatarSession, fake_api: FakeAPI
+    avatar: selviaai.AvatarSession, fake_api: FakeAPI, sound_on: bool
 ) -> None:
     fake_api.answers.append(STARTED)
     agent = FakeAgentSession()
     room = await _start(avatar, agent)
     reply = agent.current_speech = FakeReply(agent)
     agent.agent_state = "speaking"  # all its sound was sent, so the output has nothing pending
+    agent.output.set_audio_enabled(sound_on)
     room.emit("participant_disconnected", SimpleNamespace(identity=avatar.avatar_identity))
-    assert reply.interrupted  # a moment later the agent would count it as heard to the end
+    # a moment later the agent would count it as heard to the end; a written reply just goes on
+    assert reply.interrupted == sound_on
     await avatar.aclose()
 
 
