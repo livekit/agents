@@ -66,7 +66,7 @@ class TTS(tts.TTS):
         response_format: NotGivenOr[RESPONSE_FORMAT] = NOT_GIVEN,
         expressiveness: NotGivenOr[float] = NOT_GIVEN,
         phoneme_hints: NotGivenOr[dict[str, list[models.IPAPhoneme]]] = NOT_GIVEN,
-        use_realtime: bool = True,
+        use_realtime: NotGivenOr[bool] = NOT_GIVEN,
     ) -> None:
         """
         Create a new instance of MistralAI TTS.
@@ -84,14 +84,20 @@ class TTS(tts.TTS):
             phoneme_hints: Pronunciation hints mapping a (case-sensitive) word to its ordered list of IPA phones, e.g.
                 ``{"tomato": ["t", "ə", "m", "ɑ", "t", "oʊ"]}``.
             use_realtime: Whether to stream the speech over a realtime websocket while the text is generated,
-                instead of synthesizing it sentence by sentence over http. Defaults to ``True``.
+                instead of synthesizing it sentence by sentence over http. Defaults to ``True``
+                (``False`` for legacy ``voxtral-mini-tts-2603``).
         """
         mistral_api_key = api_key if is_given(api_key) else os.environ.get("MISTRAL_API_KEY")
         if not client and not mistral_api_key:
             raise ValueError("Mistral AI API key is required. Set MISTRAL_API_KEY or pass api_key")
 
+        resolved_model = model if is_given(model) else DEFAULT_MODEL
+        resolved_use_realtime = (
+            use_realtime if is_given(use_realtime) else resolved_model != "voxtral-mini-tts-2603"
+        )
+
         super().__init__(
-            capabilities=tts.TTSCapabilities(streaming=use_realtime),
+            capabilities=tts.TTSCapabilities(streaming=resolved_use_realtime),
             sample_rate=SAMPLE_RATE,
             num_channels=NUM_CHANNELS,
         )
@@ -100,7 +106,7 @@ class TTS(tts.TTS):
             voice=DEFAULT_VOICE,
             response_format=DEFAULT_RESPONSE_FORMAT,
             ref_audio=None,
-            use_realtime=use_realtime,
+            use_realtime=resolved_use_realtime,
         )
         self._client = client or Mistral(api_key=mistral_api_key)
         self._closing = False
@@ -118,7 +124,7 @@ class TTS(tts.TTS):
             response_format=response_format,
             expressiveness=expressiveness,
             phoneme_hints=phoneme_hints,
-            use_realtime=use_realtime,
+            use_realtime=resolved_use_realtime,
         )
         self._initialized = True
 
@@ -337,7 +343,7 @@ class ChunkedStream(tts.ChunkedStream):
                 status_code=e.status_code,
                 request_id=e.headers.get("x-request-id"),
                 body=e.body,
-                retryable=e.status_code != 429,
+                retryable=e.status_code == 408 or e.status_code >= 500,
             ) from e
         except Exception as e:
             raise APIConnectionError() from e
@@ -561,7 +567,8 @@ class _Float32ToInt16:
         usable = len(data) - len(data) % 4
         self._remainder = data[usable:]
         samples = np.frombuffer(data[:usable], dtype="<f4")
-        return (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+        pcm: bytes = (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+        return pcm
 
 
 def _handshake_status_error(e: RealtimeSpeechException) -> APIStatusError | None:
@@ -578,7 +585,7 @@ def _handshake_status_error(e: RealtimeSpeechException) -> APIStatusError | None
         status_code=status_code,
         request_id=headers.get("x-request-id") if headers is not None else None,
         body=body.decode(errors="replace") if isinstance(body, bytes) else body,
-        retryable=status_code != 429,
+        retryable=status_code == 408 or status_code >= 500,
     )
 
 

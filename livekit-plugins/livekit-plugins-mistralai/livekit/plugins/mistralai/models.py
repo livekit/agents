@@ -5,6 +5,7 @@ from .log import logger
 HOP_BY_HOP_HEADERS = frozenset(
     {
         "connection",
+        "host",  # websockets derives Host from the WS URL; forwarding it causes duplicate Host headers
         "keep-alive",
         "proxy-connection",
         "te",
