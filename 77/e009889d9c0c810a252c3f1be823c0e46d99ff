@@ -1,0 +1,19 @@
+docs/models.md
+  s_de8ce9bbefb21c::t_895a04d2f89bf3 46-47
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "77e009889d9c0c810a252c3f1be823c0e46d99ff",
+  "prompts": {},
+  "sessions": {
+    "s_de8ce9bbefb21c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a2cc-81d4-7511-8d66-930677fb7f8b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
