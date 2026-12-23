@@ -93,7 +93,7 @@ class PronunciationDictionaryLocator:
     version_id: str
 
 
-DEFAULT_VOICE_ID = "hpp4J3VqNfWAUOO0d1Us"
+DEFAULT_VOICE_ID = "g7LVvkPWALzPxOQbF6OE"
 API_BASE_URL_V1 = "https://api.elevenlabs.io/v1"
 AUTHORIZATION_HEADER = "xi-api-key"
 WS_INACTIVITY_TIMEOUT = 180
