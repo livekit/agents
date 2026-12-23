@@ -3,12 +3,13 @@ use crate::job_token::{JobToken, JobTokens};
 use livekit_token::AccessToken;
 use lk_agents_abi::VirtualClock;
 use parking_lot::Mutex;
+use serde_json::Value;
 use std::sync::Arc;
 
 const ENDPOINT: &str = "https://project.test/agents/desk/dev/office";
 
 struct Job {
-    broker: Broker,
+    job_grants: JobGrants,
     asked: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -38,29 +39,24 @@ impl Job {
         let tokens = JobTokens::new(fetch, Arc::new(VirtualClock::new()))
             .with_thread(thread.map(str::to_owned));
         job_token::open(job.clone(), Arc::new(tokens));
-        Self {
-            broker: Broker { source: Source::Job(job), project: "wss://project.test".into() },
-            asked,
-        }
+        Self { job_grants: JobGrants { job, project: "wss://project.test".into() }, asked }
     }
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
-        if let Source::Job(key) = &self.broker.source {
-            job_token::close(key);
-        }
+        job_token::close(&self.job_grants.job);
     }
 }
 
 #[tokio::test]
 async fn rtc_storage_and_delegation_use_only_the_dispatched_thread() {
     let job = Job::new("AJ_named", Some("AT_one"));
-    let broker = job.broker.clone();
+    let job_grants = job.job_grants.clone();
     let thread = |id: &str| ControlTarget::ThreadId(id.into());
-    assert!(refused(&broker.database("AT_other").await.unwrap_err()));
-    assert!(broker.delegate(ENDPOINT, thread("AT_other")).await.is_err());
-    assert!(broker.delegate(ENDPOINT, ControlTarget::DevScope("expert".into())).await.is_err());
+    assert!(refused(&job_grants.database("AT_other").await.unwrap_err()));
+    assert!(job_grants.delegate(ENDPOINT, thread("AT_other")).await.is_err());
+    assert!(job_grants.delegate(ENDPOINT, ControlTarget::DevScope("expert".into())).await.is_err());
     for flag in ["all", "list", "create", "delete"] {
         let mut grant = json!({"threadIds":["AT_one"]});
         grant[flag] = true.into();
@@ -68,12 +64,12 @@ async fn rtc_storage_and_delegation_use_only_the_dispatched_thread() {
             agent_thread: serde_json::from_value(grant).unwrap(),
             ..Default::default()
         };
-        assert!(refused(&broker.thread(request).await.unwrap_err()));
+        assert!(refused(&job_grants.thread(request).await.unwrap_err()));
     }
     assert!(job.asked.lock().is_empty());
-    broker.database("AT_one").await.unwrap();
-    broker.card(ENDPOINT).await.unwrap();
-    broker.delegate(ENDPOINT, thread("AT_one")).await.unwrap();
+    job_grants.database("AT_one").await.unwrap();
+    job_grants.card(ENDPOINT).await.unwrap();
+    job_grants.delegate(ENDPOINT, thread("AT_one")).await.unwrap();
     let endpoint = json!({"call":true,"agentName":"desk","deployment":"dev"});
     assert_eq!(
         *job.asked.lock(),
@@ -84,27 +80,30 @@ async fn rtc_storage_and_delegation_use_only_the_dispatched_thread() {
         ]
     );
     drop(job);
-    assert!(refused(&broker.database("AT_one").await.unwrap_err()));
+    assert!(refused(&job_grants.database("AT_one").await.unwrap_err()));
 }
 
 #[tokio::test]
 async fn a_threadless_job_can_delegate_but_cannot_select_an_existing_thread_or_scope() {
     let job = Job::new("AJ_memory", None);
     let other = Job::new("AJ_other_memory", None);
-    let broker = &job.broker;
-    assert!(refused(&broker.database("AT_other").await.unwrap_err()));
-    assert!(broker.delegate(ENDPOINT, ControlTarget::ThreadId("AT_other".into())).await.is_err());
+    let job_grants = &job.job_grants;
+    assert!(refused(&job_grants.database("AT_other").await.unwrap_err()));
+    assert!(
+        job_grants.delegate(ENDPOINT, ControlTarget::ThreadId("AT_other".into())).await.is_err()
+    );
     assert!(job.asked.lock().is_empty());
-    let scope = |broker: Broker, key: &'static str| async move {
-        let grant = broker.delegate(ENDPOINT, ControlTarget::DevScope(key.into())).await.unwrap();
+    let scope = |job_grants: JobGrants, key: &'static str| async move {
+        let grant =
+            job_grants.delegate(ENDPOINT, ControlTarget::DevScope(key.into())).await.unwrap();
         let thread = grant.claims.agent_thread;
         assert!(thread.create && thread.read && thread.write);
         assert!(thread.thread_ids.is_empty() && !thread.all && !thread.sql);
         assert!(!thread.scope.is_empty() && thread.scope != key);
         thread.scope
     };
-    let first = scope(broker.clone(), "billing").await;
-    assert_eq!(first, scope(broker.clone(), "billing").await);
-    assert_ne!(first, scope(broker.clone(), "office").await);
-    assert_ne!(first, scope(other.broker.clone(), "billing").await);
+    let first = scope(job_grants.clone(), "billing").await;
+    assert_eq!(first, scope(job_grants.clone(), "billing").await);
+    assert_ne!(first, scope(job_grants.clone(), "office").await);
+    assert_ne!(first, scope(other.job_grants.clone(), "billing").await);
 }

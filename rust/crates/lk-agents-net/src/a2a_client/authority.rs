@@ -16,7 +16,7 @@ pub struct ConfiguredTrust<'a> {
 /// Credentials are intentionally not Debug: errors and diagnostics never print a bearer or secret.
 pub enum AuthorityAssertion<'a> {
     Grant { project_url: &'a str, api_key: &'a str, api_secret: &'a str, token: &'a str },
-    Broker(&'a crate::dev_token::DelegateGrant),
+    Job(&'a crate::dev_token::DelegateGrant),
     ConfiguredTrust(ConfiguredTrust<'a>),
 }
 
@@ -68,7 +68,7 @@ pub fn verify(
                 .map_err(|_| AuthorityError::InvalidToken)?;
             verify_claims(&claims, caller_thread, caller_identity, now)?;
         }
-        AuthorityAssertion::Broker(grant) => {
+        AuthorityAssertion::Job(grant) => {
             if grant.endpoint != endpoint {
                 return Err(AuthorityError::WrongProject);
             }

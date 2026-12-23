@@ -168,14 +168,14 @@ impl Port for RemoteInteraction {
         let mut dev_grant = None;
         let token = if configured_token.is_none()
             && let Some(project) = project.serving(&endpoint)?
-            && let Some(broker) = project.broker
+            && let Some(job_grants) = project.job_grants
         {
             let session = owner.as_ref().and_then(|owner| owner.delegation_session());
             let target = match &thread_id {
                 Some(id) => ControlTarget::ThreadId(id.clone()),
                 None => dev_scope(session, &identity.remote_id),
             };
-            let grant = Arc::new(broker.delegate(&endpoint, target).await.map_err(protocol)?);
+            let grant = Arc::new(job_grants.delegate(&endpoint, target).await.map_err(protocol)?);
             let token = grant.token().to_owned();
             dev_grant = Some(grant);
             Some(token)
@@ -889,7 +889,7 @@ impl Interaction {
                 use lk_agents_net::a2a_client::authority::AuthorityAssertion;
                 let assertion =
                     if let Some(grant) = state.dev_grant.as_ref().filter(|g| g.token() == token) {
-                        AuthorityAssertion::Broker(grant)
+                        AuthorityAssertion::Job(grant)
                     } else {
                         AuthorityAssertion::Grant {
                             project_url: &project.url,
@@ -1121,7 +1121,7 @@ struct Project {
     api_key: String,
     api_secret: String,
     endpoints: String,
-    broker: Option<lk_agents_net::dev_token::Broker>,
+    job_grants: Option<lk_agents_net::dev_token::JobGrants>,
 }
 
 /// Only local identities determine authority. A peer can choose its context ID.
@@ -1144,28 +1144,33 @@ impl Project {
     ) -> Self {
         let endpoints =
             lk_agents_net::env::server_setting("LIVEKIT_AGENT_ENDPOINTS_URL").unwrap_or_default();
-        let broker = lk_agents_net::dev_token::Broker::for_job(&url, &api_key, &api_secret, job);
-        Self { url, api_key, api_secret, endpoints, broker }
+        let job_grants =
+            lk_agents_net::dev_token::JobGrants::for_job(&url, &api_key, &api_secret, job);
+        Self { url, api_key, api_secret, endpoints, job_grants }
     }
 
     fn issuer(&self) -> String {
-        if self.broker.is_some() { format!("lk-dev:{}", self.url) } else { self.api_key.clone() }
+        if self.job_grants.is_some() {
+            format!("lk-dev:{}", self.url)
+        } else {
+            self.api_key.clone()
+        }
     }
 
     /// The project with its URL as an HTTP origin, when `endpoint` is on that origin or is one
     /// of the server's own endpoints, wherever its listener is: the project's credentials sign
     /// for both, and the receiving endpoint authorizes the grant as it does any caller's.
     fn serving(&self, endpoint: &str) -> Result<Option<Self>, AgentClientError> {
-        let Project { url, api_key, api_secret, endpoints, broker } = self;
+        let Project { url, api_key, api_secret, endpoints, job_grants } = self;
         let project = |url: url::Url| Project {
             url: url.to_string(),
             api_key: api_key.clone(),
             api_secret: api_secret.clone(),
             endpoints: endpoints.clone(),
-            broker: broker.clone(),
+            job_grants: job_grants.clone(),
         };
-        if let Some(broker) = broker {
-            return Ok(http_url(url).filter(|_| broker.serves(endpoint)).map(project));
+        if let Some(job_grants) = job_grants {
+            return Ok(http_url(url).filter(|_| job_grants.serves(endpoint)).map(project));
         }
         if api_key.is_empty() || api_secret.is_empty() {
             return Ok(None);

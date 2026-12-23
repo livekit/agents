@@ -294,7 +294,7 @@ pub(super) async fn cancel_for_model(
     let background = env.background().map_err(|error| unavailable(error.to_string()))?;
     let current = match thread_id {
         Some(id) => CurrentScope::for_target(project, endpoint, ControlTarget::ThreadId(id))?,
-        None if project.broker.is_some() => {
+        None if project.job_grants.is_some() => {
             match owner.delegation_session().filter(|s| !s.is_empty()) {
                 Some(session) => CurrentScope::for_target(
                     project,
@@ -368,8 +368,8 @@ async fn perform(
     let operation =
         policy::operation(&target.task, recovery, lk_agents_net::strings::shortuuid("request_"))
             .map_err(AgentClientError::from)?;
-    let client = Arc::new(if let Some(broker) = current.project.broker {
-        let grant = broker
+    let client = Arc::new(if let Some(job_grants) = current.project.job_grants {
+        let grant = job_grants
             .delegate(&target.endpoint, current.proof.target)
             .await
             .map_err(super::protocol)?;

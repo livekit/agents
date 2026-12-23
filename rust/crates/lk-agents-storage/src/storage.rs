@@ -357,13 +357,19 @@ impl HostStorageClass for Namespace {
                 let url = setting(url, "LIVEKIT_URL").unwrap_or_default();
                 let key = setting(api_key, "LIVEKIT_API_KEY").unwrap_or_default();
                 let secret = setting(api_secret, "LIVEKIT_API_SECRET").unwrap_or_default();
-                let minter = if let Some(broker) =
-                    lk_agents_net::dev_token::Broker::for_job(&url, &key, &secret, cx.job())
+                let minter = if !url.is_empty()
+                    && lk_agents_net::token::uses_job_token(&key, &secret)
                 {
-                    TokenMinter::Dev(broker)
+                    // The server can construct storage before dispatch. Only a job can open it.
+                    TokenMinter::Job(lk_agents_net::dev_token::JobGrants::for_job(
+                        &url,
+                        &key,
+                        &secret,
+                        cx.job(),
+                    ))
                 } else if url.is_empty() || key.is_empty() || secret.is_empty() {
                     return Err(StorageError::Invalid(
-                        "AgentDBStorage needs the project's LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET or a signed-in lk agent dev".into(),
+                        "AgentDBStorage needs the project's LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET or an RTC job in token mode".into(),
                     ));
                 } else {
                     TokenMinter::new(key, secret)?

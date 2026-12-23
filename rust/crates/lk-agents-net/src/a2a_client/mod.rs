@@ -90,7 +90,7 @@ impl AgentClient {
         )
     }
 
-    /// Only a launcher-issued grant can renew, and only for its original endpoint.
+    /// An RTC job can renew its delegation grant only for the original endpoint.
     pub fn delegated(
         env: &ProcessEnv,
         grant: Arc<crate::dev_token::DelegateGrant>,

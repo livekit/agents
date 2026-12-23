@@ -125,8 +125,6 @@ class _JobProc:
 
     async def _core_start_job(self, job: StartJob) -> _core.JobRun:
         run = self._start_job(job.info)
-        if self._job_ctx._uses_job_tokens and self._executor_type == JobExecutorType.PROCESS:
-            os.environ.pop("LIVEKIT_DEV_TOKEN_BROKER", None)
         # The parent can answer CreateJobToken only after this callback returns.
         self._defer_store = self._job_ctx._uses_job_tokens and isinstance(
             self._args.storage, AgentDBStorage

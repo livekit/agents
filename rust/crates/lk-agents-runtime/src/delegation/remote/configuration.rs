@@ -105,8 +105,8 @@ impl lk_agents_abi::a2a::remote::RemoteConfiguration for RemoteInteraction {
         api_key: String,
         api_secret: String,
     ) -> bool {
-        lk_agents_net::dev_token::Broker::for_job(&project_url, &api_key, &api_secret, cx.job())
-            .is_some_and(|broker| broker.serves(&endpoint))
+        lk_agents_net::dev_token::JobGrants::for_job(&project_url, &api_key, &api_secret, cx.job())
+            .is_some_and(|job_grants| job_grants.serves(&endpoint))
     }
 
     async fn _core_dev_card_token(
@@ -117,10 +117,10 @@ impl lk_agents_abi::a2a::remote::RemoteConfiguration for RemoteInteraction {
         api_secret: String,
     ) -> Result<Option<String>, AgentClientError> {
         let project = Project::new(project_url, api_key, api_secret, cx.job());
-        let Some(broker) = project.serving(&endpoint)?.and_then(|p| p.broker) else {
+        let Some(job_grants) = project.serving(&endpoint)?.and_then(|p| p.job_grants) else {
             return Ok(None);
         };
-        broker.card(&endpoint).await.map(Some).map_err(protocol)
+        job_grants.card(&endpoint).await.map(Some).map_err(protocol)
     }
 
     fn _core_remote_token(
@@ -140,9 +140,6 @@ impl lk_agents_abi::a2a::remote::RemoteConfiguration for RemoteInteraction {
         let Some(project) = project.serving(&endpoint)? else {
             return Ok(None);
         };
-        if project.broker.is_some() {
-            return Ok(None);
-        }
         let credentials =
             lk_agents_net::a2a_auth::Credentials::new(project.api_key, project.api_secret);
         match thread_id.filter(|id| !id.is_empty()) {

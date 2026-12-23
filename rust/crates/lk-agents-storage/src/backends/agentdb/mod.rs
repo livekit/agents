@@ -176,9 +176,6 @@ pub fn service_error(e: ServiceError) -> StorageError {
         ServiceError::TokenProvider(error) if lk_agents_net::dev_token::refused(&error) => {
             StorageError::Unauthorized(error.to_string())
         }
-        ServiceError::TokenProvider(error) if lk_agents_net::dev_token::transient(&error) => {
-            StorageError::Unavailable(Unapplied::new(StorageRetryReason::Transport, error))
-        }
         ServiceError::Twirp(ServerError::Request(e)) => {
             StorageError::Unavailable(Unapplied::new(StorageRetryReason::Transport, e))
         }
@@ -272,13 +269,14 @@ impl AgentDbStorage {
             TokenMinter::Key { api_key, api_secret } => {
                 LiveKitApi::with_api_key_and_client(&opts.url, api_key, api_secret, http.client())
             }
-            TokenMinter::Dev(broker) => {
-                let broker = broker.clone();
+            TokenMinter::Job(None) => return Err(no_job()),
+            TokenMinter::Job(Some(job_grants)) => {
+                let job_grants = job_grants.clone();
                 LiveKitApi::with_token_provider_and_client(
                     &opts.url,
                     move |grants| {
-                        let broker = broker.clone();
-                        async move { broker.thread(grants).await }
+                        let job_grants = job_grants.clone();
+                        async move { job_grants.thread(grants).await }
                     },
                     http.client(),
                 )
@@ -510,11 +508,15 @@ impl Storage for AgentDbStorage {
     }
 }
 
+fn no_job() -> StorageError {
+    StorageError::Unauthorized("AgentDB in token mode requires a running RTC job".into())
+}
+
 /// Mint a new grant on each thread request and database dial, including reconnects.
 #[derive(Clone)]
 pub enum TokenMinter {
     Key { api_key: String, api_secret: String },
-    Dev(lk_agents_net::dev_token::Broker),
+    Job(Option<lk_agents_net::dev_token::JobGrants>),
 }
 
 impl std::fmt::Debug for TokenMinter {
@@ -543,7 +545,8 @@ impl TokenMinter {
                 lk_agents_net::token::database_token(api_key, api_secret, database_id)
                     .map_err(|e| StorageError::Invalid(format!("token: {e}")))
             }
-            Self::Dev(broker) => broker
+            Self::Job(None) => Err(no_job()),
+            Self::Job(Some(job_grants)) => job_grants
                 .database(database_id)
                 .await
                 .map_err(|e| service_error(ServiceError::TokenProvider(e))),
