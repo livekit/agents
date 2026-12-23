@@ -468,6 +468,53 @@ async def test_server_restart_mid_turn_resends_the_open_segment(
     assert not run.errors
 
 
+async def test_flush_lost_with_its_session_still_ends_the_segment(
+    server: tuple[FakeEchoNova, str],
+    http: aiohttp.ClientSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, _ = server
+    fake.texts = ["مرحبا"]
+    write = echonova_stt.SpeechStream._write
+    closing: list[asyncio.Task[None]] = []
+    armed = False
+
+    async def write_or_lose_the_session(
+        self: echonova_stt.SpeechStream, ws: aiohttp.ClientWebSocketResponse, data: str | bytes
+    ) -> None:
+        nonlocal armed
+        if armed and isinstance(data, bytes):
+            # the server restarts while the flush's last audio is written, which then
+            # waits for the receiver to report the close
+            armed = False
+            closing.append(asyncio.create_task(fake.sessions[0].ws.close(code=1001)))
+            await asyncio.Event().wait()
+        await write(self, ws, data)
+
+    monkeypatch.setattr(echonova_stt.SpeechStream, "_write", write_or_lose_the_session)
+    # a session this short would otherwise count as a refused one, reconnected slowly
+    monkeypatch.setattr(echonova_stt, "_QUICK_CLOSE_S", 0.0)
+    stt = make_stt(http, server)
+    async with open_stream(stt) as run:
+        push(run.stream, 0.26)  # 0.2 s is sent, 0.06 s goes out with the flush
+        await wait_until(
+            lambda: (
+                bool(fake.sessions) and len(fake.sessions[0].audio) == int(0.2 * BYTES_PER_SECOND)
+            ),
+            "audio",
+        )
+        armed = True
+        run.stream.flush()
+        # the new session ends the segment without waiting for another flush
+        await wait_until(lambda: len(run.finals()) == 1, "the final")
+    await asyncio.gather(*closing)
+
+    second = fake.sessions[1]
+    assert len(second.audio) == int(0.26 * BYTES_PER_SECOND)
+    assert second.log.count("end_segment") == 1
+    assert run.finals() == ["مرحبا"]
+
+
 async def test_late_transcript_keeps_the_audio_held_after_it(
     server: tuple[FakeEchoNova, str],
     http: aiohttp.ClientSession,

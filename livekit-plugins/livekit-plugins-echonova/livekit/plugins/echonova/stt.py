@@ -608,8 +608,7 @@ class SpeechStream(stt.SpeechStream):
             elif isinstance(data, rtc.AudioFrame):
                 await send_audio(self._audio_bstream.write(data.data.tobytes()))
             else:
-                await send_audio(self._audio_bstream.flush())
-                await self._end_segment(ws)
+                await self._end_segment(ws, self._audio_bstream.flush())
                 at_boundary = True
 
             if self._rotate_now.is_set() or (at_boundary and self._rotate_at_boundary):
@@ -630,12 +629,23 @@ class SpeechStream(stt.SpeechStream):
         self._segment_audio = True
         await self._write(ws, audio)
 
-    async def _end_segment(self, ws: aiohttp.ClientWebSocketResponse) -> None:
-        """Ask for the open segment's transcript, when audio was sent since the last."""
-        if not self._segment_audio:
+    async def _end_segment(
+        self, ws: aiohttp.ClientWebSocketResponse, frames: list[rtc.AudioFrame]
+    ) -> None:
+        """Send the segment's last audio and end it, when it has any audio.
+
+        Both are held before anything is written, so a session lost meanwhile ends
+        the segment on the next one instead of merging it with the next turn.
+        """
+        audio = [data for data in (frame.data.tobytes() for frame in frames) if data]
+        for data in audio:
+            self._hold(data)
+        if not (self._segment_audio or audio):
             return
-        self._segment_audio = False
         self._held_segment_ends.append(self._held_from + len(self._held_audio))
+        for data in audio:
+            await self._send_audio(ws, data)
+        self._segment_audio = False
         await self._write(ws, _END_SEGMENT)
 
     def _hold(self, audio: bytes) -> None:
