@@ -299,19 +299,17 @@ SambaNovaChatModels = Literal[
 
 GMIChatModels = Literal[
     "deepseek-ai/DeepSeek-V4-Flash",
+    "deepseek-ai/DeepSeek-V4.1-Flash",
     "deepseek-ai/DeepSeek-V4-Pro",
     "Qwen/Qwen3.8-Flash",
     "Qwen/Qwen3.8-Max",
     "Qwen/Qwen3.7-Max",
-    "moonshotai/Kimi-K2.6",
-    "moonshotai/kimi-k2.7-code-highspeed",
+    "moonshotai/kimi-k3",
     "zai-org/GLM-5.2-FP8",
     "zai-org/GLM-5.1-FP8",
     "zai-org/GLM-5-FP8",
     "MiniMaxAI/MiniMax-M3",
     "MiniMaxAI/MiniMax-M2.7",
-    "anthropic/claude-opus-4.8",
-    "anthropic/claude-sonnet-4.6",
     "openai/gpt-5.5",
 ]
 

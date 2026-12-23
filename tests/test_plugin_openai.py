@@ -774,7 +774,7 @@ async def test_with_gmi_arguments_override_the_defaults(
     monkeypatch.setenv("GMI_API_KEY", "gmi-env")
     await _send_one_turn(
         LLM.with_gmi(
-            model="moonshotai/Kimi-K2.6",
+            model="moonshotai/kimi-k3",
             api_key="gmi-arg",
             base_url="https://gmi.example.com/v1",
             temperature=0.3,
@@ -785,7 +785,7 @@ async def test_with_gmi_arguments_override_the_defaults(
     assert str(req.url) == "https://gmi.example.com/v1/chat/completions"
     assert req.headers["authorization"] == "Bearer gmi-arg"
     body = json.loads(req.content)
-    assert body["model"] == "moonshotai/Kimi-K2.6"
+    assert body["model"] == "moonshotai/kimi-k3"
     assert body["temperature"] == 0.3
 
 
