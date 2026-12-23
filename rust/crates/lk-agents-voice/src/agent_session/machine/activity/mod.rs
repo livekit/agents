@@ -2,7 +2,6 @@ use crate::agent::{CommitOutcome, Committed, Source, Visibility};
 use crate::agent_session::effects::VoiceEffect;
 use crate::agent_session::machine::activity::false_interruption::PausedSpeech;
 use crate::agent_session::machine::activity::scheduling::{SpeechId, SpeechKind, SpeechScheduler};
-use crate::agent_session::options::{AgentSessionOptions, ConfigStack, OverrideLayer, SessionLegs};
 use crate::agent_session::{ActivityCommand, AudioInputHandle, VoiceDriver};
 use crate::audio_recognition::AudioRecognition;
 use crate::trace::{GenerationStep, InputStep, PlayoutStep, ToolStep};
@@ -12,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(crate) mod amd_gate;
+mod config;
 pub(crate) mod drain;
 mod exact;
 mod experts;
@@ -90,6 +91,8 @@ impl SpeechHistory {
 }
 
 /// What the STT and VAD legs are fed: every model in the tree wants 16 kHz mono.
+pub use config::{ConfigDiff, DriverConfig};
+
 pub const PIPELINE_SAMPLE_RATE: u32 = 16_000;
 
 /// The running agent's state. What spans two of its components is the `VoiceDriver`'s to answer.
@@ -155,6 +158,11 @@ pub(crate) struct AgentActivity {
     preemptive: Option<Preemptive>,
     model: ActivityModel,
     launching: BTreeSet<SpeechId>,
+    /// The attached AMD run's reply gate.
+    gate: Option<amd_gate::Gate>,
+    /// The latest reply an AMD decision made, kept past `Detach` until it ends: a correction
+    /// remakes it with the same request.
+    gated_reply: Option<amd_gate::GatedReply>,
 }
 
 enum ActivityModel {
@@ -318,98 +326,17 @@ impl AgentActivity {
     }
 }
 
-/// The driver's configuration layers and their resolved answer. `effective` is only written by
-/// `resolve`; a change reports what moved as a [`ConfigDiff`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct DriverConfig {
-    pub stack: ConfigStack,
-    pub legs: SessionLegs,
-    effective: AgentSessionOptions,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ConfigDiff {
-    /// The endpointing leaves changed: replace the model.
-    pub endpointing: Option<crate::turn::EndpointingOptions>,
-    pub turn_detection_mode: Option<crate::audio_recognition::TurnDetectionMode>,
-    /// `timers.aec_warmup` changed.
-    pub aec_warmup: Option<Option<Duration>>,
-    pub push_to_talk: Option<bool>,
-}
-
-impl DriverConfig {
-    pub fn effective(&self) -> &AgentSessionOptions {
-        &self.effective
-    }
-
-    pub fn refine_turn_detection(&mut self, owner: crate::audio_recognition::TurnDetectionMode) {
-        self.effective.turn.owner = Some(owner);
-    }
-
-    pub fn new(stack: ConfigStack, legs: SessionLegs) -> Self {
-        let effective = stack.resolve(&legs);
-        DriverConfig { stack, legs, effective }
-    }
-
-    /// Before `start()`: no machine exists yet to tell.
-    pub fn edit(&mut self, f: impl FnOnce(&mut AgentSessionOptions, &mut SessionLegs)) {
-        f(&mut self.stack.session, &mut self.legs);
-        self.effective = self.stack.resolve(&self.legs);
-    }
-
-    /// Whether the application set `aec_warmup_duration` (on the session or the agent).
-    pub fn aec_warmup_given(&self) -> bool {
-        self.stack.session.timers.aec_warmup.is_given()
-            || self.stack.agent.as_ref().is_some_and(|a| a.timers.aec_warmup.is_given())
-    }
-
-    /// Merged into the session layer, re-resolved.
-    pub fn configure(&mut self, update: &AgentSessionOptions) -> ConfigDiff {
-        self.stack.session.merge(update);
-        self.resolve()
-    }
-
-    /// An `override_options` layer laid on top, re-resolved.
-    pub fn push_override(&mut self, layer: OverrideLayer) -> ConfigDiff {
-        self.stack.overrides.push(layer);
-        self.resolve()
-    }
-
-    /// The layer `id` taken out wherever it sits, re-resolved; an unknown id changes nothing.
-    pub fn release_override(&mut self, id: u64) -> ConfigDiff {
-        self.stack.overrides.retain(|layer| layer.id != id);
-        self.resolve()
-    }
-
-    /// The agent layer, replaced whole, re-resolved.
-    pub fn set_agent(&mut self, agent: AgentSessionOptions) -> ConfigDiff {
-        self.stack.agent = Some(agent);
-        self.resolve()
-    }
-
-    fn resolve(&mut self) -> ConfigDiff {
-        let next = self.stack.resolve(&self.legs);
-        let diff = ConfigDiff {
-            endpointing: (next.turn.endpointing != self.effective.turn.endpointing)
-                .then_some(next.turn.endpointing),
-            turn_detection_mode: (next.turn.owner() != self.effective.turn.owner())
-                .then_some(next.turn.owner()),
-            aec_warmup: (next.timers.aec_warmup() != self.effective.timers.aec_warmup())
-                .then_some(next.timers.aec_warmup()),
-            push_to_talk: (next.turn.push_to_talk() != self.effective.turn.push_to_talk())
-                .then_some(next.turn.push_to_talk()),
-        };
-        self.effective = next;
-        diff
-    }
-}
-
 impl VoiceDriver {
     pub(crate) fn on_frame(&mut self, now: Ts, cmd: ActivityCommand) {
         match cmd {
             // A VoiceTask's parent waits on it, so no agent replaces it.
             ActivityCommand::Update(update) if self.activity.voice_tasks.running() => {
                 let refused = crate::agent_session::HandoffRefused::TaskRunning;
+                self.refuse_handoff(update, refused)
+            }
+            // AMD owns replies while it runs; a handoff waits for it to complete.
+            ActivityCommand::Update(update) if self.activity.amd_attached() => {
+                let refused = crate::agent_session::HandoffRefused::AmdAttached;
                 self.refuse_handoff(update, refused)
             }
             ActivityCommand::Update(update) => {
@@ -452,6 +379,7 @@ impl VoiceDriver {
                     self.rt_send(lk_agents_abi::RealtimeCommand::UpdateTools(
                         lk_agents_abi::UpdateTools { tools: self.activity.toolset.specs.clone() },
                     ));
+                    self.realtime_tools_reset();
                 }
                 self.record_trace(ToolStep::ToolsetUpdated { tools });
             }
@@ -597,6 +525,7 @@ impl VoiceDriver {
         self.rt_send(lk_agents_abi::RealtimeCommand::UpdateTools(lk_agents_abi::UpdateTools {
             tools: self.activity.toolset.specs.clone(),
         }));
+        self.realtime_tools_reset();
     }
 
     /// `AgentHandoff` is history-only; `AgentConfigUpdate` goes to the agent's context and history.
@@ -701,6 +630,9 @@ impl VoiceDriver {
             tell_speech.and_then(|id| self.activity.speech_scheduler.speech_mut(id))
         {
             state.item_added(&entry.item);
+        }
+        if let Some(speech) = tell_speech {
+            self.observe_reply_item(speech, &entry.item);
         }
         let publish = match outcome {
             CommitOutcome::Added => entry.visibility.history(),
@@ -835,6 +767,8 @@ impl AgentActivity {
                 None => ActivityModel::Pipeline,
             },
             launching: Default::default(),
+            gate: None,
+            gated_reply: None,
         }
     }
 }
