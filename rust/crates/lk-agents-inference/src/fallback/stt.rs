@@ -748,14 +748,19 @@ impl ServeAttempt<SttBackend, SpeechEvent> for SttLeg {
             let SttSession::Stream(mut source) = session else {
                 unreachable!("a Stream request opens Stream")
             };
-            let mut outcome = forward(&chain, index, source.as_mut(), &stop, tx, |_| true).await;
+            // Usage may be generated locally even when the provider has stopped responding.
+            let outcome = forward(&chain, index, source.as_mut(), &stop, tx, |event| {
+                event.kind != SpeechEventType::RecognitionUsage
+            })
+            .await;
             self.tee.clear_main(matches!(outcome, Attempt::Failed { .. }));
             source.close(chain.clock().now().saturating_add(HOST_TEARDOWN_TIMEOUT)).await;
-            // A replacement gets only new audio. Once input drains, keep the original error.
-            if let Attempt::Failed { produced_output, .. } = &mut outcome {
-                *produced_output &= self.tee.drained();
+            match outcome {
+                Attempt::Failed { error, produced_output: true } if !self.tee.drained() => {
+                    Attempt::FailedAfterProgress(error)
+                }
+                other => other,
             }
-            outcome
         })
     }
 }

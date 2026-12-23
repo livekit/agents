@@ -85,6 +85,8 @@ pub(crate) struct ChainCall {
 
 pub enum Attempt<T> {
     Served(T),
+    /// A live provider made progress. The next attempt continues with new input.
+    FailedAfterProgress(ProviderError),
     Failed {
         error: ProviderError,
         /// Whether anything reached the consumer before the failure; prevents replay.
@@ -598,6 +600,10 @@ impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T
                 }
                 match outcome {
                     Attempt::Served(value) => self.served(&active, value),
+                    Attempt::FailedAfterProgress(error) => {
+                        self.request.reset_retries();
+                        self.failed(&active, error, false)
+                    }
                     Attempt::Failed { error, produced_output } => {
                         self.failed(&active, error, produced_output)
                     }
@@ -675,6 +681,11 @@ impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T
     }
 
     fn finish(&mut self, result: Result<(), ProviderError>) -> Result<T, ProviderError> {
+        // Cancellation or a deadline can end backoff without another Start.
+        if let Some(index) = self.pending_report.take() {
+            let error = self.request.last_failure().expect("pending failure");
+            self.chain.entries[index].failed(error.clone(), false);
+        }
         result?;
         // Input can also end while the replacement opens. Its empty EOF isn't recovery.
         if let Some(error) = self.request.last_failure()

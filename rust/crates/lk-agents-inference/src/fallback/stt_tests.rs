@@ -556,6 +556,70 @@ async fn ending_during_backoff_requires_audio_to_retry() {
 }
 
 #[tokio::test]
+async fn speech_progress_resets_retries_but_usage_does_not() {
+    let primary = DuplexStt::new("primary", 0);
+    let backup = DuplexStt::new("backup", 0);
+    let (clock, spawner, observer) = parts();
+    let fb = FallbackStt::new(
+        vec![primary.clone(), backup.clone()],
+        ChainPolicy { retry_interval: Some(0.0), ..ChainPolicy::stt_defaults() },
+        clock,
+        spawner,
+        observer,
+    )
+    .unwrap();
+    let (_sink, mut source) =
+        fb.stream(&lk_agents_abi::telemetry::Cx::NONE, None, None).await.unwrap().unwrap().split();
+    until("initial attempt", || primary.sessions() == 1).await;
+    primary.send(0, Err(boom("initial failure")));
+    for (i, event) in [
+        speech(SpeechEventType::FinalTranscript, "hello"),
+        speech(SpeechEventType::InterimTranscript, "wor"),
+        SpeechEvent::new(SpeechEventType::StartOfSpeech),
+        SpeechEvent::new(SpeechEventType::RecognitionUsage),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let session = i + 1;
+        until("primary retry", || primary.sessions() > session || backup.sessions() > 0).await;
+        assert_eq!(backup.sessions(), 0, "progress renewed the retry budget");
+        primary.send(session, Ok(event));
+        assert!(within("provider event", source.next()).await.unwrap().is_some());
+        primary.send(session, Err(boom("disconnect")));
+    }
+    until("backup after usage-only retry", || backup.sessions() == 1).await;
+    backup.send(0, Ok(speech(SpeechEventType::FinalTranscript, "world")));
+    let event = within("backup transcript", source.next()).await.unwrap().unwrap();
+    assert_eq!(event.best_alternative().unwrap().text, "world");
+    source.close(NO_DEADLINE).await;
+    fb.aclose();
+}
+
+#[tokio::test]
+async fn closing_during_backoff_reports_the_failed_attempt_once() {
+    let primary = DuplexStt::new("primary", 0);
+    let (clock, spawner, observer) = parts();
+    let fb = FallbackStt::new(
+        vec![primary.clone()],
+        ChainPolicy::stt_defaults(),
+        clock,
+        spawner,
+        observer,
+    )
+    .unwrap();
+    let (_sink, source) =
+        fb.stream(&lk_agents_abi::telemetry::Cx::NONE, None, None).await.unwrap().unwrap().split();
+    until("primary", || primary.sessions() == 1).await;
+    primary.send(0, Err(boom("disconnected")));
+    until("backoff", || !fb.chain().is_available(0)).await;
+    within("close", source.close(NO_DEADLINE)).await;
+    assert_eq!(*primary.reports.lock(), [false]);
+    assert_eq!(primary.sessions(), 1);
+    fb.aclose();
+}
+
+#[tokio::test]
 async fn drained_input_starts_neither_a_probe_nor_a_backup() {
     let primary = DuplexStt::new("primary", 0);
     let backup = DuplexStt::new("backup", 0);

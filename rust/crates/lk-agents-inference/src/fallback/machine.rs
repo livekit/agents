@@ -196,7 +196,7 @@ pub struct ChainRequest {
     phase: Phase,
     policy: ChainPolicy,
     deadline: Option<Ts>,
-    /// Every failure is retained, including same-host diagnostic ownership.
+    /// Failures since the last provider progress, including same-host diagnostic ownership.
     failures: Vec<ProviderError>,
 }
 
@@ -220,6 +220,14 @@ impl ChainRequest {
             policy,
             deadline,
             failures: Vec::new(),
+        }
+    }
+
+    /// A live stream may recover repeatedly. Retain only the current run of failures.
+    pub(super) fn reset_retries(&mut self) {
+        if let Phase::Active { attempts, .. } = &mut self.phase {
+            attempts.reset_retries();
+            self.failures.clear();
         }
     }
 
