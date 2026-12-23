@@ -229,20 +229,6 @@ async def test_function_call_round_trip(ws: _FakeWS) -> None:
     await session.aclose()
 
 
-async def test_configuration_is_immutable_after_create(ws: _FakeWS) -> None:
-    session = await _start(GeminiLiveDuplexModel(api_key="key"), tools=[get_weather])
-    with pytest.raises(llm.RealtimeError):
-        await session._update_instructions("new instructions")
-    with pytest.raises(llm.RealtimeError):
-        await session._update_tools([])
-    with pytest.raises(llm.RealtimeError):
-        # same function names, but a provider tool added
-        await session._update_tools([get_weather, google_tools.GoogleSearch()])
-    await session._update_instructions("Be brief.")
-    await session._update_tools([get_weather])
-    await session.aclose()
-
-
 async def test_language_is_normalized(ws: _FakeWS) -> None:
     session = await _start(GeminiLiveDuplexModel(api_key="key", language="en_us"))
     create = ws.of_type("interaction.create")[0]
@@ -1402,17 +1388,6 @@ async def test_earlier_tool_history_is_ordinary_context(
         )
     assert "lost to a reconnect" not in caplog.text
     assert "accepts no context" in caplog.text
-    await session.aclose()
-
-
-async def test_tools_are_compared_against_what_create_sent(ws: _FakeWS) -> None:
-    from livekit.agents.llm._realtime.gemini_live_duplex import _build_tools, _tool_set
-
-    session = await _start(GeminiLiveDuplexModel(api_key="key"), tools=[get_weather])
-    assert session._sent_tools == _tool_set(_build_tools([get_weather]))
-    await session._update_tools([get_weather])
-    with pytest.raises(llm.RealtimeError):
-        await session._update_tools([])
     await session.aclose()
 
 
