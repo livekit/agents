@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import multiprocessing as mp
+import os
+import subprocess
 import sys
 import types
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -15,6 +20,10 @@ pytestmark = pytest.mark.unit
 
 BVC_MODULE = "livekit.plugins.murf_bvc"
 
+requires_bvc = pytest.mark.skipif(
+    importlib.util.find_spec(BVC_MODULE) is None, reason="the bvc extra is not installed"
+)
+
 
 @pytest.fixture
 def without_bvc_exports(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -23,9 +32,7 @@ def without_bvc_exports(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delitem(vars(murf), name, raising=False)
 
 
-@pytest.mark.skipif(
-    importlib.util.find_spec(BVC_MODULE) is None, reason="the bvc extra is not installed"
-)
+@requires_bvc
 def test_bvc_exports_are_usable_from_a_job_thread() -> None:
     """Console mode runs the setup function on a job thread, where plugins can't register."""
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -33,6 +40,29 @@ def test_bvc_exports_are_usable_from_a_job_thread() -> None:
 
     assert callable(bvc)
     assert callable(prewarm)
+
+
+@requires_bvc
+@pytest.mark.skipif(
+    "forkserver" not in mp.get_all_start_methods(),
+    reason="forkserver is not available on this platform",
+)
+def test_forked_jobs_can_use_rtc_after_bvc_is_preloaded() -> None:
+    helper = Path(__file__).parent / "utils" / "murf_bvc_forkserver.py"
+    result = subprocess.run(
+        [sys.executable, str(helper)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        # as in a fresh process: importing murf in this one has set the variable
+        env={k: v for k, v in os.environ.items() if k != "MURF_BVC_NATIVE_FILTER"},
+    )
+
+    assert json.loads(result.stdout.splitlines()[-1]) == {
+        "bvc_preloaded": True,
+        "native_filter": True,
+    }
 
 
 @pytest.mark.usefixtures("without_bvc_exports")
