@@ -101,6 +101,10 @@ class ResponsesWebsocket:
                 timeout,
             )
         except aiohttp.WSServerHandshakeError as e:
+            if e.status == 499:
+                # LLMStream treats APIStatusError(499) as an intentional cancellation and ends
+                # the stream cleanly without retrying or failing over.
+                raise APIConnectionError("Responses WebSocket upgrade failed (HTTP 499)") from e
             headers: Mapping[str, str] = e.headers or {}
             raise create_api_error_from_http(
                 e.message,

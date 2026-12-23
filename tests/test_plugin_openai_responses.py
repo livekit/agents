@@ -1216,6 +1216,36 @@ async def test_ws_handshake_error_preserves_status_and_retry_after(status_code: 
         await llm_model.aclose()
 
 
+async def test_ws_handshake_499_raises_connection_error() -> None:
+    """HTTP 499 on WebSocket upgrade must surface as a retryable APIConnectionError, not
+    APIStatusError(499), which LLMStream treats as an intentional cancellation and ends
+    silently without retrying or failing over."""
+    llm_model = ResponsesLLM(model="gpt-4.1", api_key="test-key")
+    assert llm_model._ws is not None
+
+    handshake_error = aiohttp.WSServerHandshakeError(
+        MagicMock(),
+        (),
+        status=499,
+        message="Client Closed Request",
+    )
+    session = MagicMock()
+    session.ws_connect = AsyncMock(side_effect=handshake_error)
+    llm_model._ws._ensure_http_session = lambda: session  # type: ignore[method-assign]
+
+    try:
+        with pytest.raises(APIConnectionError) as exc_info:
+            await llm_model.chat(
+                chat_ctx=agents_llm.ChatContext.empty(),
+                conn_options=APIConnectOptions(max_retry=0),
+            ).collect()
+
+        assert exc_info.value.retryable is True
+        assert "499" in exc_info.value.message
+    finally:
+        await llm_model.aclose()
+
+
 async def test_ws_non_handshake_client_error_still_raises_connection_error() -> None:
     llm_model = ResponsesLLM(model="gpt-4.1", api_key="test-key")
     assert llm_model._ws is not None
