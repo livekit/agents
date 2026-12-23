@@ -94,12 +94,28 @@ class FakeAgentSession(rtc.EventEmitter[str]):
     def __init__(self) -> None:
         super().__init__()
         self.output = AgentOutput(lambda: None, lambda: None, lambda: None)
-        self.agent_state = "thinking"
-        self.interrupted = 0
+        self.current_speech: FakeReply | None = None
+
+
+class FakeReply:
+    """A reply that is over a moment after it was interrupted."""
+
+    def __init__(self, agent: FakeAgentSession) -> None:
+        self.agent = agent
+        self.output_at_end: AudioOutput | None = None
+        self.callbacks: list[Any] = []
+
+    def add_done_callback(self, callback: Any) -> None:
+        self.callbacks.append(callback)
 
     def interrupt(self, *, force: bool) -> None:
         assert force  # also a reply that visitors can't interrupt
-        self.interrupted += 1
+        asyncio.get_running_loop().call_later(0.01, self._end)
+
+    def _end(self) -> None:
+        self.output_at_end = self.agent.output.audio
+        for callback in self.callbacks:
+            callback(self)
 
 
 class FakeSound(AudioOutput):
@@ -122,7 +138,8 @@ class FakeSound(AudioOutput):
     def clear_buffer(self) -> None: ...
 
 
-class AvatarSound(FakeSound): ...
+class AvatarSound(FakeSound):
+    in_reply = False
 
 
 class AgentTrack(FakeSound): ...
@@ -330,9 +347,10 @@ async def test_agent_goes_on_with_its_own_voice(
     if agent_first:
         agent.output.audio = own
     room = await _start(avatar, agent)
-    assert isinstance(agent.output.audio, AvatarSound)
-    if speaking:
-        agent.agent_state = "speaking"
+    sound = agent.output.audio
+    assert isinstance(sound, AvatarSound)
+    reply = agent.current_speech = FakeReply(agent)
+    sound.in_reply = speaking
 
     if closed_by_app:
         await avatar.aclose()
@@ -348,7 +366,8 @@ async def test_agent_goes_on_with_its_own_voice(
     assert isinstance(agent.output.audio, AgentTrack)
     assert (agent.output.audio is own) == agent_first
     assert agent.output.audio.started != agent_first  # its own track is in the room already
-    assert agent.interrupted == speaking  # only a reply that was cut off
+    # a reply that was cut off is over before the switch; one without any sound yet goes on
+    assert reply.output_at_end is (sound if speaking else None)
 
     await avatar.aclose()
     assert not any(room._events.values())
@@ -357,6 +376,25 @@ async def test_agent_goes_on_with_its_own_voice(
         await avatar._agent_voice_atask
     assert agent.output.audio.closed != agent_first  # LiveKit closes the track it has made
     assert _no_listeners(agent)
+
+
+@pytest.mark.parametrize("agent_closes", [False, True])
+async def test_close_during_the_switch(
+    avatar: selviaai.AvatarSession, fake_api: FakeAPI, agent_closes: bool
+) -> None:
+    fake_api.answers.append(STARTED)
+    agent = FakeAgentSession()
+    room = await _start(avatar, agent)
+    agent.output.audio.in_reply = True  # type: ignore[union-attr]
+    agent.current_speech = FakeReply(agent)
+    room.emit("participant_disconnected", SimpleNamespace(identity=avatar.avatar_identity))
+    await asyncio.sleep(0)
+    if agent_closes:
+        agent.emit("close", None)
+        assert avatar._left_atask is not None
+        await avatar._left_atask
+    await avatar.aclose()
+    assert isinstance(agent.output.audio, AvatarSound if agent_closes else AgentTrack)
 
 
 async def test_sound_output_set_by_the_app_is_kept(

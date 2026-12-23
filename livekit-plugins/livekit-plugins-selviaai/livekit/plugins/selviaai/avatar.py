@@ -47,6 +47,8 @@ _AVATAR_AGENT_NAME = "selviaai-avatar-agent"
 _CLOSE_TIMEOUT = 4.0
 # An ended session has its reason written down a moment after the avatar has left the room.
 _REASON_DELAY = 2.0
+# How long a reply that was cut off gets to finish.
+_REPLY_TIMEOUT = 3.0
 
 
 class AvatarSession(BaseAvatarSession):
@@ -264,7 +266,7 @@ class AvatarSession(BaseAvatarSession):
             self._room.off("participant_disconnected", self._on_participant_disconnected)
         if self._left_atask is not None:
             await utils.aio.cancel_and_wait(self._left_atask)
-        self._release_agent()
+        await self._release_agent()
         if self._tapped is not None:
             self._tapped.off("close", self._on_agent_session_close)
             self._tapped = None
@@ -272,20 +274,32 @@ class AvatarSession(BaseAvatarSession):
             await self._notes.aclose()
         await super().aclose()
 
-    def _release_agent(self) -> None:
+    async def _release_agent(self) -> None:
         """Take the avatar out of the agent's sound and text; the agent is heard in the room again."""
-        agent, output, self._output = self._tapped, self._output, None
+        agent, output = self._tapped, self._output
         if agent is None:
             return
         agent.off("agent_state_changed", self._tap_transcript)
         agent.off("speech_created", self._tap_transcript)
         if isinstance(agent.output.transcription, TranscriptTap):
             agent.output.transcription = agent.output.transcription.next_in_chain
-        if self._agent_closed or self._room is None or not self._room.isconnected():
+        if output is None or not self._speaks_through(output):
             return
-        if output is None or _tail(agent.output.audio) is not output:
-            return  # the app has set another output since
+        if output.in_reply and (reply := agent.current_speech) is not None:
+            # The sound the avatar had received ahead is gone, so the rest would come with a gap. The
+            # reply must be over before the switch: the new output would never report the end of a
+            # reply it got no sound of, and the agent would wait for it. Replies behind it stay.
+            over = asyncio.Event()
+            reply.add_done_callback(lambda _: over.set())
+            reply.interrupt(force=True)
+            try:
+                await asyncio.wait_for(over.wait(), _REPLY_TIMEOUT)
+            except asyncio.TimeoutError:
+                logger.warning("the reply that lost its avatar did not end in time")
+            if not self._speaks_through(output):
+                return
         if self._agent_voice is None:
+            assert self._room is not None
             voice = _ParticipantAudioOutput(
                 self._room,
                 sample_rate=24000,
@@ -299,10 +313,17 @@ class AvatarSession(BaseAvatarSession):
             self._agent_voice = voice
             agent.once("close", self._close_agent_voice)
         agent.output.replace_audio_tail(self._agent_voice)
-        # What is left of a reply that was cut off would come at the avatar's sample rate, and with
-        # a gap: the sound it had received ahead is gone.
-        if agent.agent_state == "speaking":
-            agent.interrupt(force=True)
+        self._output = None  # only now: aclose() may take over from a switch that is still waiting
+
+    def _speaks_through(self, output: AudioOutput) -> bool:
+        """Whether the agent is still there and the app hasn't set another output since."""
+        return (
+            not self._agent_closed
+            and self._room is not None
+            and self._room.isconnected()
+            and self._tapped is not None
+            and _tail(self._tapped.output.audio) is output
+        )
 
     def _close_agent_voice(self, _: Any) -> None:
         async def close(voice: _ParticipantAudioOutput, start: asyncio.Task[None]) -> None:
@@ -327,7 +348,7 @@ class AvatarSession(BaseAvatarSession):
     async def _go_on_without_avatar(self) -> None:
         """The avatar left before the agent did, for example at a free account's time limit."""
         assert self.session_id is not None
-        self._release_agent()
+        await self._release_agent()
         reason = None
         await asyncio.sleep(_REASON_DELAY)
         try:

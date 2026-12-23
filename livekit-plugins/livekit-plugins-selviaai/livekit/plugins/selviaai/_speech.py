@@ -219,6 +219,11 @@ class SelviaAIAudioOutput(DataStreamAudioOutput):
         )
         self._notes = notes
 
+    @property
+    def in_reply(self) -> bool:
+        """Whether it has sound of a reply that is not over yet."""
+        return self._capturing or self._pending_playback_count > 0
+
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         await super().capture_frame(frame)
         if self._stream_writer is not None:
