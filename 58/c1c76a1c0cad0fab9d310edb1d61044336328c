@@ -1,0 +1,24 @@
+tests/host/test_dev_tokens.py
+  s_88b3bc58345f45::t_b49ae35f485f3a 14,44-46,73-83,85,101-115
+  s_88b3bc58345f45::t_fade02255fad6e 116-117
+rust/crates/lk-agents-net/src/dev_token.rs
+  s_88b3bc58345f45::t_94354f65287d84 82-85
+rust/crates/lk-agents-inference/src/llm/gateway/mod.rs
+  s_88b3bc58345f45::t_94354f65287d84 31,100-108,117,319,588,635-660,665
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "58c1c76a1c0cad0fab9d310edb1d61044336328c",
+  "prompts": {},
+  "sessions": {
+    "s_88b3bc58345f45": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2996c-56cf-75e3-8a6b-9d1d1d8619e1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
