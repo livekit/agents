@@ -25,7 +25,7 @@ from livekit.agents import (
 from livekit.agents.tts import SynthesizedAudio
 from livekit.agents.voice.transcription.filters import filter_emoji, filter_markdown
 from livekit.plugins import aniwaffle
-from livekit.plugins.aniwaffle.tts import _MarkupFilter
+from livekit.plugins.aniwaffle.utils import _MarkupFilter
 
 pytestmark = pytest.mark.unit
 
