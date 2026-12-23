@@ -22,7 +22,9 @@ pub fn split_words<'py>(
     ignore_punctuation: bool,
     retain_format: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let out = py.detach(|| <TokenizeFunctionsImpl as ::lk_agents_abi::tokenize::bindings::TokenizeFunctions>::split_words(text, ignore_punctuation, retain_format));
+    let out = crate::py_calls::detached(py, || {
+        <TokenizeFunctionsImpl as ::lk_agents_abi::tokenize::bindings::TokenizeFunctions>::split_words(text, ignore_punctuation, retain_format)
+    });
     ::pyo3::PyResult::Ok(
         ::pyo3::types::PyList::new(
             py,
@@ -55,7 +57,9 @@ pub fn replace_words<'py>(
                 })
                 .collect::<PyResult<::indexmap::IndexMap<_, _>>>()
         })?;
-    let out = py.detach(|| <TokenizeFunctionsImpl as ::lk_agents_abi::tokenize::bindings::TokenizeFunctions>::replace_words(text, replacements, hold_last_word));
+    let out = crate::py_calls::detached(py, || {
+        <TokenizeFunctionsImpl as ::lk_agents_abi::tokenize::bindings::TokenizeFunctions>::replace_words(text, replacements, hold_last_word)
+    });
     out.map(|value| crate::generated::records::tokenizer::replaced_words_to_py(py, value))
         .transpose()
 }
@@ -136,7 +140,9 @@ impl SpeechSentenceTokenizer {
         if slf.get().0.get().is_some() {
             return Err(once());
         }
-        let out = py.detach(|| <SpeechSentenceTokenizerImpl as ::lk_agents_abi::tokenize::bindings::SpeechSentenceTokenizer>::new(min_words, clause_words, retain_format, max_token_len));
+        let out = crate::py_calls::detached(py, || {
+            <SpeechSentenceTokenizerImpl as ::lk_agents_abi::tokenize::bindings::SpeechSentenceTokenizer>::new(min_words, clause_words, retain_format, max_token_len)
+        });
         slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
     }
 
@@ -149,14 +155,18 @@ impl SpeechSentenceTokenizer {
         language: ::std::option::Option<::std::string::String>,
     ) -> PyResult<SpeechSentenceTokenizerTokenizeOutput> {
         let engine = self.engine()?;
-        let out = py.detach(|| <SpeechSentenceTokenizerImpl as ::lk_agents_abi::tokenize::bindings::SpeechSentenceTokenizer>::tokenize(engine, text, language));
+        let out = crate::py_calls::detached(py, || {
+            <SpeechSentenceTokenizerImpl as ::lk_agents_abi::tokenize::bindings::SpeechSentenceTokenizer>::tokenize(engine, text, language)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     #[pyo3(name = "_core_stream")]
     fn stream(&self, py: Python<'_>) -> PyResult<super::tokenize::SpeechSentenceStream> {
         let engine = self.engine()?;
-        let out = py.detach(|| <SpeechSentenceTokenizerImpl as ::lk_agents_abi::tokenize::bindings::SpeechSentenceTokenizer>::stream(engine));
+        let out = crate::py_calls::detached(py, || {
+            <SpeechSentenceTokenizerImpl as ::lk_agents_abi::tokenize::bindings::SpeechSentenceTokenizer>::stream(engine)
+        });
         ::pyo3::PyResult::Ok(super::tokenize::SpeechSentenceStream(out))
     }
 
@@ -164,7 +174,9 @@ impl SpeechSentenceTokenizer {
     #[pyo3(name = "_core_max_token_len")]
     fn max_token_len(&self, py: Python<'_>) -> PyResult<SpeechSentenceTokenizerMaxTokenLenOutput> {
         let engine = self.engine()?;
-        let out = py.detach(|| <SpeechSentenceTokenizerImpl as ::lk_agents_abi::tokenize::bindings::SpeechSentenceTokenizer>::max_token_len(engine));
+        let out = crate::py_calls::detached(py, || {
+            <SpeechSentenceTokenizerImpl as ::lk_agents_abi::tokenize::bindings::SpeechSentenceTokenizer>::max_token_len(engine)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 }
@@ -251,7 +263,9 @@ impl SpeechWordTokenizer {
         if slf.get().0.get().is_some() {
             return Err(once());
         }
-        let out = py.detach(|| <SpeechWordTokenizerImpl as ::lk_agents_abi::tokenize::bindings::SpeechWordTokenizer>::new(ignore_punctuation, retain_format));
+        let out = crate::py_calls::detached(py, || {
+            <SpeechWordTokenizerImpl as ::lk_agents_abi::tokenize::bindings::SpeechWordTokenizer>::new(ignore_punctuation, retain_format)
+        });
         slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
     }
 
@@ -263,14 +277,18 @@ impl SpeechWordTokenizer {
         language: ::std::option::Option<::std::string::String>,
     ) -> PyResult<SpeechWordTokenizerTokenizeOutput> {
         let engine = self.engine()?;
-        let out = py.detach(|| <SpeechWordTokenizerImpl as ::lk_agents_abi::tokenize::bindings::SpeechWordTokenizer>::tokenize(engine, text, language));
+        let out = crate::py_calls::detached(py, || {
+            <SpeechWordTokenizerImpl as ::lk_agents_abi::tokenize::bindings::SpeechWordTokenizer>::tokenize(engine, text, language)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     #[pyo3(name = "_core_stream")]
     fn stream(&self, py: Python<'_>) -> PyResult<super::tokenize::SpeechWordStream> {
         let engine = self.engine()?;
-        let out = py.detach(|| <SpeechWordTokenizerImpl as ::lk_agents_abi::tokenize::bindings::SpeechWordTokenizer>::stream(engine));
+        let out = crate::py_calls::detached(py, || {
+            <SpeechWordTokenizerImpl as ::lk_agents_abi::tokenize::bindings::SpeechWordTokenizer>::stream(engine)
+        });
         ::pyo3::PyResult::Ok(super::tokenize::SpeechWordStream(out))
     }
 }
@@ -364,7 +382,7 @@ impl TokenBuffer {
     ) -> PyResult<TokenBuffer> {
         let tokenize_fnc =
             crate::generated::tokenize::TokenizerCallbackProxy::from_host(tokenize_fnc.as_any())?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TokenBufferImpl as ::lk_agents_abi::tokenize::bindings::BufferedTokens>::new(
                 tokenize_fnc,
                 min_token_len,
@@ -412,7 +430,11 @@ pub fn normalize_language(
     py: Python<'_>,
     code: ::std::string::String,
 ) -> PyResult<::std::string::String> {
-    let out = py.detach(|| <LanguageFunctionsImpl as ::lk_agents_abi::tokenize::language::LanguageFunctions>::normalize(&code));
+    let out = crate::py_calls::detached(py, || {
+        <LanguageFunctionsImpl as ::lk_agents_abi::tokenize::language::LanguageFunctions>::normalize(
+            &code,
+        )
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -425,7 +447,9 @@ pub fn base_language(
     py: Python<'_>,
     code: ::std::string::String,
 ) -> PyResult<::std::string::String> {
-    let out = py.detach(|| <LanguageFunctionsImpl as ::lk_agents_abi::tokenize::language::LanguageFunctions>::base_language(&code));
+    let out = crate::py_calls::detached(py, || {
+        <LanguageFunctionsImpl as ::lk_agents_abi::tokenize::language::LanguageFunctions>::base_language(&code)
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -436,7 +460,7 @@ pub fn language_region(
     py: Python<'_>,
     code: ::std::string::String,
 ) -> PyResult<LanguageFunctionsRegionOutput> {
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <LanguageFunctionsImpl as ::lk_agents_abi::tokenize::language::LanguageFunctions>::region(
             &code,
         )
@@ -451,7 +475,7 @@ pub fn language_iso(
     py: Python<'_>,
     code: ::std::string::String,
 ) -> PyResult<::std::string::String> {
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <LanguageFunctionsImpl as ::lk_agents_abi::tokenize::language::LanguageFunctions>::iso(
             &code,
         )
@@ -466,7 +490,9 @@ pub fn language_name(
     py: Python<'_>,
     code: ::std::string::String,
 ) -> PyResult<LanguageFunctionsLanguageNameOutput> {
-    let out = py.detach(|| <LanguageFunctionsImpl as ::lk_agents_abi::tokenize::language::LanguageFunctions>::language_name(&code));
+    let out = crate::py_calls::detached(py, || {
+        <LanguageFunctionsImpl as ::lk_agents_abi::tokenize::language::LanguageFunctions>::language_name(&code)
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -484,7 +510,7 @@ impl SearchDocument {
     #[pyo3(signature = (item))]
     fn new(py: Python<'_>, item: Bound<'_, PyAny>) -> PyResult<SearchDocument> {
         let item = crate::generated::records::tool_search::search_fields_from_py(item.as_any())?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SearchDocumentImpl as ::lk_agents_abi::tokenize::search::SearchDocument>::new(item)
         });
         ::pyo3::PyResult::Ok(SearchDocument(::std::sync::Arc::new(out)))
@@ -496,7 +522,7 @@ impl SearchDocument {
         py: Python<'_>,
         terms: ::std::vec::Vec<::std::string::String>,
     ) -> PyResult<f64> {
-        let out = py.detach(|| <SearchDocumentImpl as ::lk_agents_abi::tokenize::search::SearchDocument>::keyword_score(&self.0, terms)).map_err(|e: ::lk_agents_abi::tokenize::search::PatternError| <::lk_agents_abi::tokenize::search::PatternError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <SearchDocumentImpl as ::lk_agents_abi::tokenize::search::SearchDocument>::keyword_score(&self.0, terms)).map_err(|e: ::lk_agents_abi::tokenize::search::PatternError| <::lk_agents_abi::tokenize::search::PatternError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(out)
     }
 }
@@ -535,7 +561,7 @@ impl BM25Index {
         #[pyo3(from_py_with = _extract_search_index_new_k1)] k1: SearchIndexNewK1Input,
         #[pyo3(from_py_with = _extract_search_index_new_b)] b: SearchIndexNewBInput,
     ) -> PyResult<BM25Index> {
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <BM25IndexImpl as ::lk_agents_abi::tokenize::search::SearchIndex>::new(k1, b)
         });
         ::pyo3::PyResult::Ok(BM25Index(out))
@@ -644,7 +670,7 @@ pub fn keyword_search(
             })
             .collect::<PyResult<Vec<_>>>()
     })?;
-    let out = py.detach(|| <ToolSearchImpl as ::lk_agents_abi::tokenize::search::ToolSearch>::keyword_search(query, docs, limit)).map_err(|e: ::lk_agents_abi::tokenize::search::PatternError| <::lk_agents_abi::tokenize::search::PatternError as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <ToolSearchImpl as ::lk_agents_abi::tokenize::search::ToolSearch>::keyword_search(query, docs, limit)).map_err(|e: ::lk_agents_abi::tokenize::search::PatternError| <::lk_agents_abi::tokenize::search::PatternError as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -652,7 +678,7 @@ pub fn keyword_search(
 #[pyo3(signature = (query))]
 pub fn tool_search_validate(py: Python<'_>, query: ::std::string::String) -> PyResult<()> {
     crate::py_calls::check_pid()?;
-    py.detach(|| <ToolSearchImpl as ::lk_agents_abi::tokenize::search::ToolSearch>::tool_search_validate(query)).map_err(|e: ::lk_agents_abi::tokenize::search::ToolSearchError| <::lk_agents_abi::tokenize::search::ToolSearchError as crate::py_errors::HostException>::to_py_err(&e))?;
+    crate::py_calls::detached(py, || <ToolSearchImpl as ::lk_agents_abi::tokenize::search::ToolSearch>::tool_search_validate(query)).map_err(|e: ::lk_agents_abi::tokenize::search::ToolSearchError| <::lk_agents_abi::tokenize::search::ToolSearchError as crate::py_errors::HostException>::to_py_err(&e))?;
     Ok(())
 }
 
@@ -665,7 +691,7 @@ pub fn tool_search_loaded(
     count: ToolSearchToolSearchLoadedCountInput,
 ) -> PyResult<::std::string::String> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(|| <ToolSearchImpl as ::lk_agents_abi::tokenize::search::ToolSearch>::tool_search_loaded(query, count)).map_err(|e: ::lk_agents_abi::tokenize::search::ToolSearchError| <::lk_agents_abi::tokenize::search::ToolSearchError as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <ToolSearchImpl as ::lk_agents_abi::tokenize::search::ToolSearch>::tool_search_loaded(query, count)).map_err(|e: ::lk_agents_abi::tokenize::search::ToolSearchError| <::lk_agents_abi::tokenize::search::ToolSearchError as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -677,7 +703,7 @@ pub fn tool_search_schema<'py>(
     search_description: ::std::string::String,
     query_description: ::std::string::String,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <ToolSearchImpl as ::lk_agents_abi::tokenize::search::ToolSearch>::tool_search_schema(
             search_description,
             query_description,
@@ -693,7 +719,7 @@ pub fn call_tool_schema<'py>(
     py: Python<'py>,
     description: ::std::string::String,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <ToolSearchImpl as ::lk_agents_abi::tokenize::search::ToolSearch>::call_tool_schema(
             description,
         )
@@ -710,7 +736,7 @@ pub fn tool_proxy_arguments<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     crate::py_calls::check_pid()?;
     let arguments = crate::py_values::value_from_py(arguments.as_any(), "arguments")?;
-    let out = py.detach(|| <ToolSearchImpl as ::lk_agents_abi::tokenize::search::ToolSearch>::tool_proxy_arguments(arguments, known)).map_err(|e: ::lk_agents_abi::tokenize::search::ToolSearchError| <::lk_agents_abi::tokenize::search::ToolSearchError as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <ToolSearchImpl as ::lk_agents_abi::tokenize::search::ToolSearch>::tool_proxy_arguments(arguments, known)).map_err(|e: ::lk_agents_abi::tokenize::search::ToolSearchError| <::lk_agents_abi::tokenize::search::ToolSearchError as crate::py_errors::HostException>::to_py_err(&e))?;
     crate::generated::records::tool_search::tool_proxy_call_to_py(py, out)
 }
 

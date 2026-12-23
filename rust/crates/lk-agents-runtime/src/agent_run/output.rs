@@ -9,7 +9,7 @@ pub(crate) enum Target {
     Handler(Arc<dyn HandlerPort>),
     Delegate {
         host: Arc<dyn lk_agents_abi::a2a::remote::DelegationHost>,
-        cx: telemetry::Cx,
+        cx: Box<telemetry::Cx>,
         context: lk_agents_abi::invoke::CallContext,
     },
     Stream(crate::run_stream::Output),

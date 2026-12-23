@@ -42,7 +42,7 @@ impl VoiceAgent {
             crate::generated::records::agent_run::agent_definition_from_py(definition.as_any())?;
         let host = crate::generated::agent::AgentCallbacksProxy::from_host(host.as_any())?;
         let host_context = crate::py_objects::object_ref_from_py(host_context.as_any())?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <VoiceAgentImpl as ::lk_agents_abi::agent::VoiceAgent>::new(
                 definition,
                 host,
@@ -129,7 +129,7 @@ impl RunEvents {
                 })
                 .collect::<PyResult<Vec<_>>>()
         })?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <RunEventsImpl as ::lk_agents_abi::agent::assertions::RunEvents>::new(events)
         });
         ::pyo3::PyResult::Ok(RunEvents(out))
@@ -249,7 +249,7 @@ impl CoreAgentConfig {
         crate::py_calls::check_pid()?;
         let retries =
             retries.map(|v| crate::py_values::value_from_py(v.as_any(), "retries")).transpose()?;
-        let out = py.detach(|| <CoreAgentConfigImpl as ::lk_agents_abi::agent::authoring::AgentConfig>::new(instructions, name, retries)).map_err(|e: ::lk_agents_abi::agent::authoring::AuthoringError| <::lk_agents_abi::agent::authoring::AuthoringError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreAgentConfigImpl as ::lk_agents_abi::agent::authoring::AgentConfig>::new(instructions, name, retries)).map_err(|e: ::lk_agents_abi::agent::authoring::AuthoringError| <::lk_agents_abi::agent::authoring::AuthoringError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(CoreAgentConfig(out))
     }
 
@@ -436,7 +436,7 @@ impl CoreRunResources {
                 })
                 .collect::<PyResult<Vec<_>>>()
         })?;
-        let out = py.detach(|| <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::new(&env, namespace, thread_id, activation, partition_key, toolsets)).map_err(|e: ::lk_agents_abi::agent::resources::ResourceError| <::lk_agents_abi::agent::resources::ResourceError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::new(&env, namespace, thread_id, activation, partition_key, toolsets)).map_err(|e: ::lk_agents_abi::agent::resources::ResourceError| <::lk_agents_abi::agent::resources::ResourceError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(CoreRunResources(::std::sync::Arc::new(out)))
     }
 
@@ -457,28 +457,28 @@ impl CoreRunResources {
         py: Python<'_>,
     ) -> PyResult<::std::option::Option<super::storage::Storage>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::namespace(&self.0)).map_err(|e: ::lk_agents_abi::agent::resources::ResourceError| <::lk_agents_abi::agent::resources::ResourceError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::namespace(&self.0)).map_err(|e: ::lk_agents_abi::agent::resources::ResourceError| <::lk_agents_abi::agent::resources::ResourceError as crate::py_errors::HostException>::to_py_err(&e))?;
         out.map(|value| ::pyo3::PyResult::Ok(super::storage::Storage(value))).transpose()
     }
 
     #[getter]
     fn thread_id(&self, py: Python<'_>) -> PyResult<RunResourcesThreadIdOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::thread_id(&self.0)).map_err(|e: ::lk_agents_abi::agent::resources::ResourceError| <::lk_agents_abi::agent::resources::ResourceError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::thread_id(&self.0)).map_err(|e: ::lk_agents_abi::agent::resources::ResourceError| <::lk_agents_abi::agent::resources::ResourceError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(out)
     }
 
     #[getter]
     fn activation(&self, py: Python<'_>) -> PyResult<super::storage::CoreContextActivation> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::activation(&self.0)).map_err(|e: ::lk_agents_abi::agent::resources::ResourceError| <::lk_agents_abi::agent::resources::ResourceError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::activation(&self.0)).map_err(|e: ::lk_agents_abi::agent::resources::ResourceError| <::lk_agents_abi::agent::resources::ResourceError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(super::storage::CoreContextActivation(::std::sync::Arc::new(out)))
     }
 
     #[getter]
     fn closed(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::closed(
                 &self.0,
             )
@@ -491,7 +491,9 @@ impl CoreRunResources {
         crate::py_calls::check_pid()?;
         let hydration =
             crate::generated::agent::ContextHydrationProxy::from_host(hydration.as_any())?;
-        py.detach(|| <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::retain_hydration(&self.0, hydration));
+        crate::py_calls::detached(py, || {
+            <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::retain_hydration(&self.0, hydration)
+        });
         Ok(())
     }
 
@@ -500,7 +502,9 @@ impl CoreRunResources {
     fn retain_binding(&self, py: Python<'_>, binding: Bound<'_, PyAny>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let binding = crate::generated::agent::BindingCleanupProxy::from_host(binding.as_any())?;
-        py.detach(|| <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::retain_binding(&self.0, binding));
+        crate::py_calls::detached(py, || {
+            <CoreRunResourcesImpl as ::lk_agents_abi::agent::resources::RunResources>::retain_binding(&self.0, binding)
+        });
         Ok(())
     }
 
@@ -574,15 +578,14 @@ impl AgentRunner {
             crate::generated::records::agent_run::agent_definition_from_py(definition.as_any())?;
         let llm = crate::generated::llm::LlmProxy::from_host(llm.as_any())?;
         let host = crate::generated::agent::AgentCallbacksProxy::from_host(host.as_any())?;
-        let out = py
-            .detach(|| {
-                <AgentRunnerImpl as ::lk_agents_abi::agent::run::AgentRunner>::new(
-                    &env, definition, llm, host,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::Invalid| {
-                <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <AgentRunnerImpl as ::lk_agents_abi::agent::run::AgentRunner>::new(
+                &env, definition, llm, host,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(AgentRunner(::std::sync::Arc::new(out)))
     }
 
@@ -591,13 +594,12 @@ impl AgentRunner {
     fn run(&self, py: Python<'_>, request: Bound<'_, PyAny>) -> PyResult<AgentRunUpdates> {
         crate::py_calls::check_pid()?;
         let request = crate::generated::records::agent_run::run_request_from_py(request.as_any())?;
-        let out = py
-            .detach(|| {
-                <AgentRunnerImpl as ::lk_agents_abi::agent::run::AgentRunner>::run(&self.0, request)
-            })
-            .map_err(|e: ::lk_agents_abi::errors::Invalid| {
-                <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <AgentRunnerImpl as ::lk_agents_abi::agent::run::AgentRunner>::run(&self.0, request)
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(AgentRunUpdates(::lk_agents_runtime::net::source::SharedStream::new(
             ::std::boxed::Box::new(out),
             ::lk_agents_runtime::process::host_clock(),
@@ -622,9 +624,10 @@ impl AgentRunner {
             .cast::<super::agent::CoreRunResources>()
             .map(|value| ::std::sync::Arc::clone(&value.get().0))
             .map_err(::pyo3::PyErr::from)?;
-        py.detach(|| {
+        let cx = crate::py_calls::entry_cx()?;
+        crate::py_calls::detached(py, || {
             <AgentRunnerImpl as ::lk_agents_abi::agent::run::AgentRunner>::run_stream(
-                &self.0, request, stream, resources,
+                &self.0, request, stream, resources, cx,
             )
         })
         .map_err(|e: ::lk_agents_abi::errors::Invalid| {
@@ -641,16 +644,15 @@ impl AgentRunner {
         invocation_id: ::std::string::String,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py
-            .detach(|| {
-                <AgentRunnerImpl as ::lk_agents_abi::agent::run::AgentRunner>::usage(
-                    &self.0,
-                    &invocation_id,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::Invalid| {
-                <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <AgentRunnerImpl as ::lk_agents_abi::agent::run::AgentRunner>::usage(
+                &self.0,
+                &invocation_id,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         crate::generated::records::usage::usage_to_py(py, out)
     }
 
@@ -768,33 +770,34 @@ impl CoreRunStream {
     fn new(py: Python<'_>) -> PyResult<CoreRunStream> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
-        let out = py
-            .detach(|| <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::new(&env));
+        let out = crate::py_calls::detached(py, || {
+            <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::new(&env)
+        });
         ::pyo3::PyResult::Ok(CoreRunStream(::std::sync::Arc::new(out)))
     }
 
     fn enter(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::enter(&self.0)).map_err(|e: ::lk_agents_abi::agent::stream::StreamRefused| <::lk_agents_abi::agent::stream::StreamRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::enter(&self.0)).map_err(|e: ::lk_agents_abi::agent::stream::StreamRefused| <::lk_agents_abi::agent::stream::StreamRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
     fn events(&self, py: Python<'_>) -> PyResult<super::agent::CoreStreamEvents> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::events(&self.0)).map_err(|e: ::lk_agents_abi::agent::stream::StreamRefused| <::lk_agents_abi::agent::stream::StreamRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::events(&self.0)).map_err(|e: ::lk_agents_abi::agent::stream::StreamRefused| <::lk_agents_abi::agent::stream::StreamRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(super::agent::CoreStreamEvents(::std::sync::Arc::new(out)))
     }
 
     #[pyo3(signature = (delta))]
     fn text(&self, py: Python<'_>, delta: bool) -> PyResult<super::agent::CoreStreamText> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::text(&self.0, delta)).map_err(|e: ::lk_agents_abi::agent::stream::StreamRefused| <::lk_agents_abi::agent::stream::StreamRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::text(&self.0, delta)).map_err(|e: ::lk_agents_abi::agent::stream::StreamRefused| <::lk_agents_abi::agent::stream::StreamRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(super::agent::CoreStreamText(::std::sync::Arc::new(out)))
     }
 
     fn begin_result(&self, py: Python<'_>) -> PyResult<u64> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::begin_result(&self.0)).map_err(|e: ::lk_agents_abi::agent::stream::StreamRefused| <::lk_agents_abi::agent::stream::StreamRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::begin_result(&self.0)).map_err(|e: ::lk_agents_abi::agent::stream::StreamRefused| <::lk_agents_abi::agent::stream::StreamRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -807,7 +810,7 @@ impl CoreRunStream {
         hydrated: bool,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::end_result(
                 &self.0, consumer, hydrated,
             )
@@ -841,7 +844,7 @@ impl CoreRunStream {
 
     fn cancel(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::cancel(&self.0)
         });
         Ok(())
@@ -872,7 +875,7 @@ impl CoreRunStream {
     #[getter]
     fn done(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::done(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -881,7 +884,7 @@ impl CoreRunStream {
     #[getter]
     fn cancelled(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::cancelled(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -890,7 +893,7 @@ impl CoreRunStream {
     #[getter]
     fn usage<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreRunStreamImpl as ::lk_agents_abi::agent::stream::RunStream>::usage(&self.0)
         });
         crate::generated::records::usage::usage_to_py(py, out)
@@ -908,14 +911,14 @@ pub struct CoreStreamEvents(pub(crate) ::std::sync::Arc<CoreStreamEventsImpl>);
 impl CoreStreamEvents {
     fn begin_read(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreStreamEventsImpl as ::lk_agents_abi::agent::stream::StreamEvents>::begin_read(&self.0)).map_err(|e: ::lk_agents_abi::agent::stream::StreamError| <::lk_agents_abi::agent::stream::StreamError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreStreamEventsImpl as ::lk_agents_abi::agent::stream::StreamEvents>::begin_read(&self.0)).map_err(|e: ::lk_agents_abi::agent::stream::StreamError| <::lk_agents_abi::agent::stream::StreamError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(out)
     }
 
     #[pyo3(signature = (accepted))]
     fn end_read(&self, py: Python<'_>, accepted: bool) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <CoreStreamEventsImpl as ::lk_agents_abi::agent::stream::StreamEvents>::end_read(
                 &self.0, accepted,
             )
@@ -965,14 +968,14 @@ pub struct CoreStreamText(pub(crate) ::std::sync::Arc<CoreStreamTextImpl>);
 impl CoreStreamText {
     fn begin_read(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreStreamTextImpl as ::lk_agents_abi::agent::stream::StreamText>::begin_read(&self.0)).map_err(|e: ::lk_agents_abi::agent::stream::StreamError| <::lk_agents_abi::agent::stream::StreamError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreStreamTextImpl as ::lk_agents_abi::agent::stream::StreamText>::begin_read(&self.0)).map_err(|e: ::lk_agents_abi::agent::stream::StreamError| <::lk_agents_abi::agent::stream::StreamError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(out)
     }
 
     #[pyo3(signature = (accepted))]
     fn end_read(&self, py: Python<'_>, accepted: bool) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <CoreStreamTextImpl as ::lk_agents_abi::agent::stream::StreamText>::end_read(
                 &self.0, accepted,
             )

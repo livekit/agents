@@ -44,7 +44,7 @@ impl SpeechNormalizer {
         provider_vad: bool,
         transcribes_after_speech_ends: bool,
     ) -> PyResult<SpeechNormalizer> {
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SpeechNormalizerImpl as ::lk_agents_abi::stt::events::SpeechNormalizer>::new(
                 provider_vad,
                 transcribes_after_speech_ends,
@@ -240,22 +240,21 @@ impl FallbackStt {
         })?;
         let vad =
             vad.map(|v| crate::generated::vad::VadProxy::from_host(v.as_any())).transpose()?;
-        let out = py
-            .detach(|| {
-                <FallbackSttImpl as ::lk_agents_abi::stt::fallback::FallbackStt>::new(
-                    &env,
-                    label,
-                    observer,
-                    stt,
-                    vad,
-                    attempt_timeout,
-                    max_retry_per_stt,
-                    retry_interval,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::Invalid| {
-                <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <FallbackSttImpl as ::lk_agents_abi::stt::fallback::FallbackStt>::new(
+                &env,
+                label,
+                observer,
+                stt,
+                vad,
+                attempt_timeout,
+                max_retry_per_stt,
+                retry_interval,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
     }
 
@@ -265,7 +264,7 @@ impl FallbackStt {
     fn active_index(&self, py: Python<'_>) -> PyResult<usize> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <FallbackSttImpl as ::lk_agents_abi::stt::fallback::FallbackStt>::active_index(engine)
         });
         ::pyo3::PyResult::Ok(out)
@@ -277,7 +276,7 @@ impl FallbackStt {
     fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <FallbackSttImpl as ::lk_agents_abi::stt::fallback::FallbackStt>::capabilities(engine)
         });
         crate::generated::records::stt::stt_capabilities_to_py(py, out)
@@ -540,29 +539,28 @@ impl InferenceStt {
             .transpose()?;
         let vad =
             vad.map(|v| crate::generated::vad::VadProxy::from_host(v.as_any())).transpose()?;
-        let out = py
-            .detach(|| {
-                <InferenceSttImpl as ::lk_agents_abi::stt::inference::InferenceStt>::new(
-                    &env,
-                    label,
-                    events,
-                    vad_models,
-                    model,
-                    language,
-                    base_url,
-                    encoding,
-                    sample_rate,
-                    api_key,
-                    api_secret,
-                    extra_kwargs,
-                    fallback,
-                    conn_options,
-                    vad,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::Invalid| {
-                <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <InferenceSttImpl as ::lk_agents_abi::stt::inference::InferenceStt>::new(
+                &env,
+                label,
+                events,
+                vad_models,
+                model,
+                language,
+                base_url,
+                encoding,
+                sample_rate,
+                api_key,
+                api_secret,
+                extra_kwargs,
+                fallback,
+                conn_options,
+                vad,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
     }
 
@@ -571,7 +569,7 @@ impl InferenceStt {
     fn model(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <InferenceSttImpl as ::lk_agents_abi::stt::inference::InferenceStt>::model(engine)
         });
         ::pyo3::PyResult::Ok(out)
@@ -582,7 +580,7 @@ impl InferenceStt {
     fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <InferenceSttImpl as ::lk_agents_abi::stt::inference::InferenceStt>::capabilities(
                 engine,
             )
@@ -595,7 +593,7 @@ impl InferenceStt {
     fn conn_options<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <InferenceSttImpl as ::lk_agents_abi::stt::inference::InferenceStt>::conn_options(
                 engine,
             )
@@ -624,7 +622,7 @@ impl InferenceStt {
                 ))),
             })
             .transpose()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <InferenceSttImpl as ::lk_agents_abi::stt::inference::InferenceStt>::update_options(
                 engine, model, language, extra,
             )
@@ -643,7 +641,7 @@ impl InferenceStt {
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <InferenceSttImpl as ::lk_agents_abi::stt::inference::InferenceStt>::update_keyterms(
                 engine, keyterms,
             )
@@ -663,7 +661,9 @@ impl InferenceStt {
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        py.detach(|| <InferenceSttImpl as ::lk_agents_abi::stt::inference::InferenceStt>::push_conversation_item(engine, &role, &text));
+        crate::py_calls::detached(py, || {
+            <InferenceSttImpl as ::lk_agents_abi::stt::inference::InferenceStt>::push_conversation_item(engine, &role, &text)
+        });
         Ok(())
     }
 
@@ -685,7 +685,20 @@ impl InferenceStt {
         let conn_options = conn_options
             .map(|v| crate::generated::records::connect::api_connect_options_from_py(v.as_any()))
             .transpose()?;
-        let out = py.detach(|| <InferenceSttImpl as ::lk_agents_abi::stt::inference::InferenceStt>::stream(engine, cx, language, start_time_offset, conn_options)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <InferenceSttImpl as ::lk_agents_abi::stt::inference::InferenceStt>::stream(
+                engine,
+                cx,
+                language,
+                start_time_offset,
+                conn_options,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::ProviderError| {
+            <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok({
             let (sink, source) = out.split();
             InferenceSttStream(
@@ -823,7 +836,7 @@ impl SttStreamAdapter {
         let events = crate::generated::types::ProviderEventsProxy::weak(slf.as_any())?;
         let stt = crate::generated::stt::SttProxy::from_host(stt.as_any())?;
         let vad = crate::generated::vad::VadProxy::from_host(vad.as_any())?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SttStreamAdapterImpl as ::lk_agents_abi::stt::stream_adapter::SttStreamAdapter>::new(
                 &env, label, events, stt, vad,
             )
@@ -836,7 +849,9 @@ impl SttStreamAdapter {
     fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| <SttStreamAdapterImpl as ::lk_agents_abi::stt::stream_adapter::SttStreamAdapter>::capabilities(engine));
+        let out = crate::py_calls::detached(py, || {
+            <SttStreamAdapterImpl as ::lk_agents_abi::stt::stream_adapter::SttStreamAdapter>::capabilities(engine)
+        });
         crate::generated::records::stt::stt_capabilities_to_py(py, out)
     }
 

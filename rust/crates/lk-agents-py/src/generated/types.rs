@@ -115,7 +115,7 @@ pub fn api_connect_options_check(
     #[pyo3(from_py_with = _extract_connect_options_functions_api_connect_options_check_total_timeout)]
     total_timeout: ConnectOptionsFunctionsApiConnectOptionsCheckTotalTimeoutInput,
 ) -> PyResult<()> {
-    py.detach(|| <ConnectOptionsFunctionsImpl as ::lk_agents_abi::types::connect::ConnectOptionsFunctions>::api_connect_options_check(max_retry, retry_interval, pool_timeout, connect_timeout, write_timeout, read_timeout, total_timeout)).map_err(|e: ::lk_agents_abi::ApiConnectOptionsError| <::lk_agents_abi::ApiConnectOptionsError as crate::py_errors::HostException>::to_py_err(&e))?;
+    crate::py_calls::detached(py, || <ConnectOptionsFunctionsImpl as ::lk_agents_abi::types::connect::ConnectOptionsFunctions>::api_connect_options_check(max_retry, retry_interval, pool_timeout, connect_timeout, write_timeout, read_timeout, total_timeout)).map_err(|e: ::lk_agents_abi::ApiConnectOptionsError| <::lk_agents_abi::ApiConnectOptionsError as crate::py_errors::HostException>::to_py_err(&e))?;
     Ok(())
 }
 
@@ -130,7 +130,9 @@ pub fn api_retry_interval(
     #[pyo3(from_py_with = _extract_connect_options_functions_api_retry_interval_num_retries)]
     num_retries: ConnectOptionsFunctionsApiRetryIntervalNumRetriesInput,
 ) -> PyResult<f64> {
-    let out = py.detach(|| <ConnectOptionsFunctionsImpl as ::lk_agents_abi::types::connect::ConnectOptionsFunctions>::api_retry_interval(retry_interval, num_retries));
+    let out = crate::py_calls::detached(py, || {
+        <ConnectOptionsFunctionsImpl as ::lk_agents_abi::types::connect::ConnectOptionsFunctions>::api_retry_interval(retry_interval, num_retries)
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -142,7 +144,9 @@ type IdsImpl = <crate::generated::implementations::Selected as super::Implementa
 #[pyo3(signature = (prefix = "".to_owned()))]
 pub fn shortuuid(py: Python<'_>, prefix: ::std::string::String) -> PyResult<::std::string::String> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(|| <IdsImpl as ::lk_agents_abi::types::ids::Ids>::shortuuid(prefix));
+    let out = crate::py_calls::detached(py, || {
+        <IdsImpl as ::lk_agents_abi::types::ids::Ids>::shortuuid(prefix)
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -188,7 +192,20 @@ impl ProviderAttempts {
             crate::generated::records::connect::api_connect_options_from_py(conn_options.as_any())?;
         let host = crate::generated::types::AttemptHostProxy::from_host(host.as_any())?;
         let context = crate::py_calls::entered();
-        let out = py.detach(|| <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::new(&env, kind, conn_options, host, context)).map_err(|e: ::lk_agents_abi::ApiConnectOptionsError| <::lk_agents_abi::ApiConnectOptionsError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::new(
+                &env,
+                kind,
+                conn_options,
+                host,
+                context,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::ApiConnectOptionsError| {
+            <::lk_agents_abi::ApiConnectOptionsError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok(ProviderAttempts(::std::sync::Arc::new(out)))
     }
 
@@ -196,7 +213,7 @@ impl ProviderAttempts {
     #[getter]
     fn core(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::core(
                 &self.0,
             )
@@ -207,7 +224,7 @@ impl ProviderAttempts {
     #[setter(core)]
     fn set_core(&self, py: Python<'_>, core: bool) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::set_core(
                 &self.0, core,
             )
@@ -239,21 +256,25 @@ impl ProviderAttempts {
     #[pyo3(signature = (*, r#final = false))]
     fn expect_response(&self, py: Python<'_>, r#final: bool) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::expect_response(&self.0, r#final));
+        crate::py_calls::detached(py, || {
+            <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::expect_response(&self.0, r#final)
+        });
         Ok(())
     }
 
     /// The input ended: its final response is owed.
     fn input_ended(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::input_ended(&self.0));
+        crate::py_calls::detached(py, || {
+            <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::input_ended(&self.0)
+        });
         Ok(())
     }
 
     /// Response data arrived: the read deadline restarts.
     fn progress(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::progress(
                 &self.0,
             )
@@ -265,14 +286,18 @@ impl ProviderAttempts {
     /// is progress.
     fn audio_received(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::audio_received(&self.0));
+        crate::py_calls::detached(py, || {
+            <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::audio_received(&self.0)
+        });
         Ok(())
     }
 
     /// No response is outstanding: the read deadline disarms.
     fn complete_response(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::complete_response(&self.0));
+        crate::py_calls::detached(py, || {
+            <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::complete_response(&self.0)
+        });
         Ok(())
     }
 
@@ -281,7 +306,7 @@ impl ProviderAttempts {
     fn observe(&self, py: Python<'_>, event: Bound<'_, PyAny>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let event = crate::generated::records::stt::speech_event_from_py(event.as_any())?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::observe(
                 &self.0, event,
             )
@@ -300,7 +325,9 @@ impl ProviderAttempts {
         seconds: ProviderAttemptsAudioTakenSecondsInput,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::audio_taken(&self.0, seconds));
+        let out = crate::py_calls::detached(py, || {
+            <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::audio_taken(&self.0, seconds)
+        });
         out.map(|value| crate::generated::records::stt::speech_event_to_py(py, value)).transpose()
     }
 
@@ -311,7 +338,9 @@ impl ProviderAttempts {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::unreported_usage(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::unreported_usage(&self.0)
+        });
         out.map(|value| crate::generated::records::stt::speech_event_to_py(py, value)).transpose()
     }
 
@@ -320,7 +349,7 @@ impl ProviderAttempts {
     #[getter]
     fn exhausted(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::exhausted(
                 &self.0,
             )
@@ -345,7 +374,9 @@ impl ProviderAttempts {
     #[getter]
     fn cleanup_timeout(&self, py: Python<'_>) -> PyResult<f64> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::cleanup_timeout(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <ProviderAttemptsImpl as ::lk_agents_abi::types::provider::ProviderAttempts>::cleanup_timeout(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 }

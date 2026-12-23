@@ -114,6 +114,7 @@ pub(crate) fn start_job(
                 job_id: known(&job.id),
                 room_name: known(&room.name),
                 agent_name: known(&job.agent_name),
+                thread_id: thread.and_then(known),
             },
         );
     }
@@ -129,7 +130,7 @@ pub(crate) fn start_job(
         },
     );
     let parent = start.traceparent.as_deref().and_then(SpanContext::parse_traceparent);
-    let cx = tracer.root().continuing(parent).with_job(Some(key.clone())).with_conversation(thread);
+    let cx = tracer.root().continuing(parent).with_job(Some(key.clone())).with_thread(thread);
     let started = tracer.now_nanos() as f64 / 1e9;
     let f = &start.info;
     let decl = JobEntrypoint {
@@ -198,8 +199,10 @@ mod tests {
             Some(livekit_protocol::Room { sid: "RM_1".into(), ..Default::default() });
         start.info.job.thread_id = "AT_refused".into();
         let traced = start_job(&tracer, None, &start, Some("AT_1"));
+        assert_eq!(traced.span.cx().thread(), Some("AT_1"));
         assert_eq!(traced.span.cx().conversation(), Some("AT_1"));
         let traced = start_job(&tracer, None, &start, None);
+        assert_eq!(traced.span.cx().thread(), None);
         assert_eq!(traced.span.cx().conversation(), None);
     }
 

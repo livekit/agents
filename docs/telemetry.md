@@ -312,7 +312,11 @@ Service.
 ## Logs
 
 Each process writes its logs to standard output; every record a job writes
-carries its `room_id`, `job_id` and agent identity. On LiveKit Cloud hosting,
+carries its `room_id`, `job_id` and agent identity. A record written for a
+conversation thread also carries `lk.thread_id`: the job's thread, an A2A
+turn's, or the one a run's or session's own storage opened. The key is omitted
+until the thread is resolved and when there is none; once one is resolved it
+replaces an `lk.thread_id` passed in `extra`. Spans carry the same key. On LiveKit Cloud hosting,
 the hosted agent's log collector ingests them into the session view. The
 framework does not export process logs over OTLP, so a self-hosted agent's
 logs do not appear in the Cloud session view; route standard output to your own

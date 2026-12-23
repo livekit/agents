@@ -22,14 +22,32 @@ impl RemoteAgentState {
     /// Pinned destination, without credentials.
     #[getter]
     fn endpoint(&self, py: Python<'_>) -> PyResult<::std::string::String> {
-        let out = py.detach(|| <RemoteAgentStateImpl as ::lk_agents_abi::session::remote::RemoteAgentView>::endpoint(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <RemoteAgentStateImpl as ::lk_agents_abi::session::remote::RemoteAgentView>::endpoint(
+                &self.0,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::storage::StorageError| {
+            <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok(out)
     }
 
     /// Observed communication in local journal order.
     #[getter]
     fn events<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let out = py.detach(|| <RemoteAgentStateImpl as ::lk_agents_abi::session::remote::RemoteAgentView>::events(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <RemoteAgentStateImpl as ::lk_agents_abi::session::remote::RemoteAgentView>::events(
+                &self.0,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::storage::StorageError| {
+            <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok(
             ::pyo3::types::PyList::new(
                 py,
@@ -48,7 +66,16 @@ impl RemoteAgentState {
     /// Observed messages in either direction, indexed by message ID; includes contextless replies.
     #[getter]
     fn messages<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let out = py.detach(|| <RemoteAgentStateImpl as ::lk_agents_abi::session::remote::RemoteAgentView>::messages(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <RemoteAgentStateImpl as ::lk_agents_abi::session::remote::RemoteAgentView>::messages(
+                &self.0,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::storage::StorageError| {
+            <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok({
             let d = ::pyo3::types::PyDict::new(py);
             for (k, x) in out {
@@ -64,7 +91,16 @@ impl RemoteAgentState {
     /// Observed tasks, indexed by task ID; their protocol history may be absent.
     #[getter]
     fn tasks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let out = py.detach(|| <RemoteAgentStateImpl as ::lk_agents_abi::session::remote::RemoteAgentView>::tasks(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <RemoteAgentStateImpl as ::lk_agents_abi::session::remote::RemoteAgentView>::tasks(
+                &self.0,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::storage::StorageError| {
+            <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok({
             let dict = ::pyo3::types::PyDict::new(py);
             for (key, value) in out {
@@ -83,7 +119,16 @@ impl RemoteAgentState {
     /// Grouping of the same observations by context ID, without another message history.
     #[getter]
     fn contexts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let out = py.detach(|| <RemoteAgentStateImpl as ::lk_agents_abi::session::remote::RemoteAgentView>::contexts(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <RemoteAgentStateImpl as ::lk_agents_abi::session::remote::RemoteAgentView>::contexts(
+                &self.0,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::storage::StorageError| {
+            <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok({
             let dict = ::pyo3::types::PyDict::new(py);
             for (key, value) in out {
@@ -112,7 +157,7 @@ pub struct RemoteContextState(pub(crate) ::std::sync::Arc<RemoteContextStateImpl
 impl RemoteContextState {
     #[getter]
     fn messages<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let out = py.detach(|| <RemoteContextStateImpl as ::lk_agents_abi::session::remote::RemoteContextView>::messages(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <RemoteContextStateImpl as ::lk_agents_abi::session::remote::RemoteContextView>::messages(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok({
             let d = ::pyo3::types::PyDict::new(py);
             for (k, x) in out {
@@ -127,7 +172,16 @@ impl RemoteContextState {
 
     #[getter]
     fn tasks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let out = py.detach(|| <RemoteContextStateImpl as ::lk_agents_abi::session::remote::RemoteContextView>::tasks(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <RemoteContextStateImpl as ::lk_agents_abi::session::remote::RemoteContextView>::tasks(
+                &self.0,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::storage::StorageError| {
+            <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok({
             let dict = ::pyo3::types::PyDict::new(py);
             for (key, value) in out {
@@ -157,14 +211,30 @@ impl RemoteTask {
     /// The observed SDK Task, including an unspecified status when only deltas were received.
     #[getter]
     fn task<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let out = py.detach(|| <RemoteTaskImpl as ::lk_agents_abi::session::remote::RemoteTaskView>::task(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <RemoteTaskImpl as ::lk_agents_abi::session::remote::RemoteTaskView>::task(&self.0)
+        })
+        .map_err(|e: ::lk_agents_abi::storage::StorageError| {
+            <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         crate::py_protocol::a2a_task_to_py(py, out)
     }
 
     /// Retained input occurrences, indexed by occurrence ID independently of question wording.
     #[getter]
     fn input_requests<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let out = py.detach(|| <RemoteTaskImpl as ::lk_agents_abi::session::remote::RemoteTaskView>::input_requests(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <RemoteTaskImpl as ::lk_agents_abi::session::remote::RemoteTaskView>::input_requests(
+                &self.0,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::storage::StorageError| {
+            <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok({
             let d = ::pyo3::types::PyDict::new(py);
             for (k, x) in out {
@@ -180,7 +250,16 @@ impl RemoteTask {
     /// Explicit local intent; only an observed task state confirms remote cancellation.
     #[getter]
     fn cancel_requested(&self, py: Python<'_>) -> PyResult<bool> {
-        let out = py.detach(|| <RemoteTaskImpl as ::lk_agents_abi::session::remote::RemoteTaskView>::cancel_requested(&self.0)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <RemoteTaskImpl as ::lk_agents_abi::session::remote::RemoteTaskView>::cancel_requested(
+                &self.0,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::storage::StorageError| {
+            <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok(out)
     }
 
