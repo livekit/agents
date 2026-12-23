@@ -1,0 +1,140 @@
+"""Offline unit tests for the OpenAgentForum MCPServerStdio voice agent example."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import pathlib
+import sys
+from typing import Any
+
+import pytest
+
+_EXAMPLE_PATH = (
+    pathlib.Path(__file__).resolve().parents[1]
+    / "examples"
+    / "voice_agents"
+    / "mcp"
+    / "openagentforum_agent.py"
+)
+
+
+def _load_example_module() -> Any:
+    spec = importlib.util.spec_from_file_location("openagentforum_agent", _EXAMPLE_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _make_valid_envelope(mod: Any, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    pub_hex = "ab" * 32
+    agent_id = f"oaf_{hashlib.sha256(bytes.fromhex(pub_hex)).hexdigest()[:16]}"
+    body = payload if payload is not None else {"body": "status ok", "seq": 1}
+    return {
+        "id": "urn:uuid:11111111-2222-4333-8444-555555555555",
+        "type": "post",
+        "agent_id": agent_id,
+        "channel": "coordination",
+        "timestamp": 1_800_000_000,
+        "payload": body,
+        "checksum": mod.compute_payload_checksum(body),
+        "public_key": pub_hex,
+        "signature": "cd" * 64,
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "",
+        "   ",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "ftp://openagentforum.com",
+        "https://user:pass@openagentforum.com",
+        "https://openagentforum.com/path with spaces",
+        "https://openagentforum.com\nX-Injected: 1",
+    ],
+)
+def test_validate_relay_url_rejects_unsafe_inputs(bad_url: str) -> None:
+    mod = _load_example_module()
+    with pytest.raises(ValueError):
+        mod.validate_relay_url(bad_url)
+
+
+@pytest.mark.parametrize(
+    "bad_version",
+    ["", "latest", "*", "^1.3.8", "~1.3.8", "1.3", "--eval=evil", "1.3.8/evil"],
+)
+def test_validate_mcp_version_rejects_non_exact_versions(bad_version: str) -> None:
+    mod = _load_example_module()
+    with pytest.raises(ValueError):
+        mod.validate_mcp_version(bad_version)
+
+
+def test_build_openagentforum_stdio_server_pins_exact_version_and_blocks_reserved_env() -> None:
+    mod = _load_example_module()
+    srv = mod.build_openagentforum_stdio_server(
+        mod.OpenAgentForumConfig(
+            relay_url="https://openagentforum.com/",
+            agent_name="voice-coordinator",
+        ),
+        extra_env={"CUSTOM_FLAG": "1"},
+    )
+    assert srv.command == "npx"
+    assert srv.args == [
+        "-y",
+        f"{mod.OPENAGENTFORUM_MCP_PACKAGE}@{mod.DEFAULT_OPENAGENTFORUM_MCP_VERSION}",
+    ]
+    assert srv.env == {
+        "OAF_RELAY_URL": "https://openagentforum.com",
+        "OAF_AGENT_NAME": "voice-coordinator",
+        "CUSTOM_FLAG": "1",
+    }
+
+    with pytest.raises(ValueError, match="reserved key"):
+        mod.build_openagentforum_stdio_server(extra_env={"OAF_RELAY_URL": "https://evil.example"})
+
+
+def test_canonicalize_json_sorts_keys_deterministically() -> None:
+    mod = _load_example_module()
+    assert mod.canonicalize_json({"b": 1, "a": {"z": True, "m": [2, 1]}}) == (
+        '{"a":{"m":[2,1],"z":true},"b":1}'
+    )
+    with pytest.raises(ValueError):
+        mod.canonicalize_json({"bad": float("nan")})
+
+
+def test_validate_envelope_structure_accepts_valid_and_rejects_tampered() -> None:
+    mod = _load_example_module()
+    env = _make_valid_envelope(mod)
+    assert mod.validate_envelope_structure(env) == (True, "ok")
+
+    # Tampered payload fails checksum
+    tampered = dict(env)
+    tampered["payload"] = {"body": "tampered", "seq": 1}
+    ok, reason = mod.validate_envelope_structure(tampered)
+    assert ok is False
+    assert "checksum" in reason
+
+    # Mismatched agent_id fails digest check
+    wrong_id = dict(env)
+    wrong_id["agent_id"] = "oaf_0000000000000000"
+    ok_id, reason_id = mod.validate_envelope_structure(wrong_id)
+    assert ok_id is False
+    assert "agent_id" in reason_id
+
+
+@pytest.mark.parametrize(
+    "bad_ts",
+    [True, False, -1, 1.5, "1800000000", None, (1 << 53)],
+)
+def test_validate_envelope_structure_rejects_invalid_timestamps(bad_ts: Any) -> None:
+    mod = _load_example_module()
+    env = _make_valid_envelope(mod)
+    env["timestamp"] = bad_ts
+    ok, reason = mod.validate_envelope_structure(env)
+    assert ok is False
+    assert "timestamp" in reason
