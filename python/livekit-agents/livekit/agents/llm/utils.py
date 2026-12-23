@@ -172,6 +172,14 @@ def to_openai_response_format(response_format: type | dict[str, object]) -> dict
     return _core.to_openai_response_format(name, raw)
 
 
+def _function_type_hints(func: Callable[..., object]) -> dict[str, Any]:
+    # Python 3.14's update_wrapper copies __annotate__, which can recreate stale
+    # annotations when the author has already resolved a local type on the function.
+    if isinstance(func, (FunctionTool, RawFunctionTool)):
+        func = func._func
+    return get_type_hints(func, include_extras=True)
+
+
 def function_arguments_to_pydantic_model(func: Callable[..., object]) -> type[BaseModel]:
     """Create a Pydantic model from a function's signature, excluding context parameters."""
     from docstring_parser import parse_from_object
@@ -184,7 +192,7 @@ def function_arguments_to_pydantic_model(func: Callable[..., object]) -> type[Ba
     param_docs = {p.arg_name: p.description for p in docstring.params}
 
     signature = inspect.signature(func)
-    type_hints = get_type_hints(func, include_extras=True)
+    type_hints = _function_type_hints(func)
 
     fields: dict[str, Any] = {}
 
@@ -250,7 +258,7 @@ def bind_function_arguments(
     """The positional and keyword arguments of a call of ``fnc``: its validated ``fields`` and
     the ``RunContext`` where the signature takes one."""
     signature = inspect.signature(fnc)
-    type_hints = get_type_hints(fnc, include_extras=True)
+    type_hints = _function_type_hints(fnc)
 
     if isinstance(fnc, FunctionTool):
         raw_fields = fields

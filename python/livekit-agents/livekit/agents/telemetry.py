@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import platform
 import threading
 import traceback
@@ -75,9 +76,28 @@ def _context(span: SpanContext) -> otel_context.Context:
     return trace.set_span_in_context(NonRecordingSpan(span))
 
 
-def _activate(span: SpanContext) -> None:
-    # Never detached: the copied context it runs in ends with the host call.
-    otel_context.attach(_context(span))
+# The log scope of the running code: its conversation thread, once its entry (a call, a run, an
+# A2A turn) resolved one, and its job's id. The core sets it where it enters a host call and
+# reads it at every `_core` entry.
+_log_scope = contextvars.ContextVar[tuple[str | None, str | None]](
+    "lk_log_scope", default=(None, None)
+)
+_current_log_scope = _log_scope.get
+
+
+def _thread() -> str | None:
+    return _log_scope.get()[0]
+
+
+def _activate(
+    span: SpanContext | None, thread: str | None = None, job_id: str | None = None
+) -> None:
+    # Never detached or reset: the copied context it runs in ends with the host call.
+    if span is not None:
+        otel_context.attach(_context(span))
+    if thread is not None or job_id is not None:
+        current = _log_scope.get()
+        _log_scope.set((thread or current[0], job_id or current[1]))
 
 
 def _current() -> SpanContext:
@@ -89,6 +109,11 @@ def _job_id() -> str | None:
 
     job = get_job_context(required=False)
     return job.job.id if job is not None else None
+
+
+def _set_thread(span: trace.Span) -> None:
+    if (thread := _thread()) is not None:
+        span.set_attribute(semconv.LK_THREAD_ID, thread)
 
 
 class _Span(_facades._Span):
@@ -140,6 +165,7 @@ class _Tracer(trace.Tracer):
         span = _Span(core)
         if attributes:
             span.set_attributes(attributes)
+        _set_thread(span)
         return span
 
     @_agnosticcontextmanager
@@ -179,6 +205,11 @@ def _bridge() -> Any:
     from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 
     class Bridge(SpanProcessor):
+        def on_start(
+            self, span: trace.Span, parent_context: otel_context.Context | None = None
+        ) -> None:
+            _set_thread(span)
+
         def on_end(self, span: ReadableSpan) -> None:
             _core._core_telemetry_export(span, job=_job_id())
 

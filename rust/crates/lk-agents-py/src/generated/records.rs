@@ -5567,6 +5567,13 @@ pub mod cli {
                     "connect_addr",
                     |v| v.extract::<::std::string::String>(),
                 )?,
+                endpoint: crate::py_values::attr_with(obj, "CliArgsConsole", "endpoint", |v| {
+                    if v.is_none() {
+                        Ok(None)
+                    } else {
+                        (v.extract::<::std::string::String>()).map(Some)
+                    }
+                })?,
                 record: crate::py_values::attr_with(obj, "CliArgsConsole", "record", |v| {
                     v.extract::<bool>()
                 })?,
@@ -5621,11 +5628,18 @@ pub mod cli {
                     Some(&kwargs),
                 )
             }
-            ::lk_agents_abi::cli::CliArgs::Console { connect_addr, record } => {
+            ::lk_agents_abi::cli::CliArgs::Console { connect_addr, endpoint, record } => {
                 let kwargs = ::pyo3::types::PyDict::new(py);
                 kwargs.set_item(
                     "connect_addr",
                     ::pyo3::IntoPyObjectExt::into_bound_py_any(connect_addr, py)?,
+                )?;
+                kwargs.set_item(
+                    "endpoint",
+                    match endpoint {
+                        None => py.None().into_bound(py),
+                        Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+                    },
                 )?;
                 kwargs
                     .set_item("record", ::pyo3::IntoPyObjectExt::into_bound_py_any(record, py)?)?;

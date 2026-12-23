@@ -413,6 +413,9 @@ class A2AEndpoint:
     def url(self, value: str | None) -> None:
         self._url = value
 
+    async def _run_console(self, connect_addr: str, agent_name: str) -> None:
+        await self._door().run_console(connect_addr, self.delegation_url(), agent_name)
+
     def delegation_url(self) -> str:
         """Where the worker serving this endpoint delegates to it: Cloud, in the worker's own
         deployment, or the worker's public listener."""

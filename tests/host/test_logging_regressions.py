@@ -112,3 +112,36 @@ def test_cp1252_console_keeps_unicode_messages_and_exception_text(
         logging.getLogger().removeHandler(handler)
         handler.close()
         output.detach()
+
+
+@pytest.mark.parametrize("debug", [None, "false", "0", "1", " True "])
+def test_cli_libwebrtc_logs_require_rtc_debug(
+    debug: str | None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    if debug is None:
+        monkeypatch.delenv("LIVEKIT_RTC_DEBUG", raising=False)
+    else:
+        monkeypatch.setenv("LIVEKIT_RTC_DEBUG", debug)
+
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    handler = cli.setup_logging("info", "json")
+    rtc = logging.getLogger("livekit")
+    fmt = "%s:%s:%s - %s"
+    try:
+        rtc.warning(fmt, "libwebrtc", 67, "module", "candidate warning")
+        rtc.error(fmt, "libwebrtc", 67, "module", "codec error")
+        rtc.error(fmt, "livekit_client", 67, "module", "connection error")
+        logging.getLogger("customer").warning(fmt, "libwebrtc", 67, "module", "app warning")
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+
+    lines = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert "connection error" in lines[-2]["message"]
+    assert "app warning" in lines[-1]["message"]
+    expected = ["WARNING", "ERROR"] if debug in ("1", " True ") else []
+    assert [line["level"] for line in lines[:-2]] == expected
+    # Application handlers still receive the original records.
+    assert "candidate warning" in caplog.text
+    assert "codec error" in caplog.text

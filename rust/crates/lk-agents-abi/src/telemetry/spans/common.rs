@@ -63,6 +63,9 @@ pub struct EverySpan {
     /// The conversation's thread id (`AT_...`); for a call without a thread, the room session id.
     #[attr(otel::GEN_AI_CONVERSATION_ID)]
     pub conversation_id: Option<String>,
+    /// The resolved conversation thread; omitted before it resolves and when none exists.
+    #[attr(log_keys::THREAD_ID)]
+    pub thread_id: Option<String>,
     /// On a recorded failure.
     #[attr(otel::ERROR_TYPE)]
     pub error_type: Option<ErrorType>,
@@ -170,6 +173,10 @@ pub const GENAI_CONTENT: &[&str] = &[
 /// Keys of process log lines and session diagnostics. Logs never reach OTLP; the hosted log
 /// sidecar redacts content keys by their `lk.pii.` prefix.
 pub mod log_keys {
+    /// The resolved conversation thread, on spans, log lines and Cloud measurements.
+    pub const THREAD_ID: &str = "lk.thread_id";
+    /// The job a log line belongs to.
+    pub const JOB_ID: &str = "job_id";
     pub const USER_INPUT: &str = "lk.pii.user_input";
     pub const RAW_ARGUMENTS: &str = "lk.pii.raw_arguments";
     pub const REPAIRED: &str = "lk.pii.repaired";

@@ -32,6 +32,7 @@ pub mod interfaces {
 }
 
 use crate::generated::accessors as access;
+use lk_agents_abi::telemetry::spans::common::log_keys::{JOB_ID, THREAD_ID};
 use log::Level;
 use log::LevelFilter;
 use log::Log;
@@ -235,6 +236,17 @@ impl Forwarder {
         }
         let mut key_values = Vec::new();
         let _ = record.key_values().visit(&mut KeyValues(&mut key_values));
+        // Read here, on the logging task: the drain thread has no operation of its own.
+        if let Some(scope) = lk_agents_runtime::net::task::log_scope() {
+            for (key, value) in [(THREAD_ID, scope.thread), (JOB_ID, scope.job_id)] {
+                // The line's own key-value wins over its scope's.
+                if let Some(value) = value
+                    && !key_values.iter().any(|(own, _)| own == key)
+                {
+                    key_values.push((key.to_owned(), Field::Str(value.to_string())));
+                }
+            }
+        }
         let line = Line {
             level: record.level(),
             target: record.target().to_owned(),

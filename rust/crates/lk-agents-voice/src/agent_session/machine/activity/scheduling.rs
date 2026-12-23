@@ -373,12 +373,14 @@ mod speech_scheduler {
         }
 
         /// The speech is over: its entry (and state) go, the current speech and its gap move.
-        /// `Some((quiet, turn))`: no current speech and nothing in its tools (`listening`), and
-        /// the speech's agent turn, for the caller to end or hand to its running tools.
+        /// `Some((quiet, turn))`: no current speech and nothing in its tools but what `listens`
+        /// exempts (`listening`), and the speech's agent turn, for the caller to end or hand to
+        /// its running tools.
         pub(super) fn finish(
             &mut self,
             speech: SpeechId,
             now: Ts,
+            listens: impl Fn(SpeechId) -> bool,
         ) -> Option<(bool, Option<telemetry::AgentTurnSpan>)> {
             let mut entry = self.speeches.shift_remove(&speech)?;
             let last = entry.state.take_updates().into_iter().chain([SpeechUpdate::Released]);
@@ -403,7 +405,8 @@ mod speech_scheduler {
                 }
                 step => step,
             };
-            let working = self.speeches.values().any(|e| e.status == Status::Working);
+            let working =
+                self.speeches.iter().any(|(id, e)| e.status == Status::Working && !listens(*id));
             let quiet = !working
                 && matches!(
                     self.step,
@@ -963,9 +966,14 @@ impl VoiceDriver {
     }
 
     /// The speech is over (`Done`, `Failed` or the watchdog): the current speech and its gap, then
-    /// `listening` when nothing speaks and nothing is in its tools.
+    /// `listening` when nothing speaks and nothing is in its tools. A speech awaiting a VoiceTask
+    /// waits on the person, through the task: it does not hold the agent in `thinking`, as in
+    /// [`Self::tools_running_elsewhere`].
     pub(super) fn speech_finished(&mut self, now: Ts, speech: SpeechId) {
-        let Some((quiet, turn)) = self.activity.speech_scheduler.finish(speech, now) else {
+        let tasks = &self.activity.voice_tasks;
+        let Some((quiet, turn)) =
+            self.activity.speech_scheduler.finish(speech, now, |id| tasks.awaits(id))
+        else {
             return;
         };
         if let Some(turn) = turn {

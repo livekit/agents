@@ -118,6 +118,7 @@ async fn a_returned_stream_nobody_took_is_closed() {
     let mut entered = StreamCall.enter(
         &context,
         None,
+        None,
         Box::new(move |py| Ok((tracked.bind(py).clone(), pyo3::types::PyTuple::empty(py), None))),
     );
     // Started on its loop by the first poll, returned meanwhile, then abandoned unread.

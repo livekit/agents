@@ -615,6 +615,11 @@ databases and the threads service mints `AT_` ids and manages thread metadata.
 | `renew_interval`        | a `timedelta`; `LIVEKIT_AGENTDB_RENEW_INTERVAL` in seconds, else 10 seconds; positive and less than half `lease_ttl` |
 | `holder`                | this worker's lease holder id, `<hostname>-<pid>` by default                                                        |
 
+AgentDB sends uncompressed requests by default. If the server supports compressed requests,
+set `LIVEKIT_AGENTDB_COMPRESSION=true` before connecting. The client then compresses
+`Exec`, `Query` and `Batch` messages of at least 1 KiB with zstd. It accepts compressed
+responses regardless of this setting.
+
 #### Connection and authentication
 
 Every worker using `AgentDBStorage` reaches agentstore through LiveKit's public

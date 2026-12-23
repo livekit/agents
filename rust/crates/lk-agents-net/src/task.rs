@@ -120,11 +120,64 @@ pub fn in_host_context<F: Future + Send + 'static>(
     Box::pin(HOST_CONTEXT.scope(context, fut))
 }
 
-/// `fut` in the current task's host context, for a task spawned with it.
+/// `f` run by the operation whose host context is `context`: a task it spawns on a
+/// [`TokioSpawner`] inherits it, as one its future spawns does.
+pub fn with_host_context<R>(context: HostRef, f: impl FnOnce() -> R) -> R {
+    HOST_CONTEXT.sync_scope(context, f)
+}
+
+/// The log fields of the operation a task runs: what its log lines carry beyond their own
+/// key-values. Log fields only: it is no `telemetry::Cx`, and enrolls nothing in a job's recording.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogScope {
+    /// `lk.thread_id`: the conversation thread the operation's entry resolved.
+    pub thread: Option<Arc<str>>,
+    /// `job_id`: the job the operation runs in.
+    pub job_id: Option<Arc<str>>,
+}
+
+impl LogScope {
+    pub fn new(thread: Option<&str>, job_id: Option<&str>) -> Self {
+        LogScope { thread: thread.map(Arc::from), job_id: job_id.map(Arc::from) }
+    }
+
+    /// This scope inside the current task's: a field it leaves unset keeps the outer value.
+    fn nested(self) -> LogScope {
+        let outer = log_scope().unwrap_or_default();
+        LogScope { thread: self.thread.or(outer.thread), job_id: self.job_id.or(outer.job_id) }
+    }
+}
+
+tokio::task_local! {
+    /// The log scope of the operation this task runs, or descends from.
+    static LOG_SCOPE: LogScope;
+}
+
+/// The log scope of the operation driving this task, if an entry set one.
+pub fn log_scope() -> Option<LogScope> {
+    LOG_SCOPE.try_with(Clone::clone).ok().filter(|scope| *scope != LogScope::default())
+}
+
+/// `fut` with its log lines, and those of every task it spawns on a [`TokioSpawner`], in `scope`
+/// nested in the calling task's.
+pub fn in_log_scope<F: Future>(scope: LogScope, fut: F) -> impl Future<Output = F::Output> {
+    LOG_SCOPE.scope(scope.nested(), fut)
+}
+
+/// `start`, a synchronous call, with the tasks it spawns on a [`TokioSpawner`] in `scope`.
+pub fn starting_in_log_scope<T>(scope: LogScope, start: impl FnOnce() -> T) -> T {
+    LOG_SCOPE.sync_scope(scope.nested(), start)
+}
+
+/// `fut` in the current task's host context and log scope, for a task spawned with them.
 pub fn inherit<F: Future + Send + 'static>(fut: F) -> BoxFuture<'static, F::Output> {
-    match host_context() {
-        Some(context) => in_host_context(context, fut),
-        None => Box::pin(fut),
+    match (host_context(), log_scope()) {
+        (Some(context), Some(scope)) => {
+            Box::pin(HOST_CONTEXT.scope(context, LOG_SCOPE.scope(scope, fut)))
+        }
+        (Some(context), None) => in_host_context(context, fut),
+        (None, Some(scope)) => Box::pin(LOG_SCOPE.scope(scope, fut)),
+        (None, None) => Box::pin(fut),
     }
 }
 
@@ -581,6 +634,35 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::oneshot;
+
+    // Catches: a spawned task losing its operation's log scope or keeping it past the scope, and
+    // an inner scope that names only a thread dropping the job its caller runs in.
+    #[tokio::test]
+    async fn a_spawned_task_inherits_the_log_scope_of_the_task_or_call_that_spawned_it() {
+        let spawner = TokioSpawner::current();
+        let spawned = |spawner: TokioSpawner| async move {
+            let task = spawner.spawn(async {
+                tokio::task::yield_now().await;
+                log_scope()
+            });
+            task.await.unwrap()
+        };
+        let job = LogScope::new(Some("AT_job"), Some("AJ_1"));
+        let from_task = in_log_scope(job.clone(), spawned(spawner.clone())).await;
+        assert_eq!(from_task, Some(job.clone()));
+
+        let run = in_log_scope(job, async move {
+            in_log_scope(LogScope::new(Some("AT_store"), None), async { log_scope() }).await
+        });
+        assert_eq!(run.await, Some(LogScope::new(Some("AT_store"), Some("AJ_1"))));
+
+        let call = LogScope::new(Some("AT_call"), None);
+        let from_call =
+            starting_in_log_scope(call.clone(), || spawner.spawn(async { log_scope() }));
+        assert_eq!(from_call.await.unwrap(), Some(call));
+        assert_eq!(spawned(spawner).await, None);
+        assert_eq!(log_scope(), None);
+    }
 
     #[tokio::test]
     async fn closing_task_admission_refuses_future_work_and_settles_admitted_work() {
