@@ -97,6 +97,7 @@ members = [
     "livekit-plugins-perplexity",
     "livekit-plugins-phonic",
     "livekit-plugins-plivo",
+    "livekit-plugins-polyai",
     "livekit-plugins-protoface",
     "livekit-plugins-resemble",
     "livekit-plugins-reson8",
@@ -2695,6 +2696,9 @@ phonic = [
 plivo = [
     { name = "livekit-plugins-plivo" },
 ]
+polyai = [
+    { name = "livekit-plugins-polyai" },
+]
 protoface = [
     { name = "livekit-plugins-protoface" },
 ]
@@ -2867,6 +2871,7 @@ requires-dist = [
     { name = "livekit-plugins-perplexity", marker = "extra == 'perplexity'", editable = "livekit-plugins/livekit-plugins-perplexity" },
     { name = "livekit-plugins-phonic", marker = "extra == 'phonic'", editable = "livekit-plugins/livekit-plugins-phonic" },
     { name = "livekit-plugins-plivo", marker = "extra == 'plivo'", editable = "livekit-plugins/livekit-plugins-plivo" },
+    { name = "livekit-plugins-polyai", marker = "extra == 'polyai'", editable = "livekit-plugins/livekit-plugins-polyai" },
     { name = "livekit-plugins-protoface", marker = "extra == 'protoface'", editable = "livekit-plugins/livekit-plugins-protoface" },
     { name = "livekit-plugins-resemble", marker = "extra == 'resemble'", editable = "livekit-plugins/livekit-plugins-resemble" },
     { name = "livekit-plugins-reson8", marker = "extra == 'reson8'", editable = "livekit-plugins/livekit-plugins-reson8" },
@@ -2922,7 +2927,7 @@ requires-dist = [
     { name = "typing-extensions", specifier = ">=4.12" },
     { name = "watchfiles", specifier = ">=1.0" },
 ]
-provides-extras = ["aircaps", "anam", "anthropic", "assemblyai", "asyncai", "atmee", "avatario", "avatartalk", "aws", "azure", "baseten", "bey", "bithuman", "bland", "boson-ai", "boson-avatar", "cambai", "cartesia", "cerebras", "clova", "codecs", "deepgram", "deepslate", "did", "elevenlabs", "fal", "finesse", "fireworksai", "fishaudio", "fonadalabs", "gladia", "gnani", "google", "gradium", "groq", "hamming", "hume", "images", "inworld", "kalpa", "keyframe", "langchain", "lemonslice", "liveavatar", "lmnt", "lokutor", "mcp", "meta", "microsoft-ai", "minimax", "mistralai", "murf", "nabrah", "neuphonic", "nltk", "nvidia", "openai", "palabra", "perplexity", "phonic", "plivo", "protoface", "resemble", "reson8", "respeecher", "rime", "rtzr", "runway", "sarvam", "silero", "silma", "simli", "simplismart", "smallestai", "soniox", "spatialreal-ai", "spatius", "speechify", "speechmatics", "spitch", "stepfun", "synthesia", "tavus", "thunderphone", "turn-detector", "typecast", "typesafe", "ultravox", "upliftai", "vakyam", "vlmrun", "xai", "zoom-ai"]
+provides-extras = ["aircaps", "anam", "anthropic", "assemblyai", "asyncai", "atmee", "avatario", "avatartalk", "aws", "azure", "baseten", "bey", "bithuman", "bland", "boson-ai", "boson-avatar", "cambai", "cartesia", "cerebras", "clova", "codecs", "deepgram", "deepslate", "did", "elevenlabs", "fal", "finesse", "fireworksai", "fishaudio", "fonadalabs", "gladia", "gnani", "google", "gradium", "groq", "hamming", "hume", "images", "inworld", "kalpa", "keyframe", "langchain", "lemonslice", "liveavatar", "lmnt", "lokutor", "mcp", "meta", "microsoft-ai", "minimax", "mistralai", "murf", "nabrah", "neuphonic", "nltk", "nvidia", "openai", "palabra", "perplexity", "phonic", "plivo", "polyai", "protoface", "resemble", "reson8", "respeecher", "rime", "rtzr", "runway", "sarvam", "silero", "silma", "simli", "simplismart", "smallestai", "soniox", "spatialreal-ai", "spatius", "speechify", "speechmatics", "spitch", "stepfun", "synthesia", "tavus", "thunderphone", "turn-detector", "typecast", "typesafe", "ultravox", "upliftai", "vakyam", "vlmrun", "xai", "zoom-ai"]
 
 [[package]]
 name = "livekit-api"
@@ -4204,6 +4209,20 @@ dependencies = [
 requires-dist = [{ name = "livekit-agents", editable = "livekit-agents" }]
 
 [[package]]
+name = "livekit-plugins-polyai"
+source = { editable = "livekit-plugins/livekit-plugins-polyai" }
+dependencies = [
+    { name = "livekit-agents", extra = ["codecs"] },
+    { name = "livekit-plugins-openai" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "livekit-agents", extras = ["codecs"], editable = "livekit-agents" },
+    { name = "livekit-plugins-openai", editable = "livekit-plugins/livekit-plugins-openai" },
+]
+
+[[package]]
 name = "livekit-plugins-protoface"
 source = { editable = "livekit-plugins/livekit-plugins-protoface" }
 dependencies = [
@@ -4619,17 +4638,11 @@ requires-dist = [
 name = "livekit-plugins-vlmrun"
 source = { editable = "livekit-plugins/livekit-plugins-vlmrun" }
 dependencies = [
-    { name = "httpx2" },
     { name = "livekit-agents", extra = ["images", "openai"] },
-    { name = "openai" },
 ]
 
 [package.metadata]
-requires-dist = [
-    { name = "httpx2", specifier = ">=2.12,<3" },
-    { name = "livekit-agents", extras = ["images", "openai"], editable = "livekit-agents" },
-    { name = "openai", specifier = ">=3.28,<4" },
-]
+requires-dist = [{ name = "livekit-agents", extras = ["images", "openai"], editable = "livekit-agents" }]
 
 [[package]]
 name = "livekit-plugins-xai"

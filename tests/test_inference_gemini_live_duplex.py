@@ -114,6 +114,16 @@ async def _start(
     return session
 
 
+async def test_region_restriction_is_sent_on_the_dial() -> None:
+    http = _FakeHTTPSession()
+    session = await _start(
+        _model(http, api_key="k", api_secret="s", region_restrictions="eu"), http
+    )
+
+    assert http.connections[0][1]["X-LiveKit-Deployment-Tags"] == "eu"
+    await session.aclose()
+
+
 async def test_connects_to_the_interactions_endpoint_with_livekit_auth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -123,7 +133,9 @@ async def test_connects_to_the_interactions_endpoint_with_livekit_auth(
         "create_access_token",
         lambda key, secret: f"{next(tokens)}:{key}:{secret}",
     )
-    monkeypatch.setattr(inference_gemini, "get_inference_headers", lambda: {"X-Test": "custom"})
+    monkeypatch.setattr(
+        inference_gemini, "get_inference_headers", lambda **_kwargs: {"X-Test": "custom"}
+    )
     http = _FakeHTTPSession()
     session = await _start(_model(http, api_key="k", api_secret="s"), http)
     await session._create_ws_conn()
