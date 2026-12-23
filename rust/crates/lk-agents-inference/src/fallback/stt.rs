@@ -61,6 +61,8 @@ struct Preroll {
     /// The `Head` entries in `pending`.
     head: usize,
     dropped_frames: u64,
+    /// Real audio received since the last serving attempt failed, including during open.
+    has_audio: bool,
     ended: bool,
 }
 
@@ -123,6 +125,9 @@ impl InputTee {
     ) -> Result<Option<Arc<dyn StreamInput<AudioFrame>>>, ProviderError> {
         let mut preroll = self.preroll.lock();
         let main = self.main.lock().clone();
+        if matches!(item, PreFrame::Audio(_) | PreFrame::Head(_)) {
+            preroll.has_audio = true;
+        }
         if main.is_none() {
             Self::buffer(&mut preroll, item)?;
         }
@@ -165,14 +170,14 @@ impl InputTee {
 
     fn drained(&self) -> bool {
         let preroll = self.preroll.lock();
-        preroll.ended
-            && !preroll
-                .pending
-                .iter()
-                .any(|item| matches!(item, PreFrame::Audio(_) | PreFrame::Head(_)))
+        preroll.ended && !preroll.has_audio
     }
 
-    fn clear_main(&self) {
+    fn clear_main(&self, failed: bool) {
+        let mut preroll = self.preroll.lock();
+        if failed {
+            preroll.has_audio = false;
+        }
         *self.main.lock() = None;
     }
 
@@ -734,7 +739,7 @@ impl ServeAttempt<SttBackend, SpeechEvent> for SttLeg {
                 unreachable!("a Stream request opens Stream")
             };
             let mut outcome = forward(&chain, index, source.as_mut(), &stop, tx, |_| true).await;
-            self.tee.clear_main();
+            self.tee.clear_main(matches!(outcome, Attempt::Failed { .. }));
             source.close(chain.clock().now().saturating_add(HOST_TEARDOWN_TIMEOUT)).await;
             // A replacement gets only new audio. Once input drains, keep the original error.
             if let Attempt::Failed { produced_output, .. } = &mut outcome {
@@ -968,7 +973,7 @@ mod preroll_tests {
 
         sink.push(frame(1)).unwrap();
         // The failover: only what arrived in the gap is replayed.
-        tee.clear_main();
+        tee.clear_main(true);
         sink.push(frame(2)).unwrap();
 
         let second = Arc::new(Log::default());

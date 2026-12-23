@@ -333,6 +333,7 @@ impl<B: Backend> FallbackChain<B> {
             effects,
             active: None,
             served: None,
+            pending_report: None,
         })
     }
 
@@ -534,6 +535,8 @@ struct ChainRun<'c, B: Backend, T, S> {
     active: Option<RunningAttempt<T, S>>,
     /// The served value with its entry and selection id, until the machine finishes.
     served: Option<(T, usize, u64)>,
+    /// Live input may end during backoff before the next attempt can start.
+    pending_report: Option<usize>,
 }
 
 impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T, S> {
@@ -560,10 +563,13 @@ impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T
                 FallbackChainEffect::Finished(result) => return self.finish(result),
                 FallbackChainEffect::WakeAt(at) => self.sleep_until(at).await,
                 FallbackChainEffect::Start { attempt: id, index, .. } => {
-                    if let Some(error) = self.request.last_failure()
-                        && B::input_drained(self.req)
-                    {
-                        return Err(error.clone().into_final());
+                    if let Some(previous) = self.pending_report.take() {
+                        let error = self.request.last_failure().expect("pending failure").clone();
+                        let drained = B::input_drained(self.req);
+                        self.chain.entries[previous].failed(error.clone(), !drained);
+                        if drained {
+                            return Err(error.into_final());
+                        }
                     }
                     self.launch(id, index, state, &attempt)
                 }
@@ -622,14 +628,15 @@ impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T
                 .effects
                 .iter()
                 .any(|effect| matches!(effect, FallbackChainEffect::Finished(Err(_))));
-            // The live probe and a retry would send the same audio to this provider.
-            if !gave_up
-                && B::live_input_stop(self.req).is_some()
-                && !self.request.will_attempt(index)
-            {
-                self.recover(index);
+            if !gave_up && B::live_input_stop(self.req).is_some() {
+                self.pending_report = Some(index);
+                // The live probe and a retry would send the same audio to this provider.
+                if !self.request.will_attempt(index) {
+                    self.recover(index);
+                }
+            } else {
+                self.chain.entries[index].failed(error, !gave_up);
             }
-            self.chain.entries[index].failed(error, !gave_up);
         }
     }
 
@@ -670,6 +677,12 @@ impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T
 
     fn finish(&mut self, result: Result<(), ProviderError>) -> Result<T, ProviderError> {
         result?;
+        // Input can also end while the replacement opens. Its empty EOF isn't recovery.
+        if let Some(error) = self.request.last_failure()
+            && B::input_drained(self.req)
+        {
+            return Err(error.clone().into_final());
+        }
         let (value, index, attempt_id) =
             self.served.take().expect("the machine succeeds only after an attempt served");
         self.chain.mark_serving(index);

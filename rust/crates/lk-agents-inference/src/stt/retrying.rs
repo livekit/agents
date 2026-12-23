@@ -235,6 +235,8 @@ pub(crate) async fn stream_reported(
             pump.install(sink, offset);
             (Some(source), None)
         }
+        // Never install a failed sink: the tee must keep buffered frames for the next provider.
+        Ok(Err(error)) if matches!(give_up, GiveUp::ByChain) => return Err(error),
         Ok(Err(error)) => (None, Some(error)),
     };
     let source = RetrySource {

@@ -176,6 +176,7 @@ struct DuplexStt {
     streaming: bool,
     /// `stream()` refuses this many times before it works.
     refusals: AtomicUsize,
+    reports: Mutex<Vec<bool>>,
     made: Mutex<Vec<(Arc<SttSess>, Option<SttSender>)>>,
 }
 
@@ -186,6 +187,7 @@ impl DuplexStt {
             streaming: true,
             refusals: AtomicUsize::new(refusals),
             made: Mutex::new(Vec::new()),
+            reports: Mutex::default(),
         })
     }
     fn batch_only(label: &str) -> Arc<Self> {
@@ -194,6 +196,7 @@ impl DuplexStt {
             streaming: false,
             refusals: AtomicUsize::new(0),
             made: Mutex::new(Vec::new()),
+            reports: Mutex::default(),
         })
     }
     fn sessions(&self) -> usize {
@@ -213,6 +216,10 @@ impl DuplexStt {
 }
 
 impl Stt for DuplexStt {
+    fn failed(&self, _error: ProviderError, recoverable: bool) {
+        self.reports.lock().push(recoverable);
+    }
+
     fn label(&self) -> String {
         self.label.clone()
     }
@@ -484,12 +491,13 @@ async fn each_stream_can_probe_an_unavailable_primary() {
 
 #[tokio::test]
 async fn ending_during_backoff_requires_audio_to_retry() {
-    for buffered in [false, true] {
+    for (buffered, refuse_retry) in [(false, false), (true, false), (true, true)] {
+        let backup = DuplexStt::new("backup", 0);
         let primary = DuplexStt::new("primary", 0);
         let clock = Arc::new(lk_agents_abi::VirtualClock::new());
         let (_, spawner, observer) = parts();
         let fb = FallbackStt::new(
-            vec![primary.clone()],
+            vec![primary.clone(), backup.clone()],
             ChainPolicy::stt_defaults(),
             clock.clone(),
             spawner,
@@ -512,8 +520,19 @@ async fn ending_during_backoff_requires_audio_to_retry() {
         }
         sink.flush().unwrap();
         sink.end_input();
+        if refuse_retry {
+            primary.refusals.store(1, Ordering::SeqCst);
+        }
         clock.advance(std::time::Duration::from_secs(6));
-        if buffered {
+        if refuse_retry {
+            until("backup receives buffered audio", || {
+                backup.sessions() == 1 && backup.sess(0).ended.load(Ordering::SeqCst)
+            })
+            .await;
+            assert_eq!(backup.sess(0).frames.lock().len(), 1);
+            backup.end(0);
+            assert!(within("EOF", source.next()).await.unwrap().is_none());
+        } else if buffered {
             until("retry received EOF", || {
                 primary.sessions() >= 2 && primary.sess(1).ended.load(Ordering::SeqCst)
             })
@@ -528,10 +547,31 @@ async fn ending_during_backoff_requires_audio_to_retry() {
             let error = within("original error", source.next()).await.unwrap_err();
             assert_eq!(error.message(), "lost connection");
             assert_eq!(primary.sessions(), 1);
+            assert_eq!(*primary.reports.lock(), [false]);
         }
         source.close(NO_DEADLINE).await;
         fb.aclose();
     }
+}
+
+#[tokio::test]
+async fn empty_replacement_eof_preserves_the_failure() {
+    let primary = DuplexStt::new("primary", 0);
+    let backup = DuplexStt::new("backup", 0);
+    let fb = stt_chain(vec![primary.clone(), backup.clone()]);
+    let (sink, mut source) =
+        fb.stream(&lk_agents_abi::telemetry::Cx::NONE, None, None).await.unwrap().unwrap().split();
+    until("primary", || primary.sessions() == 1).await;
+    primary.send(0, Ok(speech(SpeechEventType::FinalTranscript, "hello")));
+    assert!(within("final", source.next()).await.unwrap().is_some());
+    primary.send(0, Err(boom("disconnected")));
+    until("backup", || backup.sessions() == 1).await;
+    sink.end_input();
+    backup.end(0);
+    let error = within("original error", source.next()).await.unwrap_err();
+    assert_eq!(error.message(), "disconnected");
+    source.close(NO_DEADLINE).await;
+    fb.aclose();
 }
 
 // Catches: the streaming drain never marking the serving entry, or an exhaustion error not naming
