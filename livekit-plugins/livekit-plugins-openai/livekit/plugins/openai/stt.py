@@ -453,7 +453,7 @@ class STT(stt.STT):
         *,
         model: str = "whisper-large-v3",
         api_key: NotGivenOr[str] = NOT_GIVEN,
-        project_id: str | None = None,
+        project_id: NotGivenOr[str] = NOT_GIVEN,
         base_url: NotGivenOr[str] = NOT_GIVEN,
         client: openai.AsyncClient | None = None,
         language: str | list[str] = "en",
@@ -476,7 +476,7 @@ class STT(stt.STT):
         """
 
         if client is not None:
-            if project_id is not None or is_given(base_url):
+            if is_given(project_id) or is_given(base_url):
                 raise ValueError(
                     "project_id and base_url cannot be used with client, set the base_url on the client instead"
                 )
@@ -488,7 +488,7 @@ class STT(stt.STT):
                 )
 
             if not is_given(base_url):
-                project_id = project_id or os.environ.get("SCW_DEFAULT_PROJECT_ID")
+                project_id = project_id or os.environ.get("SCW_DEFAULT_PROJECT_ID", "")
                 base_url = (
                     f"https://api.scaleway.ai/{project_id}/v1"
                     if project_id

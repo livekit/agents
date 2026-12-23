@@ -1033,7 +1033,7 @@ class LLM(llm.LLM):
             prompt_cache_key=prompt_cache_key,
             top_p=top_p,
         )
-    
+
     @staticmethod
     def with_vlmrun(
         *,
@@ -1080,13 +1080,13 @@ class LLM(llm.LLM):
             max_completion_tokens=max_completion_tokens,
             extra_body=extra_body,
         )
-    
+
     @staticmethod
     def with_scaleway(
         *,
         model: str = "qwen3.8-27b",
         api_key: NotGivenOr[str] = NOT_GIVEN,
-        project_id: str | None = None,
+        project_id: NotGivenOr[str] = NOT_GIVEN,
         base_url: NotGivenOr[str] = NOT_GIVEN,
         client: openai.AsyncClient | None = None,
         temperature: NotGivenOr[float] = NOT_GIVEN,
@@ -1111,7 +1111,7 @@ class LLM(llm.LLM):
         """
 
         if client is not None:
-            if project_id is not None or is_given(base_url):
+            if is_given(project_id) or is_given(base_url):
                 raise ValueError(
                     "project_id and base_url cannot be used with client, set the base_url on the client instead"
                 )
@@ -1123,7 +1123,7 @@ class LLM(llm.LLM):
                 )
 
             if not is_given(base_url):
-                project_id = project_id or os.environ.get("SCW_DEFAULT_PROJECT_ID")
+                project_id = project_id or os.environ.get("SCW_DEFAULT_PROJECT_ID", "")
                 base_url = (
                     f"https://api.scaleway.ai/{project_id}/v1"
                     if project_id
