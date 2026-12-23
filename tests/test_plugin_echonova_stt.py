@@ -60,6 +60,8 @@ class FakeEchoNova:
         self.corrected: str | None = None
         # session index -> close code sent instead of session.started
         self.reject: dict[int, int] = {}
+        # segment length at which the server transcribes on its own (15 s for EchoNova)
+        self.cut_bytes: int | None = None
         # transcripts held back until send_deferred(), as a slow server would
         self.defer_transcripts = False
         self.deferred: list[tuple[Session, dict[str, Any]]] = []
@@ -108,6 +110,8 @@ class FakeEchoNova:
                 session.frames.append(msg.data)
                 session.audio.extend(msg.data)
                 session.segment.extend(msg.data)
+                if self.cut_bytes is not None and len(session.segment) >= self.cut_bytes:
+                    await self._transcribe(session)
             elif msg.type == aiohttp.WSMsgType.TEXT:
                 message = json.loads(msg.data)
                 session.log.append(message["type"])
@@ -119,7 +123,9 @@ class FakeEchoNova:
         kind = message["type"]
         ws = session.ws
         if kind == "end_segment":
-            await self._transcribe(session)
+            # EchoNova does not answer an end_segment with no new audio
+            if session.segment:
+                await self._transcribe(session)
         elif kind == "stop":
             if session.segment:
                 await self._transcribe(session)
@@ -548,6 +554,32 @@ async def test_late_transcript_keeps_the_audio_held_after_it(
     # audio left the window
     assert len(fake.sessions[1].audio) == int(0.3 * BYTES_PER_SECOND)
     assert run.finals() == ["أولا", "ثانيا"]
+
+
+async def test_flush_after_the_server_cut_the_segment_sends_nothing(
+    server: tuple[FakeEchoNova, str], http: aiohttp.ClientSession
+) -> None:
+    fake, _ = server
+    fake.cut_bytes = int(0.3 * BYTES_PER_SECOND)  # stands in for the 15 s cut
+    fake.texts = ["أولا", "ثانيا", "ثالثا"]
+    stt = make_stt(http, server)
+    async with open_stream(stt) as run:
+        push(run.stream, 0.3)
+        await wait_until(lambda: len(run.finals()) == 1, "the server's cut")
+        run.stream.flush()  # nothing is left to end
+        push(run.stream, 0.2)
+        run.stream.flush()
+        await wait_until(lambda: len(run.finals()) == 2, "the second final")
+        await fake.sessions[0].ws.close(code=1001)
+        await wait_until(lambda: len(fake.sessions) == 2 and fake.sessions[1].started, "a session")
+        push(run.stream, 0.1)
+        run.stream.flush()
+        await wait_until(lambda: len(run.finals()) == 3, "the third final")
+
+    assert fake.sessions[0].log.count("end_segment") == 1
+    # everything transcribed was released, so the new session gets only new audio
+    assert len(fake.sessions[1].audio) == int(0.1 * BYTES_PER_SECOND)
+    assert run.finals() == ["أولا", "ثانيا", "ثالثا"]
 
 
 @pytest.mark.parametrize(

@@ -648,7 +648,9 @@ class SpeechStream(stt.SpeechStream):
             self._hold(data)
         if not (self._segment_audio or audio):
             return
-        self._held_segment_ends.append(self._held_from + len(self._held_audio))
+        end = self._held_from + len(self._held_audio)
+        if end > self._transcribed_to:
+            self._held_segment_ends.append(end)
         for data in audio:
             await self._send_audio(ws, data)
         self._segment_audio = False
@@ -680,10 +682,15 @@ class SpeechStream(stt.SpeechStream):
             position = ends.popleft()
         elif position is None:
             return
-        self._transcribed_to = max(self._transcribed_to, position)
+        held_end = self._held_from + len(self._held_audio)
+        self._transcribed_to = min(max(self._transcribed_to, position), held_end)
         while ends and ends[0] <= self._transcribed_to:
             ends.popleft()
         self._release_held_audio(self._transcribed_to)
+        if not ends and self._transcribed_to == held_end:
+            # The server ended the segment itself, at 15 s: a flush now has nothing
+            # to end, and EchoNova would not answer an empty end_segment.
+            self._segment_audio = False
 
     def _release_all_held_audio(self) -> None:
         self._transcribed_to = self._held_from + len(self._held_audio)
