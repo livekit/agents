@@ -161,7 +161,7 @@ class TTS(tts.TTS):
         use_continuations: bool = True,
         max_buffer_delay_ms: NotGivenOr[int] = NOT_GIVEN,
         pronunciation_dicts: list[str] | None = None,
-        auto_mode: bool = True,
+        auto_mode: bool = False,
         sentence_tokenizer: NotGivenOr[tokenize.SentenceTokenizer] = NOT_GIVEN,
         first_chunk_min_chars: int = 25,
         base_url: str = SMALLEST_BASE_URL,
@@ -222,7 +222,8 @@ class TTS(tts.TTS):
             auto_mode: Split the LLM token stream into sentences in the plugin and send each
                 sentence as one continuation fragment, so the server can speak it right away
                 without holding text back to find a sentence boundary. Only applies when
-                ``use_continuations`` is True. Defaults to True.
+                ``use_continuations`` is True. Defaults to False (the server's own
+                sentence-boundary buffering, via ``max_buffer_delay_ms``); set True to opt in.
             sentence_tokenizer: Optional LiveKit sentence tokenizer for ``auto_mode`` (for
                 example ``tokenize.blingfire.SentenceTokenizer()``, which is what the
                 ElevenLabs plugin uses). By default the plugin's own chunker is used: it

@@ -80,24 +80,32 @@ def test_no_text_is_lost() -> None:
     assert " ".join(_chunks(text)) == text
 
 
+def test_auto_mode_defaults_to_false() -> None:
+    """Regression: auto_mode must default to False (opt-in) so upgrading the plugin
+    doesn't silently change synthesis behavior for existing callers."""
+    provider = SmallestTTS(api_key="test-key")
+    assert provider._opts.auto_mode is False
+    assert _resolve_max_buffer_delay_ms(provider._opts) == 3000
+
+
 def test_max_buffer_delay_resolves_per_mode_and_survives_toggle() -> None:
     """Regression: update_options(auto_mode=...) must re-resolve the mode-dependent
     default on each toggle, not freeze whichever default applied at construction time."""
-    provider = SmallestTTS(api_key="test-key")  # auto_mode=True by default
-    assert _resolve_max_buffer_delay_ms(provider._opts) == 0
-
-    provider.update_options(auto_mode=False)
+    provider = SmallestTTS(api_key="test-key")  # auto_mode=False by default
     assert _resolve_max_buffer_delay_ms(provider._opts) == 3000
 
     provider.update_options(auto_mode=True)
     assert _resolve_max_buffer_delay_ms(provider._opts) == 0
+
+    provider.update_options(auto_mode=False)
+    assert _resolve_max_buffer_delay_ms(provider._opts) == 3000
 
 
 def test_explicit_max_buffer_delay_is_not_overridden_by_auto_mode_toggle() -> None:
     provider = SmallestTTS(api_key="test-key", max_buffer_delay_ms=1500)
     assert _resolve_max_buffer_delay_ms(provider._opts) == 1500
 
-    provider.update_options(auto_mode=False)
+    provider.update_options(auto_mode=True)
     assert _resolve_max_buffer_delay_ms(provider._opts) == 1500
 
 
@@ -189,7 +197,9 @@ def _bare_stream(provider: SmallestTTS) -> smallestai_tts.SynthesizeStream:
 async def test_sentence_tokenizer_failure_propagates_instead_of_hanging() -> None:
     """Regression: a push_text()/end_input() failure in the tokenizer feeder must cancel
     the consumer and raise, not leave _send_task waiting on the tokenizer forever."""
-    provider = SmallestTTS(api_key="test-key", sentence_tokenizer=_FailingSentenceTokenizer())
+    provider = SmallestTTS(
+        api_key="test-key", auto_mode=True, sentence_tokenizer=_FailingSentenceTokenizer()
+    )
     try:
         stream = _bare_stream(provider)
         stream._input_ch.send_nowait("Hello there, this text never reaches the chunker cleanly.")
