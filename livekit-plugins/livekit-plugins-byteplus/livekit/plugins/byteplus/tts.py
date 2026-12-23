@@ -24,9 +24,8 @@ import os
 import re
 import sys
 import unicodedata
-from collections import deque
-from collections.abc import AsyncIterable, AsyncIterator, Collection
-from contextlib import suppress
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Collection
+from contextlib import aclosing, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import cache
@@ -88,11 +87,9 @@ _MAX_ERROR_BYTES = 4096
 _BLANK_RECORD = re.compile(rb"[ \t\r]*")
 # Native directives in the overseas API's "Tag Parsing Limitations" table:
 # https://docs.byteplus.com/en/docs/byteplusvoice/audiotags
-_WS_STYLE_TAGS = (
+_WS_TAGS = (
     "happy|excited|sad|angry|nervous|fearful|panicked|surprised|disgusted|desperate|frustrated|"
-    "sarcastic|stammering|whispering|shouting|muttering|tired|crying|trembling"
-).split("|")
-_WS_TAGS = _WS_STYLE_TAGS + (
+    "sarcastic|stammering|whispering|shouting|muttering|tired|crying|trembling|"
     "laughs|chuckles|"
     "giggles|sobs|scoffs|inhales deeply|gasps|exhales sharply|sighs|pants|wheezing|clears throat|"
     "coughs|groans|sniffs|sneezes|yawns"
@@ -105,7 +102,6 @@ _HTTP_ONLY_TAGS = (
     "exhales|grunts|smacks lips|clicks tongue|laughing hysterically|swallows"
 ).split("|")
 _WS_TAG_PATTERN = re.compile(r"\[(?:" + "|".join(_WS_TAGS) + r")\]")
-_HELD_TAG_PATTERN = re.compile(r"\[(?:" + "|".join([*_WS_STYLE_TAGS, "laughs"]) + r")\]")
 _HTTP_TAG_PATTERN = re.compile(r"\[(?:" + "|".join(_WS_TAGS + _HTTP_ONLY_TAGS) + r")\]")
 
 # WS and in-band HTTP error events have no failing HTTP status to inspect.
@@ -137,9 +133,6 @@ _ERROR_STATUS = {
     for name in names.split()
 }
 
-# Only retain a suffix that can still become a documented WebSocket audio tag.
-_TAG_PREFIXES = {"[" + tag[:n] for tag in _WS_TAGS for n in range(len(tag) + 1)}
-_MAX_TAG_PREFIX = max(map(len, _TAG_PREFIXES))
 _CLEANUP_TIMEOUT = 1.0
 _LANGUAGE_IDS = {code.lower(): code for code in V3_LANGUAGES}
 
@@ -221,8 +214,8 @@ class TTS(tts.TTS):
             text_normalization: Normalize numbers, dates, and similar text.
             enable_markdown_filter: Parse Markdown in the text.
             silence_duration: Trailing silence from 0 to 30000 ms, for HTTP only.
-            first_sentence_flush: Submit the first sentence as soon as LiveKit's tokenizer
-                recognizes the start of the next sentence, without waiting for end of input.
+            first_sentence_flush: Submit the first spoken sentence early while input is open.
+                Both settings use LiveKit's streaming sentence tokenizer for the entire input.
             http_session: Optional caller-managed session used by both transports.
 
         Raises:
@@ -367,8 +360,7 @@ class TTS(tts.TTS):
     ) -> tts.SynthesizeStream:
         """Send incremental text and receive audio on a bidirectional WebSocket.
 
-        Use one stream per LiveKit segment. A loose ``[laughs]`` waits for spoken
-        text and is discarded if input ends first.
+        Use one stream per LiveKit segment. Whitespace-only input ends normally.
         """
         if self._opts.silence_duration:
             raise ValueError("silence_duration is only supported by the 3.0 HTTP endpoint")
@@ -437,27 +429,75 @@ class _WebSocketStream(tts.SynthesizeStream):
         self._opts = tts._opts
         self._session = tts._ensure_session()
         self._first_sentence_flush = tts._first_sentence_flush
-        self._held = ""
-        self._has_speech = False
         super().__init__(tts=tts, conn_options=conn_options)
 
-    def push_text(self, token: str) -> None:
-        # Only wire-ready input belongs in the SDK's trace, metrics and retry buffer.
-        # Keep possible split tags intact; forward ordinary whitespace after speech.
-        text = self._held + token
-        left = text.rfind("[", -_MAX_TAG_PREFIX)
-        self._held = ""
-        if left >= 0 and text[left:] in _TAG_PREFIXES:
-            text, self._held = text[:left], text[left:]
-        literal = _HELD_TAG_PATTERN.sub("", text)
-        if any(c.isalnum() for c in literal):
-            self._has_speech = True
-        elif not self._has_speech or literal != text:
-            self._held = text + self._held
-            return
-        super().push_text(text)
-
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        # _run is invoked again on SDK retries: never reuse a consumed tokenizer.
+        sentences = tokenize.blingfire.SentenceTokenizer(
+            min_sentence_len=1, stream_context_len=1, retain_format=True
+        ).stream()
+        input_done = asyncio.Event()
+        first_batch_chars = 0 if self._first_sentence_flush else None
+
+        async def forward_input() -> None:
+            nonlocal first_batch_chars
+            has_input = False
+            whitespace = ""
+            async for item in self._input_ch:
+                if isinstance(item, str):
+                    has_input = True
+                    if first_batch_chars is not None:
+                        first_batch_chars += sum(map(str.isalnum, item))
+                    # With retain_format a trailing space can look like a second sentence.
+                    # Carry it into the next chunk so "Dr. " does not end a sentence.
+                    text = whitespace + item
+                    content = text.rstrip()
+                    whitespace = text[len(content) :]
+                    if content:
+                        sentences.push_text(content)
+                elif has_input and not sentences.closed:
+                    # The SDK supports one nonempty segment per stream. Drain its tokenizer
+                    # on flush even if the caller leaves the input channel open for now.
+                    if whitespace:
+                        sentences.push_text(whitespace)
+                    sentences.end_input()
+            if not sentences.closed:
+                sentences.end_input()
+            input_done.set()
+
+        async def sentence_batches() -> AsyncGenerator[str | None, None]:
+            nonlocal first_batch_chars
+            has_pending = False
+            async for ev in sentences:
+                # A trailing dash or space does not start the next sentence.
+                early = (
+                    first_batch_chars is not None
+                    and not sentences.closed
+                    and first_batch_chars > sum(map(str.isalnum, ev.token))
+                )
+                first_batch_chars = None
+                yield ev.token
+                if early:
+                    yield None
+                has_pending = not early
+            if has_pending and not input_done.is_set():
+                yield None  # explicit SDK flush before end_input()
+            await input_done.wait()
+
+        async with aclosing(sentence_batches()) as batches:
+            tasks = [
+                asyncio.create_task(forward_input()),
+                asyncio.create_task(self._synthesize(output_emitter, batches)),
+            ]
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                await utils.aio.cancel_and_wait(*tasks)
+                await sentences.aclose()
+
+    async def _synthesize(
+        self, output_emitter: tts.AudioEmitter, batches: AsyncIterator[str | None]
+    ) -> None:
         request_id = str(uuid4())
         output_emitter.initialize(
             request_id=request_id,
@@ -466,11 +506,8 @@ class _WebSocketStream(tts.SynthesizeStream):
             mime_type="audio/pcm",
             stream=True,
         )
-        # A quiet turn needs neither a connection nor a synthesis attempt.
-        async for first in self._input_ch:
-            if isinstance(first, str):
-                break
-        else:
+        first = await anext(batches, None)
+        if first is None:
             return
         output_emitter.start_segment(segment_id=request_id)
         audio = _AudioSink(output_emitter, self._opts)
@@ -493,7 +530,7 @@ class _WebSocketStream(tts.SynthesizeStream):
                         if kind != "unknown":
                             raise _invalid("received a synthesis event before ready", request_id)
             self._acquire_time = asyncio.get_running_loop().time() - start
-            await self._exchange(ws, first, audio, output_emitter, request_id)
+            await self._exchange(ws, first, batches, audio, output_emitter, request_id)
         except asyncio.CancelledError:
             if ws is not None and not ws.closed:
                 with suppress(Exception):
@@ -530,78 +567,44 @@ class _WebSocketStream(tts.SynthesizeStream):
                     async with timeout(_CLEANUP_TIMEOUT):
                         await ws.close()
 
-    async def _batches(self, first: str) -> AsyncIterator[str | None]:
-        """Yield wire text and optional batch boundaries within one LiveKit segment."""
-        splitter = (
-            tokenize.blingfire.SentenceTokenizer(min_sentence_len=1, retain_format=True)
-            if self._first_sentence_flush
-            else None
-        )
-        pending = ""
-        item: str | tts.SynthesizeStream._FlushSentinel = first
-        while True:
-            if isinstance(item, str):
-                if splitter is None:
-                    yield item
-                else:
-                    pending += item
-                    # Don't introduce a prosody boundary inside an expressive passage.
-                    if "[" in pending:
-                        yield pending
-                        pending, splitter = "", None
-                    else:
-                        sentences = splitter.tokenize(pending)
-                        if len(sentences) > 1 and any(s.strip() for s in sentences[1:]):
-                            yield sentences[0]
-                            yield None
-                            yield pending[len(sentences[0]) :]
-                            pending, splitter = "", None
-            else:
-                if pending:
-                    yield pending
-                    pending, splitter = "", None
-                if not self._input_ch.closed:
-                    yield None
-            try:
-                item = await anext(self._input_ch)
-            except StopAsyncIteration:
-                return
-
     async def _exchange(
         self,
         ws: aiohttp.ClientWebSocketResponse,
         first: str,
+        batches: AsyncIterator[str | None],
         audio: _AudioSink,
         output: tts.AudioEmitter,
         request_id: str,
     ) -> None:
-        pending: deque[bool] = deque()
+        pending = 0
         progress = asyncio.Event()
         closing = closed = reading = final_expects_audio = False
 
         async def send() -> None:
-            nonlocal closing, final_expects_audio
-            dirty = False
-            async for item in self._batches(first):
+            nonlocal closing, final_expects_audio, pending
+            item: str | None = first
+            while True:
                 async with timeout(self._opts.request_timeout):
                     if item is None:
-                        if dirty:
-                            pending.append(final_expects_audio)
-                            progress.set()
-                            await ws.send_json({"event": "flush"})
-                            dirty = final_expects_audio = False
-                    elif item:
+                        pending += 1
+                        progress.set()
+                        await ws.send_json({"event": "flush"})
+                        final_expects_audio = False
+                    else:
                         self._mark_started()
                         await ws.send_json({"event": "text", "content": item})
-                        dirty = True
-                        final_expects_audio |= any(c.isalnum() for c in item)
+                        final_expects_audio = True
+                try:
+                    item = await anext(batches)
+                except StopAsyncIteration:
+                    break
             closing = True
             progress.set()
             async with timeout(self._opts.request_timeout):
                 await ws.send_json({"event": "close"})
 
         async def receive() -> None:
-            nonlocal closed, reading
+            nonlocal closed, reading, pending
             while True:
                 reading = True
                 progress.set()
@@ -617,13 +620,14 @@ class _WebSocketStream(tts.SynthesizeStream):
                 )
                 if kind == "flushed":
                     if pending:
-                        await audio.finish_batch(expected=pending.popleft())
+                        pending -= 1
+                        await audio.finish_batch(expected=True)
                     output.flush()
                 elif kind == "closed":
                     if not closing:
                         raise _invalid("session ended before close", request_id)
                     await audio.finish_batch(
-                        expected=final_expects_audio or any(pending), final=True
+                        expected=final_expects_audio or pending > 0, final=True
                     )
                     closed = True
                     progress.set()
@@ -745,9 +749,13 @@ class _AudioSink:
             raise APIConnectionError("BytePlus MP3 batch contained no decodable audio")
         # Keep the Ogg decoder open: an identification header in one batch can
         # be followed by audio pages in the next. Validate decoded samples at EOF.
-        has_audio = self._batch_has_bytes if self._format == "ogg_opus" else has_samples
-        if expected and (not has_audio or (final and not self.samples)):
-            raise APIConnectionError("BytePlus ended a spoken batch without audio")
+        # An empty batch has no payload to validate. Keep reading for the provider's
+        # final result; LiveKit checks for no audio if the entire request ends empty.
+        expected = expected and self._batch_has_bytes
+        if expected and (
+            (self._format != "ogg_opus" and not has_samples) or (final and not self.samples)
+        ):
+            raise APIConnectionError("BytePlus audio batch contained no decodable samples")
         if self._ogg:
             self._ogg_spoken_pending = (self._ogg_spoken_pending or expected) and not (
                 self._ogg_audio_in_batch

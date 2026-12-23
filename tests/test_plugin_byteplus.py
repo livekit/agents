@@ -13,7 +13,14 @@ from unittest.mock import AsyncMock, Mock
 import aiohttp
 import pytest
 
-from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, LanguageCode, tts
+from livekit.agents import (
+    APIConnectionError,
+    APIConnectOptions,
+    APIError,
+    APIStatusError,
+    LanguageCode,
+    tts,
+)
 from livekit.agents.types import NOT_GIVEN, USERDATA_TIMED_TRANSCRIPT
 from livekit.plugins.byteplus import TTS
 
@@ -278,6 +285,10 @@ async def test_default_stream_submits_one_livekit_segment(client: Mock) -> None:
     client.ws_connect.side_effect = [peer]
     async with TTS(http_session=client) as provider, provider.stream(conn_options=ONCE) as stream:
         assert provider.capabilities.streaming and not provider.capabilities.aligned_transcript
+        assert type(stream).push_text is tts.SynthesizeStream.push_text
+        assert type(stream).flush is tts.SynthesizeStream.flush
+        assert type(stream).end_input is tts.SynthesizeStream.end_input
+        stream.flush()  # No input yet: this does not consume the segment.
         stream.push_text("Good ")
         stream.push_text("morning.")
         stream.flush()
@@ -337,10 +348,10 @@ async def test_first_complete_sentence_plays_while_producer_is_open(client: Mock
         TTS(http_session=client, first_sentence_flush=True) as provider,
         provider.stream(conn_options=ONCE) as stream,
     ):
-        stream.push_text("Our appointment is with Dr.")
+        stream.push_text("Our appointment is with Dr. ")
         await asyncio.sleep(1)  # A pause at an abbreviation is not a sentence boundary.
         assert not any(m["event"] == "flush" for m in peer.sent)
-        stream.push_text(" Jones tomorrow. The clinic opens")
+        stream.push_text("Jones tomorrow. The clinic opens")
         first = await asyncio.wait_for(anext(stream), 2)
         assert bytes(first.frame.data).startswith(PCM[:2]) and not first.is_final
         stream.push_text(" at nine.")
@@ -348,30 +359,130 @@ async def test_first_complete_sentence_plays_while_producer_is_open(client: Mock
         rest = [ev async for ev in stream]
     assert rest[-1].is_final and all(ev.segment_id == first.segment_id for ev in rest)
     expected = "Our appointment is with Dr. Jones tomorrow. The clinic opens at nine."
-    assert peer.text.split() == expected.split()
+    assert peer.text == expected
+    assert next(m["content"] for m in peer.sent if m["event"] == "text").endswith("Jones tomorrow.")
+
+
+@pytest.mark.parametrize("early_flush", [False, True])
+async def test_stream_tokenizes_every_sentence_before_eof(client: Mock, early_flush: bool) -> None:
+    peer = Peer()
+    client.ws_connect.side_effect = [peer]
+    provider = TTS(http_session=client, first_sentence_flush=early_flush)
+    async with provider, provider.stream(conn_options=ONCE) as stream:
+        for part in ("[hap", "py]第一", "句。第", "二句。", "第三", "句。"):
+            stream.push_text(part)
+        await asyncio.sleep(1)
+        assert [m["content"] for m in peer.sent if m["event"] == "text"] == [
+            "[happy]第一句。",
+            "第二句。",
+        ]
+        assert sum(m["event"] == "flush" for m in peer.sent) == int(early_flush)
+        stream.end_input()
+        assert_pcm([ev async for ev in stream], PCM * (1 + int(early_flush)))
+    assert [m["content"] for m in peer.sent if m["event"] == "text"] == [
+        "[happy]第一句。",
+        "第二句。",
+        "第三句。",
+    ]
+    assert [m["event"] for m in peer.sent].count("close") == 1
 
 
 @pytest.mark.parametrize("tag", ["[laughs]", "[happy]", "[laughs] [happy]"])
-@pytest.mark.parametrize("speech", ["", "Let's begin."])
-async def test_isolated_directives_wait_for_speech(client: Mock, tag: str, speech: str) -> None:
+async def test_standalone_tag_forwards_provider_audio(client: Mock, tag: str) -> None:
     peer = Peer()
     client.ws_connect.side_effect = [peer]
     async with TTS(http_session=client) as provider, provider.stream(conn_options=ONCE) as stream:
-        for fragment in (" ", tag[:3], tag[3:], "\n"):
-            stream.push_text(fragment)
-        await asyncio.sleep(1)
-        assert not peer.text
-        if speech:
-            stream.push_text(speech)
+        stream.push_text(tag[:3])
+        stream.push_text(tag[3:])
         stream.end_input()
-        events = [ev async for ev in stream]
-    if speech:
-        assert peer.text == f" {tag}\n{speech}"
-        assert_pcm(events)
-    else:
-        assert not events and not peer.text
-        client.ws_connect.assert_not_called()
-    client.post.assert_not_called()
+        assert_pcm([ev async for ev in stream])
+    assert peer.text == tag
+    client.ws_connect.assert_awaited_once()
+
+
+@pytest.mark.parametrize("text", ["[happy]", "Hello"])
+async def test_ws_preserves_provider_error_after_empty_flush(client: Mock, text: str) -> None:
+    failure = {
+        "event": "error",
+        "error": {
+            "code": "invalid_text",
+            "message": "Input rejected by provider",
+            "request_id": "remote-id",
+        },
+    }
+
+    def reply(peer: Peer, command: str, _text: str) -> None:
+        peer.emit(final("FLUSHED") if command == "flush" else failure)
+
+    peer = Peer(reply)
+    client.ws_connect.side_effect = [peer]
+    async with TTS(http_session=client) as provider, provider.stream(conn_options=ONCE) as stream:
+        stream.push_text(text)
+        stream.flush()
+        await asyncio.sleep(1)
+        stream.end_input()
+        with pytest.raises(APIStatusError, match="Input rejected by provider") as error:
+            _ = [ev async for ev in stream]
+    assert peer.text == text and [m["event"] for m in peer.sent] == [
+        "init",
+        "text",
+        "flush",
+        "close",
+    ]
+    assert error.value.body == failure
+    assert (error.value.status_code, error.value.request_id) == (400, "remote-id")
+
+
+@pytest.mark.parametrize("text", ["[laughs]", "Hello"])
+async def test_ws_empty_closed_response_uses_sdk_no_audio_check(client: Mock, text: str) -> None:
+    peer = Peer(lambda p, _command, _text: p.emit(final("CLOSED")))
+    client.ws_connect.side_effect = [peer]
+    async with TTS(http_session=client) as provider, provider.stream(conn_options=ONCE) as stream:
+        stream.push_text(text)
+        stream.end_input()
+        with pytest.raises(APIError, match="no audio frames were pushed") as error:
+            _ = [ev async for ev in stream]
+    assert peer.text == text and error.value.body is None
+
+
+async def test_tokenizer_drains_trailing_tag_on_end_input(client: Mock) -> None:
+    peer = Peer()
+    client.ws_connect.side_effect = [peer]
+    async with TTS(http_session=client) as provider, provider.stream(conn_options=ONCE) as stream:
+        stream.push_text("Good morning! ")
+        stream.push_text("[la")
+        await asyncio.sleep(1)
+        assert "[la" not in peer.text
+        stream.push_text("ughs]")
+        stream.end_input()
+        assert_pcm([ev async for ev in stream])
+    assert peer.text == "Good morning! [laughs]"
+    assert not any(m["event"] == "flush" for m in peer.sent)
+
+
+async def test_empty_stream_ends_without_a_connection(client: Mock) -> None:
+    async with TTS(http_session=client) as provider, provider.stream(conn_options=RETRY) as stream:
+        stream.flush()
+        stream.push_text(" \t\n")
+        stream.end_input()
+        assert [ev async for ev in stream] == []
+    client.ws_connect.assert_not_called()
+
+
+async def test_first_sentence_flush_keeps_trailing_directive_with_speech(client: Mock) -> None:
+    peer = Peer()
+    client.ws_connect.side_effect = [peer]
+    provider = TTS(http_session=client, first_sentence_flush=True)
+    async with provider, provider.stream(conn_options=ONCE) as stream:
+        stream.push_text("Hello! —")
+        await asyncio.sleep(1)
+        assert not any(m["event"] == "flush" for m in peer.sent)
+        stream.push_text("[la")
+        stream.push_text("ughs]")
+        stream.end_input()
+        assert_pcm([ev async for ev in stream])
+    assert not any(m["event"] == "flush" for m in peer.sent)
+    assert peer.text == "Hello! —[laughs]"
 
 
 async def check_retry_output(
@@ -412,14 +523,36 @@ async def test_ws_retry_only_before_playable_audio(client: Mock, playable: bool)
 
     first, second = Peer(limited), Peer()
     client.ws_connect.side_effect = [first, second]
+    chunks = ["[la", "ughs]", "Try ", "again."]
     async with TTS(http_session=client) as provider, provider.stream(conn_options=RETRY) as stream:
-        stream.push_text("Try ")
-        stream.push_text("again.")
+        for chunk in chunks:
+            stream.push_text(chunk)
         stream.end_input()
         await check_retry_output(stream, (lambda: first.emit(BUSY)) if playable else None)
     assert client.ws_connect.call_count == (1 if playable else 2)
-    assert first.text == "Try again."
-    assert second.text == ("" if playable else "Try again.")
+    sentences = ["[laughs]Try again."]
+    assert [m["content"] for m in first.sent if m["event"] == "text"] == sentences
+    assert [m["content"] for m in second.sent if m["event"] == "text"] == (
+        [] if playable else sentences
+    )
+
+
+async def test_retried_tokenizer_continues_with_new_input(client: Mock) -> None:
+    busy, ok = Peer(lambda p, _cmd, _txt: p.emit(BUSY)), Peer()
+    client.ws_connect.side_effect = [busy, ok]
+    provider = TTS(http_session=client, first_sentence_flush=True)
+    async with provider, provider.stream(conn_options=RETRY) as stream:
+        stream.push_text("First sentence. Second")
+        first = await asyncio.wait_for(anext(stream), 2)
+        stream.push_text(" sentence. Third sentence.")
+        stream.end_input()
+        assert_pcm([first, *[ev async for ev in stream]], PCM * 2)
+    assert busy.text == "First sentence."
+    assert [m["content"] for m in ok.sent if m["event"] == "text"] == [
+        "First sentence.",
+        " Second sentence.",
+        " Third sentence.",
+    ]
 
 
 async def test_information_events_are_ignored_before_ready_and_during_synthesis(
