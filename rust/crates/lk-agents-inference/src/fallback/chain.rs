@@ -386,10 +386,7 @@ impl<B: Backend> FallbackChain<B> {
         conn: &ApiConnectOptions,
         deadline: Option<Ts>,
     ) {
-        if self.stop.is_cancelled()
-            || deadline.is_some_and(|at| self.clock.now() >= at)
-            || B::input_drained(req)
-        {
+        if self.stop.is_cancelled() || deadline.is_some_and(|at| self.clock.now() >= at) {
             return;
         }
         let Some(generation) = self.free_probe_slot(index, slot) else { return };

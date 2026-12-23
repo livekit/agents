@@ -530,6 +530,7 @@ async fn ending_during_backoff_requires_audio_to_retry() {
             })
             .await;
             assert_eq!(backup.sess(0).frames.lock().len(), 1);
+            assert_eq!(primary.sessions(), 1, "only the backup can drain buffered audio");
             backup.end(0);
             assert!(within("EOF", source.next()).await.unwrap().is_none());
         } else if buffered {

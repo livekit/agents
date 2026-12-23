@@ -406,6 +406,10 @@ impl SttBackend {
         cx: &telemetry::Cx,
         stop: CancellationToken,
     ) -> Result<bool, ProviderError> {
+        // Only the serving stream receives queued audio. A new probe needs future input.
+        if tee.preroll.lock().ended {
+            return Ok(false);
+        }
         let (sink, mut source) =
             stream_reported(stt, *conn, self.clock.clone(), cx, language, None, ByChain)
                 .await?
