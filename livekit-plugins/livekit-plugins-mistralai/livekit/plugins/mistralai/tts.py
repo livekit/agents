@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
 from dataclasses import dataclass, replace
@@ -9,7 +10,7 @@ from typing import Any, Literal
 
 import httpx2  # mistralai raises httpx2.TimeoutException from its http client
 import numpy as np
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConcurrencyError, ConnectionClosed
 from websockets.protocol import State
 
 from livekit.agents import (
@@ -101,6 +102,9 @@ class TTS(tts.TTS):
             use_realtime=use_realtime,
         )
         self._client = client or Mistral(api_key=mistral_api_key)
+        self._closing = False
+        self._initialized = False
+        self._closing_ws: set[asyncio.Task[None]] = set()
         self._pool = utils.ConnectionPool[RealtimeSpeechConnection](
             connect_cb=self._connect_ws,
             close_cb=self._close_ws,
@@ -115,6 +119,7 @@ class TTS(tts.TTS):
             phoneme_hints=phoneme_hints,
             use_realtime=use_realtime,
         )
+        self._initialized = True
 
     @property
     def model(self) -> str:
@@ -160,7 +165,7 @@ class TTS(tts.TTS):
         ) or None
         resolved_realtime = use_realtime if is_given(use_realtime) else self._opts.use_realtime
 
-        session = (self._opts.model, self._session())
+        session = (self._opts.model, self._opts.use_realtime, self._session())
 
         if is_given(model):
             warn_if_deprecated_model(model)
@@ -181,11 +186,13 @@ class TTS(tts.TTS):
         self._opts.use_realtime = resolved_realtime
 
         self._capabilities.streaming = resolved_realtime
-        if session != (self._opts.model, self._session()):
+        if session != (self._opts.model, self._opts.use_realtime, self._session()):
             self._pool.invalidate()
+            if self._initialized:
+                self.prewarm()
 
     def prewarm(self) -> None:
-        if self._capabilities.streaming:
+        if self._capabilities.streaming and not self._closing:
             self._pool.prewarm()
 
     def synthesize(
@@ -201,7 +208,10 @@ class TTS(tts.TTS):
         return SynthesizeStream(tts=self, conn_options=conn_options)
 
     async def aclose(self) -> None:
+        self._closing = True
         await self._pool.aclose()
+        if self._closing_ws:
+            await asyncio.gather(*self._closing_ws, return_exceptions=True)
         await super().aclose()
 
     async def _acquire(self, timeout: float) -> RealtimeSpeechConnection:
@@ -210,6 +220,11 @@ class TTS(tts.TTS):
             if not conn.is_closed and conn._websocket.state is State.OPEN:
                 return conn
             self._pool.remove(conn)
+
+    def _discard(self, conn: RealtimeSpeechConnection) -> None:
+        """Drop a socket cut off mid-request (e.g. barge-in) and warm the next one."""
+        self._pool.remove(conn)
+        self.prewarm()
 
     async def _connect_ws(self, timeout: float) -> RealtimeSpeechConnection:
         cfg = self._client.sdk_configuration
@@ -254,7 +269,10 @@ class TTS(tts.TTS):
         return session
 
     async def _close_ws(self, conn: RealtimeSpeechConnection) -> None:
-        await conn.close()
+        """Run the closing handshake off the critical path so the next reply does not wait."""
+        task = asyncio.create_task(_close_quietly(conn))
+        self._closing_ws.add(task)
+        task.add_done_callback(self._closing_ws.discard)
 
 
 class ChunkedStream(tts.ChunkedStream):
@@ -340,12 +358,16 @@ class SynthesizeStream(tts.SynthesizeStream):
             stream=True,
         )
 
+        text = await self._next_text(until_flush=False)
+        if text is None:
+            return
+
         try:
             conn = await self._tts._acquire(self._conn_options.timeout)
             try:
-                await self._synthesize(conn, output_emitter)
+                await self._synthesize(conn, text, output_emitter)
             except BaseException:
-                self._tts._pool.remove(conn)
+                self._tts._discard(conn)
                 raise
             self._tts._pool.put(conn)
 
@@ -377,14 +399,11 @@ class SynthesizeStream(tts.SynthesizeStream):
             raise APIConnectionError() from e
 
     async def _synthesize(
-        self, conn: RealtimeSpeechConnection, output_emitter: tts.AudioEmitter
+        self, conn: RealtimeSpeechConnection, first_text: str, output_emitter: tts.AudioEmitter
     ) -> None:
-        text = await self._next_text(until_flush=False)
-        if text is None:
-            return
-
         output_emitter.start_segment(segment_id=utils.shortuuid())
         input_tokens = output_tokens = 0
+        text: str | None = first_text
 
         while text is not None:
             flushed = asyncio.Event()
@@ -515,6 +534,20 @@ class SynthesizeStream(tts.SynthesizeStream):
 
 class _AppendDue:
     """Marker returned when the coalescing window elapses with no further queued input."""
+
+
+async def _close_quietly(conn: RealtimeSpeechConnection) -> None:
+    reader = asyncio.create_task(_drain_ws(conn))
+    try:
+        await conn.close()
+    finally:
+        await utils.aio.gracefully_cancel(reader)
+
+
+async def _drain_ws(conn: RealtimeSpeechConnection) -> None:
+    with contextlib.suppress(ConnectionClosed, ConcurrencyError):
+        async for _ in conn._websocket:
+            pass
 
 
 class _Float32ToInt16:
