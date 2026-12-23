@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import pytest
 
-from livekit.agents import APIConnectionError, APITimeoutError
+from livekit.agents import APIConnectionError, APIStatusError, APITimeoutError
+from livekit.agents._exceptions import parse_retry_after, retry_after_from_headers
 
 pytestmark = pytest.mark.unit
 
@@ -105,3 +106,65 @@ def test_raise_from_populates_the_message() -> None:
             raise APIConnectionError(retryable=False) from e
 
     assert str(exc_info.value) == "Connection error. (caused by OSError: connection reset by peer)"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("5", 5.0),
+        (" 12 ", 12.0),
+        ("1.5", 1.5),
+        ("0", 0.0),
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("-5", None),
+        ("nan", None),
+        ("inf", None),
+        ("-inf", None),
+        ("not-a-date", None),
+    ],
+)
+def test_parse_retry_after_delta_and_invalid(raw: str | None, expected: float | None) -> None:
+    assert parse_retry_after(raw, now=1_700_000_000.0) == expected
+
+
+def test_parse_retry_after_http_date() -> None:
+    # Wed, 15 Nov 2023 00:00:10 GMT == 1700006410.0
+    now = 1_700_006_400.0
+    assert parse_retry_after("Wed, 15 Nov 2023 00:00:10 GMT", now=now) == pytest.approx(10.0)
+    # Past HTTP-date clamps to 0.0
+    assert parse_retry_after("Wed, 15 Nov 2023 00:00:00 GMT", now=now + 60.0) == 0.0
+
+
+def test_retry_after_from_headers() -> None:
+    now = 1_700_006_400.0
+    assert retry_after_from_headers({"Retry-After": "7"}, status_code=429, now=now) == 7.0
+    assert retry_after_from_headers({"retry-after": "3"}, status_code=503, now=now) == 3.0
+    assert retry_after_from_headers(
+        {"Retry-After": "Wed, 15 Nov 2023 00:00:10 GMT"}, status_code=503, now=now
+    ) == pytest.approx(10.0)
+    assert retry_after_from_headers({"retry-after-ms": "2500"}, status_code=429, now=now) == 2.5
+    # Standard Retry-After takes precedence over retry-after-ms when both are present
+    assert (
+        retry_after_from_headers(
+            {"Retry-After": "4", "retry-after-ms": "2500"}, status_code=429, now=now
+        )
+        == 4.0
+    )
+    # Non-429/503 status codes ignore Retry-After
+    assert retry_after_from_headers({"Retry-After": "10"}, status_code=500, now=now) is None
+    assert retry_after_from_headers({"Retry-After": "10"}, status_code=400, now=now) is None
+    assert retry_after_from_headers(None, status_code=429, now=now) is None
+
+
+def test_api_status_error_retry_after_attribute() -> None:
+    plain = APIStatusError("boom", status_code=500)
+    assert plain.retry_after is None
+    assert "retry_after" not in str(plain)
+    assert "retry_after" not in repr(plain)
+
+    limited = APIStatusError("rate limited", status_code=429, retry_after=12.5)
+    assert limited.retry_after == 12.5
+    assert "retry_after=12.5" in str(limited)
+    assert "retry_after=12.5" in repr(limited)

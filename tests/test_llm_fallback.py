@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 from collections import deque
 from typing import Any
 
@@ -448,7 +449,7 @@ async def test_sticky_retries_from_primary_when_all_models_are_unavailable() -> 
 async def test_sticky_keeps_model_that_succeeds_after_all_models_failed() -> None:
     primary = _ScriptedLLM("primary", [APITimeoutError()] * 3 + ["recovery"])
     fallback = _ScriptedLLM("fallback", [APITimeoutError()] * 2)
-    adapter = FallbackAdapter([primary, fallback], sticky=True)
+    adapter = FallbackAdapter([primary, fallback], sticky=True, recovery_delay=0)
     try:
         with pytest.raises(APIConnectionError):
             await adapter.chat(chat_ctx=ChatContext.empty()).collect()
@@ -571,7 +572,7 @@ async def test_sticky_older_success_replaces_failed_newer_selection(newer_recove
     last = _ScriptedLLM(
         "last", ["last", APITimeoutError(), "recovery" if newer_recovers else APITimeoutError()]
     )
-    adapter = FallbackAdapter([primary, middle, last], sticky=True)
+    adapter = FallbackAdapter([primary, middle, last], sticky=True, recovery_delay=0)
     finish = asyncio.Event()
     try:
         response = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
@@ -728,3 +729,448 @@ async def test_prewarm_forwards_event_loop() -> None:
     finally:
         supplied_loop.close()
         await fallback_adapter.aclose()
+
+
+def _loop_time() -> float:
+    return asyncio.get_running_loop().time()
+
+
+@pytest.mark.parametrize("option", ["recovery_delay", "max_recovery_delay"])
+@pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf")])
+def test_recovery_delays_must_be_finite_and_not_negative(option: str, value: float) -> None:
+    kwargs: dict[str, Any] = {option: value}
+    with pytest.raises(ValueError, match=option):
+        FallbackAdapter([FakeLLM()], **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("delay", "max_delay", "expected"),
+    [
+        (1.0, 30.0, [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]),
+        (0.5, 4.0, [0.5, 1.0, 2.0, 4.0, 4.0]),
+        (5.0, 2.0, [2.0, 2.0]),
+        (0.0, 30.0, [0.0, 0.0]),
+    ],
+)
+def test_recovery_backoff_progression_cap_and_overflow_safety(
+    delay: float, max_delay: float, expected: list[float]
+) -> None:
+    adapter = FallbackAdapter([FakeLLM()], recovery_delay=delay, max_recovery_delay=max_delay)
+    seen: list[float] = []
+    window = 0.0
+    for _ in expected:
+        window = adapter._next_recovery_window(window)
+        seen.append(window)
+    assert seen == expected
+
+    # Prolonged outage (> 1,024 failures) never overflows and remains saturated at cap.
+    for _ in range(2_000):
+        window = adapter._next_recovery_window(window)
+    assert window == (0.0 if delay == 0.0 else max_delay)
+
+
+def test_recovery_backoff_equal_jitter_bounds() -> None:
+    adapter = FallbackAdapter([FakeLLM()], recovery_delay=1.0, max_recovery_delay=30.0)
+    adapter._random = lambda: 0.0
+    assert adapter._jittered(16.0) == 8.0
+    adapter._random = lambda: 0.5
+    assert adapter._jittered(16.0) == 12.0
+    adapter._random = lambda: 1.0
+    assert adapter._jittered(16.0) == 16.0
+
+    adapter._random = random.random
+    samples = [adapter._jittered(8.0) for _ in range(1_000)]
+    assert all(4.0 <= sample < 8.0 for sample in samples)
+
+
+async def test_recovery_backoff_exponential_progression_and_cap() -> None:
+    primary = _ScriptedLLM("primary", [APITimeoutError()] * 10)
+    fallback = _ScriptedLLM("fallback", [])
+    adapter = FallbackAdapter(
+        [primary, fallback],
+        recovery_delay=1.0,
+        max_recovery_delay=4.0,
+    )
+    adapter._random = lambda: 1.0
+    status = adapter._status[0]
+    try:
+        # Turn 1: primary fails, fallback answers, immediate probe 1 fails -> window=1.0s.
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        await _wait_for_recovery(adapter)
+        assert not status.available
+        assert primary.requests == 2
+        assert status.recovery_window == 1.0
+        assert status.next_check_at == pytest.approx(_loop_time() + 1.0, abs=0.01)
+
+        # Inside 1.0s window: turns skip recovery probes completely.
+        await asyncio.sleep(0.5)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        assert primary.requests == 2
+
+        # After 1.0s elapses: probe 2 runs and fails -> window doubles to 2.0s.
+        await asyncio.sleep(0.6)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 3
+        assert status.recovery_window == 2.0
+        assert status.next_check_at == pytest.approx(_loop_time() + 2.0, abs=0.01)
+
+        # Inside 2.0s window: still skipped.
+        await asyncio.sleep(1.5)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        assert primary.requests == 3
+
+        # After 2.0s elapses: probe 3 runs and fails -> window caps at 4.0s.
+        await asyncio.sleep(0.6)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 4
+        assert status.recovery_window == 4.0
+
+        # After 4.0s elapses: probe 4 runs and fails -> remains capped at 4.0s.
+        await asyncio.sleep(4.1)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 5
+        assert status.recovery_window == 4.0
+
+        # Time passing with no traffic starts no probes on its own.
+        await asyncio.sleep(10.0)
+        assert primary.requests == 5
+    finally:
+        await _close_retry_adapter(adapter)
+
+
+async def test_recovery_backoff_resets_after_recovery() -> None:
+    primary = _ScriptedLLM(
+        "primary",
+        [
+            APITimeoutError(),  # turn 1 fails
+            APITimeoutError(),  # probe 1 fails -> 1.0s
+            APITimeoutError(),  # probe 2 fails -> 2.0s
+            "recovered",  # probe 3 succeeds -> resets backoff
+            APITimeoutError(),  # later failure
+            "recovered-again",  # immediate probe succeeds (not blocked by old 2.0s window)
+        ],
+    )
+    fallback = _ScriptedLLM("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], recovery_delay=1.0, max_recovery_delay=30.0)
+    adapter._random = lambda: 1.0
+    status = adapter._status[0]
+    try:
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        await _wait_for_recovery(adapter)
+        assert status.recovery_window == 1.0
+
+        await asyncio.sleep(1.1)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        await _wait_for_recovery(adapter)
+        assert status.recovery_window == 2.0
+
+        await asyncio.sleep(2.1)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        await _wait_for_recovery(adapter)
+        assert status.available
+        assert (status.recovery_window, status.next_check_at) == (0.0, 0.0)
+        assert primary.requests == 4
+
+        # Subsequent failure probes immediately because backoff was reset.
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        await _wait_for_recovery(adapter)
+        assert status.available
+        assert primary.requests == 6
+    finally:
+        await _close_retry_adapter(adapter)
+
+
+async def test_recovery_delay_zero_disables_exponential_backoff() -> None:
+    primary = _ScriptedLLM(
+        "primary",
+        [APITimeoutError(), APITimeoutError(), APITimeoutError(), "recovered"],
+    )
+    fallback = _ScriptedLLM("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], recovery_delay=0)
+    try:
+        for expected_requests in (2, 3, 4):
+            res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+            assert res.text == "fallback"
+            await _wait_for_recovery(adapter)
+            assert primary.requests == expected_requests
+        assert adapter._status[0].available
+    finally:
+        await _close_retry_adapter(adapter)
+
+
+@pytest.mark.parametrize("status_code", [429, 503])
+async def test_recovery_honors_retry_after_on_initial_failure_and_probe(status_code: int) -> None:
+    primary = _ScriptedLLM(
+        "primary",
+        [
+            APIStatusError("rate limited", status_code=status_code, retry_after=5.0),
+            APIStatusError("still busy", status_code=status_code, retry_after=10.0),
+            "recovered",
+        ],
+    )
+    fallback = _ScriptedLLM("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], recovery_delay=1.0, max_recovery_delay=4.0)
+    adapter._random = lambda: 1.0
+    status = adapter._status[0]
+    try:
+        # Turn 1 fails with Retry-After=5.0 -> initial probe is deferred (not run immediately).
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        assert not status.available
+        assert primary.requests == 1
+
+        # At +2.0s (past recovery_delay=1.0, before Retry-After=5.0): still skipped.
+        await asyncio.sleep(2.0)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        assert primary.requests == 1
+
+        # Past +5.0s: probe 1 runs and fails with Retry-After=10.0, overriding max_recovery_delay=4.0.
+        await asyncio.sleep(3.1)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 2
+
+        # At +6.0s (past max_recovery_delay=4.0, before Retry-After=10.0): still skipped.
+        await asyncio.sleep(6.0)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        assert primary.requests == 2
+
+        # Past +10.0s: probe 2 runs and recovers.
+        await asyncio.sleep(4.1)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        await _wait_for_recovery(adapter)
+        assert status.available
+        assert (status.recovery_window, status.next_check_at) == (0.0, 0.0)
+        assert primary.requests == 3
+    finally:
+        await _close_retry_adapter(adapter)
+
+
+async def test_smaller_retry_after_does_not_shorten_backoff() -> None:
+    primary = _ScriptedLLM(
+        "primary",
+        [
+            APITimeoutError(),  # turn 1 fails
+            APITimeoutError(),  # probe 1 fails -> 2.0s
+            APIStatusError("busy", status_code=429, retry_after=1.0),  # probe 2 -> backoff is 4.0s
+            "recovered",
+        ],
+    )
+    fallback = _ScriptedLLM("fallback", [])
+    adapter = FallbackAdapter([primary, fallback], recovery_delay=2.0, max_recovery_delay=10.0)
+    adapter._random = lambda: 1.0
+    try:
+        await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 2
+
+        await asyncio.sleep(2.1)
+        await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        await _wait_for_recovery(adapter)
+        assert primary.requests == 3
+
+        # Retry-After=1.0 is shorter than the 4.0s backoff window -> must wait full 4.0s.
+        await asyncio.sleep(2.0)
+        await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert primary.requests == 3
+
+        await asyncio.sleep(2.1)
+        await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        await _wait_for_recovery(adapter)
+        assert adapter._status[0].available
+        assert primary.requests == 4
+    finally:
+        await _close_retry_adapter(adapter)
+
+
+async def test_retry_after_honored_through_wrapped_retry_exhaustion() -> None:
+    """When max_retry_per_llm > 0, LLMStream wraps exhausted errors in APIConnectionError from e."""
+    rate_limited_1 = APIStatusError("rate limited", status_code=429, retry_after=8.0)
+    rate_limited_2 = APIStatusError("still rate limited", status_code=429, retry_after=6.0)
+    # _ScriptedLLM consumes one response per chat() call (internal retries re-run the same stream).
+    primary = _ScriptedLLM("primary", [rate_limited_1, rate_limited_2, "recovered"])
+    fallback = _ScriptedLLM("fallback", [])
+    adapter = FallbackAdapter(
+        [primary, fallback],
+        max_retry_per_llm=1,
+        retry_interval=0.0,
+        recovery_delay=0.0,  # isolate Retry-After from exponential backoff
+    )
+    try:
+        # Turn 1 tries primary twice (initial + 1 retry) -> wrapped APIConnectionError from 429.
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        assert primary.requests == 1
+
+        # Inside the 8.0s Retry-After window: no recovery probe runs despite recovery_delay=0.
+        await asyncio.sleep(4.0)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        assert primary.requests == 1
+
+        # Past 8.0s: probe 1 runs (2 internal retries -> wrapped 429 with Retry-After=6.0).
+        await asyncio.sleep(4.1)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        await _wait_for_recovery(adapter)
+        assert not adapter._status[0].available
+        assert primary.requests == 2
+
+        # Inside probe 1's 6.0s Retry-After window: skipped.
+        await asyncio.sleep(3.0)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        assert primary.requests == 2
+
+        # Past 6.0s: probe 2 runs and recovers.
+        await asyncio.sleep(3.1)
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        await _wait_for_recovery(adapter)
+        assert adapter._status[0].available
+        assert primary.requests == 3
+    finally:
+        await _close_retry_adapter(adapter)
+
+
+async def test_recovery_probe_is_non_blocking_and_per_provider_independent() -> None:
+    slow_primary = _ScriptedLLM(
+        "primary",
+        [APIStatusError("429", status_code=429, retry_after=30.0), "primary-ok"],
+    )
+    secondary = _ScriptedLLM("secondary", [APITimeoutError(), "secondary-ok"])
+    tertiary = _ScriptedLLM("tertiary", [])
+    probe_gate = asyncio.Event()
+    adapter = FallbackAdapter(
+        [slow_primary, secondary, tertiary],
+        recovery_delay=1.0,
+        max_recovery_delay=30.0,
+    )
+    try:
+        # Turn 1: primary fails with 30s Retry-After (deferred), secondary fails and launches
+        # a background probe blocked on probe_gate; turn returns immediately from tertiary.
+        secondary.finish = probe_gate
+        t0 = _loop_time()
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "tertiary"
+        assert _loop_time() - t0 < 0.1
+        assert slow_primary.requests == 1
+        assert secondary.requests == 2  # failed request + in-flight probe
+
+        # While secondary's probe is still blocked, another turn still completes immediately
+        # without launching a duplicate probe or waiting on secondary.
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "tertiary"
+        assert slow_primary.requests == 1
+        assert secondary.requests == 2
+
+        # Unblock secondary's probe: secondary recovers independently of primary's 30s backoff.
+        secondary.finish = None
+        probe_gate.set()
+        await _wait_for_recovery(adapter)
+        assert not adapter._status[0].available
+        assert adapter._status[1].available
+    finally:
+        probe_gate.set()
+        await _close_retry_adapter(adapter)
+
+
+async def test_all_unavailable_does_not_stall_during_backoff_and_resets_on_success() -> None:
+    primary = _ScriptedLLM(
+        "primary",
+        [
+            APIStatusError("429", status_code=429, retry_after=60.0),
+            "recovered",
+        ],
+    )
+    fallback = _ScriptedLLM(
+        "fallback",
+        [
+            APIStatusError("503", status_code=503, retry_after=60.0),
+            APITimeoutError(),
+        ],
+    )
+    adapter = FallbackAdapter([primary, fallback], recovery_delay=60.0, max_recovery_delay=60.0)
+    try:
+        with pytest.raises(APIConnectionError):
+            await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert all(not status.available for status in adapter._status)
+        assert adapter._status[0].next_check_at > _loop_time()
+
+        # Even inside the 60s Retry-After/backoff window, all-down still tries providers.
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "recovered"
+        assert (adapter._status[0].recovery_window, adapter._status[0].next_check_at) == (0.0, 0.0)
+    finally:
+        await _close_retry_adapter(adapter)
+
+
+async def test_all_unavailable_success_does_not_invalidate_in_flight_recovery_probe() -> None:
+    primary = _ScriptedLLM("primary", [APITimeoutError(), "probe-ok", "all-down-ok"])
+    fallback = _ScriptedLLM("fallback", [APITimeoutError(), APITimeoutError()])
+    probe_gate = asyncio.Event()
+    adapter = FallbackAdapter([primary, fallback], recovery_delay=1.0, max_recovery_delay=30.0)
+    try:
+        # Turn 1: primary fails and launches a background probe held on probe_gate;
+        # fallback also fails so all LLMs are unavailable.
+        primary.finish = probe_gate
+        with pytest.raises(APIConnectionError):
+            await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        primary.finish = None
+        probe_task = adapter._status[0].recovering_task
+        assert probe_task is not None and not probe_task.done()
+
+        # Turn 2: all-down request succeeds on primary while the probe is still in flight.
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "all-down-ok"
+
+        # Unblock the in-flight probe: it must still restore primary to available=True.
+        probe_gate.set()
+        await _wait_for_recovery(adapter)
+        assert adapter._status[0].available
+    finally:
+        probe_gate.set()
+        await _close_retry_adapter(adapter)
+
+
+async def test_aclose_cancels_in_flight_recovery_probe_and_blocks_new_ones() -> None:
+    primary = _ScriptedLLM("primary", [APITimeoutError(), "recovered"])
+    fallback = _ScriptedLLM("fallback", [])
+    hold = asyncio.Event()
+    adapter = FallbackAdapter([primary, fallback], recovery_delay=0.0)
+    try:
+        primary.finish = hold
+        res = await adapter.chat(chat_ctx=ChatContext.empty()).collect()
+        assert res.text == "fallback"
+        task = adapter._status[0].recovering_task
+        assert task is not None and not task.done()
+
+        await adapter.aclose()
+        assert task.done()
+        assert not adapter._status[0].available
+
+        # Calling _try_recovery after aclose does not schedule a new probe.
+        stream = adapter.chat(chat_ctx=ChatContext.empty())
+        stream._try_recovery(primary)  # type: ignore[attr-defined]
+        assert adapter._status[0].recovering_task is task
+        await stream.aclose()
+    finally:
+        hold.set()
+        await adapter.aclose()

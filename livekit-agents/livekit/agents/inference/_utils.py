@@ -10,7 +10,7 @@ import aiohttp
 
 from livekit import api
 
-from .._exceptions import APIStatusError, create_api_error_from_http
+from .._exceptions import APIStatusError, create_api_error_from_http, retry_after_from_headers
 from .._token_mode import INFERENCE_CLAIMS, token_mode_token
 from ..log import logger
 from ..types import NOT_GIVEN, NotGivenOr
@@ -99,6 +99,7 @@ def create_api_error_from_response(error: aiohttp.ClientResponseError) -> APISta
         status=error.status,
         request_id=headers.get(HEADER_REQUEST_ID),
         body={"category": category} if category else None,
+        retry_after=retry_after_from_headers(headers, status_code=error.status),
     )
     if _terminal_denial(headers):
         result.retryable = False
