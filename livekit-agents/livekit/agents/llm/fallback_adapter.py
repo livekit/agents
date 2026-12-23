@@ -333,7 +333,7 @@ class FallbackLLMStream(LLMStream):
                 extra_kwargs=self._extra_kwargs,
                 conn_options=dataclasses.replace(
                     self._conn_options,
-                    max_retry=self._fallback_adapter._max_retry_per_llm,
+                    max_retry=0 if check_recovery else self._fallback_adapter._max_retry_per_llm,
                     timeout=self._fallback_adapter._attempt_timeout,
                     retry_interval=self._fallback_adapter._retry_interval,
                 ),
@@ -434,25 +434,26 @@ class FallbackLLMStream(LLMStream):
                     or llm_status.available
                     or llm_status.recovery_generation != generation
                 ):
-                    # a sticky request restored it while this check ran; if it has failed
+                    # a completed request restored it while this check ran; if it has failed
                     # again since, that is a new episode this result says nothing about
                     return
                 self._fallback_adapter._record_recovery_failure(llm_status, e)
                 return
 
-            if self._fallback_adapter._closed:
-                return
-            if llm_status.recovery_generation != generation and not llm_status.available:
-                # restored and then failed again while this check ran: the newer failure stands
+            if (
+                self._fallback_adapter._closed
+                or llm_status.available
+                or llm_status.recovery_generation != generation
+            ):
+                # restored (and possibly failed again) while this check ran
                 return
             self._fallback_adapter._reset_recovery_backoff(llm_status)
-            if not llm_status.available:
-                llm_status.available = True
-                logger.info("LLM recovered", extra={"llm": llm.label})
-                self._fallback_adapter.emit(
-                    "llm_availability_changed",
-                    AvailabilityChangedEvent(llm=llm, available=True),
-                )
+            llm_status.available = True
+            logger.info("LLM recovered", extra={"llm": llm.label})
+            self._fallback_adapter.emit(
+                "llm_availability_changed",
+                AvailabilityChangedEvent(llm=llm, available=True),
+            )
 
         llm_status.recovering_task = asyncio.create_task(_recover_llm_task(llm))
 
@@ -463,7 +464,8 @@ class FallbackLLMStream(LLMStream):
         if all_failed:
             logger.error("all LLMs are unavailable, retrying")
 
-        for i in self._fallback_adapter._llm_order():
+        order = self._fallback_adapter._llm_order()
+        for pos, i in enumerate(order):
             llm = self._fallback_adapter._llm_instances[i]
             llm_status = self._fallback_adapter._status[i]
             if llm_status.available or all_failed:
@@ -485,20 +487,16 @@ class FallbackLLMStream(LLMStream):
                     # Restore this selection after concurrent failures without outranking
                     # a newer selection that has not failed.
                     llm_status.selection_id = max(llm_status.selection_id, attempt_id)
-                    if not self._fallback_adapter._closed:
-                        if self._fallback_adapter._sticky and not llm_status.available:
-                            llm_status.available = True
-                            self._fallback_adapter._reset_recovery_backoff(llm_status)
-                            self._fallback_adapter.emit(
-                                "llm_availability_changed",
-                                AvailabilityChangedEvent(llm=llm, available=True),
-                            )
-                        elif llm_status.recovery_window > 0 or llm_status.next_check_at > 0:
-                            # Do not bump recovery_generation here: the instance is still
-                            # marked unavailable, so an in-flight probe must still be able
-                            # to restore it upon succeeding.
-                            llm_status.recovery_window = 0.0
-                            llm_status.next_check_at = 0.0
+                    if not self._fallback_adapter._closed and not llm_status.available:
+                        llm_status.available = True
+                        self._fallback_adapter._reset_recovery_backoff(llm_status)
+                        self._fallback_adapter.emit(
+                            "llm_availability_changed",
+                            AvailabilityChangedEvent(llm=llm, available=True),
+                        )
+
+                    for other_idx in order[pos + 1 :]:
+                        self._try_recovery(self._fallback_adapter._llm_instances[other_idx])
 
                     # request-side attributes named the instance expected to serve; the
                     # response side names the one that did (from `llm`, not the adapter:
