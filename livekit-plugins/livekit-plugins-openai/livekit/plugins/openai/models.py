@@ -21,6 +21,7 @@ TTSVoices = Literal[
 ]
 DalleModels = Literal["dall-e-2", "dall-e-3"]
 ChatModels = Literal[
+    "gpt-6.3-astra",
     "gpt-6.2-astra",
     "gpt-6.2-sol",
     "gpt-6.1-sol",
@@ -270,6 +271,17 @@ XAIChatModels = Literal[
     "grok-2-1212",
 ]
 
+# The VLM Run gateway's chat models that accept text-only requests
+# (GET https://gateway.vlm.run/openai/models: task "chat" and capabilities.supports_text_only)
+VLMRunChatModels = Literal[
+    "qwen/qwen3.8-27b",
+    "qwen/qwen4-35b-a3b",
+    "qwen/qwen3.5-0.8b",
+    "google/gemma4-26b-a4b-it",
+    "google/diffusiongemma-26b-a4b-it",
+    "thinkingmachines/inkling-2-mini",
+]
+
 SambaNovaChatModels = Literal[
     "DeepSeek-R1-0528",
     "DeepSeek-V3-0324",
@@ -288,6 +300,7 @@ SambaNovaChatModels = Literal[
 
 def _supports_reasoning_effort(model: ChatModels | str) -> bool:
     return model in [
+        "gpt-6.3-astra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
         "gpt-6.1-sol",
@@ -333,7 +346,7 @@ _REASONING_EFFORT_NONE_MODELS: frozenset[str] = frozenset(
 
 # Lowest tier these accept is "low": they reject both "none" and "minimal".
 _REASONING_EFFORT_LOW_MODELS: frozenset[str] = frozenset(
-    {"gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"}
+    {"gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"}
 )
 
 # models that reject any reasoning_effort value but "none" once function tools are attached on
@@ -354,7 +367,7 @@ _REASONING_EFFORT_TOOL_REQUIRES_NONE_MODELS: frozenset[str] = frozenset(
 # models that reject function tools on /v1/chat/completions at every reasoning_effort ("none" is
 # not a supported value for them); they only take tools through the Responses API
 _TOOLS_REQUIRE_RESPONSES_API_MODELS: frozenset[str] = frozenset(
-    {"gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"}
+    {"gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"}
 )
 
 

@@ -1323,18 +1323,9 @@ class RealtimeSession(openai_rt.RealtimeSession):
         if isinstance(event.response.metadata, dict):
             client_event_id = event.response.metadata.get("client_event_id")
         if client_event_id and client_event_id in self._discarded_event_ids:
-            # A response that timed out or was interrupted before the server
-            # created it. The base handler cancels it and parks a discard
-            # marker in the generation slot so its trailing events are
-            # skipped. When a legitimate generation is already streaming,
-            # keep it in the slot instead. Its id is never assigned to
-            # _current_response_id, so every later event for this discarded
-            # response fails _is_stale_response_scoped_event and is dropped —
-            # no separate bookkeeping needed.
-            active = self._current_generation
+            # the base cancels it and keeps a streaming generation; its id never becomes
+            # _current_response_id, so the stale check drops its later events
             super()._handle_response_created(event)
-            if active is not None and not isinstance(active, openai_rt._DiscardedGeneration):
-                self._current_generation = active
             return
 
         if self._current_generation is not None:

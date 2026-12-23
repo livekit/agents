@@ -57,7 +57,7 @@ from .log import logger
 
 DEFAULT_BASE_URL = "wss://tts.us.assemblyai.com"
 # used when no `voice` is set and the language is English, or not set
-DEFAULT_VOICE = "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3"  # Audrey
+DEFAULT_VOICE = "aai-montgomery"
 # The model the server runs without `model_id`, in every language. Never sent: only
 # reported by `TTS.model` until a session's Begin names the model it runs.
 DEFAULT_MODEL = "assemblyai-tts-1-1"
@@ -98,8 +98,13 @@ _LANGUAGE_ALIASES = {
 # don't start a reply on a session about to be closed at its `expires_at` (3008)
 _EXPIRY_MARGIN = 60.0
 
-# how long the end of a segment waits for the WordBoundaries trailing its FlushDone
-_WORD_BOUNDARIES_GRACE = 0.5
+# how long the end of a segment waits for the WordTimestamps trailing its FlushDone
+_WORD_TIMESTAMPS_GRACE = 0.5
+
+# A request's word timings. A session that sends `word_timestamps` gets WordTimestamps;
+# servers that predate that name ignore it and send WordBoundaries, the same frame under
+# its earlier name.
+_WORD_TIMESTAMPS_FRAMES = ("WordTimestamps", "WordBoundaries")
 
 # For Error frames without `retryable`: a rejected credential, a bad parameter, frame or
 # voice, input sent / audio read at the wrong pace, a custom voice that is gone (3012) or
@@ -151,8 +156,8 @@ class TTS(tts.TTS):
         Args:
             voice: The voice, by its catalog ``id`` (a UUID): a voice from the library
                 (see https://www.assemblyai.com/docs/tts/voices) or a custom (cloned)
-                voice. A slug such as ``"aai-linda-3"`` also works, but slugs can change
-                and ids do not. Without a voice, Audrey speaks in English (and when
+                voice. A slug such as ``"aai-montgomery"`` also works, but slugs can change
+                and ids do not. Without a voice, Montgomery speaks in English (and when
                 ``language`` is not set); in another language, the server picks that
                 language's default voice. A custom voice can only be used on a host in
                 the data zone that created it, and only on a model it is ready on: a
@@ -350,7 +355,7 @@ class TTS(tts.TTS):
         params: dict[str, Any] = {
             "sample_rate": opts.sample_rate,
             "encoding": "pcm_s16le",
-            "word_boundaries": "true" if opts.word_timestamps else "false",
+            "word_timestamps": "true" if opts.word_timestamps else "false",
         }
         if (voice_id := _voice_id(opts)) is not None:
             # left out, the server speaks the language's default voice
@@ -426,7 +431,7 @@ class TTS(tts.TTS):
             # unless update_options() changed the options while this session opened
             self._session_model = session_model
 
-        if opts.word_timestamps and not conn.word_boundaries:
+        if opts.word_timestamps and not conn.word_timestamps:
             logger.warning(
                 "AssemblyAI TTS cannot supply word timings for this session, "
                 "the transcript will be paced per sentence",
@@ -639,7 +644,7 @@ class _StreamRun:
         self._timeout = stream._conn_options.timeout
         self._bytes_per_second = stream._opts.sample_rate * 2  # pcm_s16le, mono
         self._push_transcript = stream._opts.word_timestamps
-        self._word_timings = stream._opts.word_timestamps and conn.word_boundaries
+        self._word_timings = stream._opts.word_timestamps and conn.word_timestamps
         # requests in send order: the n-th one gets flush_id `listener.base_flush_id + n`
         self._requests: list[_Request] = []
         self._num_done = 0
@@ -683,7 +688,7 @@ class _StreamRun:
                         break
                     # Nothing outstanding: wait for the next sentence without a timeout,
                     # since the LLM may still be thinking, but keep reading meanwhile, so
-                    # the finished sentences' trailing WordBoundaries reach the transcript
+                    # the finished sentences' trailing WordTimestamps reach the transcript
                     # while they play.
                     progress.clear()
                     item = await self._recv_until(progress)
@@ -718,13 +723,13 @@ class _StreamRun:
                     in_flight.release()
                     if not self._word_timings:
                         self._push_untimed(request)
-                elif kind == "WordBoundaries":
-                    self._push_word_boundaries(request, item)
+                elif kind in _WORD_TIMESTAMPS_FRAMES:
+                    self._push_word_timestamps(request, item)
 
             if started:
                 # release the buffered audio now; only the end of the segment waits for timings
                 self._emitter.flush()
-            await self._await_word_boundaries()
+            await self._await_word_timestamps()
             if started:
                 self._push_pending_separator()
                 self._emitter.end_segment()
@@ -764,12 +769,12 @@ class _StreamRun:
             return None
         return self._requests[index]
 
-    async def _await_word_boundaries(self) -> None:
-        """Give the trailing WordBoundaries frames a moment before the segment ends."""
+    async def _await_word_timestamps(self) -> None:
+        """Give the trailing WordTimestamps frames a moment before the segment ends."""
         if not self._word_timings:
             return
 
-        deadline = time.monotonic() + _WORD_BOUNDARIES_GRACE
+        deadline = time.monotonic() + _WORD_TIMESTAMPS_GRACE
         while any(self._awaiting_words(r) for r in self._requests):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -781,22 +786,22 @@ class _StreamRun:
             if isinstance(item, APIError):
                 # the audio is all delivered; only the timings are lost
                 logger.warning(
-                    "AssemblyAI TTS failed while waiting for word boundaries",
+                    "AssemblyAI TTS failed while waiting for word timestamps",
                     extra={ATTR_LK_ERROR: item},
                 )
                 break
-            if item.get("type") == "WordBoundaries" and (request := self._request_for(item)):
-                self._push_word_boundaries(request, item)
+            if item.get("type") in _WORD_TIMESTAMPS_FRAMES and (request := self._request_for(item)):
+                self._push_word_timestamps(request, item)
 
         for request in self._requests:
             self._push_untimed(request)
 
     @staticmethod
     def _awaiting_words(request: _Request) -> bool:
-        # a request that produced no audio gets no WordBoundaries
+        # a request that produced no audio gets no WordTimestamps
         return request.segment_offset is not None and not request.transcript_pushed
 
-    def _push_word_boundaries(self, request: _Request, item: dict[str, Any]) -> None:
+    def _push_word_timestamps(self, request: _Request, item: dict[str, Any]) -> None:
         if request.transcript_pushed or request.segment_offset is None:
             return
 
@@ -946,7 +951,11 @@ class _Connection:
         self.expires_at = (
             float(expires_at) if isinstance(expires_at, (int, float)) else time.time() + 3600
         )
-        self.word_boundaries = self.configuration.get("word_boundaries") is True
+        # servers that predate `word_timestamps` echo it as `word_boundaries`
+        self.word_timestamps = (
+            self.configuration.get("word_timestamps", self.configuration.get("word_boundaries"))
+            is True
+        )
 
         self._cancels_pending = 0
         self._listener: _Listener | None = None
@@ -1086,7 +1095,7 @@ class _Connection:
                 self._cancels_pending -= 1
             return
 
-        if kind not in ("Audio", "FlushDone", "WordBoundaries"):
+        if kind not in ("Audio", "FlushDone", *_WORD_TIMESTAMPS_FRAMES):
             return  # Begin, Termination, and frame types added later
 
         flush_id = data.get("flush_id")
@@ -1096,7 +1105,7 @@ class _Connection:
             # server sends nothing of theirs after it)
             return
         if listener.base_flush_id is None:
-            if kind == "WordBoundaries":
+            if kind in _WORD_TIMESTAMPS_FRAMES:
                 return  # trails the previous holder's last request
             # A previous holder either saw every one of its requests done or cancelled
             # them, so the first Audio or FlushDone is this holder's first request. Reading
@@ -1174,7 +1183,7 @@ def _language_name(language: str) -> str:
 def _voice_id(opts: _TTSOptions) -> str | None:
     """The `voice_id` to send, or None to let the server pick the language's default voice.
 
-    Without a voice, English (also when no language is set) is spoken with Audrey.
+    Without a voice, English (also when no language is set) is spoken with Montgomery.
     """
     if opts.voice is not None:
         return opts.voice
@@ -1220,7 +1229,7 @@ def _skip_spaces(text: str, pos: int) -> int:
 
 
 def _word_texts(text: str, units: list[str], separator: str) -> list[str]:
-    """The transcript text of each WordBoundaries unit of a request.
+    """The transcript text of each WordTimestamps unit of a request.
 
     `text` is the request's text as the input wrote it, which differs from the text sent
     only in whitespace. The server lists the units of the request's text verbatim and in

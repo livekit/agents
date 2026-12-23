@@ -18,12 +18,12 @@ from livekit.agents.inference import OverlappingSpeechEvent
 from livekit.agents.inference.interruption import (
     REMOTE_INFERENCE_TIMEOUT,
     AdaptiveInterruptionDetector,
+    AgentSpeechEndedEvent,
+    AgentSpeechStartedEvent,
     InterruptionDetectionError,
     InterruptionWebSocketStream,
-    _AgentSpeechEndedSentinel,
-    _AgentSpeechStartedSentinel,
-    _OverlapSpeechEndedSentinel,
-    _OverlapSpeechStartedSentinel,
+    OverlapSpeechEndedEvent,
+    OverlapSpeechStartedEvent,
 )
 from livekit.agents.types import NOT_GIVEN, APIConnectOptions, NotGivenOr
 from livekit.agents.utils import aio
@@ -64,8 +64,8 @@ def _audio_frame() -> rtc.AudioFrame:
 
 
 def _start_overlap(stream: InterruptionWebSocketStream) -> None:
-    stream.push_frame(_AgentSpeechStartedSentinel())
-    stream.push_frame(_OverlapSpeechStartedSentinel(speech_duration=0.0, started_at=time.time()))
+    stream.push_frame(AgentSpeechStartedEvent())
+    stream.push_frame(OverlapSpeechStartedEvent(speech_duration=0.0, started_at=time.time()))
 
 
 def _mock_ws(**attrs: object) -> MagicMock:
@@ -208,8 +208,8 @@ async def test_late_verdict_from_previous_agent_speech_is_ignored() -> None:
     try:
         old_request_id = await _send_overlap_audio(stream, ws)
         await asyncio.wait_for(_cached(old_request_id), timeout=1.0)
-        stream.push_frame(_OverlapSpeechEndedSentinel(ended_at=time.time(), agent_ended=True))
-        stream.push_frame(_AgentSpeechEndedSentinel())
+        stream.push_frame(OverlapSpeechEndedEvent(ended_at=time.time(), agent_ended=True))
+        stream.push_frame(AgentSpeechEndedEvent())
 
         new_request_id = await _send_overlap_audio(stream, ws)
         await asyncio.wait_for(_cached(new_request_id), timeout=1.0)
@@ -240,8 +240,8 @@ async def test_agent_speech_end_invalidates_a_blocked_send() -> None:
 
     try:
         request_id = await _send_overlap_audio(stream, ws)
-        stream.push_frame(_OverlapSpeechEndedSentinel(ended_at=time.time(), agent_ended=True))
-        stream.push_frame(_AgentSpeechEndedSentinel())
+        stream.push_frame(OverlapSpeechEndedEvent(ended_at=time.time(), agent_ended=True))
+        stream.push_frame(AgentSpeechEndedEvent())
         stream.end_input()
 
         async def _agent_speech_ended() -> None:

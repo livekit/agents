@@ -132,6 +132,9 @@ class WorkerPermissions:
     can_publish_data: bool = True
     can_update_metadata: bool = True
     can_publish_sources: list[models.TrackSource] = field(default_factory=list)
+    can_receive_sensitive_data: list[models.SensitivityClass] = field(
+        default_factory=list, kw_only=True
+    )
     hidden: bool = False
 
 
@@ -271,7 +274,8 @@ class ServerOptions:
     http_proxy: NotGivenOr[str | None] = NOT_GIVEN
     """HTTP proxy used to connect to the LiveKit server.
 
-    By default it uses ``HTTP_PROXY`` or ``HTTPS_PROXY`` from environment
+    By default it uses ``HTTPS_PROXY`` (else ``HTTP_PROXY``) from environment, and hosts listed in
+    ``NO_PROXY`` are reached directly. A proxy given here is used for every host.
     """
     multiprocessing_context: Literal["spawn", "forkserver"] = (
         "spawn" if not sys.platform.startswith("linux") else "forkserver"
@@ -388,6 +392,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
         self._mp_ctx = mp.get_context(multiprocessing_context)
         self._preload_modules = preload_modules or []
 
+        self._http_proxy_from_env = not is_given(http_proxy)
         if not is_given(http_proxy):
             http_proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
 
@@ -683,6 +688,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                 memory_warn_mb=self._job_memory_warn_mb,
                 memory_limit_mb=self._job_memory_limit_mb,
                 http_proxy=self._http_proxy or None,
+                http_proxy_from_env=self._http_proxy_from_env,
                 create_job_token=self._create_job_token,
             )
 
@@ -876,9 +882,10 @@ class AgentServer(utils.EventEmitter[EventTypes]):
             self._proc_pool.on("process_job_connected", _send_join_timing)
             await self._proc_pool.start()
 
-            self._http_session = aiohttp.ClientSession(
-                proxy=self._http_proxy or None,
-                connector=aiohttp.TCPConnector(ssl=http_context._create_ssl_context()),
+            self._http_session = http_context._create_session(
+                self._http_proxy or None,
+                self._http_proxy_from_env,
+                aiohttp.TCPConnector(ssl=http_context._create_ssl_context()),
             )
             if self._ws_url:
                 self._api = api.LiveKitAPI(
@@ -1215,7 +1222,6 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                     headers=headers,
                     params=params,
                     autoping=True,
-                    proxy=self._http_proxy or None,
                     heartbeat=HEARTBEAT_INTERVAL,
                 )
 
@@ -1229,6 +1235,7 @@ class AgentServer(utils.EventEmitter[EventTypes]):
                         can_publish_data=self._permissions.can_publish_data,
                         can_update_metadata=self._permissions.can_update_metadata,
                         can_publish_sources=self._permissions.can_publish_sources,
+                        can_receive_sensitive_data=self._permissions.can_receive_sensitive_data,
                         hidden=self._permissions.hidden,
                         agent=True,
                     )

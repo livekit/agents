@@ -268,7 +268,7 @@ class Qwen3SpeechStream(stt_module.SpeechStream):
             ws = await asyncio.wait_for(
                 self._backend._ensure_session().ws_connect(
                     self._backend._model_endpoint,
-                    headers={"Authorization": f"Api-Key {self._backend._api_key}"},
+                    headers={"Authorization": f"Bearer {self._backend._api_key}"},
                     autoping=False,
                 ),
                 timeout=self._conn_options.timeout,

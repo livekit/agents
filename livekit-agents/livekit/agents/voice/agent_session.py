@@ -109,6 +109,7 @@ from .turn import (
 )
 
 if TYPE_CHECKING:
+    from ..beta.guardrail import DecisionGuardrail
     from ..cli.tcp_console import TcpAudioInput, TcpAudioOutput
     from ..inference import LLMModels, RealtimeModels, STTModels, TTSModels
     from ..llm import mcp
@@ -795,6 +796,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         self._amd: AMD | None = None
         self._turn_hooks: TurnHooks | None = None
 
+        # a DecisionGuardrail registers itself here; one per session
+        self._guardrail: DecisionGuardrail | None = None
+
     @property
     def amd(self) -> AMD | None:
         """The Answering Machine Detection (AMD) instance, or ``None`` if AMD is disabled."""
@@ -808,6 +812,11 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         if self._session_host is not None:
             self._session_host._on_amd_completed(event)
 
+    @property
+    def guardrail(self) -> DecisionGuardrail | None:
+        """The session's :class:`DecisionGuardrail`, or ``None`` if there is none."""
+        return self._guardrail
+
     def on(self, event: EventTypes, callback: Callable | None = None) -> Callable:
         if event == "metrics_collected" and callback is not None:
             logger.warning(
@@ -818,7 +827,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         return super().on(event, callback)
 
     def emit(self, event: EventTypes, arg: AgentEvent) -> None:
-        self._recorded_events.append(arg)
+        # Reports already include per-turn metrics and cumulative model usage.
+        if event not in ("metrics_collected", "session_usage_updated"):
+            self._recorded_events.append(arg)
         super().emit(event, arg)
 
     @property
@@ -1218,10 +1229,15 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
                 if self._session_host is not None:
                     await self._session_host.start()
-            except Exception as e:
-                trace_utils.record_exception(session_start_span, e)
-                # aclose skips a session that never started, so a failed start closes what it
+            except BaseException as e:
+                # a cancelled start is not a failure: the span records errors only
+                if isinstance(e, Exception):
+                    trace_utils.record_exception(session_start_span, e)
+                # aclose skips an unstarted session, so a failed or cancelled start closes what it
                 # opened; it takes back only its own I/O, RoomIO's endpoints and recorder wrappers
+                if run_state is not None and self._global_run_state is run_state:
+                    # a run no caller holds would make later runs look nested
+                    self._global_run_state = None
                 (
                     self.input.audio,
                     self.input.video,
@@ -1556,6 +1572,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         if self._rt_closing:
             await asyncio.wait(list(self._rt_closing))
 
+        # after the drain: speech still playing out keeps its guardrail checks
+        if self._guardrail is not None:
+            await self._guardrail.aclose()
+
         if self._agent_speaking_span:
             self._agent_speaking_span.end()
             self._agent_speaking_span = None
@@ -1824,6 +1844,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 allow_interruptions=allow_interruptions,
                 chat_ctx=chat_ctx,
                 input_details=InputDetails(modality=input_modality),
+                # typed input and run(): audio turns are checked when the turn completes
+                check_user_turn=bool(user_message),
             )
             if run_state:
                 run_state._watch_handle(handle)
@@ -1969,7 +1991,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             RuntimeError: If the AgentSession isn't running. With a realtime model and
                 ``skip_reply=False``, also if the reply can't be scheduled, for example
                 while the agent is draining. The audio buffer is already committed and
-                the transcript isn't flushed when this happens.
+                the transcript isn't flushed when this happens. With a guardrail's
+                ``on_user_turn`` checks, the reply is scheduled after the transcript is
+                flushed and checked: the returned future then raises this error with
+                ``return_handle=True``, and it is logged otherwise.
         """
         if self._activity is None:
             raise RuntimeError("AgentSession isn't running")
@@ -2633,7 +2658,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         return self._vad
 
     @property
-    def interruption_detection(self) -> NotGivenOr[Literal["adaptive", "vad"]]:
+    def interruption_detection(
+        self,
+    ) -> NotGivenOr[Literal["adaptive", "vad"] | inference.InterruptionDetector]:
         return self._interruption_detection
 
     # -- User changed input/output streams/sinks --

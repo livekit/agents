@@ -6,6 +6,7 @@ import json
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Literal
+from unittest.mock import Mock
 
 import aiohttp
 import pytest
@@ -387,6 +388,25 @@ async def _run_v2_stream(
         stream.push_frame(_silence(n))
     stream.end_input()
     return await _collect(stream)
+
+
+@pytest.mark.parametrize("model", ["whisper", "qwen3-asr", "streaming-v2"])
+async def test_websocket_uses_bearer_authentication(
+    model: Literal["whisper", "qwen3-asr", "streaming-v2"],
+) -> None:
+    ws_connect = Mock(side_effect=aiohttp.ClientConnectionError("connection closed"))
+    async with STT(
+        model=model,
+        api_key="test-key",
+        model_endpoint="wss://test.invalid/ws",
+        http_session=SimpleNamespace(closed=False, ws_connect=ws_connect),
+    ) as provider:
+        async with provider.stream(conn_options=APIConnectOptions(max_retry=0)) as stream:
+            with pytest.raises(APIConnectionError):
+                await anext(stream)
+
+    ws_connect.assert_called_once()
+    assert ws_connect.call_args.kwargs["headers"]["Authorization"] == "Bearer test-key"
 
 
 def _types(events: list[stt.SpeechEvent]) -> list[stt.SpeechEventType]:

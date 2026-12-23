@@ -1211,9 +1211,8 @@ async def test_tts_fallback_nests_instance_requests_directly(
             _ = [audio async for audio in stream]
     finally:
         for status in adapter._status:
-            for task in (status.recovering_synthesize_task, status.recovering_stream_task):
-                if task is not None:
-                    await asyncio.gather(task, return_exceptions=True)
+            if status.recovering_task is not None:
+                await asyncio.gather(status.recovering_task, return_exceptions=True)
         await adapter.aclose()
         await primary.aclose()
         await secondary.aclose()

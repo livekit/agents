@@ -26,7 +26,6 @@ from pathlib import Path
 
 # Plugins to exclude from type checking
 EXCLUDED_PLUGINS = [
-    "browser",
     "nvidia",
     "rtzr",
 ]

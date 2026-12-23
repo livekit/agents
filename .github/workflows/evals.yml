@@ -27,7 +27,7 @@ jobs:
           # local livekit-agents checkout rather than a published SDK.
           - example: drive_thru
             run: >-
-              uv run lk agent simulate text examples/drive_thru/agent.py
+              LIVEKIT_LEGACY_AUTH=1 uv run lk agent simulate text examples/drive_thru/agent.py
               --scenarios examples/drive_thru/scenarios.yaml
 
     runs-on: ubuntu-latest
