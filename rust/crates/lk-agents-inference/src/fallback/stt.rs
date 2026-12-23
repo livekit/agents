@@ -36,7 +36,6 @@ type InputProbe = (u64, Arc<dyn StreamInput<AudioFrame>>);
 /// installed by a later failover still gets it (the reference's hole at `stt:363-365`).
 /// Sinks are called with no lock held: a host STT's sink takes the GIL.
 pub struct InputTee {
-    stop: CancellationToken,
     main: Mutex<Option<Arc<dyn StreamInput<AudioFrame>>>>,
     probes: Mutex<Vec<InputProbe>>,
     next_id: AtomicU64,
@@ -69,7 +68,6 @@ struct Preroll {
 impl Default for InputTee {
     fn default() -> Self {
         InputTee {
-            stop: CancellationToken::new(),
             main: Mutex::new(None),
             probes: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(0),
@@ -259,6 +257,7 @@ pub enum SttReq {
     Stream {
         language: Option<LanguageCode>,
         tee: Arc<InputTee>,
+        probe_stop: CancellationToken,
         offset: Option<LegOffset>,
         cx: telemetry::Cx,
     },
@@ -323,7 +322,7 @@ impl Backend for SttBackend {
 
     fn live_input_stop(req: &SttReq) -> Option<&CancellationToken> {
         match req {
-            SttReq::Stream { tee, .. } => Some(&tee.stop),
+            SttReq::Stream { probe_stop, .. } => Some(probe_stop),
             SttReq::Batch { .. } => None,
         }
     }
@@ -357,7 +356,7 @@ impl Backend for SttBackend {
                     recognize_reported(stt, *conn, clock, cx, frames, language, ByChain).await?,
                 ))
             }
-            SttReq::Stream { language, tee, offset, cx } => {
+            SttReq::Stream { language, tee, offset, cx, .. } => {
                 let offset = offset.map(|o| o.at(self.clock.now()));
                 let (sink, source) =
                     stream_reported(stt, *conn, clock, cx, language.as_ref(), offset, ByChain)
@@ -699,11 +698,18 @@ impl Stt for FallbackStt {
         let language = language.cloned();
         let cx = cx.clone();
         Box::pin(async move {
-            let tee = Arc::new(InputTee { stop: self.chain.request_stop(), ..Default::default() });
+            let tee = InputTee::new();
+            let probe_stop = self.chain.request_stop();
             let opened = self.chain.clock().now();
             let offset =
                 start_time_offset.map(|start_time_offset| LegOffset { start_time_offset, opened });
-            let req = SttReq::Stream { language, tee: Arc::clone(&tee), offset, cx };
+            let req = SttReq::Stream {
+                language,
+                tee: Arc::clone(&tee),
+                probe_stop: probe_stop.clone(),
+                offset,
+                cx,
+            };
             let call = ChainCall {
                 conn_options: self.caller_conn,
                 accepted_at: opened,
@@ -711,7 +717,7 @@ impl Stt for FallbackStt {
             };
             let leg = Arc::new(SttLeg { tee: Arc::clone(&tee) });
             let source =
-                self.chain.serve_stream(req, call, leg, |_, _| {}, tee.stop.clone().drop_guard());
+                self.chain.serve_stream(req, call, leg, |_, _| {}, probe_stop.drop_guard());
             Ok(Some(lk_agents_abi::DuplexStream::new(
                 Box::new(TeeSink(tee)) as SttSink,
                 Box::new(source) as SttSource,

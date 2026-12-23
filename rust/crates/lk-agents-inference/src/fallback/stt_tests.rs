@@ -555,6 +555,24 @@ async fn ending_during_backoff_requires_audio_to_retry() {
 }
 
 #[tokio::test]
+async fn drained_input_starts_neither_a_probe_nor_a_backup() {
+    let primary = DuplexStt::new("primary", 0);
+    let backup = DuplexStt::new("backup", 0);
+    let fb = stt_chain(vec![primary.clone(), backup.clone()]);
+    let (sink, mut source) =
+        fb.stream(&lk_agents_abi::telemetry::Cx::NONE, None, None).await.unwrap().unwrap().split();
+    until("primary", || primary.sessions() == 1).await;
+    sink.end_input();
+    primary.send(0, Err(boom("disconnected")));
+    let error = within("original error", source.next()).await.unwrap_err();
+    assert_eq!(error.message(), "disconnected");
+    source.close(NO_DEADLINE).await;
+    fb.aclose();
+    assert_eq!(primary.sessions(), 1);
+    assert_eq!(backup.sessions(), 0);
+}
+
+#[tokio::test]
 async fn empty_replacement_eof_preserves_the_failure() {
     let primary = DuplexStt::new("primary", 0);
     let backup = DuplexStt::new("backup", 0);
