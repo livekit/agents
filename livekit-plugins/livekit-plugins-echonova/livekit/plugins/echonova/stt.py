@@ -39,6 +39,7 @@ import asyncio
 import json
 import time
 import weakref
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
@@ -87,6 +88,11 @@ _ROTATE_NOW_BEFORE = 15.0
 # A session the server ends this quickly is not an idle timeout: stop reconnecting.
 _QUICK_CLOSE_S = 2.0
 _MAX_QUICK_CLOSES = 3
+# Audio is held until its transcript arrives, to resend it when the server ends a
+# session early. The server transcribes a segment after 15 s at most.
+_MAX_HELD_AUDIO_S = 30.0
+# Transcript durations are rounded, so a segment counts as transcribed within this.
+_DURATION_TOLERANCE_S = 0.01
 
 _END_SEGMENT = json.dumps({"type": "end_segment"})
 _STOP = json.dumps({"type": "stop"})
@@ -362,6 +368,17 @@ class SpeechStream(stt.SpeechStream):
         # segment boundary (session limit approaching).
         self._rotate_now = asyncio.Event()
         self._rotate_at_boundary = False
+        # Audio is sent in frames of about 100 ms; a partial frame waits here, also
+        # across sessions.
+        self._audio_bstream = utils.audio.AudioByteStream(
+            sample_rate=opts.sample_rate,
+            num_channels=1,
+            samples_per_channel=opts.sample_rate // 10,
+        )
+        # Audio sent but not transcribed yet, and the offsets in it where a segment
+        # ended. A session the server ends early gets it again on the next session.
+        self._held_audio = bytearray()
+        self._held_segment_ends: deque[int] = deque()
         self._reset_session_state()
 
     def _reset_session_state(self) -> None:
@@ -373,6 +390,7 @@ class SpeechStream(stt.SpeechStream):
         self._rotating = False
         self._segment_audio = False  # audio was sent since the last end_segment
         self._made_progress = False  # a transcript arrived on this session
+        self._resent = 0.0  # seconds of held audio this session started with
         self._last_write = 0.0
         # Seconds of audio sent and reported as usage on this session. The provider
         # counts segment time from the session's first frame, as start_time_offset does.
@@ -573,20 +591,14 @@ class SpeechStream(stt.SpeechStream):
     async def _send_task(
         self, ws: aiohttp.ClientWebSocketResponse, drain_started: asyncio.Event
     ) -> None:
-        samples_per_chunk = self._opts.sample_rate // 10  # ~100 ms per binary frame
-        audio_bstream = utils.audio.AudioByteStream(
-            sample_rate=self._opts.sample_rate,
-            num_channels=1,
-            samples_per_channel=samples_per_chunk,
-        )
-
         async def send_audio(frames: list[rtc.AudioFrame]) -> None:
             for frame in frames:
                 audio = frame.data.tobytes()
                 if audio:
-                    self._audio_sent += frame.duration
-                    self._segment_audio = True
-                    await self._write(ws, audio)
+                    self._hold(audio)
+                    await self._send_audio(ws, audio)
+
+        await self._resend_held_audio(ws)
 
         async for data in self._input_ch:
             at_boundary = False
@@ -594,26 +606,84 @@ class SpeechStream(stt.SpeechStream):
                 if self._opts.language != self._session_language:
                     self._rotate_now.set()
             elif isinstance(data, rtc.AudioFrame):
-                await send_audio(audio_bstream.write(data.data.tobytes()))
+                await send_audio(self._audio_bstream.write(data.data.tobytes()))
             else:
-                await send_audio(audio_bstream.flush())
-                if self._segment_audio:
-                    self._segment_audio = False
-                    await self._write(ws, _END_SEGMENT)
+                await send_audio(self._audio_bstream.flush())
+                await self._end_segment(ws)
                 at_boundary = True
 
             if self._rotate_now.is_set() or (at_boundary and self._rotate_at_boundary):
                 # `stop` transcribes the remaining audio; the receiver drains to
                 # `session.ended` and the next session takes the queued input.
-                await send_audio(audio_bstream.flush())
+                await send_audio(self._audio_bstream.flush())
                 self._rotating = True
                 drain_started.set()
                 await self._write(ws, _STOP)
                 return
 
-        await send_audio(audio_bstream.flush())
+        await send_audio(self._audio_bstream.flush())
         drain_started.set()
         await self._write(ws, _STOP)
+
+    async def _send_audio(self, ws: aiohttp.ClientWebSocketResponse, audio: bytes) -> None:
+        self._audio_sent += len(audio) / (2 * self._opts.sample_rate)
+        self._segment_audio = True
+        await self._write(ws, audio)
+
+    async def _end_segment(self, ws: aiohttp.ClientWebSocketResponse, *, hold: bool = True) -> None:
+        """Ask for the open segment's transcript, when audio was sent since the last."""
+        if not self._segment_audio:
+            return
+        self._segment_audio = False
+        if hold and self._held_audio:
+            self._held_segment_ends.append(len(self._held_audio))
+        await self._write(ws, _END_SEGMENT)
+
+    def _hold(self, audio: bytes) -> None:
+        """Keep sent audio until its transcript arrives, within a bounded window."""
+        self._held_audio += audio
+        excess = len(self._held_audio) - int(_MAX_HELD_AUDIO_S * self._opts.sample_rate) * 2
+        if excess > 0:
+            self._release_held_audio(excess)
+
+    def _release_held_audio(self, size: int) -> None:
+        del self._held_audio[:size]
+        ends = [end - size for end in self._held_segment_ends if end > size]
+        self._held_segment_ends = deque(ends)
+
+    def _on_segment_transcribed(self, duration: float) -> None:
+        """Release the held audio a transcript covered, the oldest first."""
+        size = len(self._held_audio)
+        if duration > 0:
+            size = min(size, round(duration * self._opts.sample_rate) * 2)
+        ends = self._held_segment_ends
+        tolerance = round(_DURATION_TOLERANCE_S * self._opts.sample_rate) * 2
+        if ends and (duration <= 0 or size >= ends[0] - tolerance):
+            # the segment we ended (a longer segment is cut by the server at 15 s)
+            size = ends[0]
+        elif duration <= 0:
+            return
+        self._release_held_audio(size)
+
+    async def _resend_held_audio(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        """Send the audio the previous session took but never transcribed again.
+
+        A server restart (1001) or an idle close (4008) ends a session without
+        transcribing what it received, which can be the user's whole turn so far.
+        """
+        if not self._held_audio:
+            return
+        audio = bytes(self._held_audio)
+        ends = list(self._held_segment_ends)
+        self._resent = len(audio) / (2 * self._opts.sample_rate)
+        chunk = self._opts.sample_rate // 10 * 2
+        start = 0
+        for end in [*ends, len(audio)]:
+            for i in range(start, end, chunk):
+                await self._send_audio(ws, audio[i : min(i + chunk, end)])
+            if end in ends:
+                await self._end_segment(ws, hold=False)
+            start = end
 
     async def _control_task(
         self, ws: aiohttp.ClientWebSocketResponse, drain_started: asyncio.Event
@@ -675,6 +745,9 @@ class SpeechStream(stt.SpeechStream):
                 if data.get("reason") in _FAILED_SESSION_REASONS:
                     # a billing or upstream failure; the close code that follows says which
                     continue
+                if self._rotating or drain_started.is_set():
+                    # `stop` was answered: every segment was transcribed
+                    self._release_held_audio(len(self._held_audio))
                 if self._rotating:
                     self._end_session("rotate", reconnect)
                 elif drain_started.is_set():
@@ -708,6 +781,9 @@ class SpeechStream(stt.SpeechStream):
         self._mark_provider_progress()
         self._made_progress = True
         duration = _as_float(data.get("durationSeconds"))
+        self._on_segment_transcribed(duration)
+        # resent audio was spoken before the audio this session's clock starts at
+        offset = max(0.0, self.start_time_offset - self._resent)
         start = self._segment_floor
         end = min(start + duration, self._audio_sent) if duration > 0 else self._audio_sent
         self._segment_floor = max(end, start)
@@ -723,8 +799,8 @@ class SpeechStream(stt.SpeechStream):
                     stt.SpeechData(
                         language=_language_code(data.get("language"), self._opts.language),
                         text=text,
-                        start_time=self.start_time_offset + start,
-                        end_time=self.start_time_offset + self._segment_floor,
+                        start_time=offset + start,
+                        end_time=offset + self._segment_floor,
                         confidence=1.0,
                     )
                 ],

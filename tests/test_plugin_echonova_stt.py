@@ -547,6 +547,36 @@ async def test_upstream_error_retries(
     assert [e.recoverable for e in run.errors] == [True]
 
 
+@pytest.mark.parametrize("code", [1001, 4008])
+async def test_server_restart_mid_turn_resends_the_open_segment(
+    server: tuple[FakeEchoNova, str], http: aiohttp.ClientSession, code: int
+) -> None:
+    fake, _ = server
+    fake.texts = ["أولا", "ثانيا"]
+    stt = make_stt(http, server)
+    async with open_stream(stt) as run:
+        push(run.stream, 0.3)
+        run.stream.flush()
+        await wait_until(lambda: len(run.finals()) == 1, "the first final")
+        # the user keeps talking: 0.2 s is sent, 0.06 s waits for a full 100 ms frame
+        push(run.stream, 0.26)
+        await wait_until(
+            lambda: len(fake.sessions[0].audio) == int(0.5 * BYTES_PER_SECOND), "the open segment"
+        )
+        await fake.sessions[0].ws.close(code=code)
+        await wait_until(lambda: len(fake.sessions) == 2 and fake.sessions[1].started, "a session")
+        push(run.stream, 0.1)
+        run.stream.flush()  # VAD ends the turn
+        await wait_until(lambda: len(run.finals()) == 2, "the second final")
+
+    second = fake.sessions[1]
+    # the open segment again, without the segment already transcribed
+    assert len(second.audio) == int(0.36 * BYTES_PER_SECOND)
+    assert second.log.count("end_segment") == 1
+    assert run.finals() == ["أولا", "ثانيا"]
+    assert not run.errors
+
+
 @pytest.mark.parametrize(
     "code, status, message",
     [(4002, 402, "insufficient balance"), (4029, 402, "spending limit"), (1008, 500, "rejected")],
