@@ -9,17 +9,109 @@ from pydantic import BaseModel, TypeAdapter
 
 _T = TypeVar("_T")
 
-# Pure JSON Schema annotation keywords that carry metadata without constraining
-# accepted values. Safe to hoist from a single-ref `anyOf` branch onto an enclosing
-# nullable `anyOf` wrapper.
-_ANNOTATION_KEYWORDS = frozenset(
-    {"description", "examples", "deprecated", "readOnly", "writeOnly", "$comment"}
+# Standard JSON Schema validation, applicator, unevaluated, format, and reference
+# keywords that constrain accepted values. Keywords outside this set (e.g.
+# description, examples, deprecated, x-* custom extensions) are non-constraining
+# metadata: field-level siblings override resolved targets, and recursive `$ref`
+# wrappers may carry them alongside a single-branch `anyOf` without `allOf`.
+_CONSTRAINING_KEYWORDS = frozenset(
+    {
+        # Applicators, boolean logic, conditionals, and references
+        "$ref",
+        "$dynamicRef",
+        "$recursiveRef",
+        "allOf",
+        "anyOf",
+        "oneOf",
+        "not",
+        "if",
+        "then",
+        "else",
+        "dependentSchemas",
+        # Type and value assertions
+        "type",
+        "enum",
+        "const",
+        # Numeric validation
+        "multipleOf",
+        "maximum",
+        "exclusiveMaximum",
+        "minimum",
+        "exclusiveMinimum",
+        # String validation
+        "maxLength",
+        "minLength",
+        "pattern",
+        "format",
+        # Array validation and applicators
+        "items",
+        "prefixItems",
+        "additionalItems",
+        "unevaluatedItems",
+        "contains",
+        "minContains",
+        "maxContains",
+        "maxItems",
+        "minItems",
+        "uniqueItems",
+        # Object validation and applicators
+        "properties",
+        "patternProperties",
+        "additionalProperties",
+        "unevaluatedProperties",
+        "required",
+        "propertyNames",
+        "maxProperties",
+        "minProperties",
+        "dependentRequired",
+        "dependencies",
+    }
 )
-_METADATA_KEYWORDS = _ANNOTATION_KEYWORDS | {"title", "discriminator"}
+_STRUCTURAL_KEYS = frozenset({"$defs", "definitions"})
 _NON_SCHEMA_KEYS = frozenset({"$defs", "definitions", "default", "examples", "enum", "const"})
 _UPPER_INT_BOUNDS = ("maxLength", "maxItems", "maxProperties")
 _LOWER_INT_BOUNDS = ("minLength", "minItems", "minProperties")
+_INT_BOUND_TYPES = (
+    ("minLength", "maxLength", "string"),
+    ("minItems", "maxItems", "array"),
+    ("minProperties", "maxProperties", "object"),
+)
 _NUMERIC_BOUND_KEYS = frozenset({"minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum"})
+_RECURSIVE_ARRAY_BOUND_KEYS = frozenset({"minItems", "maxItems"})
+_TYPE_SPECIFIC_KEYWORDS: dict[str, frozenset[str]] = {
+    "string": frozenset({"minLength", "maxLength", "pattern", "format"}),
+    "array": frozenset(
+        {
+            "minItems",
+            "maxItems",
+            "items",
+            "prefixItems",
+            "additionalItems",
+            "unevaluatedItems",
+            "contains",
+            "minContains",
+            "maxContains",
+            "uniqueItems",
+        }
+    ),
+    "object": frozenset(
+        {
+            "minProperties",
+            "maxProperties",
+            "properties",
+            "required",
+            "additionalProperties",
+            "patternProperties",
+            "propertyNames",
+            "unevaluatedProperties",
+            "dependentRequired",
+            "dependentSchemas",
+            "dependencies",
+        }
+    ),
+    "number": _NUMERIC_BOUND_KEYS | {"multipleOf"},
+    "integer": _NUMERIC_BOUND_KEYS | {"multipleOf"},
+}
 _UNSET = object()
 
 
@@ -102,7 +194,9 @@ def _ensure_strict_json_schema(
             )
 
     typ = json_schema.get("type")
-    if typ == "object" and "additionalProperties" not in json_schema:
+    if (
+        typ == "object" or (is_list(typ) and "object" in typ)
+    ) and "additionalProperties" not in json_schema:
         json_schema["additionalProperties"] = False
 
     # object types
@@ -221,11 +315,13 @@ def _ensure_strict_json_schema(
         # preparation (_prepare_function_arguments) swaps a returned null back for the
         # field's default. Response formats stay faithful: the model must produce a value.
         if null_sentinel_for_defaults:
-            # If `$ref` carries constraining siblings (e.g. `anyOf` / `allOf`), resolve
-            # the `$ref` intersection first so the null sentinel wraps the entire
+            # If `$ref` carries constraining siblings (e.g. `anyOf` / `allOf` / bounds),
+            # resolve the `$ref` intersection first so the null sentinel wraps the entire
             # constrained schema rather than breaking nullability or dropping siblings.
-            if "$ref" in json_schema and not (
-                (json_schema.keys() - {"$ref"}) <= _ANNOTATION_KEYWORDS
+            if "$ref" in json_schema and any(
+                k in _CONSTRAINING_KEYWORDS or k in _STRUCTURAL_KEYS
+                for k in json_schema
+                if k != "$ref"
             ):
                 deferred_null_sentinel = True
             else:
@@ -249,23 +345,40 @@ def _ensure_strict_json_schema(
         if _ref_reaches_any(root=root, ref=ref, targets=resolving_refs):
             # Inlining a recursive `$ref` would recurse infinitely or create a Python
             # reference cycle. Strict mode forbids siblings on `$ref` itself and forbids
-            # `allOf`. Annotation-only siblings can live on a single-branch `anyOf`
-            # wrapper around the bare `$ref`; constraining siblings cannot be represented
-            # faithfully in OpenAI strict mode without `allOf`.
+            # `allOf`. Non-constraining metadata siblings can live on a single-branch `anyOf`
+            # wrapper around the bare `$ref`, and supported array bounds (`minItems`/`maxItems`)
+            # on a recursive array `$ref` can live on a typed single-branch `anyOf` wrapper;
+            # other constraining siblings cannot be represented faithfully without `allOf`.
             json_schema.pop("$ref")
             if json_schema.get("anyOf") == [{"$ref": ref}]:
                 json_schema.pop("anyOf")
-            constraining = sorted(
-                k
-                for k in json_schema
-                if k not in _ANNOTATION_KEYWORDS and k not in ("$defs", "definitions")
-            )
+            constraining = sorted(k for k in json_schema if k in _CONSTRAINING_KEYWORDS)
             if constraining:
-                raise ValueError(
-                    f"Cannot represent recursive $ref {ref!r} with constraining sibling "
-                    f"keywords {constraining} in strict JSON schema without allOf; path={path}"
-                )
-            json_schema["anyOf"] = [{"$ref": ref}]
+                target = _resolve_ref_target(root=root, ref=ref)
+                if (
+                    target is not None
+                    and target.get("type") == "array"
+                    and set(constraining) <= (_RECURSIVE_ARRAY_BOUND_KEYS | {"type"})
+                ):
+                    if (
+                        "type" in json_schema
+                        and _intersect_types("array", json_schema["type"]) != "array"
+                    ):
+                        raise ValueError(
+                            f"Cannot represent recursive $ref {ref!r} with constraining sibling "
+                            f"keywords {constraining} in strict JSON schema without allOf; "
+                            f"path={path}"
+                        )
+                    _validate_recursive_array_bounds(json_schema, target)
+                    json_schema["type"] = "array"
+                    json_schema["anyOf"] = [{"$ref": ref}]
+                else:
+                    raise ValueError(
+                        f"Cannot represent recursive $ref {ref!r} with constraining sibling "
+                        f"keywords {constraining} in strict JSON schema without allOf; path={path}"
+                    )
+            else:
+                json_schema["anyOf"] = [{"$ref": ref}]
         else:
             # Pop `$ref` before merging so a chained `$ref` inside `resolved` survives,
             # deep-copy `resolved` so inlining never mutates or aliases `$defs`, and
@@ -310,31 +423,39 @@ def _ensure_strict_json_schema(
                 and len(inner_any_of[0]) == 1
             ):
                 siblings = {k: v for k, v in non_null.items() if k != "anyOf"}
-                if siblings.keys() <= _ANNOTATION_KEYWORDS and not any(
-                    k in json_schema for k in siblings
-                ):
+                if not any(
+                    k in _CONSTRAINING_KEYWORDS or k in _STRUCTURAL_KEYS for k in siblings
+                ) and not any(k in json_schema for k in siblings):
                     json_schema.update(siblings)
                     json_schema[union_key] = [
                         inner_any_of[0] if item is non_null else item for item in variants
                     ]
                     break
 
-            # A nullable type still cannot satisfy a non-null const or combinator/$ref constraint.
-            if "type" not in non_null or any(
-                k in non_null for k in ("const", "anyOf", "oneOf", "allOf", "$ref")
+            # A nullable type still cannot satisfy a non-null const or combinator/$ref constraint,
+            # and outer constraining keywords (e.g. a non-nullable `type`) must not be overwritten.
+            if (
+                any(k in _CONSTRAINING_KEYWORDS for k in json_schema if k not in ("anyOf", "oneOf"))
+                or "type" not in non_null
+                or not (isinstance(non_null["type"], str) or is_list(non_null["type"]))
+                or any(k in non_null for k in ("const", "anyOf", "oneOf", "allOf", "$ref"))
             ):
                 continue
 
-            t = non_null["type"]
-            non_null["type"] = [t, "null"] if isinstance(t, str) else t
-            enum = non_null.get("enum")
+            simplified = dict(non_null)
+            t = simplified["type"]
+            if isinstance(t, str):
+                simplified["type"] = [t, "null"] if t != "null" else "null"
+            elif is_list(t):
+                simplified["type"] = [*t, "null"] if "null" not in t else list(t)
+            enum = simplified.get("enum")
             if is_list(enum):
                 # the list is shared with the `$defs` entry this branch was expanded from
-                non_null["enum"] = [*enum, None]
+                simplified["enum"] = list(enum) if any(v is None for v in enum) else [*enum, None]
 
             json_schema = {
                 k: v for k, v in json_schema.items() if k not in ("anyOf", "oneOf")
-            } | non_null
+            } | simplified
             break
 
     return json_schema
@@ -359,7 +480,11 @@ def _add_null_sentinel(json_schema: dict[str, Any]) -> None:
     if "const" in json_schema:
         return
 
-    if (json_schema.keys() - {"anyOf", "oneOf"}) <= _ANNOTATION_KEYWORDS:
+    if not any(
+        k in _CONSTRAINING_KEYWORDS or k in _STRUCTURAL_KEYS
+        for k in json_schema
+        if k not in ("anyOf", "oneOf")
+    ):
         for union_key in ("anyOf", "oneOf"):
             variants = json_schema.get(union_key)
             if is_list(variants):
@@ -381,9 +506,15 @@ def _add_null_sentinel(json_schema: dict[str, Any]) -> None:
     if not inner:
         return
     json_schema.clear()
-    if "$ref" in inner and len(inner) > 1 and (inner.keys() - {"$ref"}) <= _ANNOTATION_KEYWORDS:
+    if (
+        "$ref" in inner
+        and len(inner) > 1
+        and not any(
+            k in _CONSTRAINING_KEYWORDS or k in _STRUCTURAL_KEYS for k in inner if k != "$ref"
+        )
+    ):
         # strict mode forbids siblings on $ref (but allows them on anyOf), so keep
-        # annotation-only siblings (e.g. description) on the wrapper and the ref alone inside
+        # non-constraining siblings (e.g. description, x-*) on the wrapper and the ref alone inside
         json_schema.update(inner)
         json_schema["anyOf"] = [{"$ref": json_schema.pop("$ref")}, {"type": "null"}]
     else:
@@ -399,10 +530,10 @@ def _merge_ref_with_siblings(resolved: dict[str, Any], siblings: dict[str, Any])
     merged: dict[str, Any] = {}
 
     for key in dict.fromkeys([*resolved, *siblings]):
-        if key in _NUMERIC_BOUND_KEYS or key in ("type", "const", "enum"):
+        if key in _NUMERIC_BOUND_KEYS or key in ("type", "const", "enum", "required"):
             continue
         in_r, in_s = key in resolved, key in siblings
-        if key in _METADATA_KEYWORDS:
+        if key not in _CONSTRAINING_KEYWORDS and key not in _STRUCTURAL_KEYS:
             merged[key] = copy.deepcopy(siblings[key] if in_s else resolved[key])
         elif key in _UPPER_INT_BOUNDS or key in _LOWER_INT_BOUNDS:
             vals = [s[key] for s in (resolved, siblings) if key in s]
@@ -419,6 +550,21 @@ def _merge_ref_with_siblings(resolved: dict[str, Any], siblings: dict[str, Any])
             merged[key] = copy.deepcopy(resolved[key])
         else:
             merged[key] = copy.deepcopy(siblings[key] if in_s else resolved[key])
+
+    # Ordered union of `required` lists (requiring both lists is requiring their union).
+    if "required" in resolved or "required" in siblings:
+        req_union: list[str] = []
+        for side in (resolved, siblings):
+            if "required" in side:
+                req = side["required"]
+                if not is_list(req):
+                    raise ValueError(f"Invalid 'required' constraint: {req!r}")
+                for k in req:
+                    if not isinstance(k, str):
+                        raise ValueError(f"Invalid 'required' constraint: {req!r}")
+                    if k not in req_union:
+                        req_union.append(k)
+        merged["required"] = req_union
 
     # Type intersection (`number` & `integer` -> `integer`).
     if "type" in resolved and "type" in siblings:
@@ -447,18 +593,45 @@ def _merge_ref_with_siblings(resolved: dict[str, Any], siblings: dict[str, Any])
     if upper is not None:
         merged["exclusiveMaximum" if upper[1] else "maximum"] = upper[0]
 
-    # Reject impossible merged bounds.
-    for lo_k, hi_k in zip(_LOWER_INT_BOUNDS, _UPPER_INT_BOUNDS, strict=True):
+    # Eliminate provably unsatisfiable type branches (or reject if no allowed type survives).
+    props = merged.get("properties")
+    if "required" in merged and (is_dict(props) or merged.get("additionalProperties") is False):
+        declared: dict[str, object] = props if is_dict(props) else {}
+        undeclared = [k for k in merged["required"] if k not in declared]
+        if undeclared:
+            _eliminate_impossible_types(
+                merged,
+                frozenset({"object"}),
+                f"Cannot require undeclared properties {undeclared!r} in strict JSON schema",
+            )
+
+    for lo_k, hi_k, governed_type in _INT_BOUND_TYPES:
         if lo_k in merged and hi_k in merged and merged[lo_k] > merged[hi_k]:
-            raise ValueError(f"Impossible bounds: {lo_k}={merged[lo_k]} > {hi_k}={merged[hi_k]}")
+            _eliminate_impossible_types(
+                merged,
+                frozenset({governed_type}),
+                f"Impossible bounds: {lo_k}={merged[lo_k]} > {hi_k}={merged[hi_k]}",
+            )
+
     if lower is not None and upper is not None:
         if lower[0] > upper[0] or (lower[0] == upper[0] and (lower[1] or upper[1])):
-            raise ValueError(f"Empty numeric range between {lower} and {upper}")
-        if merged.get("type") == "integer":
-            min_i = math.floor(lower[0]) + 1 if lower[1] else math.ceil(lower[0])
-            max_i = math.ceil(upper[0]) - 1 if upper[1] else math.floor(upper[0])
-            if min_i > max_i:
-                raise ValueError(f"No integer satisfies range between {lower} and {upper}")
+            _eliminate_impossible_types(
+                merged,
+                frozenset({"number", "integer"}),
+                f"Empty numeric range between {lower} and {upper}",
+            )
+        else:
+            typ = merged.get("type")
+            has_integer = typ == "integer" or (is_list(typ) and "integer" in typ)
+            if has_integer:
+                min_i = math.floor(lower[0]) + 1 if lower[1] else math.ceil(lower[0])
+                max_i = math.ceil(upper[0]) - 1 if upper[1] else math.floor(upper[0])
+                if min_i > max_i:
+                    _eliminate_impossible_types(
+                        merged,
+                        frozenset({"integer"}),
+                        f"No integer satisfies range between {lower} and {upper}",
+                    )
 
     # const / enum intersection using exact JSON equality (bool != int).
     const_val: object = _UNSET
@@ -506,6 +679,91 @@ def _merge_ref_with_siblings(resolved: dict[str, Any], siblings: dict[str, Any])
         merged["enum"] = filtered
 
     return merged
+
+
+def _eliminate_impossible_types(
+    merged: dict[str, Any], eliminated: frozenset[str], reason: str
+) -> None:
+    """Remove provably unsatisfiable branch types from ``merged``, or raise if none survive."""
+    typ = merged.get("type")
+    if isinstance(typ, str):
+        allowed = [typ]
+    elif is_list(typ):
+        allowed = []
+        for t in typ:
+            if not isinstance(t, str):
+                raise ValueError(reason)
+            allowed.append(t)
+    else:
+        raise ValueError(reason)
+
+    remaining = [t for t in allowed if t not in eliminated]
+    if not remaining:
+        raise ValueError(reason)
+
+    merged["type"] = remaining[0] if len(remaining) == 1 else remaining
+    remaining_set = set(remaining)
+    for t in eliminated:
+        if t in ("number", "integer") and (remaining_set & {"number", "integer"}):
+            continue
+        for dead_key in _TYPE_SPECIFIC_KEYWORDS.get(t, ()):
+            merged.pop(dead_key, None)
+
+
+def _validate_recursive_array_bounds(json_schema: dict[str, Any], target: dict[str, Any]) -> None:
+    """Validate ``minItems``/``maxItems`` on a recursive array wrapper against its target."""
+    for key in ("minItems", "maxItems"):
+        for side in (json_schema, target):
+            if key in side:
+                val = side[key]
+                if not (isinstance(val, int) and not isinstance(val, bool) and val >= 0):
+                    raise ValueError(f"Invalid {key!r} bound: {val!r}")
+
+    s_min, t_min = json_schema.get("minItems"), target.get("minItems")
+    s_max, t_max = json_schema.get("maxItems"), target.get("maxItems")
+    mins = [v for v in (s_min, t_min) if isinstance(v, int)]
+    maxs = [v for v in (s_max, t_max) if isinstance(v, int)]
+    eff_min = max(mins) if mins else None
+    eff_max = min(maxs) if maxs else None
+    if eff_min is not None and eff_max is not None and eff_min > eff_max:
+        raise ValueError(f"Impossible bounds: minItems={eff_min} > maxItems={eff_max}")
+    if "minItems" in json_schema and eff_min is not None:
+        json_schema["minItems"] = eff_min
+    if "maxItems" in json_schema and eff_max is not None:
+        json_schema["maxItems"] = eff_max
+
+
+def _resolve_ref_target(*, root: dict[str, object], ref: str) -> dict[str, Any] | None:
+    """Follow chained ``$ref`` entries to the underlying target schema, guarding against cycles."""
+    seen: set[str] = set()
+    current_ref: object = ref
+    while isinstance(current_ref, str):
+        if current_ref in seen:
+            return None
+        seen.add(current_ref)
+        try:
+            resolved = resolve_ref(root=root, ref=current_ref)
+        except (KeyError, ValueError, AssertionError):
+            return None
+        if not is_dict(resolved):
+            return None
+        next_ref = resolved.get("$ref")
+        if isinstance(next_ref, str) and len(resolved) == 1:
+            current_ref = next_ref
+            continue
+        inner_any_of = resolved.get("anyOf")
+        if (
+            is_list(inner_any_of)
+            and len(inner_any_of) == 1
+            and is_dict(inner_any_of[0])
+            and isinstance(inner_any_of[0].get("$ref"), str)
+            and len(inner_any_of[0]) == 1
+            and not any(k in _CONSTRAINING_KEYWORDS for k in resolved if k != "anyOf")
+        ):
+            current_ref = inner_any_of[0]["$ref"]
+            continue
+        return resolved
+    return None
 
 
 def _intersect_types(a_type: object, b_type: object) -> str | list[str]:
@@ -570,6 +828,16 @@ def _value_matches_schema(value: object, schema: dict[str, Any]) -> bool:
             or ("exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"])
             or ("maximum" in schema and value > schema["maximum"])
             or ("exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"])
+        ):
+            return False
+    if isinstance(value, list):
+        if ("minItems" in schema and len(value) < schema["minItems"]) or (
+            "maxItems" in schema and len(value) > schema["maxItems"]
+        ):
+            return False
+    if isinstance(value, dict):
+        if ("minProperties" in schema and len(value) < schema["minProperties"]) or (
+            "maxProperties" in schema and len(value) > schema["maxProperties"]
         ):
             return False
     return True

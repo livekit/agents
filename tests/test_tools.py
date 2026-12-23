@@ -11,6 +11,7 @@ from pydantic import (
     AfterValidator,
     BaseModel,
     BeforeValidator,
+    ConfigDict,
     Field,
     PositiveInt,
     TypeAdapter,
@@ -895,7 +896,7 @@ class TestStrictJsonSchema:
     def test_non_nullable_enum_excludes_null(self):
         schema = to_strict_json_schema(_NonNullableEnumModel)
         status = schema["properties"]["status"]
-        assert None not in status["enum"], f"enum should contain None: {status}"
+        assert None not in status["enum"], f"enum should not contain None: {status}"
         assert "null" not in status.get("type", []), f"type should not contain 'null': {status}"
 
 
@@ -1682,6 +1683,475 @@ class TestRecursiveStrictJsonSchema:
         }
         with pytest.raises(ValueError):
             _ensure_strict_json_schema(raw, path=(), root=raw, null_sentinel_for_defaults=True)
+
+    def test_non_constraining_custom_extensions_override_and_survive_recursion(self):
+        class Card(BaseModel):
+            model_config = ConfigDict(json_schema_extra={"x-ui": "card", "x-keep": {"k": 1}})
+            v: int
+
+        default_card = Card(v=1)
+
+        @function_tool
+        async def show_cards(
+            a: Annotated[Card, Field(json_schema_extra={"x-ui": "row"})],
+            b: Annotated[Card, Field(json_schema_extra={"x-ui": False})],
+            c: Annotated[Card, Field(json_schema_extra={"x-ui": "defaulted"})] = default_card,
+        ) -> str:
+            """Show cards."""
+            return f"{a.v}:{b.v}:{c.v}"
+
+        params = build_strict_openai_schema(show_cards)["function"]["parameters"]
+        _assert_valid_strict_schema(params)
+        assert params["properties"]["a"]["x-ui"] == "row"
+        assert params["properties"]["a"]["x-keep"] == {"k": 1}
+        assert params["properties"]["a"]["x-keep"] is not params["$defs"]["Card"]["x-keep"]
+        assert params["properties"]["b"]["x-ui"] is False
+        assert params["properties"]["c"]["x-ui"] == "defaulted"
+        assert _json_schema_allows_null(params["properties"]["c"], root=params)
+
+        # Constraining `additionalProperties: True` on the field must still be rejected.
+        @function_tool
+        async def bad_extra(
+            a: Annotated[Card, Field(json_schema_extra={"additionalProperties": True})],
+        ) -> str:
+            """Bad extra."""
+            return str(a.v)
+
+        with pytest.raises(ValueError, match="additionalProperties"):
+            build_strict_openai_schema(bad_extra)
+
+        # Custom non-constraining metadata on recursive $refs must be preserved without error.
+        class XNode(BaseModel):
+            name: str
+            children: list[Annotated["XNode", Field(json_schema_extra={"x-ui": "tree"})]]
+            nxt: Annotated["XNode", Field(json_schema_extra={"x-ui": "link"})] | None = None
+            colliding: Annotated["XNode", Field(json_schema_extra={"x-ui": "inner"})] | None = (
+                Field(default=None, json_schema_extra={"x-ui": "outer"})
+            )
+
+        schema = to_strict_json_schema(XNode)
+        _assert_valid_strict_schema(schema)
+        assert schema["properties"]["children"]["items"] == {
+            "x-ui": "tree",
+            "anyOf": [{"$ref": "#/$defs/XNode"}],
+        }
+        assert schema["properties"]["nxt"] == {
+            "x-ui": "link",
+            "anyOf": [{"$ref": "#/$defs/XNode"}, {"type": "null"}],
+        }
+        assert schema["properties"]["colliding"] == {
+            "x-ui": "outer",
+            "anyOf": [
+                {"x-ui": "inner", "anyOf": [{"$ref": "#/$defs/XNode"}]},
+                {"type": "null"},
+            ],
+        }
+        again = _ensure_strict_json_schema(
+            copy.deepcopy(schema),
+            path=(),
+            root=copy.deepcopy(schema),
+            null_sentinel_for_defaults=False,
+        )
+        assert again == schema
+
+    def test_ref_merge_unions_required_lists_and_rejects_undeclared(self):
+        class Options(BaseModel):
+            name: str = "default"
+            count: int = 1
+
+        class StrictPair(BaseModel):
+            name: str
+            count: int
+
+        class Empty(BaseModel):
+            pass
+
+        default_options = Options()
+        default_empty = Empty()
+
+        @function_tool
+        async def run_options(
+            empty_req: Annotated[Options, Field(json_schema_extra={"required": []})],
+            subset_req: Annotated[Options, Field(json_schema_extra={"required": ["name"]})],
+            both_req_subset: Annotated[StrictPair, Field(json_schema_extra={"required": ["name"]})],
+            defaulted_subset: Annotated[
+                Options, Field(json_schema_extra={"required": ["count"]})
+            ] = default_options,
+            empty_model: Annotated[
+                Empty, Field(json_schema_extra={"required": []})
+            ] = default_empty,
+        ) -> str:
+            """Run options."""
+            return f"{empty_req.name}:{subset_req.name}:{both_req_subset.name}:{defaulted_subset.name}:{empty_model}"
+
+        params = build_strict_openai_schema(run_options)["function"]["parameters"]
+        _assert_valid_strict_schema(params)
+        for key in ("empty_req", "subset_req", "both_req_subset", "defaulted_subset"):
+            assert params["properties"][key]["required"] == ["name", "count"]
+        assert _json_schema_allows_null(params["properties"]["defaulted_subset"], root=params)
+        assert params["properties"]["empty_model"]["required"] == []
+
+        # Requiring an undeclared property on a non-nullable object must raise.
+        @function_tool
+        async def bad_required(
+            opts: Annotated[Options, Field(json_schema_extra={"required": ["ghost"]})],
+        ) -> str:
+            """Bad required."""
+            return opts.name
+
+        with pytest.raises(ValueError, match="ghost"):
+            build_strict_openai_schema(bad_required)
+
+        # Invalid non-list / non-string `required` values must raise.
+        for invalid_req in ("name", [123]):
+            raw_invalid: dict[str, Any] = {
+                "$defs": {"O": {"type": "object", "properties": {"name": {"type": "string"}}}},
+                "type": "object",
+                "properties": {"o": {"$ref": "#/$defs/O", "required": invalid_req}},
+            }
+            with pytest.raises(ValueError, match="required"):
+                _ensure_strict_json_schema(
+                    raw_invalid, path=(), root=raw_invalid, null_sentinel_for_defaults=False
+                )
+
+        # On a nullable object, an undeclared required property eliminates only the object branch.
+        raw_nullable_obj: dict[str, Any] = {
+            "$defs": {
+                "O": {
+                    "type": ["object", "null"],
+                    "properties": {"a": {"type": "integer"}},
+                    "required": ["a"],
+                    "additionalProperties": False,
+                }
+            },
+            "type": "object",
+            "properties": {"o": {"$ref": "#/$defs/O", "required": ["ghost"]}},
+        }
+        strict_nullable = _ensure_strict_json_schema(
+            raw_nullable_obj, path=(), root=raw_nullable_obj, null_sentinel_for_defaults=False
+        )
+        _assert_valid_strict_schema(strict_nullable)
+        assert strict_nullable["properties"]["o"] == {"type": "null"}
+        validator = jsonschema.Draft202012Validator(strict_nullable)
+        validator.validate({"o": None})
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate({"o": {"a": 1}})
+
+    def test_recursive_array_ref_preserves_array_bounds_on_typed_wrapper(self):
+        Tree = TypeAliasType(
+            "Tree",
+            list[
+                str
+                | Annotated[
+                    "Tree",
+                    Field(json_schema_extra={"minItems": 1, "maxItems": 3, "description": "sub"}),
+                ]
+            ],
+        )
+
+        @function_tool
+        async def process_tree(tree: Tree) -> str:
+            """Process a nested tree.
+
+            Args:
+                tree: Root tree (may be empty).
+            """
+            return str(tree)
+
+        params = build_strict_openai_schema(process_tree)["function"]["parameters"]
+        _assert_valid_strict_schema(params)
+        nested_branch = params["$defs"]["Tree"]["items"]["anyOf"][1]
+        assert nested_branch == {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 3,
+            "description": "sub",
+            "anyOf": [{"$ref": "#/$defs/Tree"}],
+        }
+
+        # Root accepts [] and >3 elements; nested subtrees require 1..3 elements.
+        validator = jsonschema.Draft202012Validator(params)
+        validator.validate({"tree": []})
+        validator.validate({"tree": ["a", "b", "c", "d"]})
+        validator.validate({"tree": ["a", ["b", ["c"]]]})
+        for invalid in ([[]], ["a", []], [["a", []]], [["a", "b", "c", "d"]]):
+            with pytest.raises(jsonschema.ValidationError):
+                validator.validate({"tree": invalid})
+
+        # Idempotent on re-normalization.
+        again = _ensure_strict_json_schema(
+            copy.deepcopy(params),
+            path=(),
+            root=copy.deepcopy(params),
+            null_sentinel_for_defaults=True,
+        )
+        assert again == params
+
+        # Mutually recursive defaulted array & chained alias also preserve bounds cleanly.
+        raw_mutual: dict[str, Any] = {
+            "$defs": {
+                "Alias": {"description": "alias", "anyOf": [{"$ref": "#/$defs/T"}]},
+                "T": {"type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/Holder"}},
+                "Holder": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "sub": {"$ref": "#/$defs/Alias", "minItems": 1, "default": []},
+                    },
+                },
+            },
+            "type": "object",
+            "properties": {"root": {"$ref": "#/$defs/Holder"}},
+        }
+        strict_mutual = _ensure_strict_json_schema(
+            raw_mutual, path=(), root=raw_mutual, null_sentinel_for_defaults=True
+        )
+        _assert_valid_strict_schema(strict_mutual)
+        v_mut = jsonschema.Draft202012Validator(strict_mutual)
+        v_mut.validate({"root": {"name": "r", "sub": None}})
+        v_mut.validate({"root": {"name": "r", "sub": [{"name": "c", "sub": None}]}})
+        with pytest.raises(jsonschema.ValidationError):
+            v_mut.validate({"root": {"name": "r", "sub": []}})
+
+        # Unsupported or invalid siblings on recursive array $ref and minItems on object $ref raise.
+        for bad_sib in (
+            {"minItems": 5},
+            {"minItems": True},
+            {"minItems": -1},
+            {"minItems": 1, "uniqueItems": True},
+            {"minItems": 1, "items": {"type": "string"}},
+            {"type": "string", "minItems": 1},
+        ):
+            raw_bad: dict[str, Any] = {
+                "$defs": {
+                    "T": {
+                        "type": "array",
+                        "maxItems": 4,
+                        "items": {"$ref": "#/$defs/T", **bad_sib},
+                    }
+                },
+                "type": "object",
+                "properties": {"t": {"$ref": "#/$defs/T"}},
+            }
+            with pytest.raises(ValueError):
+                _ensure_strict_json_schema(
+                    raw_bad, path=(), root=raw_bad, null_sentinel_for_defaults=False
+                )
+
+        raw_obj_min_items: dict[str, Any] = {
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "properties": {"nxt": {"$ref": "#/$defs/Node", "minItems": 1}},
+                }
+            },
+            "$ref": "#/$defs/Node",
+        }
+        with pytest.raises(ValueError, match="allOf"):
+            _ensure_strict_json_schema(
+                raw_obj_min_items,
+                path=(),
+                root=raw_obj_min_items,
+                null_sentinel_for_defaults=False,
+            )
+
+    def test_multi_type_enum_with_default_null_sentinel(self):
+        Mode = TypeAliasType("Mode", Literal["auto", 1])
+
+        @function_tool
+        async def set_mode(
+            mode: Annotated[
+                Mode, Field(json_schema_extra={"type": ["string", "integer"]})
+            ] = "auto",
+        ) -> str:
+            """Set mode."""
+            return str(mode)
+
+        params = build_strict_openai_schema(set_mode)["function"]["parameters"]
+        _assert_valid_strict_schema(params)
+        assert params["properties"]["mode"] == {
+            "type": ["string", "integer", "null"],
+            "enum": ["auto", 1, None],
+        }
+        validator = jsonschema.Draft202012Validator(params)
+        for valid_val in ("auto", 1, None):
+            validator.validate({"mode": valid_val})
+        for invalid_val in ("other", 2, True, 1.5):
+            with pytest.raises(jsonschema.ValidationError):
+                validator.validate({"mode": invalid_val})
+
+        args, _ = prepare_function_arguments(fnc=set_mode, json_arguments='{"mode": null}')
+        assert args == ("auto",)
+
+        # Raw schema: multi-type $ref + default, non-enum multi-type union, and already-nullable.
+        raw: dict[str, Any] = {
+            "$defs": {"Mode": {"enum": ["auto", 1]}},
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "$ref": "#/$defs/Mode",
+                    "type": ["string", "integer"],
+                    "default": "auto",
+                },
+                "multi": {"anyOf": [{"type": ["string", "integer"]}, {"type": "null"}]},
+                "already_null": {
+                    "anyOf": [
+                        {"type": ["string", "null"], "enum": ["a", None]},
+                        {"type": "null"},
+                    ]
+                },
+            },
+        }
+        strict = _ensure_strict_json_schema(raw, path=(), root=raw, null_sentinel_for_defaults=True)
+        _assert_valid_strict_schema(strict)
+        assert strict["properties"]["mode"] == {
+            "type": ["string", "integer", "null"],
+            "enum": ["auto", 1, None],
+        }
+        assert strict["properties"]["multi"] == {"type": ["string", "integer", "null"]}
+        assert strict["properties"]["already_null"] == {
+            "type": ["string", "null"],
+            "enum": ["a", None],
+        }
+        v_raw = jsonschema.Draft202012Validator(strict)
+        v_raw.validate({"mode": None, "multi": None, "already_null": None})
+        v_raw.validate({"mode": "auto", "multi": 1, "already_null": "a"})
+        v_raw.validate({"mode": 1, "multi": "ok", "already_null": None})
+
+    def test_crossed_type_specific_bounds_preserve_surviving_nullable_types(self):
+        ShortCode = TypeAliasType("ShortCode", Annotated[str, Field(max_length=3)] | None)
+
+        @function_tool
+        async def use_codes(
+            valid_code: Annotated[ShortCode, Field(description="still nullable short code")],
+            crossed_code: Annotated[ShortCode, Field(json_schema_extra={"minLength": 4})],
+            defaulted_crossed: Annotated[
+                ShortCode, Field(json_schema_extra={"minLength": 4})
+            ] = None,
+        ) -> str:
+            """Use short codes."""
+            return f"{valid_code}:{crossed_code}:{defaulted_crossed}"
+
+        params = build_strict_openai_schema(use_codes)["function"]["parameters"]
+        _assert_valid_strict_schema(params)
+        assert params["properties"]["valid_code"] == {
+            "type": ["string", "null"],
+            "maxLength": 3,
+            "description": "still nullable short code",
+        }
+        assert params["properties"]["crossed_code"] == {"type": "null"}
+        assert params["properties"]["defaulted_crossed"] == {"type": "null"}
+
+        v_tool = jsonschema.Draft202012Validator(params)
+        v_tool.validate({"valid_code": "abc", "crossed_code": None, "defaulted_crossed": None})
+        v_tool.validate({"valid_code": None, "crossed_code": None, "defaulted_crossed": None})
+        for bad_str in ("", "a", "abc", "abcd"):
+            with pytest.raises(jsonschema.ValidationError):
+                v_tool.validate(
+                    {"valid_code": None, "crossed_code": bad_str, "defaulted_crossed": None}
+                )
+
+        # Cover array, object, number, integer, multi-type, and nullable-enum crossed bounds.
+        raw: dict[str, Any] = {
+            "$defs": {
+                "NullArr": {
+                    "anyOf": [
+                        {"type": "array", "items": {"type": "integer"}, "maxItems": 2},
+                        {"type": "null"},
+                    ]
+                },
+                "NullObj": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "properties": {"a": {"type": "integer"}},
+                            "required": ["a"],
+                            "additionalProperties": False,
+                            "maxProperties": 1,
+                        },
+                        {"type": "null"},
+                    ]
+                },
+                "NullNum": {"anyOf": [{"type": "number", "maximum": 5}, {"type": "null"}]},
+                "NullInt": {
+                    "anyOf": [{"type": "integer", "exclusiveMaximum": 6}, {"type": "null"}]
+                },
+                "NullNumOpen": {
+                    "anyOf": [{"type": "number", "exclusiveMaximum": 6}, {"type": "null"}]
+                },
+                "StrOrInt": {"type": ["string", "integer"], "maxLength": 3, "minimum": 0},
+                "NullStrEnum": {"type": ["string", "null"], "maxLength": 3, "enum": ["ab", None]},
+            },
+            "type": "object",
+            "properties": {
+                "arr": {"$ref": "#/$defs/NullArr", "minItems": 3},
+                "obj": {"$ref": "#/$defs/NullObj", "minProperties": 2},
+                "num": {"$ref": "#/$defs/NullNum", "exclusiveMinimum": 5},
+                "int_": {"$ref": "#/$defs/NullInt", "exclusiveMinimum": 5},
+                "num_open": {"$ref": "#/$defs/NullNumOpen", "exclusiveMinimum": 5},
+                "str_or_int": {"$ref": "#/$defs/StrOrInt", "minLength": 4},
+                "null_enum": {"$ref": "#/$defs/NullStrEnum", "minLength": 4},
+            },
+        }
+        strict = _ensure_strict_json_schema(
+            raw, path=(), root=raw, null_sentinel_for_defaults=False
+        )
+        _assert_valid_strict_schema(strict)
+        p = strict["properties"]
+        assert p["arr"] == {"type": "null"}
+        assert p["obj"] == {"type": "null"}
+        assert p["num"] == {"type": "null"}
+        assert p["int_"] == {"type": "null"}
+        assert p["num_open"] == {
+            "type": ["number", "null"],
+            "exclusiveMinimum": 5,
+            "exclusiveMaximum": 6,
+        }
+        assert p["str_or_int"] == {"type": "integer", "minimum": 0}
+        assert p["null_enum"] == {"type": "null", "enum": [None]}
+
+        v = jsonschema.Draft202012Validator(strict)
+        ok_doc = {
+            "arr": None,
+            "obj": None,
+            "num": None,
+            "int_": None,
+            "num_open": 5.5,
+            "str_or_int": 0,
+            "null_enum": None,
+        }
+        v.validate(ok_doc)
+        v.validate({**ok_doc, "num_open": None})
+        for field, bad_val in (
+            ("arr", []),
+            ("obj", {"a": 1}),
+            ("num", 5),
+            ("int_", 5),
+            ("int_", 5.5),
+            ("num_open", 5),
+            ("str_or_int", "ab"),
+            ("null_enum", "ab"),
+        ):
+            with pytest.raises(jsonschema.ValidationError):
+                v.validate({**ok_doc, field: bad_val})
+
+        # Global impossibility still raises when every branch (or every enum value) is eliminated.
+        for impossible_raw in (
+            {
+                "$defs": {"SI": {"type": ["string", "integer"], "maxLength": 3, "maximum": 5}},
+                "type": "object",
+                "properties": {"x": {"$ref": "#/$defs/SI", "minLength": 4, "minimum": 10}},
+            },
+            {
+                "$defs": {"SE": {"type": ["string", "null"], "maxLength": 3, "enum": ["a", "bb"]}},
+                "type": "object",
+                "properties": {"x": {"$ref": "#/$defs/SE", "minLength": 4}},
+            },
+        ):
+            with pytest.raises(ValueError):
+                _ensure_strict_json_schema(
+                    impossible_raw, path=(), root=impossible_raw, null_sentinel_for_defaults=False
+                )
 
 
 class _SentinelChildModel(BaseModel):
