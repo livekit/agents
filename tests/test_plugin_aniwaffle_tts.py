@@ -429,7 +429,7 @@ async def test_rejects_malformed_stream_audio(override: dict[str, Any]) -> None:
     ("error", "status", "retryable"),
     [
         ({"code": "invalid_request", "retryable": False, "detail": "Bad tag."}, 400, False),
-        ({"code": "rate_limited", "retryable": True, "retry_after_s": 2}, 429, True),
+        ({"code": "rate_limited", "retryable": True, "detail": None}, 429, True),
         ({"code": "provider_unavailable", "retryable": True}, 500, True),
     ],
 )
@@ -440,8 +440,10 @@ async def test_stream_errors_map_to_status(error: dict, status: int, retryable: 
             await _speak(tts, "Hello there.")
     assert (exc.value.status_code, exc.value.retryable) == (status, retryable)
     assert (exc.value.body, exc.value.request_id) == (error["code"], "rq_1")
-    if "detail" in error:
-        assert error["detail"] not in str(exc.value)
+    detail = error.get("detail")
+    assert exc.value.message == f"Aniwaffle error: {error['code']}" + (
+        f": {detail}" if detail else ""
+    )
 
 
 async def test_rejected_key_fails_the_handshake() -> None:
@@ -571,7 +573,7 @@ async def test_synthesize_posts_filtered_text() -> None:
     fake = FakeAniwaffle()
     async with serve(fake, voice="my_voice", model="waffle:0.1-flash-preview") as tts:
         frame = await tts.synthesize("[笑] <happy>Hi!", conn_options=NO_RETRY).collect()
-        fake.error = {"code": "invalid_voice", "retryable": False}
+        fake.error = {"code": "invalid_voice", "retryable": False, "detail": "No such voice."}
         with pytest.raises(APIStatusError) as exc:
             await tts.synthesize("Hello.", conn_options=NO_RETRY).collect()
     assert frame.duration == 1.0
@@ -584,6 +586,7 @@ async def test_synthesize_posts_filtered_text() -> None:
         "output_format": "pcm_24000",
     }
     assert (exc.value.status_code, exc.value.body) == (400, "invalid_voice")
+    assert exc.value.message == "Aniwaffle error: invalid_voice: No such voice."
 
 
 @pytest.mark.parametrize(

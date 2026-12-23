@@ -458,8 +458,13 @@ class SynthesizeStream(tts.SynthesizeStream):
 
 def _status_error(error: dict[str, Any], *, status: int | None = None) -> APIStatusError:
     code = error.get("code") or "unknown_error"
+    message = f"Aniwaffle error: {code}"
+    # Explains the field, limit or tag at fault. It cannot quote the reply, since everything that
+    # is not a Waffle tag was escaped.
+    if detail := error.get("detail"):
+        message += f": {detail}"
     return APIStatusError(
-        f"Aniwaffle error: {code}",
+        message,
         status_code=status or _ERROR_STATUS.get(code, 500),
         request_id=error.get("request_id"),
         body=code,
