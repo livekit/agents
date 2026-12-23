@@ -1,0 +1,550 @@
+docs/internals/processes.md
+  h_a827ab16c3c189 143-145,166-169
+docs/internals/storage.md
+  h_a827ab16c3c189 618-622
+docs/internals/telemetry-reference.md
+  h_a827ab16c3c189 171
+docs/internals/telemetry.md
+  h_a827ab16c3c189 234-272,348
+docs/server.md
+  h_a827ab16c3c189 365-372
+docs/telemetry.md
+  h_a827ab16c3c189 315-319
+python/livekit-agents/livekit/_agents_forkserver.py
+  h_a827ab16c3c189 1-6
+python/livekit-agents/livekit/agents/_generated/_core_a2a.pyi
+  h_a827ab16c3c189 137-138
+python/livekit-agents/livekit/agents/_generated/cli.py
+  h_a827ab16c3c189 39
+python/livekit-agents/livekit/agents/_generated/semconv.py
+  h_a827ab16c3c189 191
+python/livekit-agents/livekit/agents/_websocket.py
+  h_a827ab16c3c189 39,286-287
+python/livekit-agents/livekit/agents/a2a.py
+  h_a827ab16c3c189 416-418
+python/livekit-agents/livekit/agents/cli.py
+  h_a827ab16c3c189 74,164-174,183,291-293,295-301,309-310,312-313,315-323,341-342
+python/livekit-agents/livekit/agents/ipc/__init__.py
+  h_a827ab16c3c189 183
+python/livekit-agents/livekit/agents/ipc/_preload_forkserver.py
+  h_a827ab16c3c189 7,50-59
+python/livekit-agents/livekit/agents/ipc/child.py
+  h_a827ab16c3c189 95
+python/livekit-agents/livekit/agents/job.py
+  h_a827ab16c3c189 45,167-170
+python/livekit-agents/livekit/agents/llm/utils.py
+  h_a827ab16c3c189 175-182,195,261
+python/livekit-agents/livekit/agents/log.py
+  h_a827ab16c3c189 9-10,78-89,96
+python/livekit-agents/livekit/agents/storage/__init__.py
+  h_a827ab16c3c189 9,176,179-189
+python/livekit-agents/livekit/agents/telemetry.py
+  h_a827ab16c3c189 4,79-100,114-118,168,208-212
+python/livekit-agents/livekit/agents/version.py
+  h_a827ab16c3c189 15
+python/livekit-agents/livekit/agents/voice/agent_session.py
+  h_a827ab16c3c189 340,383-384
+python/livekit-agents/pyproject.toml
+  h_a827ab16c3c189 11,55-126
+python/livekit-plugins/livekit-plugins-anam/livekit/plugins/anam/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-anam/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-anthropic/livekit/plugins/anthropic/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-anthropic/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-assemblyai/livekit/plugins/assemblyai/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-assemblyai/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-asyncai/livekit/plugins/asyncai/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-asyncai/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-avatario/livekit/plugins/avatario/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-avatario/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-avatartalk/livekit/plugins/avatartalk/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-avatartalk/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-aws/livekit/plugins/aws/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-aws/pyproject.toml
+  h_a827ab16c3c189 26
+python/livekit-plugins/livekit-plugins-azure/livekit/plugins/azure/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-azure/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-baseten/livekit/plugins/baseten/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-baseten/pyproject.toml
+  h_a827ab16c3c189 26
+python/livekit-plugins/livekit-plugins-bey/livekit/plugins/bey/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-bey/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-bithuman/livekit/plugins/bithuman/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-bithuman/pyproject.toml
+  h_a827ab16c3c189 29
+python/livekit-plugins/livekit-plugins-bland/livekit/plugins/bland/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-bland/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-boson-avatar/livekit/plugins/boson_avatar/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-boson-avatar/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-cambai/livekit/plugins/cambai/version.py
+  h_a827ab16c3c189 1
+python/livekit-plugins/livekit-plugins-cambai/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-cartesia/livekit/plugins/cartesia/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-cartesia/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-cerebras/livekit/plugins/cerebras/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-cerebras/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-clova/livekit/plugins/clova/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-clova/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-deepgram/livekit/plugins/deepgram/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-deepgram/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-did/livekit/plugins/did/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-did/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-elevenlabs/livekit/plugins/elevenlabs/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-elevenlabs/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-fal/livekit/plugins/fal/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-fal/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-fireworksai/livekit/plugins/fireworksai/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-fireworksai/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-fishaudio/livekit/plugins/fishaudio/version.py
+  h_a827ab16c3c189 1
+python/livekit-plugins/livekit-plugins-fishaudio/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-gladia/livekit/plugins/gladia/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-gladia/pyproject.toml
+  h_a827ab16c3c189 34
+python/livekit-plugins/livekit-plugins-gnani/livekit/plugins/gnani/version.py
+  h_a827ab16c3c189 1
+python/livekit-plugins/livekit-plugins-gnani/pyproject.toml
+  h_a827ab16c3c189 34
+python/livekit-plugins/livekit-plugins-google/livekit/plugins/google/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-google/pyproject.toml
+  h_a827ab16c3c189 33
+python/livekit-plugins/livekit-plugins-gradium/livekit/plugins/gradium/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-gradium/pyproject.toml
+  h_a827ab16c3c189 26
+python/livekit-plugins/livekit-plugins-groq/livekit/plugins/groq/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-groq/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-hume/livekit/plugins/hume/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-hume/pyproject.toml
+  h_a827ab16c3c189 26
+python/livekit-plugins/livekit-plugins-inworld/livekit/plugins/inworld/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-inworld/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-keyframe/livekit/plugins/keyframe/version.py
+  h_a827ab16c3c189 1
+python/livekit-plugins/livekit-plugins-keyframe/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-krisp/livekit/plugins/krisp/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-krisp/pyproject.toml
+  h_a827ab16c3c189 35
+python/livekit-plugins/livekit-plugins-langchain/livekit/plugins/langchain/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-langchain/pyproject.toml
+  h_a827ab16c3c189 27
+python/livekit-plugins/livekit-plugins-lemonslice/livekit/plugins/lemonslice/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-lemonslice/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-liveavatar/livekit/plugins/liveavatar/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-liveavatar/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-lmnt/livekit/plugins/lmnt/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-lmnt/pyproject.toml
+  h_a827ab16c3c189 26
+python/livekit-plugins/livekit-plugins-meta/livekit/plugins/meta/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-meta/pyproject.toml
+  h_a827ab16c3c189 32
+python/livekit-plugins/livekit-plugins-microsoft-ai/livekit/plugins/microsoft_ai/version.py
+  h_a827ab16c3c189 17
+python/livekit-plugins/livekit-plugins-microsoft-ai/pyproject.toml
+  h_a827ab16c3c189 23
+python/livekit-plugins/livekit-plugins-minimal/livekit/plugins/minimal/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-minimal/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-minimax/livekit/plugins/minimax/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-minimax/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-mistralai/livekit/plugins/mistralai/version.py
+  h_a827ab16c3c189 16
+python/livekit-plugins/livekit-plugins-mistralai/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-murf/livekit/plugins/murf/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-murf/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-nabrah/livekit/plugins/nabrah/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-nabrah/pyproject.toml
+  h_a827ab16c3c189 35
+python/livekit-plugins/livekit-plugins-neuphonic/livekit/plugins/neuphonic/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-neuphonic/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-nltk/livekit/plugins/nltk/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-nltk/pyproject.toml
+  h_a827ab16c3c189 23
+python/livekit-plugins/livekit-plugins-nvidia/livekit/plugins/nvidia/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-nvidia/pyproject.toml
+  h_a827ab16c3c189 25,31
+python/livekit-plugins/livekit-plugins-openai/livekit/plugins/openai/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-openai/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-palabra/livekit/plugins/palabra/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-palabra/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-perplexity/livekit/plugins/perplexity/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-perplexity/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-phonic/livekit/plugins/phonic/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-phonic/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-protoface/livekit/plugins/protoface/version.py
+  h_a827ab16c3c189 1
+python/livekit-plugins/livekit-plugins-protoface/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-resemble/livekit/plugins/resemble/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-resemble/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-respeecher/livekit/plugins/respeecher/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-respeecher/pyproject.toml
+  h_a827ab16c3c189 26
+python/livekit-plugins/livekit-plugins-rime/livekit/plugins/rime/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-rime/pyproject.toml
+  h_a827ab16c3c189 23
+python/livekit-plugins/livekit-plugins-rtzr/livekit/plugins/rtzr/version.py
+  h_a827ab16c3c189 1
+python/livekit-plugins/livekit-plugins-rtzr/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-runway/livekit/plugins/runway/version.py
+  h_a827ab16c3c189 1
+python/livekit-plugins/livekit-plugins-runway/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-sarvam/livekit/plugins/sarvam/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-sarvam/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-silero/livekit/plugins/silero/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-silero/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-simli/livekit/plugins/simli/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-simli/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-simplismart/livekit/plugins/simplismart/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-simplismart/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-slng/livekit/plugins/slng/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-slng/pyproject.toml
+  h_a827ab16c3c189 23
+python/livekit-plugins/livekit-plugins-smallestai/livekit/plugins/smallestai/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-smallestai/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-soniox/livekit/plugins/soniox/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-soniox/pyproject.toml
+  h_a827ab16c3c189 33
+python/livekit-plugins/livekit-plugins-spatius/livekit/plugins/spatius/version.py
+  h_a827ab16c3c189 1
+python/livekit-plugins/livekit-plugins-spatius/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-speechify/livekit/plugins/speechify/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-speechify/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-speechmatics/livekit/plugins/speechmatics/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-speechmatics/pyproject.toml
+  h_a827ab16c3c189 26
+python/livekit-plugins/livekit-plugins-spitch/livekit/plugins/spitch/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-spitch/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-synthesia/livekit/plugins/synthesia/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-synthesia/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-tavus/livekit/plugins/tavus/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-tavus/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-telnyx/livekit/plugins/telnyx/version.py
+  h_a827ab16c3c189 1
+python/livekit-plugins/livekit-plugins-telnyx/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-trugen/livekit/plugins/trugen/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-trugen/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-ultravox/livekit/plugins/ultravox/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-ultravox/pyproject.toml
+  h_a827ab16c3c189 24
+python/livekit-plugins/livekit-plugins-upliftai/livekit/plugins/upliftai/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-upliftai/pyproject.toml
+  h_a827ab16c3c189 25
+python/livekit-plugins/livekit-plugins-vakyam/livekit/plugins/vakyam/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-vakyam/pyproject.toml
+  h_a827ab16c3c189 35
+python/livekit-plugins/livekit-plugins-xai/livekit/plugins/xai/version.py
+  h_a827ab16c3c189 15
+python/livekit-plugins/livekit-plugins-xai/pyproject.toml
+  h_a827ab16c3c189 25
+rust/ai_slop/lk-agents-codegen/src/adapter.rs
+  h_a827ab16c3c189 543,590-591,595
+rust/ai_slop/lk-agents-codegen/src/adapter_init.rs
+  h_a827ab16c3c189 67
+rust/ai_slop/lk-agents-codegen/src/adapter_tests.rs
+  h_a827ab16c3c189 511
+rust/ai_slop/lk-agents-codegen/src/decl/decl_tests.rs
+  h_a827ab16c3c189 137-138,150-153
+rust/crates/lk-agents-abi/src/a2a/door.rs
+  h_a827ab16c3c189 97-105
+rust/crates/lk-agents-abi/src/agent/run.rs
+  h_a827ab16c3c189 448-449,456
+rust/crates/lk-agents-abi/src/cli.rs
+  h_a827ab16c3c189 48
+rust/crates/lk-agents-abi/src/invoke.rs
+  h_a827ab16c3c189 85-88,93,102
+rust/crates/lk-agents-abi/src/telemetry/mod.rs
+  h_a827ab16c3c189 147-148,162-163,206,208-222
+rust/crates/lk-agents-abi/src/telemetry/spans/common.rs
+  h_a827ab16c3c189 66-68,176-179
+rust/crates/lk-agents-abi/src/text_session.rs
+  h_a827ab16c3c189 349-350,357
+rust/crates/lk-agents-cli/src/args.rs
+  h_a827ab16c3c189 73-75,138-142,198-210
+rust/crates/lk-agents-inference/src/realtime/host.rs
+  h_a827ab16c3c189 103-104,119-121,170,299-301
+rust/crates/lk-agents-inference/src/realtime/host_tests.rs
+  h_a827ab16c3c189 136-142
+rust/crates/lk-agents-net/src/export/otlp/config.rs
+  h_a827ab16c3c189 55-56
+rust/crates/lk-agents-net/src/export/otlp/encode.rs
+  h_a827ab16c3c189 23,27,48-49,53-55
+rust/crates/lk-agents-net/src/export/otlp/otlp_tests.rs
+  h_a827ab16c3c189 152,259,267-268,290,366-389,491-495,504-526
+rust/crates/lk-agents-net/src/export/session_report/session_report_tests.rs
+  h_a827ab16c3c189 322
+rust/crates/lk-agents-net/src/task.rs
+  h_a827ab16c3c189 123-172,174-180,638-666
+rust/crates/lk-agents-py/src/generated/a2a.rs
+  h_a827ab16c3c189 43,60-69,82-93,112-124,146-148,162,180,197,216,235,248,266-273,290-294,307-311,327-329,336-338,406,428,584-593,600,606-633,684,702,728,848,866,885,902,924,937-939,958,1090,1105-1107,1118,1172
+rust/crates/lk-agents-py/src/generated/accessors.rs
+  h_a827ab16c3c189 155-159
+rust/crates/lk-agents-py/src/generated/agent.rs
+  h_a827ab16c3c189 45,132,252,439,447,460,467,474,481,494-496,505-507,514,529,581-588,597-602,627-628,630,647-655,673,700-712,773-775,781,787,794,800,813,829,847,855,866,878,887,896,914,921,971,978
+rust/crates/lk-agents-py/src/generated/cli.rs
+  h_a827ab16c3c189 22-23,33-35,49-51,122-127,134-139,156-158,165-167,174,183-185
+rust/crates/lk-agents-py/src/generated/errors.rs
+  h_a827ab16c3c189 41,61-66,75,107-109
+rust/crates/lk-agents-py/src/generated/evals.rs
+  h_a827ab16c3c189 34,116-118,128,140,152
+rust/crates/lk-agents-py/src/generated/inference.rs
+  h_a827ab16c3c189 25-27,39-41,50,65,75-77,93-95,168,180,195-197,208,228-235,252-265,284-286,305-307,352,359-361,368-370,378-380,391-393,513-534,542,555-559,567-571,579,592-596,605,618,647-649
+rust/crates/lk-agents-py/src/generated/invoke.rs
+  h_a827ab16c3c189 19
+rust/crates/lk-agents-py/src/generated/llm.rs
+  h_a827ab16c3c189 37,62,93-95,126,154-156,189-191,244,260-265,272,345,361-368,375,413-415,423,433,445,536-546,555-557,653-667,677,869-882,892,902,912,922,1038,1048-1050,1059-1061,1163-1180,1188,1200,1214,1251,1311-1327,1394-1397,1448-1455,1525-1535,1542,1552,1726-1736,1788-1793,1803-1805,1821-1826,1942-1944,1979,1999,2014,2028-2030,2043,2055,2065,2076-2078,2104-2110,2131-2138,2338,2346-2348,2356,2368,2380-2382,2486-2488,2542-2556,2570,2598,2611-2616,2624,2635,2662,2674,2688,2703,2713,2734,2751,2794,2875
+rust/crates/lk-agents-py/src/generated/media.rs
+  h_a827ab16c3c189 231-238,257,277,290,308,323,352,372,387,398,447,458,475,482-489,575-585,597,611
+rust/crates/lk-agents-py/src/generated/metrics.rs
+  h_a827ab16c3c189 20-23,78-80,104-106,123,176,277
+rust/crates/lk-agents-py/src/generated/recorder.rs
+  h_a827ab16c3c189 77,95,106
+rust/crates/lk-agents-py/src/generated/records.rs
+  h_a827ab16c3c189 5314-5320,5375,5381-5387
+rust/crates/lk-agents-py/src/generated/session.rs
+  h_a827ab16c3c189 25-34,41-50,69-78,94-103,122-131,160,175-184,214-221,228-237,253-262
+rust/crates/lk-agents-py/src/generated/storage.rs
+  h_a827ab16c3c189 132-148,156-158,166-168,175-177,446,551,667,712,745,755-757,764-766,784-786,819-821,828-830,837-839,995,1042-1044,1357,1375-1377,1384-1386,1393-1400,1415-1417,1424,1570,1584,1594-1598,1606,1857,1895,1901-1903,1912,1922,1929,1944-1946,1964-1966,1980-1982,1987-1989,1994-1996,2004,2013,2020,2051-2060,2067,2110,2120
+rust/crates/lk-agents-py/src/generated/stt.rs
+  h_a827ab16c3c189 47,243-257,267,279,542-563,572,583,596,625,644,664-666,688-701,839,852-854
+rust/crates/lk-agents-py/src/generated/telemetry.rs
+  h_a827ab16c3c189 80,91,100,116,129,149,167,180,196,219,255,269,281,335,349,358,380,424-426
+rust/crates/lk-agents-py/src/generated/text_session.rs
+  h_a827ab16c3c189 67-74,85-92,121-122,124,137,152,174,201-213,316-327,377-381,400,412,432,459-471
+rust/crates/lk-agents-py/src/generated/tokenize.rs
+  h_a827ab16c3c189 25-27,60-62,143-145,158-160,167-169,177-179,266-268,280-282,289-291,385,433-437,450-452,463,478,493-495,513,525,564,673,681,694,706,722,739
+rust/crates/lk-agents-py/src/generated/tts.rs
+  h_a827ab16c3c189 25-27,37-41,51,67,83,108,119,137,193,206,213,222,233,241,249,261,315,328-330,338,346-348,404,420,429,442-445,455,550,582,598,609,634
+rust/crates/lk-agents-py/src/generated/turn.rs
+  h_a827ab16c3c189 64,86,99,112-114,129,147-149,165-176,196,205,217,244-246,257,269,279,439,453-455,489-491
+rust/crates/lk-agents-py/src/generated/types.rs
+  h_a827ab16c3c189 118,133-135,147-149,195-208,216,227,259-261,268-270,277,289-291,298-300,309,328-330,341-343,352,377-379
+rust/crates/lk-agents-py/src/generated/utils.rs
+  h_a827ab16c3c189 68,228-230,361-368,461,533,635-650,659-663,671-673,724,735,744,812-821
+rust/crates/lk-agents-py/src/generated/vad.rs
+  h_a827ab16c3c189 117-133,141,151,192,210-212,221-228
+rust/crates/lk-agents-py/src/generated/voice.rs
+  h_a827ab16c3c189 52-61,68-70,150,157-159,166-168,178,187,198-200,225-227,234-236,244-246,252-254,260-262,268-270,276-278,308,385,420,436,442,519-534,541,629-636,666-668,678,722,732,747,753,759,780-782,798-800,821,864,873,882,892,901,994,1057,1074,1081-1083,1112-1115,1121,1129-1131,1231,1257,1284,1305,1335,1370,1397,1418,1649-1665,1716-1728,1778-1790,1807-1810,1856,1889,1922,1955,1985,2014,2043,2072-2074,2100-2102,2125-2127,2150,2178,2250,2261,2272-2274,2281,2337-2340,2353-2355,2366,2383,2394,2456,2513,2554,2592-2593,2644,2703-2705,2715,2730-2732,2782,2797,2812-2814,2827-2829,2859-2861,2904-2906,2931-2933,2954,2964,2974,2990,3006,3024-3026,3188-3197,3205,3216,3226,3246,3262,3280,3311,3408,3423,3456,3488,3501,3512,3524,3536,3552,3596,3608,3619,3633,3647,3665,3711,3726,3737,3754,3794,3807,3818,3826,3838,3848,3865,3881,3902,3926,3935,3946,3968,3989,4005,4017,4024,4049,4117,4124,4133,4162,4197-4199,4206,4226-4230,4246-4248,4256-4258,4300-4302,4336-4338,4374-4376,4424,4458-4465,4478,4491,4506,4519,4527,4539,4551,4589,4650,4695,4710,4722-4724,4740,4759,4797-4799,4807-4809,4818-4820,4831-4833,4868,4897,4914-4916,4925-4927,4935-4937,4983-4992,5004,5027-5029,5036-5038,5045-5047,5054-5056,5066-5068,5075-5077,5134,5151,5165-5167,5176,5185,5197,5216,5230,5240,5250-5252,5260,5271,5280,5288,5296,5303,5416,5439,5512-5516,5522,5532,5544-5546,5562,5585,5596,5608,5616,5627,5813,5820-5822,5828-5830,5908,5943,6009,6100-6101,6130,6172,6181,6199,6280
+rust/crates/lk-agents-py/src/generated/worker.rs
+  h_a827ab16c3c189 53-60,110,169-170,228,260,318,326,335,345,357,369,381,392,403,414,427,440-444,577,584,605,656,664,767,784,807,819,827,835-837,868,925,967-973,985-987,1012,1046,1063,1070,1081,1092,1103,1114,1127,1139,1150-1152,1159,1170-1172,1179,1190-1194,1207,1224,1310,1317,1328,1339,1351
+rust/crates/lk-agents-py/src/py_calls.rs
+  h_a827ab16c3c189 38-39,42,59,175-177,239-240,535-537,542,545-547,549-553,558-564,581,591,593-594,621-645,649,654,678,682,684,694,699,704,737-738,740-745,877-878,888-897,913-917
+rust/crates/lk-agents-py/src/py_calls_tests.rs
+  h_a827ab16c3c189 219,274,322-354,451
+rust/crates/lk-agents-py/src/py_logging.rs
+  h_a827ab16c3c189 35,239-249
+rust/crates/lk-agents-py/src/py_streams.rs
+  h_a827ab16c3c189 415,419,421-422,431,435
+rust/crates/lk-agents-py/src/py_streams_tests.rs
+  h_a827ab16c3c189 121
+rust/crates/lk-agents-runtime/src/a2a/door/console/mod.rs
+  h_a827ab16c3c189 1-307
+rust/crates/lk-agents-runtime/src/a2a/door/console/session.rs
+  h_a827ab16c3c189 1-410
+rust/crates/lk-agents-runtime/src/a2a/door/console/session_tests.rs
+  h_a827ab16c3c189 1-147
+rust/crates/lk-agents-runtime/src/a2a/door/mod.rs
+  h_a827ab16c3c189 1,40,42,48,65,97,105,122-130,153,283,291,389,404-405,448
+rust/crates/lk-agents-runtime/src/a2a/mod.rs
+  h_a827ab16c3c189 284-293,620
+rust/crates/lk-agents-runtime/src/agent_run/output.rs
+  h_a827ab16c3c189 12
+rust/crates/lk-agents-runtime/src/agent_run/resources.rs
+  h_a827ab16c3c189 63-68,150,155-161,258-266
+rust/crates/lk-agents-runtime/src/agent_run/runner.rs
+  h_a827ab16c3c189 62,70,72-86,137,163
+rust/crates/lk-agents-runtime/src/delegation/local/mod.rs
+  h_a827ab16c3c189 331
+rust/crates/lk-agents-runtime/src/host/mod.rs
+  h_a827ab16c3c189 15,26,45
+rust/crates/lk-agents-runtime/src/persistence/context/store.rs
+  h_a827ab16c3c189 363-367
+rust/crates/lk-agents-runtime/src/text_session/runner.rs
+  h_a827ab16c3c189 301,309,311-333,401,424,437,570
+rust/crates/lk-agents-runtime/src/toolsets/lifetime.rs
+  h_a827ab16c3c189 163-170,266,268-270
+rust/crates/lk-agents-runtime/src/voice/remote_session/framing.rs
+  h_a827ab16c3c189 2
+rust/crates/lk-agents-runtime/src/voice/session/builder.rs
+  h_a827ab16c3c189 426
+rust/crates/lk-agents-runtime/src/voice/session/owner.rs
+  h_a827ab16c3c189 159-170,262-265,279-290,373-376,384,495-496,504,607,626-639,704,710-712
+rust/crates/lk-agents-runtime/src/voice/session/storage.rs
+  h_a827ab16c3c189 52-54
+rust/crates/lk-agents-storage/Cargo.toml
+  h_a827ab16c3c189 52
+rust/crates/lk-agents-storage/src/backends/agentdb/connection.rs
+  h_a827ab16c3c189 53-54,273,286-287,630,1025-1026,1031,1061,1091
+rust/crates/lk-agents-storage/src/backends/agentdb/connection_tests.rs
+  h_a827ab16c3c189 603,612-624,635-636,652,683
+rust/crates/lk-agents-telemetry/src/observability.rs
+  h_a827ab16c3c189 301-305,329
+rust/crates/lk-agents-telemetry/src/span.rs
+  h_a827ab16c3c189 97,121,129-134,427
+rust/crates/lk-agents-voice/src/agent_session/spans.rs
+  h_a827ab16c3c189 21,43-44,46-47
+rust/crates/lk-agents-voice/src/telemetry/mod.rs
+  h_a827ab16c3c189 62-63
+rust/crates/lk-agents-worker/src/ipc/job_run.rs
+  h_a827ab16c3c189 304-313
+rust/crates/lk-agents-worker/src/ipc/telemetry.rs
+  h_a827ab16c3c189 116,131,193,196
+rust/crates/lk-agents-worker/src/server/mod.rs
+  h_a827ab16c3c189 419,722,725-726,739,751-765,786,792,810,832,838,846,854
+rust/crates/lk-agents-worker/src/server/server_tests.rs
+  h_a827ab16c3c189 249-269
+rust/otel/registry/attributes.yaml
+  h_a827ab16c3c189 187
+rust/otel/schema.json
+  h_a827ab16c3c189 6437-6441
+tests/e2e/forkserver_freeze.py
+  h_a827ab16c3c189 9,14,21,33,44-45
+tests/e2e/test_job_regressions.py
+  h_a827ab16c3c189 219-223
+tests/e2e/test_preload.py
+  h_a827ab16c3c189 265,284-285,288-293
+tests/e2e/test_room_io_regressions.py
+  h_a827ab16c3c189 158-163,165,172
+tests/host/conftest.py
+  h_a827ab16c3c189 99,101
+tests/host/ipc.py
+  h_a827ab16c3c189 6,12,24,30-31
+tests/host/test_callback_contexts.py
+  h_a827ab16c3c189 11-13,40,45,49,55,62,66,113-141,215,227-228,240-243,941-1589
+tests/host/test_errors.py
+  h_a827ab16c3c189 44,48,63,407-490
+tests/host/test_job_regressions.py
+  h_a827ab16c3c189 8-9,11,21-22,27,30-38,41,46-121,489-578
+tests/host/test_logging_regressions.py
+  h_a827ab16c3c189 115-147
+tests/host/test_tool_regressions.py
+  h_a827ab16c3c189 28-32,164-180
+tests/smoke/test_cli.py
+  h_a827ab16c3c189 16,52-81,151-164,268-514
+tests/smoke/test_console.py
+  h_a827ab16c3c189 6,10-18,21-26,122-367
+tests/smoke/test_import_boundaries.py
+  h_a827ab16c3c189 164
+uv.lock
+  h_a827ab16c3c189 2107
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "087fc5e2430b5b226a3e94c02ad5029e6cb5901e",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
