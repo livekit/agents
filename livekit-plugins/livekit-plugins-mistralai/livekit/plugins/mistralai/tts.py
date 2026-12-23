@@ -376,22 +376,18 @@ class SynthesizeStream(tts.SynthesizeStream):
         except RealtimeSpeechException as e:
             if (status_error := _handshake_status_error(e)) is not None:
                 raise status_error from e
-            if e.code == 1008:
-                raise APIStatusError(
-                    str(e) or "the realtime speech connection was rejected",
-                    status_code=e.code,
-                    body=str(e),
-                    retryable=False,
-                ) from e
+            close = e.__cause__.rcvd if isinstance(e.__cause__, ConnectionClosed) else None
+            code = e.code if e.code is not None else (close.code if close is not None else None)
+            reason = (close.reason if close is not None else None) or str(e)
+            if (close_error := _ws_close_error(code, reason)) is not None:
+                raise close_error from e
             raise APIConnectionError() from e
         except ConnectionClosed as e:
-            if e.rcvd is not None and e.rcvd.code == 1008:
-                raise APIStatusError(
-                    e.rcvd.reason or "the realtime speech connection was rejected",
-                    status_code=e.rcvd.code,
-                    body=e.rcvd.reason,
-                    retryable=False,
-                ) from e
+            if (
+                e.rcvd is not None
+                and (close_error := _ws_close_error(e.rcvd.code, e.rcvd.reason or "")) is not None
+            ):
+                raise close_error from e
             raise APIConnectionError() from e
         except (asyncio.TimeoutError, TimeoutError) as e:
             raise APITimeoutError() from e
@@ -582,6 +578,24 @@ def _handshake_status_error(e: RealtimeSpeechException) -> APIStatusError | None
     )
 
 
+def _ws_close_error(code: int | None, reason: str) -> APIStatusError | None:
+    if code == _FORBIDDEN_CLOSE_CODE:
+        return APIStatusError(
+            reason or "the realtime speech connection was refused",
+            status_code=403,
+            body=reason,
+            retryable=False,
+        )
+    if code == 1008:
+        return APIStatusError(
+            reason or "the realtime speech connection was rejected",
+            status_code=code,
+            body=reason,
+            retryable="internal server error" in reason.lower(),
+        )
+    return None
+
+
 def _realtime_error(event: dict[str, Any]) -> APIStatusError:
     error = event.get("error") or {}
     code = error.get("code")
@@ -593,6 +607,7 @@ def _realtime_error(event: dict[str, Any]) -> APIStatusError:
     )
 
 
+_FORBIDDEN_CLOSE_CODE = 4403
 _APPEND_INTERVAL_S = 0.05
 _SPLIT_AFTER_CHARS = 1500
 _MAX_REQUEST_CHARS = 2500
