@@ -1,0 +1,33 @@
+rust/crates/lk-agents-fuzz/src/text/remote_cancel_tests.rs
+  s_88b3bc58345f45::t_092ad4bfe36452 413-420
+rust/crates/lk-agents-inference/src/llm/gateway/mod.rs
+  s_88b3bc58345f45::t_8153e2095887ed 99,108,266,626
+rust/crates/lk-agents-inference/src/llm/gateway/request_tests.rs
+  s_88b3bc58345f45::t_a30b26e8483e75 128
+rust/crates/lk-agents-inference/src/llm/mod.rs
+  s_88b3bc58345f45::t_e5b73c0f986c91 97,101-112
+rust/crates/lk-agents-inference/src/token_mode_tests.rs
+  s_88b3bc58345f45::t_42cde72c667615 8,14,42,45-57,61,86-104,117,128
+rust/crates/lk-agents-net/src/env.rs
+  s_88b3bc58345f45::t_073b4ea01d4a77 138-146,153,158-162,168-174
+rust/crates/lk-agents-worker/src/server/mod.rs
+  s_88b3bc58345f45::t_1a1139e6dd3714 571-574
+tests/host/test_dev_tokens.py
+  s_88b3bc58345f45::t_7418057a5e476f 46,76,100-101,108-109,113
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "32b97d8a3cdafed37a97ef532327f9a7a6d58f7e",
+  "prompts": {},
+  "sessions": {
+    "s_88b3bc58345f45": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2996c-56cf-75e3-8a6b-9d1d1d8619e1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
