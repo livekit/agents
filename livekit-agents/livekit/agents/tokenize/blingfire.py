@@ -37,7 +37,13 @@ def _is_inside_german_date(text: str, end: int) -> bool:
         return False
 
     # a stream can stop in the middle of the month ("3. De"): wait for the rest of it
-    return len(next_word[1]) >= _MIN_MONTH_LEN or next_word.end() == len(text)
+    if next_word.end() == len(text):
+        return True
+
+    # a short form needs its own period: "5. Jan. um zehn" is a date, "5. Jan kommt" is a name
+    month = next_word[1]
+    is_short_form = len(month) >= _MIN_MONTH_LEN and text[next_word.end()] == "."
+    return month in _GERMAN_MONTHS or is_short_form
 
 
 def _split_sentences(

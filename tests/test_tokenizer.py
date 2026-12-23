@@ -180,6 +180,7 @@ GERMAN_DATE_CASES = [
     "Sie sind am 07. August 1990 geboren, richtig?",
     "In Wien sehen wir uns am 6. Jänner wieder.",
     "Der Vertrag endet am 31. Dez. um Mitternacht.",
+    "Kommen Sie am 5. Jan. um zehn Uhr.",
 ]
 
 
@@ -198,6 +199,8 @@ def test_blingfire_sent_tokenizer_keeps_german_dates(text: str):
         # not the day of a month
         ("Wir kommen am 24.12. Mai passt auch.", ["Wir kommen am 24.12.", "Mai passt auch."]),
         ("Das Zimmer ist die 312. Mai ist frei.", ["Das Zimmer ist die 312.", "Mai ist frei."]),
+        # a name, not the short form of a month
+        ("Das ist die Nummer 5. Jan übernimmt.", ["Das ist die Nummer 5.", "Jan übernimmt."]),
     ],
 )
 def test_blingfire_sent_tokenizer_still_splits_after_other_numbers(text: str, expected: list[str]):
