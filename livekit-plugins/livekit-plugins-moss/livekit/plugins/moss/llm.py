@@ -16,6 +16,10 @@ from __future__ import annotations
 
 import os
 
+import httpx2 as httpx
+import openai
+
+from livekit.agents.llm import ToolChoice
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 from livekit.plugins.openai import LLM as OpenAILLM
@@ -33,6 +37,13 @@ class LLM(OpenAILLM):
         project_id: NotGivenOr[str] = NOT_GIVEN,
         project_key: NotGivenOr[str] = NOT_GIVEN,
         base_url: str = MOSS_BASE_URL,
+        client: openai.AsyncClient | None = None,
+        user: NotGivenOr[str] = NOT_GIVEN,
+        temperature: NotGivenOr[float] = NOT_GIVEN,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: NotGivenOr[ToolChoice] = NOT_GIVEN,
+        timeout: httpx.Timeout | None = None,
+        max_retries: NotGivenOr[int] = NOT_GIVEN,
     ) -> None:
         """Create a new instance of Moss Inference LLM.
 
@@ -41,6 +52,14 @@ class LLM(OpenAILLM):
             project_id: Moss project ID. Defaults to ``MOSS_PROJECT_ID``.
             project_key: Moss project key. Defaults to ``MOSS_PROJECT_KEY``.
             base_url: Moss Inference endpoint.
+            client: OpenAI client to use as is. ``base_url``, ``timeout`` and
+                ``max_retries`` do not apply to it.
+            user: End-user identifier sent with each request.
+            temperature: Sampling temperature.
+            parallel_tool_calls: Whether the model may call several tools in one turn.
+            tool_choice: How the model chooses tools.
+            timeout: HTTP timeout of the created client. Chat requests use ``conn_options``.
+            max_retries: Retries in the created client, on top of the stream's own. Defaults to 0.
 
         Raises:
             ValueError: If the project ID or key is missing or empty.
@@ -57,6 +76,14 @@ class LLM(OpenAILLM):
             model=model,
             api_key=f"{project_id}:{project_key}",
             base_url=base_url,
+            client=client,
+            user=user,
+            temperature=temperature,
+            parallel_tool_calls=parallel_tool_calls,
+            tool_choice=tool_choice,
+            timeout=timeout,
+            max_retries=max_retries,
+            _strict_tool_schema=False,
         )
 
     @property

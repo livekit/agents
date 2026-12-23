@@ -69,6 +69,13 @@ same way as with any other LiveKit LLM.
 | `project_id` | `MOSS_PROJECT_ID` | Moss project ID. |
 | `project_key` | `MOSS_PROJECT_KEY` | Moss project key. |
 | `base_url` | `"https://inference.moss.dev/v1"` | Moss Inference endpoint. |
+| `client` | `None` | OpenAI client to use as is. `base_url`, `timeout` and `max_retries` do not apply to it. |
+| `user` | Not sent | End-user identifier sent with each request. |
+| `temperature` | Not sent | Sampling temperature. |
+| `parallel_tool_calls` | Not sent | Whether the model may call several tools in one turn. |
+| `tool_choice` | Not sent | How the model chooses tools. |
+| `timeout` | `None` | HTTP timeout of the created client. Chat requests use `conn_options` instead. |
+| `max_retries` | `0` | Retries in the created client, on top of the stream's own `conn_options` retries. |
 
 ## Resources
 

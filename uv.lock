@@ -4018,11 +4018,15 @@ requires-dist = [
 name = "livekit-plugins-moss"
 source = { editable = "livekit-plugins/livekit-plugins-moss" }
 dependencies = [
+    { name = "httpx2" },
     { name = "livekit-agents", extra = ["openai"] },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "livekit-agents", extras = ["openai"], editable = "livekit-agents" }]
+requires-dist = [
+    { name = "httpx2", specifier = ">=2.12,<3" },
+    { name = "livekit-agents", extras = ["openai"], editable = "livekit-agents" },
+]
 
 [[package]]
 name = "livekit-plugins-murf"
