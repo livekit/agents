@@ -1,0 +1,21 @@
+rust/crates/lk-agents-py/src/py_calls.rs
+  s_88b3bc58345f45::t_2ed766a8f6e979 175-177,239-240
+rust/crates/lk-agents-py/src/py_calls_tests.rs
+  s_88b3bc58345f45::t_b88368b848b900 219,321-353
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7e73dcf89b4f9793a73c734cd103ea88f53a8729",
+  "prompts": {},
+  "sessions": {
+    "s_88b3bc58345f45": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2996c-56cf-75e3-8a6b-9d1d1d8619e1",
+        "model": "unknown"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
