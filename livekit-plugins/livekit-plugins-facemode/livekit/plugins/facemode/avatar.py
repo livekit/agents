@@ -409,7 +409,7 @@ class AvatarSession(BaseAvatarSession):
             logger.warning(
                 "FaceMode session cleanup request failed session=%s error_type=%s",
                 session_id[:8],
-                error.__class__.__name__,
+                type(error).__name__,
             )
 
     def _ensure_session_cleanup(self) -> asyncio.Task[None] | None:
@@ -844,7 +844,7 @@ class AvatarSession(BaseAvatarSession):
                             f"FaceMode keepalive failed: {error.__class__.__name__}"
                         )
                         self._set_protocol_error(protocol_error)
-                        logger.warning("%s", protocol_error)
+                        logger.warning("FaceMode keepalive failed", exc_info=protocol_error)
                     return
         except asyncio.CancelledError:
             raise
@@ -869,7 +869,7 @@ class AvatarSession(BaseAvatarSession):
                             fatal = self._dispatch_message(raw)
                         except FaceModeProtocolError as error:
                             self._set_protocol_error(error)
-                            logger.warning("%s", error)
+                            logger.warning("FaceMode protocol error", exc_info=error)
                             fatal = True
                         if fatal:
                             break
@@ -895,7 +895,7 @@ class AvatarSession(BaseAvatarSession):
                             f"{_websocket_close_details(websocket)}"
                         )
                     self._set_protocol_error(protocol_error)
-                    logger.warning("%s", protocol_error)
+                    logger.warning("FaceMode WebSocket receiver stopped", exc_info=protocol_error)
                     return
                 await asyncio.wait({task})
                 if (
@@ -938,7 +938,7 @@ class AvatarSession(BaseAvatarSession):
                 f"FaceMode session is ending: {message.get('reason', 'unknown')}"
             )
             self._set_protocol_error(protocol_error)
-            logger.warning("%s", protocol_error)
+            logger.warning("FaceMode session is ending", exc_info=protocol_error)
         elif message_type == "ended":
             self._session_ended.set()
             self._protocol_response.set()
@@ -948,7 +948,7 @@ class AvatarSession(BaseAvatarSession):
                 f"{message.get('code', 'INTERNAL_ERROR')}: {message.get('message', 'FaceMode error')}"
             )
             self._set_protocol_error(protocol_error)
-            logger.error("FaceMode protocol error: %s", protocol_error)
+            logger.error("FaceMode protocol error", exc_info=protocol_error)
             if bool(message.get("fatal", False)):
                 self._ensure_session_cleanup()
                 return True
@@ -993,7 +993,7 @@ class AvatarSession(BaseAvatarSession):
         if error is None or self._stopped:
             return
         if self._reconnecting() or self._start_reconnect() is not None:
-            logger.warning("FaceMode control message failed during reconnect: %s", error)
+            logger.warning("FaceMode control message failed during reconnect", exc_info=error)
             return
         protocol_error = (
             error
@@ -1003,7 +1003,7 @@ class AvatarSession(BaseAvatarSession):
             )
         )
         self._set_protocol_error(protocol_error)
-        logger.warning("%s", protocol_error)
+        logger.warning("FaceMode control message failed", exc_info=protocol_error)
 
     async def _drain_control_tasks(self) -> None:
         tasks = tuple(self._control_tasks)
