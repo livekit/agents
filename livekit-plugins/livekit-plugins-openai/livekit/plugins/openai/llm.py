@@ -54,6 +54,7 @@ from .models import (
     ChatModels,
     CometAPIChatModels,
     DeepSeekChatModels,
+    GMIChatModels,
     NebiusChatModels,
     OctoChatModels,
     OpenRouterProviderPreferences,
@@ -1079,6 +1080,53 @@ class LLM(llm.LLM):
             tool_choice=tool_choice,
             max_completion_tokens=max_completion_tokens,
             extra_body=extra_body,
+        )
+
+    @staticmethod
+    def with_gmi(
+        *,
+        model: str | GMIChatModels = "deepseek-ai/DeepSeek-V4-Flash",
+        api_key: str | None = None,
+        base_url: str = "https://api.gmi-serving.com/v1",
+        client: openai.AsyncClient | None = None,
+        user: NotGivenOr[str] = NOT_GIVEN,
+        temperature: NotGivenOr[float] = NOT_GIVEN,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: ToolChoice = "auto",
+        reasoning_effort: NotGivenOr[ReasoningEffort] = NOT_GIVEN,
+        safety_identifier: NotGivenOr[str] = NOT_GIVEN,
+        prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
+        top_p: NotGivenOr[float] = NOT_GIVEN,
+    ) -> LLM:
+        """
+        Create a new instance of GMI Cloud LLM.
+
+        GMI Cloud serves open-weight and hosted models through an OpenAI-compatible Chat
+        Completions API.
+
+        ``api_key`` must be set to your GMI Cloud API key, either using the argument or by setting
+        the ``GMI_API_KEY`` environment variable.
+        """
+
+        api_key = api_key or os.environ.get("GMI_API_KEY")
+        if api_key is None:
+            raise ValueError(
+                "GMI Cloud API key is required, either as argument or set GMI_API_KEY environment variable"  # noqa: E501
+            )
+
+        return LLM(
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            client=client,
+            user=user,
+            temperature=temperature,
+            parallel_tool_calls=parallel_tool_calls,
+            tool_choice=tool_choice,
+            reasoning_effort=reasoning_effort,
+            safety_identifier=safety_identifier,
+            prompt_cache_key=prompt_cache_key,
+            top_p=top_p,
         )
 
     def chat(
