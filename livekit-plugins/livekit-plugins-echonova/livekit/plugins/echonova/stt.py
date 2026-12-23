@@ -330,6 +330,12 @@ class STT(stt.STT):
             ],
         )
 
+    async def aclose(self) -> None:
+        """Close the STT and every stream it opened."""
+        streams = list(self._streams)
+        self._streams.clear()
+        await asyncio.gather(*(stream.aclose() for stream in streams), return_exceptions=True)
+
     def stream(
         self,
         *,

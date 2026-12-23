@@ -661,6 +661,19 @@ async def test_session_rotates_at_a_segment_boundary_before_its_limit(
 # ---------------------------------------------------------------------------
 
 
+async def test_closing_the_stt_closes_its_streams(
+    server: tuple[FakeEchoNova, str], http: aiohttp.ClientSession
+) -> None:
+    fake, _ = server
+    stt = make_stt(http, server)
+    stream = stt.stream(conn_options=CONN)
+    await wait_until(lambda: bool(fake.sessions) and fake.sessions[0].started, "a session")
+    await stt.aclose()
+    # the workspace's stream slot is freed
+    await wait_until(lambda: fake.sessions[0].ws.closed, "the session to close")
+    assert stream._task.done()
+
+
 async def test_recognize_uploads_wav_with_options(
     server: tuple[FakeEchoNova, str], http: aiohttp.ClientSession
 ) -> None:
