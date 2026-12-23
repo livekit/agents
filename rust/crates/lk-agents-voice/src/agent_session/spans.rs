@@ -18,6 +18,7 @@ pub(crate) fn trace(
     let ids = supplied.ids.take().unwrap_or_else(|| telemetry::seeded_ids(telemetry::fnv(session)));
     let conversation = supplied.conversation.take().or_else(|| Some(session.to_owned()));
     telemetry::Trace::new(ids, now.at, now.wall, supplied.job.take(), conversation)
+        .with_thread(supplied.thread.take())
 }
 
 fn session_decl(agent: &str, job_ids: telemetry::JobIds) -> telemetry::AgentSession {
@@ -39,9 +40,11 @@ pub fn failed_start(
     now: super::Now,
     error: &impl telemetry::SpanError,
 ) -> Vec<telemetry::Record> {
-    let telemetry::SessionTelemetry { parent, job, conversation, job_ids, ids, opening } = supplied;
+    let telemetry::SessionTelemetry { parent, job, conversation, thread, job_ids, ids, opening } =
+        supplied;
     let ids = ids.unwrap_or_else(|| telemetry::seeded_ids(telemetry::fnv(agent)));
-    let mut trace = telemetry::Trace::new(ids, now.at, now.wall, job, conversation);
+    let mut trace =
+        telemetry::Trace::new(ids, now.at, now.wall, job, conversation).with_thread(thread);
     let root = trace.open_root(parent, opening.map(|o| o.session), session_decl(agent, job_ids));
     let start = match opening {
         Some(o) => trace.open_in_reserved(&root, o.start, telemetry::SessionStart),

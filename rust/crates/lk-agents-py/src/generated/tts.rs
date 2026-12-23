@@ -22,7 +22,9 @@ pub fn chat_message_text_content(
     assistant: bool,
 ) -> PyResult<MarkupFunctionsChatMessageTextContentOutput> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(|| <MarkupFunctionsImpl as ::lk_agents_abi::tts::markup::MarkupFunctions>::chat_message_text_content(parts, assistant));
+    let out = crate::py_calls::detached(py, || {
+        <MarkupFunctionsImpl as ::lk_agents_abi::tts::markup::MarkupFunctions>::chat_message_text_content(parts, assistant)
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -32,7 +34,11 @@ pub fn supported_nonverbals<'py>(
     py: Python<'py>,
     provider: ::std::string::String,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let out = py.detach(|| <MarkupFunctionsImpl as ::lk_agents_abi::tts::markup::MarkupFunctions>::supported_nonverbals(provider));
+    let out = crate::py_calls::detached(py, || {
+        <MarkupFunctionsImpl as ::lk_agents_abi::tts::markup::MarkupFunctions>::supported_nonverbals(
+            provider,
+        )
+    });
     crate::generated::records::tts::markup_info_to_py(py, out)
 }
 
@@ -42,7 +48,7 @@ pub fn strip_expr_markup(
     py: Python<'_>,
     text: ::std::string::String,
 ) -> PyResult<::std::string::String> {
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <MarkupFunctionsImpl as ::lk_agents_abi::tts::markup::MarkupFunctions>::strip_expr_markup(
             text,
         )
@@ -58,7 +64,7 @@ pub fn split_expr_markup<'py>(
     py: Python<'py>,
     text: ::std::string::String,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <MarkupFunctionsImpl as ::lk_agents_abi::tts::markup::MarkupFunctions>::split_expr_markup(
             text,
         )
@@ -74,7 +80,7 @@ pub fn to_xml(
     content: ::std::option::Option<::std::string::String>,
     attrs: ::std::option::Option<::std::vec::Vec<(::std::string::String, ::std::string::String)>>,
 ) -> PyResult<::std::string::String> {
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <MarkupFunctionsImpl as ::lk_agents_abi::tts::markup::MarkupFunctions>::to_xml(
             tag_name, content, attrs,
         )
@@ -99,7 +105,7 @@ impl Markup {
     #[new]
     #[pyo3(signature = (provider_key))]
     fn new(py: Python<'_>, provider_key: ::std::string::String) -> PyResult<Markup> {
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <MarkupImpl as ::lk_agents_abi::tts::markup::MarkupClass>::from_provider_key(
                 provider_key,
             )
@@ -110,7 +116,7 @@ impl Markup {
     /// The provider's key into the markup tables, or `""` for no markup.
     #[pyo3(name = "_provider_key")]
     fn provider_key(&self, py: Python<'_>) -> PyResult<::std::string::String> {
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <MarkupImpl as ::lk_agents_abi::tts::markup::MarkupClass>::provider_key(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -128,7 +134,7 @@ impl Markup {
                 crate::generated::records::expressive::speech_steering_options_from_py(v.as_any())
             })
             .transpose()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <MarkupImpl as ::lk_agents_abi::tts::markup::MarkupClass>::llm_instructions(
                 &self.0,
                 speech_steering,
@@ -184,7 +190,7 @@ impl TtsSegments {
                 ))
             })
         })?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TtsSegmentsImpl as ::lk_agents_abi::tts::segments::TtsSegments>::new(
                 emitter, deadline, label,
             )
@@ -197,14 +203,14 @@ impl TtsSegments {
     fn push(&self, py: Python<'_>, chunk: Bound<'_, PyAny>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let chunk = crate::generated::records::tts::speech_chunk_from_py(chunk.as_any())?;
-        py.detach(|| <TtsSegmentsImpl as ::lk_agents_abi::tts::segments::TtsSegments>::push(&self.0, chunk)).map_err(|e: ::lk_agents_abi::tts::segments::SegmentError| <::lk_agents_abi::tts::segments::SegmentError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <TtsSegmentsImpl as ::lk_agents_abi::tts::segments::TtsSegments>::push(&self.0, chunk)).map_err(|e: ::lk_agents_abi::tts::segments::SegmentError| <::lk_agents_abi::tts::segments::SegmentError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
     /// A flush: the open segment's text ended.
     fn flush(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TtsSegmentsImpl as ::lk_agents_abi::tts::segments::TtsSegments>::flush(&self.0)
         });
         Ok(())
@@ -213,7 +219,7 @@ impl TtsSegments {
     /// The next input `encode` takes; `None` while none is queued.
     fn next<'py>(&self, py: Python<'py>) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <TtsSegmentsImpl as ::lk_agents_abi::tts::segments::TtsSegments>::next(&self.0)).map_err(|e: ::lk_agents_abi::tts::segments::SegmentError| <::lk_agents_abi::tts::segments::SegmentError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <TtsSegmentsImpl as ::lk_agents_abi::tts::segments::TtsSegments>::next(&self.0)).map_err(|e: ::lk_agents_abi::tts::segments::SegmentError| <::lk_agents_abi::tts::segments::SegmentError as crate::py_errors::HostException>::to_py_err(&e))?;
         out.map(|value| crate::generated::records::tts_segments::segment_input_to_py(py, value))
             .transpose()
     }
@@ -224,7 +230,7 @@ impl TtsSegments {
         crate::py_calls::check_pid()?;
         let output =
             crate::generated::records::tts_segments::segment_output_from_py(output.as_any())?;
-        py.detach(|| <TtsSegmentsImpl as ::lk_agents_abi::tts::segments::TtsSegments>::deliver(&self.0, output)).map_err(|e: ::lk_agents_abi::tts::segments::SegmentError| <::lk_agents_abi::tts::segments::SegmentError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <TtsSegmentsImpl as ::lk_agents_abi::tts::segments::TtsSegments>::deliver(&self.0, output)).map_err(|e: ::lk_agents_abi::tts::segments::SegmentError| <::lk_agents_abi::tts::segments::SegmentError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -232,7 +238,7 @@ impl TtsSegments {
     /// done.
     fn complete_ended(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <TtsSegmentsImpl as ::lk_agents_abi::tts::segments::TtsSegments>::complete_ended(&self.0)).map_err(|e: ::lk_agents_abi::tts::segments::SegmentError| <::lk_agents_abi::tts::segments::SegmentError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <TtsSegmentsImpl as ::lk_agents_abi::tts::segments::TtsSegments>::complete_ended(&self.0)).map_err(|e: ::lk_agents_abi::tts::segments::SegmentError| <::lk_agents_abi::tts::segments::SegmentError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -240,7 +246,7 @@ impl TtsSegments {
     #[pyo3(signature = (segment_id))]
     fn holds(&self, py: Python<'_>, segment_id: ::std::string::String) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TtsSegmentsImpl as ::lk_agents_abi::tts::segments::TtsSegments>::holds(
                 &self.0, segment_id,
             )
@@ -252,7 +258,7 @@ impl TtsSegments {
     #[getter]
     fn open(&self, py: Python<'_>) -> PyResult<TtsSegmentsOpenOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TtsSegmentsImpl as ::lk_agents_abi::tts::segments::TtsSegments>::open(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -306,7 +312,7 @@ impl TtsStreamAdapter {
         let label = crate::py_objects::class_label(slf.as_any())?;
         let events = crate::generated::types::ProviderEventsProxy::weak(slf.as_any())?;
         let tts = crate::generated::tts::TtsProxy::from_host(tts.as_any())?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TtsStreamAdapterImpl as ::lk_agents_abi::tts::stream_adapter::TtsStreamAdapter>::new(
                 &env, label, events, tts,
             )
@@ -319,7 +325,9 @@ impl TtsStreamAdapter {
     fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| <TtsStreamAdapterImpl as ::lk_agents_abi::tts::stream_adapter::TtsStreamAdapter>::capabilities(engine));
+        let out = crate::py_calls::detached(py, || {
+            <TtsStreamAdapterImpl as ::lk_agents_abi::tts::stream_adapter::TtsStreamAdapter>::capabilities(engine)
+        });
         crate::generated::records::tts::tts_capabilities_to_py(py, out)
     }
 
@@ -327,7 +335,7 @@ impl TtsStreamAdapter {
     fn sample_rate(&self, py: Python<'_>) -> PyResult<u32> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| <TtsStreamAdapterImpl as ::lk_agents_abi::tts::stream_adapter::TtsStreamAdapter>::sample_rate(engine)).map_err(|e: ::lk_agents_abi::errors::HostError| <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <TtsStreamAdapterImpl as ::lk_agents_abi::tts::stream_adapter::TtsStreamAdapter>::sample_rate(engine)).map_err(|e: ::lk_agents_abi::errors::HostError| <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -335,7 +343,9 @@ impl TtsStreamAdapter {
     fn num_channels(&self, py: Python<'_>) -> PyResult<u16> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| <TtsStreamAdapterImpl as ::lk_agents_abi::tts::stream_adapter::TtsStreamAdapter>::num_channels(engine));
+        let out = crate::py_calls::detached(py, || {
+            <TtsStreamAdapterImpl as ::lk_agents_abi::tts::stream_adapter::TtsStreamAdapter>::num_channels(engine)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 }
@@ -391,7 +401,7 @@ impl TtsStream {
         let conn_options = conn_options
             .map(|v| crate::generated::records::connect::api_connect_options_from_py(v.as_any()))
             .transpose()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TtsStreamImpl as ::lk_agents_abi::tts::streams::TtsStream>::new(
                 &env,
                 cx,
@@ -407,7 +417,7 @@ impl TtsStream {
     #[getter]
     fn native(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TtsStreamImpl as ::lk_agents_abi::tts::streams::TtsStream>::native(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -416,7 +426,7 @@ impl TtsStream {
     #[pyo3(signature = (text))]
     fn push_text(&self, py: Python<'_>, text: ::std::string::String) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TtsStreamImpl as ::lk_agents_abi::tts::streams::TtsStream>::push_text(&self.0, text)
         })
         .map_err(|e: ::lk_agents_abi::errors::ProviderError| {
@@ -429,8 +439,10 @@ impl TtsStream {
 
     fn flush(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <TtsStreamImpl as ::lk_agents_abi::tts::streams::TtsStream>::flush(&self.0))
-            .map_err(|e: ::lk_agents_abi::errors::ProviderError| {
+        crate::py_calls::detached(py, || {
+            <TtsStreamImpl as ::lk_agents_abi::tts::streams::TtsStream>::flush(&self.0)
+        })
+        .map_err(|e: ::lk_agents_abi::errors::ProviderError| {
             <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(
                 &e,
             )
@@ -440,7 +452,7 @@ impl TtsStream {
 
     fn end_input(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TtsStreamImpl as ::lk_agents_abi::tts::streams::TtsStream>::end_input(&self.0)
         })
         .map_err(|e: ::lk_agents_abi::errors::ProviderError| {
@@ -535,7 +547,7 @@ pub fn validate_synthesis(
     let segments = segments
         .map(|v| crate::generated::records::tts::segment_count_from_py(v.as_any()))
         .transpose()?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <SynthesisChecksImpl as ::lk_agents_abi::tts::streams::SynthesisChecks>::validate_synthesis(
             &text, duration, segments,
         )
@@ -567,7 +579,7 @@ impl TtsOptionsCell {
             crate::generated::records::tts::options_tokenizer_from_py(sentence_tokenizer.as_any())?;
         let capabilities =
             crate::generated::records::tts::tts_capabilities_from_py(capabilities.as_any())?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TtsOptionsCellImpl as ::lk_agents_abi::tts::types::TtsOptionsCell>::new(
                 sentence_tokenizer,
                 capabilities,
@@ -583,7 +595,7 @@ impl TtsOptionsCell {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TtsOptionsCellImpl as ::lk_agents_abi::tts::types::TtsOptionsCell>::sentence_tokenizer(
                 &self.0,
             )
@@ -594,7 +606,7 @@ impl TtsOptionsCell {
     #[getter]
     fn pacing<'py>(&self, py: Python<'py>) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TtsOptionsCellImpl as ::lk_agents_abi::tts::types::TtsOptionsCell>::pacing(&self.0)
         });
         out.map(|value| {
@@ -619,7 +631,7 @@ impl TtsOptionsCell {
                 crate::generated::records::stream_pacer::sentence_stream_pacer_from_py(v.as_any())
             })
             .transpose()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TtsOptionsCellImpl as ::lk_agents_abi::tts::types::TtsOptionsCell>::set(
                 &self.0,
                 sentence_tokenizer,

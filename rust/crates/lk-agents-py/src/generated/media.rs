@@ -228,15 +228,14 @@ impl AudioEmitter {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
         let dst_ch = crate::generated::media::EmitterOutputProxy::from_host(dst_ch.as_any())?;
-        let out = py
-            .detach(|| {
-                <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::new(
-                    &env, label, dst_ch,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::EmitterError| {
-                <::lk_agents_abi::EmitterError as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::new(
+                &env, label, dst_ch,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::EmitterError| {
+            <::lk_agents_abi::EmitterError as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(AudioEmitter(::std::sync::Arc::new(out)))
     }
 
@@ -255,7 +254,7 @@ impl AudioEmitter {
         stream: bool,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::initialize(
                 &self.0,
                 request_id,
@@ -275,7 +274,7 @@ impl AudioEmitter {
     #[pyo3(signature = (*, segment_id))]
     fn start_segment(&self, py: Python<'_>, segment_id: ::std::string::String) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::start_segment(
                 &self.0, segment_id,
             )
@@ -288,7 +287,7 @@ impl AudioEmitter {
 
     fn end_segment(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::end_segment(
                 &self.0,
             )
@@ -306,7 +305,7 @@ impl AudioEmitter {
         #[pyo3(from_py_with = _extract_audio_emitter_push_data)] data: AudioEmitterPushDataInput,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::push(
                 &self.0, &data,
             )
@@ -321,7 +320,7 @@ impl AudioEmitter {
     fn push_frame(&self, py: Python<'_>, frame: Bound<'_, PyAny>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let frame = crate::generated::records::rtc_frames::audio_frame_from_py(frame.as_any())?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::push_frame(
                 &self.0, frame,
             )
@@ -350,7 +349,7 @@ impl AudioEmitter {
             (crate::generated::records::transcript::transcript_chunk_from_py(delta_text.as_any()))
                 .map(|item| vec![item])
         })?;
-        py.detach(|| <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::push_timed_transcript(&self.0, delta_text)).map_err(|e: ::lk_agents_abi::EmitterError| <::lk_agents_abi::EmitterError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::push_timed_transcript(&self.0, delta_text)).map_err(|e: ::lk_agents_abi::EmitterError| <::lk_agents_abi::EmitterError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -370,7 +369,7 @@ impl AudioEmitter {
         let usage = usage
             .map(|v| crate::generated::records::usage::token_usage_from_py(v.as_any()))
             .transpose()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::report_usage(
                 &self.0,
                 usage,
@@ -385,7 +384,7 @@ impl AudioEmitter {
 
     fn flush(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::flush(&self.0)
         })
         .map_err(|e: ::lk_agents_abi::EmitterError| {
@@ -396,7 +395,7 @@ impl AudioEmitter {
 
     fn end_input(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::end_input(&self.0)
         })
         .map_err(|e: ::lk_agents_abi::EmitterError| {
@@ -445,7 +444,7 @@ impl AudioEmitter {
         idx: AudioEmitterPushedDurationIdxInput,
     ) -> PyResult<f64> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::pushed_duration(
                 &self.0, idx,
             )
@@ -456,7 +455,7 @@ impl AudioEmitter {
     #[getter]
     fn num_segments(&self, py: Python<'_>) -> PyResult<usize> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::num_segments(
                 &self.0,
             )
@@ -473,22 +472,21 @@ impl AudioEmitter {
         request_id: ::std::string::String,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::provider_request_id(&self.0, request_id)).map_err(|e: ::lk_agents_abi::EmitterError| <::lk_agents_abi::EmitterError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::provider_request_id(&self.0, request_id)).map_err(|e: ::lk_agents_abi::EmitterError| <::lk_agents_abi::EmitterError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
     #[getter]
     fn output_closed(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py
-            .detach(|| {
-                <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::output_closed(
-                    &self.0,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::EmitterError| {
-                <::lk_agents_abi::EmitterError as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <AudioEmitterImpl as ::lk_agents_abi::media::emitter::AudioEmitter>::output_closed(
+                &self.0,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::EmitterError| {
+            <::lk_agents_abi::EmitterError as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(out)
     }
 }
@@ -574,20 +572,17 @@ impl AudioStreamDecoder {
     ) -> PyResult<AudioStreamDecoder> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
-        let out = py
-            .detach(|| {
-                <AudioStreamDecoderImpl as ::lk_agents_abi::media::codecs::AudioDecoder>::new(
-                    &env,
-                    sample_rate,
-                    num_channels,
-                    format,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::ApiError| {
-                <::lk_agents_abi::errors::ApiError as crate::py_errors::HostException>::to_py_err(
-                    &e,
-                )
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <AudioStreamDecoderImpl as ::lk_agents_abi::media::codecs::AudioDecoder>::new(
+                &env,
+                sample_rate,
+                num_channels,
+                format,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::ApiError| {
+            <::lk_agents_abi::errors::ApiError as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(AudioStreamDecoder(::std::sync::Arc::new(out)))
     }
 
@@ -599,7 +594,7 @@ impl AudioStreamDecoder {
         #[pyo3(from_py_with = _extract_audio_decoder_push_chunk)] chunk: AudioDecoderPushChunkInput,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <AudioStreamDecoderImpl as ::lk_agents_abi::media::codecs::AudioDecoder>::push(
                 &self.0, &chunk,
             )
@@ -613,7 +608,7 @@ impl AudioStreamDecoder {
     /// No more input: the stream ends once everything pushed is decoded.
     fn end_input(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <AudioStreamDecoderImpl as ::lk_agents_abi::media::codecs::AudioDecoder>::end_input(
                 &self.0,
             )

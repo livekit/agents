@@ -40,7 +40,7 @@ impl CoreCredentials {
         api_secret: ::std::string::String,
     ) -> PyResult<CoreCredentials> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreCredentialsImpl as ::lk_agents_abi::a2a::auth::Credentials>::new(
                 api_key, api_secret,
             )
@@ -57,7 +57,16 @@ impl CoreCredentials {
         deployment: ::std::string::String,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreCredentialsImpl as ::lk_agents_abi::a2a::auth::Credentials>::verify(&self.0, token, agent_name, deployment)).map_err(|e: ::lk_agents_abi::a2a::auth::AuthError| <::lk_agents_abi::a2a::auth::AuthError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <CoreCredentialsImpl as ::lk_agents_abi::a2a::auth::Credentials>::verify(
+                &self.0, token, agent_name, deployment,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::a2a::auth::AuthError| {
+            <::lk_agents_abi::a2a::auth::AuthError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         crate::generated::records::a2a_auth::principal_to_py(py, out)
     }
 
@@ -70,7 +79,18 @@ impl CoreCredentials {
         ttl_seconds: CredentialsProjectTokenTtlSecondsInput,
     ) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreCredentialsImpl as ::lk_agents_abi::a2a::auth::Credentials>::project_token(&self.0, identity, ttl_seconds)).map_err(|e: ::lk_agents_abi::a2a::auth::AuthError| <::lk_agents_abi::a2a::auth::AuthError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <CoreCredentialsImpl as ::lk_agents_abi::a2a::auth::Credentials>::project_token(
+                &self.0,
+                identity,
+                ttl_seconds,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::a2a::auth::AuthError| {
+            <::lk_agents_abi::a2a::auth::AuthError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -89,7 +109,19 @@ impl CoreCredentials {
         crate::py_calls::check_pid()?;
         let grant =
             crate::generated::records::a2a_auth::agent_thread_grant_from_py(grant.as_any())?;
-        let out = py.detach(|| <CoreCredentialsImpl as ::lk_agents_abi::a2a::auth::Credentials>::thread_grant_token(&self.0, grant, identity, ttl_seconds)).map_err(|e: ::lk_agents_abi::a2a::auth::AuthError| <::lk_agents_abi::a2a::auth::AuthError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <CoreCredentialsImpl as ::lk_agents_abi::a2a::auth::Credentials>::thread_grant_token(
+                &self.0,
+                grant,
+                identity,
+                ttl_seconds,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::a2a::auth::AuthError| {
+            <::lk_agents_abi::a2a::auth::AuthError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok(out)
     }
 }
@@ -111,7 +143,9 @@ pub fn _core_auth_grant_allows(
     let grant = crate::generated::records::a2a_auth::agent_thread_grant_from_py(grant.as_any())?;
     let operation =
         crate::generated::records::a2a_auth::auth_operation_from_py(operation.as_any())?;
-    let out = py.detach(|| <AuthPermissionsImpl as ::lk_agents_abi::a2a::auth::AuthPermissions>::_core_auth_grant_allows(grant, operation, thread_id, scope));
+    let out = crate::py_calls::detached(py, || {
+        <AuthPermissionsImpl as ::lk_agents_abi::a2a::auth::AuthPermissions>::_core_auth_grant_allows(grant, operation, thread_id, scope)
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -125,7 +159,7 @@ pub fn _core_auth_grant_can_create(
 ) -> PyResult<bool> {
     crate::py_calls::check_pid()?;
     let grant = crate::generated::records::a2a_auth::agent_thread_grant_from_py(grant.as_any())?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <AuthPermissionsImpl as ::lk_agents_abi::a2a::auth::AuthPermissions>::can_create(
             grant, scope,
         )
@@ -143,7 +177,7 @@ pub fn _core_auth_grant_can_list(
 ) -> PyResult<bool> {
     crate::py_calls::check_pid()?;
     let grant = crate::generated::records::a2a_auth::agent_thread_grant_from_py(grant.as_any())?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <AuthPermissionsImpl as ::lk_agents_abi::a2a::auth::AuthPermissions>::can_list(grant, scope)
     });
     ::pyo3::PyResult::Ok(out)
@@ -160,7 +194,7 @@ pub fn _core_auth_grant_can_read(
     crate::py_calls::check_pid()?;
     let grant = crate::generated::records::a2a_auth::agent_thread_grant_from_py(grant.as_any())?;
     let thread = crate::generated::records::storage_class::thread_info_from_py(thread.as_any())?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <AuthPermissionsImpl as ::lk_agents_abi::a2a::auth::AuthPermissions>::can_read(
             grant, thread,
         )
@@ -179,7 +213,7 @@ pub fn _core_auth_grant_can_write(
     crate::py_calls::check_pid()?;
     let grant = crate::generated::records::a2a_auth::agent_thread_grant_from_py(grant.as_any())?;
     let thread = crate::generated::records::storage_class::thread_info_from_py(thread.as_any())?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <AuthPermissionsImpl as ::lk_agents_abi::a2a::auth::AuthPermissions>::can_write(
             grant, thread,
         )
@@ -198,7 +232,7 @@ pub fn _core_auth_grant_can_delete(
     crate::py_calls::check_pid()?;
     let grant = crate::generated::records::a2a_auth::agent_thread_grant_from_py(grant.as_any())?;
     let thread = crate::generated::records::storage_class::thread_info_from_py(thread.as_any())?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <AuthPermissionsImpl as ::lk_agents_abi::a2a::auth::AuthPermissions>::can_delete(
             grant, thread,
         )
@@ -211,7 +245,7 @@ pub fn _core_auth_grant_can_delete(
 #[pyfunction]
 pub fn _core_unauthenticated_principal<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(<AuthPermissionsImpl as ::lk_agents_abi::a2a::auth::AuthPermissions>::_core_unauthenticated_principal);
+    let out = crate::py_calls::detached(py, <AuthPermissionsImpl as ::lk_agents_abi::a2a::auth::AuthPermissions>::_core_unauthenticated_principal);
     crate::generated::records::a2a_auth::principal_to_py(py, out)
 }
 
@@ -229,15 +263,14 @@ pub fn _core_a2a_agent_card(
     crate::py_calls::check_pid()?;
     let descriptor =
         crate::generated::records::a2a_card::endpoint_descriptor_from_py(descriptor.as_any())?;
-    let out = py
-        .detach(|| {
-            <EndpointCardImpl as ::lk_agents_abi::a2a::card::EndpointCard>::_core_a2a_agent_card(
-                descriptor,
-            )
-        })
-        .map_err(|e: ::lk_agents_abi::errors::HostError| {
-            <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(&e)
-        })?;
+    let out = crate::py_calls::detached(py, || {
+        <EndpointCardImpl as ::lk_agents_abi::a2a::card::EndpointCard>::_core_a2a_agent_card(
+            descriptor,
+        )
+    })
+    .map_err(|e: ::lk_agents_abi::errors::HostError| {
+        <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(&e)
+    })?;
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -254,7 +287,11 @@ pub fn _core_a2a_message_text(
 ) -> PyResult<::std::string::String> {
     crate::py_calls::check_pid()?;
     let message = crate::generated::records::a2a_client::message_from_py(message.as_any())?;
-    let out = py.detach(|| <MessageContentImpl as ::lk_agents_abi::a2a::client::MessageContent>::_core_a2a_message_text(message));
+    let out = crate::py_calls::detached(py, || {
+        <MessageContentImpl as ::lk_agents_abi::a2a::client::MessageContent>::_core_a2a_message_text(
+            message,
+        )
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -267,7 +304,11 @@ pub fn _core_a2a_message_data<'py>(
 ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
     crate::py_calls::check_pid()?;
     let message = crate::generated::records::a2a_client::message_from_py(message.as_any())?;
-    let out = py.detach(|| <MessageContentImpl as ::lk_agents_abi::a2a::client::MessageContent>::_core_a2a_message_data(message));
+    let out = crate::py_calls::detached(py, || {
+        <MessageContentImpl as ::lk_agents_abi::a2a::client::MessageContent>::_core_a2a_message_data(
+            message,
+        )
+    });
     out.map(|value| ::pyo3::PyResult::Ok(crate::py_values::extra_to_py(py, &value)?.into_any()))
         .transpose()
 }
@@ -283,16 +324,18 @@ impl Reply {
     #[getter]
     fn task_id(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out =
-            py.detach(|| <ReplyImpl as ::lk_agents_abi::a2a::client::Reply>::task_id(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <ReplyImpl as ::lk_agents_abi::a2a::client::Reply>::task_id(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     #[getter]
     fn thread_id(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out =
-            py.detach(|| <ReplyImpl as ::lk_agents_abi::a2a::client::Reply>::thread_id(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <ReplyImpl as ::lk_agents_abi::a2a::client::Reply>::thread_id(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -360,7 +403,7 @@ impl AgentClient {
         let conn_options = conn_options
             .map(|v| crate::generated::records::connect::api_connect_options_from_py(v.as_any()))
             .transpose()?;
-        let out = py.detach(|| <AgentClientImpl as ::lk_agents_abi::a2a::client::AgentClient>::new(&env, endpoint_url, token, conn_options)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <AgentClientImpl as ::lk_agents_abi::a2a::client::AgentClient>::new(&env, endpoint_url, token, conn_options)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(AgentClient(::std::sync::Arc::new(out)))
     }
 
@@ -382,7 +425,7 @@ impl AgentClient {
     #[getter]
     fn offers_extension(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <AgentClientImpl as ::lk_agents_abi::a2a::client::AgentClient>::offers_extension(
                 &self.0,
             )
@@ -538,14 +581,23 @@ impl CoreA2ADoor {
                 })
             })
             .transpose()?;
-        let out = py.detach(|| <CoreA2ADoorImpl as ::lk_agents_abi::a2a::door::A2ADoor>::new(&env, storage, config, host, server)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <CoreA2ADoorImpl as ::lk_agents_abi::a2a::door::A2ADoor>::new(
+                &env, storage, config, host, server,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::storage::StorageError| {
+            <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok(CoreA2ADoor(::std::sync::Arc::new(out)))
     }
 
     #[getter]
     fn max_payload_bytes(&self, py: Python<'_>) -> PyResult<usize> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreA2ADoorImpl as ::lk_agents_abi::a2a::door::A2ADoor>::max_payload_bytes(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -629,7 +681,7 @@ impl CoreRemoteInteraction {
         crate::py_calls::check_pid()?;
         let function_call =
             crate::generated::records::chat_items::chat_item_from_py(function_call.as_any())?;
-        let out = py.detach(|| <CoreRemoteInteractionImpl as ::lk_agents_abi::a2a::remote::RemoteInteraction>::new(endpoint, function_call, project_url, api_key, api_secret, remote_id)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreRemoteInteractionImpl as ::lk_agents_abi::a2a::remote::RemoteInteraction>::new(endpoint, function_call, project_url, api_key, api_secret, remote_id)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(CoreRemoteInteraction(::std::sync::Arc::new(out)))
     }
 
@@ -647,7 +699,7 @@ impl CoreRemoteInteraction {
                 })
                 .collect::<PyResult<Vec<_>>>()
         })?;
-        py.detach(|| <CoreRemoteInteractionImpl as ::lk_agents_abi::a2a::remote::RemoteInteraction>::set_partition_chain(&self.0, chain)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <CoreRemoteInteractionImpl as ::lk_agents_abi::a2a::remote::RemoteInteraction>::set_partition_chain(&self.0, chain)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -673,7 +725,7 @@ impl CoreRemoteInteraction {
                 })
                 .collect::<PyResult<Vec<_>>>()
         })?;
-        let out = py.detach(|| <CoreRemoteInteractionImpl as ::lk_agents_abi::a2a::remote::RemoteInteraction>::message(&self.0, arguments, structured, offers_extension, history, thread_id, token)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreRemoteInteractionImpl as ::lk_agents_abi::a2a::remote::RemoteInteraction>::message(&self.0, arguments, structured, offers_extension, history, thread_id, token)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::generated::records::a2a_client::message_to_py(py, out)
     }
 
@@ -793,7 +845,7 @@ impl CoreRemoteInteraction {
     /// unchanged; `settled()` waits for local cleanup, not remote task cancellation.
     fn cancelled(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <CoreRemoteInteractionImpl as ::lk_agents_abi::a2a::remote::RemoteInteraction>::cancelled(&self.0)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <CoreRemoteInteractionImpl as ::lk_agents_abi::a2a::remote::RemoteInteraction>::cancelled(&self.0)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -811,7 +863,7 @@ impl CoreRemoteInteraction {
     #[getter]
     fn extra<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreRemoteInteractionImpl as ::lk_agents_abi::a2a::remote::RemoteInteraction>::extra(&self.0)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreRemoteInteractionImpl as ::lk_agents_abi::a2a::remote::RemoteInteraction>::extra(&self.0)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(crate::py_values::extra_to_py(py, &out)?.into_any())
     }
 }
@@ -830,7 +882,7 @@ pub fn _core_remote_id(
     id: ::std::option::Option<::std::string::String>,
 ) -> PyResult<::std::string::String> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(|| <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_remote_id(endpoint, id)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_remote_id(endpoint, id)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -847,7 +899,7 @@ pub fn _core_delegation_chain<'py>(
             Err(::pyo3::exceptions::PyTypeError::new_err(concat!("metadata", ": expected a dict")))
         }
     }?;
-    let out = py.detach(|| <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_delegation_chain(metadata)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_delegation_chain(metadata)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(
         ::pyo3::types::PyList::new(
             py,
@@ -869,7 +921,7 @@ pub fn _core_delegation_tool<'py>(
     description: ::std::string::String,
 ) -> PyResult<Bound<'py, PyAny>> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(|| <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_delegation_tool(name, description)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_delegation_tool(name, description)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
     crate::generated::records::a2a_client::agent_card_to_py(py, out)
 }
 
@@ -882,7 +934,9 @@ pub fn _core_cancel_tool<'py>(
     name: ::std::string::String,
 ) -> PyResult<Bound<'py, PyAny>> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(|| <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_cancel_tool(name));
+    let out = crate::py_calls::detached(py, || {
+        <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_cancel_tool(name)
+    });
     crate::generated::records::a2a_client::agent_card_to_py(py, out)
 }
 
@@ -901,7 +955,7 @@ pub fn _core_remote_token(
     thread_id: ::std::option::Option<::std::string::String>,
 ) -> PyResult<RemoteConfigurationCoreRemoteTokenOutput> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(|| <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_remote_token(endpoint, project_url, api_key, api_secret, token, thread_id)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_remote_token(endpoint, project_url, api_key, api_secret, token, thread_id)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -1033,7 +1087,7 @@ impl Turn {
         let options = options
             .map(|v| crate::generated::records::storage_options::turn_options_from_py(v.as_any()))
             .transpose()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TurnImpl as ::lk_agents_abi::a2a::turn::Turn>::new(
                 &env,
                 thread,
@@ -1048,8 +1102,9 @@ impl Turn {
     #[getter]
     fn partition_key(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out =
-            py.detach(|| <TurnImpl as ::lk_agents_abi::a2a::turn::Turn>::partition_key(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <TurnImpl as ::lk_agents_abi::a2a::turn::Turn>::partition_key(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -1060,7 +1115,7 @@ impl Turn {
         channel: ::std::string::String,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TurnImpl as ::lk_agents_abi::a2a::turn::Turn>::policy_for(&self.0, channel)
         });
         crate::generated::records::storage_options::policy_to_py(py, out)
@@ -1114,7 +1169,7 @@ pub fn normalize_handler_output<'py>(
             })
             .collect::<PyResult<Vec<_>>>()
     })?;
-    let out = py.detach(|| <HandlerOutcomesImpl as ::lk_agents_abi::a2a::turn::HandlerOutcomes>::normalize_handler_output(output, outcome, runs)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <HandlerOutcomesImpl as ::lk_agents_abi::a2a::turn::HandlerOutcomes>::normalize_handler_output(output, outcome, runs)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
     crate::generated::records::storage_turn::handler_output_to_py(py, out)
 }
 

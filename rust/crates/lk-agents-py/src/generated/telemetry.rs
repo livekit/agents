@@ -77,7 +77,7 @@ impl TelemetrySpan {
         let ids = ids
             .map(|v| crate::generated::records::telemetry::span_context_from_py(v.as_any()))
             .transpose()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::new(
                 &env, name, scope, parent, kind, start_time, ids, job,
             )
@@ -88,7 +88,7 @@ impl TelemetrySpan {
     #[getter]
     fn context<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::context(&self.0)
         });
         crate::generated::records::telemetry::span_context_to_py(py, out)
@@ -97,7 +97,7 @@ impl TelemetrySpan {
     /// Whether the span has not ended.
     fn is_recording(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::is_recording(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -113,7 +113,7 @@ impl TelemetrySpan {
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let value = crate::py_values::attribute_value_from_py(value.as_any())?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::set_attribute(
                 &self.0, key, value,
             )
@@ -126,7 +126,7 @@ impl TelemetrySpan {
     fn set_attributes(&self, py: Python<'_>, attributes: Bound<'_, PyAny>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let attributes = crate::py_values::attributes_from_py(attributes.as_any())?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::set_attributes(
                 &self.0, attributes,
             )
@@ -146,7 +146,7 @@ impl TelemetrySpan {
         crate::py_calls::check_pid()?;
         let attributes =
             attributes.map(|v| crate::py_values::attributes_from_py(v.as_any())).transpose()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::add_event(
                 &self.0, name, attributes, timestamp,
             )
@@ -164,7 +164,7 @@ impl TelemetrySpan {
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let code = crate::generated::native_enums::status_code_from_py(code.as_any())?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::set_status(
                 &self.0,
                 code,
@@ -177,7 +177,7 @@ impl TelemetrySpan {
     #[pyo3(signature = (name))]
     fn update_name(&self, py: Python<'_>, name: ::std::string::String) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::update_name(
                 &self.0, name,
             )
@@ -193,7 +193,7 @@ impl TelemetrySpan {
         #[pyo3(from_py_with = _extract_host_span_end_end_time)] end_time: HostSpanEndEndTimeInput,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <TelemetrySpanImpl as ::lk_agents_abi::telemetry::host::HostSpan>::end(
                 &self.0, end_time,
             )
@@ -216,7 +216,7 @@ pub fn _core_telemetry_install(
     sdk_version: ::std::string::String,
     python_version: ::std::option::Option<::std::string::String>,
 ) -> PyResult<()> {
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_telemetry_install(
             sdk_version,
             python_version,
@@ -252,7 +252,7 @@ pub fn configure(
             })
         })
         .transpose()?;
-    py.detach(|| <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_telemetry_configure(endpoint, headers, metadata, allow_pii)).map_err(|e: ::lk_agents_abi::telemetry::host::TelemetryConfigError| <::lk_agents_abi::telemetry::host::TelemetryConfigError as crate::py_errors::HostException>::to_py_err(&e))?;
+    crate::py_calls::detached(py, || <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_telemetry_configure(endpoint, headers, metadata, allow_pii)).map_err(|e: ::lk_agents_abi::telemetry::host::TelemetryConfigError| <::lk_agents_abi::telemetry::host::TelemetryConfigError as crate::py_errors::HostException>::to_py_err(&e))?;
     Ok(())
 }
 
@@ -266,7 +266,7 @@ pub fn _core_telemetry_export(
     job: ::std::option::Option<::std::string::String>,
 ) -> PyResult<()> {
     let span = crate::generated::records::telemetry::ended_span_from_py(span.as_any())?;
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_telemetry_export(
             span, job,
         )
@@ -278,7 +278,7 @@ pub fn _core_telemetry_export(
 #[pyfunction]
 #[pyo3(signature = (enabled))]
 pub fn set_capture_content(py: Python<'_>, enabled: bool) -> PyResult<()> {
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_set_capture_content(
             enabled,
         )
@@ -332,7 +332,7 @@ impl CoreLoopWatch {
         let parent = parent
             .map(|v| crate::generated::records::telemetry::span_context_from_py(v.as_any()))
             .transpose()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreLoopWatchImpl as ::lk_agents_abi::telemetry::host::LoopWatch>::new(
                 os_thread,
                 parent,
@@ -346,7 +346,7 @@ impl CoreLoopWatch {
     /// The loop ran.
     fn beat(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <CoreLoopWatchImpl as ::lk_agents_abi::telemetry::host::LoopWatch>::beat(&self.0)
         });
         Ok(())
@@ -355,7 +355,7 @@ impl CoreLoopWatch {
     /// The loop is done; a stall in progress is recorded.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <CoreLoopWatchImpl as ::lk_agents_abi::telemetry::host::LoopWatch>::close(&self.0)
         });
         Ok(())
@@ -377,7 +377,7 @@ pub fn session_report_json(
 ) -> PyResult<::std::string::String> {
     crate::py_calls::check_pid()?;
     let report = crate::generated::records::telemetry::session_report_from_py(report.as_any())?;
-    let out = py.detach(|| <SessionReportFunctionsImpl as ::lk_agents_abi::telemetry::report::SessionReportFunctions>::session_report_json(report)).map_err(|e: ::lk_agents_abi::ToDictError| <::lk_agents_abi::ToDictError as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <SessionReportFunctionsImpl as ::lk_agents_abi::telemetry::report::SessionReportFunctions>::session_report_json(report)).map_err(|e: ::lk_agents_abi::ToDictError| <::lk_agents_abi::ToDictError as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -421,8 +421,9 @@ impl Tagger {
     fn new(py: Python<'_>) -> PyResult<Tagger> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
-        let out =
-            py.detach(|| <TaggerImpl as ::lk_agents_abi::telemetry::report::Tagger>::new(&env));
+        let out = crate::py_calls::detached(py, || {
+            <TaggerImpl as ::lk_agents_abi::telemetry::report::Tagger>::new(&env)
+        });
         ::pyo3::PyResult::Ok(Tagger(out))
     }
 
