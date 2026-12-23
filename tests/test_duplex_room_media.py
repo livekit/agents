@@ -10,18 +10,22 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import aiohttp
 import jwt
 import pytest
 
 from livekit import rtc
 from livekit.agents import Agent, AgentSession, inference, llm
 from livekit.agents.inference.realtime import gpt_live as inference_gpt_live
+from livekit.agents.llm import FunctionToolCall
 from livekit.agents.llm._realtime import gpt_live as gpt_live_model
 from livekit.agents.types import ATTRIBUTE_PUBLISH_ON_BEHALF
-from livekit.agents.voice.room_io import AudioInputOptions, RoomOptions
-from livekit.agents.voice.room_io._media import RoomMedia, RoomTracks
+from livekit.agents.voice.room_io import AudioInputOptions, RoomIO, RoomOptions
+from livekit.agents.voice.room_io._media import RoomMedia, RoomMediaState
 
+from .fake_llm import FakeLLM, FakeLLMResponse
 from .test_duplex_adapter import _FakeDuplexModel, _read, _settle
+from .test_inference_gemini_live_duplex import _FakeHTTPSession, _start
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
 
@@ -85,64 +89,90 @@ def _media(room: _Room, caller: str | None = "caller", **kwargs: Any) -> RoomMed
 
 def test_the_microphone_is_picked() -> None:
     media = _media(_Room(_participant("caller", _Publication("TR_mic", _MIC))))
-    assert media.tracks == RoomTracks(audio="TR_mic")
+    assert media.state == RoomMediaState(audio="TR_mic")
 
 
 def test_a_muted_microphone_keeps_its_place() -> None:
     media = _media(_Room(_participant("caller", _Publication("TR_mic", _MIC, muted=True))))
-    assert media.tracks.audio == "TR_mic"
+    assert media.state.audio == "TR_mic"
 
 
 def test_the_camera_stays_out_unless_video_is_on() -> None:
     room = _Room(_participant("caller", _Publication("TR_cam", _CAMERA)))
-    assert _media(room).tracks.video == ""
+    assert _media(room).state.video == ""
 
 
 def test_the_camera_is_picked_with_video_on() -> None:
     room = _Room(_participant("caller", _Publication("TR_cam", _CAMERA)))
-    assert _media(room, video_enabled=True).tracks.video == "TR_cam"
+    assert _media(room, takes_video=True).state.video == "TR_cam"
 
 
 def test_a_muted_camera_is_not_picked() -> None:
     room = _Room(_participant("caller", _Publication("TR_cam", _CAMERA, muted=True)))
-    assert _media(room, video_enabled=True).tracks.video == ""
+    assert _media(room, takes_video=True).state.video == ""
 
 
 def test_a_shared_screen_wins_over_the_camera() -> None:
     room = _Room(
         _participant("caller", _Publication("TR_cam", _CAMERA), _Publication("TR_scr", _SCREEN))
     )
-    assert _media(room, video_enabled=True).tracks.video == "TR_scr"
+    assert _media(room, takes_video=True).state.video == "TR_scr"
 
 
 def test_without_a_caller_there_is_nothing_to_pick() -> None:
     room = _Room(_participant("someone", _Publication("TR_mic", _MIC)))
-    assert _media(room, caller=None).tracks == RoomTracks()
+    assert _media(room, caller=None).state == RoomMediaState()
 
 
 def test_disabling_audio_takes_the_microphone_away() -> None:
     media = _media(_Room(_participant("caller", _Publication("TR_mic", _MIC))))
     media.set_audio_enabled(False)
-    assert media.tracks.audio == ""
+    assert media.state.audio == ""
 
 
 def test_disabling_video_takes_the_camera_away() -> None:
     room = _Room(_participant("caller", _Publication("TR_cam", _CAMERA)))
-    media = _media(room, video_enabled=True)
+    media = _media(room, takes_video=True)
     media.set_video_enabled(False)
-    assert media.tracks.video == ""
+    assert media.state.video == ""
+
+
+def test_video_the_room_never_offered_cannot_be_switched_on() -> None:
+    room = _Room(_participant("caller", _Publication("TR_cam", _CAMERA)))
+    media = _media(room, takes_video=False, video_enabled=False)
+    media.set_video_enabled(True)
+    assert media.state.video == ""
+
+
+def test_video_can_be_switched_back_on() -> None:
+    room = _Room(_participant("caller", _Publication("TR_cam", _CAMERA)))
+    media = _media(room, takes_video=True, video_enabled=False)
+    media.set_video_enabled(True)
+    assert media.state.video == "TR_cam"
+
+
+def test_muting_the_model_is_announced_and_keeps_its_tracks() -> None:
+    media = _media(_Room(_participant("caller", _Publication("TR_mic", _MIC))))
+    seen: list[RoomMediaState] = []
+    media.on("changed", seen.append)
+    media.set_output_enabled(False)
+    assert seen == [RoomMediaState(audio="TR_mic", output_enabled=False)]
+
+
+def test_a_muted_model_stays_muted_without_a_caller() -> None:
+    assert not _media(_Room(), caller=None, output_enabled=False).state.output_enabled
 
 
 def test_only_a_real_change_is_announced() -> None:
     camera = _Publication("TR_cam", _CAMERA)
     room = _Room(_participant("caller", camera))
-    media = _media(room, video_enabled=True)
-    seen: list[RoomTracks] = []
-    media.on("tracks_changed", seen.append)
+    media = _media(room, takes_video=True)
+    seen: list[RoomMediaState] = []
+    media.on("changed", seen.append)
     room.fire("track_published")
     camera.muted = True
     room.fire("track_muted")
-    assert seen == [RoomTracks()]
+    assert seen == [RoomMediaState()]
 
 
 def test_a_closed_picker_ignores_the_room() -> None:
@@ -185,6 +215,26 @@ def _model(*, room_media: bool = True, **kwargs: Any) -> inference.DuplexModel:
         room_media=room_media,
         **kwargs,
     )
+
+
+def _gemini(*, room_media: bool = True, **kwargs: Any) -> inference.GeminiLiveDuplexModel:
+    return inference.GeminiLiveDuplexModel(
+        "google/gemini-live-duplex-1",
+        api_key="lk-key",
+        api_secret=_SECRET,
+        room_media=room_media,
+        **kwargs,
+    )
+
+
+def test_gemini_can_use_the_room_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LIVEKIT_URL", "wss://acme.livekit.cloud")
+    assert _gemini()._supports_room_media()
+
+
+def test_gemini_does_not_unless_asked_to(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LIVEKIT_URL", "wss://acme.livekit.cloud")
+    assert not _gemini(room_media=False)._supports_room_media()
 
 
 def test_cloud_rooms_are_in_reach(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -241,6 +291,129 @@ async def test_custom_audio_output_keeps_audio_in_the_agent(
     session, agent = await _session(monkeypatch)
     monkeypatch.setattr(session._output, "_audio_sink", SimpleNamespace())
     assert not session._can_use_room_media(agent, RoomOptions())
+
+
+# the session's own switches and handoffs
+
+
+def _room_io(session: AgentSession, options: RoomOptions) -> RoomIO:
+    room_io = RoomIO(agent_session=session, room=_Room(), options=options)  # type: ignore[arg-type]
+    room_io._use_room_media()
+    session._room_io = room_io
+    return room_io
+
+
+async def test_the_sessions_output_switch_mutes_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    session, _ = await _session(monkeypatch)
+    media = _room_io(session, RoomOptions()).media
+    assert media is not None
+    session.output.set_audio_enabled(False)
+    assert not media.state.output_enabled
+    session.output.set_audio_enabled(True)
+    assert media.state.output_enabled
+
+
+async def test_output_muted_before_the_start_stays_muted(monkeypatch: pytest.MonkeyPatch) -> None:
+    session, _ = await _session(monkeypatch)
+    session.output.set_audio_enabled(False)
+    media = _room_io(session, RoomOptions()).media
+    assert media is not None
+    assert not media.state.output_enabled
+
+
+async def test_the_switches_do_not_warn_about_media_in_the_room(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    session, _ = await _session(monkeypatch)
+    _room_io(session, RoomOptions(video_input=True))
+    session.output.set_audio_enabled(True)
+    session.input.set_audio_enabled(True)
+    session.input.set_video_enabled(True)
+    assert "cannot enable" not in caplog.text
+
+
+async def test_switching_on_video_the_room_never_offered_warns(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    session, _ = await _session(monkeypatch)
+    _room_io(session, RoomOptions(video_input=False))
+    session.input.set_video_enabled(True)
+    assert "cannot enable video input" in caplog.text
+
+
+async def test_a_handoff_to_a_speech_pipeline_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    session, _ = await _session(monkeypatch)
+    _room_io(session, RoomOptions())
+    before = session._agent
+    with pytest.raises(RuntimeError, match="room_media=False"):
+        session.update_agent(Agent(instructions="", llm=FakeLLM()))
+    assert session._agent is before
+
+
+async def test_an_agent_task_on_a_speech_pipeline_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session, _ = await _session(monkeypatch)
+    _room_io(session, RoomOptions())
+    with pytest.raises(RuntimeError, match="room_media=False"):
+        await session._update_activity(
+            Agent(instructions="", llm=FakeLLM()), previous_activity="pause"
+        )
+
+
+async def test_a_handoff_that_keeps_the_model_is_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    session, _ = await _session(monkeypatch)
+    _room_io(session, RoomOptions())
+    assert session._handoff_refusal(Agent(instructions="")) is None
+
+
+async def test_a_handoff_to_another_room_model_is_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    session, _ = await _session(monkeypatch)
+    _room_io(session, RoomOptions())
+    assert session._handoff_refusal(Agent(instructions="", llm=_gemini())) is None
+
+
+async def test_without_room_media_any_handoff_is_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    session, _ = await _session(monkeypatch, room_media=False)
+    assert session._handoff_refusal(Agent(instructions="", llm=FakeLLM())) is None
+
+
+async def test_a_tool_that_returns_a_refused_agent_tells_the_model(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    session = AgentSession(
+        llm=FakeLLM(
+            fake_responses=[
+                FakeLLMResponse(
+                    type="llm",
+                    input="billing please",
+                    content="",
+                    ttft=0,
+                    duration=0,
+                    tool_calls=[FunctionToolCall(name="transfer", arguments="{}", call_id="1")],
+                )
+            ]
+        )
+    )
+
+    class _Intake(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="")
+
+        @llm.function_tool
+        async def transfer(self) -> Agent:
+            """Transfer the caller."""
+            return Agent(instructions="")
+
+    intake = _Intake()
+    await session.start(intake)
+    monkeypatch.setattr(session, "_handoff_refusal", lambda agent: "no way back")
+    result = await session.run(user_input="billing please")
+    [output] = [ev.item for ev in result.events if ev.type == "function_call_output"]
+    assert output.is_error
+    assert session.current_agent is intake
+    assert "no way back" in caplog.text
+    await session.aclose()
 
 
 # the connection
@@ -324,7 +497,11 @@ async def test_the_session_starts_with_the_callers_tracks(monkeypatch: pytest.Mo
     room = _Room(_participant("caller", _Publication("TR_mic", _MIC)))
     session, ws = await _started(monkeypatch, _media(room))
     assert ws.sent[0]["type"] == "session.start"
-    assert ws.sent[0]["livekit"] == {"audio_track_sid": "TR_mic", "video_track_sid": ""}
+    assert ws.sent[0]["livekit"] == {
+        "audio_track_sid": "TR_mic",
+        "video_track_sid": "",
+        "output_audio_enabled": True,
+    }
     await session.aclose()
 
 
@@ -337,6 +514,46 @@ async def test_nothing_connects_before_there_is_a_caller(monkeypatch: pytest.Mon
     arrived.set()
     await _settle()
     assert ws.sent[0]["type"] == "session.start"
+    await session.aclose()
+
+
+async def _closes_at_once(session: llm.DuplexSession) -> None:
+    # not wait_for: aclose swallows the cancellation a timeout there would rely on
+    closing = asyncio.create_task(session.aclose())
+    done, _ = await asyncio.wait([closing], timeout=0.5)
+    assert done, "still waiting for a caller"
+
+
+async def test_closing_before_there_is_a_caller_does_not_wait_for_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media = _media(_Room())
+    media._wait_for_caller = asyncio.Event().wait  # type: ignore[assignment]
+    session, ws = await _started(monkeypatch, media)
+    await _closes_at_once(session)
+    assert ws.sent == []
+
+
+async def test_closing_leaves_the_shared_wait_for_the_caller_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    media, linked = _media(_Room()), asyncio.Event()
+    others = asyncio.create_task(linked.wait())
+    media._wait_for_caller = lambda: asyncio.shield(others)  # type: ignore[assignment,return-value]
+    session, _ = await _started(monkeypatch, media)
+    await _closes_at_once(session)
+    linked.set()
+    assert await others
+
+
+async def test_muting_the_model_reaches_the_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    media = _media(_Room(_participant("caller", _Publication("TR_mic", _MIC))))
+    session, ws = await _started(monkeypatch, media)
+    media.set_output_enabled(False)
+    await _settle()
+    assert ws.sent[-1]["type"] == "livekit.tracks.update"
+    assert ws.sent[-1]["output_audio_enabled"] is False
+    assert ws.sent[-1]["audio_track_sid"] == "TR_mic"
     await session.aclose()
 
 
@@ -408,6 +625,105 @@ async def test_other_errors_still_surface(monkeypatch: pytest.MonkeyPatch) -> No
     errors: list[Any] = []
     session.on("error", errors.append)
     session._handle_event(_error("something_else"))
+    assert len(errors) == 1
+    await session.aclose()
+
+
+# Gemini on the same route
+
+
+async def _gemini_started(
+    monkeypatch: pytest.MonkeyPatch, media: RoomMedia
+) -> tuple[inference.GeminiLiveDuplexSession, _FakeHTTPSession]:
+    http = _FakeHTTPSession()
+    model = _gemini(base_url="https://gateway.test/v1", http_session=http)
+    model._room_media = media
+    return await _start(model, http), http
+
+
+async def test_gemini_connects_to_the_room_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    session, http = await _gemini_started(monkeypatch, _media(_Room()))
+    url, headers = http.connections[0]
+    assert url == "wss://gateway.test/v1/rtc?model=google%2Fgemini-live-duplex-1"
+    assert _claims(headers)["video"]["room"] == "room-1"
+    assert _claims(headers)["sub"] == "agent-1"
+    await session.aclose()
+
+
+async def test_gemini_starts_with_the_callers_tracks(monkeypatch: pytest.MonkeyPatch) -> None:
+    room = _Room(
+        _participant("caller", _Publication("TR_mic", _MIC), _Publication("TR_cam", _CAMERA))
+    )
+    session, http = await _gemini_started(monkeypatch, _media(room, takes_video=True))
+    [create] = http.ws.of_type("interaction.create")
+    assert create["livekit"] == {
+        "audio_track_sid": "TR_mic",
+        "video_track_sid": "TR_cam",
+        "output_audio_enabled": True,
+    }
+    await session.aclose()
+
+
+async def test_gemini_hears_of_track_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    media = _media(_Room(_participant("caller", _Publication("TR_mic", _MIC))))
+    session, http = await _gemini_started(monkeypatch, media)
+    media.set_output_enabled(False)
+    await asyncio.sleep(0.001)
+    [update] = http.ws.of_type("livekit.tracks.update")
+    assert update["audio_track_sid"] == "TR_mic"
+    assert update["output_audio_enabled"] is False
+    await session.aclose()
+
+
+async def test_gemini_gets_no_audio_from_the_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    session, http = await _gemini_started(monkeypatch, _media(_Room()))
+    session.push_audio(rtc.AudioFrame(b"\0\0" * 2400, 24000, 1, 2400))
+    await asyncio.sleep(2)
+    assert http.ws.of_type("input.audio.append") == []
+    await session.aclose()
+
+
+async def test_gemini_closes_before_there_is_a_caller(monkeypatch: pytest.MonkeyPatch) -> None:
+    media = _media(_Room())
+    media._wait_for_caller = asyncio.Event().wait  # type: ignore[assignment]
+    session, http = await _gemini_started(monkeypatch, media)
+    await _closes_at_once(session)
+    assert http.connections == []
+
+
+async def test_gemini_may_take_a_while_to_connect(monkeypatch: pytest.MonkeyPatch) -> None:
+    http = _FakeHTTPSession()
+    model = _gemini(base_url="https://gateway.test/v1", http_session=http)
+    model._room_media = _media(_Room())
+    pong = aiohttp.WSMessage(aiohttp.WSMsgType.PONG, b"", None)
+    http.ws.ping = AsyncMock(side_effect=lambda: http.ws.incoming.put_nowait(pong))  # type: ignore[method-assign]
+    session = model.session()
+    await session._update_session(instructions="Be brief.")
+    await asyncio.sleep(20)
+    session._handle_event({"event_type": "interaction.connected"})
+    await asyncio.sleep(20)
+    assert len(http.connections) == 1
+    await session.aclose()
+
+
+async def test_gemini_warns_about_an_unusable_track(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    session, _ = await _gemini_started(monkeypatch, _media(_Room()))
+    errors: list[Any] = []
+    session.on("error", errors.append)
+    error = {"code": "unsupported_video_codec", "message": "publish VP8"}
+    session._handle_event({"event_type": "error", "error": error, "livekit": {}})
+    assert errors == []
+    assert "publish VP8" in caplog.text
+    await session.aclose()
+
+
+async def test_gemini_reports_other_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    session, _ = await _gemini_started(monkeypatch, _media(_Room()))
+    errors: list[Any] = []
+    session.on("error", errors.append)
+    session._handle_event({"event_type": "error", "error": {"code": "other", "message": "m"}})
     assert len(errors) == 1
     await session.aclose()
 

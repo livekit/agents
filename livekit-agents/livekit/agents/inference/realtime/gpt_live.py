@@ -1,18 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, overload
-from urllib.parse import urlencode, urlparse
+from typing import Any, Literal, TypedDict, overload
+from urllib.parse import urlencode
 
 import aiohttp
 from openai.types.responses import ResponseTextConfigParam
 from openai.types.shared_params import Reasoning
 
 from livekit import rtc
-from livekit.agents import llm, utils
+from livekit.agents import llm
 from livekit.agents._exceptions import APIStatusError
 from livekit.agents.inference._utils import (
     HEADER_INFERENCE_PROVIDER,
@@ -33,7 +32,6 @@ from livekit.agents.types import (
 )
 from livekit.agents.utils.misc import is_given
 
-from ...job import get_job_context
 from ...llm._realtime import gpt_live_types as types
 from ...llm._realtime.gpt_live import (
     _FALLBACK_SILENCE_MS,
@@ -45,12 +43,9 @@ from ...llm._realtime.gpt_live import (
     GPTLiveSession as _GPTLiveSession,
 )
 from ...llm.delegation import DEFAULT_DETECTOR_MODEL
-from ...log import logger
 from .._realtime_models import DuplexModels, OpenAIDuplexModels, is_google_duplex_model
 from ..llm import LLM as InferenceLLM
-
-if TYPE_CHECKING:
-    from ...voice.room_io._media import RoomTracks
+from ._room import RoomLink, can_join_room, report_track_error
 
 # outside the EU, where the default detector model is not reliably served
 _REGIONAL_DETECTOR_MODEL = "openai/gpt-6-luna"
@@ -112,23 +107,6 @@ class _InferenceOptions:
     api_key: str
     api_secret: str
     region_restriction: RegionRestriction | None = None
-
-
-# LiveKit Inference could not give the model one of the caller's tracks; the call goes on
-_TRACK_ERROR_CODES = frozenset(
-    {"track_not_found", "unsupported_video_codec", "subscribe_failed", "tracks_failed"}
-)
-
-
-def _in_cloud() -> bool:
-    """Whether this job's room is on LiveKit Cloud, where the gateway can join it."""
-    job = get_job_context(required=False)
-    url = job._info.url if job is not None else os.getenv("LIVEKIT_URL", "")
-    return (urlparse(url).hostname or "").endswith(".livekit.cloud")
-
-
-def _track_fields(tracks: RoomTracks) -> dict[str, str]:
-    return {"audio_track_sid": tracks.audio, "video_track_sid": tracks.video}
 
 
 class DuplexModel(_GPTLiveModel):
@@ -292,55 +270,42 @@ class DuplexModel(_GPTLiveModel):
 
     def _supports_room_media(self) -> bool:
         opts = self._inference_opts
-        # a job's own token opens no room, and only LiveKit Cloud's rooms are in reach
-        return bool(self._room_media_enabled and opts.api_key and opts.api_secret and _in_cloud())
+        return self._room_media_enabled and can_join_room(opts.api_key, opts.api_secret)
 
 
 class DuplexSession(_GPTLiveSession):
     def __init__(self, duplex_model: DuplexModel) -> None:
         self._inference_model = duplex_model
-        self._media = duplex_model._room_media
+        media = duplex_model._room_media
+        self._link = (
+            RoomLink(media, send=self.send_event, type_field="type") if media is not None else None
+        )
         self._quiet_timer: asyncio.TimerHandle | None = None
         super().__init__(duplex_model)
-        if self._media is not None:
-            self._media.on("tracks_changed", self._on_tracks_changed)
 
     @property
     def _media_in_room(self) -> bool:
-        return self._media is not None
+        return self._link is not None
 
     def push_audio(self, frame: rtc.AudioFrame) -> None:
-        if self._media is None:
+        if self._link is None:
             super().push_audio(frame)
 
     async def _create_ws_conn(self) -> aiohttp.ClientWebSocketResponse:
-        if self._media is not None:
-            # the model bills from the moment it starts, so not before there is a caller
-            await self._media.wait_for_caller()
+        if self._link is not None:
+            await self._link.wait_for_caller()
         return await super()._create_ws_conn()
 
     async def _ws_send(
         self, ws_conn: aiohttp.ClientWebSocketResponse, event: types.ClientEvent | dict[str, Any]
     ) -> None:
-        if self._media is not None and isinstance(event, types.SessionStartEvent):
-            event = event.model_dump(exclude_none=True) | {
-                "livekit": _track_fields(self._media.tracks)
-            }
+        if self._link is not None and isinstance(event, types.SessionStartEvent):
+            event = event.model_dump(exclude_none=True) | self._link.opening()
         await super()._ws_send(ws_conn, event)
-
-    def _on_tracks_changed(self, tracks: RoomTracks) -> None:
-        if self._session_start_sent:
-            self.send_event(
-                {
-                    "type": "livekit.tracks.update",
-                    "event_id": utils.shortuuid("tracks_"),
-                    **_track_fields(tracks),
-                }
-            )
 
     def _handle_transcript_delta(self, role: Any, event: types.TranscriptDeltaEvent) -> None:
         super()._handle_transcript_delta(role, event)
-        if self._media is None or role != "user":
+        if self._link is None or role != "user":
             return
         # push_audio ends a caller's turn by the silence it is fed, and here it is fed nothing
         if self._quiet_timer is not None:
@@ -350,16 +315,12 @@ class DuplexSession(_GPTLiveSession):
         )
 
     def _handle_error(self, error: types.ErrorBody) -> None:
-        if error.code == "video_not_supported":
-            logger.info("%s; it only hears the caller", error.message)
-        elif error.code in _TRACK_ERROR_CODES:
-            logger.warning("the model can't use one of the caller's tracks: %s", error.message)
-        else:
+        if not report_track_error(error.code, error.message):
             super()._handle_error(error)
 
     async def _release_and_close(self) -> asyncio.Future[None]:
-        if self._media is not None:
-            self._media.off("tracks_changed", self._on_tracks_changed)
+        if self._link is not None:
+            self._link.close()
         if self._quiet_timer is not None:
             self._quiet_timer.cancel()
         return await super()._release_and_close()
@@ -371,16 +332,11 @@ class DuplexSession(_GPTLiveSession):
     def _create_ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
         opts = self._inference_model._inference_opts
         url, _ = super()._create_ws_url_and_headers()
-        if self._media is None:
+        if self._link is None:
             token = create_access_token(opts.api_key, opts.api_secret)
         else:
             url = url.removesuffix("/live/sessions") + "/rtc"
-            token = create_access_token(
-                opts.api_key,
-                opts.api_secret,
-                room=self._media.room_name,
-                identity=self._media.agent_identity,
-            )
+            token = self._link.access_token(opts.api_key, opts.api_secret)
         url = f"{url}?{urlencode({'model': self._opts.model})}"
         headers = get_inference_headers(region_restriction=opts.region_restriction)
         # signed per connection, so a reconnect never presents an expired token

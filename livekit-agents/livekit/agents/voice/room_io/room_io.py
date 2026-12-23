@@ -101,17 +101,21 @@ class RoomIO:
 
     def _use_room_media(self) -> None:
         """Leave the caller's media to the model's own participant; called before ``start``."""
-        video = self._options.get_video_input_options() is not None
+        takes_video = self._options.get_video_input_options() is not None
         self._options = replace(
             self._options, audio_input=False, video_input=False, audio_output=False
         )
+        agent_input, agent_output = self._agent_session.input, self._agent_session.output
         self._media = RoomMedia(
             self._room,
             caller=lambda: self.linked_participant,
             wait_for_caller=self._wait_for_linked_participant,
-            audio_enabled=self._agent_session.input.audio_enabled,
-            video_enabled=video and self._agent_session.input.video_enabled,
+            takes_video=takes_video,
+            audio_enabled=agent_input.audio_enabled,
+            video_enabled=agent_input.video_enabled,
+            output_enabled=agent_output.audio_enabled,
         )
+        agent_input._room_media = agent_output._room_media = self._media
 
     def register_text_input(self, text_input_cb: TextInputCallback) -> None:
         self._text_input_cb = text_input_cb
@@ -258,6 +262,8 @@ class RoomIO:
 
         if self._media:
             self._media.close()
+            self._agent_session.input._room_media = None
+            self._agent_session.output._room_media = None
 
         if self._user_transcript_ch:
             self._user_transcript_ch.close()

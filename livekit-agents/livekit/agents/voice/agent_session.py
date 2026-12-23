@@ -712,7 +712,6 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             self._on_video_input_changed,
             self._on_audio_input_changed,
             audio_enabled_cb=self._on_audio_enabled_changed,
-            video_enabled_cb=self._on_video_enabled_changed,
         )
         self._output = io.AgentOutput(
             self._on_video_output_changed,
@@ -2017,6 +2016,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         # reject before touching state: a failed handoff would leave turns blocked
         if agent._activity is not None and agent._activity is not self._activity:
             raise RuntimeError("cannot update agent: the agent is already running")
+        if refusal := self._handoff_refusal(agent):
+            raise RuntimeError(refusal)
 
         self._agent = agent
 
@@ -2119,6 +2120,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     "session is closing; skipping agent start", extra={"agent_id": agent.id}
                 )
                 return
+            if new_activity == "start" and (refusal := self._handoff_refusal(agent)):
+                raise RuntimeError(refusal)
 
             # _update_activity is called directly sometimes, update for redundancy
             self._agent = agent
@@ -2561,20 +2564,40 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             ),
         )
 
-    def _on_video_enabled_changed(self, enabled: bool) -> None:
-        if self._room_io is not None and (media := self._room_io.media) is not None:
-            media.set_video_enabled(enabled)
+    def _room_media_model(self, agent: Agent) -> llm.DuplexModel | None:
+        """The agent's model, if it can take the caller's media from the room itself."""
+        model = agent.llm if is_given(agent.llm) else self.llm
+        if (
+            isinstance(model, llm.DuplexRealtimeAdapter)
+            and model.duplex_model._supports_room_media()
+        ):
+            return model.duplex_model
+        return None
+
+    def _handoff_refusal(self, agent: Agent) -> str | None:
+        """Why ``agent`` can't take the call over, if it can't.
+
+        Where the media goes is settled when the session starts, so once it goes from the room to
+        the model, an agent that needs it in this process would neither hear nor speak.
+        """
+        if (
+            self._room_io is None
+            or self._room_io.media is None
+            or self._room_media_model(agent) is not None
+        ):
+            return None
+        return (
+            f"cannot hand off to {agent.label}: its model needs the caller's audio in the agent, "
+            "but the session started with a model that takes it from the room; pass "
+            "room_media=False to that first model"
+        )
 
     def _can_use_room_media(self, agent: Agent, options: RoomOptions) -> bool:
         """Whether the model can take the caller's media from the room itself.
 
         Anything that needs the audio in this process keeps it on the usual path.
         """
-        model = agent.llm if is_given(agent.llm) else self.llm
-        if (
-            not isinstance(model, llm.DuplexRealtimeAdapter)
-            or not model.duplex_model._supports_room_media()
-        ):
+        if self._room_media_model(agent) is None:
             return False
         audio_in = options.get_audio_input_options()
         reason = None
@@ -2594,8 +2617,6 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
     def _on_audio_enabled_changed(self, enabled: bool) -> None:
         """End user speaking state when audio is disabled by default."""
-        if self._room_io is not None and (media := self._room_io.media) is not None:
-            media.set_audio_enabled(enabled)
         if self._activity is not None:
             self._activity._on_input_audio_changed()
 
