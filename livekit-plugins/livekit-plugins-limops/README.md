@@ -4,6 +4,8 @@ Use the [LimOps Realtime API](https://www.limops.net/api/docs/realtime) as the r
 model of a LiveKit Agents session. LimOps detects turns, transcribes the user, runs the model and speaks the
 reply, in 15 languages.
 
+See the [LimOps docs](https://docs.livekit.io/agents/models/realtime/limops/) for more information.
+
 ## Installation
 
 ```bash

@@ -254,6 +254,37 @@ async def test_connections_that_open_no_session_run_out_of_retries(
     assert not errors[-1].recoverable
 
 
+async def test_closing_while_waiting_to_reconnect_opens_no_connection(
+    server: FakeServer, http: aiohttp.ClientSession
+) -> None:
+    server.opens_sessions = False
+    model = limops.realtime.RealtimeModel(
+        api_key=API_KEY,
+        base_url=server.url,  # type: ignore[attr-defined]
+        http_session=http,
+        conn_options=APIConnectOptions(max_retry=2, retry_interval=30, timeout=5),
+    )
+    sess = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    sess.on("error", errors.append)
+    while not errors:
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.3)
+
+    # the session now waits 30 s before a second connection
+    await asyncio.wait_for(sess.aclose(), 2)
+    assert len(server.sockets) == 1
+    assert all(e.recoverable for e in errors)
+
+
+async def test_the_language_is_normalized(server: FakeServer, http: aiohttp.ClientSession) -> None:
+    sess = _model(server, http, language="english").session()
+    await server.wait_for("session.update")
+    await sess.aclose()
+
+    assert server.events[0][0]["session"]["audio"]["input"]["transcription"] == {"language": "en"}
+
+
 async def test_the_azure_openai_version_is_ignored(
     server: FakeServer, http: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:

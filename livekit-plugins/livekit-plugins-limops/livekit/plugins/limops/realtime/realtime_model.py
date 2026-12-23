@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 from collections.abc import AsyncIterable
@@ -23,7 +24,7 @@ from openai.types.realtime import (
 from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
 
 from livekit import rtc
-from livekit.agents import APIConnectionError, APIStatusError, llm, utils
+from livekit.agents import APIConnectionError, APIStatusError, LanguageCode, llm, utils
 from livekit.agents.llm._realtime.openai_utils import _shorten_id, livekit_item_to_openai_item
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
@@ -92,7 +93,7 @@ class RealtimeModel(openai.realtime.RealtimeModel):
         Args:
             model (str): Model ID. Defaults to "limops-realtime".
             voice (LimOpsVoices | str): Voice of the agent. Defaults to "limops". The API doesn't change the voice of a session once the agent has spoken.
-            language (str | NotGiven): Language of the conversation, as an ISO 639-1 code such as "fr" or "en". When not given, the agent starts in French, then follows the language of the user.
+            language (str | NotGiven): Language of the conversation, such as "fr", "en-US" or "english". When not given, the agent starts in French, then follows the language of the user.
             turn_detection (RealtimeAudioInputTurnDetection | TurnDetection | None | NotGiven): Server-side turn detection options. Defaults to server VAD. ``None`` turns it off.
             tool_choice (llm.ToolChoice | None | NotGiven): Tool selection policy for responses.
             api_key (str | None): LimOps API key. If None, read from LIMOPS_API_KEY.
@@ -177,6 +178,8 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         self._image_warned = False
         # connections in a row that ended before the API opened a session
         self._unopened_connections = 0
+        # set by aclose(), to stop waiting before a new connection
+        self._closing_ev = asyncio.Event()
         # the items sent again to a new connection that it hasn't confirmed, by item id. The base
         # class empties its mirror of the conversation as it sends them.
         self._replayed_items: dict[str, llm.ChatItem] = {}
@@ -207,6 +210,8 @@ class RealtimeSession(openai.realtime.RealtimeSession):
     async def _main_task(self) -> None:
         try:
             await super()._main_task()
+        except _SessionClosed:
+            pass
         finally:
             for fut in list(self._unsent_says.values()):
                 if not fut.done():
@@ -222,7 +227,13 @@ class RealtimeSession(openai.realtime.RealtimeSession):
                     f"LimOps Realtime API opened no session after {failed} attempts",
                     retryable=False,
                 )
-            await asyncio.sleep(conn_options._interval_for_retry(failed))
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    self._closing_ev.wait(), conn_options._interval_for_retry(failed)
+                )
+            if self._closing_ev.is_set() or self._msg_ch.closed:
+                # closed while waiting: no new connection, and no conversation to replay
+                raise _SessionClosed
         try:
             ws_conn = await super()._create_ws_conn()
             self._unopened_connections += 1
@@ -235,6 +246,7 @@ class RealtimeSession(openai.realtime.RealtimeSession):
             raise
 
     async def aclose(self) -> None:
+        self._closing_ev.set()
         await utils.aio.cancel_and_wait(*self._say_tasks)
         await super().aclose()
 
@@ -479,8 +491,19 @@ class RealtimeSession(openai.realtime.RealtimeSession):
         super()._handle_conversion_item_added(event)
 
 
+class _SessionClosed(BaseException):
+    """Ends the session loop quietly when the session closes before a new connection.
+
+    A BaseException, so that the base class neither reports it as an error nor retries.
+    """
+
+
 def _to_transcription(language: NotGivenOr[str]) -> AudioTranscription:
-    return AudioTranscription(language=language) if is_given(language) else AudioTranscription()
+    return (
+        AudioTranscription(language=LanguageCode(language))
+        if is_given(language)
+        else AudioTranscription()
+    )
 
 
 def _delete_event(item_id: str) -> ConversationItemDeleteEvent:
