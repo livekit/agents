@@ -741,7 +741,7 @@ impl VoiceDriver {
                 Timer::Filler(id) => self.on_filler_timer(now, id),
                 Timer::PartitionRelease(speech) => self.partition_release_due(speech),
                 Timer::HeardSpeechDue(speech) => self.heard_speech_due(speech),
-                Timer::ExpertFollowUp => self.expert_follow_up_window_closed(now),
+                Timer::ExpertFollowUp => self.expert_follow_up_window_closed(),
                 Timer::EotPredictionTimeout
                 | Timer::EndpointingDelay
                 | Timer::TranscriptionTimeout
