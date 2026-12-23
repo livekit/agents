@@ -568,7 +568,10 @@ impl ServerRuntime {
             observer: Box::new(move |job, status| send_job_status(&snapshot, &job.job.id, status)),
             job_tokens: settings.token_mode().then(|| job_token_issuer(Arc::clone(&self.snapshot))),
         };
-        resources.server_settings = Some(lk_agents_net::env::serve_settings(settings.child_env()));
+        resources.server_settings = Some(lk_agents_net::env::serve_settings(
+            settings.child_env(),
+            settings.token_mode().then(|| start.token.clone()),
+        ));
         host.start(settings.clone(), start.devmode, start.has_rtc, launch).await?;
         if start.unregistered {
             status.registered.store(true, Ordering::Release);

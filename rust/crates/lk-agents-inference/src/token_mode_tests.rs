@@ -5,33 +5,19 @@
 #![allow(clippy::unwrap_used, reason = "integration test")]
 #![allow(clippy::disallowed_methods, reason = "tests build their own runtime")]
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use lk_agents_abi::inference::InferenceCredentials as _;
 use lk_agents_abi::telemetry::Cx;
 use lk_agents_abi::telemetry::record::JobKey;
 use lk_agents_inference::credentials::Credentials;
+use lk_agents_inference::headers::{DEFAULT_INFERENCE_URL, STAGING_INFERENCE_URL};
 use lk_agents_net::job_token::{
     self, Fetch, INFERENCE_CLAIMS, JobToken, JobTokens, OBSERVABILITY_CLAIMS,
 };
 
 const WORKER_TOKEN: &str = "the-worker-token";
 const URL: &str = "wss://project.livekit.cloud";
-
-/// Registers the token mode settings once. The key and secret are registered as empty, so they
-/// do not fall back to the environment.
-fn serve_token_mode() {
-    static SETTINGS: OnceLock<lk_agents_net::env::ServerSettings> = OnceLock::new();
-    SETTINGS.get_or_init(|| {
-        lk_agents_net::env::serve_settings(vec![
-            ("LIVEKIT_URL", URL.into()),
-            ("LIVEKIT_TOKEN", WORKER_TOKEN.into()),
-            ("LIVEKIT_API_KEY", String::new()),
-            ("LIVEKIT_API_SECRET", String::new()),
-        ])
-    });
-    assert!(lk_agents_net::token::uses_job_token("", ""));
-}
 
 /// A fake server: it issues `job-token-for-<claims>`.
 fn server() -> Fetch {
@@ -53,18 +39,26 @@ fn running_job(id: &str) -> JobKey {
     job
 }
 
-// One test with two steps, because the registered settings apply to the whole binary.
+// Server settings apply to the entire binary. Keep the fixture alive for all three cases.
 #[test]
 fn token_mode() {
-    a_model_needs_no_key_and_a_request_outside_a_job_fails_clearly();
+    let token = Arc::new(parking_lot::Mutex::new(WORKER_TOKEN.to_owned()));
+    let _settings = lk_agents_net::env::serve_settings(
+        vec![
+            ("LIVEKIT_URL", URL.into()),
+            ("LIVEKIT_TOKEN", WORKER_TOKEN.into()),
+            ("LIVEKIT_API_KEY", String::new()),
+            ("LIVEKIT_API_SECRET", String::new()),
+        ],
+        Some(token.clone()),
+    );
+    assert!(lk_agents_net::token::uses_job_token("", ""));
+    models_build_without_keys_and_job_credentials_still_require_a_job();
+    jobless_llm_requests_use_the_current_worker_token_only_at_livekit_gateways(&token);
     a_jobs_requests_carry_its_tokens_and_a_given_key_still_signs();
 }
 
-// Builds models with no key in token mode, and makes requests with no job. Catches a model that
-// fails to build without a key, since models are built in process setup before any job exists.
-// Also catches a request outside a job that is sent without a token or with the worker token.
-fn a_model_needs_no_key_and_a_request_outside_a_job_fails_clearly() {
-    serve_token_mode();
+fn models_build_without_keys_and_job_credentials_still_require_a_job() {
     let credentials = Credentials::inference_credentials(None, None, None).unwrap();
     assert_eq!((credentials.api_key.as_str(), credentials.api_secret.as_str()), ("", ""));
     lk_agents_inference::interruption::InterruptionOptions::new(
@@ -89,20 +83,38 @@ fn a_model_needs_no_key_and_a_request_outside_a_job_fails_clearly() {
     assert!(error.message.contains("token mode"), "{error}");
 }
 
+fn jobless_llm_requests_use_the_current_worker_token_only_at_livekit_gateways(
+    token: &parking_lot::Mutex<String>,
+) {
+    let auth = lk_agents_inference::llm::Auth::Gateway {
+        api_key: String::new(),
+        api_secret: String::new(),
+    };
+    assert_eq!(auth.bearer(&Cx::NONE, DEFAULT_INFERENCE_URL).unwrap(), WORKER_TOKEN);
+    *token.lock() = "refreshed".into();
+    assert_eq!(auth.bearer(&Cx::NONE, STAGING_INFERENCE_URL).unwrap(), "refreshed");
+    assert!(auth.bearer(&Cx::NONE, "https://other.example/v1").is_err());
+    let explicit = lk_agents_inference::llm::Auth::Gateway {
+        api_key: "key".into(),
+        api_secret: "secret".into(),
+    };
+    let signed = explicit.bearer(&Cx::NONE, DEFAULT_INFERENCE_URL).unwrap();
+    assert!(livekit_token_claims(&signed).contains("\"perform\":true"));
+}
+
 // One running job with inference and telemetry tokens. Catches these bugs:
 // - an inference request uses a credential other than the job's inference token, such as the
 //   worker token;
 // - telemetry does not use the job's telemetry token;
 // - a model that has its own key and secret does not sign its own token.
 fn a_jobs_requests_carry_its_tokens_and_a_given_key_still_signs() {
-    serve_token_mode();
     let job = running_job("AJ_token_mode");
     let cx = Cx::NONE.with_job(Some(job.clone()));
     let auth = lk_agents_inference::llm::Auth::Gateway {
         api_key: String::new(),
         api_secret: String::new(),
     };
-    let bearer = auth.bearer(&cx).unwrap();
+    let bearer = auth.bearer(&cx, DEFAULT_INFERENCE_URL).unwrap();
     assert_eq!(bearer, format!("job-token-for-{INFERENCE_CLAIMS}"));
     assert_ne!(bearer, WORKER_TOKEN);
 
@@ -113,7 +125,7 @@ fn a_jobs_requests_carry_its_tokens_and_a_given_key_still_signs() {
     let telemetry = lk_agents_net::token::observability_bearer(&job, "", "").unwrap();
     assert_eq!(telemetry, format!("job-token-for-{OBSERVABILITY_CLAIMS}"));
     job_token::close(&job);
-    assert!(auth.bearer(&cx).is_err(), "a closed job's token is gone");
+    assert!(auth.bearer(&cx, DEFAULT_INFERENCE_URL).is_err(), "a closed job's token is gone");
 }
 
 /// Returns the payload of a signed token as JSON text.

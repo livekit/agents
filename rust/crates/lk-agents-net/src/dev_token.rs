@@ -109,10 +109,6 @@ impl Broker {
         Ok(response.text().await?)
     }
 
-    pub async fn inference(&self) -> Result<String, TokenProviderError> {
-        self.request(json!({"inference":true})).await
-    }
-
     pub async fn thread(&self, grants: TokenGrants) -> Result<String, TokenProviderError> {
         if let Source::Job(job) = &self.source {
             check_thread(job, &grants.agent_thread)?;

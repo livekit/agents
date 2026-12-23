@@ -28,7 +28,6 @@ use futures_util::StreamExt;
 use lk_agents_abi::{OwnedTask, Spawner, SpawnerExt, TaskOutcome};
 pub use lk_agents_core::request::Policy;
 use lk_agents_core::request::{AttemptFailure, Request, Step};
-use lk_agents_net::dev_token::Broker;
 use lk_agents_net::env::ProcessEnv;
 use lk_agents_net::http::{GatewayHttp, Reporter, Sent, Stamped, error_chain};
 use lk_agents_net::sse::SseDecoder;
@@ -97,15 +96,7 @@ impl GatewayLlm {
         let opts = self.options();
         // The host serialized every image onto its item already.
         let images = PreResolved::from_pairs(Vec::<(String, _)>::new());
-        // A jobless dev request gets its bearer asynchronously on first pull.
-        let broker = match &opts.auth {
-            Auth::Gateway { api_key, api_secret } if cx.job().is_none() => {
-                lk_agents_net::env::server_setting("LIVEKIT_URL")
-                    .and_then(|url| Broker::from_env(&url, api_key, api_secret))
-            }
-            _ => None,
-        };
-        let bearer = if broker.is_some() { String::new() } else { opts.auth.bearer(cx)? };
+        let bearer = opts.auth.bearer(cx, &opts.base_url)?;
         let request = build_request(&opts, cx, &images, chat_ctx, tools, args, &bearer)?;
         let (tx, rx) = mpsc::channel(OBSERVATION_QUEUE);
         Ok(LlmChunks {
@@ -114,7 +105,7 @@ impl GatewayLlm {
             phase: Phase::Pending(policy),
             rx,
             reporter: Reporter { tx, clock: self.clock.clone() },
-            exchange: Arc::new(Exchange { http: self.http.clone(), request, broker }),
+            exchange: Arc::new(Exchange { http: self.http.clone(), request }),
             spawner: self.spawner.clone(),
             tasks: BTreeMap::new(),
             ready: VecDeque::new(),
@@ -272,7 +263,7 @@ impl Llm for GatewayLlm {
     /// Opens a connection in the background so the first request finds it pooled.
     fn prewarm(&self, cx: &telemetry::Cx) {
         let opts = self.options();
-        let Ok(bearer) = opts.auth.bearer(cx) else {
+        let Ok(bearer) = opts.auth.bearer(cx, &opts.base_url) else {
             return;
         };
         let headers = match opts.auth {
@@ -316,7 +307,6 @@ impl Llm for GatewayLlm {
 }
 
 struct Exchange {
-    broker: Option<Broker>,
     http: Arc<GatewayHttp>,
     request: HttpRequest,
 }
@@ -633,31 +623,7 @@ impl lk_agents_abi::utils::stream::ProviderStream<LlmChunk> for LlmChunks {}
 
 /// One LLM request attempt: the completion's event stream decoded into chunk events.
 async fn send_attempt(exchange: &Exchange, attempt: u32, reporter: Reporter<Event>) {
-    let mut request = exchange.request.clone();
-    if let Some(broker) = &exchange.broker {
-        match broker.inference().await {
-            Ok(token) => {
-                request.headers.insert("Authorization", format!("Bearer {token}"));
-            }
-            Err(error) => {
-                let message = format!("lk could not issue an inference token: {error}");
-                let failure = if let Some(status) =
-                    error.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status)
-                {
-                    AttemptFailure::Rejected {
-                        status: i64::from(status.as_u16()),
-                        message,
-                        request_id: None,
-                        retryable: Some(lk_agents_net::dev_token::transient(&error)),
-                    }
-                } else {
-                    AttemptFailure::Connection(message)
-                };
-                reporter.report(Event::Failed { attempt, failure }).await;
-                return;
-            }
-        }
-    }
+    let request = exchange.request.clone();
     let sent = |sent| match sent {
         Sent::Connected => Event::Connected { attempt },
         Sent::RequestWritten => Event::RequestWritten { attempt },

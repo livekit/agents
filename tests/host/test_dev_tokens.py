@@ -43,9 +43,7 @@ async def broker(
         if isinstance(reply, web.Response):
             return reply
         claims: dict[str, Any] = {"iss": "dev", "sub": "delegate", "exp": int(time.time()) + reply}
-        if body.get("inference"):
-            claims.update(sub="agent", inference={"perform": True})
-        elif d := body.get("delegate"):
+        if d := body.get("delegate"):
             claims["agentEndpoint"] = {
                 "call": True,
                 "agentName": d["agent"],
@@ -75,8 +73,7 @@ async def broker(
     async def complete(request: web.Request) -> web.Response:
         await request.read()
         token = request.headers["Authorization"].removeprefix("Bearer ")
-        key = "a" * 32 if requests else "b" * 32
-        claims = jwt.decode(token, key, algorithms=["HS256"])
+        claims = jwt.decode(token, "b" * 32, algorithms=["HS256"])
         assert claims["sub"] == "agent" and claims["inference"]["perform"]
         return web.Response(
             text='data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
@@ -100,21 +97,20 @@ async def broker(
         await runner.cleanup()
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-async def test_jobless_inference_uses_broker_only_without_keys(
-    broker: list[dict[str, Any]], explicit: bool
+async def test_jobless_custom_gateway_uses_explicit_keys(
+    broker: list[dict[str, Any]],
 ) -> None:
     project = os.environ["LIVEKIT_URL"]
     url = project.replace("ws://", "http://") + "/v1"
     async with inference.LLM(
         "google/gemma-4-31b-it",
         base_url=url,
-        api_key="key" if explicit else "",
-        api_secret="b" * 32 if explicit else "",
+        api_key="key",
+        api_secret="b" * 32,
     ) as model:
         result = await Agent(instructions="Help.", llm=model).run("hi")
         assert result.output == "ok"
-    assert broker == ([] if explicit else [{"project": project, "inference": True}])
+    assert broker == []
 
 
 async def test_storage_requests_only_the_named_thread(broker: list[dict[str, Any]]) -> None:
