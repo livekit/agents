@@ -172,8 +172,9 @@ struct InFlight {
     settled: Arc<AtomicBool>,
 }
 
-/// A lock taken only while attached, so the GIL always comes first: the inverse order, which
-/// deadlocks against the loop thread, cannot be written.
+/// A lock taken only while attached, so the GIL comes first. Python code can release the GIL and
+/// wait for it again, so a guard drops before any call into Python: held across one, it deadlocks
+/// against a thread that has the GIL and waits for the lock.
 #[derive(Default)]
 struct GilMutex<T>(Mutex<T>);
 
@@ -235,7 +236,8 @@ impl Child {
     /// On the loop thread: cancelled now, its task once published.
     fn cancel_on_loop(&self, py: Python<'_>) {
         self.cancelled.store(true, Ordering::SeqCst);
-        if let Some(task) = self.task.lock(py).take() {
+        let task = self.task.lock(py).take();
+        if let Some(task) = task {
             let _ = access::Task::cancel(task.bind(py)).and_then(|cancel| cancel.call0());
         }
     }
@@ -885,6 +887,16 @@ where
 {
     process_handle()?;
     boxed_future_into_py(py, Box::pin(fut))
+}
+
+/// The synchronous half of an awaited `_core` entry, [`detached`] in the running loop's context:
+/// the tasks it spawns are driven by the entry, as its future's are.
+pub fn detach_in_entry<R: Send>(py: Python<'_>, call: impl FnOnce() -> R + Send) -> R {
+    let context = capture_context(py).ok();
+    detached(py, || match context {
+        Some(context) => lk_agents_runtime::net::task::with_host_context(context, call),
+        None => call(),
+    })
 }
 
 // Share PyO3's scheduling and cancellation machinery across the generated futures with the

@@ -165,12 +165,16 @@ struct Selection {
 }
 
 impl Inner {
+    /// The context `start()` was called in, in the thread the session's storage resolved.
+    fn trace(&self) -> Option<telemetry::Cx> {
+        let startup = self.startup.get()?;
+        Some(startup.trace.clone().with_thread(startup.storage.resolved_thread()))
+    }
+
     /// The session's thread and channel, over the ones a caller runs in: the thread its storage
     /// resolved, else the one its start was given.
     fn log_scope(&self) -> crate::net::task::LogScope {
-        let Some(startup) = self.startup.get() else { return Default::default() };
-        let trace = startup.trace.clone().with_thread(startup.storage.resolved_thread());
-        crate::net::task::LogScope::of(&trace)
+        self.trace().map(|trace| crate::net::task::LogScope::of(&trace)).unwrap_or_default()
     }
 
     /// Reports and avatar item events share the running session's recording timeline.
@@ -257,16 +261,17 @@ impl Inner {
         if let CloseOwner::Close { wait_start } = action {
             let inner = self.clone();
             let closed = self.close_tx.lock().take();
-            // A caller in another thread closes the session: its cleanup logs in its own.
-            let scope = self.log_scope();
             self.tasks.spawn(
                 spawner.as_ref(),
                 "session cleanup",
-                crate::net::task::in_log_scope(scope, async move {
+                Box::pin(async move {
                     if wait_start && opened(&inner.opened).await.is_err() {
                         return; // Failed startup already performed cleanup.
                     }
-                    inner.cleanup(reason, drain).await;
+                    // A caller in another thread closes the session: its cleanup logs in its own,
+                    // which a start under way has resolved by now.
+                    let cleanup = inner.cleanup(reason, drain);
+                    crate::net::task::in_log_scope(inner.log_scope(), cleanup).await;
                     if let Some(closed) = closed {
                         closed.finish(true);
                     }
@@ -375,14 +380,13 @@ impl Inner {
     /// A start that failed: logged once, and the session's reserved spans end with it unless its
     /// driver opened them.
     fn start_failed(&self, error: &StartFailed) {
-        let Some(startup) = self.startup.get() else { return };
-        let job = startup.trace.job().map(|job| job.0.as_str());
-        let thread = startup.storage.resolved_thread().or(startup.trace.thread());
+        let (Some(startup), Some(trace)) = (self.startup.get(), self.trace()) else { return };
+        let job = trace.job().map(|job| job.0.as_str());
+        let thread = trace.thread();
         log::error!(target: lk_agents_abi::LOG_TARGET, job_id = job, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the session could not start");
         if self.session.get().is_some() {
             return;
         }
-        let trace = &startup.trace;
         let supplied = telemetry::SessionTelemetry {
             parent: trace.span(),
             job: trace.job().cloned(),
@@ -553,8 +557,8 @@ impl Inner {
         }
         // Before the job disconnects the room, which comes after this close: an avatar ends its
         // provider session over the room.
-        let cx = self.startup.get().map_or(&telemetry::Cx::NONE, |startup| &startup.trace);
-        self.avatars.close(cx).await;
+        let cx = self.trace().unwrap_or(telemetry::Cx::NONE);
+        self.avatars.close(&cx).await;
         if let Some(toolsets) = self.toolsets.get()
             && let Err(error) = toolsets.release(None).await
         {
@@ -562,7 +566,7 @@ impl Inner {
         }
         if let Some(startup) = self.startup.get() {
             startup.storage.aclose().await;
-            if let Err(error) = startup.host.closed(&startup.trace).await {
+            if let Err(error) = startup.host.closed(&cx).await {
                 log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the session's closed callback raised");
             }
         }
@@ -688,16 +692,20 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
                     Box::pin(async move {
                         let result = inner.open(startup).await;
                         if let Err(error) = &result {
-                            inner.start_failed(error);
-                            // A failed open is terminal and settles every resource acquired so far.
-                            let owner = inner.lifecycle.lock().close();
-                            let closed = matches!(owner, CloseOwner::Close { .. })
-                                .then(|| inner.close_tx.lock().take())
-                                .flatten();
-                            inner.cleanup(CloseReason::Error, false).await;
-                            if let Some(closed) = closed {
-                                closed.finish(true);
-                            }
+                            let failed = async {
+                                inner.start_failed(error);
+                                // A failed open is terminal and settles every resource acquired so
+                                // far.
+                                let owner = inner.lifecycle.lock().close();
+                                let closed = matches!(owner, CloseOwner::Close { .. })
+                                    .then(|| inner.close_tx.lock().take())
+                                    .flatten();
+                                inner.cleanup(CloseReason::Error, false).await;
+                                if let Some(closed) = closed {
+                                    closed.finish(true);
+                                }
+                            };
+                            crate::net::task::in_log_scope(inner.log_scope(), failed).await;
                         }
                         if let Some(open_tx) = open_tx {
                             open_tx.resolve(result);

@@ -262,6 +262,7 @@ def test_forkserver_freezes_its_preloads_before_forking_jobs() -> None:
     outcome = json.loads(result.stdout)
     assert outcome["freeze_count"] > 0
     assert outcome["child_cycle_collected"]
+    assert outcome["child_storage"]
 
 
 async def _run_forkserver_probe(
@@ -280,9 +281,16 @@ async def _run_forkserver_probe(
             ]
         ),
     }
+    # Exercise the default even on runners configured to restrict OpenBLAS.
+    env.pop("OPENBLAS_NUM_THREADS", None)
     return await asyncio.to_thread(
         run_owned_process,
-        [sys.executable, __file__, str(preload_events.parent / "forkserver-driver")],
+        [
+            sys.executable,
+            "-m",
+            "tests.e2e.test_preload",
+            str(preload_events.parent / "forkserver-driver"),
+        ],
         preload_events.parent / "forkserver-watchdog",
         env,
         45,

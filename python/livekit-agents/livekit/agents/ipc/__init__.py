@@ -185,7 +185,7 @@ def configure_forkserver(context: BaseContext, modules: Sequence[str]) -> None:
     state = cast(_ForkServerState, _forkserver)
     # _preload_forkserver already imports `modules` (failing closed), so the trailing entries
     # are cached no-ops kept only for the consistency check below.
-    inventory = ["livekit.agents.ipc._preload_forkserver", *modules]
+    inventory = ["livekit._agents_forkserver", "livekit.agents.ipc._preload_forkserver", *modules]
     if state._forkserver_pid is not None:
         if state._preload_modules != inventory:
             raise RuntimeError(
