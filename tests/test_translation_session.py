@@ -662,6 +662,21 @@ async def test_unsetting_the_track_before_one_is_linked_does_not_stall_startup()
         await utils.aio.cancel_and_wait(room_io._init_atask)
 
 
+async def test_wait_for_ready_survives_a_timed_out_waiter() -> None:
+    room_io = _room_io(track="TR_late", text_output=False)
+    room_io._init_atask = asyncio.create_task(room_io._init_task())
+    room_io._room_connected_fut.set_result(None)
+    try:
+        patient = asyncio.create_task(room_io.wait_for_ready())
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(room_io.wait_for_ready(), timeout=0.05)
+
+        room_io._on_track_published(_FakePublication("TR_late"), _FakeParticipant("bob"))  # type: ignore[arg-type]
+        await asyncio.wait_for(patient, timeout=1.0)
+    finally:
+        await utils.aio.cancel_and_wait(room_io._init_atask)
+
+
 async def test_switching_to_a_video_track_is_refused() -> None:
     room_io = _room_io()
     _linked(room_io)
