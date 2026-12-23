@@ -2,6 +2,18 @@ from typing import Literal
 
 from .log import logger
 
+HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+
 DEPRECATED_MODELS: dict[str, tuple[str, str]] = {
     "voxtral-mini-tts-2603": ("voxtral-mini-tts-3", "2027-04-30"),
 }
