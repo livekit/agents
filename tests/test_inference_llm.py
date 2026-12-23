@@ -460,6 +460,7 @@ class _Stream(httpx.AsyncByteStream):
 
 def _retry_llm(
     responder: Callable[[int], httpx.AsyncByteStream],
+    **kwargs: Any,
 ) -> tuple[inference.LLM, list[httpx.Request], list[LLMMetrics]]:
     attempts: list[httpx.Request] = []
     metrics: list[LLMMetrics] = []
@@ -468,7 +469,9 @@ def _retry_llm(
         attempts.append(request)
         return _sse_response(responder(len(attempts)))
 
-    model = inference.LLM(model="google/gemma-4-31b-it", api_key=_SECRET, api_secret=_SECRET)
+    model = inference.LLM(
+        model="google/gemma-4-31b-it", api_key=_SECRET, api_secret=_SECRET, **kwargs
+    )
     model._client = _client(handler)
     model.on("metrics_collected", metrics.append)
     return model, attempts, metrics
@@ -528,6 +531,16 @@ async def test_retries_get_fresh_sdk_session_ids(monkeypatch: pytest.MonkeyPatch
         "inference_second",
         "inference_third",
     ]
+
+
+@pytest.mark.parametrize("region", [None, "eu"])
+async def test_region_restriction_is_sent_on_every_attempt(region: str | None) -> None:
+    model, attempts, _ = _retry_llm(lambda _: _Stream([_METADATA_ONLY]), region_restrictions=region)
+
+    with pytest.raises(APIConnectionError):
+        await _drain(model)
+
+    assert [r.headers.get("X-LiveKit-Deployment-Tags") for r in attempts] == [region] * 3
 
 
 async def test_stream_read_timeout_is_a_timeout_error() -> None:
