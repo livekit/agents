@@ -181,6 +181,8 @@ GERMAN_DATE_CASES = [
     "In Wien sehen wir uns am 6. Jänner wieder.",
     "Der Vertrag endet am 31. Dez. um Mitternacht.",
     "Kommen Sie am 5. Jan. um zehn Uhr.",
+    "Kommen Sie am 5. Jan 2027 um zehn Uhr.",
+    "Ihr Termin ist am 3. Okt 2026 um zehn Uhr.",
 ]
 
 

@@ -26,6 +26,8 @@ _GERMAN_MONTHS = (
 _MIN_MONTH_LEN = 3  # "Mai", or the short form in "3. Dez."
 _DAY_RE = re.compile(r"(?<![\w.,:])\d{1,2}\.$")
 _NEXT_WORD_RE = re.compile(r"\s*([^\W\d_]*)")
+# the year can still be incomplete in a stream ("5. Jan 20")
+_PERIOD_OR_YEAR_RE = re.compile(r"\.|\s+(?:\d{4}\b|\d{0,4}$)")
 
 
 def _is_inside_german_date(text: str, end: int) -> bool:
@@ -40,10 +42,11 @@ def _is_inside_german_date(text: str, end: int) -> bool:
     if next_word.end() == len(text):
         return True
 
-    # a short form needs its own period: "5. Jan. um zehn" is a date, "5. Jan kommt" is a name
-    month = next_word[1]
-    is_short_form = len(month) >= _MIN_MONTH_LEN and text[next_word.end()] == "."
-    return month in _GERMAN_MONTHS or is_short_form
+    # "Jan" is a first name too: "5. Jan. um zehn" and "5. Jan 2027" are dates, "5. Jan kommt" isn't
+    if next_word[1] == "Jan":
+        return _PERIOD_OR_YEAR_RE.match(text, next_word.end()) is not None
+
+    return len(next_word[1]) >= _MIN_MONTH_LEN
 
 
 def _split_sentences(
