@@ -58,6 +58,24 @@ def test_interrupt_response_false_is_rejected() -> None:
         )
 
 
+@pytest.mark.parametrize("target", ["model", "session"])
+async def test_interrupt_response_false_is_rejected_on_update(
+    real_session_sent: list[Any], target: str
+) -> None:
+    from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
+
+    model = RealtimeModel(api_key=KEY)
+    session = model.session()
+    before = model._opts.turn_detection
+    real_session_sent.clear()
+    with pytest.raises(ValueError, match="interrupt_response"):
+        (model if target == "model" else session).update_options(
+            turn_detection=ServerVad(type="server_vad", interrupt_response=False)
+        )
+    assert real_session_sent == []
+    assert model._opts.turn_detection == session._opts.turn_detection == before
+
+
 # ------------------------------------------------------------- RealtimeSession
 
 

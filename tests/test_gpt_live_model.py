@@ -10,6 +10,7 @@ from collections.abc import AsyncGenerator, Callable, Iterator
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs
 
 import aiohttp
@@ -2585,6 +2586,80 @@ def test_inference_requires_a_model() -> None:
         inference.DuplexModel("gpt-live-1", api_key="lk-key", api_secret=_LK_SECRET)
 
 
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"delegation": "decisions"}, "does not support decisions"),
+        ({"triggers": [{"decisions": {}}]}, "does not support decisions"),
+    ],
+)
+def test_inference_region_restriction_refuses_work_outside_it(
+    options: dict[str, Any], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        _inference_model(region_restrictions="eu", extra_kwargs=options)
+
+
+@pytest.mark.parametrize("recovery", [True, {}, {"detector": None}, {"grace_period": 2.0}])
+async def test_inference_region_restriction_reaches_the_default_detector(
+    recovery: Any,
+) -> None:
+    model = _inference_model(
+        base_url="https://gateway.test/v1",
+        region_restrictions="eu",
+        extra_kwargs={"delegation_recovery": recovery},
+    )
+
+    options = model._opts.delegation_recovery
+    detector = options["detector"]
+    detector_opts = detector.model._opts
+    assert detector_opts.region_restriction == "eu"
+    assert (detector_opts.api_key, detector_opts.api_secret) == ("lk-key", _LK_SECRET)
+    assert detector_opts.base_url == "https://gateway.test/v1"
+    assert options["grace_period"] == (2.0 if recovery == {"grace_period": 2.0} else 0.5)
+    # the model made it, so the model closes it
+    with patch.object(detector.model, "aclose", AsyncMock()) as aclose:
+        await model.aclose()
+    aclose.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("region", "expected"),
+    [
+        ("eu", "google/gemma-4-31b-it"),
+        ("us", "openai/gpt-6-luna"),
+        ("india", "openai/gpt-6-luna"),
+    ],
+)
+def test_inference_default_detector_model_is_served_in_the_region(
+    region: Any, expected: str
+) -> None:
+    model = _inference_model(region_restrictions=region, extra_kwargs={"delegation_recovery": True})
+
+    detector_llm = model._opts.delegation_recovery["detector"].model
+    assert detector_llm.model == expected
+    effort = detector_llm._opts.extra_kwargs.get("reasoning_effort")
+    assert effort == (None if region == "eu" else "none")
+
+
+def test_inference_region_restriction_allows_a_callers_own_detector() -> None:
+    detector = llm.DelegationDetector(
+        inference.LLM(
+            "google/gemma-4-31b-it",
+            api_key="lk-key",
+            api_secret=_LK_SECRET,
+            region_restrictions="eu",
+        )
+    )
+
+    model = _inference_model(
+        region_restrictions="eu", extra_kwargs={"delegation_recovery": {"detector": detector}}
+    )
+
+    assert model._opts.delegation_recovery["detector"] is detector
+    assert model._owned_detector is None
+
+
 @pytest.mark.usefixtures("_no_provider_env")
 @pytest.mark.real_time
 async def test_inference_connects_to_the_gateway_with_a_livekit_token(
@@ -2596,7 +2671,7 @@ async def test_inference_connects_to_the_gateway_with_a_livekit_token(
         inference_gpt_live, "create_access_token", lambda key, secret: f"{next(tokens)}:{key}"
     )
     async with _live_server() as (base, seen):
-        model = _inference_model(base_url=f"{base}/v1", provider="openai")
+        model = _inference_model(base_url=f"{base}/v1", provider="openai", region_restrictions="eu")
         assert model.provider == "livekit"
         await _connect(model, seen)
 
@@ -2604,6 +2679,7 @@ async def test_inference_connects_to_the_gateway_with_a_livekit_token(
     assert parse_qs(seen.query) == {"model": ["openai/gpt-live-1"]}
     assert seen.headers["Authorization"] == "Bearer token-one:lk-key"
     assert seen.headers["X-LiveKit-Inference-Provider"] == "openai"
+    assert seen.headers["X-LiveKit-Deployment-Tags"] == "eu"
     assert "OpenAI-Service-Tier" not in seen.headers
     assert seen.start["session"]["model"] == "openai/gpt-live-1"
     assert seen.start["session"]["delegation"]["responses"]["model"] == "gpt-5.6-luna"

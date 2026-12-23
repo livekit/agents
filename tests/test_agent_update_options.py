@@ -156,3 +156,66 @@ async def test_update_options_vad_check_is_atomic() -> None:
         assert agent.vad is old_vad
     finally:
         await session.aclose()
+
+
+class _KeytermRecordingSTT(FakeSTT):
+    def __init__(self) -> None:
+        super().__init__()
+        self._capabilities.keyterms = True
+        self.pushed: list[list[str]] = []
+
+    def _update_session_keyterms(self, keyterms: list[str]) -> None:
+        self.pushed.append(list(keyterms))
+
+
+async def test_update_options_stt_swap_reconciles_keyterm_detection() -> None:
+    old_stt = FakeSTT()  # does not advertise keyterms support
+    agent = Agent(instructions="test", stt=old_stt, vad=FakeVAD(), llm=FakeLLM(), tts=FakeTTS())
+    session = AgentSession(
+        turn_handling={"turn_detection": None},
+        stt_context_options={
+            "keyterms": ["Acme"],
+            "keyterm_detection": {"enabled": True, "llm": FakeLLM()},
+        },
+    )
+    await session.start(agent)
+    try:
+        detector = session._keyterm_detector
+        assert detector._session is None  # the old STT cannot consume keyterms
+
+        keyterm_stt = _KeytermRecordingSTT()
+        agent.update_options(stt=keyterm_stt)
+        assert detector._session is session
+        assert keyterm_stt.pushed == [["Acme"]]
+
+        agent.update_options(stt=FakeSTT())
+        assert detector._session is None
+    finally:
+        await session.aclose()
+
+
+async def test_update_options_paused_agent_keeps_detection_running() -> None:
+    keyterm_stt = _KeytermRecordingSTT()
+    agent = Agent(instructions="test", stt=keyterm_stt, vad=FakeVAD(), llm=FakeLLM(), tts=FakeTTS())
+    session = AgentSession(
+        turn_handling={"turn_detection": None},
+        stt_context_options={
+            "keyterms": ["Acme"],
+            "keyterm_detection": {"enabled": True, "llm": FakeLLM()},
+        },
+    )
+    await session.start(agent)
+    try:
+        detector = session._keyterm_detector
+        assert detector._session is session
+
+        session._activity._scheduling_paused = True
+        agent.update_options(stt=FakeSTT())
+        assert detector._session is session
+        assert detector._stt is keyterm_stt
+
+        session._activity._scheduling_paused = False
+        agent.update_options(stt=FakeSTT())
+        assert detector._session is None
+    finally:
+        await session.aclose()
