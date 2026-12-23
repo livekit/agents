@@ -1,5 +1,5 @@
 const HEADER_SIZE: usize = 4;
-pub(in crate::voice) const MAX_MESSAGE_SIZE: usize = 1 << 20;
+pub(crate) const MAX_MESSAGE_SIZE: usize = 1 << 20;
 
 pub fn frame(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
     let len = payload.len();

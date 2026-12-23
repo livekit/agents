@@ -49,14 +49,25 @@ impl HostAudioReceiver {
             })
             .transpose()?;
         let cx = crate::py_calls::entry_cx()?;
-        let out = py.detach(|| <HostAudioReceiverImpl as ::lk_agents_abi::voice::avatar::HostAudioReceiver>::new(&env, receiver, audio, cx)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <HostAudioReceiverImpl as ::lk_agents_abi::voice::avatar::HostAudioReceiver>::new(
+                &env, receiver, audio, cx,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::ProviderError| {
+            <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok(HostAudioReceiver(::std::sync::Arc::new(out)))
     }
 
     /// The host receiver's `clear_buffer` event: the audio queued so far is dropped.
     fn clear_buffer(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <HostAudioReceiverImpl as ::lk_agents_abi::voice::avatar::HostAudioReceiver>::clear_buffer(&self.0));
+        crate::py_calls::detached(py, || {
+            <HostAudioReceiverImpl as ::lk_agents_abi::voice::avatar::HostAudioReceiver>::clear_buffer(&self.0)
+        });
         Ok(())
     }
 }
@@ -136,21 +147,25 @@ impl DataStreamAudioOutput {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
         let room = crate::generated::voice::RtcRoomProxy::from_host(room.as_any())?;
-        let out = py.detach(|| <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::new(&env, room, destination_identity, sample_rate, wait_remote_track, clear_buffer_timeout, wait_playback_start)).map_err(|e: ::lk_agents_abi::voice::avatar::AvatarOutputError| <::lk_agents_abi::voice::avatar::AvatarOutputError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::new(&env, room, destination_identity, sample_rate, wait_remote_track, clear_buffer_timeout, wait_playback_start)).map_err(|e: ::lk_agents_abi::voice::avatar::AvatarOutputError| <::lk_agents_abi::voice::avatar::AvatarOutputError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(DataStreamAudioOutput(::std::sync::Arc::new(out)))
     }
 
     #[getter]
     fn label(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::label(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::label(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     #[getter]
     fn sample_rate(&self, py: Python<'_>) -> PyResult<DataStreamAudioOutputSampleRateOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::sample_rate(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::sample_rate(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -160,7 +175,7 @@ impl DataStreamAudioOutput {
         crate::py_calls::check_pid()?;
         let segment =
             crate::generated::records::io_events::playback_segment_from_py(segment.as_any())?;
-        py.detach(|| <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::begin_segment(&self.0, segment)).map_err(|e: ::lk_agents_abi::voice::io::IoError| <::lk_agents_abi::voice::io::IoError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::begin_segment(&self.0, segment)).map_err(|e: ::lk_agents_abi::voice::io::IoError| <::lk_agents_abi::voice::io::IoError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -169,7 +184,7 @@ impl DataStreamAudioOutput {
     #[pyo3(name = "_withdraw_capture")]
     fn withdraw_capture(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::withdraw_capture(&self.0)).map_err(|e: ::lk_agents_abi::voice::io::IoError| <::lk_agents_abi::voice::io::IoError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::withdraw_capture(&self.0)).map_err(|e: ::lk_agents_abi::voice::io::IoError| <::lk_agents_abi::voice::io::IoError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -180,7 +195,9 @@ impl DataStreamAudioOutput {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::playback_segment(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::playback_segment(&self.0)
+        });
         out.map(|value| crate::generated::records::io_events::playback_segment_to_py(py, value))
             .transpose()
     }
@@ -205,14 +222,18 @@ impl DataStreamAudioOutput {
     /// Ends the segment: its stream's trailer ends it on the avatar.
     fn flush(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::flush(&self.0));
+        crate::py_calls::detached(py, || {
+            <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::flush(&self.0)
+        });
         Ok(())
     }
 
     /// Asks the avatar to drop what it holds of the segment (`lk.clear_buffer`).
     fn clear_buffer(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::clear_buffer(&self.0));
+        crate::py_calls::detached(py, || {
+            <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::clear_buffer(&self.0)
+        });
         Ok(())
     }
 
@@ -220,31 +241,41 @@ impl DataStreamAudioOutput {
     #[getter]
     fn can_pause(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::can_pause(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::can_pause(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     fn pause(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::pause(&self.0));
+        crate::py_calls::detached(py, || {
+            <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::pause(&self.0)
+        });
         Ok(())
     }
 
     fn resume(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::resume(&self.0));
+        crate::py_calls::detached(py, || {
+            <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::resume(&self.0)
+        });
         Ok(())
     }
 
     fn on_attached(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::on_attached(&self.0));
+        crate::py_calls::detached(py, || {
+            <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::on_attached(&self.0)
+        });
         Ok(())
     }
 
     fn on_detached(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::on_detached(&self.0));
+        crate::py_calls::detached(py, || {
+            <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::on_detached(&self.0)
+        });
         Ok(())
     }
 
@@ -274,7 +305,7 @@ impl DataStreamAudioOutput {
     fn set_parent(&self, py: Python<'_>, parent: Bound<'_, PyAny>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let parent = crate::generated::voice::PlaybackListenerProxy::from_host(parent.as_any())?;
-        py.detach(|| <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::set_parent(&self.0, parent)).map_err(|e: ::lk_agents_abi::voice::io::OutputAlreadyChained| <::lk_agents_abi::voice::io::OutputAlreadyChained as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <DataStreamAudioOutputImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioOutput>::set_parent(&self.0, parent)).map_err(|e: ::lk_agents_abi::voice::io::OutputAlreadyChained| <::lk_agents_abi::voice::io::OutputAlreadyChained as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -351,7 +382,7 @@ impl DataStreamAudioReceiver {
         let on_clear_buffer = on_clear_buffer
             .map(|v| crate::generated::voice::ClearBufferListenerProxy::from_host(v.as_any()))
             .transpose()?;
-        let out = py.detach(|| <DataStreamAudioReceiverImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioReceiver>::new(&env, room, sender_identity, frame_size_ms, rpc_max_retries, on_clear_buffer)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <DataStreamAudioReceiverImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioReceiver>::new(&env, room, sender_identity, frame_size_ms, rpc_max_retries, on_clear_buffer)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(DataStreamAudioReceiver(::std::sync::Arc::new(out)))
     }
 
@@ -386,7 +417,7 @@ impl DataStreamAudioReceiver {
         let segment = crate::generated::records::io_events::avatar_playback_segment_from_py(
             segment.as_any(),
         )?;
-        py.detach(|| <DataStreamAudioReceiverImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioReceiver>::notify_playback_started(&self.0, segment)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <DataStreamAudioReceiverImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioReceiver>::notify_playback_started(&self.0, segment)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -402,13 +433,13 @@ impl DataStreamAudioReceiver {
         let segment = crate::generated::records::io_events::avatar_playback_segment_from_py(
             segment.as_any(),
         )?;
-        py.detach(|| <DataStreamAudioReceiverImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioReceiver>::notify_playback_finished(&self.0, segment, playback_position, interrupted)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <DataStreamAudioReceiverImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioReceiver>::notify_playback_finished(&self.0, segment, playback_position, interrupted)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
     fn aclose(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <DataStreamAudioReceiverImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioReceiver>::aclose(&self.0)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <DataStreamAudioReceiverImpl as ::lk_agents_abi::voice::avatar::DataStreamAudioReceiver>::aclose(&self.0)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 }
@@ -485,14 +516,29 @@ impl AvatarRunner {
             crate::generated::voice::AvatarVideoGeneratorProxy::from_host(generator.as_any())?;
         let options =
             crate::generated::records::avatar_options::avatar_options_from_py(options.as_any())?;
-        let out = py.detach(|| <AvatarRunnerImpl as ::lk_agents_abi::voice::avatar::AvatarRunner>::new(&env, room, receiver, generator, options, queue_size_ms, lazy_publish)).map_err(|e: ::lk_agents_abi::voice::rtc::RtcError| <::lk_agents_abi::voice::rtc::RtcError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <AvatarRunnerImpl as ::lk_agents_abi::voice::avatar::AvatarRunner>::new(
+                &env,
+                room,
+                receiver,
+                generator,
+                options,
+                queue_size_ms,
+                lazy_publish,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::voice::rtc::RtcError| {
+            <::lk_agents_abi::voice::rtc::RtcError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok(AvatarRunner(::std::sync::Arc::new(out)))
     }
 
     #[getter]
     fn av_sync(&self, py: Python<'_>) -> PyResult<super::voice::AVSynchronizer> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <AvatarRunnerImpl as ::lk_agents_abi::voice::avatar::AvatarRunner>::av_sync(&self.0)
         });
         ::pyo3::PyResult::Ok(super::voice::AVSynchronizer(out))
@@ -580,17 +626,14 @@ impl CoreAvatarLifecycle {
         let job = job
             .map(|v| crate::generated::worker::SessionJobProxy::from_host(v.as_any()))
             .transpose()?;
-        let out = py
-            .detach(|| {
-                <CoreAvatarLifecycleImpl as ::lk_agents_abi::voice::avatar::AvatarLifecycle>::new(
-                    &env, owner, room, identity, provider, avatar, job,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::HostError| {
-                <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(
-                    &e,
-                )
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <CoreAvatarLifecycleImpl as ::lk_agents_abi::voice::avatar::AvatarLifecycle>::new(
+                &env, owner, room, identity, provider, avatar, job,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::HostError| {
+            <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         ::pyo3::PyResult::Ok(CoreAvatarLifecycle(::std::sync::Arc::new(out)))
     }
 
@@ -620,7 +663,9 @@ impl CoreAvatarLifecycle {
             .cast::<super::voice::DataStreamAudioOutput>()
             .map(|value| ::std::sync::Arc::clone(&value.get().0))
             .map_err(::pyo3::PyErr::from)?;
-        py.detach(|| <CoreAvatarLifecycleImpl as ::lk_agents_abi::voice::avatar::AvatarLifecycle>::attach_output(&self.0, output));
+        crate::py_calls::detached(py, || {
+            <CoreAvatarLifecycleImpl as ::lk_agents_abi::voice::avatar::AvatarLifecycle>::attach_output(&self.0, output)
+        });
         Ok(())
     }
 
@@ -630,7 +675,7 @@ impl CoreAvatarLifecycle {
     fn fail(&self, py: Python<'_>, error: Bound<'_, PyAny>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let error = PyResult::Ok(crate::py_errors::capture_value(&error))?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <CoreAvatarLifecycleImpl as ::lk_agents_abi::voice::avatar::AvatarLifecycle>::fail(
                 &self.0, error,
             )
@@ -674,7 +719,7 @@ impl CoreQueueAudio {
     #[pyo3(signature = (wait_playback_start))]
     fn new(py: Python<'_>, wait_playback_start: bool) -> PyResult<CoreQueueAudio> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreQueueAudioImpl as ::lk_agents_abi::voice::avatar_queue::QueueAudio>::new(
                 wait_playback_start,
             )
@@ -684,7 +729,7 @@ impl CoreQueueAudio {
 
     fn check_open(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <CoreQueueAudioImpl as ::lk_agents_abi::voice::avatar_queue::QueueAudio>::check_open(&self.0)).map_err(|e: ::lk_agents_abi::voice::avatar_queue::QueueClosed| <::lk_agents_abi::voice::avatar_queue::QueueClosed as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <CoreQueueAudioImpl as ::lk_agents_abi::voice::avatar_queue::QueueAudio>::check_open(&self.0)).map_err(|e: ::lk_agents_abi::voice::avatar_queue::QueueClosed| <::lk_agents_abi::voice::avatar_queue::QueueClosed as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -699,19 +744,19 @@ impl CoreQueueAudio {
         let frame = crate::generated::records::rtc_frames::audio_frame_from_py(frame.as_any())?;
         let segment =
             crate::generated::records::io_events::playback_segment_from_py(segment.as_any())?;
-        let out = py.detach(|| <CoreQueueAudioImpl as ::lk_agents_abi::voice::avatar_queue::QueueAudio>::capture(&self.0, frame, segment)).map_err(|e: ::lk_agents_abi::voice::avatar_queue::QueueClosed| <::lk_agents_abi::voice::avatar_queue::QueueClosed as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreQueueAudioImpl as ::lk_agents_abi::voice::avatar_queue::QueueAudio>::capture(&self.0, frame, segment)).map_err(|e: ::lk_agents_abi::voice::avatar_queue::QueueClosed| <::lk_agents_abi::voice::avatar_queue::QueueClosed as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::generated::records::avatar_queue::queue_effects_to_py(py, out)
     }
 
     fn flush(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <CoreQueueAudioImpl as ::lk_agents_abi::voice::avatar_queue::QueueAudio>::flush(&self.0)).map_err(|e: ::lk_agents_abi::voice::avatar_queue::QueueClosed| <::lk_agents_abi::voice::avatar_queue::QueueClosed as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <CoreQueueAudioImpl as ::lk_agents_abi::voice::avatar_queue::QueueAudio>::flush(&self.0)).map_err(|e: ::lk_agents_abi::voice::avatar_queue::QueueClosed| <::lk_agents_abi::voice::avatar_queue::QueueClosed as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
     fn clear<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreQueueAudioImpl as ::lk_agents_abi::voice::avatar_queue::QueueAudio>::clear(&self.0)
         });
         crate::generated::records::avatar_queue::queue_effects_to_py(py, out)
@@ -732,7 +777,9 @@ impl CoreQueueAudio {
                 crate::generated::records::io_events::avatar_playback_segment_from_py(v.as_any())
             })
             .transpose()?;
-        let out = py.detach(|| <CoreQueueAudioImpl as ::lk_agents_abi::voice::avatar_queue::QueueAudio>::playback_finished(&self.0, playback_position, interrupted, segment));
+        let out = crate::py_calls::detached(py, || {
+            <CoreQueueAudioImpl as ::lk_agents_abi::voice::avatar_queue::QueueAudio>::playback_finished(&self.0, playback_position, interrupted, segment)
+        });
         crate::generated::records::avatar_queue::queue_effects_to_py(py, out)
     }
 
@@ -748,7 +795,9 @@ impl CoreQueueAudio {
                 crate::generated::records::io_events::avatar_playback_segment_from_py(v.as_any())
             })
             .transpose()?;
-        let out = py.detach(|| <CoreQueueAudioImpl as ::lk_agents_abi::voice::avatar_queue::QueueAudio>::playback_started(&self.0, segment));
+        let out = crate::py_calls::detached(py, || {
+            <CoreQueueAudioImpl as ::lk_agents_abi::voice::avatar_queue::QueueAudio>::playback_started(&self.0, segment)
+        });
         crate::generated::records::avatar_queue::queue_effects_to_py(py, out)
     }
 
@@ -769,7 +818,7 @@ impl CoreQueueAudio {
 
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreQueueAudioImpl as ::lk_agents_abi::voice::avatar_queue::QueueAudio>::close(&self.0)
         });
         crate::generated::records::avatar_queue::queue_effects_to_py(py, out)
@@ -812,7 +861,7 @@ impl PlayState {
         #[pyo3(from_py_with = _extract_play_state_new_fade_out)] fade_out: PlayStateNewFadeOutInput,
     ) -> PyResult<PlayState> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <PlayStateImpl as ::lk_agents_abi::voice::background_audio::PlayState>::new(fade_out)
         });
         ::pyo3::PyResult::Ok(PlayState(::std::sync::Arc::new(out)))
@@ -821,7 +870,7 @@ impl PlayState {
     #[getter]
     fn done(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <PlayStateImpl as ::lk_agents_abi::voice::background_audio::PlayState>::done(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -830,7 +879,7 @@ impl PlayState {
     #[getter]
     fn stop_requested(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <PlayStateImpl as ::lk_agents_abi::voice::background_audio::PlayState>::stop_requested(
                 &self.0,
             )
@@ -840,7 +889,7 @@ impl PlayState {
 
     fn stop(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <PlayStateImpl as ::lk_agents_abi::voice::background_audio::PlayState>::stop(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -849,7 +898,7 @@ impl PlayState {
     #[pyo3(name = "mark_playout_done")]
     fn finish(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <PlayStateImpl as ::lk_agents_abi::voice::background_audio::PlayState>::finish(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -942,7 +991,7 @@ impl BackgroundAudioPlayer {
     ) -> PyResult<BackgroundAudioPlayer> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
-        let out = py.detach(|| <BackgroundAudioPlayerImpl as ::lk_agents_abi::voice::background_audio::BackgroundAudioPlayer>::new(&env, sample_rate, num_channels, blocksize, stream_timeout_ms)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <BackgroundAudioPlayerImpl as ::lk_agents_abi::voice::background_audio::BackgroundAudioPlayer>::new(&env, sample_rate, num_channels, blocksize, stream_timeout_ms)).map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(BackgroundAudioPlayer(::std::sync::Arc::new(out)))
     }
 
@@ -1005,7 +1054,7 @@ impl BackgroundAudioPlayer {
         crate::py_calls::check_pid()?;
         let sounds =
             crate::generated::records::background_audio_wire::sounds_from_py(sounds.as_any())?;
-        let out = py.detach(|| <BackgroundAudioPlayerImpl as ::lk_agents_abi::voice::background_audio::BackgroundAudioPlayer>::play(&self.0, sounds, draw, looping, ambient)).map_err(|e: ::lk_agents_abi::voice::background_audio::PlaybackError| <::lk_agents_abi::voice::background_audio::PlaybackError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <BackgroundAudioPlayerImpl as ::lk_agents_abi::voice::background_audio::BackgroundAudioPlayer>::play(&self.0, sounds, draw, looping, ambient)).map_err(|e: ::lk_agents_abi::voice::background_audio::PlaybackError| <::lk_agents_abi::voice::background_audio::PlaybackError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(super::voice::PlayState(::std::sync::Arc::new(out)))
     }
 
@@ -1022,14 +1071,16 @@ impl BackgroundAudioPlayer {
         let sounds = sounds
             .map(|v| crate::generated::records::background_audio_wire::sounds_from_py(v.as_any()))
             .transpose()?;
-        py.detach(|| <BackgroundAudioPlayerImpl as ::lk_agents_abi::voice::background_audio::BackgroundAudioPlayer>::on_agent_state(&self.0, sounds, draw, thinking)).map_err(|e: ::lk_agents_abi::voice::background_audio::PlaybackError| <::lk_agents_abi::voice::background_audio::PlaybackError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <BackgroundAudioPlayerImpl as ::lk_agents_abi::voice::background_audio::BackgroundAudioPlayer>::on_agent_state(&self.0, sounds, draw, thinking)).map_err(|e: ::lk_agents_abi::voice::background_audio::PlaybackError| <::lk_agents_abi::voice::background_audio::PlaybackError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
     #[getter]
     fn closed(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <BackgroundAudioPlayerImpl as ::lk_agents_abi::voice::background_audio::BackgroundAudioPlayer>::closed(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <BackgroundAudioPlayerImpl as ::lk_agents_abi::voice::background_audio::BackgroundAudioPlayer>::closed(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -1058,13 +1109,16 @@ impl PlaybackTracker {
     #[new]
     fn new(py: Python<'_>) -> PyResult<PlaybackTracker> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(<PlaybackTrackerImpl as ::lk_agents_abi::voice::io::Playback>::new);
+        let out = crate::py_calls::detached(
+            py,
+            <PlaybackTrackerImpl as ::lk_agents_abi::voice::io::Playback>::new,
+        );
         ::pyo3::PyResult::Ok(PlaybackTracker(::std::sync::Arc::new(out)))
     }
 
     fn note_flush(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <PlaybackTrackerImpl as ::lk_agents_abi::voice::io::Playback>::note_flush(&self.0)
         });
         Ok(())
@@ -1072,7 +1126,9 @@ impl PlaybackTracker {
 
     fn reset(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <PlaybackTrackerImpl as ::lk_agents_abi::voice::io::Playback>::reset(&self.0));
+        crate::py_calls::detached(py, || {
+            <PlaybackTrackerImpl as ::lk_agents_abi::voice::io::Playback>::reset(&self.0)
+        });
         Ok(())
     }
 
@@ -1172,7 +1228,7 @@ pub fn _core_playback_begin(
         })
     })?;
     let segment = crate::generated::records::io_events::playback_segment_from_py(segment.as_any())?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <PlaybackReportsImpl as ::lk_agents_abi::voice::io::PlaybackReports>::begin(
             tracker, segment,
         )
@@ -1198,7 +1254,7 @@ pub fn _core_playback_current_segment<'py>(
             ))
         })
     })?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <PlaybackReportsImpl as ::lk_agents_abi::voice::io::PlaybackReports>::current_segment(
             tracker,
         )
@@ -1225,7 +1281,7 @@ pub fn _core_playback_note_capture<'py>(
             ))
         })
     })?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <PlaybackReportsImpl as ::lk_agents_abi::voice::io::PlaybackReports>::note_capture(tracker)
     });
     crate::generated::records::io_events::playback_segment_to_py(py, out)
@@ -1246,7 +1302,7 @@ pub fn _core_playback_withdraw_capture(py: Python<'_>, tracker: Bound<'_, PyAny>
             ))
         })
     })?;
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <PlaybackReportsImpl as ::lk_agents_abi::voice::io::PlaybackReports>::withdraw_capture(
             tracker,
         )
@@ -1276,7 +1332,7 @@ pub fn _core_playback_started(
         })
     })?;
     let segment = crate::generated::records::io_events::playback_segment_from_py(segment.as_any())?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <PlaybackReportsImpl as ::lk_agents_abi::voice::io::PlaybackReports>::started(
             tracker, segment, created_at,
         )
@@ -1311,7 +1367,7 @@ pub fn _core_playback_progressed(
         })
     })?;
     let segment = crate::generated::records::io_events::playback_segment_from_py(segment.as_any())?;
-    let out = py.detach(|| <PlaybackReportsImpl as ::lk_agents_abi::voice::io::PlaybackReports>::progressed(tracker, segment, started_at, offset, duration)).map_err(|e: ::lk_agents_abi::voice::io::InvalidPlaybackTime| <::lk_agents_abi::voice::io::InvalidPlaybackTime as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <PlaybackReportsImpl as ::lk_agents_abi::voice::io::PlaybackReports>::progressed(tracker, segment, started_at, offset, duration)).map_err(|e: ::lk_agents_abi::voice::io::InvalidPlaybackTime| <::lk_agents_abi::voice::io::InvalidPlaybackTime as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -1338,7 +1394,7 @@ pub fn _core_playback_finished(
         })
     })?;
     let segment = crate::generated::records::io_events::playback_segment_from_py(segment.as_any())?;
-    let out = py.detach(|| <PlaybackReportsImpl as ::lk_agents_abi::voice::io::PlaybackReports>::finished(tracker, segment, playback_position, interrupted, synchronized_transcript)).map_err(|e: ::lk_agents_abi::voice::io::InvalidPlaybackTime| <::lk_agents_abi::voice::io::InvalidPlaybackTime as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <PlaybackReportsImpl as ::lk_agents_abi::voice::io::PlaybackReports>::finished(tracker, segment, playback_position, interrupted, synchronized_transcript)).map_err(|e: ::lk_agents_abi::voice::io::InvalidPlaybackTime| <::lk_agents_abi::voice::io::InvalidPlaybackTime as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -1359,7 +1415,7 @@ impl AgentNodes {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
         let host = crate::generated::voice::SessionNodesProxy::from_host(host.as_any())?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <AgentNodesImpl as ::lk_agents_abi::voice::nodes::AgentNodes>::new(&env, host)
         });
         ::pyo3::PyResult::Ok(AgentNodes(::std::sync::Arc::new(out)))
@@ -1590,26 +1646,23 @@ pub fn llm_node(
         })
         .transpose()?;
     let cx = crate::py_calls::entry_cx()?;
-    let out = py
-        .detach(|| {
-            <DefaultNodesImpl as ::lk_agents_abi::voice::nodes::DefaultNodes>::llm_node(
-                &env,
-                llm,
-                chat_ctx,
-                chat_ctx_host,
-                tools,
-                tools_host,
-                tool_choice,
-                conn_options,
-                calls,
-                cx,
-            )
-        })
-        .map_err(|e: ::lk_agents_abi::ApiConnectOptionsError| {
-            <::lk_agents_abi::ApiConnectOptionsError as crate::py_errors::HostException>::to_py_err(
-                &e,
-            )
-        })?;
+    let out = crate::py_calls::detached(py, || {
+        <DefaultNodesImpl as ::lk_agents_abi::voice::nodes::DefaultNodes>::llm_node(
+            &env,
+            llm,
+            chat_ctx,
+            chat_ctx_host,
+            tools,
+            tools_host,
+            tool_choice,
+            conn_options,
+            calls,
+            cx,
+        )
+    })
+    .map_err(|e: ::lk_agents_abi::ApiConnectOptionsError| {
+        <::lk_agents_abi::ApiConnectOptionsError as crate::py_errors::HostException>::to_py_err(&e)
+    })?;
     ::pyo3::PyResult::Ok(super::voice::LlmNodeChunks(::std::sync::Arc::new(out)))
 }
 
@@ -1660,22 +1713,19 @@ pub fn tts_node(
         })
         .transpose()?;
     let cx = crate::py_calls::entry_cx()?;
-    let out = py
-        .detach(|| {
-            <DefaultNodesImpl as ::lk_agents_abi::voice::nodes::DefaultNodes>::tts_node(
-                &env,
-                tts,
-                text,
-                conn_options,
-                calls,
-                cx,
-            )
-        })
-        .map_err(|e: ::lk_agents_abi::ApiConnectOptionsError| {
-            <::lk_agents_abi::ApiConnectOptionsError as crate::py_errors::HostException>::to_py_err(
-                &e,
-            )
-        })?;
+    let out = crate::py_calls::detached(py, || {
+        <DefaultNodesImpl as ::lk_agents_abi::voice::nodes::DefaultNodes>::tts_node(
+            &env,
+            tts,
+            text,
+            conn_options,
+            calls,
+            cx,
+        )
+    })
+    .map_err(|e: ::lk_agents_abi::ApiConnectOptionsError| {
+        <::lk_agents_abi::ApiConnectOptionsError as crate::py_errors::HostException>::to_py_err(&e)
+    })?;
     ::pyo3::PyResult::Ok(super::voice::TtsNodeFrames(::std::sync::Arc::new(out)))
 }
 
@@ -1725,22 +1775,19 @@ pub fn stt_node(
             })
         })
         .transpose()?;
-    let out = py
-        .detach(|| {
-            <DefaultNodesImpl as ::lk_agents_abi::voice::nodes::DefaultNodes>::stt_node(
-                &env,
-                stt,
-                audio,
-                conn_options,
-                vad,
-                calls,
-            )
-        })
-        .map_err(|e: ::lk_agents_abi::ApiConnectOptionsError| {
-            <::lk_agents_abi::ApiConnectOptionsError as crate::py_errors::HostException>::to_py_err(
-                &e,
-            )
-        })?;
+    let out = crate::py_calls::detached(py, || {
+        <DefaultNodesImpl as ::lk_agents_abi::voice::nodes::DefaultNodes>::stt_node(
+            &env,
+            stt,
+            audio,
+            conn_options,
+            vad,
+            calls,
+        )
+    })
+    .map_err(|e: ::lk_agents_abi::ApiConnectOptionsError| {
+        <::lk_agents_abi::ApiConnectOptionsError as crate::py_errors::HostException>::to_py_err(&e)
+    })?;
     ::pyo3::PyResult::Ok(super::voice::SttNodeEvents(::std::sync::Arc::new(out)))
 }
 
@@ -1757,7 +1804,10 @@ impl RoomEventBus {
     #[new]
     fn new(py: Python<'_>) -> PyResult<RoomEventBus> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(<RoomEventBusImpl as ::lk_agents_abi::voice::rtc::RoomEventBus>::new);
+        let out = crate::py_calls::detached(
+            py,
+            <RoomEventBusImpl as ::lk_agents_abi::voice::rtc::RoomEventBus>::new,
+        );
         ::pyo3::PyResult::Ok(RoomEventBus(::std::sync::Arc::new(out)))
     }
 }
@@ -1803,7 +1853,7 @@ pub fn _core_room_track_subscribed(
         crate::generated::voice::RemoteParticipantProxy::from_host(participant.as_any())?;
     let publication =
         crate::generated::voice::TrackPublicationProxy::from_host(publication.as_any())?;
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <RtcRuntimeImpl as ::lk_agents_abi::voice::rtc::events::RtcRuntime>::track_subscribed(
             bus,
             participant,
@@ -1836,7 +1886,7 @@ pub fn _core_room_track_unsubscribed(
         crate::generated::voice::RemoteParticipantProxy::from_host(participant.as_any())?;
     let publication =
         crate::generated::voice::TrackPublicationProxy::from_host(publication.as_any())?;
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <RtcRuntimeImpl as ::lk_agents_abi::voice::rtc::events::RtcRuntime>::track_unsubscribed(
             bus,
             participant,
@@ -1869,7 +1919,7 @@ pub fn _core_room_track_published(
         crate::generated::voice::RemoteParticipantProxy::from_host(participant.as_any())?;
     let publication =
         crate::generated::voice::TrackPublicationProxy::from_host(publication.as_any())?;
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <RtcRuntimeImpl as ::lk_agents_abi::voice::rtc::events::RtcRuntime>::track_published(
             bus,
             participant,
@@ -1902,7 +1952,7 @@ pub fn _core_room_track_unpublished(
         crate::generated::voice::RemoteParticipantProxy::from_host(participant.as_any())?;
     let publication =
         crate::generated::voice::TrackPublicationProxy::from_host(publication.as_any())?;
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <RtcRuntimeImpl as ::lk_agents_abi::voice::rtc::events::RtcRuntime>::track_unpublished(
             bus,
             participant,
@@ -1932,7 +1982,7 @@ pub fn _core_room_local_track_published(
         })?;
     let publication =
         crate::generated::voice::TrackPublicationProxy::from_host(publication.as_any())?;
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <RtcRuntimeImpl as ::lk_agents_abi::voice::rtc::events::RtcRuntime>::local_track_published(
             bus,
             publication,
@@ -1961,7 +2011,7 @@ pub fn _core_room_participant_connected(
         })?;
     let participant =
         crate::generated::voice::RemoteParticipantProxy::from_host(participant.as_any())?;
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <RtcRuntimeImpl as ::lk_agents_abi::voice::rtc::events::RtcRuntime>::participant_connected(
             bus,
             participant,
@@ -1990,7 +2040,7 @@ pub fn _core_room_participant_active(
         })?;
     let participant =
         crate::generated::voice::RemoteParticipantProxy::from_host(participant.as_any())?;
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <RtcRuntimeImpl as ::lk_agents_abi::voice::rtc::events::RtcRuntime>::participant_active(
             bus,
             participant,
@@ -2019,7 +2069,9 @@ pub fn _core_room_participant_attributes_changed(
         })?;
     let participant =
         crate::generated::voice::RemoteParticipantProxy::from_host(participant.as_any())?;
-    py.detach(|| <RtcRuntimeImpl as ::lk_agents_abi::voice::rtc::events::RtcRuntime>::participant_attributes_changed(bus, participant));
+    crate::py_calls::detached(py, || {
+        <RtcRuntimeImpl as ::lk_agents_abi::voice::rtc::events::RtcRuntime>::participant_attributes_changed(bus, participant)
+    });
     Ok(())
 }
 
@@ -2045,7 +2097,9 @@ pub fn _core_room_participant_disconnected(
     let participant =
         crate::generated::voice::RemoteParticipantProxy::from_host(participant.as_any())?;
     let reason = reason.extract::<i32>().map(|v| <::lk_agents_abi::voice::room_io::DisconnectReason as ::std::convert::TryFrom<i32>>::try_from(v).unwrap_or_default())?;
-    py.detach(|| <RtcRuntimeImpl as ::lk_agents_abi::voice::rtc::events::RtcRuntime>::participant_disconnected(bus, participant, reason));
+    crate::py_calls::detached(py, || {
+        <RtcRuntimeImpl as ::lk_agents_abi::voice::rtc::events::RtcRuntime>::participant_disconnected(bus, participant, reason)
+    });
     Ok(())
 }
 
@@ -2068,7 +2122,9 @@ pub fn _core_room_connection_state_changed(
             })
         })?;
     let state = state.extract::<i32>().map(|v| <::lk_agents_abi::voice::rtc::ConnectionState as ::std::convert::TryFrom<i32>>::try_from(v).unwrap_or_default())?;
-    py.detach(|| <RtcRuntimeImpl as ::lk_agents_abi::voice::rtc::events::RtcRuntime>::connection_state_changed(bus, state));
+    crate::py_calls::detached(py, || {
+        <RtcRuntimeImpl as ::lk_agents_abi::voice::rtc::events::RtcRuntime>::connection_state_changed(bus, state)
+    });
     Ok(())
 }
 
@@ -2091,7 +2147,7 @@ pub fn _core_room_disconnected(
             })
         })?;
     let reason = reason.extract::<i32>().map(|v| <::lk_agents_abi::voice::room_io::DisconnectReason as ::std::convert::TryFrom<i32>>::try_from(v).unwrap_or_default())?;
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <RtcRuntimeImpl as ::lk_agents_abi::voice::rtc::events::RtcRuntime>::disconnected(
             bus, reason,
         )
@@ -2119,7 +2175,7 @@ pub fn _core_room_sip_dtmf_received(
             })
         })?;
     let participant = participant.map(|v| crate::py_values::str_from_py(v.as_any())).transpose()?;
-    py.detach(|| {
+    crate::py_calls::detached(py, || {
         <RtcRuntimeImpl as ::lk_agents_abi::voice::rtc::events::RtcRuntime>::sip_dtmf_received(
             bus,
             digit,
@@ -2191,7 +2247,7 @@ impl AVSynchronizer {
 
     fn reset(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <AVSynchronizerImpl as ::lk_agents_abi::voice::rtc::media::AVSynchronizer>::reset(
                 &self.0,
             )
@@ -2202,7 +2258,7 @@ impl AVSynchronizer {
     #[getter]
     fn actual_fps(&self, py: Python<'_>) -> PyResult<f64> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <AVSynchronizerImpl as ::lk_agents_abi::voice::rtc::media::AVSynchronizer>::actual_fps(
                 &self.0,
             )
@@ -2213,14 +2269,16 @@ impl AVSynchronizer {
     #[getter]
     fn last_video_time(&self, py: Python<'_>) -> PyResult<f64> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <AVSynchronizerImpl as ::lk_agents_abi::voice::rtc::media::AVSynchronizer>::last_video_time(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <AVSynchronizerImpl as ::lk_agents_abi::voice::rtc::media::AVSynchronizer>::last_video_time(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     #[getter]
     fn last_audio_time(&self, py: Python<'_>) -> PyResult<f64> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <AVSynchronizerImpl as ::lk_agents_abi::voice::rtc::media::AVSynchronizer>::last_audio_time(&self.0)).map_err(|e: ::lk_agents_abi::voice::rtc::RtcError| <::lk_agents_abi::voice::rtc::RtcError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <AVSynchronizerImpl as ::lk_agents_abi::voice::rtc::media::AVSynchronizer>::last_audio_time(&self.0)).map_err(|e: ::lk_agents_abi::voice::rtc::RtcError| <::lk_agents_abi::voice::rtc::RtcError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -2276,8 +2334,10 @@ impl PlayoutLedger {
     #[new]
     fn new(py: Python<'_>) -> PyResult<PlayoutLedger> {
         crate::py_calls::check_pid()?;
-        let out = py
-            .detach(<PlayoutLedgerImpl as ::lk_agents_abi::voice::rtc::media::PlayoutLedger>::new);
+        let out = crate::py_calls::detached(
+            py,
+            <PlayoutLedgerImpl as ::lk_agents_abi::voice::rtc::media::PlayoutLedger>::new,
+        );
         ::pyo3::PyResult::Ok(PlayoutLedger(::std::sync::Arc::new(out)))
     }
 
@@ -2290,7 +2350,9 @@ impl PlayoutLedger {
         #[pyo3(from_py_with = _extract_playout_ledger_add_pushed_samples_sample_rate)] sample_rate: PlayoutLedgerAddPushedSamplesSampleRateInput,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <PlayoutLedgerImpl as ::lk_agents_abi::voice::rtc::media::PlayoutLedger>::add_pushed_samples(&self.0, samples_per_channel, sample_rate));
+        crate::py_calls::detached(py, || {
+            <PlayoutLedgerImpl as ::lk_agents_abi::voice::rtc::media::PlayoutLedger>::add_pushed_samples(&self.0, samples_per_channel, sample_rate)
+        });
         Ok(())
     }
 
@@ -2301,7 +2363,7 @@ impl PlayoutLedger {
         #[pyo3(from_py_with = _extract_playout_ledger_add_discarded_queued_seconds)] queued_seconds: PlayoutLedgerAddDiscardedQueuedSecondsInput,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <PlayoutLedgerImpl as ::lk_agents_abi::voice::rtc::media::PlayoutLedger>::add_discarded(
                 &self.0,
                 queued_seconds,
@@ -2318,7 +2380,7 @@ impl PlayoutLedger {
         queued_seconds: PlayoutLedgerSnapshotQueuedSecondsInput,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <PlayoutLedgerImpl as ::lk_agents_abi::voice::rtc::media::PlayoutLedger>::snapshot(
                 &self.0,
                 queued_seconds,
@@ -2329,7 +2391,7 @@ impl PlayoutLedger {
 
     fn settle<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <PlayoutLedgerImpl as ::lk_agents_abi::voice::rtc::media::PlayoutLedger>::settle(
                 &self.0,
             )
@@ -2391,7 +2453,7 @@ impl ByteStreamSender {
                 ::std::boxed::Box::new(s)
                     as ::std::boxed::Box<dyn ::lk_agents_abi::StreamOutput<::std::vec::Vec<u8>>>
             })?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ByteStreamSenderImpl as ::lk_agents_abi::voice::rtc::ports::ByteStreamSender>::open(
                 &self.0, info, sender, chunks,
             )
@@ -2448,7 +2510,7 @@ impl TextStreamSender {
                 ::std::boxed::Box::new(s)
                     as ::std::boxed::Box<dyn ::lk_agents_abi::StreamOutput<::std::string::String>>
             })?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <TextStreamSenderImpl as ::lk_agents_abi::voice::rtc::ports::TextStreamSender>::open(
                 &self.0, info, sender, chunks,
             )
@@ -2489,7 +2551,7 @@ impl RpcHandler {
         payload: ::std::string::String,
     ) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <RpcHandlerImpl as ::lk_agents_abi::voice::rtc::ports::RpcHandler>::respond(
                 &self.0,
                 caller_identity,
@@ -2527,7 +2589,8 @@ impl CoreRoomRpcRouter {
     #[new]
     fn new(py: Python<'_>) -> PyResult<CoreRoomRpcRouter> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(
+        let out = crate::py_calls::detached(
+            py,
             <CoreRoomRpcRouterImpl as ::lk_agents_abi::voice::rtc::ports::RoomRpcRouter>::new,
         );
         ::pyo3::PyResult::Ok(CoreRoomRpcRouter(::std::sync::Arc::new(out)))
@@ -2578,7 +2641,7 @@ impl CoreRpcTracing {
                 ))
             })
         })?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreRpcTracingImpl as ::lk_agents_abi::voice::rtc::rpc::RpcTracing>::new(&env, job)
         });
         ::pyo3::PyResult::Ok(CoreRpcTracing(::std::sync::Arc::new(out)))
@@ -2637,8 +2700,9 @@ impl UserTurn {
     #[getter]
     fn id(&self, py: Python<'_>) -> PyResult<u64> {
         crate::py_calls::check_pid()?;
-        let out =
-            py.detach(|| <UserTurnImpl as ::lk_agents_abi::voice::session::UserTurn>::id(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <UserTurnImpl as ::lk_agents_abi::voice::session::UserTurn>::id(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -2648,7 +2712,7 @@ impl UserTurn {
     #[pyo3(signature = (*, reply = true))]
     fn end<'py>(&self, py: Python<'py>, reply: bool) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| <UserTurnImpl as ::lk_agents_abi::voice::session::UserTurn>::end(&self.0, reply)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <UserTurnImpl as ::lk_agents_abi::voice::session::UserTurn>::end(&self.0, reply)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let out = call.await.map_err(|e: ::lk_agents_abi::voice::session::UserTurnFailed| <::lk_agents_abi::voice::session::UserTurnFailed as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| {
@@ -2663,7 +2727,9 @@ impl UserTurn {
     /// Drop the turn: its audio is never transcribed. A no-op once the turn ended.
     fn cancel(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <UserTurnImpl as ::lk_agents_abi::voice::session::UserTurn>::cancel(&self.0));
+        crate::py_calls::detached(py, || {
+            <UserTurnImpl as ::lk_agents_abi::voice::session::UserTurn>::cancel(&self.0)
+        });
         Ok(())
     }
 }
@@ -2713,7 +2779,7 @@ impl SessionOptions {
         let conn_options = crate::generated::records::connect::session_connect_options_from_py(
             conn_options.as_any(),
         )?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::new(
                 kwargs,
                 conn_options,
@@ -2728,7 +2794,7 @@ impl SessionOptions {
         crate::py_calls::check_pid()?;
         let update =
             crate::generated::records::session_options::update_kwargs_from_py(update.as_any())?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::update(
                 &self.0, update,
             )
@@ -2743,7 +2809,9 @@ impl SessionOptions {
         crate::py_calls::check_pid()?;
         let update =
             crate::generated::records::session_options::update_kwargs_from_py(update.as_any())?;
-        let out = py.detach(|| <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::override_options(&self.0, update));
+        let out = crate::py_calls::detached(py, || {
+            <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::override_options(&self.0, update)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -2756,7 +2824,9 @@ impl SessionOptions {
         layer: SessionOptionsReleaseOverrideLayerInput,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::release_override(&self.0, layer));
+        crate::py_calls::detached(py, || {
+            <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::release_override(&self.0, layer)
+        });
         Ok(())
     }
 
@@ -2786,7 +2856,9 @@ impl SessionOptions {
                     })
                     .collect::<PyResult<::std::collections::BTreeMap<_, _>>>()
             })?;
-        let out = py.detach(|| <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::update_providers(&self.0, providers));
+        let out = crate::py_calls::detached(py, || {
+            <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::update_providers(&self.0, providers)
+        });
         ::pyo3::PyResult::Ok({
             let d = ::pyo3::types::PyDict::new(py);
             for (k, x) in out {
@@ -2829,7 +2901,9 @@ impl SessionOptions {
                     })
                     .collect::<PyResult<::std::collections::BTreeMap<_, _>>>()
             })?;
-        let out = py.detach(|| <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::override_providers(&self.0, layer, providers));
+        let out = crate::py_calls::detached(py, || {
+            <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::override_providers(&self.0, layer, providers)
+        });
         ::pyo3::PyResult::Ok({
             let d = ::pyo3::types::PyDict::new(py);
             for (k, x) in out {
@@ -2854,7 +2928,9 @@ impl SessionOptions {
         layer: SessionOptionsReleaseProvidersLayerInput,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::release_providers(&self.0, layer));
+        let out = crate::py_calls::detached(py, || {
+            <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::release_providers(&self.0, layer)
+        });
         ::pyo3::PyResult::Ok({
             let d = ::pyo3::types::PyDict::new(py);
             for (k, x) in out {
@@ -2875,7 +2951,7 @@ impl SessionOptions {
     #[getter]
     fn stt<'py>(&self, py: Python<'py>) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::stt(&self.0)
         });
         out.map(|value| crate::py_objects::object_ref_to_py(py, value)).transpose()
@@ -2885,7 +2961,7 @@ impl SessionOptions {
     #[getter]
     fn tts<'py>(&self, py: Python<'py>) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::tts(&self.0)
         });
         out.map(|value| crate::py_objects::object_ref_to_py(py, value)).transpose()
@@ -2895,7 +2971,7 @@ impl SessionOptions {
     #[getter]
     fn vad<'py>(&self, py: Python<'py>) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::vad(&self.0)
         });
         out.map(|value| crate::py_objects::object_ref_to_py(py, value)).transpose()
@@ -2911,7 +2987,7 @@ impl SessionOptions {
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let legs = crate::generated::records::session_options::session_legs_from_py(legs.as_any())?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::resolved(
                 &self.0, legs,
             )
@@ -2927,7 +3003,7 @@ impl SessionOptions {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::turn_detection(
                 &self.0,
             )
@@ -2945,7 +3021,9 @@ impl SessionOptions {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::interruption_mode(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <SessionOptionsImpl as ::lk_agents_abi::voice::session::SessionOptions>::interruption_mode(&self.0)
+        });
         out.map(|value| crate::generated::records::turn::interruption_mode_to_py(py, value))
             .transpose()
     }
@@ -3107,7 +3185,16 @@ impl VoiceSession {
                     .map_err(::pyo3::PyErr::from)
             })
             .transpose()?;
-        let out = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::new(&env, room, args, options)).map_err(|e: ::lk_agents_abi::voice::rtc::RtcError| <::lk_agents_abi::voice::rtc::RtcError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || {
+            <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::new(
+                &env, room, args, options,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::voice::rtc::RtcError| {
+            <::lk_agents_abi::voice::rtc::RtcError as crate::py_errors::HostException>::to_py_err(
+                &e,
+            )
+        })?;
         ::pyo3::PyResult::Ok(VoiceSession(::std::sync::Arc::new(out)))
     }
 
@@ -3115,7 +3202,7 @@ impl VoiceSession {
     /// has handled the opening events.
     fn start<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::start(&self.0, )).map_err(|e: ::lk_agents_abi::voice::session::OpenRefused| <::lk_agents_abi::voice::session::OpenRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::start(&self.0, )).map_err(|e: ::lk_agents_abi::voice::session::OpenRefused| <::lk_agents_abi::voice::session::OpenRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let () = call.await.map_err(|e: ::lk_agents_abi::voice::session::StartFailed| <::lk_agents_abi::voice::session::StartFailed as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
@@ -3126,7 +3213,7 @@ impl VoiceSession {
     #[getter]
     fn usage<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::usage(&self.0)
         });
         crate::generated::records::usage::usage_to_py(py, out)
@@ -3136,7 +3223,7 @@ impl VoiceSession {
     /// loop closed.
     fn report<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::report(&self.0, )).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::report(&self.0, )).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let out = call.await;
             Python::attach(|py| {
@@ -3156,7 +3243,7 @@ impl VoiceSession {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::current_agent(
                 &self.0,
             )
@@ -3172,7 +3259,7 @@ impl VoiceSession {
         py: Python<'_>,
     ) -> PyResult<::std::option::Option<super::voice::RoomAudioInput>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::audio_input(
                 &self.0,
             )
@@ -3190,7 +3277,7 @@ impl VoiceSession {
         py: Python<'_>,
     ) -> PyResult<::std::option::Option<super::voice::RoomVideoInput>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::video_input(
                 &self.0,
             )
@@ -3221,7 +3308,7 @@ impl VoiceSession {
                 })
             })
             .transpose()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::attach_recorder(
                 &self.0, recorder,
             )
@@ -3318,7 +3405,7 @@ impl VoiceSession {
                 })
             })
             .transpose()?;
-        py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::update_models(&self.0, llm, tts, stt, vad, llm_node, tts_node, stt_node)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::update_models(&self.0, llm, tts, stt, vad, llm_node, tts_node, stt_node)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -3333,7 +3420,7 @@ impl VoiceSession {
         crate::py_calls::check_pid()?;
         let frame =
             crate::generated::records::voice_session::update_agent_args_from_py(frame.as_any())?;
-        let call = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::update_agent(&self.0, frame)).map_err(|e: ::lk_agents_abi::voice::session::AgentRefused| <::lk_agents_abi::voice::session::AgentRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::update_agent(&self.0, frame)).map_err(|e: ::lk_agents_abi::voice::session::AgentRefused| <::lk_agents_abi::voice::session::AgentRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let out = call.await;
             Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any(out, py))
@@ -3366,7 +3453,7 @@ impl VoiceSession {
                 crate::generated::records::voice_session::dtmf_task_options_from_py(v.as_any())
             })
             .transpose()?;
-        let call = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::run_voice_task(&self.0, frame, origin, opens_with_reply, dtmf)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::run_voice_task(&self.0, frame, origin, opens_with_reply, dtmf)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let out = call.await.map_err(|e: ::lk_agents_abi::voice::session::VoiceTaskEnded| <::lk_agents_abi::voice::session::VoiceTaskEnded as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| {
@@ -3398,7 +3485,7 @@ impl VoiceSession {
         crate::py_calls::check_pid()?;
         let stop_event =
             crate::generated::records::workflows::dtmf_event_from_py(stop_event.as_any())?;
-        let call = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::collect_dtmf(&self.0, num_digits, ask_for_confirmation, timeout, stop_event)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::collect_dtmf(&self.0, num_digits, ask_for_confirmation, timeout, stop_event)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let out = call.await.map_err(|e: ::lk_agents_abi::voice::session::VoiceTaskEnded| <::lk_agents_abi::voice::session::VoiceTaskEnded as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any(out, py))
@@ -3411,7 +3498,7 @@ impl VoiceSession {
     fn report_avatar_metrics(&self, py: Python<'_>, metrics: Bound<'_, PyAny>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let metrics = crate::generated::records::metrics::avatar_metrics_from_py(metrics.as_any())?;
-        py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::report_avatar_metrics(&self.0, metrics)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::report_avatar_metrics(&self.0, metrics)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -3422,7 +3509,7 @@ impl VoiceSession {
         let source = source
             .map(|v| crate::generated::voice::AudioInputProxy::from_host(v.as_any()))
             .transpose()?;
-        py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::set_audio_input(&self.0, source)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::set_audio_input(&self.0, source)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -3434,7 +3521,7 @@ impl VoiceSession {
         let source = source
             .map(|v| crate::generated::voice::VideoInputProxy::from_host(v.as_any()))
             .transpose()?;
-        py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::set_video_input(&self.0, source)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::set_video_input(&self.0, source)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -3446,7 +3533,7 @@ impl VoiceSession {
         let sink = sink
             .map(|v| crate::generated::voice::AudioOutputProxy::from_host(v.as_any()))
             .transpose()?;
-        py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::set_audio_output(&self.0, sink)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::set_audio_output(&self.0, sink)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -3462,7 +3549,7 @@ impl VoiceSession {
         let sink = sink
             .map(|v| crate::generated::voice::TranscriptionOutputProxy::from_host(v.as_any()))
             .transpose()?;
-        py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::set_transcription_output(&self.0, sink)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::set_transcription_output(&self.0, sink)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -3506,7 +3593,7 @@ impl VoiceSession {
                     })
             })
             .transpose()?;
-        py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::update_tools(&self.0, tools, tools_host, voice_agent)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::update_tools(&self.0, tools, tools_host, voice_agent)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -3518,7 +3605,7 @@ impl VoiceSession {
         crate::py_calls::check_pid()?;
         let update =
             crate::generated::records::session_options::update_kwargs_from_py(update.as_any())?;
-        py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::update_turn_options(&self.0, update)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::update_turn_options(&self.0, update)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -3529,7 +3616,7 @@ impl VoiceSession {
         crate::py_calls::check_pid()?;
         let update =
             crate::generated::records::session_options::update_kwargs_from_py(update.as_any())?;
-        let out = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::override_options(&self.0, update)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::override_options(&self.0, update)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -3543,7 +3630,7 @@ impl VoiceSession {
         layer: VoiceSessionReleaseOverrideLayerInput,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::release_override(
                 &self.0, layer,
             )
@@ -3557,7 +3644,7 @@ impl VoiceSession {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::resolved_options(
                 &self.0,
             )
@@ -3575,7 +3662,7 @@ impl VoiceSession {
         crate::py_calls::check_pid()?;
         let content =
             crate::generated::records::chat_items::chat_content_from_py(content.as_any())?;
-        let out = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::push_video(&self.0, content)).map_err(|e: ::lk_agents_abi::voice::session::NotAnImage| <::lk_agents_abi::voice::session::NotAnImage as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::push_video(&self.0, content)).map_err(|e: ::lk_agents_abi::voice::session::NotAnImage| <::lk_agents_abi::voice::session::NotAnImage as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -3621,7 +3708,7 @@ impl VoiceSession {
                 crate::generated::records::voice_session::voice_command_origin_from_py(v.as_any())
             })
             .transpose()?;
-        let out = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::generate_reply(&self.0, user_input, instructions, tool_choice, tools, allow_interruptions, chat_ctx, origin)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::generate_reply(&self.0, user_input, instructions, tool_choice, tools, allow_interruptions, chat_ctx, origin)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(super::voice::SpeechHandle(out))
     }
 
@@ -3636,7 +3723,7 @@ impl VoiceSession {
         drain: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::aclose(&self.0, reason, drain)).map_err(|e: ::lk_agents_abi::voice::session::UnknownCloseReason| <::lk_agents_abi::voice::session::UnknownCloseReason as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::aclose(&self.0, reason, drain)).map_err(|e: ::lk_agents_abi::voice::session::UnknownCloseReason| <::lk_agents_abi::voice::session::UnknownCloseReason as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let () = call.await;
             Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
@@ -3647,7 +3734,7 @@ impl VoiceSession {
     #[pyo3(signature = (*, drain = true))]
     fn shutdown(&self, py: Python<'_>, drain: bool) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::shutdown(
                 &self.0, drain,
             )
@@ -3664,7 +3751,7 @@ impl VoiceSession {
         identity: ::std::option::Option<::std::string::String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| {
+        let call = crate::py_calls::detach_in_entry(py, || {
             <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::set_participant(
                 &self.0, identity,
             )
@@ -3704,7 +3791,7 @@ impl VoiceSession {
                 crate::generated::records::voice_session::voice_command_origin_from_py(v.as_any())
             })
             .transpose()?;
-        let out = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::filler_start(&self.0, call_id, speech_id, source, delay, interval, max_steps, origin)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::filler_start(&self.0, call_id, speech_id, source, delay, interval, max_steps, origin)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -3717,7 +3804,7 @@ impl VoiceSession {
         id: VoiceSessionFillerStopIdInput,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::filler_stop(
                 &self.0, id,
             )
@@ -3728,7 +3815,7 @@ impl VoiceSession {
     /// Internal turn reset: drop the open turn and everything accumulated for it.
     fn clear_user_turn(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::clear_user_turn(&self.0)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::clear_user_turn(&self.0)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -3736,7 +3823,7 @@ impl VoiceSession {
     /// or `cancel()` closes it. Refused while another is open.
     fn start_user_turn(&self, py: Python<'_>) -> PyResult<super::voice::UserTurn> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::start_user_turn(&self.0)).map_err(|e: ::lk_agents_abi::voice::session::UserTurnRefused| <::lk_agents_abi::voice::session::UserTurnRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::start_user_turn(&self.0)).map_err(|e: ::lk_agents_abi::voice::session::UserTurnRefused| <::lk_agents_abi::voice::session::UserTurnRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(super::voice::UserTurn(out))
     }
 
@@ -3748,7 +3835,7 @@ impl VoiceSession {
         instructions: ::std::string::String,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::update_instructions(&self.0, instructions)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::update_instructions(&self.0, instructions)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -3758,7 +3845,7 @@ impl VoiceSession {
     fn set_io_enabled(&self, py: Python<'_>, leg: Bound<'_, PyAny>, enabled: bool) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let leg = crate::py_values::str_from_py(leg.as_any())?;
-        py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::set_io_enabled(&self.0, leg, enabled)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::set_io_enabled(&self.0, leg, enabled)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -3775,7 +3862,7 @@ impl VoiceSession {
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let report = crate::generated::records::tool_report::tool_report_from_py(report.as_any())?;
-        py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::tool_update(&self.0, invocation_id, operation, call_id, report)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::tool_update(&self.0, invocation_id, operation, call_id, report)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -3791,7 +3878,7 @@ impl VoiceSession {
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let report = crate::generated::records::tool_report::tool_report_from_py(report.as_any())?;
-        let call = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::tool_progress(&self.0, invocation_id, operation, call_id, report)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::tool_progress(&self.0, invocation_id, operation, call_id, report)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let () = call.await.map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
@@ -3812,7 +3899,7 @@ impl VoiceSession {
         text: ::std::string::String,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::tool_say(&self.0, invocation_id, operation, call_id, text)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::tool_say(&self.0, invocation_id, operation, call_id, text)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let out = call.await;
             Python::attach(|py| {
@@ -3836,7 +3923,7 @@ impl VoiceSession {
                 })
                 .collect::<PyResult<Vec<_>>>()
         })?;
-        py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::update_chat_ctx(&self.0, items)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::update_chat_ctx(&self.0, items)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -3845,7 +3932,7 @@ impl VoiceSession {
     #[pyo3(signature = (*, force = false))]
     fn interrupt<'py>(&self, py: Python<'py>, force: bool) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::interrupt(&self.0, force)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::interrupt(&self.0, force)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let () = call.await.map_err(|e: ::lk_agents_abi::voice::session::NotInterruptible| <::lk_agents_abi::voice::session::NotInterruptible as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
@@ -3856,7 +3943,7 @@ impl VoiceSession {
     /// speech is left. Answers `None`, or why it was refused.
     fn drain<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::drain(&self.0, )).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::drain(&self.0, )).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let out = call.await;
             Python::attach(|py| {
@@ -3878,7 +3965,7 @@ impl VoiceSession {
         hold: VoiceSessionWaitForIdleHoldInput,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::wait_for_idle(&self.0, hold)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::wait_for_idle(&self.0, hold)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let () = call.await.map_err(|e: ::lk_agents_abi::voice::session::IdleRefused| <::lk_agents_abi::voice::session::IdleRefused as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
@@ -3899,7 +3986,7 @@ impl VoiceSession {
                 crate::generated::records::voice_session::voice_command_origin_from_py(v.as_any())
             })
             .transpose()?;
-        let call = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::wait_for_idle_and_hold(&self.0, origin)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::wait_for_idle_and_hold(&self.0, origin)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let out = call.await.map_err(|e: ::lk_agents_abi::voice::session::IdleRefused| <::lk_agents_abi::voice::session::IdleRefused as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any(out, py))
@@ -3915,7 +4002,7 @@ impl VoiceSession {
         hold: VoiceSessionReleaseIdleHoldHoldInput,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::release_idle_hold(
                 &self.0, hold,
             )
@@ -3927,14 +4014,14 @@ impl VoiceSession {
     /// `wait_for_idle` open. Reentrant.
     fn claim_user_turn(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::claim_user_turn(&self.0)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::claim_user_turn(&self.0)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
     /// `_claim_user_turn()`'s exit: the last release re-derives the user state.
     fn release_user_turn(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::release_user_turn(
                 &self.0,
             )
@@ -3959,7 +4046,7 @@ impl VoiceSession {
             })
             .transpose()?;
         let host = host.map(|v| crate::py_objects::object_ref_from_py(v.as_any())).transpose()?;
-        py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::run(&self.0, user_input, origin, host)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::run(&self.0, user_input, origin, host)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -4027,14 +4114,14 @@ impl VoiceSession {
                 crate::generated::records::voice_session::voice_command_origin_from_py(v.as_any())
             })
             .transpose()?;
-        let out = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::say(&self.0, text, audio, allow_interruptions, add_to_chat_ctx, origin)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::say(&self.0, text, audio, allow_interruptions, add_to_chat_ctx, origin)).map_err(|e: ::lk_agents_abi::voice::session::CommandRefused| <::lk_agents_abi::voice::session::CommandRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(super::voice::SpeechHandle(out))
     }
 
     /// `session.keyterms`: the list the recogniser was last handed; `None` before any push.
     fn keyterms(&self, py: Python<'_>) -> PyResult<VoiceSessionKeytermsOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::keyterms(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -4043,7 +4130,7 @@ impl VoiceSession {
     /// `Agent.chat_ctx` of the driving agent; empty before `start()`.
     fn agent_chat_ctx<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::agent_chat_ctx(
                 &self.0,
             )
@@ -4072,7 +4159,7 @@ impl VoiceSession {
         skip_reply: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = py.detach(|| <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::commit_user_turn(&self.0, transcript_timeout, stt_flush_duration, skip_reply)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::commit_user_turn(&self.0, transcript_timeout, stt_flush_duration, skip_reply)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let out = call.await.map_err(|e: ::lk_agents_abi::voice::session::CommitSuperseded| <::lk_agents_abi::voice::session::CommitSuperseded as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any(out, py))
@@ -4107,14 +4194,16 @@ pub fn default_session_models<'py>(
     realtime: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(|| <SessionStartImpl as ::lk_agents_abi::voice::session_effects::SessionStart>::default_session_models(vad_supplied, detector_supplied, realtime));
+    let out = crate::py_calls::detached(py, || {
+        <SessionStartImpl as ::lk_agents_abi::voice::session_effects::SessionStart>::default_session_models(vad_supplied, detector_supplied, realtime)
+    });
     crate::generated::records::session_wire::default_model_plan_to_py(py, out)
 }
 
 #[pyfunction]
 pub fn user_turn_exceeded_reply<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(<SessionStartImpl as ::lk_agents_abi::voice::session_effects::SessionStart>::user_turn_exceeded_reply);
+    let out = crate::py_calls::detached(py, <SessionStartImpl as ::lk_agents_abi::voice::session_effects::SessionStart>::user_turn_exceeded_reply);
     crate::generated::records::session_wire::exceeded_turn_reply_to_py(py, out)
 }
 
@@ -4134,7 +4223,11 @@ impl CoreSessionState {
     #[getter]
     fn history<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionStateImpl as ::lk_agents_abi::voice::session_effects::SessionState>::history(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionStateImpl as ::lk_agents_abi::voice::session_effects::SessionState>::history(
+                &self.0,
+            )
+        });
         ::pyo3::PyResult::Ok(
             ::pyo3::types::PyList::new(
                 py,
@@ -4150,7 +4243,9 @@ impl CoreSessionState {
     #[getter]
     fn agent_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionStateImpl as ::lk_agents_abi::voice::session_effects::SessionState>::agent_state(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionStateImpl as ::lk_agents_abi::voice::session_effects::SessionState>::agent_state(&self.0)
+        });
         crate::generated::records::events::agent_state_to_py(py, out)
     }
 
@@ -4158,7 +4253,9 @@ impl CoreSessionState {
     #[getter]
     fn user_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionStateImpl as ::lk_agents_abi::voice::session_effects::SessionState>::user_state(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionStateImpl as ::lk_agents_abi::voice::session_effects::SessionState>::user_state(&self.0)
+        });
         crate::generated::records::events::user_state_to_py(py, out)
     }
 }
@@ -4200,7 +4297,9 @@ pub fn rt_server_turn_detection(
             crate::generated::records::session_options::turn_detection_mode_from_py(v.as_any())
         })
         .transpose()?;
-    let out = py.detach(|| <InterruptionGateFunctionsImpl as ::lk_agents_abi::voice::session_options::InterruptionGateFunctions>::rt_server_turn_detection(caps_turn_detection, can_disable_turn_detection, vad, turn_detection, streaming_detector, interruption_given));
+    let out = crate::py_calls::detached(py, || {
+        <InterruptionGateFunctionsImpl as ::lk_agents_abi::voice::session_options::InterruptionGateFunctions>::rt_server_turn_detection(caps_turn_detection, can_disable_turn_detection, vad, turn_detection, streaming_detector, interruption_given)
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -4234,7 +4333,9 @@ pub fn resolve_interruption_detector<'py>(
     let session_mode = session_mode
         .map(|v| crate::generated::records::turn::interruption_mode_from_py(v.as_any()))
         .transpose()?;
-    let out = py.detach(|| <InterruptionGateFunctionsImpl as ::lk_agents_abi::voice::session_options::InterruptionGateFunctions>::resolve_interruption_detector(stt_aligned_transcript, stt_streaming, realtime, rt_server_turn_detection, has_vad, turn_detection, allow_interruptions, agent_mode, session_mode, hosted, dev_mode));
+    let out = crate::py_calls::detached(py, || {
+        <InterruptionGateFunctionsImpl as ::lk_agents_abi::voice::session_options::InterruptionGateFunctions>::resolve_interruption_detector(stt_aligned_transcript, stt_streaming, realtime, rt_server_turn_detection, has_vad, turn_detection, allow_interruptions, agent_mode, session_mode, hosted, dev_mode)
+    });
     crate::generated::records::session_options::interruption_gate_verdict_to_py(py, out)
 }
 
@@ -4270,7 +4371,9 @@ impl CoreSessionBindings {
             })?;
         let args =
             crate::generated::records::voice_session::voice_session_args_from_py(args.as_any())?;
-        let out = py.detach(|| <CoreSessionBindingsImpl as ::lk_agents_abi::voice::session_owner::SessionPreparation>::new(room, args, record_audio));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionBindingsImpl as ::lk_agents_abi::voice::session_owner::SessionPreparation>::new(room, args, record_audio)
+        });
         ::pyo3::PyResult::Ok(CoreSessionBindings(::std::sync::Arc::new(out)))
     }
 }
@@ -4318,7 +4421,7 @@ impl CoreSessionOwner {
             .cast::<super::voice::SessionOptions>()
             .map(|value| value.get().0.as_ref().clone())
             .map_err(::pyo3::PyErr::from)?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::new(
                 &env, options,
             )
@@ -4352,7 +4455,14 @@ impl CoreSessionOwner {
             .map(|v| crate::generated::records::session_owner::session_job_info_from_py(v.as_any()))
             .transpose()?;
         let cx = crate::py_calls::entry_cx()?;
-        let call = py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::start(&self.0, storage, host, job, cx)).map_err(|e: ::lk_agents_abi::errors::HostError| <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || {
+            <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::start(
+                &self.0, storage, host, job, cx,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::HostError| {
+            <::lk_agents_abi::errors::HostError as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         crate::py_calls::future_into_py(py, async move {
             let () = call.await.map_err(|e: ::lk_agents_abi::voice::session::StartFailed| <::lk_agents_abi::voice::session::StartFailed as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
@@ -4365,7 +4475,7 @@ impl CoreSessionOwner {
         py: Python<'_>,
     ) -> PyResult<::std::option::Option<super::voice::VoiceSession>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::session(
                 &self.0,
             )
@@ -4378,7 +4488,7 @@ impl CoreSessionOwner {
     #[getter]
     fn span<'py>(&self, py: Python<'py>) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::span(
                 &self.0,
             )
@@ -4393,7 +4503,7 @@ impl CoreSessionOwner {
         py: Python<'_>,
     ) -> PyResult<::std::option::Option<super::voice::CoreSessionStorage>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::storage(
                 &self.0,
             )
@@ -4406,7 +4516,7 @@ impl CoreSessionOwner {
     #[getter]
     fn current_agent<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::current_agent(&self.0)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::current_agent(&self.0)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_objects::object_ref_to_py(py, out)
     }
 
@@ -4414,7 +4524,7 @@ impl CoreSessionOwner {
     #[getter]
     fn state(&self, py: Python<'_>) -> PyResult<super::voice::CoreSessionState> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::state(
                 &self.0,
             )
@@ -4426,7 +4536,7 @@ impl CoreSessionOwner {
     #[getter]
     fn usage<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::usage(
                 &self.0,
             )
@@ -4438,7 +4548,7 @@ impl CoreSessionOwner {
     #[getter]
     fn keyterms(&self, py: Python<'_>) -> PyResult<SessionOwnerKeytermsOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::keyterms(
                 &self.0,
             )
@@ -4476,7 +4586,7 @@ impl CoreSessionOwner {
                 })
             })
             .transpose()?;
-        py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::update_agent(&self.0, agent, frame, chat_ctx)).map_err(|e: ::lk_agents_abi::voice::session::AgentRefused| <::lk_agents_abi::voice::session::AgentRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::update_agent(&self.0, agent, frame, chat_ctx)).map_err(|e: ::lk_agents_abi::voice::session::AgentRefused| <::lk_agents_abi::voice::session::AgentRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -4537,7 +4647,7 @@ impl CoreSessionOwner {
                     .collect::<PyResult<Vec<_>>>()
             })
         })?;
-        py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::update_options(&self.0, stt, tts, vad, turn_handling, min_consecutive_speech_delay, expressive, keyterms)).map_err(|e: ::lk_agents_abi::voice::session_owner::OptionsRefused| <::lk_agents_abi::voice::session_owner::OptionsRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::update_options(&self.0, stt, tts, vad, turn_handling, min_consecutive_speech_delay, expressive, keyterms)).map_err(|e: ::lk_agents_abi::voice::session_owner::OptionsRefused| <::lk_agents_abi::voice::session_owner::OptionsRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -4582,7 +4692,7 @@ impl CoreSessionOwner {
         let min_consecutive_speech_delay = min_consecutive_speech_delay.map(|value| {
             crate::py_values::number_from_py::<f64>(value.as_any(), "min_consecutive_speech_delay")
         })?;
-        let out = py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::override_options(&self.0, stt, tts, vad, turn_handling, min_consecutive_speech_delay)).map_err(|e: ::lk_agents_abi::voice::session_owner::OptionsRefused| <::lk_agents_abi::voice::session_owner::OptionsRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::override_options(&self.0, stt, tts, vad, turn_handling, min_consecutive_speech_delay)).map_err(|e: ::lk_agents_abi::voice::session_owner::OptionsRefused| <::lk_agents_abi::voice::session_owner::OptionsRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -4597,7 +4707,7 @@ impl CoreSessionOwner {
         layer: SessionOwnerReleaseOverrideLayerInput,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::release_override(&self.0, layer)).map_err(|e: ::lk_agents_abi::voice::session_owner::OptionsRefused| <::lk_agents_abi::voice::session_owner::OptionsRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::release_override(&self.0, layer)).map_err(|e: ::lk_agents_abi::voice::session_owner::OptionsRefused| <::lk_agents_abi::voice::session_owner::OptionsRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -4609,7 +4719,9 @@ impl CoreSessionOwner {
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let legs = crate::generated::records::session_options::session_legs_from_py(legs.as_any())?;
-        let out = py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::resolved_options(&self.0, legs));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::resolved_options(&self.0, legs)
+        });
         crate::generated::records::session_options::resolved_session_options_to_py(py, out)
     }
 
@@ -4625,7 +4737,7 @@ impl CoreSessionOwner {
         let reason = reason
             .map(|v| crate::generated::records::events::close_reason_from_py(v.as_any()))
             .transpose()?;
-        let call = py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::aclose(&self.0, reason, drain)).map_err(|e: ::lk_agents_abi::voice::session::UnknownCloseReason| <::lk_agents_abi::voice::session::UnknownCloseReason as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::aclose(&self.0, reason, drain)).map_err(|e: ::lk_agents_abi::voice::session::UnknownCloseReason| <::lk_agents_abi::voice::session::UnknownCloseReason as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let () = call.await;
             Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
@@ -4644,7 +4756,7 @@ impl CoreSessionOwner {
         let reason = reason
             .map(|v| crate::generated::records::events::close_reason_from_py(v.as_any()))
             .transpose()?;
-        py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::shutdown(&self.0, reason, drain)).map_err(|e: ::lk_agents_abi::voice::session::UnknownCloseReason| <::lk_agents_abi::voice::session::UnknownCloseReason as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::shutdown(&self.0, reason, drain)).map_err(|e: ::lk_agents_abi::voice::session::UnknownCloseReason| <::lk_agents_abi::voice::session::UnknownCloseReason as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -4682,7 +4794,9 @@ impl CoreSessionOwner {
     #[getter]
     fn started_at(&self, py: Python<'_>) -> PyResult<SessionOwnerStartedAtOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::started_at(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::started_at(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -4690,7 +4804,9 @@ impl CoreSessionOwner {
     #[getter]
     fn recording_options<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::recording_options(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::recording_options(&self.0)
+        });
         crate::generated::records::telemetry::recording_options_to_py(py, out)
     }
 
@@ -4699,7 +4815,9 @@ impl CoreSessionOwner {
     #[getter]
     fn recording_path(&self, py: Python<'_>) -> PyResult<SessionOwnerRecordingPathOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::recording_path(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::recording_path(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -4710,7 +4828,9 @@ impl CoreSessionOwner {
         py: Python<'_>,
     ) -> PyResult<SessionOwnerRecordingStartedAtOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::recording_started_at(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::recording_started_at(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -4745,7 +4865,7 @@ impl CoreSessionOwner {
                 })
                 .collect::<PyResult<Vec<_>>>()
         })?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::report(
                 &self.0, job, legs, events, history,
             )
@@ -4774,7 +4894,7 @@ impl CoreSessionOwner {
                 })
                 .collect::<PyResult<Vec<_>>>()
         })?;
-        let call = py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::final_report(&self.0, job, legs, events)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let call = crate::py_calls::detach_in_entry(py, || <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::final_report(&self.0, job, legs, events)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let out = call.await;
             Python::attach(|py| {
@@ -4791,7 +4911,9 @@ impl CoreSessionOwner {
     #[pyo3(signature = (job_id))]
     fn allows_report(&self, py: Python<'_>, job_id: ::std::string::String) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::allows_report(&self.0, job_id));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::allows_report(&self.0, job_id)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -4800,7 +4922,9 @@ impl CoreSessionOwner {
     #[pyo3(signature = (kind))]
     fn accepts_event(&self, py: Python<'_>, kind: ::std::string::String) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::accepts_event(&self.0, kind));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::accepts_event(&self.0, kind)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -4808,7 +4932,9 @@ impl CoreSessionOwner {
     #[pyo3(signature = (kind))]
     fn admit_event(&self, py: Python<'_>, kind: ::std::string::String) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::admit_event(&self.0, kind));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::admit_event(&self.0, kind)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 }
@@ -4854,7 +4980,16 @@ impl CoreSessionStorage {
                 })
             })
             .transpose()?;
-        let out = py.detach(|| <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::new(&env, namespace, thread_id, partition_key, agent, initial_history));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::new(
+                &env,
+                namespace,
+                thread_id,
+                partition_key,
+                agent,
+                initial_history,
+            )
+        });
         ::pyo3::PyResult::Ok(CoreSessionStorage(::std::sync::Arc::new(out)))
     }
 
@@ -4866,7 +5001,7 @@ impl CoreSessionStorage {
             .cast::<super::storage::CoreContextActivation>()
             .map(|value| ::std::sync::Arc::clone(&value.get().0))
             .map_err(::pyo3::PyErr::from)?;
-        py.detach(|| <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::use_activation(&self.0, activation)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::use_activation(&self.0, activation)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -4889,28 +5024,36 @@ impl CoreSessionStorage {
         py: Python<'_>,
     ) -> PyResult<::std::option::Option<super::storage::Storage>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::namespace(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::namespace(&self.0)
+        });
         out.map(|value| ::pyo3::PyResult::Ok(super::storage::Storage(value))).transpose()
     }
 
     #[getter]
     fn thread_id(&self, py: Python<'_>) -> PyResult<SessionStorageThreadIdOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::thread_id(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::thread_id(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     #[getter]
     fn scope_id(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::scope_id(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::scope_id(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     #[getter]
     fn activation(&self, py: Python<'_>) -> PyResult<super::storage::CoreContextActivation> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::activation(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::activation(&self.0)
+        });
         ::pyo3::PyResult::Ok(super::storage::CoreContextActivation(::std::sync::Arc::new(out)))
     }
 
@@ -4920,14 +5063,18 @@ impl CoreSessionStorage {
         py: Python<'_>,
     ) -> PyResult<::std::option::Option<super::voice::CoreVoiceStore>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::voice_store(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::voice_store(&self.0)
+        });
         out.map(|value| ::pyo3::PyResult::Ok(super::voice::CoreVoiceStore(value))).transpose()
     }
 
     #[getter]
     fn history<'py>(&self, py: Python<'py>) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::history(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionStorageImpl as ::lk_agents_abi::voice::session_storage::SessionStorage>::history(&self.0)
+        });
         out.map(|value| {
             ::pyo3::PyResult::Ok(
                 ::pyo3::types::PyList::new(
@@ -4984,7 +5131,7 @@ impl SpeechHandle {
         allow_interruptions: bool,
     ) -> PyResult<SpeechHandle> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::new(
                 speech_id,
                 allow_interruptions,
@@ -5001,7 +5148,7 @@ impl SpeechHandle {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::host_object(
                 &self.0,
             )
@@ -5015,7 +5162,9 @@ impl SpeechHandle {
     fn set_host_object(&self, py: Python<'_>, host: Bound<'_, PyAny>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let host = crate::py_objects::object_ref_from_py(host.as_any())?;
-        py.detach(|| <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::set_host_object(&self.0, host));
+        crate::py_calls::detached(py, || {
+            <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::set_host_object(&self.0, host)
+        });
         Ok(())
     }
 
@@ -5024,7 +5173,7 @@ impl SpeechHandle {
     #[getter]
     fn id(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::id(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -5033,7 +5182,7 @@ impl SpeechHandle {
     #[getter]
     fn num_steps(&self, py: Python<'_>) -> PyResult<u32> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::num_steps(
                 &self.0,
             )
@@ -5045,7 +5194,7 @@ impl SpeechHandle {
     #[getter]
     fn chat_items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::chat_items(
                 &self.0,
             )
@@ -5064,7 +5213,7 @@ impl SpeechHandle {
     #[getter]
     fn scheduled(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::scheduled(
                 &self.0,
             )
@@ -5078,7 +5227,7 @@ impl SpeechHandle {
     #[getter]
     fn interrupted(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::interrupted(
                 &self.0,
             )
@@ -5088,7 +5237,7 @@ impl SpeechHandle {
 
     fn done(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::done(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -5098,7 +5247,9 @@ impl SpeechHandle {
     #[getter]
     fn allow_interruptions(&self, py: Python<'_>) -> PyResult<bool> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::allow_interruptions(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::allow_interruptions(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -5106,7 +5257,7 @@ impl SpeechHandle {
     #[setter(allow_interruptions)]
     fn set_allow_interruptions(&self, py: Python<'_>, value: bool) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::set_allow_interruptions(&self.0, value)).map_err(|e: ::lk_agents_abi::voice::speech_handle::SpeechRefused| <::lk_agents_abi::voice::speech_handle::SpeechRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::set_allow_interruptions(&self.0, value)).map_err(|e: ::lk_agents_abi::voice::speech_handle::SpeechRefused| <::lk_agents_abi::voice::speech_handle::SpeechRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -5117,7 +5268,7 @@ impl SpeechHandle {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::exception(&self.0)).map_err(|e: ::lk_agents_abi::voice::speech_handle::ExceptionRefused| <::lk_agents_abi::voice::speech_handle::ExceptionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::exception(&self.0)).map_err(|e: ::lk_agents_abi::voice::speech_handle::ExceptionRefused| <::lk_agents_abi::voice::speech_handle::ExceptionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         out.map(|value| crate::py_errors::ExceptionValue::to_exception(value, py)).transpose()
     }
 
@@ -5126,7 +5277,7 @@ impl SpeechHandle {
     #[pyo3(signature = (*, force = false))]
     fn interrupt(&self, py: Python<'_>, force: bool) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::interrupt(&self.0, force)).map_err(|e: ::lk_agents_abi::voice::speech_handle::SpeechRefused| <::lk_agents_abi::voice::speech_handle::SpeechRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::interrupt(&self.0, force)).map_err(|e: ::lk_agents_abi::voice::speech_handle::SpeechRefused| <::lk_agents_abi::voice::speech_handle::SpeechRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -5134,7 +5285,7 @@ impl SpeechHandle {
     /// reply to the tool result is. Sent to this speech's own session.
     fn end_call(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::end_call(&self.0)).map_err(|e: ::lk_agents_abi::voice::speech_handle::SpeechRefused| <::lk_agents_abi::voice::speech_handle::SpeechRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::end_call(&self.0)).map_err(|e: ::lk_agents_abi::voice::speech_handle::SpeechRefused| <::lk_agents_abi::voice::speech_handle::SpeechRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -5142,14 +5293,14 @@ impl SpeechHandle {
     /// when the speech is already interrupted, without counting the attempt.
     fn hold_interruptions(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::hold_interruptions(&self.0)).map_err(|e: ::lk_agents_abi::voice::speech_handle::SpeechRefused| <::lk_agents_abi::voice::speech_handle::SpeechRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::hold_interruptions(&self.0)).map_err(|e: ::lk_agents_abi::voice::speech_handle::SpeechRefused| <::lk_agents_abi::voice::speech_handle::SpeechRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
     /// `_release_interruptions`. Idempotent past zero, like the reference's.
     fn release_interruptions(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
-        py.detach(|| <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::release_interruptions(&self.0)).map_err(|e: ::lk_agents_abi::voice::speech_handle::SpeechRefused| <::lk_agents_abi::voice::speech_handle::SpeechRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <SpeechHandleImpl as ::lk_agents_abi::voice::speech_handle::SpeechHandle>::release_interruptions(&self.0)).map_err(|e: ::lk_agents_abi::voice::speech_handle::SpeechRefused| <::lk_agents_abi::voice::speech_handle::SpeechRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -5262,7 +5413,7 @@ impl CoreVoiceStore {
         py: Python<'py>,
     ) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreVoiceStoreImpl as ::lk_agents_abi::voice::store::VoiceStore>::initial_history(
                 &self.0,
             )
@@ -5285,7 +5436,7 @@ impl CoreVoiceStore {
     #[getter]
     fn activation(&self, py: Python<'_>) -> PyResult<super::storage::CoreContextActivation> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreVoiceStoreImpl as ::lk_agents_abi::voice::store::VoiceStore>::activation(&self.0)
         });
         ::pyo3::PyResult::Ok(super::storage::CoreContextActivation(::std::sync::Arc::new(out)))
@@ -5358,13 +5509,17 @@ type WorkflowChecksNormalizeDateOfBirthDayInput = i64;
 #[pyfunction]
 #[pyo3(signature = (confirmation))]
 pub fn dtmf_capture_plan<'py>(py: Python<'py>, confirmation: bool) -> PyResult<Bound<'py, PyAny>> {
-    let out = py.detach(|| <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::dtmf_capture_plan(confirmation));
+    let out = crate::py_calls::detached(py, || {
+        <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::dtmf_capture_plan(
+            confirmation,
+        )
+    });
     crate::generated::records::workflows::capture_plan_to_py(py, out)
 }
 
 #[pyfunction]
 pub fn email_capture_plan<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-    let out = py.detach(<WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::email_capture_plan);
+    let out = crate::py_calls::detached(py, <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::email_capture_plan);
     crate::generated::records::workflows::capture_plan_to_py(py, out)
 }
 
@@ -5374,7 +5529,7 @@ pub fn email_read_back(
     py: Python<'_>,
     email_address: ::std::string::String,
 ) -> PyResult<::std::string::String> {
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::email_read_back(
             email_address,
         )
@@ -5386,7 +5541,9 @@ pub fn email_read_back(
 #[pyfunction]
 #[pyo3(signature = (card_number))]
 pub fn validate_card_number(py: Python<'_>, card_number: ::std::string::String) -> PyResult<bool> {
-    let out = py.detach(|| <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::validate_card_number(card_number));
+    let out = crate::py_calls::detached(py, || {
+        <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::validate_card_number(card_number)
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -5402,7 +5559,7 @@ pub fn card_expired(
     today: Bound<'_, PyAny>,
 ) -> PyResult<bool> {
     let today = crate::generated::records::dates::date_from_py(today.as_any())?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::card_expired(
             month, year, today,
         )
@@ -5425,7 +5582,7 @@ pub fn normalize_date_of_birth<'py>(
     today: Bound<'_, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let today = crate::generated::records::dates::date_from_py(today.as_any())?;
-    let out = py.detach(|| <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::normalize_date_of_birth(year, month, day, today)).map_err(|e: ::lk_agents_abi::voice::workflows::DateOfBirthRefused| <::lk_agents_abi::voice::workflows::DateOfBirthRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::normalize_date_of_birth(year, month, day, today)).map_err(|e: ::lk_agents_abi::voice::workflows::DateOfBirthRefused| <::lk_agents_abi::voice::workflows::DateOfBirthRefused as crate::py_errors::HostException>::to_py_err(&e))?;
     crate::generated::records::dates::date_to_py(py, out)
 }
 
@@ -5436,7 +5593,7 @@ pub fn normalize_email_address(
     py: Python<'_>,
     email: ::std::string::String,
 ) -> PyResult<::std::string::String> {
-    let out = py.detach(|| <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::normalize_email_address(email)).map_err(|e: ::lk_agents_abi::voice::workflows::CaptureRefused| <::lk_agents_abi::voice::workflows::CaptureRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::normalize_email_address(email)).map_err(|e: ::lk_agents_abi::voice::workflows::CaptureRefused| <::lk_agents_abi::voice::workflows::CaptureRefused as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -5448,7 +5605,7 @@ pub fn normalize_phone_number(
     py: Python<'_>,
     phone_number: ::std::string::String,
 ) -> PyResult<::std::string::String> {
-    let out = py.detach(|| <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::normalize_phone_number(phone_number)).map_err(|e: ::lk_agents_abi::voice::workflows::CaptureRefused| <::lk_agents_abi::voice::workflows::CaptureRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::normalize_phone_number(phone_number)).map_err(|e: ::lk_agents_abi::voice::workflows::CaptureRefused| <::lk_agents_abi::voice::workflows::CaptureRefused as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -5456,7 +5613,7 @@ pub fn normalize_phone_number(
 #[pyfunction]
 #[pyo3(signature = (symbol))]
 pub fn dtmf_event_to_code(py: Python<'_>, symbol: ::std::string::String) -> PyResult<u8> {
-    let out = py.detach(|| <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::dtmf_code(symbol)).map_err(|e: ::lk_agents_abi::voice::workflows::UnknownDtmfSymbol| <::lk_agents_abi::voice::workflows::UnknownDtmfSymbol as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::dtmf_code(symbol)).map_err(|e: ::lk_agents_abi::voice::workflows::UnknownDtmfSymbol| <::lk_agents_abi::voice::workflows::UnknownDtmfSymbol as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -5467,7 +5624,7 @@ pub fn format_dtmf(
     py: Python<'_>,
     symbols: ::std::vec::Vec<::std::string::String>,
 ) -> PyResult<::std::string::String> {
-    let out = py.detach(|| <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::format_dtmf(symbols)).map_err(|e: ::lk_agents_abi::voice::workflows::UnknownDtmfSymbol| <::lk_agents_abi::voice::workflows::UnknownDtmfSymbol as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <WorkflowChecksImpl as ::lk_agents_abi::voice::workflows::WorkflowChecks>::format_dtmf(symbols)).map_err(|e: ::lk_agents_abi::voice::workflows::UnknownDtmfSymbol| <::lk_agents_abi::voice::workflows::UnknownDtmfSymbol as crate::py_errors::HostException>::to_py_err(&e))?;
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -5653,20 +5810,24 @@ impl WarmTransfer {
         let twilio = twilio
             .map(|v| crate::generated::records::workflows::twilio_dial_from_py(v.as_any()))
             .transpose()?;
-        let out = py.detach(|| <WarmTransferImpl as ::lk_agents_abi::voice::workflows::warm_transfer::WarmTransfer>::new(&env, sip_call_to, sip_trunk_id, sip_connection, sip_number, sip_headers, dtmf, ringing_timeout, instructions, conversation, env_sip_trunk, env_sip_number, twilio)).map_err(|e: ::lk_agents_abi::voice::workflows::warm_transfer::WarmTransferRefused| <::lk_agents_abi::voice::workflows::warm_transfer::WarmTransferRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <WarmTransferImpl as ::lk_agents_abi::voice::workflows::warm_transfer::WarmTransfer>::new(&env, sip_call_to, sip_trunk_id, sip_connection, sip_number, sip_headers, dtmf, ringing_timeout, instructions, conversation, env_sip_trunk, env_sip_number, twilio)).map_err(|e: ::lk_agents_abi::voice::workflows::warm_transfer::WarmTransferRefused| <::lk_agents_abi::voice::workflows::warm_transfer::WarmTransferRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(WarmTransfer(::std::sync::Arc::new(out)))
     }
 
     #[getter]
     fn instructions(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <WarmTransferImpl as ::lk_agents_abi::voice::workflows::warm_transfer::WarmTransfer>::instructions(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <WarmTransferImpl as ::lk_agents_abi::voice::workflows::warm_transfer::WarmTransfer>::instructions(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     fn tools<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <WarmTransferImpl as ::lk_agents_abi::voice::workflows::warm_transfer::WarmTransfer>::tools(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <WarmTransferImpl as ::lk_agents_abi::voice::workflows::warm_transfer::WarmTransfer>::tools(&self.0)
+        });
         ::pyo3::PyResult::Ok(
             ::pyo3::types::PyList::new(
                 py,
@@ -5744,7 +5905,7 @@ impl ConsoleIo {
     fn new(py: Python<'_>, addr: ::std::string::String) -> PyResult<ConsoleIo> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <ConsoleIoImpl as ::lk_agents_abi::voice::console::ConsoleIo>::new(&env, addr)
         });
         ::pyo3::PyResult::Ok(ConsoleIo(::std::sync::Arc::new(out)))
@@ -5779,7 +5940,7 @@ impl RoomAudioInput {
     #[getter]
     fn reading<'py>(&self, py: Python<'py>) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <RoomAudioInputImpl as ::lk_agents_abi::voice::room_owner::RoomAudioInput>::reading(
                 &self.0,
             )
@@ -5845,7 +6006,7 @@ impl RoomVideoInput {
     #[getter]
     fn reading<'py>(&self, py: Python<'py>) -> PyResult<::std::option::Option<Bound<'py, PyAny>>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <RoomVideoInputImpl as ::lk_agents_abi::voice::room_owner::RoomVideoInput>::reading(
                 &self.0,
             )
@@ -5936,7 +6097,8 @@ impl CoreRoomAttachments {
     #[new]
     fn new(py: Python<'_>) -> PyResult<CoreRoomAttachments> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(
+        let out = crate::py_calls::detached(
+            py,
             <CoreRoomAttachmentsImpl as ::lk_agents_abi::voice::room_owner::RoomAttachments>::new,
         );
         ::pyo3::PyResult::Ok(CoreRoomAttachments(::std::sync::Arc::new(out)))
@@ -5965,7 +6127,7 @@ impl CoreRoomAttachments {
                 })
             })?;
         let sdk_room = crate::py_objects::object_ref_from_py(sdk_room.as_any())?;
-        let out = py.detach(|| <CoreRoomAttachmentsImpl as ::lk_agents_abi::voice::room_owner::RoomAttachments>::bind(&self.0, &env, key, room, sdk_room)).map_err(|e: ::lk_agents_abi::voice::room_io::RoomOptionsError| <::lk_agents_abi::voice::room_io::RoomOptionsError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreRoomAttachmentsImpl as ::lk_agents_abi::voice::room_owner::RoomAttachments>::bind(&self.0, &env, key, room, sdk_room)).map_err(|e: ::lk_agents_abi::voice::room_io::RoomOptionsError| <::lk_agents_abi::voice::room_io::RoomOptionsError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(super::voice::CoreRoomBinding(::std::sync::Arc::new(out)))
     }
 
@@ -6007,7 +6169,7 @@ impl CoreRoomBinding {
     #[getter]
     fn key(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreRoomBindingImpl as ::lk_agents_abi::voice::room_owner::RoomBinding>::key(&self.0)
         });
         ::pyo3::PyResult::Ok(out)
@@ -6016,7 +6178,7 @@ impl CoreRoomBinding {
     #[getter]
     fn room<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <CoreRoomBindingImpl as ::lk_agents_abi::voice::room_owner::RoomBinding>::room(&self.0)
         });
         crate::py_objects::object_ref_to_py(py, out)
@@ -6034,7 +6196,7 @@ impl CoreRoomBinding {
         crate::py_calls::check_pid()?;
         let options =
             crate::generated::records::room_options::room_io_config_from_py(options.as_any())?;
-        py.detach(|| <CoreRoomBindingImpl as ::lk_agents_abi::voice::room_owner::RoomBinding>::prepare(&self.0, options, host_audio_input, host_video_input, host_audio_output)).map_err(|e: ::lk_agents_abi::voice::room_io::RoomOptionsError| <::lk_agents_abi::voice::room_io::RoomOptionsError as crate::py_errors::HostException>::to_py_err(&e))?;
+        crate::py_calls::detached(py, || <CoreRoomBindingImpl as ::lk_agents_abi::voice::room_owner::RoomBinding>::prepare(&self.0, options, host_audio_input, host_video_input, host_audio_output)).map_err(|e: ::lk_agents_abi::voice::room_io::RoomOptionsError| <::lk_agents_abi::voice::room_io::RoomOptionsError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 
@@ -6115,7 +6277,7 @@ pub fn _core_create_room_session(
     let env = crate::process::env();
     let room =
         room.map(|v| crate::generated::voice::RtcRoomProxy::from_host(v.as_any())).transpose()?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <RoomRuntimeImpl as ::lk_agents_abi::voice::room_owner::RoomRuntime>::create_room_session(
             &env, room,
         )

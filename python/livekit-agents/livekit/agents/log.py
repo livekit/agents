@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from types import TracebackType
 from typing import TypeAlias
 
+from ._generated import semconv
+
 DEV_LEVEL = 23
 TRACE_LEVEL = 5
 logging.addLevelName(DEV_LEVEL, "DEV")
@@ -73,12 +75,25 @@ logging.setLoggerClass(_logger_class)
 _deployed_region = os.environ.get("LIVEKIT_REGION_NAME") or None
 
 
+def _add_thread(record: logging.LogRecord, fallback: str | None = None) -> None:
+    # `lk.thread_id` is the SDK's: the running code's thread replaces a caller's value. Without
+    # one (a line of the core, forwarded from its own thread with the thread it was logged in),
+    # `fallback` fills only a missing value.
+    from .telemetry import _thread
+
+    if (thread := _thread()) is not None:
+        record.__dict__[semconv.LK_THREAD_ID] = thread
+    elif fallback is not None:
+        record.__dict__.setdefault(semconv.LK_THREAD_ID, fallback)
+
+
 class _GlobalLogFieldsFilter(logging.Filter):
     # Never overwrites an attribute already on the record, so extra={"region": ...} wins.
     def filter(self, record: logging.LogRecord) -> bool:
         if _deployed_region is not None and not hasattr(record, "region"):
             record.region = _deployed_region
 
+        _add_thread(record)
         return True
 
 
@@ -88,8 +103,5 @@ _global_log_fields_filter = _GlobalLogFieldsFilter()
 def _add_global_log_fields(handler: logging.Handler) -> None:
     # A filter, not a record factory: the factory runs before makeRecord applies `extra`,
     # so a user-provided extra={"region": ...} would raise KeyError.
-    if _deployed_region is None:
-        return
-
     if _global_log_fields_filter not in handler.filters:
         handler.addFilter(_global_log_fields_filter)

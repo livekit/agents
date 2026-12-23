@@ -60,6 +60,12 @@ struct Hydration {
 }
 
 impl Inner {
+    fn log_scope(&self) -> crate::net::task::LogScope {
+        let opened = self.opened.get();
+        let thread = opened.and_then(|opened| opened.activation.as_ref()?.resolved_thread());
+        crate::net::task::LogScope::new(thread, None)
+    }
+
     async fn acquire(&self) -> Outcome {
         let inputs = self.inputs.lock().take().ok_or(ResourceError::Closed)?;
         let mut acquired = Opened::default();
@@ -141,12 +147,18 @@ impl Inner {
     }
 
     async fn run(self: Arc<Self>, started: Settle, closed: Settle) {
-        let mut started = Some(started);
-        let mut result = if self.closing.is_cancelled() {
+        let result = if self.closing.is_cancelled() {
             Err(ResourceError::Cancelled)
         } else {
             self.acquire().await
         };
+        // The toolsets start and close in the thread the store resolved.
+        let serve = self.serve(result, started, closed);
+        crate::net::task::in_log_scope(self.log_scope(), serve).await
+    }
+
+    async fn serve(&self, mut result: Outcome, started: Settle, closed: Settle) {
+        let mut started = Some(started);
         if result.is_ok() {
             if self.closing.is_cancelled() {
                 result = Err(ResourceError::Cancelled);
@@ -241,6 +253,15 @@ impl Drop for OpeningWait {
 
 async fn wait(reply: &Reply) -> Outcome {
     reply.wait().await.unwrap_or(Err(ResourceError::Closed))
+}
+
+impl RunResources {
+    /// The thread of a run on these resources that `caller` starts: the one their storage
+    /// resolved, else the caller's. A run on a store bound to another thread reports that
+    /// thread; a thread handle with no opened partition resolves none.
+    pub(crate) fn run_thread(&self, caller: &crate::telemetry::Cx) -> Option<Arc<str>> {
+        self.0.log_scope().thread.or_else(|| caller.thread().map(Arc::from))
+    }
 }
 
 impl lk_agents_abi::agent::resources::RunResources for RunResources {

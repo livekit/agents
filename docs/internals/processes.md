@@ -140,8 +140,9 @@ Python tests run on the real clock; deterministic time is the DST's.
 `_core.init(role)` declares the process. A process that never declares a role
 is a job. Entry points check the PID before using inherited native state;
 a forked child must reinitialize before using state declared by its parent.
-A stale declaration raises `RuntimeError`. No `pthread_atfork` handler is
-installed; fork followed by exec remains allowed.
+A stale declaration raises `RuntimeError`. The Python forkserver initializes
+its direct children before multiprocessing unpickles job arguments such as
+`Storage`. A later fork inside a job still requires explicit reinitialization.
 
 ### Python preloading
 
@@ -161,6 +162,10 @@ other module-held data. The Python launch adapter owns this configuration.
 Forked children inherit prepared objects through copy-on-write; their mutations
 are private. Spawned children load independent copies. Per-process clients and
 active runtimes are created by the job that uses them, not at process launch.
+
+Before importing NumPy, the Linux forkserver defaults `OPENBLAS_NUM_THREADS` to
+`1` to prevent OpenBLAS from starting background threads. Forked jobs inherit
+this setting. An explicit value takes precedence.
 
 The Linux forkserver also imports the session report implementation before
 freezing. Clients and exporter tasks initialize in each child rather than in the

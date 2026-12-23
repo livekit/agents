@@ -22,7 +22,9 @@ pub fn inference_api_key(
     explicit: ::std::option::Option<::std::string::String>,
 ) -> PyResult<::std::string::String> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(|| <InferenceCredentialsImpl as ::lk_agents_abi::inference::InferenceCredentials>::inference_api_key(explicit));
+    let out = crate::py_calls::detached(py, || {
+        <InferenceCredentialsImpl as ::lk_agents_abi::inference::InferenceCredentials>::inference_api_key(explicit)
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -34,7 +36,9 @@ pub fn inference_api_secret(
     explicit: ::std::option::Option<::std::string::String>,
 ) -> PyResult<::std::string::String> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(|| <InferenceCredentialsImpl as ::lk_agents_abi::inference::InferenceCredentials>::inference_api_secret(explicit));
+    let out = crate::py_calls::detached(py, || {
+        <InferenceCredentialsImpl as ::lk_agents_abi::inference::InferenceCredentials>::inference_api_secret(explicit)
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -43,7 +47,7 @@ pub fn inference_api_secret(
 #[pyfunction]
 pub fn inference_url(py: Python<'_>) -> PyResult<::std::string::String> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(<InferenceCredentialsImpl as ::lk_agents_abi::inference::InferenceCredentials>::inference_url);
+    let out = crate::py_calls::detached(py, <InferenceCredentialsImpl as ::lk_agents_abi::inference::InferenceCredentials>::inference_url);
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -58,7 +62,7 @@ pub fn inference_credentials<'py>(
     api_secret: ::std::option::Option<::std::string::String>,
 ) -> PyResult<Bound<'py, PyAny>> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(|| <InferenceCredentialsImpl as ::lk_agents_abi::inference::InferenceCredentials>::inference_credentials(base_url, api_key, api_secret)).map_err(|e: ::lk_agents_abi::errors::Invalid| <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e))?;
+    let out = crate::py_calls::detached(py, || <InferenceCredentialsImpl as ::lk_agents_abi::inference::InferenceCredentials>::inference_credentials(base_url, api_key, api_secret)).map_err(|e: ::lk_agents_abi::errors::Invalid| <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e))?;
     crate::generated::records::inference_credentials::credentials_to_py(py, out)
 }
 
@@ -68,7 +72,9 @@ pub fn inference_credentials<'py>(
 #[pyo3(signature = (user_agent))]
 pub fn identify_host(py: Python<'_>, user_agent: ::std::string::String) -> PyResult<()> {
     crate::py_calls::check_pid()?;
-    py.detach(|| <InferenceCredentialsImpl as ::lk_agents_abi::inference::InferenceCredentials>::identify_host(user_agent));
+    crate::py_calls::detached(py, || {
+        <InferenceCredentialsImpl as ::lk_agents_abi::inference::InferenceCredentials>::identify_host(user_agent)
+    });
     Ok(())
 }
 
@@ -84,7 +90,9 @@ pub fn inference_identity_headers<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     crate::py_calls::check_pid()?;
     let cx = crate::py_calls::entry_cx()?;
-    let out = py.detach(|| <InferenceCredentialsImpl as ::lk_agents_abi::inference::InferenceCredentials>::inference_identity_headers(cx, inference_class));
+    let out = crate::py_calls::detached(py, || {
+        <InferenceCredentialsImpl as ::lk_agents_abi::inference::InferenceCredentials>::inference_identity_headers(cx, inference_class)
+    });
     ::pyo3::PyResult::Ok({
         let scalar: ::std::vec::Vec<(::std::string::String, ::std::string::String)> = out.into();
         ::pyo3::types::PyList::new(
@@ -157,7 +165,7 @@ pub fn inference_quota_usage(
     } else {
         Err(::pyo3::exceptions::PyTypeError::new_err("headers: expected a list or tuple"))
     }?)?;
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::inference_quota_usage(
             headers,
         )
@@ -169,7 +177,7 @@ pub fn inference_quota_usage(
 #[pyfunction]
 #[pyo3(signature = (vad, eot))]
 pub fn local_models_init(py: Python<'_>, vad: bool, eot: bool) -> PyResult<bool> {
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::local_models_init(
             vad, eot,
         )
@@ -184,7 +192,9 @@ pub fn tts_markup_provider_key(
     py: Python<'_>,
     model: ::std::string::String,
 ) -> PyResult<::std::string::String> {
-    let out = py.detach(|| <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::tts_markup_provider_key(model));
+    let out = crate::py_calls::detached(py, || {
+        <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::tts_markup_provider_key(model)
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -195,7 +205,7 @@ pub fn min_reasoning_effort(
     py: Python<'_>,
     model: ::std::string::String,
 ) -> PyResult<InferenceModelsMinReasoningEffortOutput> {
-    let out = py.detach(|| {
+    let out = crate::py_calls::detached(py, || {
         <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::min_reasoning_effort(
             model,
         )
@@ -215,7 +225,14 @@ pub fn llm_unsupported_params(
     reasoning_effort: ::std::option::Option<::std::string::String>,
     reasoning: ::std::option::Option<::std::string::String>,
 ) -> PyResult<InferenceModelsLlmUnsupportedParamsOutput> {
-    let out = py.detach(|| <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::llm_unsupported_params(model, has_tools, reasoning_effort, reasoning));
+    let out = crate::py_calls::detached(py, || {
+        <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::llm_unsupported_params(
+            model,
+            has_tools,
+            reasoning_effort,
+            reasoning,
+        )
+    });
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -232,21 +249,20 @@ pub fn eot_select<'py>(
     secret: ::std::string::String,
     local_fallback: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let out = py
-        .detach(|| {
-            <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::eot_select(
-                version,
-                hosted,
-                dev,
-                url,
-                key,
-                secret,
-                local_fallback,
-            )
-        })
-        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
-            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
-        })?;
+    let out = crate::py_calls::detached(py, || {
+        <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::eot_select(
+            version,
+            hosted,
+            dev,
+            url,
+            key,
+            secret,
+            local_fallback,
+        )
+    })
+    .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+        <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+    })?;
     crate::generated::records::inference_models::eot_selection_to_py(py, out)
 }
 
@@ -265,7 +281,9 @@ pub fn stt_fallback_capabilities<'py>(
             })
             .collect::<PyResult<Vec<_>>>()
     })?;
-    let out = py.detach(|| <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::stt_fallback_capabilities(entries));
+    let out = crate::py_calls::detached(py, || {
+        <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::stt_fallback_capabilities(entries)
+    });
     crate::generated::records::stt::stt_capabilities_to_py(py, out)
 }
 
@@ -284,7 +302,9 @@ pub fn tts_fallback_capabilities<'py>(
             })
             .collect::<PyResult<Vec<_>>>()
     })?;
-    let out = py.detach(|| <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::tts_fallback_capabilities(entries));
+    let out = crate::py_calls::detached(py, || {
+        <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::tts_fallback_capabilities(entries)
+    });
     crate::generated::records::tts::tts_capabilities_to_py(py, out)
 }
 
@@ -329,21 +349,25 @@ impl InferenceAvatar {
             .transpose()?;
         let conn_options =
             crate::generated::records::connect::api_connect_options_from_py(conn_options.as_any())?;
-        let out = py.detach(|| <InferenceAvatarImpl as ::lk_agents_abi::inference::avatar_session::InferenceAvatar>::new(&env, model, avatar_identity, avatar_name, extra_kwargs, base_url, api_key, api_secret, conn_options)).map_err(|e: ::lk_agents_abi::inference::avatar_session::AvatarError| <::lk_agents_abi::inference::avatar_session::AvatarError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <InferenceAvatarImpl as ::lk_agents_abi::inference::avatar_session::InferenceAvatar>::new(&env, model, avatar_identity, avatar_name, extra_kwargs, base_url, api_key, api_secret, conn_options)).map_err(|e: ::lk_agents_abi::inference::avatar_session::AvatarError| <::lk_agents_abi::inference::avatar_session::AvatarError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(InferenceAvatar(::std::sync::Arc::new(out)))
     }
 
     #[getter]
     fn provider(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <InferenceAvatarImpl as ::lk_agents_abi::inference::avatar_session::InferenceAvatar>::provider(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <InferenceAvatarImpl as ::lk_agents_abi::inference::avatar_session::InferenceAvatar>::provider(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
     #[getter]
     fn avatar_identity(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <InferenceAvatarImpl as ::lk_agents_abi::inference::avatar_session::InferenceAvatar>::avatar_identity(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <InferenceAvatarImpl as ::lk_agents_abi::inference::avatar_session::InferenceAvatar>::avatar_identity(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -351,7 +375,9 @@ impl InferenceAvatar {
     #[getter]
     fn session_id(&self, py: Python<'_>) -> PyResult<InferenceAvatarSessionIdOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <InferenceAvatarImpl as ::lk_agents_abi::inference::avatar_session::InferenceAvatar>::session_id(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <InferenceAvatarImpl as ::lk_agents_abi::inference::avatar_session::InferenceAvatar>::session_id(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -362,7 +388,9 @@ impl InferenceAvatar {
         py: Python<'_>,
     ) -> PyResult<InferenceAvatarProviderSessionIdOutput> {
         crate::py_calls::check_pid()?;
-        let out = py.detach(|| <InferenceAvatarImpl as ::lk_agents_abi::inference::avatar_session::InferenceAvatar>::provider_session_id(&self.0));
+        let out = crate::py_calls::detached(py, || {
+            <InferenceAvatarImpl as ::lk_agents_abi::inference::avatar_session::InferenceAvatar>::provider_session_id(&self.0)
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -482,29 +510,28 @@ impl InferenceTts {
         let conn_options = conn_options
             .map(|v| crate::generated::records::connect::api_connect_options_from_py(v.as_any()))
             .transpose()?;
-        let out = py
-            .detach(|| {
-                <InferenceTtsImpl as ::lk_agents_abi::inference::tts_client::InferenceTts>::new(
-                    &env,
-                    label,
-                    events,
-                    sentence_tokenizer,
-                    model,
-                    voice,
-                    language,
-                    encoding,
-                    sample_rate,
-                    base_url,
-                    api_key,
-                    api_secret,
-                    extra_kwargs,
-                    fallback,
-                    conn_options,
-                )
-            })
-            .map_err(|e: ::lk_agents_abi::errors::Invalid| {
-                <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
-            })?;
+        let out = crate::py_calls::detached(py, || {
+            <InferenceTtsImpl as ::lk_agents_abi::inference::tts_client::InferenceTts>::new(
+                &env,
+                label,
+                events,
+                sentence_tokenizer,
+                model,
+                voice,
+                language,
+                encoding,
+                sample_rate,
+                base_url,
+                api_key,
+                api_secret,
+                extra_kwargs,
+                fallback,
+                conn_options,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
         slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
     }
 
@@ -512,7 +539,7 @@ impl InferenceTts {
     fn model(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <InferenceTtsImpl as ::lk_agents_abi::inference::tts_client::InferenceTts>::model(
                 engine,
             )
@@ -525,7 +552,11 @@ impl InferenceTts {
     fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| <InferenceTtsImpl as ::lk_agents_abi::inference::tts_client::InferenceTts>::capabilities(engine));
+        let out = crate::py_calls::detached(py, || {
+            <InferenceTtsImpl as ::lk_agents_abi::inference::tts_client::InferenceTts>::capabilities(
+                engine,
+            )
+        });
         crate::generated::records::tts::tts_capabilities_to_py(py, out)
     }
 
@@ -533,7 +564,11 @@ impl InferenceTts {
     fn num_channels(&self, py: Python<'_>) -> PyResult<u16> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| <InferenceTtsImpl as ::lk_agents_abi::inference::tts_client::InferenceTts>::num_channels(engine));
+        let out = crate::py_calls::detached(py, || {
+            <InferenceTtsImpl as ::lk_agents_abi::inference::tts_client::InferenceTts>::num_channels(
+                engine,
+            )
+        });
         ::pyo3::PyResult::Ok(out)
     }
 
@@ -541,7 +576,7 @@ impl InferenceTts {
     fn sample_rate(&self, py: Python<'_>) -> PyResult<u32> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <InferenceTtsImpl as ::lk_agents_abi::inference::tts_client::InferenceTts>::sample_rate(
                 engine,
             )
@@ -554,7 +589,11 @@ impl InferenceTts {
     fn conn_options<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| <InferenceTtsImpl as ::lk_agents_abi::inference::tts_client::InferenceTts>::conn_options(engine));
+        let out = crate::py_calls::detached(py, || {
+            <InferenceTtsImpl as ::lk_agents_abi::inference::tts_client::InferenceTts>::conn_options(
+                engine,
+            )
+        });
         crate::generated::records::connect::api_connect_options_to_py(py, out)
     }
 
@@ -563,7 +602,7 @@ impl InferenceTts {
     fn options(&self, py: Python<'_>) -> PyResult<super::tts::TtsOptionsCell> {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
-        let out = py.detach(|| {
+        let out = crate::py_calls::detached(py, || {
             <InferenceTtsImpl as ::lk_agents_abi::inference::tts_client::InferenceTts>::options(
                 engine,
             )
@@ -576,7 +615,7 @@ impl InferenceTts {
         crate::py_calls::check_pid()?;
         let engine = self.engine()?;
         let cx = crate::py_calls::entry_cx()?;
-        py.detach(|| {
+        crate::py_calls::detached(py, || {
             <InferenceTtsImpl as ::lk_agents_abi::inference::tts_client::InferenceTts>::prewarm(
                 engine, cx,
             )
@@ -605,7 +644,9 @@ impl InferenceTts {
                 ))),
             })
             .transpose()?;
-        py.detach(|| <InferenceTtsImpl as ::lk_agents_abi::inference::tts_client::InferenceTts>::update_options(engine, voice, model, language, extra_kwargs));
+        crate::py_calls::detached(py, || {
+            <InferenceTtsImpl as ::lk_agents_abi::inference::tts_client::InferenceTts>::update_options(engine, voice, model, language, extra_kwargs)
+        });
         Ok(())
     }
 

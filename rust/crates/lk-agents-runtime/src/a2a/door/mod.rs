@@ -1,3 +1,4 @@
+mod console;
 pub mod serve;
 pub(crate) mod stream;
 
@@ -36,14 +37,15 @@ use tokio_util::sync::CancellationToken;
 const RESPONSE_CAPACITY: usize = 64;
 
 /// What a sent message's turn runs its handler in.
-struct TurnCall {
+struct TurnCall<'a> {
     host_context: Option<lk_agents_abi::HostRef>,
-    span: Option<telemetry::SpanContext>,
+    span: &'a mut telemetry::ScopedSpan<telemetry::A2aRequest>,
 }
 /// The transport's database frame ceiling also bounds one decoded door payload.
 pub const MAX_PAYLOAD_BYTES: usize = 16 << 20;
 
 pub struct Door {
+    env: ProcessEnv,
     inner: Arc<Inner>,
     /// What the card publishes; its URL is the request's.
     endpoint: EndpointDescriptor,
@@ -60,7 +62,7 @@ struct Inner {
     endpoint_name: String,
     partition_key: String,
     holder: String,
-    host: Arc<dyn TurnHost>,
+    host: Arc<console::Host>,
     options: lk_agents_core::a2a::TurnOptions,
     /// The namespace's A2A work, which counts this door's operations too.
     owner: Arc<TaskSet>,
@@ -92,6 +94,7 @@ impl A2ADoor for Door {
             return Err(StorageError::Invalid("an A2A door requires a partition_key".into()));
         }
         Ok(Self {
+            env: env.clone(),
             inner: Arc::new(Inner {
                 server: server.as_ref().map(Arc::downgrade),
                 owner: namespace.a2a_tasks(),
@@ -99,7 +102,7 @@ impl A2ADoor for Door {
                 endpoint_name: config.endpoint.name.clone(),
                 partition_key: config.partition_key,
                 holder: config.holder,
-                host,
+                host: Arc::new(console::Host::new(host)),
                 options: config.options,
                 clock: env.clock.clone(),
                 spawner: env.spawner,
@@ -114,6 +117,15 @@ impl A2ADoor for Door {
 
     fn max_payload_bytes(&self) -> usize {
         MAX_PAYLOAD_BYTES
+    }
+
+    async fn run_console(
+        &self,
+        connect_addr: String,
+        endpoint_url: String,
+        agent_name: String,
+    ) -> Result<(), HostError> {
+        console::run(self, connect_addr, endpoint_url, agent_name).await
     }
 
     async fn aclose(&self) {
@@ -138,7 +150,7 @@ impl TextEndpoint for Door {
         (self.inner.namespace.location() == location
             && self.inner.namespace.project_id() == project
             && self.inner.partition_key == partition_key)
-            .then(|| self.inner.host.clone())
+            .then(|| self.inner.host.clone() as Arc<dyn TurnHost>)
     }
 
     fn serve(
@@ -268,7 +280,7 @@ impl Inner {
         let frame = match request.call {
             Call::Send { message, history_length, streaming } => {
                 let parent = parent.unwrap_or_else(|| self.tracer.root());
-                let span = telemetry::start(
+                let mut span = telemetry::start(
                     &parent,
                     telemetry::A2aRequest {
                         operation: telemetry::GenAiOperation::InvokeAgent,
@@ -276,7 +288,7 @@ impl Inner {
                         task_id: message.task_id.clone().unwrap_or_default(),
                     },
                 );
-                let call = TurnCall { host_context, span: span.cx().span() };
+                let call = TurnCall { host_context, span: &mut span };
                 let sent =
                     self.send(id, &principal, message, history_length, streaming, &sender, call);
                 let sent = sent.await;
@@ -374,7 +386,7 @@ impl Inner {
         history: Option<usize>,
         streaming: bool,
         sender: &Sender,
-        call: TurnCall,
+        call: TurnCall<'_>,
     ) -> Result<Vec<DoorFrame>, DoorError> {
         let context = match self.context(principal, message.context_id.as_deref()).await? {
             Some(context) => context,
@@ -389,6 +401,8 @@ impl Inner {
                 return Ok(rpc::unpersisted(id, &row, &unknown, streaming, history));
             }
         };
+        // The turn's entry: the request's span is in the thread storage resolved.
+        call.span.set_thread(&context);
         let target = lk_agents_abi::a2a::remote::DelegationPartition {
             storage_location: lk_agents_abi::storage::Storage::location(&*self.namespace),
             storage_project: lk_agents_abi::storage::Storage::project_id(&*self.namespace),
@@ -431,7 +445,7 @@ impl Inner {
             endpoint: Some(self.endpoint_name.clone()),
             publisher: Some(publisher.clone()),
             host_context: call.host_context,
-            span: call.span,
+            span: call.span.cx().span(),
             cancels: self.owner.clone(),
             ..Turn::new(
                 thread.clone(),

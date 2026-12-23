@@ -133,6 +133,13 @@ async fn a_drain_that_raises_reaches_the_core_as_an_error_for_its_request() {
     assert_eq!((error.req_id.as_deref(), error.recoverable), (Some("r1"), true));
     assert!(error.message.contains("message_stream raised"), "{}", error.message);
     leg.aclose().await;
+    // Fallback drains the retired session before opening its replacement.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), leg.next_event())
+            .await
+            .expect("the closed event queue must terminate")
+            .is_none()
+    );
 }
 
 #[tokio::test]

@@ -282,6 +282,16 @@ impl Turn {
         message: a2a::Message,
         task_id: Option<String>,
     ) -> Result<TurnResult, StorageError> {
+        // The turn's entry: its thread is its own, over any its caller runs in.
+        let scope = crate::net::task::LogScope::new(Some(self.thread.id()), None);
+        crate::net::task::in_log_scope(scope, self.run_turn(message, task_id)).await
+    }
+
+    async fn run_turn(
+        &self,
+        message: a2a::Message,
+        task_id: Option<String>,
+    ) -> Result<TurnResult, StorageError> {
         // the delegation's `chat_ctx` part, which `Message::from_a2a` strips
         let _ = caller_history_of(&message)?;
         let epoch = self.clock.now();
@@ -607,7 +617,7 @@ impl Turn {
         if let Some(lease) = &lease {
             lease.check()?;
         }
-        let cx = telemetry::Cx::NONE.continuing(self.span);
+        let cx = telemetry::Cx::NONE.continuing(self.span).with_thread(Some(self.thread.id()));
         let policy = handle.policy;
         let id = host_ctx.message.id().to_owned();
         call.handlers.insert(

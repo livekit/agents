@@ -50,9 +50,8 @@ use lk_agents_abi::storage::thread::{RETRY_MAX_BACKOFF, RETRY_MIN_BACKOFF};
 // is cancelled. A batch's window is its whole result, which the read loop credits as it queues
 // it, so a caller slow to read never stalls the server. Outgoing frames queue for the socket's
 // writer, which sends them in order; a request's caller waits until its own frame is sent, a
-// credit or cancel is queued and forgotten. An exec, query or batch, or a row batch, of
-// `COMPRESS_AT` bytes or more travels zstd-compressed: a `CompressedRequest` or `CompressedAnswer` in
-// the oneof's `zstd`, beside its `request_id`. Nothing else is, the `Hello` never.
+// credit or cancel is queued and forgotten. Servers may send compressed row batches.
+// Only opt in to compressed requests when the server supports them.
 
 type WsRead = futures_util::stream::SplitStream<RawWebSocket>;
 type WsSink = futures_util::stream::SplitSink<RawWebSocket, Message>;
@@ -271,6 +270,7 @@ pub struct Options {
     /// The batches a streaming request may have unread: at least the server's initial window,
     /// which each batch read renews by one credit.
     pub credits: u32,
+    pub compress_requests: bool,
     /// How long one attempt's WebSocket dial plus `Hello` may take, never past the deadline of
     /// the request it dials for.
     pub dial_timeout: Duration,
@@ -283,6 +283,8 @@ impl Options {
             url: url.into(),
             database_id: database_id.into(),
             credits: 8,
+            compress_requests: std::env::var("LIVEKIT_AGENTDB_COMPRESSION")
+                .is_ok_and(|value| value.eq_ignore_ascii_case("true")),
             dial_timeout: Duration::from_secs(20),
             reconnect: Reconnect::default(),
         }
@@ -625,7 +627,7 @@ impl Conn {
                 client_version: CLIENT_VERSION.into(),
             })),
         };
-        let hello_bytes = Self::encode(&hello)?;
+        let hello_bytes = Self::encode(&hello, false)?;
         lk_agents_abi::before(clock, deadline, sink.send(Message::binary(hello_bytes)))
             .await
             .map_err(timed_out)?
@@ -1020,15 +1022,13 @@ impl Conn {
         }
     }
 
-    /// The frame's bytes for the socket writer, refused when over the server's limit: an exec,
-    /// query or batch of `COMPRESS_AT` bytes or more as its `request_id` then a compressed
-    /// `CompressedRequest` in `zstd`.
-    fn encode(frame: &pb::ClientMessage) -> Result<Vec<u8>, WsdbError> {
+    /// Check the uncompressed frame size before applying optional request compression.
+    fn encode(frame: &pb::ClientMessage, compress_requests: bool) -> Result<Vec<u8>, WsdbError> {
         let size = frame.encoded_len();
         if size > MAX_FRAME {
             return Err(WsdbError::TooLarge(size));
         }
-        let body = frame.message.as_ref().filter(|_| size >= COMPRESS_AT);
+        let body = frame.message.as_ref().filter(|_| compress_requests && size >= COMPRESS_AT);
         let Some(body) = body.and_then(|m| compressed_request(m, size)) else {
             return Ok(frame.encode_to_vec());
         };
@@ -1058,7 +1058,7 @@ impl Conn {
     /// which no server reads as a request: `Drained` when that socket drained or retired
     /// meanwhile.
     async fn write(&self, frame: &pb::ClientMessage) -> Result<(), WsdbError> {
-        let bytes = Self::encode(frame)?;
+        let bytes = Self::encode(frame, self.0.opts.compress_requests)?;
         let (sent, taken) = oneshot::channel();
         let writer = self.request_writer(frame.request_id)?;
         if writer.send(Outgoing { bytes, sent: Some(sent) }).is_ok() && taken.await.is_ok() {
@@ -1088,7 +1088,7 @@ impl Conn {
     /// on `writer`; dropped when its socket is gone, which ends the request it was for.
     fn queue(writer: Option<&Writer>, request_id: u32, message: pb::client_message::Message) {
         let frame = pb::ClientMessage { request_id, message: Some(message) };
-        let queued = Self::encode(&frame).and_then(|bytes| {
+        let queued = Self::encode(&frame, false).and_then(|bytes| {
             let writer = writer.ok_or(WsdbError::Disconnected)?;
             writer.send(Outgoing { bytes, sent: None }).map_err(|_| WsdbError::Disconnected)
         });

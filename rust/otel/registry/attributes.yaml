@@ -184,6 +184,7 @@ groups:
       - {id: lk.simulation.enabled, type: boolean, stability: development, brief: The session is a simulation; a native boolean on every record.}
       - {id: lk.simulation.job_id, type: string, stability: development, brief: Simulation run job (one scenario) behind the session.}
       - {id: lk.simulation.run_id, type: string, stability: development, brief: Simulation run the session belongs to.}
+      - {id: lk.thread_id, type: string, stability: development, brief: The resolved conversation thread; omitted before it resolves and when none exists.}
       - {id: room_id, type: string, stability: development, brief: "The room session id: Cloud's ingest, session view and Agent Insights find a job by it."}
   - id: registry.livekit.agents.endpoint
     type: attribute_group
