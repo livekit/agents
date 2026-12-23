@@ -810,6 +810,164 @@ async def test_cancel_records_final_pair_when_realtime_chat_ctx_update_fails() -
         await model.aclose()
 
 
+async def test_close_skips_realtime_sync_when_cancelled_tool_records_final_pair() -> None:
+    """Closing skips the provider sync; the `_final` cancellation still lands locally."""
+    updated = asyncio.Event()
+
+    class ToolAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="test")
+
+        @function_tool(flags=ToolFlag.CANCELLABLE)
+        async def lookup(self, ctx: RunContext) -> str:
+            """Look something up."""
+            await ctx.update("booking reference ABC123 submitted")
+            updated.set()
+            await asyncio.Event().wait()
+            return "found it"
+
+    model = FakeRealtimeModel(capabilities=fake_capabilities())
+    session = AgentSession(llm=model)
+    session.output.audio = FakeAudioOutput()
+    updates: list[Any] = []
+    session.on("tool_execution_updated", lambda ev: updates.append(ev.update))
+    agent = ToolAgent()
+    await session.start(agent)
+    rt_session = model.active_session
+    session.generate_reply()
+    while not rt_session._reply_futs:
+        await asyncio.sleep(0)
+    _start_realtime_tool_reply(rt_session, with_message=False)
+
+    await asyncio.wait_for(updated.wait(), timeout=SESSION_TIMEOUT)
+    for _ in range(100):
+        if any(
+            "booking reference ABC123 submitted" in output
+            for output in _history_outputs(session.history)
+        ):
+            break
+        await asyncio.sleep(0.05)
+    else:
+        raise AssertionError("booking reference update never landed in history")
+
+    synced_before_close = [
+        item.call_id for item in rt_session.chat_ctx.items if item.type == "function_call_output"
+    ]
+    await asyncio.wait_for(session.aclose(), timeout=SESSION_TIMEOUT)
+    await model.aclose()
+
+    assert _ended_statuses(updates) == ["cancelled"]
+    for chat_ctx in (session.history, agent.chat_ctx):
+        _assert_cancelled_final_pair(
+            chat_ctx, "1", preserved=["booking reference ABC123 submitted"]
+        )
+    synced_after_close = [
+        item.call_id for item in rt_session.chat_ctx.items if item.type == "function_call_output"
+    ]
+    assert "1_final" not in synced_after_close
+    assert synced_after_close == synced_before_close
+
+
+async def test_close_skips_realtime_sync_when_tool_finishes_normally() -> None:
+    """A tool that returns during close still records locally without a provider sync."""
+    updated = asyncio.Event()
+
+    class ToolAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="test")
+
+        @function_tool
+        async def lookup(self, ctx: RunContext) -> str:
+            """Look something up."""
+            await ctx.update("working")
+            updated.set()
+            await asyncio.sleep(TOOL_DURATION)
+            return "found it"
+
+    model = FakeRealtimeModel(capabilities=fake_capabilities())
+    session = AgentSession(llm=model)
+    session.output.audio = FakeAudioOutput()
+    updates: list[Any] = []
+    session.on("tool_execution_updated", lambda ev: updates.append(ev.update))
+    agent = ToolAgent()
+    await session.start(agent)
+    rt_session = model.active_session
+    session.generate_reply()
+    while not rt_session._reply_futs:
+        await asyncio.sleep(0)
+    _start_realtime_tool_reply(rt_session, with_message=False)
+
+    await asyncio.wait_for(updated.wait(), timeout=SESSION_TIMEOUT)
+    for _ in range(100):
+        if any("working" in output for output in _history_outputs(session.history)):
+            break
+        await asyncio.sleep(0.05)
+    else:
+        raise AssertionError("progress update never landed in history")
+
+    await asyncio.wait_for(session.aclose(), timeout=SESSION_TIMEOUT)
+    await model.aclose()
+
+    assert _ended_statuses(updates) == ["done"]
+    for chat_ctx in (session.history, agent.chat_ctx):
+        [final] = _outputs(chat_ctx, "1_final")
+        assert "found it" in final.output
+    assert _outputs(rt_session.chat_ctx, "1_final") == []
+
+
+async def test_finished_tool_records_history_when_realtime_chat_ctx_update_fails() -> None:
+    """A failed provider sync still records a finished tool's `_final` pair in history."""
+    updated = asyncio.Event()
+    release = asyncio.Event()
+
+    class ToolAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="test")
+
+        @function_tool
+        async def lookup(self, ctx: RunContext) -> str:
+            """Look something up."""
+            await ctx.update("working")
+            updated.set()
+            await release.wait()
+            return "found it"
+
+    model = FakeRealtimeModel(capabilities=fake_capabilities())
+    session = AgentSession(llm=model)
+    session.output.audio = FakeAudioOutput()
+    agent = ToolAgent()
+    await session.start(agent)
+    try:
+        rt_session = model.active_session
+        session.generate_reply()
+        while not rt_session._reply_futs:
+            await asyncio.sleep(0)
+        _start_realtime_tool_reply(rt_session, with_message=False)
+
+        await asyncio.wait_for(updated.wait(), timeout=SESSION_TIMEOUT)
+        for _ in range(100):
+            if any("working" in output for output in _history_outputs(session.history)):
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError("progress update never landed in history")
+
+        rt_session.update_error = RuntimeError("realtime chat context update failed")
+        release.set()
+        for _ in range(100):
+            if _outputs(session.history, "1_final"):
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError("finished tool output never landed in history")
+
+        [final] = _outputs(session.history, "1_final")
+        assert "found it" in final.output
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
 # --- running tool placeholders in the LLM context -----------------------------------
 
 

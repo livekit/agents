@@ -401,24 +401,13 @@ class _ToolExecutor:
                     pair = (final.fnc_call, final.fnc_call_out)
                     run_ctx._updates.append(pair)
                     items: list[ChatItem] = [pair[0], pair[1]]
-                    activity = (
-                        self._owning_activity
-                        if self._owning_activity is not None
-                        else run_ctx.session._activity
-                    )
-                    if activity is not None and activity._closed:
-                        # drain cancels tools after the activity is marked closed and before
-                        # the realtime session is torn down; keep the pair local
-                        self._record_cancelled_tool_output(run_ctx, items)
-                    else:
-                        try:
-                            await self._enqueue_reply(run_ctx, items)
-                        except Exception:
-                            logger.exception(
-                                "failed to sync cancelled tool output",
-                                extra={"call_id": call_id, "function": fnc_name},
-                            )
-                            self._record_cancelled_tool_output(run_ctx, items)
+                    try:
+                        await self._enqueue_reply(run_ctx, items)
+                    except Exception:
+                        logger.exception(
+                            "failed to sync cancelled tool output",
+                            extra={"call_id": call_id, "function": fnc_name},
+                        )
                 raise  # _on_done emits the cancelled terminal
             except Exception as e:
                 output = e
@@ -542,25 +531,6 @@ class _ToolExecutor:
 
         return await first_update_fut
 
-    def _record_cancelled_tool_output(self, ctx: RunContext, items: list[ChatItem]) -> None:
-        """Write a cancelled tool's `_final` pair locally, without a provider sync."""
-        target = (
-            self._owning_activity.agent
-            if self._owning_activity is not None
-            else ctx.session.current_agent
-        )
-        present = {item.id for item in target.chat_ctx.items}
-        missing = [item for item in items if item.id not in present]
-        if missing:
-            chat_ctx = target.chat_ctx.copy()
-            chat_ctx.insert(missing)
-            target._chat_ctx = chat_ctx
-
-        history_present = {item.id for item in ctx.session.history.items}
-        history_missing = [item for item in items if item.id not in history_present]
-        if history_missing:
-            ctx.session.history.insert(history_missing)
-
     async def cancel(self, call_id: str) -> bool:
         task = self._running_tasks.get(call_id)
         if task is None:
@@ -621,11 +591,16 @@ class _ToolExecutor:
         )
         chat_ctx = target.chat_ctx.copy()
         chat_ctx.insert(items)
-        # session tools are valid for any agent, but one not yet started filters by its own tools
-        await target.update_chat_ctx(
-            chat_ctx, exclude_invalid_function_calls=self._owning_activity is not None
-        )
+        # recorded first: the provider sync below can fail
         ctx.session.history.insert(items)
+        if target._activity is not None and target._activity._closed is True:
+            # the realtime session is about to close, keep the items local
+            target._chat_ctx = chat_ctx
+        else:
+            # session tools are valid for any agent, but one not yet started filters by its own tools
+            await target.update_chat_ctx(
+                chat_ctx, exclude_invalid_function_calls=self._owning_activity is not None
+            )
         if (activity := self._owning_activity or ctx.session._activity) is not None:
             activity._unheard_results.add(items)
 
