@@ -35,35 +35,13 @@ from mistralai.extra.exceptions import RealtimeTranscriptionException
 from mistralai.extra.realtime import RealtimeConnection, RealtimeTranscription
 
 from .log import logger
-from .models import STTModels, warn_if_deprecated_model
+from .models import HOP_BY_HOP_HEADERS, STTModels, warn_if_deprecated_model
 
 DEFAULT_MODEL: STTModels = "voxtral-mini-transcribe-realtime-3"
 _V3_REALTIME_RE = re.compile(r"-transcribe-realtime-3(-|$)")
 
 SAMPLE_RATE: int = 16000
 NUM_CHANNELS: int = 1
-
-
-def _handshake_status_error(e: RealtimeTranscriptionException) -> APIStatusError | None:
-    """Map a websocket handshake rejection (e.g. HTTP 401/403/404) to an APIStatusError.
-
-    The SDK wraps `websockets.exceptions.InvalidStatus` in a generic exception, which would
-    otherwise be treated as a retryable connection error.
-    """
-    response = getattr(e.__cause__, "response", None)
-    status_code = getattr(response, "status_code", None)
-    if not isinstance(status_code, int):
-        return None
-
-    headers = getattr(response, "headers", None)
-    body = getattr(response, "body", None)
-    return APIStatusError(
-        str(e),
-        status_code=status_code,
-        request_id=headers.get("x-request-id") if headers is not None else None,
-        body=body.decode(errors="replace") if isinstance(body, bytes) else body,
-        retryable=status_code != 429,
-    )
 
 
 class TurnDetection(TypedDict, total=False):
@@ -172,14 +150,16 @@ class STT(stt.STT):
         )
 
     async def _connect_ws(self, timeout: float) -> RealtimeConnection:
-        rt = RealtimeTranscription(self._client.sdk_configuration)
-        http_headers = None
         cfg = self._client.sdk_configuration
+        rt = RealtimeTranscription(cfg)
         client_headers = getattr(cfg.async_client, "headers", None) or getattr(
             cfg.client, "headers", None
         )
-        if client_headers:
-            http_headers = dict(client_headers)
+        http_headers = (
+            {k: v for k, v in client_headers.items() if k.lower() not in HOP_BY_HOP_HEADERS}
+            if client_headers
+            else None
+        ) or None
 
         async def _connect() -> RealtimeConnection:
             connection = await rt.connect(model=self._opts.model, http_headers=http_headers)
@@ -809,3 +789,25 @@ class SpeechStream(stt.RecognizeStream):
             raise APIConnectionError() from e
         except Exception as e:
             raise APIConnectionError() from e
+
+
+def _handshake_status_error(e: RealtimeTranscriptionException) -> APIStatusError | None:
+    """Map a websocket handshake rejection (e.g. HTTP 401/403/404) to an APIStatusError.
+
+    The SDK wraps `websockets.exceptions.InvalidStatus` in a generic exception, which would
+    otherwise be treated as a retryable connection error.
+    """
+    response = getattr(e.__cause__, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if not isinstance(status_code, int):
+        return None
+
+    headers = getattr(response, "headers", None)
+    body = getattr(response, "body", None)
+    return APIStatusError(
+        str(e),
+        status_code=status_code,
+        request_id=headers.get("x-request-id") if headers is not None else None,
+        body=body.decode(errors="replace") if isinstance(body, bytes) else body,
+        retryable=status_code == 408 or status_code >= 500,
+    )
