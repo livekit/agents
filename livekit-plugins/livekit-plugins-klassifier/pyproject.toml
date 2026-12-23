@@ -9,8 +9,8 @@ description = "Agent Framework plugin for speech to text and text to speech with
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10.0"
-authors = [{ name = "Nevitech" }]
-keywords = ["voice", "ai", "realtime", "audio", "video", "livekit", "webrtc", "klassifier", "stt", "tts"]
+authors = [{ name = "LiveKit", email = "hello@livekit.io" }]
+keywords = ["voice", "ai", "realtime", "audio", "video", "livekit", "webrtc", "stt", "tts", "klassifier"]
 classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
@@ -22,17 +22,14 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
 ]
 dependencies = [
-    "livekit-agents>=1.9.6",
+    "livekit-agents>=1.9.7",
     "aiohttp>=3.10",
     "python-socketio[asyncio_client]>=5.11",
 ]
 
-[project.optional-dependencies]
-dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.6"]
-
 [project.urls]
 Documentation = "https://docs.livekit.io"
-Website = "https://klassifier.com/"
+Website = "https://livekit.io/"
 Source = "https://github.com/livekit/agents"
 
 [tool.hatch.version]
@@ -44,18 +41,6 @@ packages = ["livekit"]
 [tool.hatch.build.targets.sdist]
 include = ["/livekit"]
 
-[tool.ruff]
-line-length = 100
-target-version = "py310"
-
-[tool.ruff.lint]
-select = ["E", "F", "W", "I", "N", "B", "UP", "C4"]
-
-[tool.ruff.lint.isort]
-combine-as-imports = true
-known-first-party = ["livekit"]
-
-[tool.pytest.ini_options]
-asyncio_mode = "auto"
-asyncio_default_fixture_loop_scope = "function"
-testpaths = ["tests"]
+[tool.uv]
+exclude-newer = "7 days"
+exclude-newer-package = { livekit-agents = "0 days" }

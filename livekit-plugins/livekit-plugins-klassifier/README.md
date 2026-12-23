@@ -68,14 +68,3 @@ tts = klassifier.TTS(
 
 Uses `POST /klassifier/tts/generate-stream`; the audio (WAV or MP3, depending on the voice)
 is decoded while it streams in.
-
-## Development
-
-```bash
-python -m venv .venv && . .venv/bin/activate
-pip install -e ".[dev]"
-ruff check . && ruff format --check .
-pytest
-```
-
-The tests run against local fakes; they make no network calls to Klassifier.

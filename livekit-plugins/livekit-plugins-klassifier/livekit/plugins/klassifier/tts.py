@@ -36,6 +36,7 @@ from livekit.agents import (
     tts,
     utils,
 )
+from livekit.agents.language import LanguageCode
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 
@@ -54,13 +55,13 @@ _SNIFF_BYTES = 12
 @dataclass
 class _TTSOptions:
     voice: str
-    language: str
+    language: LanguageCode
     tts_type: str
     speed: float | None
     emotion: str | None
 
 
-def sniff_mime_type(head: bytes, content_type: str | None = None) -> str:
+def _sniff_mime_type(head: bytes, content_type: str | None = None) -> str:
     """The audio format of a generate-stream answer, from its first bytes."""
     if head[:4] == b"RIFF":
         return "audio/wav"
@@ -119,7 +120,7 @@ class TTS(tts.TTS):
         self._base_url = base_url.rstrip("/")
         self._opts = _TTSOptions(
             voice=voice,
-            language=language,
+            language=LanguageCode(language),
             tts_type=tts_type,
             speed=speed if is_given(speed) else None,
             emotion=emotion if is_given(emotion) else None,
@@ -151,7 +152,7 @@ class TTS(tts.TTS):
         if is_given(voice):
             self._opts.voice = voice
         if is_given(language):
-            self._opts.language = language
+            self._opts.language = LanguageCode(language)
         if is_given(tts_type):
             self._opts.tts_type = tts_type
         if is_given(speed):
@@ -245,6 +246,6 @@ class ChunkedStream(tts.ChunkedStream):
             request_id=request_id,
             sample_rate=self._tts.sample_rate,
             num_channels=1,
-            mime_type=sniff_mime_type(head, content_type),
+            mime_type=_sniff_mime_type(head, content_type),
         )
         output_emitter.push(head)

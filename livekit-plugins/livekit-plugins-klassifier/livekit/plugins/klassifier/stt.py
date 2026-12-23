@@ -47,7 +47,7 @@ from livekit.agents import (
     utils,
 )
 from livekit.agents.language import LanguageCode
-from livekit.agents.types import NOT_GIVEN, NotGivenOr
+from livekit.agents.types import NOT_GIVEN, NotGivenOr, TimedString
 from livekit.agents.utils import AudioBuffer, is_given
 
 from .log import logger
@@ -68,7 +68,7 @@ _USAGE_REPORT_INTERVAL = 5.0  # seconds of audio between RECOGNITION_USAGE event
 
 @dataclass
 class STTOptions:
-    language: str
+    language: LanguageCode
     model: str
     use_vad: bool
     multilingual: bool
@@ -126,7 +126,7 @@ class STT(stt.STT):
         self._base_url = base_url.rstrip("/")
         self._stream_url = stream_url.rstrip("/")
         self._opts = STTOptions(
-            language=str(language),
+            language=LanguageCode(language),
             model=model,
             use_vad=use_vad,
             multilingual=multilingual,
@@ -160,7 +160,7 @@ class STT(stt.STT):
     ) -> None:
         """Change the options; open streams rejoin with the new ones."""
         if is_given(language):
-            self._opts.language = str(language)
+            self._opts.language = LanguageCode(language)
         if is_given(model):
             self._opts.model = model
         if is_given(use_vad):
@@ -180,14 +180,15 @@ class STT(stt.STT):
     ) -> stt.SpeechEvent:
         opts = replace(self._opts)
         if is_given(language) and language:
-            opts.language = str(language)
+            opts.language = LanguageCode(language)
 
         wav = rtc.combine_audio_frames(buffer).to_wav_bytes()
 
         form = aiohttp.FormData()
         form.add_field("audioFile", wav, filename="audio.wav", content_type="audio/wav")
         form.add_field("modelName", opts.model)
-        form.add_field("language", opts.language)
+        # Klassifier recognition takes the base code ("en"), not a regional one ("en-US")
+        form.add_field("language", opts.language.language)
         form.add_field("fileExtension", "audio/wav")
         form.add_field("fileName", "audio.wav")
         form.add_field("diarization", "true" if opts.diarization else "false")
@@ -234,7 +235,7 @@ class STT(stt.STT):
     ) -> SpeechStream:
         opts = replace(self._opts)
         if is_given(language) and language:
-            opts.language = str(language)
+            opts.language = LanguageCode(language)
         stream = SpeechStream(
             stt=self,
             opts=opts,
@@ -292,6 +293,17 @@ def _transcript_to_event(data: dict[str, Any], language: str) -> stt.SpeechEvent
     ]
     scores = [s for s in scores if s >= 0.0]
     speakers = {s.get("speaker") for s in segments if s.get("speaker")}
+    # one timed entry per segment, so diarized results keep who said what
+    words = [
+        TimedString(
+            str(s.get("text") or "").strip(),
+            start_time=_float(s.get("start")),
+            end_time=_float(s.get("end")),
+            speaker_id=str(s["speaker"]) if s.get("speaker") else None,
+        )
+        for s in segments
+        if str(s.get("text") or "").strip()
+    ]
     return stt.SpeechEvent(
         type=stt.SpeechEventType.FINAL_TRANSCRIPT,
         request_id=str(data.get("s3_key") or utils.shortuuid()),
@@ -303,6 +315,7 @@ def _transcript_to_event(data: dict[str, Any], language: str) -> stt.SpeechEvent
                 end_time=_float(segments[-1].get("end")) if segments else 0.0,
                 confidence=sum(scores) / len(scores) if scores else 0.0,
                 speaker_id=next(iter(speakers)) if len(speakers) == 1 else None,
+                words=words or None,
             )
         ],
     )
@@ -320,7 +333,8 @@ class _SegmentTracker:
 
     Every message carries the recent segments again: the completed ones (final) and the
     one still being spoken (completed false). A completed segment is reported once, keyed
-    like the server keys it (rounded engine start + text).
+    like the server keys it (rounded engine start + text). Without the engine start, the
+    segment start keeps two decimals, so a phrase repeated within a second is kept.
     """
 
     def __init__(self, max_keys: int = 512) -> None:
@@ -338,8 +352,10 @@ class _SegmentTracker:
             text = str(seg.get("text") or "").strip()
             item = _Segment(_float(seg.get("start")), _float(seg.get("end")), text)
             if seg.get("completed"):
-                raw_start = seg.get("raw_start", seg.get("start"))
-                key = f"{round(_float(raw_start))}_{text}"
+                if seg.get("raw_start") is not None:
+                    key = f"{round(_float(seg.get('raw_start')))}_{text}"
+                else:
+                    key = f"{_float(seg.get('start')):.2f}_{text}"
                 if key in self._seen:
                     continue
                 self._remember(key)
@@ -430,7 +446,7 @@ class SpeechStream(stt.RecognizeStream):
         multilingual: NotGivenOr[bool] = NOT_GIVEN,
     ) -> None:
         if is_given(language):
-            self._opts.language = str(language)
+            self._opts.language = LanguageCode(language)
         if is_given(use_vad):
             self._opts.use_vad = use_vad
         if is_given(multilingual):
@@ -440,20 +456,22 @@ class SpeechStream(stt.RecognizeStream):
     async def _run(self) -> None:
         while True:
             self._reconnect_event.clear()
+            # each room starts its own timeline: re-anchor the offset on its first frame
+            self._input_ch.restart_provider_clock()
             if not await self._run_connection():
                 return
 
     def _offset(self) -> float:
-        return float(getattr(self, "start_time_offset", 0.0) or 0.0)
+        return self.start_time_offset
 
     def _speech_data(self, seg: _Segment, language: str) -> stt.SpeechData:
+        # live segments carry no word scores, so confidence keeps its default
         offset = self._offset()
         return stt.SpeechData(
             language=LanguageCode(language),
             text=seg.text,
             start_time=seg.start + offset,
             end_time=seg.end + offset,
-            confidence=1.0,
         )
 
     def _emit(self, ev_type: stt.SpeechEventType, request_id: str, data: list) -> None:
@@ -566,13 +584,16 @@ class SpeechStream(stt.RecognizeStream):
             end(_room_error(data))
 
         async def on_transcript(data: Any) -> None:
-            if not isinstance(data, dict):
+            # once leaving, pending words have been reported final: a late transcript of
+            # the same words would duplicate them
+            if state["closing"] or not isinstance(data, dict):
                 return
             raw = data.get("originalText")
             try:
                 payload = json.loads(raw) if isinstance(raw, str) else raw
             except json.JSONDecodeError:
-                logger.warning("unparsable Klassifier transcript", extra={"data": raw})
+                # never the payload itself: it holds the user's transcript text
+                logger.warning("unparsable Klassifier transcript")
                 return
             if not isinstance(payload, dict):
                 return
@@ -617,7 +638,8 @@ class SpeechStream(stt.RecognizeStream):
                 {
                     "roomId": room_id,
                     "connectionOptions": {
-                        "language": opts.language,
+                        # live recognition takes the base code ("en"), not "en-US"
+                        "language": opts.language.language,
                         "task": "transcribe",
                         "multilingual": opts.multilingual,
                         "use_vad": opts.use_vad,
@@ -666,6 +688,9 @@ class SpeechStream(stt.RecognizeStream):
                 reconnect=self._reconnect_event,
                 require_completion=False,
             )
+            # from here on transcripts are ignored (on_transcript), so the pending words
+            # reported final below cannot arrive again while leave.room is acknowledged
+            state["closing"] = True
             self._finish_pending(tracker, opts.language, room_id)
             return reconnect
         finally:
