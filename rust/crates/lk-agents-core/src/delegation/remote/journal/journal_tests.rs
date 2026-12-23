@@ -1,6 +1,6 @@
 use super::*;
 use lk_agents_abi::a2a_protocol as a2a;
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn apply(
     state: &mut RemoteAgentState,
@@ -771,4 +771,59 @@ fn conflicting_terminal_observations_keep_the_first_terminal_state_and_fail_prot
         ));
         validate(&state).unwrap();
     }
+}
+
+/// The caller's conversation, carried beside a delegation's turn.
+fn chat_ctx() -> Value {
+    json!({"data":{"items":[]}, "metadata":{lk_agents_abi::a2a::metadata::KIND_KEY:"chat_ctx"}})
+}
+
+/// A task read whose history echoes `message_start` with `parts`.
+fn echoed(state: &mut RemoteAgentState, parts: Value) -> Result<(), RemoteError> {
+    // a delegation that carries the caller's conversation beside its turn
+    let mut input = send("start", "Book a seat", None);
+    let RemoteInput::Prepare { request: A2ARequest::Send(body), .. } = &mut input else {
+        unreachable!()
+    };
+    body.message.parts.push(serde_json::from_value(chat_ctx()).unwrap());
+    dispatched(state, "start", input);
+    observe(
+        state,
+        "start",
+        json!({"task":{"id":"booking","contextId":"trip","status":{"state":"TASK_STATE_WORKING"}}}),
+    );
+    task_poll(state, "poll");
+    let task = serde_json::from_value(json!({
+        "id":"booking", "contextId":"trip", "status":{"state":"TASK_STATE_COMPLETED"},
+        "history":[{"messageId":"message_start", "role":"ROLE_USER", "parts":parts}]
+    }))
+    .unwrap();
+    apply(
+        state,
+        RemoteInput::Response {
+            request_id: "poll".into(),
+            response: Box::new(A2AResponse::Task(task)),
+        },
+    )
+    .map(|_| ())
+}
+
+#[test]
+fn a_task_read_accepts_the_peer_echo_of_a_delegation_with_or_without_the_callers_conversation() {
+    for parts in [json!([{"text":"Book a seat"}]), json!([{"text":"Book a seat"}, chat_ctx()])] {
+        let mut state = RemoteAgentState::new("https://booking.test".into());
+        echoed(&mut state, parts.clone()).unwrap_or_else(|e| panic!("{parts}: {e:?}"));
+        assert_eq!(state.tasks["booking"].task.status.state, a2a::TaskState::Completed);
+        validate(&state).unwrap();
+    }
+}
+
+#[test]
+fn an_echo_of_a_delegation_with_other_text_still_conflicts() {
+    let mut state = RemoteAgentState::new("https://booking.test".into());
+    assert_eq!(
+        echoed(&mut state, json!([{"text":"Book two seats"}])),
+        Err(conflict("message_start"))
+    );
+    assert_eq!(state.tasks["booking"].task.status.state, a2a::TaskState::Working);
 }

@@ -363,8 +363,11 @@ pub(super) fn message(
         messages.insert(observed.message_id.clone(), observed);
         return Ok(());
     };
+    // a peer may echo a delegation with or without the caller's conversation
+    let existing_turn = existing.parts.iter().filter(|part| !crate::a2a::is_chat_ctx_part(part));
+    let observed_turn = observed.parts.iter().filter(|part| !crate::a2a::is_chat_ctx_part(part));
     if existing.role != observed.role
-        || existing.parts != observed.parts
+        || !existing_turn.eq(observed_turn)
         || existing.extensions != observed.extensions
         || existing.reference_task_ids != observed.reference_task_ids
     {
