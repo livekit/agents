@@ -274,7 +274,7 @@ class STT(stt.STT):
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> stt.SpeechEvent:
         lang = _wire_language(language) if is_given(language) else self._opts.language
-        frame = _utils.to_mono(rtc.combine_audio_frames(buffer))
+        frame = utils.audio.downmix_to_mono(rtc.combine_audio_frames(buffer))
         form = aiohttp.FormData()
         form.add_field("file", frame.to_wav_bytes(), filename="audio.wav", content_type="audio/wav")
         form.add_field("language", str(lang))
@@ -398,10 +398,6 @@ class SpeechStream(stt.SpeechStream):
         self._audio_sent = 0.0
         self._audio_reported = 0.0
         self._segment_floor = 0.0
-
-    def push_frame(self, frame: rtc.AudioFrame) -> None:
-        """Push audio to be recognized. Multichannel audio is mixed down to mono."""
-        super().push_frame(_utils.to_mono(frame))
 
     def _apply_options(
         self,
