@@ -1,0 +1,22 @@
+rust/crates/lk-agents-inference/src/fallback/chain.rs
+  h_a827ab16c3c189 78-83,313,369,382,401,408,416,423-425,568,575,578-581,585,600,604,609,614-617,619,632-640,642-643,645-648,816,819,837
+rust/crates/lk-agents-inference/src/fallback/machine.rs
+  h_a827ab16c3c189 199,226,234-236
+rust/crates/lk-agents-inference/src/fallback/stt.rs
+  h_a827ab16c3c189 44-45,75,167,170-171,174,343,400-405,694,701-702,729,731,734-735,738-743,745,974
+rust/crates/lk-agents-inference/src/fallback/stt_tests.rs
+  h_a827ab16c3c189 415,457,487-493,496-498,500,503,506-518,520-537,542,551,556-557
+rust/crates/lk-agents-inference/src/stt/retrying.rs
+  h_a827ab16c3c189 423
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0d3156b3ee467205313f9520d4303bdf7bb2c3a3",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
