@@ -15,18 +15,21 @@
 """Murf AI plugin for LiveKit Agents
 
 Background voice cancellation (`murf.BVC`, `murf.prewarm_bvc`) is optional: install it with
-`pip install "livekit-plugins-murf[bvc]"`. It is only imported when first accessed, so TTS-only
-agents never load it.
+`pip install "livekit-plugins-murf[bvc]"`. Without that extra, only TTS is loaded.
 """
 
 from importlib import import_module
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from .tts import TTS, ChunkedStream
 from .version import __version__
 
-if TYPE_CHECKING:
+# Plugins must register on the main thread, so import BVC here rather than on first use, which may
+# happen on a job thread (e.g. the setup function in console mode). This doesn't load the models.
+try:
     from livekit.plugins.murf_bvc import BVC, prewarm as prewarm_bvc
+except ImportError:
+    pass  # the bvc extra isn't installed; __getattr__ below raises the install hint
 
 __all__ = [
     "TTS",
@@ -58,7 +61,7 @@ for n in NOT_IN_ALL:
     __pdoc__[n] = False
 
 
-# Optional BVC exports, resolved lazily from the livekit-plugins-murf-bvc package.
+# Only reached when the import above failed: retry it to raise the install hint with its cause.
 _BVC_EXPORTS = {"BVC": "BVC", "prewarm_bvc": "prewarm"}
 
 

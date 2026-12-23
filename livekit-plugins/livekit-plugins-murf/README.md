@@ -71,6 +71,10 @@ if __name__ == "__main__":
     cli.run_app(server)
 ```
 
+If your client uses pre-connect audio, speech recorded before the connection is ready isn't
+filtered by BVC. To filter everything the agent hears, set `pre_connect_audio=False` in
+`AudioInputOptions`; speech from before the connection is then dropped.
+
 ## Text-to-speech
 
 ```python

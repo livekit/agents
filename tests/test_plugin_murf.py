@@ -1,9 +1,11 @@
-"""Tests for the optional, lazily imported Murf BVC exports of livekit.plugins.murf."""
+"""Tests for the optional Murf BVC exports of livekit.plugins.murf."""
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 import types
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -14,20 +16,26 @@ pytestmark = pytest.mark.unit
 BVC_MODULE = "livekit.plugins.murf_bvc"
 
 
-@pytest.fixture(autouse=True)
-def _clear_cached_bvc_exports(monkeypatch: pytest.MonkeyPatch) -> None:
-    # __getattr__ caches resolved exports in the module globals; start each test without them.
+@pytest.fixture
+def without_bvc_exports(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the state of the module when the bvc extra isn't installed
     for name in ("BVC", "prewarm_bvc"):
         monkeypatch.delitem(vars(murf), name, raising=False)
 
 
-def test_importing_murf_does_not_import_bvc() -> None:
-    # Nothing in the test suite imports the real BVC package, so if it is loaded here,
-    # importing murf (or using murf.TTS) pulled it in.
-    assert murf.TTS is not None
-    assert BVC_MODULE not in sys.modules
+@pytest.mark.skipif(
+    importlib.util.find_spec(BVC_MODULE) is None, reason="the bvc extra is not installed"
+)
+def test_bvc_exports_are_usable_from_a_job_thread() -> None:
+    """Console mode runs the setup function on a job thread, where plugins can't register."""
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        bvc, prewarm = executor.submit(lambda: (murf.BVC, murf.prewarm_bvc)).result()
+
+    assert callable(bvc)
+    assert callable(prewarm)
 
 
+@pytest.mark.usefixtures("without_bvc_exports")
 def test_bvc_exports_resolve_from_bvc_package(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = types.ModuleType(BVC_MODULE)
 
@@ -45,6 +53,7 @@ def test_bvc_exports_resolve_from_bvc_package(monkeypatch: pytest.MonkeyPatch) -
     assert murf.prewarm_bvc is fake_prewarm
 
 
+@pytest.mark.usefixtures("without_bvc_exports")
 def test_missing_bvc_package_gives_install_hint(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, BVC_MODULE, None)  # makes the import fail
 
