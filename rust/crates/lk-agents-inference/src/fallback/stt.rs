@@ -36,6 +36,7 @@ type InputProbe = (u64, Arc<dyn StreamInput<AudioFrame>>);
 /// installed by a later failover still gets it (the reference's hole at `stt:363-365`).
 /// Sinks are called with no lock held: a host STT's sink takes the GIL.
 pub struct InputTee {
+    stop: CancellationToken,
     main: Mutex<Option<Arc<dyn StreamInput<AudioFrame>>>>,
     probes: Mutex<Vec<InputProbe>>,
     next_id: AtomicU64,
@@ -66,6 +67,7 @@ struct Preroll {
 impl Default for InputTee {
     fn default() -> Self {
         InputTee {
+            stop: CancellationToken::new(),
             main: Mutex::new(None),
             probes: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(0),
@@ -159,6 +161,15 @@ impl InputTee {
 
     pub fn dropped_preroll_frames(&self) -> u64 {
         self.preroll.lock().dropped_frames
+    }
+
+    fn drained(&self) -> bool {
+        let preroll = self.preroll.lock();
+        preroll.ended
+            && !preroll
+                .pending
+                .iter()
+                .any(|item| matches!(item, PreFrame::Audio(_) | PreFrame::Head(_)))
     }
 
     fn clear_main(&self) {
@@ -304,6 +315,17 @@ impl Backend for SttBackend {
     type Req = SttReq;
 
     type Session = SttSession;
+
+    fn live_input_stop(req: &SttReq) -> Option<&CancellationToken> {
+        match req {
+            SttReq::Stream { tee, .. } => Some(&tee.stop),
+            SttReq::Batch { .. } => None,
+        }
+    }
+
+    fn input_drained(req: &SttReq) -> bool {
+        matches!(req, SttReq::Stream { tee, .. } if tee.drained())
+    }
 
     fn resource_id(&self) -> lk_agents_abi::resources::ResourceId {
         super::backend_resource(self.inner.as_ref(), self.inner.instance_id())
@@ -672,7 +694,7 @@ impl Stt for FallbackStt {
         let language = language.cloned();
         let cx = cx.clone();
         Box::pin(async move {
-            let tee = InputTee::new();
+            let tee = Arc::new(InputTee { stop: self.chain.request_stop(), ..Default::default() });
             let opened = self.chain.clock().now();
             let offset =
                 start_time_offset.map(|start_time_offset| LegOffset { start_time_offset, opened });
@@ -683,7 +705,8 @@ impl Stt for FallbackStt {
                 slot: RecoveryMode::Streaming,
             };
             let leg = Arc::new(SttLeg { tee: Arc::clone(&tee) });
-            let source = self.chain.serve_stream(req, call, leg, |_, _| {}, ());
+            let source =
+                self.chain.serve_stream(req, call, leg, |_, _| {}, tee.stop.clone().drop_guard());
             Ok(Some(lk_agents_abi::DuplexStream::new(
                 Box::new(TeeSink(tee)) as SttSink,
                 Box::new(source) as SttSource,
@@ -711,14 +734,12 @@ impl ServeAttempt<SttBackend, SpeechEvent> for SttLeg {
                 unreachable!("a Stream request opens Stream")
             };
             let mut outcome = forward(&chain, index, source.as_mut(), &stop, tx, |_| true).await;
-            // A live tee forwards only new audio, so switching cannot duplicate a transcript.
-            // After end_input there is no more audio to serve. Preserve the original error.
-            if let Attempt::Failed { produced_output, .. } = &mut outcome {
-                *produced_output &= self.tee.preroll.lock().ended;
-            }
-            // The dead stream leaves the tee before the next entry installs its own.
             self.tee.clear_main();
             source.close(chain.clock().now().saturating_add(HOST_TEARDOWN_TIMEOUT)).await;
+            // A replacement gets only new audio. Once input drains, keep the original error.
+            if let Attempt::Failed { produced_output, .. } = &mut outcome {
+                *produced_output &= self.tee.drained();
+            }
             outcome
         })
     }

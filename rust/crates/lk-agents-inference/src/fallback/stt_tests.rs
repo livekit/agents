@@ -115,6 +115,7 @@ struct SttSess {
     flushes: AtomicUsize,
     ended: AtomicBool,
     closed: AtomicBool,
+    close_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// Events this session handed to whoever was draining it.
     emitted: AtomicUsize,
 }
@@ -155,6 +156,10 @@ impl StreamOutput<SpeechEvent> for SttSessSource {
     }
     fn close(mut self: Box<Self>, _deadline: Ts) -> BoxFuture<'static, Closed> {
         Box::pin(async move {
+            let gate = self.sess.close_gate.lock().take();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             self.sess.closed.store(true, Ordering::SeqCst);
             self.rx.close();
             Closed::Clean
@@ -425,10 +430,14 @@ async fn live_audio_moves_to_the_backup_after_a_delivered_transcript() {
     primary.send(0, Ok(speech(SpeechEventType::FinalTranscript, "hello")));
     let first = within("primary transcript", source.next()).await.unwrap().unwrap();
     assert_eq!(first.best_alternative().unwrap().text, "hello");
+    let closing = Arc::new(tokio::sync::Notify::new());
+    *primary.sess(0).close_gate.lock() = Some(closing.clone());
     primary.send(0, Err(boom("socket died")));
-
+    until("primary teardown", || primary.sess(0).close_gate.lock().is_none()).await;
+    sink.push(frame(2)).expect("frame during teardown");
+    closing.notify_one();
     until("backup to open", || backup.sessions() == 1).await;
-    sink.push(frame(2)).expect("second frame");
+    until("primary probe", || primary.sessions() == 2).await;
     sink.end_input();
     let session = backup.sess(0);
     until("backup input to finish", || session.ended.load(Ordering::SeqCst)).await;
@@ -442,6 +451,87 @@ async fn live_audio_moves_to_the_backup_after_a_delivered_transcript() {
     assert!(within("clean end", source.next()).await.unwrap().is_none());
     source.close(NO_DEADLINE).await;
     fb.aclose();
+}
+
+#[tokio::test]
+async fn each_stream_can_probe_an_unavailable_primary() {
+    let primary = DuplexStt::new("primary", 1);
+    let backup = DuplexStt::new("backup", 0);
+    let fb = stt_chain(vec![primary.clone(), backup.clone()]);
+    for i in 0..2 {
+        let (sink, mut source) = fb
+            .stream(&lk_agents_abi::telemetry::Cx::NONE, None, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .split();
+        until("backup and probe", || backup.sessions() == i + 1 && primary.sessions() == i + 1)
+            .await;
+        sink.push(frame(1)).unwrap();
+        until("fresh probe hears audio", || !primary.sess(i).frames.lock().is_empty()).await;
+        if i == 0 {
+            sink.end_input();
+            backup.end(i);
+            assert!(within("EOF", source.next()).await.unwrap().is_none());
+        }
+        source.close(NO_DEADLINE).await;
+    }
+    for i in 0..2 {
+        until("probe closed", || primary.sess(i).closed.load(Ordering::SeqCst)).await;
+    }
+    fb.aclose();
+}
+
+#[tokio::test]
+async fn ending_during_backoff_requires_audio_to_retry() {
+    for buffered in [false, true] {
+        let primary = DuplexStt::new("primary", 0);
+        let clock = Arc::new(lk_agents_abi::VirtualClock::new());
+        let (_, spawner, observer) = parts();
+        let fb = FallbackStt::new(
+            vec![primary.clone()],
+            ChainPolicy::stt_defaults(),
+            clock.clone(),
+            spawner,
+            observer,
+        )
+        .unwrap();
+        let (sink, mut source) = fb
+            .stream(&lk_agents_abi::telemetry::Cx::NONE, None, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .split();
+        until("primary open", || primary.sessions() == 1).await;
+        primary.send(0, Ok(speech(SpeechEventType::InterimTranscript, "hel")));
+        assert!(within("interim", source.next()).await.unwrap().is_some());
+        primary.send(0, Err(boom("lost connection")));
+        until("backoff", || !fb.chain().is_available(0)).await;
+        if buffered {
+            sink.push(frame(2)).unwrap();
+        }
+        sink.flush().unwrap();
+        sink.end_input();
+        clock.advance(std::time::Duration::from_secs(6));
+        if buffered {
+            until("retry received EOF", || {
+                primary.sessions() >= 2 && primary.sess(1).ended.load(Ordering::SeqCst)
+            })
+            .await;
+            assert_eq!(primary.sessions(), 2, "no simultaneous probe");
+            assert_eq!(primary.sess(1).frames.lock().len(), 1);
+            primary.send(1, Ok(speech(SpeechEventType::FinalTranscript, "hello")));
+            primary.end(1);
+            assert!(within("final", source.next()).await.unwrap().is_some());
+            assert!(within("EOF", source.next()).await.unwrap().is_none());
+        } else {
+            let error = within("original error", source.next()).await.unwrap_err();
+            assert_eq!(error.message(), "lost connection");
+            assert_eq!(primary.sessions(), 1);
+        }
+        source.close(NO_DEADLINE).await;
+        fb.aclose();
+    }
 }
 
 // Catches: the streaming drain never marking the serving entry, or an exhaustion error not naming

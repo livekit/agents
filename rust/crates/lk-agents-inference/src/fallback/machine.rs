@@ -223,6 +223,14 @@ impl ChainRequest {
         }
     }
 
+    pub(super) fn last_failure(&self) -> Option<&ProviderError> {
+        self.failures.last()
+    }
+
+    pub(super) fn will_attempt(&self, index: usize) -> bool {
+        self.entries[self.cursor..].iter().any(|entry| entry.0 == index)
+    }
+
     pub fn handle(&mut self, event: ChainEvent, now: Ts) -> Vec<FallbackChainEffect> {
         if matches!(self.phase, Phase::Finished) {
             return Vec::new();
