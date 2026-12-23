@@ -1,0 +1,23 @@
+examples/frontdesk/main.py
+  s_88b3bc58345f45::t_0c1b0446409c08 10-11,13-14
+python/livekit-agents/livekit/agents/__main__.py
+  s_88b3bc58345f45::t_b38f0f31f1c7c8 4,10,32-35
+tests/host/test_cli_entrypoint.py
+  s_88b3bc58345f45::t_fbcbb6eaa85196 1-30
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f86d61829473138ce566c8faa0062d2c7a74bfa4",
+  "prompts": {},
+  "sessions": {
+    "s_88b3bc58345f45": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2996c-56cf-75e3-8a6b-9d1d1d8619e1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
