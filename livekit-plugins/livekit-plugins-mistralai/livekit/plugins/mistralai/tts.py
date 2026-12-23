@@ -5,6 +5,7 @@ import base64
 import contextlib
 import json
 import os
+import time
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -214,11 +215,12 @@ class TTS(tts.TTS):
             await asyncio.gather(*self._closing_ws, return_exceptions=True)
         await super().aclose()
 
-    async def _acquire(self, timeout: float) -> RealtimeSpeechConnection:
+    async def _acquire(self, timeout: float) -> tuple[RealtimeSpeechConnection, float, bool]:
+        started = time.perf_counter()
         while True:
             conn = await self._pool.get(timeout=timeout)
             if not conn.is_closed and conn._websocket.state is State.OPEN:
-                return conn
+                return conn, time.perf_counter() - started, self._pool.last_connection_reused
             self._pool.remove(conn)
 
     def _discard(self, conn: RealtimeSpeechConnection) -> None:
@@ -363,7 +365,9 @@ class SynthesizeStream(tts.SynthesizeStream):
             return
 
         try:
-            conn = await self._tts._acquire(self._conn_options.timeout)
+            conn, acquire_s, reused = await self._tts._acquire(self._conn_options.timeout)
+            self._acquire_time = acquire_s
+            self._connection_reused = reused
             try:
                 await self._synthesize(conn, text, output_emitter)
             except BaseException:
@@ -417,8 +421,8 @@ class SynthesizeStream(tts.SynthesizeStream):
             else:
                 text = await self._next_text(until_flush=True) if split else None
 
-        output_emitter.end_segment()
         self._set_token_usage(input_tokens=input_tokens, output_tokens=output_tokens)
+        output_emitter.end_segment()
 
     async def _next_text(self, *, until_flush: bool) -> str | None:
         """The next text to synthesize, or None when the segment (with `until_flush`) or the
