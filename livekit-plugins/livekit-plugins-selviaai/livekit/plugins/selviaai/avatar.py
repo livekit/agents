@@ -297,7 +297,23 @@ class AvatarSession(BaseAvatarSession):
             # not awaited: it is over only once somebody has subscribed to the track
             self._agent_voice_atask = asyncio.create_task(voice.start())
             self._agent_voice = voice
+            agent.once("close", self._close_agent_voice)
         agent.output.replace_audio_tail(self._agent_voice)
+        # What is left of a reply that was cut off would come at the avatar's sample rate, and with
+        # a gap: the sound it had received ahead is gone.
+        if agent.agent_state == "speaking":
+            agent.interrupt(force=True)
+
+    def _close_agent_voice(self, _: Any) -> None:
+        async def close(voice: _ParticipantAudioOutput, start: asyncio.Task[None]) -> None:
+            await utils.aio.cancel_and_wait(start)
+            await voice.aclose()
+
+        assert isinstance(self._agent_voice, _ParticipantAudioOutput)
+        assert self._agent_voice_atask is not None
+        self._agent_voice_atask = asyncio.create_task(
+            close(self._agent_voice, self._agent_voice_atask)
+        )
 
     def _on_agent_session_close(self, _: Any) -> None:
         # the job may stay in the room for a while; an avatar without an agent has nothing to say

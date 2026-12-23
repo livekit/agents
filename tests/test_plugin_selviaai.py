@@ -94,6 +94,12 @@ class FakeAgentSession(rtc.EventEmitter[str]):
     def __init__(self) -> None:
         super().__init__()
         self.output = AgentOutput(lambda: None, lambda: None, lambda: None)
+        self.agent_state = "thinking"
+        self.interrupted = 0
+
+    def interrupt(self, *, force: bool) -> None:
+        assert force  # also a reply that visitors can't interrupt
+        self.interrupted += 1
 
 
 class FakeSound(AudioOutput):
@@ -101,10 +107,13 @@ class FakeSound(AudioOutput):
 
     def __init__(self, *_: Any, **__: Any) -> None:
         super().__init__(label="fake", capabilities=AudioOutputCapabilities(pause=False))
-        self.started = False
+        self.started = self.closed = False
 
     async def start(self) -> None:
         self.started = True
+
+    async def aclose(self) -> None:
+        self.closed = True
 
     async def capture_frame(self, frame: rtc.AudioFrame) -> None: ...
 
@@ -306,13 +315,14 @@ async def test_close_does_not_wait_for_a_start_that_hangs(
 
 
 @pytest.mark.parametrize("agent_first", [False, True])
-@pytest.mark.parametrize("closed_by_app", [False, True])
+@pytest.mark.parametrize(("closed_by_app", "speaking"), [(False, True), (True, False)])
 async def test_agent_goes_on_with_its_own_voice(
     avatar: selviaai.AvatarSession,
     fake_api: FakeAPI,
     caplog: pytest.LogCaptureFixture,
     agent_first: bool,
     closed_by_app: bool,
+    speaking: bool,
 ) -> None:
     fake_api.answers.append(STARTED)
     agent = FakeAgentSession()
@@ -321,6 +331,8 @@ async def test_agent_goes_on_with_its_own_voice(
         agent.output.audio = own
     room = await _start(avatar, agent)
     assert isinstance(agent.output.audio, AvatarSound)
+    if speaking:
+        agent.agent_state = "speaking"
 
     if closed_by_app:
         await avatar.aclose()
@@ -336,8 +348,15 @@ async def test_agent_goes_on_with_its_own_voice(
     assert isinstance(agent.output.audio, AgentTrack)
     assert (agent.output.audio is own) == agent_first
     assert agent.output.audio.started != agent_first  # its own track is in the room already
+    assert agent.interrupted == speaking  # only a reply that was cut off
+
     await avatar.aclose()
-    assert _no_listeners(agent) and not any(room._events.values())
+    assert not any(room._events.values())
+    agent.emit("close", None)
+    if avatar._agent_voice_atask:
+        await avatar._agent_voice_atask
+    assert agent.output.audio.closed != agent_first  # LiveKit closes the track it has made
+    assert _no_listeners(agent)
 
 
 async def test_sound_output_set_by_the_app_is_kept(
