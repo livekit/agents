@@ -1,0 +1,41 @@
+rust/crates/lk-agents-net/src/a2a_client/authority.rs
+  s_88b3bc58345f45::t_2f6143ecec3ec5 19,71
+rust/crates/lk-agents-net/src/a2a_client/mod.rs
+  s_88b3bc58345f45::t_396c05748c8a3d 93
+rust/crates/lk-agents-net/src/dev_token.rs
+  s_88b3bc58345f45::t_6fb79de66b2269 1,7,11,18-19,23,25-28,32,36-38,42-50,93,106,110-111,119-127,167,169,187
+rust/crates/lk-agents-net/src/dev_token_tests.rs
+  s_88b3bc58345f45::t_91b8b929bb6e5a 6,12,42,48,55,57-59,67,70-72,83,90-94,96-98,105-108
+rust/crates/lk-agents-runtime/src/delegation/remote/configuration.rs
+  s_88b3bc58345f45::t_d85b924dc6f5cd 108-109,120,123
+rust/crates/lk-agents-runtime/src/delegation/remote/configuration_tests.rs
+  s_88b3bc58345f45::t_9ac4d064524432 9
+rust/crates/lk-agents-runtime/src/delegation/remote/control.rs
+  s_88b3bc58345f45::t_eb247f629b9eeb 297,371-372
+rust/crates/lk-agents-runtime/src/delegation/remote/driver_tests.rs
+  s_88b3bc58345f45::t_a09cc273d02944 24
+rust/crates/lk-agents-runtime/src/delegation/remote/mod.rs
+  s_88b3bc58345f45::t_d5b228bcbb0a76 171,178,892,1124,1147-1149,1153-1157,1164,1170,1172-1173
+rust/crates/lk-agents-storage/src/backends/agentdb/mod.rs
+  s_88b3bc58345f45::t_627e6ac6f43e5d 272-274,278-279,511-514,519,548-549
+rust/crates/lk-agents-storage/src/storage.rs
+  s_88b3bc58345f45::t_d47e024c40fcf9 360-361,363-369,372
+tests/host/test_dev_tokens.py
+  s_88b3bc58345f45::t_6b66b4f5cee8b6 1,7,9,11,18-20,23,25-26,29-30,44,48-49,69-70
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c62438925a6844ad0122b4b12ce1632fa18152ce",
+  "prompts": {},
+  "sessions": {
+    "s_88b3bc58345f45": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2996c-56cf-75e3-8a6b-9d1d1d8619e1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
