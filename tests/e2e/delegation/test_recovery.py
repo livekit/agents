@@ -324,6 +324,21 @@ async def test_a3_an_invalid_routing_choice_keeps_the_question_pending(
         assert await flight.received() == [BOOK_FLIGHT, "Tuesday for the flight"]
 
 
+async def test_an_answer_the_model_sends_without_its_task_id_reaches_the_asking_task(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.backend("flights")
+    async with delegation.call() as call:
+        flight = await flight_on_call(call, flights)
+        await flight.ask(DEPART)
+        assert await call.hear() == DEPART
+
+        delegation.override(FRONTEND, {"start": "flights", "request": "Tuesday"})
+        await call.say("Tuesday", answers=flight)
+        assert await flight.received() == [BOOK_FLIGHT, "Tuesday"]
+        assert list(flights.tasks.values()) == [flight]
+
+
 async def test_a4_one_turn_answers_a_question_and_starts_other_work(delegation: Delegation) -> None:
     flights, taxis = delegation.backend("flights"), delegation.backend("taxis")
     async with delegation.call() as call:

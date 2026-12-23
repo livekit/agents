@@ -16,7 +16,7 @@ uv run --no-sync pytest tests/e2e/delegation/test_call.py --e2e -k q7
 uv run --no-sync pytest tests/e2e/delegation/test_{call,backends,text,recovery}.py --e2e
 ```
 
-Each scenario owns its processes, ports and directories, so scenarios run in parallel. A scenario takes about 13 s on its own (5 to 28 s) and there are 121, so the four files take about 28 minutes one after another; `-n 8` runs them in about 5 minutes. Add `--basetemp <dir>` to keep every process log in a known place.
+Each scenario owns its processes, ports and directories, so scenarios run in parallel. A scenario takes about 13 s on its own (5 to 28 s) and there are 126, so the four files take about 28 minutes one after another; `-n 8` runs them in about 5 minutes. Add `--basetemp <dir>` to keep every process log in a known place.
 
 The run ends with a `delegation scenarios` table of file, case ID, name, result and a `choice` scenario's stated choice; `error` means setup or teardown failed, such as a scripted model that could not act after the test body ended or an unused override.
 

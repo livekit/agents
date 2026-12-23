@@ -402,6 +402,31 @@ async def test_q6_an_answer_to_a_canceled_tasks_question_is_explained(
         assert list(flights.tasks.values()) == [flight]
 
 
+@pytest.mark.parametrize("inbox", ["queue", "live"])
+async def test_q6_an_answer_to_a_completed_tasks_question_is_explained(
+    delegation: Delegation, inbox: Inbox
+) -> None:
+    flights = delegation.backend("flights", inbox=inbox)
+    async with delegation.call() as call:
+        await call.say("Book a flight to Lisbon", starts=flights)
+        flight = await flights.task()
+        await flight.ask("Which day would you like to fly out?")
+        assert await call.hear() == "Which day would you like to fly out?"
+        # the side question goes to the task, whose backend completes it with the side answer
+        await call.say("Which days have seats?", changes=flight)
+        await flight.finish("Tuesday and Friday have seats.")
+        assert await call.hear() == "Tuesday and Friday have seats."
+
+        await call.say("Tuesday", answers=flight)
+        # what the frontend's model has to explain from
+        await delegation.told(FRONTEND, "the task has ended")
+        assert await flight.received(now=True) == [
+            "Book a flight to Lisbon",
+            "Which days have seats?",
+        ]
+        assert list(flights.tasks.values()) == [flight]
+
+
 async def test_q7_a_cut_off_question_is_asked_again(delegation: Delegation) -> None:
     flights = delegation.backend("flights")
     async with delegation.call() as call:
@@ -620,6 +645,32 @@ async def test_r1_a_result_waits_for_the_person_to_finish_speaking(delegation: D
         assert call.talked_over() == []
 
 
+async def test_r1_the_reply_to_a_turn_knows_the_result_that_arrived_before_it(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.backend("flights")
+    breakfast = (
+        "Breakfast is included every morning, from seven until half past ten, in the restaurant "
+        "on the ground floor, and on Sundays it is served until noon."
+    )
+    async with delegation.call() as call:
+        await call.say("Book a flight to Lisbon", starts=flights)
+        flight = await flights.task()
+        await call.say("Is breakfast included?", reply=breakfast)
+        speech = await call.hearing()
+        # the result arrives while the frontend speaks, so it cannot be presented yet
+        await flight.finish("Your flight to Lisbon is booked.")
+        await flight.reached("completed")
+        await speech.heard("from seven until half past ten")
+
+        # a model that is shown the result says it
+        delegation.override(
+            FRONTEND, "Yes, it is booked.", shown="Your flight to Lisbon is booked."
+        )
+        await call.say("Is my flight booked?", reply="I'm still checking.")
+        assert await call.hear() == "Yes, it is booked."
+
+
 async def test_r2_two_results_ready_together_are_presented_together(delegation: Delegation) -> None:
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:
@@ -660,6 +711,22 @@ async def test_r3_a_cut_off_result_is_not_replayed_whole(delegation: Delegation)
         await call.say("What time does it leave?", reply="It leaves at nine.")
         assert await call.hear() == "It leaves at nine."
         await call.hears_nothing(3.0)
+
+
+async def test_r3_a_result_cut_off_before_its_first_word_is_still_heard(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.backend("flights")
+    async with delegation.call() as call:
+        await call.say("Book a flight to Lisbon", starts=flights)
+        flight = await flights.task()
+        await flight.finish("Your flight to Lisbon is booked.")
+
+        # the frontend's model is presenting the result, and none of it has played
+        await delegation.told(FRONTEND, "Your flight to Lisbon is booked.")
+        await call.say("Is breakfast included?", reply="Breakfast is included.")
+        assert await call.hear() == "Breakfast is included."
+        assert await call.hear() == "Your flight to Lisbon is booked."
 
 
 async def test_r4_a_backend_keeps_working_after_the_call_ends(delegation: Delegation) -> None:
