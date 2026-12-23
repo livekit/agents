@@ -364,10 +364,12 @@ configuration. The process tuning flags are `--max-retry`, `--http-proxy`,
 `forkserver`), `--initialize-process-timeout`, `--shutdown-process-timeout` and
 `--session-end-timeout`.
 
-`console` requires `--connect-addr`. By default it starts a simulated voice job and
-accepts `--record`. To connect to a local A2A handler, pass `--endpoint <name>`.
-The endpoint name must match a handler on the server. You cannot combine
-`--endpoint` with `--record`.
+`console` requires `--connect-addr`. By default it starts a simulated voice job on a
+[new thread](threads.md#calls) and accepts `--record`. The worker keeps its local
+endpoints available for delegation until the job exits.
+
+To connect to a local A2A handler directly, pass `--endpoint <name>`. The endpoint
+name must match a handler on the server. You cannot combine `--endpoint` with `--record`.
 
 Both commands operate on the server supplied to `cli.run_app(server)`. Help and invalid
 arguments are handled before starting that server. The launcher has no `download-files` command.

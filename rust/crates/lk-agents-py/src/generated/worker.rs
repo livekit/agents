@@ -1449,8 +1449,19 @@ impl ServerRuntime {
         })
     }
 
-    /// A job in `room` with no dispatch: the console's, a notebook's.
-    #[pyo3(signature = (room, *, fake_job, agent_identity = None, room_info = None, token = None))]
+    /// Stop admitting jobs and wait for active jobs without draining the server's endpoints.
+    fn join_jobs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let this = ::std::sync::Arc::clone(&self.0);
+        crate::py_calls::future_into_py(py, async move {
+            let () = <ServerRuntimeImpl as ::lk_agents_abi::worker::server_host::ServerRuntime>::join_jobs(&this, )
+                .await;
+            Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
+        })
+    }
+
+    /// A job in `room` without a dispatch. Passing console storage gives it a fresh thread.
+    #[pyo3(signature = (room, *, fake_job, agent_identity = None, room_info = None, token = None, console_storage = None))]
     fn simulate_job<'py>(
         &self,
         py: Python<'py>,
@@ -1460,11 +1471,27 @@ impl ServerRuntime {
         #[pyo3(from_py_with = _extract_server_runtime_simulate_job_room_info)]
         room_info: ServerRuntimeSimulateJobRoomInfoInput,
         token: ::std::option::Option<::std::string::String>,
+        console_storage: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
+        let console_storage = console_storage
+            .map(|v| {
+                crate::py_objects::native::<dyn ::lk_agents_abi::storage::StorageNamespace>(
+                    v.as_any(),
+                )
+                .and_then(|native| {
+                    native.ok_or_else(|| {
+                        ::pyo3::exceptions::PyTypeError::new_err(concat!(
+                            "console_storage",
+                            ": expected a native Storage"
+                        ))
+                    })
+                })
+            })
+            .transpose()?;
         let this = ::std::sync::Arc::clone(&self.0);
         crate::py_calls::future_into_py(py, async move {
-            let () = <ServerRuntimeImpl as ::lk_agents_abi::worker::server_host::ServerRuntime>::simulate_job(&this, room, fake_job, agent_identity, room_info, token)
+            let () = <ServerRuntimeImpl as ::lk_agents_abi::worker::server_host::ServerRuntime>::simulate_job(&this, room, fake_job, agent_identity, room_info, token, console_storage)
                 .await.map_err(|e: ::lk_agents_abi::worker::ipc_host::WorkerError| <::lk_agents_abi::worker::ipc_host::WorkerError as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
         })

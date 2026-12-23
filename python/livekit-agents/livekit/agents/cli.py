@@ -321,7 +321,20 @@ def _run_console(
                     logger.error("console endpoint %r failed: %s", endpoint, exc, exc_info=exc)
                     exit_code = 1
                 return
-            await server._simulate_job("console-room", agent_identity="console", fake_job=True)
+            runtime = server._ensure_runtime()
+            try:
+                await runtime.simulate_job(
+                    "console-room",
+                    agent_identity="console",
+                    fake_job=True,
+                    console_storage=server._ensure_storage().threads,
+                )
+            except Exception as exc:
+                logger.error("console job failed: %s", exc, exc_info=exc)
+                exit_code = 1
+                return
+            # The voice job can still call A2A endpoints on this worker until it exits.
+            await runtime.join_jobs()
             await server._drain(None)
         finally:
             shutdown.begin()

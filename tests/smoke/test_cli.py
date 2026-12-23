@@ -11,8 +11,11 @@ from pathlib import Path
 
 import certifi
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from livekit.agents import Agent, VoiceSession
+from livekit.agents.storage import SQLiteStorage
 from livekit.protocol.agent_pb.agent_session import SessionRequest
 from tests.fakes import FakeLLM
 
@@ -44,6 +47,36 @@ async def entrypoint(ctx):
     await session.say("Hello from the console.")
     await session.aclose()
     ctx.shutdown()
+
+if __name__ == "__main__":
+    cli.run_app(server)
+"""
+
+DELEGATING_AGENT_MODULE = """
+from pathlib import Path
+from livekit.agents import Agent, AgentServer, VoiceSession, cli
+from livekit.agents.a2a import AgentClient
+from livekit.agents.storage import SQLiteStorage
+from tests.fakes import FakeTTS
+
+server = AgentServer(agent_name="desk", storage=SQLiteStorage(directory=Path(__file__).parent))
+
+@server.a2a_session(endpoint="backend", description="Check availability")
+async def backend(ctx):
+    return "Monday at two."
+
+@server.rtc_session()
+async def entrypoint(ctx):
+    session = VoiceSession(tts=FakeTTS(streaming=False))
+    await session.start(Agent(instructions="Help with bookings."))
+    client = AgentClient(backend.delegation_url())
+    try:
+        updates = [update async for update in await client.send("Any openings?")]
+        await session.say(updates[-1].text)
+    finally:
+        await client.aclose()
+        await session.aclose()
+        ctx.shutdown()
 
 if __name__ == "__main__":
     cli.run_app(server)
@@ -116,6 +149,133 @@ async def test_console_command_runs_a_call_and_exits(
 
     assert status == 0
     assert console.assistant_texts() == ["Hello from the console."]
+
+
+async def test_console_voice_job_can_call_an_endpoint_on_its_worker(
+    console: ConsolePeer,
+    agent_module: Callable[[str], Path],
+    no_livekit_credentials: None,
+    agent_env: dict[str, str],
+) -> None:
+    agent = agent_module(DELEGATING_AGENT_MODULE)
+
+    status = await run_console(agent, console, agent_env)
+
+    assert status == 0
+    assert console.assistant_texts() == ["Monday at two."]
+
+
+CONSOLE_KEYS = {"LIVEKIT_API_KEY": "console-key", "LIVEKIT_API_SECRET": "console-secret-" * 3}
+
+BOUND_CONSOLE_AGENT_MODULE = """
+from pathlib import Path
+
+from livekit.agents import APIConnectOptions, Agent, AgentServer, VoiceSession, cli
+from livekit.agents.a2a import RemoteAgent
+from livekit.agents.storage import SQLiteStorage
+from tests.fakes import FakeLLM, last_input, tool_call, until
+
+storage = SQLiteStorage(directory=Path(__file__).with_name("threads"))
+server = AgentServer(agent_name="desk", storage=storage)
+
+@server.a2a_session(endpoint="weather", description="Look up the weather.", partition_key="weather")
+async def weather(ctx):
+    return "Sunny in " + ctx.message.text_content
+
+def reply(history):
+    if last_input(history) == "Weather?":
+        return tool_call("weather", request="Paris")
+    for item in history.items:
+        if item.type == "function_call_output" and "Sunny" in item.output:
+            return item.output
+    return "Checking."
+
+@server.rtc_session()
+async def entrypoint(ctx):
+    remote = RemoteAgent(weather, conn_options=APIConnectOptions(max_retry=0))
+    session = VoiceSession(context=ctx.store.bind(), llm=FakeLLM(reply))
+    await session.start(Agent(instructions="Check the weather.", tools=[remote.as_tool()]))
+    await session.generate_reply(user_input="Weather?")
+    await until(
+        lambda: any(i.type == "message" and i.text_content == "Sunny in Paris" for i in session.history.items),
+        "no delegated answer",
+    )
+    await session.aclose()
+    ctx.shutdown()
+
+if __name__ == "__main__":
+    cli.run_app(server)
+"""
+
+
+@pytest.mark.parametrize("with_keys", [False, True], ids=["offline", "signed"])
+async def test_console_thread_is_shared_only_with_a_signed_delegate(
+    console: ConsolePeer,
+    agent_module: Callable[[str], Path],
+    no_livekit_credentials: None,
+    agent_env: dict[str, str],
+    with_keys: bool,
+) -> None:
+    """A local delegate can answer with or without keys. Sharing the call's thread needs a grant."""
+    agent = agent_module(BOUND_CONSOLE_AGENT_MODULE)
+    if with_keys:
+        agent_env.update(CONSOLE_KEYS, LIVEKIT_URL="ws://127.0.0.1:7880")
+    assert await run_console(agent, console, agent_env) == 0
+    assert "Sunny in Paris" in console.assistant_texts()
+
+    storage = SQLiteStorage(directory=agent.with_name("threads"))
+    try:
+        threads = (await storage.threads.list_threads()).threads
+        assert {thread.scope for thread in threads} == {"console"}
+        partitions = []
+        for thread in threads:
+            page = await storage.threads.get_thread_items(thread.thread_id)
+            partitions.append({item.agent for item in page.items})
+        if with_keys:
+            assert partitions == [{"default", "weather"}]
+        else:
+            assert len(partitions) == 2
+            assert {"default"} in partitions and {"weather"} in partitions
+    finally:
+        await storage.aclose()
+
+
+AGENTDB_AGENT_MODULE = """
+from livekit.agents import AgentServer, cli
+from livekit.agents.storage import AgentDBStorage
+
+server = AgentServer(storage=AgentDBStorage())
+
+@server.rtc_session()
+async def entrypoint(ctx):
+    ctx.shutdown()
+
+if __name__ == "__main__":
+    cli.run_app(server)
+"""
+
+
+@pytest.mark.parametrize("status", [403, 200], ids=["refused", "missing-thread"])
+async def test_console_fails_if_it_cannot_create_the_call_thread(
+    console: ConsolePeer,
+    agent_module: Callable[[str], Path],
+    no_livekit_credentials: None,
+    agent_env: dict[str, str],
+    status: int,
+) -> None:
+    """An unsuccessful create must not silently start a threadless job or fall back to SQLite."""
+    scopes: list[str] = []
+
+    async def create(request: web.Request) -> web.Response:
+        scopes.append((await request.json())["scope"])
+        return web.json_response({}, status=status)
+
+    app = web.Application()
+    app.router.add_post("/v0/projects/p_/threads", create)
+    async with TestServer(app) as server:
+        agent_env.update(CONSOLE_KEYS, LIVEKIT_URL=str(server.make_url("/")))
+        assert await run_console(agent_module(AGENTDB_AGENT_MODULE), console, agent_env) == 1
+    assert scopes == ["console"]
 
 
 async def test_console_runs_where_the_main_thread_has_no_event_loop(
@@ -241,6 +401,18 @@ async def chat(ctx):
 if __name__ == "__main__":
     cli.run_app(server)
 """
+
+
+async def test_console_without_a_voice_entrypoint_exits_nonzero(
+    console: ConsolePeer,
+    agent_module: Callable[[str], Path],
+    no_livekit_credentials: None,
+    agent_env: dict[str, str],
+) -> None:
+    status = await run_console(agent_module(TEXT_AGENT_MODULE), console, agent_env)
+
+    assert status == 1
+    assert not console.connected.is_set()
 
 
 async def test_console_endpoint_keeps_one_thread_without_a_voice_job(

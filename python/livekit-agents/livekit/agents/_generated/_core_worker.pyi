@@ -14,7 +14,7 @@ from livekit.agents.ipc import JobLauncher
 from livekit.agents.ipc.child import _JobProc
 from livekit.agents.worker import _ServerCallbacks
 
-from .._core import _core_A2ADoor
+from .._core import Storage, _core_A2ADoor
 from .job_records import RunningJobInfo
 from .worker_endpoint import ExchangeEvent, ExchangeMessage, RequestHead
 from .worker_ipc import JobRunnerOptions, JobStatus, StartJob
@@ -337,6 +337,8 @@ class ServerRuntime:
     async def drain(self, timeout: float | None = None) -> None:
         """`None` (or `0`) waits without a deadline; past it raises `TimeoutError`."""
     async def aclose(self) -> None: ...
+    async def join_jobs(self) -> None:
+        """Stop admitting jobs and wait for active jobs without draining the server's endpoints."""
     async def simulate_job(
         self,
         room: str,
@@ -345,5 +347,6 @@ class ServerRuntime:
         agent_identity: str | None = None,
         room_info: bytes | bytearray | memoryview | list[int] | None = None,
         token: str | None = None,
+        console_storage: Storage | None = None,
     ) -> None:
-        """A job in `room` with no dispatch: the console's, a notebook's."""
+        """A job in `room` without a dispatch. Passing console storage gives it a fresh thread."""
