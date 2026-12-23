@@ -376,10 +376,13 @@ class SpeechStream(stt.SpeechStream):
             num_channels=1,
             samples_per_channel=opts.sample_rate // 10,
         )
-        # Audio sent but not transcribed yet, and the offsets in it where a segment
-        # ended. A session the server ends early gets it again on the next session.
+        # Audio sent but not transcribed yet: a session the server ends early gets it
+        # again on the next session. Positions are byte offsets in all the audio this
+        # stream sent, so dropping old audio never shifts them.
         self._held_audio = bytearray()
-        self._held_segment_ends: deque[int] = deque()
+        self._held_from = 0  # position of the first held byte
+        self._transcribed_to = 0  # transcripts cover the audio before this position
+        self._held_segment_ends: deque[int] = deque()  # ends not transcribed yet
         self._reset_session_state()
 
     def _reset_session_state(self) -> None:
@@ -627,13 +630,12 @@ class SpeechStream(stt.SpeechStream):
         self._segment_audio = True
         await self._write(ws, audio)
 
-    async def _end_segment(self, ws: aiohttp.ClientWebSocketResponse, *, hold: bool = True) -> None:
+    async def _end_segment(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         """Ask for the open segment's transcript, when audio was sent since the last."""
         if not self._segment_audio:
             return
         self._segment_audio = False
-        if hold and self._held_audio:
-            self._held_segment_ends.append(len(self._held_audio))
+        self._held_segment_ends.append(self._held_from + len(self._held_audio))
         await self._write(ws, _END_SEGMENT)
 
     def _hold(self, audio: bytes) -> None:
@@ -641,26 +643,36 @@ class SpeechStream(stt.SpeechStream):
         self._held_audio += audio
         excess = len(self._held_audio) - int(_MAX_HELD_AUDIO_S * self._opts.sample_rate) * 2
         if excess > 0:
-            self._release_held_audio(excess)
+            self._release_held_audio(self._held_from + excess)
 
-    def _release_held_audio(self, size: int) -> None:
-        del self._held_audio[:size]
-        ends = [end - size for end in self._held_segment_ends if end > size]
-        self._held_segment_ends = deque(ends)
+    def _release_held_audio(self, position: int) -> None:
+        """Drop the held audio before ``position``."""
+        position = min(position, self._held_from + len(self._held_audio))
+        if position > self._held_from:
+            del self._held_audio[: position - self._held_from]
+            self._held_from = position
 
     def _on_segment_transcribed(self, duration: float) -> None:
-        """Release the held audio a transcript covered, the oldest first."""
-        size = len(self._held_audio)
-        if duration > 0:
-            size = min(size, round(duration * self._opts.sample_rate) * 2)
+        """Mark the audio a transcript covered, the oldest first, and release it."""
         ends = self._held_segment_ends
+        position: int | None = None
+        if duration > 0:
+            position = self._transcribed_to + round(duration * self._opts.sample_rate) * 2
         tolerance = round(_DURATION_TOLERANCE_S * self._opts.sample_rate) * 2
-        if ends and (duration <= 0 or size >= ends[0] - tolerance):
+        if ends and (position is None or position >= ends[0] - tolerance):
             # the segment we ended (a longer segment is cut by the server at 15 s)
-            size = ends[0]
-        elif duration <= 0:
+            position = ends.popleft()
+        elif position is None:
             return
-        self._release_held_audio(size)
+        self._transcribed_to = max(self._transcribed_to, position)
+        while ends and ends[0] <= self._transcribed_to:
+            ends.popleft()
+        self._release_held_audio(self._transcribed_to)
+
+    def _release_all_held_audio(self) -> None:
+        self._transcribed_to = self._held_from + len(self._held_audio)
+        self._held_segment_ends.clear()
+        self._release_held_audio(self._transcribed_to)
 
     async def _resend_held_audio(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         """Send the audio the previous session took but never transcribed again.
@@ -670,16 +682,23 @@ class SpeechStream(stt.SpeechStream):
         """
         if not self._held_audio:
             return
+        # Audio dropped from the window before its transcript is lost; this session's
+        # segments start at the first held byte.
+        self._transcribed_to = max(self._transcribed_to, self._held_from)
+        while self._held_segment_ends and self._held_segment_ends[0] <= self._transcribed_to:
+            self._held_segment_ends.popleft()
         audio = bytes(self._held_audio)
-        ends = list(self._held_segment_ends)
+        ends = [end - self._held_from for end in self._held_segment_ends]
         self._resent = len(audio) / (2 * self._opts.sample_rate)
         chunk = self._opts.sample_rate // 10 * 2
         start = 0
         for end in [*ends, len(audio)]:
             for i in range(start, end, chunk):
                 await self._send_audio(ws, audio[i : min(i + chunk, end)])
-            if end in ends:
-                await self._end_segment(ws, hold=False)
+            if end in ends and self._segment_audio:
+                # the end is held already
+                self._segment_audio = False
+                await self._write(ws, _END_SEGMENT)
             start = end
 
     async def _control_task(
@@ -744,7 +763,7 @@ class SpeechStream(stt.SpeechStream):
                     continue
                 if self._rotating or drain_started.is_set():
                     # `stop` was answered: every segment was transcribed
-                    self._release_held_audio(len(self._held_audio))
+                    self._release_all_held_audio()
                 if self._rotating:
                     self._end_session("rotate", reconnect)
                 elif drain_started.is_set():

@@ -60,6 +60,9 @@ class FakeEchoNova:
         self.corrected: str | None = None
         # session index -> close code sent instead of session.started
         self.reject: dict[int, int] = {}
+        # transcripts held back until send_deferred(), as a slow server would
+        self.defer_transcripts = False
+        self.deferred: list[tuple[Session, dict[str, Any]]] = []
         self.uploads: list[dict[str, Any]] = []
         self.upload_status = 200
         self.upload_body: dict[str, Any] = {
@@ -146,7 +149,15 @@ class FakeEchoNova:
         if self.corrected is not None:
             transcript["terminology"] = {"raw": text, "corrected": self.corrected, "edits": []}
         session.segment.clear()
-        await session.ws.send_json(transcript)
+        if self.defer_transcripts:
+            self.deferred.append((session, transcript))
+        else:
+            await session.ws.send_json(transcript)
+
+    async def send_deferred(self) -> None:
+        for session, transcript in self.deferred:
+            await session.ws.send_json(transcript)
+        self.deferred.clear()
 
     async def upload(self, request: web.Request) -> web.Response:
         form = await request.post()
@@ -455,6 +466,41 @@ async def test_server_restart_mid_turn_resends_the_open_segment(
     assert second.log.count("end_segment") == 1
     assert run.finals() == ["أولا", "ثانيا"]
     assert not run.errors
+
+
+async def test_late_transcript_keeps_the_audio_held_after_it(
+    server: tuple[FakeEchoNova, str],
+    http: aiohttp.ClientSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, _ = server
+    monkeypatch.setattr(echonova_stt, "_MAX_HELD_AUDIO_S", 0.3)
+    fake.texts = ["أولا", "ثانيا"]
+    fake.defer_transcripts = True
+    stt = make_stt(http, server)
+    async with open_stream(stt) as run:
+        push(run.stream, 0.2)
+        run.stream.flush()
+        # the next 0.3 s pushes the first segment out of the held window
+        push(run.stream, 0.3)
+        await wait_until(
+            lambda: (
+                bool(fake.sessions) and len(fake.sessions[0].audio) == int(0.5 * BYTES_PER_SECOND)
+            ),
+            "audio",
+        )
+        await fake.send_deferred()
+        await wait_until(lambda: len(run.finals()) == 1, "the first final")
+        fake.defer_transcripts = False
+        await fake.sessions[0].ws.close(code=1001)
+        await wait_until(lambda: len(fake.sessions) == 2 and fake.sessions[1].started, "a session")
+        run.stream.flush()
+        await wait_until(lambda: len(run.finals()) == 2, "the second final")
+
+    # all of the open segment, though the first segment's transcript came after its
+    # audio left the window
+    assert len(fake.sessions[1].audio) == int(0.3 * BYTES_PER_SECOND)
+    assert run.finals() == ["أولا", "ثانيا"]
 
 
 @pytest.mark.parametrize(
