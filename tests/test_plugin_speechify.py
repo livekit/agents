@@ -94,6 +94,7 @@ class _FakeAPI:
 _STREAM = "/v1/audio/stream/with-timestamps"
 _SPEECH = "/v1/audio/speech"
 _NO_RETRY = APIConnectOptions(max_retry=0)
+_TWO_SENTENCES = "This is the first sentence of the reply. And this is the second one, right after."
 
 
 async def _run(t: sfy_tts.TTS, mode: str, conn_options: APIConnectOptions = _NO_RETRY) -> list:
@@ -189,8 +190,9 @@ async def test_speech_error_raises(monkeypatch: pytest.MonkeyPatch, mode: str) -
 
 
 @pytest.mark.virtual_time
-async def test_legacy_reply_waits_out_a_rate_limit_between_sentences(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("model", "path"), [("simba-3.2", _STREAM), ("simba-english", _SPEECH)])
+async def test_reply_waits_out_a_rate_limit_between_sentences(
+    monkeypatch: pytest.MonkeyPatch, model: str, path: str
 ) -> None:
     api = _FakeAPI()
     refusals = [429, 503]
@@ -201,18 +203,78 @@ async def test_legacy_reply_waits_out_a_rate_limit_between_sentences(
         return api(request)
 
     _mock_http(monkeypatch, handler)
-    stream = sfy_tts.TTS(api_key="sk-test", model="simba-english").stream(conn_options=_NO_RETRY)
-    stream.push_text(
-        "This is the first sentence of the reply. And this is the second one, right after."
-    )
+    stream = sfy_tts.TTS(api_key="sk-test", model=model).stream(conn_options=_NO_RETRY)
+    stream.push_text(_TWO_SENTENCES)
     stream.end_input()
     frames = [f async for f in stream]
 
     assert not refusals
-    inputs = [body["input"] for body in api.sent(_SPEECH)]
+    inputs = [body["input"] for body in api.sent(path)]
     assert len(inputs) == 2
     assert inputs[0].startswith("This is the first") and inputs[1].startswith("And this")
     assert sum(f.frame.duration for f in frames) == pytest.approx(4.0, abs=0.1)
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("model", ["simba-3.2", "simba-english"])
+@pytest.mark.parametrize(
+    ("retry_after", "requests", "waited"),
+    # the second 6s wait would end past the 10s timeout, and so would the only 60s one
+    [("6", 2, 6.0), ("60", 1, 0.0)],
+)
+async def test_rate_limit_is_not_waited_out_past_the_timeout(
+    monkeypatch: pytest.MonkeyPatch, model: str, retry_after: str, requests: int, waited: float
+) -> None:
+    api = _FakeAPI()
+    loop = asyncio.get_running_loop()
+    refused_at: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not api.requests:
+            return api(request)
+        refused_at.append(loop.time())
+        return httpx.Response(429, headers={"Retry-After": retry_after}, json={})
+
+    _mock_http(monkeypatch, handler)
+    stream = sfy_tts.TTS(api_key="sk-test", model=model).stream(
+        conn_options=APIConnectOptions(max_retry=3, timeout=10.0)
+    )
+    stream.push_text(_TWO_SENTENCES)
+    stream.end_input()
+    with pytest.raises(APIStatusError) as raised:
+        async for _ in stream:
+            pass
+
+    assert raised.value.status_code == 429
+    assert len(refused_at) == requests
+    assert loop.time() - refused_at[0] == pytest.approx(waited, abs=0.1)
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("mode", ["stream", "synthesize"])
+@pytest.mark.parametrize("model", ["simba-3.2", "simba-english"])
+async def test_refusal_before_any_audio_is_left_to_the_framework(
+    monkeypatch: pytest.MonkeyPatch, model: str, mode: str
+) -> None:
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(500, json={})
+
+    _mock_http(monkeypatch, handler)
+    start = asyncio.get_running_loop().time()
+    with pytest.raises(APIStatusError):
+        await _run(
+            sfy_tts.TTS(api_key="sk-test", model=model),
+            mode,
+            APIConnectOptions(max_retry=2, retry_interval=0),
+        )
+
+    # one request per framework attempt, so a FallbackAdapter moves on without delay
+    assert attempts == 3
+    assert asyncio.get_running_loop().time() - start < 1
 
 
 @pytest.mark.virtual_time
@@ -319,6 +381,18 @@ async def test_list_voices_reads_every_page(monkeypatch: pytest.MonkeyPatch) -> 
     assert voices[0].models == ["simba-3.2", "simba-3.5"]
     assert voices[0].gender == "male"
     assert voices[1].gender == "neutral"
+
+
+def test_removed_client_is_explained_before_the_missing_key(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("SPEECHIFY_API_KEY", raising=False)
+    with caplog.at_level("WARNING", "livekit.plugins.speechify"):
+        with pytest.raises(ValueError, match="API key is required"):
+            sfy_tts.TTS(client=object())
+    assert [(r.option, r.reason) for r in caplog.records] == [  # type: ignore[attr-defined]
+        ("client", "pass api_key and base_url instead")
+    ]
 
 
 def test_supports_streaming_marks() -> None:

@@ -57,7 +57,6 @@ DEFAULT_BASE_URL = "https://api.speechify.ai"
 # rejects the legacy simba-english and simba-multilingual models.
 API_VERSION = "2026-09-13"
 _MAX_RETRIES = 2
-_MAX_RETRY_DELAY = 60.0
 CALLER_HEADER = "Speechify-Caller"
 CALLER_VERSION_HEADER = "Speechify-Caller-Version"
 # Unauthenticated, so warming the connection never presents the API key.
@@ -154,6 +153,9 @@ class TTS(tts.TTS):
             num_channels=NUM_CHANNELS,
         )
 
+        # Before the key check: a key held by a removed client= is why it can be missing.
+        _check_deprecated_args(kwargs)
+
         resolved_key = api_key if is_given(api_key) else os.environ.get("SPEECHIFY_API_KEY")
         if not resolved_key:
             raise ValueError(
@@ -182,7 +184,6 @@ class TTS(tts.TTS):
             text_normalization=text_normalization,
         )
 
-        _check_deprecated_args(kwargs)
         _warn_voice_model_compat(self._opts.voice_id, self._opts.model)
 
     @property
@@ -234,18 +235,43 @@ class TTS(tts.TTS):
             timeout=self._client.timeout if timeout is None else timeout,
         )
 
-    async def _send_json(self, request: httpx.Request) -> dict[str, Any]:
-        """Send ``request`` and return its JSON body, retrying a temporary refusal.
+    async def _send(
+        self,
+        request: httpx.Request,
+        *,
+        stream: bool = False,
+        retry_timeout: float = DEFAULT_API_CONNECT_OPTIONS.timeout,
+    ) -> httpx.Response:
+        """Send ``request`` and return its response, retrying a temporary refusal.
 
         The framework can't retry a sentence once an earlier one has played, so a
-        429 in the middle of a reply has to be waited out here.
+        429 in the middle of a reply has to be waited out here. A retry that would
+        start ``retry_timeout`` seconds or more after the first attempt is not made,
+        so the refusal is returned at once instead of after a long silence. With 0,
+        nothing is retried.
         """
-        response = await self._client.send(request)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + retry_timeout
+        response = await self._client.send(request, stream=stream)
         for attempt in range(_MAX_RETRIES):
             if response.status_code < 500 and response.status_code not in (408, 409, 429):
                 break
-            await asyncio.sleep(_retry_delay(response, attempt))
-            response = await self._client.send(request)
+            # An unread body can't return its connection to the pool.
+            await response.aread()
+            delay = _retry_delay(response, attempt)
+            if loop.time() + delay >= deadline:
+                break
+            await asyncio.sleep(delay)
+            response = await self._client.send(request, stream=stream)
+        return response
+
+    async def _send_json(
+        self,
+        request: httpx.Request,
+        *,
+        retry_timeout: float = DEFAULT_API_CONNECT_OPTIONS.timeout,
+    ) -> dict[str, Any]:
+        response = await self._send(request, retry_timeout=retry_timeout)
         await _raise_for_status(response)
         body: dict[str, Any] = response.json()
         return body
@@ -390,9 +416,7 @@ def _retry_delay(response: httpx.Response, attempt: int) -> float:
         delay = float(response.headers.get("Retry-After", ""))
     except ValueError:
         delay = 0.0
-    if delay <= 0:
-        delay = 2.0**attempt
-    return min(delay, _MAX_RETRY_DELAY)
+    return delay if delay > 0 else 2.0**attempt
 
 
 async def _raise_for_status(response: httpx.Response) -> None:
@@ -434,6 +458,9 @@ async def _synthesize_text(
 
     ``offset`` (seconds) shifts the word timestamps onto the emitter's timeline.
     """
+    # Until a sentence has played, the framework retries and fails over by itself.
+    # Retrying here as well would multiply the attempts and delay a fallback.
+    retry_timeout = conn_options.timeout if offset > 0 else 0.0
     if not _supports_streaming_marks(opts.model):
         speech = await tts_._send_json(
             tts_._request(
@@ -441,7 +468,8 @@ async def _synthesize_text(
                 "/v1/audio/speech",
                 json=_request_kwargs(text, opts),
                 timeout=conn_options.timeout,
-            )
+            ),
+            retry_timeout=retry_timeout,
         )
         audio = base64.b64decode(speech["audio_data"])
         timed = _marks_to_timed((speech.get("speech_marks") or {}).get("chunks") or [], offset)
@@ -451,7 +479,7 @@ async def _synthesize_text(
         return len(audio)
 
     pushed = 0
-    response = await tts_._client.send(
+    response = await tts_._send(
         tts_._request(
             "POST",
             "/v1/audio/stream/with-timestamps",
@@ -459,6 +487,7 @@ async def _synthesize_text(
             timeout=conn_options.timeout,
         ),
         stream=True,
+        retry_timeout=retry_timeout,
     )
     try:
         await _raise_for_status(response)
@@ -502,7 +531,7 @@ def _check_deprecated_args(kwargs: dict[str, Any]) -> None:
         "encoding": "output is fixed to 24 kHz PCM",
         "http_session": "the plugin owns its HTTP client",
         "follow_redirects": "the Speechify API does not redirect",
-        "client": "the plugin calls the Speechify API directly, without speechify-api",
+        "client": "pass api_key and base_url instead",
     }
     for name, reason in removed.items():
         if name in kwargs:
