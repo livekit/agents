@@ -331,7 +331,8 @@ async def test_audio_waits_for_session_started_and_is_sent_in_100ms_frames(
 ) -> None:
     fake, _ = server
     fake.started_delay = 0.05
-    stt = make_stt(http, server, language="ar")
+    # any language form LiveKit understands is sent as EchoNova's code
+    stt = make_stt(http, server, language="ar-EG")
     async with open_stream(stt) as run:
         push(run.stream, 0.56)
         run.stream.end_input()
@@ -694,7 +695,7 @@ async def test_recognize_uploads_wav_with_options(
     fake, _ = server
     fake.upload_body["data"]["terminology"] = {"raw": "مرحبا", "corrected": "مرحبًا KYC"}
     stt = make_stt(http, server, keywords=["KYC"], numbers_as_digits=False)
-    event = await stt.recognize(speech(1.0), language="ar")
+    event = await stt.recognize(speech(1.0), language="arabic")
 
     (upload,) = fake.uploads
     assert upload["headers"]["Authorization"] == f"Bearer {API_KEY}"

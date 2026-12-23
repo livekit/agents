@@ -177,7 +177,7 @@ class STT(stt.STT):
         keyword_list = _keyword_list(keywords)
         _utils.terminology_payload(keyword_list)
         self._opts = _STTOptions(
-            language=language,
+            language=_wire_language(language),
             sample_rate=sample_rate,
             keywords=keyword_list,
             numbers_as_digits=numbers_as_digits,
@@ -238,6 +238,7 @@ class STT(stt.STT):
             )
             self._opts.keywords = keyword_list
         if is_given(language):
+            language = _wire_language(language)
             self._opts.language = language
 
         for stream in self._streams:
@@ -272,7 +273,7 @@ class STT(stt.STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> stt.SpeechEvent:
-        lang = language if is_given(language) else self._opts.language
+        lang = _wire_language(language) if is_given(language) else self._opts.language
         frame = _utils.to_mono(rtc.combine_audio_frames(buffer))
         form = aiohttp.FormData()
         form.add_field("file", frame.to_wav_bytes(), filename="audio.wav", content_type="audio/wav")
@@ -343,7 +344,7 @@ class STT(stt.STT):
         """
         opts = replace(self._opts)
         if is_given(language):
-            opts.language = language
+            opts.language = _wire_language(language)
         stream = SpeechStream(stt=self, opts=opts, conn_options=conn_options)
         self._streams.add(stream)
         return stream
@@ -828,6 +829,12 @@ def _keyword_list(keywords: Sequence[Keyword] | None) -> list[Keyword] | None:
     if isinstance(keywords, (str, dict)):
         raise ValueError("keywords must be a list of terms, not a single term")
     return list(keywords)
+
+
+def _wire_language(language: str) -> str:
+    """The language as EchoNova takes it (``auto``, ``ar`` or ``en``), from any form
+    LiveKit understands, such as ``"ar-EG"`` or ``"arabic"``."""
+    return LanguageCode(language).language
 
 
 def _corrected_text(data: dict[str, Any], text: str) -> str:
