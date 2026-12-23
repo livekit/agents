@@ -135,7 +135,8 @@ class AgentServer(AgentHandler):
 
     Options left out default from the environment where one applies (``LIVEKIT_URL``,
     ``LIVEKIT_AGENT_NAME``, ...); ``load_threshold``, ``num_idle_processes`` and the listeners
-    default differently in development. A local ``SQLiteStorage`` serves the thread API in
+    default differently in development. Storage defaults to ``AgentDBStorage`` on LiveKit Cloud
+    and ``SQLiteStorage`` elsewhere. A local ``SQLiteStorage`` serves the thread API in
     development, and on the port ``LIVEKIT_THREAD_API_PORT`` names otherwise.
     """
 
@@ -166,9 +167,9 @@ class AgentServer(AgentHandler):
 
     def _ensure_storage(self) -> Storage:
         if self._storage is None:
-            from .storage import SQLiteStorage
+            from .storage import AgentDBStorage, SQLiteStorage
 
-            self._storage = SQLiteStorage()
+            self._storage = AgentDBStorage() if self._config.cloud else SQLiteStorage()
         return self._storage
 
     @property

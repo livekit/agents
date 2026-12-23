@@ -149,8 +149,9 @@ On every context, in a tool during any run and in an endpoint's handler,
 dispatch named none, and `VoiceSession(thread=ctx.thread)` gives it to the
 call. A call without a thread runs in memory; a call whose thread does not load
 fails to start (see [voice-session.md](voice-session.md#the-calls-thread)).
-An `AgentServer` always has storage: its `storage=`, else the local
-`SQLiteStorage()`. A direct `agent.run()` outside a server has none, and
+If you omit `storage=`, an `AgentServer` hosted on LiveKit Cloud uses
+`AgentDBStorage()`. Local and self-hosted workers use `SQLiteStorage()`, even
+when they connect to a LiveKit Cloud project. A direct `agent.run()` outside a server has none, and
 `ctx.thread` raises `RuntimeError` there. See [storage.md](internals/storage.md).
 
 | Member                                                                             | Returns              | What                                                                                   |
