@@ -734,6 +734,8 @@ async def _cancel_and_drain(ws: aiohttp.ClientWebSocketResponse, request_id: str
             continue
         kind = data.get("type")
         if kind in ("cancelled", "done"):
+            # After `done` the cancel found nothing running, and the server sends no
+            # reply to it, so the socket is clean for the next request.
             return
         if kind == "error":
             raise APIError("EchoNova TTS failed to cancel", retryable=False)
