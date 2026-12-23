@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from opentelemetry import context as otel_context
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
 
 from ...job import DEFAULT_PARTICIPANT_KINDS
 from ._input import _ParticipantAudioInputStream, _ParticipantVideoInputStream
+from ._media import RoomMedia
 from ._output import _ParticipantAudioOutput, _ParticipantTranscriptionOutput
 from .types import (
     DEFAULT_CLOSE_ON_DISCONNECT_REASONS,
@@ -87,9 +89,29 @@ class RoomIO:
         self._close_session_atask: asyncio.Task[None] | None = None
         self._delete_room_task: asyncio.Future[api.DeleteRoomResponse] | None = None
 
+        self._media: RoomMedia | None = None
         self._pre_connect_audio_handler: PreConnectAudioHandler | None = None
         self._text_input_cb: TextInputCallback | None = None
         self._chat_handler_registered = False
+
+    @property
+    def media(self) -> RoomMedia | None:
+        """Set when the model takes its audio and video from the room, not from this process."""
+        return self._media
+
+    def _use_room_media(self) -> None:
+        """Leave the caller's media to the model's own participant; called before ``start``."""
+        video = self._options.get_video_input_options() is not None
+        self._options = replace(
+            self._options, audio_input=False, video_input=False, audio_output=False
+        )
+        self._media = RoomMedia(
+            self._room,
+            caller=lambda: self.linked_participant,
+            wait_for_caller=self._wait_for_linked_participant,
+            audio_enabled=self._agent_session.input.audio_enabled,
+            video_enabled=video and self._agent_session.input.video_enabled,
+        )
 
     def register_text_input(self, text_input_cb: TextInputCallback) -> None:
         self._text_input_cb = text_input_cb
@@ -234,6 +256,9 @@ class RoomIO:
         if self._init_atask:
             await utils.aio.cancel_and_wait(self._init_atask)
 
+        if self._media:
+            self._media.close()
+
         if self._user_transcript_ch:
             self._user_transcript_ch.close()
         if self._user_transcript_atask:
@@ -339,6 +364,8 @@ class RoomIO:
             self._audio_input.set_participant(participant_identity)
         if self._video_input:
             self._video_input.set_participant(participant_identity)
+        if self._media:
+            self._media.refresh()
 
         if self._user_tr_output:
             self._user_tr_output.set_participant(participant_identity)
@@ -359,6 +386,8 @@ class RoomIO:
             self._audio_input.set_participant(None)
         if self._video_input:
             self._video_input.set_participant(None)
+        if self._media:
+            self._media.refresh()
 
         if self._user_tr_output:
             self._user_tr_output.set_participant(None)

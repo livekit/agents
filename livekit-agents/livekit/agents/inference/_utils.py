@@ -285,7 +285,15 @@ def access_token_available(api_key: str | None, api_secret: str | None) -> bool:
     return True
 
 
-def create_access_token(api_key: str | None, api_secret: str | None, ttl: float = 600) -> str:
+def create_access_token(
+    api_key: str | None,
+    api_secret: str | None,
+    ttl: float = 600,
+    *,
+    room: str | None = None,
+    identity: str = "agent",
+) -> str:
+    """``room`` also lets the gateway join that one room on behalf of ``identity``."""
     if (not api_key or not api_secret) and token_mode_token() is not None:
         # token mode: no secret to sign with, the job keeps a token from the server current
         token = _job_inference_token()
@@ -296,11 +304,12 @@ def create_access_token(api_key: str | None, api_secret: str | None, ttl: float 
             )
         return token
 
-    grant = api.access_token.InferenceGrants(perform=True)
-    return (
+    signed = (
         api.AccessToken(api_key, api_secret)
-        .with_identity("agent")
-        .with_inference_grants(grant)
+        .with_identity(identity)
+        .with_inference_grants(api.access_token.InferenceGrants(perform=True))
         .with_ttl(datetime.timedelta(seconds=ttl))
-        .to_jwt()
     )
+    if room is not None:
+        signed = signed.with_grants(api.VideoGrants(room_join=True, room=room))
+    return signed.to_jwt()

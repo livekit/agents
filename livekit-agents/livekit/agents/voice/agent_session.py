@@ -91,6 +91,7 @@ from .keyterm_detection import (
 from .recorder_io import RecorderIO
 from .recorder_io.recorder_io import _validate_bit_rate
 from .remote_session import RoomSessionTransport, SessionHost, SessionTransport
+from .room_io import RoomOptions
 from .run_result import RunOutputOptions, RunResult, _RunSuspension
 from .speech_handle import InputDetails, SpeechHandle
 from .tool_executor import ToolHandlingOptions, _resolve_async_tool_options
@@ -711,6 +712,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             self._on_video_input_changed,
             self._on_audio_input_changed,
             audio_enabled_cb=self._on_audio_enabled_changed,
+            video_enabled_cb=self._on_video_enabled_changed,
         )
         self._output = io.AgentOutput(
             self._on_video_output_changed,
@@ -1143,6 +1145,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     room_options.text_output = False
 
                 self._room_io = room_io.RoomIO(room=room, agent_session=self, options=room_options)
+                if self._can_use_room_media(agent, room_options):
+                    self._room_io._use_room_media()
                 # passed, not made current: RoomIO's tasks live for the whole session
                 await self._room_io.start(trace_context=self._session_start_context)
 
@@ -2557,8 +2561,41 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             ),
         )
 
+    def _on_video_enabled_changed(self, enabled: bool) -> None:
+        if self._room_io is not None and (media := self._room_io.media) is not None:
+            media.set_video_enabled(enabled)
+
+    def _can_use_room_media(self, agent: Agent, options: RoomOptions) -> bool:
+        """Whether the model can take the caller's media from the room itself.
+
+        Anything that needs the audio in this process keeps it on the usual path.
+        """
+        model = agent.llm if is_given(agent.llm) else self.llm
+        if (
+            not isinstance(model, llm.DuplexRealtimeAdapter)
+            or not model.duplex_model._supports_room_media()
+        ):
+            return False
+        audio_in = options.get_audio_input_options()
+        reason = None
+        if self._input.audio is not None or self._output.audio is not None:
+            reason = "a custom audio input or output is set"
+        elif audio_in is None or options.get_audio_output_options() is None:
+            reason = "room audio is turned off"
+        elif audio_in.noise_cancellation is not None:
+            reason = "noise cancellation runs in the agent"
+        if reason is not None:
+            logger.info(
+                "the model's audio goes through the agent, without video",
+                extra={"reason": reason},
+            )
+            return False
+        return True
+
     def _on_audio_enabled_changed(self, enabled: bool) -> None:
         """End user speaking state when audio is disabled by default."""
+        if self._room_io is not None and (media := self._room_io.media) is not None:
+            media.set_audio_enabled(enabled)
         if self._activity is not None:
             self._activity._on_input_audio_changed()
 

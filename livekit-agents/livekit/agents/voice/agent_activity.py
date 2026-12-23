@@ -1346,6 +1346,7 @@ class AgentActivity(RecognitionHooks):
                     not self._rt_turn_detection_enabled
                     and self.llm.capabilities.can_disable_turn_detection
                 )
+                self._attach_room_media(self.llm)
                 self._rt_session = self.llm.session(turn_detection_disabled=turn_detection_disabled)
                 logger.debug("created realtime session")
 
@@ -1855,6 +1856,21 @@ class AgentActivity(RecognitionHooks):
 
         if self._audio_recognition is not None:
             self._audio_recognition._push_audio(frame, stt_frame=stt_frame)
+
+    def _attach_room_media(self, model: llm.RealtimeModel) -> None:
+        room_io = self._session._room_io
+        media = room_io.media if room_io is not None else None
+        if (
+            isinstance(model, llm.DuplexRealtimeAdapter)
+            and model.duplex_model._supports_room_media()
+        ):
+            model.duplex_model._room_media = media
+        elif media is not None:
+            raise RuntimeError(
+                f"{self._agent.label} uses {model.label}, which needs the caller's audio in the "
+                "agent, but the session started with a model that takes it from the room; pass "
+                "room_media=False to that model"
+            )
 
     def _on_input_audio_changed(self) -> None:
         """Feed a duplex model silence while the user's audio input is disabled."""

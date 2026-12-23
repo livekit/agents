@@ -583,12 +583,14 @@ class AgentInput:
         video_changed: Callable[[], None],
         audio_changed: Callable[[], None],
         audio_enabled_cb: Callable[[bool], None] | None = None,
+        video_enabled_cb: Callable[[bool], None] | None = None,
     ) -> None:
         self._video_stream: VideoInput | None = None
         self._audio_stream: AudioInput | None = None
         self._video_changed = video_changed
         self._audio_changed = audio_changed
         self._audio_enabled_cb = audio_enabled_cb
+        self._video_enabled_cb = video_enabled_cb
 
         # enabled by default
         self._audio_enabled = True
@@ -622,6 +624,9 @@ class AgentInput:
             return
 
         self._video_enabled = enable
+
+        if self._video_enabled_cb is not None:
+            self._video_enabled_cb(enable)
 
         if not self._video_stream:
             return
