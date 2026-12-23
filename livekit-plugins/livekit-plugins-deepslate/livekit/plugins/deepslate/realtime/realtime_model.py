@@ -940,8 +940,7 @@ class RealtimeSession(
         return self._generations.get(turn_id)
 
     def _create_generation(self, turn_id: int, *, reopened: bool = False) -> _ResponseGeneration:
-        # A reopened generation only carries a late tool call, so it leaves the
-        # waiting request and the uninterruptable flag to the next real reply
+        # A late tool call is not the reply a waiting request expects
         request = None
         is_uninterruptable = False
         if not reopened:
