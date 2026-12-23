@@ -1,0 +1,93 @@
+rust/crates/lk-agents-fuzz/src/text/remote_tests.rs
+  s_88b3bc58345f45::t_ed2a4b085f257e 656
+rust/crates/lk-agents-runtime/src/tls_tests.rs
+  s_88b3bc58345f45::t_ed2a4b085f257e 106,179
+rust/crates/lk-agents-storage/src/backends/agentdb/agentdb_tests.rs
+  s_88b3bc58345f45::t_ed2a4b085f257e 252,721
+rust/crates/lk-agents-runtime/src/delegation/remote/remote_tests.rs
+  s_88b3bc58345f45::t_ed2a4b085f257e 51
+rust/crates/lk-agents-runtime/src/delegation/remote/configuration.rs
+  s_88b3bc58345f45::t_ed2a4b085f257e 102,108,113
+  s_88b3bc58345f45::t_362aab8ee71ab2 119,139
+rust/crates/lk-agents-runtime/src/delegation/remote/mod.rs
+  s_88b3bc58345f45::t_ed2a4b085f257e 82
+  s_88b3bc58345f45::t_6e2cc3f69cf0d3 99,1139-1144,1147
+rust/crates/lk-agents-storage/src/testing.rs
+  s_88b3bc58345f45::t_ed2a4b085f257e 66-75,77,79,88-97,99,101
+  s_88b3bc58345f45::t_1786854e0cd564 76
+  s_88b3bc58345f45::t_d758299fe0c06b 78
+  s_88b3bc58345f45::t_a80d4dfed65346 98
+  s_88b3bc58345f45::t_53e47c8ef46b59 100
+python/livekit-agents/livekit/agents/job.py
+  s_88b3bc58345f45::t_6c490476ab07be 59,195,199-200,254-256
+  s_88b3bc58345f45::t_2a98be63613134 194,196-198
+rust/crates/lk-agents-storage/src/storage.rs
+  s_88b3bc58345f45::t_ed2a4b085f257e 328,361,380-381,806
+python/livekit-agents/livekit/agents/storage/__init__.py
+  s_88b3bc58345f45::t_6c490476ab07be 35,39-42,73,113-124
+  s_88b3bc58345f45::t_ddcbce7199db1c 125
+rust/crates/lk-agents-fuzz/src/fakes/remote_tool.rs
+  s_88b3bc58345f45::t_ed2a4b085f257e 218
+rust/crates/lk-agents-fuzz/src/text/remote_cancel_tests.rs
+  s_88b3bc58345f45::t_ed2a4b085f257e 445
+rust/crates/lk-agents-abi/src/storage/mod.rs
+  s_88b3bc58345f45::t_ed2a4b085f257e 213
+rust/crates/lk-agents-runtime/src/voice/session/owner_tests.rs
+  s_88b3bc58345f45::t_ed2a4b085f257e 359
+rust/crates/lk-agents-fuzz/src/text/remote_child_tests.rs
+  s_88b3bc58345f45::t_ed2a4b085f257e 218
+python/livekit-agents/livekit/agents/ipc/child.py
+  s_88b3bc58345f45::t_6c490476ab07be 40,128-139,211-217,219-220
+rust/crates/lk-agents-abi/src/a2a/remote.rs
+  s_88b3bc58345f45::t_ed2a4b085f257e 184,290,300
+rust/crates/lk-agents-abi/src/session/control.rs
+  s_88b3bc58345f45::t_e5abc5d1eb95a3 28
+rust/crates/lk-agents-inference/src/headers.rs
+  s_88b3bc58345f45::t_786bf8e57d27c6 155
+rust/crates/lk-agents-net/src/dev_token.rs
+  s_88b3bc58345f45::t_194c779595aa97 1-4,26-30,36,40-45,47-57,69-73,79-87,96-97,105,117-124,129-140,196-198,215-218,222-225,233-235,249-285,299,312-315
+rust/crates/lk-agents-net/src/job_identity.rs
+  s_88b3bc58345f45::t_f4131777944e9d 16
+rust/crates/lk-agents-py/src/generated/a2a.rs
+  s_de8ce9bbefb21c::t_afb54b1989e404 630,633,901-902,917,919
+rust/crates/lk-agents-py/src/generated/storage.rs
+  s_de8ce9bbefb21c::t_2f7976ebd5dba1 119,133
+rust/crates/lk-agents-runtime/src/delegation/remote/control.rs
+  s_88b3bc58345f45::t_0ca996d5ad1460 240
+rust/crates/lk-agents-runtime/src/persistence/context/store_control.rs
+  s_88b3bc58345f45::t_d1ebd4642bc3ad 56-59
+tests/host/test_dev_tokens.py
+  s_88b3bc58345f45::t_c50270a6e303a3 14,17,21,385-414
+rust/crates/lk-agents-net/src/dev_token_tests.rs
+  s_88b3bc58345f45::t_75552983637eef 1-110
+rust/crates/lk-agents-net/src/job_token.rs
+  s_88b3bc58345f45::t_d9d78826f470e7 56-58,66-77,144-160
+rust/crates/lk-agents-worker/src/ipc/job_run.rs
+  s_88b3bc58345f45::t_deac4b8e219ebf 340-343
+rust/crates/lk-agents-worker/src/ipc/telemetry.rs
+  s_88b3bc58345f45::t_c1602cabf11e05 37,123,163-170
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cf26a35a246e97e9d1f2293e521a6bc762b61eb7",
+  "prompts": {},
+  "sessions": {
+    "s_88b3bc58345f45": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2996c-56cf-75e3-8a6b-9d1d1d8619e1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    },
+    "s_de8ce9bbefb21c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a2cc-81d4-7511-8d66-930677fb7f8b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
