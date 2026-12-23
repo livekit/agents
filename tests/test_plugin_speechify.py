@@ -164,6 +164,18 @@ async def test_legacy_model_uses_speech_endpoint(
     assert sum(f.frame.duration for f in frames) > 0.4
 
 
+async def test_default_model_is_sent_and_serves_the_default_voice(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    api = _FakeAPI()
+    _mock_http(monkeypatch, api)
+    with caplog.at_level("WARNING", "livekit.plugins.speechify"):
+        await _run(sfy_tts.TTS(api_key="sk-test"), "stream")
+
+    assert [(b["model"], b["voice_id"]) for b in api.sent(_STREAM)] == [("simba-3.5", "dominic_32")]
+    assert not caplog.records
+
+
 async def test_not_given_model_streams_without_model_param(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

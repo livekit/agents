@@ -47,7 +47,7 @@ from .models import Gender, TTSModels, VoiceType
 from .version import __version__
 
 DEFAULT_VOICE_ID = "dominic_32"
-DEFAULT_MODEL: TTSModels = "simba-3.2"
+DEFAULT_MODEL: TTSModels = "simba-3.5"
 SAMPLE_RATE = 24000
 NUM_CHANNELS = 1
 AUDIO_FORMAT = "pcm"
@@ -134,7 +134,7 @@ class TTS(tts.TTS):
                 they are paired with a model older than simba-3.2.
             model: Synthesis model, e.g. ``simba-3.5``, ``simba-3.2`` or
                 ``simba-3.0``; any model the API serves works without a plugin
-                update. Defaults to ``simba-3.2``.
+                update. Defaults to ``simba-3.5``.
             language: BCP-47 language code of the input (e.g. ``en-US``).
             loudness_normalization: Normalize output loudness to a standard
                 level. Increases latency slightly when enabled.
