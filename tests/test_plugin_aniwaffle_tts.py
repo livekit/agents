@@ -217,6 +217,31 @@ async def test_flush_before_text_does_not_end_the_stream() -> None:
     assert fake.events.count({"event": "stop"}) == 1
 
 
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("more_text", [False, True])
+async def test_stream_ends_at_the_first_flush_after_text(
+    more_text: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = FakeAniwaffle()
+    async with serve(fake) as tts:
+        async with tts.stream(conn_options=NO_RETRY) as stream:
+            stream.push_text("First part. ")
+            stream.flush()
+            if more_text:
+                stream.push_text("Second part.")
+
+            async def collect() -> list[SynthesizedAudio]:
+                return [ev async for ev in stream]
+
+            # end_input() is never called
+            frames = await asyncio.wait_for(collect(), 5)
+    assert fake.texts() == ["First part. ", "|"]
+    assert fake.events[-1] == {"event": "stop"}
+    assert sum(ev.is_final for ev in frames) == 1
+    # the framework drops the second part before it reaches the plugin
+    assert ("multiple segments" in caplog.text) is more_text
+
+
 async def test_interruption_closes_the_socket_without_stop() -> None:
     fake = FakeAniwaffle()
     async with serve(fake) as tts:
@@ -250,6 +275,34 @@ async def test_stereo_model_returns_two_channels() -> None:
         frames = await _speak(tts, "<left:near>こっちだよ。</left:near>")
     assert {ev.frame.num_channels for ev in frames} == {2}
     assert fake.texts() == ["<left:near>こっちだよ。</left:near>", "|"]
+
+
+FLASH, MONO, STEREO = (
+    "waffle:0.1-flash-preview",
+    "waffle:0.1-preview",
+    "waffle:0.1-stereo-preview",
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "new_model", "switched"),
+    [(FLASH, MONO, True), (MONO, FLASH, True), (FLASH, STEREO, False), (STEREO, MONO, False)],
+)
+async def test_update_options_keeps_the_channel_count(
+    model: str, new_model: str, switched: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = FakeAniwaffle()
+    async with serve(fake, model=model) as tts:
+        channels = tts.num_channels
+        tts.update_options(voice="my_voice", model=new_model)
+        assert tts.model == (new_model if switched else model)
+        assert tts.num_channels == channels
+        frames = await _speak(tts, "Hello.")
+    # the voice changes either way
+    request = fake.events[0]["request"]
+    assert (request["voice_id"], request["model"]) == ("my_voice", tts.model)
+    assert {ev.frame.num_channels for ev in frames} == {channels}
+    assert ("keeping the current model" in caplog.text) is not switched
 
 
 @pytest.mark.virtual_time
@@ -525,6 +578,7 @@ async def test_synthesize_posts_filtered_text() -> None:
     assert bytes(frame.data) == b"\x01\x00" * 24000
     assert fake.bodies[0] == {
         "text": " <happy>Hi!</happy>",
+        "realtime": True,
         "voice_id": "my_voice",
         "model": "waffle:0.1-flash-preview",
         "output_format": "pcm_24000",
@@ -561,19 +615,21 @@ async def test_invalid_pcm_length(pcm: bytes) -> None:
     assert not exc.value.retryable
 
 
-def test_environment_key_is_limited_to_official_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_reads_the_environment_key_for_any_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ANIWAFFLE_API_KEY", raising=False)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="ANIWAFFLE_API_KEY"):
         aniwaffle.TTS()
-    monkeypatch.setenv("ANIWAFFLE_API_KEY", "environment-placeholder")
-    for url in ("https://aniwaffle.com", "https://jp.aniwaffle.com/"):
-        client = aniwaffle.TTS(base_url=url)
-        assert "environment-placeholder" not in repr(client._opts)
-    for url in ("https://custom.invalid", "http://127.0.0.1:9889"):
-        with pytest.raises(ValueError):
-            aniwaffle.TTS(base_url=url)
-        client = aniwaffle.TTS(base_url=url, api_key="local-only")
-        assert "local-only" not in repr(client._opts)
+    monkeypatch.setenv("ANIWAFFLE_API_KEY", "environment-key")
+    for url in (
+        "https://aniwaffle.com",
+        "https://jp.aniwaffle.com/",
+        "https://custom.invalid",
+        "http://127.0.0.1:9889",
+    ):
+        assert aniwaffle.TTS(base_url=url)._opts.api_key == "environment-key"
+        tts = aniwaffle.TTS(base_url=url, api_key="explicit-key")
+        assert tts._opts.api_key == "explicit-key"
+        assert "explicit-key" not in repr(tts._opts)
 
 
 @pytest.mark.parametrize(

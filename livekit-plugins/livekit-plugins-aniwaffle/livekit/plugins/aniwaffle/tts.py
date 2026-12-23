@@ -39,6 +39,7 @@ from livekit.agents import (
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 
+from .log import logger
 from .models import TTSModels, TTSSampleRates
 from .utils import _MarkupFilter, _speaks
 
@@ -110,12 +111,13 @@ class TTS(tts.TTS):
             voice (str): Voice ID, from `GET /v1/voices`. Defaults to the built-in voice Nagi.
             model (TTSModels | str): Waffle model. Defaults to "waffle:0.1-flash-preview" (Waffle Mono Flash).
                 "waffle:0.1-stereo-preview" returns two-channel audio and accepts position tags.
+                Set `AudioOutputOptions(num_channels=2)` in the room options to use it.
             sample_rate (TTSSampleRates): Output sample rate in Hz: 24000, 44100 or 48000.
-                Defaults to 24000.
+                Defaults to 24000. The others need an Aniwaffle Creator or Pro plan.
             api_key (str): Aniwaffle API key. Defaults to the ANIWAFFLE_API_KEY environment
                 variable.
-            base_url (str): HTTPS API base URL. Custom endpoints require an explicit key.
-                HTTP is only supported on loopback for local testing.
+            base_url (str): HTTPS API base URL. HTTP is only supported on loopback for local
+                testing.
             tokenizer (tokenize.SentenceTokenizer): Decides where a streamed reply is divided for
                 synthesis. It must keep the words as they are. Tagged spans are never divided.
                 Defaults to `livekit.agents.tokenize.blingfire.SentenceTokenizer`.
@@ -142,11 +144,10 @@ class TTS(tts.TTS):
             or (endpoint.scheme != "https" and not (local and endpoint.scheme == "http"))
         ):
             raise ValueError("Aniwaffle requires HTTPS or a loopback HTTP endpoint.")
-        if not api_key and base_url in (BASE_URL, "https://jp.aniwaffle.com"):
-            api_key = os.environ.get("ANIWAFFLE_API_KEY")
+        api_key = api_key or os.environ.get("ANIWAFFLE_API_KEY")
         if not api_key:
             raise ValueError(
-                "Aniwaffle API key required. Provide api_key explicitly for custom endpoints."
+                "Aniwaffle API key is required. Pass api_key or set ANIWAFFLE_API_KEY."
             )
 
         self._opts = _TTSOptions(
@@ -186,13 +187,26 @@ class TTS(tts.TTS):
 
         Args:
             voice (str): Voice ID, from `GET /v1/voices`.
-            model (TTSModels | str): Waffle model.
+            model (TTSModels | str): Waffle model. It must have as many channels as the current
+                one, because the session's audio output cannot change. Otherwise the current
+                model is kept.
         """
         if is_given(voice):
             self._opts.voice = voice
         if is_given(model):
-            self._opts.model = model
-            self._num_channels = _num_channels(model)
+            if _num_channels(model) == self.num_channels:
+                self._opts.model = model
+            else:
+                logger.warning(
+                    "Aniwaffle model has a different channel count; keeping the current model",
+                    extra={
+                        "current_model": self._opts.model,
+                        "current_channels": self.num_channels,
+                        "requested_model": model,
+                        "requested_channels": _num_channels(model),
+                        "hint": "start a new session with a new TTS to use this model",
+                    },
+                )
 
     def synthesize(
         self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
@@ -238,7 +252,7 @@ class ChunkedStream(tts.ChunkedStream):
             async with self._tts._ensure_session().post(
                 f"{self._opts.base_url}/v1/tts",
                 headers={"Authorization": f"Bearer {self._opts.api_key}"},
-                json={"text": text, **self._opts.request()},
+                json={"text": text, "realtime": True, **self._opts.request()},
                 allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(
                     sock_connect=self._conn_options.timeout, sock_read=HTTP_READ_TIMEOUT
@@ -343,7 +357,10 @@ class SynthesizeStream(tts.SynthesizeStream):
                     async for data in self._input_ch:
                         if isinstance(data, self._FlushSentinel):
                             if has_input:
-                                break  # a stream carries one non-empty segment
+                                # SynthesizeStream drops text pushed after this flush and logs a
+                                # warning. Stop here, so that the stream also ends when the
+                                # caller never calls end_input().
+                                break
                             continue
                         has_input = True
                         sentences.push_text(markup.push(data))
