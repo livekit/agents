@@ -124,3 +124,61 @@ async def test_dob_include_time_completes_when_time_given_first() -> None:
         date_of_birth=date(1990, 5, 15),
         time_of_birth=time(8, 30),
     )
+
+
+def _fake_ctx(modality: str) -> object:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        speech_handle=SimpleNamespace(input_details=SimpleNamespace(modality=modality))
+    )
+
+
+@pytest.mark.asyncio
+async def test_dob_text_date_then_spoken_skip_time_completes() -> None:
+    task = beta.workflows.GetDOBTask(include_time=True)
+    update_dob = next(t for t in task.tools if t.id == "update_dob")
+    skip_time = next(t for t in task.tools if t.id == "skip_time")
+
+    result: beta.workflows.GetDOBResult | None = None
+    orig_complete = task.complete
+
+    def capture(value: object) -> None:
+        nonlocal result
+        assert isinstance(value, beta.workflows.GetDOBResult)
+        result = value
+        orig_complete(value)
+
+    task.complete = capture  # type: ignore[method-assign]
+    await update_dob(year=1990, month=5, day=15, ctx=_fake_ctx("text"))  # type: ignore[arg-type]
+    assert not task.done()
+
+    reply = await skip_time(ctx=_fake_ctx("audio"))  # type: ignore[arg-type]
+    assert reply is None
+    assert task.done()
+    assert result == beta.workflows.GetDOBResult(
+        date_of_birth=date(1990, 5, 15),
+        time_of_birth=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_dob_spoken_correction_blocks_stale_skip_time() -> None:
+    task = beta.workflows.GetDOBTask(include_time=True)
+    update_dob = next(t for t in task.tools if t.id == "update_dob")
+    skip_time = next(t for t in task.tools if t.id == "skip_time")
+
+    async def noop_update_tools(tools: list[object]) -> None:
+        task._tools = tools  # type: ignore[assignment]
+
+    task.update_tools = noop_update_tools  # type: ignore[method-assign]
+    await update_dob(year=1990, month=5, day=15, ctx=_fake_ctx("text"))  # type: ignore[arg-type]
+    await update_dob(year=1990, month=5, day=16, ctx=_fake_ctx("audio"))  # type: ignore[arg-type]
+
+    assert "confirm_dob" in {t.id for t in task.tools}
+    assert "skip_time" not in {t.id for t in task.tools}
+
+    reply = await skip_time(ctx=_fake_ctx("audio"))  # type: ignore[arg-type]
+    assert not task.done()
+    assert reply is not None
+    assert "confirm" in reply.lower()
