@@ -130,6 +130,8 @@ Set the `PHONIC_API_KEY` environment variable, or pass `api_key` directly to `Re
 | `external_id` | `str` | Your own identifier for the conversation, stored on the Phonic conversation |
 | `data_retention_policy` | `dict` | Zero data retention, or when transcripts and audio are deleted (see [Data retention and external storage](#data-retention-and-external-storage)) |
 | `external_storage_policy` | `str` \| `None` | Name of an external storage policy that receives the transcript and audio. Requires zero data retention (see [Data retention and external storage](#data-retention-and-external-storage)) |
+| `input_format` | `str` | Format of the audio sent to Phonic: `pcm_44100`, `pcm_24000` (default), `pcm_16000`, `pcm_8000` or `mulaw_8000`. Fixed for the conversation |
+| `output_format` | `str` | Format of the audio received from Phonic, one of the same values (default: `pcm_24000`). Fixed for the conversation |
 | `configs_for_tools` | `list[PhonicToolConfig]` | Per-tool behavior overrides (see [Per-tool configuration](#per-tool-configuration)) |
 | `modalities` | `list["text" \| "audio"]` | `["text", "audio"]` (default) for voice, or `["text"]` for a text conversation: typed user turns in, text replies out, no audio. Start the session with room audio off: `room_options=room_io.RoomOptions(audio_input=False, audio_output=False)` |
 

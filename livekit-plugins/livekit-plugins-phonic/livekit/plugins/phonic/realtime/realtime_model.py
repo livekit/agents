@@ -11,6 +11,8 @@ from collections.abc import AsyncIterable
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict
 
+import numpy as np
+
 from livekit import rtc
 from livekit.agents import llm, utils
 from livekit.agents.types import (
@@ -34,6 +36,8 @@ from phonic.types import (
     AddSystemMessagePayload,
     AudioChunkPayload,
     AudioChunkResponsePayload,
+    ConfigOptionsInputFormat,
+    ConfigOptionsOutputFormat,
     ConfigPayload,
     GenerateReplyPayload,
     InputTextPayload,
@@ -46,8 +50,13 @@ from phonic.types import (
 
 from ..log import logger
 
-PHONIC_INPUT_SAMPLE_RATE = 24000
-PHONIC_OUTPUT_SAMPLE_RATE = 24000
+PHONIC_SAMPLE_RATES = {
+    "pcm_44100": 44100,
+    "pcm_24000": 24000,
+    "pcm_16000": 16000,
+    "pcm_8000": 8000,
+    "mulaw_8000": 8000,
+}
 PHONIC_NUM_CHANNELS = 1
 
 CONVERSATION_HISTORY_PREFIX = (
@@ -126,6 +135,23 @@ def _check_tool_configs(configs: NotGivenOr[list[PhonicToolConfig]]) -> None:
             raise ValueError(f"{name}: uninterruptible requires execution_mode='sync'")
 
 
+def _encode_mulaw(pcm: bytes) -> bytes:
+    """Encode 16-bit PCM as 8-bit G.711 mu-law."""
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.int32)
+    magnitude = np.minimum(np.abs(samples), 32635) + 0x84
+    exponent = np.floor(np.log2(magnitude)).astype(np.int32) - 7
+    mantissa = (magnitude >> (exponent + 3)) & 0x0F
+    sign = np.where(samples < 0, 0x80, 0)
+    return bytes((~(sign | (exponent << 4) | mantissa) & 0xFF).astype(np.uint8).tobytes())
+
+
+def _decode_mulaw(data: bytes) -> bytes:
+    """Decode 8-bit G.711 mu-law to 16-bit PCM."""
+    encoded = ~np.frombuffer(data, dtype=np.uint8).astype(np.int32)
+    magnitude = ((((encoded & 0x0F) << 3) + 0x84) << ((encoded >> 4) & 0x07)) - 0x84
+    return bytes(np.where(encoded & 0x80, -magnitude, magnitude).astype("<i2").tobytes())
+
+
 def _to_phonic_tool_definition(
     tool_schema: dict[str, typing.Any],
 ) -> ResponsesToolDefinitionParams:
@@ -192,6 +218,8 @@ class _RealtimeOptions:
     external_id: NotGivenOr[str]
     data_retention_policy: NotGivenOr[ConfigOptionsDataRetentionPolicyParams]
     external_storage_policy: NotGivenOr[str | None]
+    input_format: ConfigOptionsInputFormat
+    output_format: ConfigOptionsOutputFormat
     configs_for_tools: NotGivenOr[list[PhonicToolConfig]]
     forbid_speech_after_tool_call: NotGivenOr[list[str]]
     conn_options: APIConnectOptions
@@ -273,6 +301,8 @@ class RealtimeModel(llm.RealtimeModel):
         configs_for_tools: NotGivenOr[list[PhonicToolConfig]] = NOT_GIVEN,
         forbid_speech_after_tool_call: NotGivenOr[list[str]] = NOT_GIVEN,
         modalities: NotGivenOr[list[Literal["text", "audio"]]] = NOT_GIVEN,
+        input_format: ConfigOptionsInputFormat = "pcm_24000",
+        output_format: ConfigOptionsOutputFormat = "pcm_24000",
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
         """
@@ -352,6 +382,9 @@ class RealtimeModel(llm.RealtimeModel):
             modalities: ``["text", "audio"]`` (the default) for a voice conversation, or
                 ``["text"]`` for a text conversation: user turns arrive as typed text and the
                 agent replies in text only, with no audio in either direction.
+            input_format: Format of the audio sent to Phonic: ``"pcm_44100"``, ``"pcm_24000"``
+                (the default), ``"pcm_16000"``, ``"pcm_8000"`` or ``"mulaw_8000"``.
+            output_format: Format of the audio received from Phonic, one of the same values.
             conn_options: Retry/backoff and connection settings.
         """
         modalities = modalities if is_given(modalities) else ["text", "audio"]
@@ -431,12 +464,19 @@ class RealtimeModel(llm.RealtimeModel):
             external_id=external_id,
             data_retention_policy=data_retention_policy,
             external_storage_policy=external_storage_policy,
+            input_format=input_format,
+            output_format=output_format,
             configs_for_tools=configs_for_tools,
             forbid_speech_after_tool_call=forbid_speech_after_tool_call,
             conn_options=conn_options,
         )
 
         _check_tool_configs(configs_for_tools)
+        for fmt in (input_format, output_format):
+            if fmt not in PHONIC_SAMPLE_RATES:
+                raise ValueError(
+                    f"unsupported audio format {fmt!r}, use one of {list(PHONIC_SAMPLE_RATES)}"
+                )
         # Phonic rejects this combination at conversation start. A policy inherited from the Phonic
         # agent is only known server-side, so this catches the case where both are passed here.
         if (
@@ -571,10 +611,12 @@ class RealtimeSession(llm.RealtimeSession):
         self._tools = llm.ToolContext.empty()
         self._chat_ctx = llm.ChatContext.empty()
 
+        self._input_sample_rate = PHONIC_SAMPLE_RATES[self._opts.input_format]
+        self._output_sample_rate = PHONIC_SAMPLE_RATES[self._opts.output_format]
         self._bstream = audio_utils.AudioByteStream(
-            sample_rate=PHONIC_INPUT_SAMPLE_RATE,
+            sample_rate=self._input_sample_rate,
             num_channels=PHONIC_NUM_CHANNELS,
-            samples_per_channel=PHONIC_INPUT_SAMPLE_RATE * PHONIC_INPUT_FRAME_MS // 1000,
+            samples_per_channel=self._input_sample_rate * PHONIC_INPUT_FRAME_MS // 1000,
         )
         self._input_resampler: rtc.AudioResampler | None = None
         self._input_resampler_rate: int | None = None
@@ -904,8 +946,8 @@ class RealtimeSession(llm.RealtimeSession):
             "generate_welcome_message": self._opts.generate_welcome_message,
             "system_prompt": system_prompt,
             "voice_id": self._opts.voice,
-            "input_format": "pcm_24000",
-            "output_format": "pcm_24000",
+            "input_format": self._opts.input_format,
+            "output_format": self._opts.output_format,
             "stream_ahead_of_real_time": True,
             "default_language": self._opts.default_language,
             "additional_languages": self._opts.additional_languages,
@@ -1104,7 +1146,10 @@ class RealtimeSession(llm.RealtimeSession):
 
         for f in self._resample_audio(frame):
             for nf in self._bstream.write(f.data.tobytes()):
-                b64_audio = base64.b64encode(nf.data.tobytes()).decode("utf-8")
+                audio_bytes = nf.data.tobytes()
+                if self._opts.input_format == "mulaw_8000":
+                    audio_bytes = _encode_mulaw(audio_bytes)
+                b64_audio = base64.b64encode(audio_bytes).decode("utf-8")
                 self._send_ch.send_nowait(AudioChunkPayload(audio=b64_audio))
 
     def push_video(self, frame: rtc.VideoFrame) -> None:
@@ -1500,15 +1545,17 @@ class RealtimeSession(llm.RealtimeSession):
         if message.audio:
             try:
                 audio_bytes = base64.b64decode(message.audio)
+                if self._opts.output_format == "mulaw_8000":
+                    audio_bytes = _decode_mulaw(audio_bytes)
                 sample_count = len(audio_bytes) // 2  # 16-bit PCM = 2 bytes per sample
                 if sample_count > 0:
                     frame = rtc.AudioFrame(
                         data=audio_bytes,
-                        sample_rate=PHONIC_OUTPUT_SAMPLE_RATE,
+                        sample_rate=self._output_sample_rate,
                         num_channels=PHONIC_NUM_CHANNELS,
                         samples_per_channel=sample_count // PHONIC_NUM_CHANNELS,
                     )
-                    audio_duration_sec = frame.samples_per_channel / PHONIC_OUTPUT_SAMPLE_RATE
+                    audio_duration_sec = frame.samples_per_channel / self._output_sample_rate
             except Exception as e:
                 logger.error("failed to decode Phonic audio chunk", exc_info=e)
 
@@ -1603,12 +1650,12 @@ class RealtimeSession(llm.RealtimeSession):
                 self._input_resampler_rate = None
 
         if self._input_resampler is None and (
-            frame.sample_rate != PHONIC_INPUT_SAMPLE_RATE
+            frame.sample_rate != self._input_sample_rate
             or frame.num_channels != PHONIC_NUM_CHANNELS
         ):
             self._input_resampler = rtc.AudioResampler(
                 input_rate=frame.sample_rate,
-                output_rate=PHONIC_INPUT_SAMPLE_RATE,
+                output_rate=self._input_sample_rate,
                 num_channels=PHONIC_NUM_CHANNELS,
             )
             self._input_resampler_rate = frame.sample_rate
