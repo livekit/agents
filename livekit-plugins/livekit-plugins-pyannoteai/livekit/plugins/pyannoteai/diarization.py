@@ -20,6 +20,7 @@ import json
 import math
 import os
 from dataclasses import dataclass
+from typing import Any
 
 import aiohttp
 import numpy as np
@@ -37,6 +38,7 @@ from livekit.agents import (
 )
 from livekit.agents.stt import (
     STT,
+    RecognitionUsage,
     RecognizeStream,
     SpeechData,
     SpeechEvent,
@@ -69,6 +71,16 @@ class _Segment:
     speaker: str
     start: float
     end: float | None = None  # None while the speaker is still talking
+
+
+@dataclass
+class _Clip:
+    """A turn's audio, ready to transcribe whatever happens to the connection it came from."""
+
+    speaker: str
+    samples: npt.NDArray[np.int16]
+    start_time: float  # seconds of input audio since the stream began
+    end_time: float
 
 
 class DiarizationAdapter(STT):
@@ -147,6 +159,8 @@ class DiarizationAdapter(STT):
         self._heartbeat_interval = heartbeat_interval
         self._keepalive_interval = keepalive_interval
         self._session = http_session
+        # what the wrapped STT used is reported as its own, next to the audio sent to Live-1
+        self._wrapped.on("metrics_collected", self._on_metrics_collected)
 
     @property
     def wrapped_stt(self) -> STT:
@@ -185,7 +199,11 @@ class DiarizationAdapter(STT):
     def prewarm(self) -> None:
         self._wrapped.prewarm()
 
+    def _on_metrics_collected(self, *args: Any, **kwargs: Any) -> None:
+        self.emit("metrics_collected", *args, **kwargs)
+
     async def aclose(self) -> None:
+        self._wrapped.off("metrics_collected", self._on_metrics_collected)
         await self._wrapped.aclose()
 
 
@@ -205,16 +223,39 @@ class DiarizationStream(RecognizeStream):
         self._audio: npt.NDArray[np.int16] = np.zeros(0, dtype=np.int16)
         self._audio_start = 0  # stream-clock sample index of self._audio[0]
         self._sent = 0  # samples sent to Live-1, across connections
+        self._reported = 0  # how many of them were reported as usage
         self._session_start = 0  # value of self._sent when the current Live-1 connection began
+        # start_time_offset as the first audio was read. A reconnect moves it to that moment, but
+        # the times reported here already count on across connections.
+        self._time_offset: float | None = None
         self._open: dict[str, float] = {}  # speaker -> start of their current turn
         self._continued: set[str] = set()  # speakers whose open turn was committed in pieces
         self._ended: dict[str, _Turn] = {}  # ended turns, held merge_gap for the speaker to resume
         self._segments: list[_Segment] = []  # who spoke when, to keep other voices out of a cut
-        self._turns: asyncio.Queue[_Turn | None] = asyncio.Queue()
+        # turns to transcribe: kept across connections, so a reconnect doesn't lose any
+        self._clips: asyncio.Queue[_Clip | None] = asyncio.Queue()
         # keepalive silence sent to Live-1, which isn't in the input audio: where it starts (in
         # samples sent, across connections), how long it is, and the total up to and including it
         self._synthetic_at: list[int] = []
         self._synthetic: list[tuple[int, int]] = []  # (length, running total)
+
+    async def _main_task(self) -> None:
+        # Turns are transcribed next to the connection, not as part of it: _run is called again
+        # when Live-1's connection fails, while the turns it reported are still at the STT.
+        transcribe = asyncio.create_task(
+            self._transcribe_clips(), name="pyannoteai.transcribe_clips"
+        )
+        try:
+            try:
+                await super()._main_task()
+            except Exception:  # out of retries: still emit the turns there were
+                self._clips.put_nowait(None)
+                await transcribe
+                raise
+            self._clips.put_nowait(None)
+            await transcribe
+        finally:
+            await utils.aio.cancel_and_wait(transcribe)
 
     async def _run(self) -> None:
         session = self._adapter._ensure_session()
@@ -241,47 +282,33 @@ class DiarizationStream(RecognizeStream):
             )
 
         try:
-            async with session.ws_connect(ws_url) as ws:
+            # autoping off: WebSocketMonitor answers pings, and counts them as signs of life
+            async with session.ws_connect(ws_url, autoping=False) as ws:
                 # a new connection (first attempt or a retry): Live-1 counts from 0 again
                 self._session_start = self._sent
                 self._open.clear()
                 self._continued.clear()
                 self._ended.clear()
                 self._segments.clear()
-                self._turns = asyncio.Queue()
-                receive = asyncio.create_task(
-                    self._receive_events(ws), name="pyannoteai.receive_events"
-                )
-                tasks = [
-                    asyncio.create_task(
-                        self._send_audio_then_drain(ws, receive), name="pyannoteai.send_audio"
-                    ),
-                    receive,
-                    asyncio.create_task(
-                        self._transcribe_turns(), name="pyannoteai.transcribe_turns"
-                    ),
-                ]
                 try:
-                    await asyncio.gather(*tasks)
+                    # Live-1 sends its last events and closes the socket after end_of_stream.
+                    # When it doesn't within final_response_timeout, go on with what it sent.
+                    await self._run_connection_tasks(
+                        asyncio.create_task(self._send_audio(ws), name="pyannoteai.send_audio"),
+                        asyncio.create_task(
+                            self._receive_events(ws), name="pyannoteai.receive_events"
+                        ),
+                        require_completion=False,
+                    )
+                except Exception:  # not when the stream is closed, which drops its turns
+                    self._commit_remaining()
+                    raise
                 finally:
-                    await utils.aio.cancel_and_wait(*tasks)
-        except aiohttp.ClientError as e:
+                    self._report_usage()
+                self._commit_remaining()
+        except (aiohttp.ClientError, APIConnectionError) as e:
+            # whatever the close code, a new Live-1 stream can take over: always retryable
             raise APIConnectionError("pyannoteAI Live-1 connection failed") from e
-
-    async def _send_audio_then_drain(
-        self, ws: aiohttp.ClientWebSocketResponse, receive: asyncio.Task[None]
-    ) -> None:
-        await self._send_audio(ws)
-        # Live-1 sends its last events and closes the socket after end_of_stream. Don't wait
-        # for that longer than final_response_timeout: close it ourselves, which ends
-        # _receive_events, and the turns it still holds are committed.
-        try:
-            await asyncio.wait_for(
-                asyncio.shield(receive), timeout=self._conn_options.final_response_timeout
-            )
-        except asyncio.TimeoutError:
-            logger.warning("pyannoteAI Live-1 didn't close the stream after its end, closing it")
-            await ws.close()
 
     async def _send_audio(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         pending: npt.NDArray[np.int16] = np.zeros(0, dtype=np.int16)
@@ -301,6 +328,8 @@ class DiarizationStream(RecognizeStream):
                 break
             if isinstance(item, self._FlushSentinel):
                 continue  # Live-1 decides where turns end
+            if self._time_offset is None:
+                self._time_offset = self.start_time_offset
             samples = np.frombuffer(item.data, dtype=np.int16)
             if item.num_channels > 1:
                 samples = samples.reshape(-1, item.num_channels).mean(axis=1).astype(np.int16)
@@ -355,10 +384,11 @@ class DiarizationStream(RecognizeStream):
         return (sent - synthetic) / SAMPLE_RATE
 
     async def _receive_events(self, ws: aiohttp.ClientWebSocketResponse) -> None:
-        async for msg in ws:
+        # fails when the socket closes abnormally, or goes silent for liveness_timeout
+        async for msg in utils.aio.WebSocketMonitor(
+            ws, liveness_timeout=self._conn_options.liveness_timeout
+        ):
             if msg.type != aiohttp.WSMsgType.TEXT:
-                if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                    break
                 continue
             event = json.loads(msg.data)
             kind, data = event.get("type"), event.get("data", {})
@@ -380,7 +410,7 @@ class DiarizationStream(RecognizeStream):
                         self._continued.add(speaker)
                 else:
                     if ended:
-                        self._turns.put_nowait(ended)
+                        self._commit(ended)
                     self._open[speaker] = t
                     self._continued.discard(speaker)
 
@@ -407,13 +437,11 @@ class DiarizationStream(RecognizeStream):
                 hold = max(self._adapter._merge_gap, self._adapter._pad)
                 for speaker, turn in list(self._ended.items()):
                     if confirmed - turn.end > hold:
-                        self._turns.put_nowait(self._ended.pop(speaker))
+                        self._commit(self._ended.pop(speaker))
                 for speaker, start in list(self._open.items()):
                     if confirmed - start >= self._adapter._max_turn:  # commit long turns in pieces
                         continued = speaker in self._continued
-                        self._turns.put_nowait(
-                            _Turn(speaker, start, confirmed, continued, split=True)
-                        )
+                        self._commit(_Turn(speaker, start, confirmed, continued, split=True))
                         self._open[speaker] = confirmed
                         self._continued.add(speaker)
                 # forget speech older than the audio kept, but keep the segments a held or open
@@ -425,18 +453,61 @@ class DiarizationStream(RecognizeStream):
                 # "message" is reserved by logging.LogRecord: passing it in `extra` raises
                 logger.warning("pyannoteAI Live-1 error", extra={"error": event.get("message")})
 
-        # the stream has ended: commit every held and open turn
+    def _commit_remaining(self) -> None:
+        """Commit every held and open turn: the connection is over, no more events will come."""
+        if self._open:  # Live-1 won't report it any more, and a turn can wait for it
+            self._event_ch.send_nowait(SpeechEvent(type=SpeechEventType.END_OF_SPEECH))
         for turn in sorted(self._ended.values(), key=lambda t: t.end):
-            self._turns.put_nowait(turn)
+            self._commit(turn)
         self._ended.clear()
         end = (self._sent - self._session_start) / SAMPLE_RATE
         for speaker, start in self._open.items():
-            self._turns.put_nowait(_Turn(speaker, start, end, speaker in self._continued))
+            self._commit(_Turn(speaker, start, end, speaker in self._continued))
         self._open.clear()
         self._continued.clear()
-        self._turns.put_nowait(None)
 
-    async def _transcribe_turns(self) -> None:
+    def _commit(self, turn: _Turn) -> None:
+        """Cut a turn's audio and queue it to be transcribed."""
+        self._report_usage()
+        # the last piece of a long turn is kept however short: it ends speech already under way
+        if turn.end - turn.start < self._adapter._min_turn and not turn.continued:
+            return
+        # pad only where the speaker starts or stops: at a split the speech goes on, so padding
+        # there would transcribe words twice, and reach past what Live-1 has confirmed
+        pad = self._adapter._pad
+        origin = self._session_start - self._audio_start  # buffer index of the session's 0 s
+        first = max(int((turn.start - (0.0 if turn.continued else pad)) * SAMPLE_RATE) + origin, 0)
+        last = int((turn.end + (0.0 if turn.split else pad)) * SAMPLE_RATE) + origin
+        if last <= first:
+            return
+        samples = self._audio[first:last].copy()  # copied now: the buffer keeps moving
+        # the microphone is shared: keep the padding and a merged turn's pauses free of others
+        _silence_other_speakers(samples, (first - origin) / SAMPLE_RATE, turn, self._segments)
+        offset = self._time_offset or 0.0
+        self._clips.put_nowait(
+            _Clip(
+                turn.speaker,
+                samples,
+                start_time=self._input_time(turn.start) + offset,
+                end_time=self._input_time(turn.end) + offset,
+            )
+        )
+
+    def _report_usage(self) -> None:
+        """Report the audio sent to Live-1 since the last report, which is what it bills."""
+        if self._sent == self._reported:
+            return
+        self._event_ch.send_nowait(
+            SpeechEvent(
+                type=SpeechEventType.RECOGNITION_USAGE,
+                recognition_usage=RecognitionUsage(
+                    audio_duration=(self._sent - self._reported) / SAMPLE_RATE
+                ),
+            )
+        )
+        self._reported = self._sent
+
+    async def _transcribe_clips(self) -> None:
         """Transcribe turns concurrently and emit them in the order they were committed."""
         order: asyncio.Queue[asyncio.Task[SpeechEvent | None] | None] = asyncio.Queue()
 
@@ -447,56 +518,45 @@ class DiarizationStream(RecognizeStream):
                     self._event_ch.send_nowait(event)
 
         emitter = asyncio.create_task(emit(), name="pyannoteai.emit_turns")
-        pending: list[asyncio.Task[SpeechEvent | None]] = []
+        pending: set[asyncio.Task[SpeechEvent | None]] = set()
         try:
-            while (turn := await self._turns.get()) is not None:
-                task = asyncio.create_task(self._transcribe(turn), name="pyannoteai.transcribe")
-                pending.append(task)
+            while (clip := await self._clips.get()) is not None:
+                task = asyncio.create_task(self._transcribe(clip), name="pyannoteai.transcribe")
+                pending.add(task)
+                task.add_done_callback(pending.discard)
                 order.put_nowait(task)
             order.put_nowait(None)
             await emitter
         finally:
             await utils.aio.cancel_and_wait(emitter, *pending)
 
-    async def _transcribe(self, turn: _Turn) -> SpeechEvent | None:
-        # the last piece of a long turn is kept however short: it ends speech already under way
-        if turn.end - turn.start < self._adapter._min_turn and not turn.continued:
-            return None
-        # pad only where the speaker starts or stops: at a split the speech goes on, so padding
-        # there would transcribe words twice, and reach past what Live-1 has confirmed
-        pad = self._adapter._pad
-        origin = self._session_start - self._audio_start  # buffer index of the session's 0 s
-        first = max(int((turn.start - (0.0 if turn.continued else pad)) * SAMPLE_RATE) + origin, 0)
-        last = int((turn.end + (0.0 if turn.split else pad)) * SAMPLE_RATE) + origin
-        if last <= first:
-            return None
-        samples = self._audio[first:last].copy()  # copied now: the buffer keeps moving
-        # the microphone is shared: keep the padding and a merged turn's pauses free of others
-        _silence_other_speakers(samples, (first - origin) / SAMPLE_RATE, turn, self._segments)
+    async def _transcribe(self, clip: _Clip) -> SpeechEvent | None:
         try:
             async with self._adapter._limit:
-                alt = await self._recognize(samples)
+                alt = await self._recognize(clip.samples)
         except Exception:
             # one failed turn must not end the whole stream: skip it (no transcript in the log)
             logger.warning(
                 "transcribing a speaker turn failed, skipping it",
-                extra={"speaker": turn.speaker, "duration": round(turn.end - turn.start, 2)},
+                extra={
+                    "speaker": clip.speaker,
+                    "duration": round(clip.end_time - clip.start_time, 2),
+                },
                 exc_info=True,
             )
             return None
         if alt is None or not alt.text.strip():
             return None
-        offset = self.start_time_offset
         return SpeechEvent(
             type=SpeechEventType.FINAL_TRANSCRIPT,
             alternatives=[
                 SpeechData(
                     language=alt.language,
                     text=alt.text.strip(),
-                    start_time=self._input_time(turn.start) + offset,
-                    end_time=self._input_time(turn.end) + offset,
+                    start_time=clip.start_time,
+                    end_time=clip.end_time,
                     confidence=alt.confidence,
-                    speaker_id=turn.speaker,
+                    speaker_id=clip.speaker,
                 )
             ],
         )

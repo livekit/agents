@@ -17,7 +17,14 @@ from aiohttp import WSMsgType, web
 from aiohttp.test_utils import TestServer
 
 from livekit import rtc
-from livekit.agents import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions, APIStatusError, stt
+from livekit.agents import (
+    DEFAULT_API_CONNECT_OPTIONS,
+    APIConnectionError,
+    APIConnectOptions,
+    APIStatusError,
+    stt,
+)
+from livekit.agents.metrics import STTMetrics
 from livekit.agents.utils import AudioBuffer
 from livekit.plugins import pyannoteai
 from livekit.plugins.pyannoteai.diarization import DiarizationStream
@@ -38,16 +45,21 @@ class FakeLive1:
         turns: list[Turn],
         idle_timeout: float | None = None,
         drop_first_after: int | None = None,
+        stall_first_after: int | None = None,
+        first_turns: list[Turn] | None = None,
         error_first: str | None = None,
         close_at_end: bool = True,
     ) -> None:
         self.turns = turns
         self.idle_timeout = idle_timeout
         self.drop_first_after = drop_first_after  # first socket: close after this many chunks
+        self.stall_first_after = stall_first_after  # first socket: go silent, without closing
+        self.first_turns = first_turns or []  # what a first socket that fails reports before it
         self.error_first = error_first  # every socket: send this error event first
         self.close_at_end = close_at_end  # close the socket after end_of_stream, like Live-1
         self.chunks = 0  # audio chunks received, keepalive silence included
         self.sockets = 0
+        self.reconnected = asyncio.Event()
         self.bad_chunks = 0
         self.closed_idle = False
         self.created: list[dict[str, Any]] = []
@@ -72,18 +84,17 @@ class FakeLive1:
         self.sockets += 1
         if self.error_first:
             await ws.send_str(json.dumps({"type": "error", "message": self.error_first}))
-        if self.sockets == 1 and self.drop_first_after:
-            chunks = 0
-            async for _ in ws:
-                chunks += 1
-                if chunks == self.drop_first_after:
-                    await ws.close()  # like a network drop: no end-of-stream
-            return ws
-        events = sorted(
-            [(s, "diarization_speaker_start", spk) for spk, s, _ in self.turns]
-            + [(e, "diarization_speaker_end", spk) for spk, _, e in self.turns]
+        fail_after = (
+            (self.drop_first_after or self.stall_first_after) if self.sockets == 1 else None
         )
-        audio_t, next_heartbeat = 0.0, 0.5
+        if self.sockets > 1:
+            self.reconnected.set()
+        turns = self.first_turns if fail_after else self.turns
+        events = sorted(
+            [(s, "diarization_speaker_start", spk) for spk, s, _ in turns]
+            + [(e, "diarization_speaker_end", spk) for spk, _, e in turns]
+        )
+        audio_t, next_heartbeat, chunks = 0.0, 0.5, 0
 
         async def send(t: float, kind: str, speaker: str) -> None:
             await ws.send_str(
@@ -100,6 +111,7 @@ class FakeLive1:
             if msg.type == WSMsgType.BINARY:
                 self.bad_chunks += len(msg.data) != CHUNK_BYTES
                 self.chunks += 1
+                chunks += 1
                 audio_t += 0.1
                 while events and events[0][0] <= audio_t - 0.2:  # reported 0.2 s late
                     await send(*events.pop(0))
@@ -107,6 +119,12 @@ class FakeLive1:
                     data = {"stream_duration": audio_t, "last_predicted_timestamp": audio_t - 0.2}
                     await ws.send_str(json.dumps({"type": "heartbeat", "data": data}))
                     next_heartbeat += 0.5
+                if chunks == fail_after:
+                    if self.stall_first_after:  # nothing is read, sent or answered, even pings
+                        await self.reconnected.wait()
+                    else:
+                        await ws.close()  # like a network drop: no end-of-stream
+                    break
             elif msg.type == WSMsgType.TEXT and json.loads(msg.data)["type"] == "end_of_stream":
                 for event in events:
                     await send(*event)
@@ -123,12 +141,14 @@ class FakeLive1:
 class DurationSTT(stt.STT):
     """A batch STT that transcribes a turn as its duration, so tests can check the cut."""
 
-    def __init__(self) -> None:
+    def __init__(self, delay: float = 0.0) -> None:
         super().__init__(capabilities=stt.STTCapabilities(streaming=False, interim_results=False))
+        self.delay = delay  # how long a request takes
 
     async def _recognize_impl(
         self, buffer: AudioBuffer, *, language: Any, conn_options: APIConnectOptions
     ) -> stt.SpeechEvent:
+        await asyncio.sleep(self.delay)
         frame = rtc.combine_audio_frames(buffer)
         seconds = frame.samples_per_channel / frame.sample_rate
         return stt.SpeechEvent(
@@ -360,6 +380,127 @@ async def test_turns_are_cut_from_the_right_audio_after_a_reconnect(
     )
     assert live1.sockets == 2
     assert [(f.speaker_id, f.text) for f in finals] == [("SPEAKER_00", "speech")]
+
+
+class RetryAtOnce(APIConnectOptions):
+    def _interval_for_retry(self, num_retries: int) -> float:
+        return 0.0  # the default waits 0.1 s before the first retry
+
+
+@pytest.mark.parametrize(
+    ("failure", "ana_stops"),
+    [("drop_first_after", 9.0), ("drop_first_after", 1.7), ("stall_first_after", 9.0)],
+    ids=["dropped_while_talking", "dropped_just_after", "stalled"],
+)
+async def test_a_turn_cut_off_by_a_failed_connection_is_transcribed(
+    http: aiohttp.ClientSession, failure: str, ana_stops: float
+) -> None:
+    # Live-1 fails 2 s in, before Ana's turn is committed: it closes, or goes silent without
+    # closing. Her request is still running when the next connection reports Ben, and her
+    # transcript still comes out, before his.
+    live1 = FakeLive1([("BEN", 0.5, 2.0)], first_turns=[("ANA", 0.5, ana_stops)], **{failure: 20})
+    options = RetryAtOnce(max_retry=1, timeout=5.0, liveness_timeout=0.03)
+    stalled = failure == "stall_first_after"
+    finals = await asyncio.wait_for(
+        transcribe(
+            live1,
+            http,
+            wrapped=DurationSTT(delay=0.03),
+            conn_options=options,
+            gap_at=2.2 if stalled else None,  # the rest of the input comes once it was noticed
+            gap=0.15,
+        ),
+        3.0,
+    )
+    assert live1.sockets == 2
+    ana, ben = finals
+    assert (ana.speaker_id, ben.speaker_id, ben.text) == ("ANA", "BEN", "1.5s")
+    assert ana.start_time == pytest.approx(0.5, abs=1e-3)
+    assert ana.end_time >= min(ana_stops, 2.0) - 1e-3
+    assert ben.start_time >= 2.5 - 1e-3  # counted from the start of the input, not the reconnect
+
+
+async def test_a_turn_is_transcribed_when_the_last_retry_fails(
+    http: aiohttp.ClientSession,
+) -> None:
+    live1 = FakeLive1([], first_turns=[("ANA", 0.5, 9.0)], drop_first_after=20)
+    server = TestServer(live1.app())
+    await server.start_server()
+    events: list[stt.SpeechEvent] = []
+    try:
+        adapter = pyannoteai.DiarizationAdapter(
+            stt=DurationSTT(delay=0.02),
+            api_key="test-key",
+            base_url=str(server.make_url("/v1/live")),
+            http_session=http,
+            keepalive_interval=0.01,  # keeps writing, so the drop is noticed at once
+        )
+        stream = adapter.stream(conn_options=FAST)  # no retries
+        for _ in range(30):
+            stream.push_frame(rtc.AudioFrame(bytes(3200), 16000, 1, 1600))
+        with pytest.raises(APIConnectionError):
+            async for ev in stream:
+                events.append(ev)
+        await stream.aclose()
+    finally:
+        await server.close()
+    speech = [ev for ev in events if ev.type != stt.SpeechEventType.RECOGNITION_USAGE]
+    assert [ev.type for ev in speech] == [
+        stt.SpeechEventType.START_OF_SPEECH,
+        stt.SpeechEventType.END_OF_SPEECH,
+        stt.SpeechEventType.FINAL_TRANSCRIPT,
+    ]
+    assert speech[-1].alternatives[0].speaker_id == "ANA"
+
+
+async def test_reports_usage_of_live1_and_of_the_wrapped_stt(http: aiohttp.ClientSession) -> None:
+    metrics: list[STTMetrics] = []
+
+    def collect(adapter: pyannoteai.DiarizationAdapter) -> stt.STT:
+        adapter.on("metrics_collected", metrics.append)
+        return adapter
+
+    live1 = FakeLive1([("SPEAKER_00", 0.2, 1.6), ("SPEAKER_01", 1.8, 3.4)])
+    await transcribe(live1, http, wrap=collect)
+    seconds: dict[str, float] = {}
+    for m in metrics:
+        provider = m.label.rpartition(".")[2]
+        seconds[provider] = seconds.get(provider, 0.0) + m.audio_duration
+    # Live-1 got the whole input, the wrapped STT only the two turns
+    assert seconds == pytest.approx({"DiarizationAdapter": 6.0, "DurationSTT": 1.4 + 1.6}, abs=0.01)
+    assert (
+        sum(m.label.endswith("DiarizationAdapter") for m in metrics) == 3
+    )  # per turn, and the end
+
+
+async def test_closing_the_stream_reports_the_audio_sent(http: aiohttp.ClientSession) -> None:
+    live1 = FakeLive1([])
+    server = TestServer(live1.app())
+    await server.start_server()
+    wrapped = DurationSTT()
+    metrics: list[STTMetrics] = []
+    try:
+        adapter = pyannoteai.DiarizationAdapter(
+            stt=wrapped,
+            api_key="test-key",
+            base_url=str(server.make_url("/v1/live")),
+            http_session=http,
+        )
+        adapter.on("metrics_collected", metrics.append)
+        stream = adapter.stream(conn_options=FAST)
+        for _ in range(10):
+            stream.push_frame(rtc.AudioFrame(bytes(3200), 16000, 1, 1600))
+        while live1.chunks < 10:
+            await asyncio.sleep(0.001)
+        await stream.aclose()
+        assert sum(m.audio_duration for m in metrics) == pytest.approx(1.0)
+
+        await adapter.aclose()
+        metrics.clear()
+        await wrapped.recognize(rtc.AudioFrame(bytes(3200), 16000, 1, 1600))
+        assert metrics == []  # a closed adapter no longer listens to the STT it wrapped
+    finally:
+        await server.close()
 
 
 async def test_padding_leaves_out_the_neighbouring_speaker(http: aiohttp.ClientSession) -> None:
