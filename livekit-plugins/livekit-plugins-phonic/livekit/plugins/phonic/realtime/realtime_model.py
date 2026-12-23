@@ -14,7 +14,7 @@ from typing import Literal, TypedDict
 from websockets.exceptions import ConnectionClosed
 
 from livekit import rtc
-from livekit.agents import AgentSession, APIError, get_job_context, llm, utils
+from livekit.agents import APIError, llm, utils
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -1589,24 +1589,6 @@ class RealtimeSession(llm.RealtimeSession):
         self._conversation_ended = True
         logger.info(f"Phonic ended the conversation: {reason}")
         self.emit(CONVERSATION_ENDED_EVENT, PhonicConversationEndedEvent(reason=reason))
-
-        # End the agent session the same way an app-initiated shutdown would, letting the
-        # final reply play out. Whether the room is deleted is left to the room options.
-        owner: AgentSession | None = None
-        job_ctx = get_job_context(required=False)
-        if job_ctx is not None:
-            try:
-                agent_session = job_ctx.primary_session
-                if agent_session.current_agent.realtime_llm_session is self:
-                    owner = agent_session
-            except RuntimeError:
-                pass
-        if owner is not None:
-            owner.shutdown(drain=True)
-            return
-
-        # Only the job's primary session can be shut down from here. Any other owner, such as a
-        # second session or a fallback adapter wrapping this one, learns of the end as an error.
         self._emit_error(
             APIError(f"Phonic ended the conversation: {reason}", retryable=False),
             recoverable=False,
