@@ -79,11 +79,12 @@ For low-latency Chinese input, the example keeps LiveKit's emoji filter and lets
 parse Markdown. LiveKit's default Markdown transform may hold text until punctuation or a
 separator before forwarding it to the plugin.
 
-With `first_sentence_flush=True`, the plugin uses LiveKit's sentence tokenizer to submit
-the first sentence once the next sentence has begun. A pause after `Dr.` alone does not
-trigger a batch. This option can reduce time to first audio for multi-sentence replies,
-but may change prosody at the boundary. By default, the plugin forwards text as it arrives
-and submits the remaining input on close.
+The native stream passes all input through LiveKit's streaming sentence tokenizer. It
+sends each emitted sentence as a WebSocket `text` message and drains the last sentence
+on `flush()` or `end_input()`. By default these sentences share one provider batch.
+With `first_sentence_flush=True`, the plugin can submit the first sentence as a separate
+batch while input is open and the next sentence has begun. A pause after `Dr.` does not
+trigger a batch. This can reduce time to first audio but may change prosody at the boundary.
 
 Use `instructions=["Warm and natural"]` for delivery instructions or put native
 [Audio Tags](https://docs.byteplus.com/en/docs/byteplusvoice/audiotags) in the text,
@@ -92,11 +93,10 @@ the WebSocket accepts a subset of the HTTP tags. The plugin forwards tags suppli
 caller. It removes recognized directives from provider-aligned subtitles. A UI that displays
 the original LLM text can still show the tags; the plugin does not rewrite chat history.
 
-On the WebSocket, an isolated `[laughs]` waits for subsequent speech and is sent in the same
-text message. If input ends without subsequent speech, the
-pending tag is discarded. BytePlus can acknowledge a tag-only batch without returning audio,
-so the plugin avoids submitting one. Keep a trailing laugh with its preceding speech in one
-`push_text()` call if no more text follows.
+Tags may arrive across `push_text()` calls. A standalone `[happy]` or `[laughs]` is sent
+to BytePlus like any other text. Provider errors keep their code, message and request ID.
+If BytePlus ends the request successfully but returns no audio, LiveKit reports its usual
+no-audio error. Empty or whitespace-only input ends normally.
 
 ## Complete text and standalone use
 
