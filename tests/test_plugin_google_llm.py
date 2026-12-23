@@ -791,6 +791,16 @@ class TestThinkingConfigRequestConstruction:
         assert thinking_config.thinking_budget == 1024
         assert thinking_config.thinking_level is None
 
+    @pytest.mark.asyncio
+    async def test_include_thoughts_survives_the_budget_branch(self) -> None:
+        thinking_config = await self._capture_thinking_config(
+            "gemini-2.5-flash", {"thinking_budget": 1024, "include_thoughts": True}
+        )
+
+        assert thinking_config is not None
+        assert thinking_config.thinking_budget == 1024
+        assert thinking_config.include_thoughts is True
+
 
 def test_default_model_is_not_a_retired_one():
     # gemini-2.5-* stopped being served on Vertex AI on 2026-10-20

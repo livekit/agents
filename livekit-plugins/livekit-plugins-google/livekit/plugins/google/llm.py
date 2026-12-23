@@ -572,7 +572,9 @@ class LLM(llm.LLM):
                     )
                 if _budget is not None:
                     # Use thinking_budget only
-                    extra["thinking_config"] = types.ThinkingConfig(thinking_budget=_budget)
+                    extra["thinking_config"] = types.ThinkingConfig(
+                        thinking_budget=_budget, include_thoughts=_include_thoughts
+                    )
                 else:
                     # Pass through original config if no specific handling needed
                     extra["thinking_config"] = self._opts.thinking_config
