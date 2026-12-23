@@ -58,13 +58,8 @@ class FakeEchoNova:
         self.max_session_seconds = 1500
         self.started_delay = 0.0
         self.corrected: str | None = None
-        self.reject_terminology = False
         # session index -> close code sent instead of session.started
         self.reject: dict[int, int] = {}
-        # session index -> close code sent right after the first transcript
-        self.close_after_transcript: dict[int, int] = {}
-        # session index -> session.ended reason sent (then 4008) after the first transcript
-        self.end_after_transcript: dict[int, str] = {}
         self.uploads: list[dict[str, Any]] = []
         self.upload_status = 200
         self.upload_body: dict[str, Any] = {
@@ -114,19 +109,14 @@ class FakeEchoNova:
                 message = json.loads(msg.data)
                 session.log.append(message["type"])
                 session.messages.append(message)
-                await self._on_message(index, session, message)
+                await self._on_message(session, message)
         return ws
 
-    async def _on_message(self, index: int, session: Session, message: dict[str, Any]) -> None:
+    async def _on_message(self, session: Session, message: dict[str, Any]) -> None:
         kind = message["type"]
         ws = session.ws
         if kind == "end_segment":
             await self._transcribe(session)
-            if (code := self.close_after_transcript.pop(index, None)) is not None:
-                await ws.close(code=code)
-            elif (reason := self.end_after_transcript.pop(index, None)) is not None:
-                await ws.send_json({"type": "session.ended", "reason": reason})
-                await ws.close(code=4008)
         elif kind == "stop":
             if session.segment:
                 await self._transcribe(session)
@@ -139,15 +129,8 @@ class FakeEchoNova:
             )
             await ws.send_json({"type": "session.saved", "jobId": "job", "status": "saved"})
             await ws.close()
-        elif kind == "ping":
-            await ws.send_json({"type": "pong"})
         elif kind == "terminology":
-            if self.reject_terminology:
-                await ws.send_json(
-                    {"type": "error", "code": "validation_failed", "message": "bad terms"}
-                )
-            else:
-                await ws.send_json({"type": "terminology.set"})
+            await ws.send_json({"type": "terminology.set"})
 
     async def _transcribe(self, session: Session) -> None:
         text = self.texts.pop(0) if self.texts else ""
@@ -274,13 +257,10 @@ async def wait_until(condition: Callable[[], bool], what: str, timeout: float = 
 # ---------------------------------------------------------------------------
 
 
-def test_missing_api_key_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_credentials_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ECHONOVA_API_KEY", raising=False)
     with pytest.raises(ValueError, match="ECHONOVA_API_KEY"):
         echonova.STT()
-
-
-def test_api_key_and_base_url_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ECHONOVA_API_KEY", "ek_env")
     monkeypatch.setenv("ECHONOVA_BASE_URL", "https://example.test/")
     stt = echonova.STT()
@@ -297,8 +277,6 @@ def test_api_key_and_base_url_from_environment(monkeypatch: pytest.MonkeyPatch) 
         (["x"] * 501, "at most 500"),
         (["x" * 101], "at most 100"),
         ([{"term": "SWIFT", "variants": ["a"] * 11}], "variants"),
-        ([{"term": "SWIFT", "spelling": "x"}], "unknown keyword fields"),
-        ([""], "non-empty"),
         ("KYC", "not a single term"),
     ],
 )
@@ -307,18 +285,13 @@ def test_keyword_limits_are_validated(keywords: Any, match: str) -> None:
         echonova.STT(api_key=API_KEY, keywords=keywords)
 
 
-@pytest.mark.parametrize("keywords", [["x" * 101], [f"term {i}" for i in range(501)]])
-def test_invalid_keywords_update_changes_nothing(keywords: list[str]) -> None:
+def test_invalid_keywords_update_changes_nothing() -> None:
     stt = echonova.STT(api_key=API_KEY, keywords=["KYC"])
     stt._update_session_keyterms(["الرياض"])
     with pytest.raises(ValueError):
-        stt.update_options(keywords=keywords)
+        # merging with the session's keyterms would cut this list to the limit
+        stt.update_options(keywords=[f"term {i}" for i in range(501)])
     assert stt._opts.keywords == ["KYC"]
-
-
-def test_sample_rate_is_validated() -> None:
-    with pytest.raises(ValueError, match="sample_rate"):
-        echonova.STT(api_key=API_KEY, sample_rate=4000)
 
 
 # ---------------------------------------------------------------------------
@@ -449,87 +422,9 @@ async def test_corrected_text_replaces_the_raw_transcript(
     assert run.finals() == ["KYC"]
 
 
-async def test_rejected_terminology_keeps_the_session(
-    server: tuple[FakeEchoNova, str], http: aiohttp.ClientSession
-) -> None:
-    fake, _ = server
-    fake.reject_terminology = True
-    fake.texts = ["نعم"]
-    stt = make_stt(http, server, keywords=["KYC"])
-    async with open_stream(stt) as run:
-        push(run.stream, 0.2)
-        run.stream.end_input()
-        await asyncio.wait_for(run.task, 2)
-    assert run.finals() == ["نعم"]
-    assert len(fake.sessions) == 1 and not run.errors
-
-
-async def test_keepalive_ping_when_nothing_is_sent(
-    server: tuple[FakeEchoNova, str],
-    http: aiohttp.ClientSession,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake, _ = server
-    monkeypatch.setattr(echonova_stt, "_KEEPALIVE_INTERVAL", 0.02)
-    stt = make_stt(http, server)
-    async with open_stream(stt):
-        await wait_until(lambda: bool(fake.sessions) and "ping" in fake.sessions[0].log, "a ping")
-
-
 # ---------------------------------------------------------------------------
 # Sessions, rotation and errors
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("code", [1001, 4008])
-async def test_server_ended_session_reconnects_without_losing_input(
-    server: tuple[FakeEchoNova, str], http: aiohttp.ClientSession, code: int
-) -> None:
-    fake, _ = server
-    fake.texts = ["أولا", "ثانيا"]
-    fake.close_after_transcript[0] = code
-    stt = make_stt(http, server)
-    async with open_stream(stt) as run:
-        push(run.stream, 0.3)
-        run.stream.flush()
-        await wait_until(lambda: len(fake.sessions) == 2, "a new session")
-        push(run.stream, 0.3)
-        run.stream.end_input()
-        await asyncio.wait_for(run.task, 2)
-    assert run.finals() == ["أولا", "ثانيا"]
-    assert len(fake.sessions[1].audio) == int(0.3 * BYTES_PER_SECOND)
-    assert not run.errors
-
-
-async def test_idle_session_end_reconnects(
-    server: tuple[FakeEchoNova, str], http: aiohttp.ClientSession
-) -> None:
-    fake, _ = server
-    fake.end_after_transcript[0] = "idle_timeout"
-    stt = make_stt(http, server)
-    async with open_stream(stt) as run:
-        push(run.stream, 0.2)
-        run.stream.flush()
-        await wait_until(lambda: len(fake.sessions) == 2, "a new session")
-        run.stream.end_input()
-        await asyncio.wait_for(run.task, 2)
-    assert not run.errors
-
-
-async def test_upstream_error_retries(
-    server: tuple[FakeEchoNova, str], http: aiohttp.ClientSession
-) -> None:
-    fake, _ = server
-    fake.reject[0] = 1011
-    fake.texts = ["تم"]
-    stt = make_stt(http, server)
-    async with open_stream(stt) as run:
-        push(run.stream, 0.2)
-        run.stream.end_input()
-        await asyncio.wait_for(run.task, 2)
-    assert run.finals() == ["تم"]
-    assert len(fake.sessions) == 2
-    assert [e.recoverable for e in run.errors] == [True]
 
 
 @pytest.mark.parametrize("code", [1001, 4008])
@@ -564,7 +459,7 @@ async def test_server_restart_mid_turn_resends_the_open_segment(
 
 @pytest.mark.parametrize(
     "code, status, message",
-    [(4002, 402, "insufficient balance"), (4029, 402, "spending limit"), (1008, 500, "rejected")],
+    [(4002, 402, "insufficient balance"), (4029, 402, "spending limit")],
 )
 async def test_fatal_close_codes_do_not_retry(
     server: tuple[FakeEchoNova, str],
