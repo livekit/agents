@@ -52,6 +52,7 @@ _ERROR_CODE_STATUS = {
     "invalid_message": 400,
     "validation_failed": 400,
     "voice_not_found": 404,
+    "voice_withdrawn": 410,
     "frame_too_large": 413,
     "insufficient_balance": 402,
     "spending_limit": 402,

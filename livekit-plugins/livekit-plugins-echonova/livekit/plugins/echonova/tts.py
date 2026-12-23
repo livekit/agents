@@ -81,7 +81,7 @@ _CANCEL_DRAIN_TIMEOUT = 0.5
 _UPSTREAM_RESENDS = 1
 
 _CANCEL = json.dumps({"type": "cancel"})
-_SOCKET_KEPT_ERRORS = frozenset(("validation_failed", "voice_not_found"))
+_SOCKET_KEPT_ERRORS = frozenset(("validation_failed", "voice_not_found", "voice_withdrawn"))
 _NUM_STEPS = (16, 32, 48, 64, 128)
 
 

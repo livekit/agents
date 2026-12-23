@@ -349,14 +349,15 @@ async def test_upstream_error_sends_the_text_again(
     assert duration(frames) == pytest.approx(0.3)
 
 
+@pytest.mark.parametrize("code, status", [("voice_not_found", 404), ("voice_withdrawn", 410)])
 async def test_rejected_voice_is_fatal_and_keeps_the_socket(
-    server: tuple[FakeEchoNova, str], tts: echonova.TTS
+    server: tuple[FakeEchoNova, str], tts: echonova.TTS, code: str, status: int
 ) -> None:
     fake, _ = server
-    fake.actions["مرحبا."] = "voice_not_found"
+    fake.actions["مرحبا."] = code
     with pytest.raises(APIStatusError) as failure:
         await synthesize_stream(tts, "مرحبا.")
-    assert failure.value.status_code == 404 and not failure.value.retryable
+    assert failure.value.status_code == status and not failure.value.retryable
     await synthesize_stream(tts, "التالي.")
     assert len(fake.connections) == 1
 
