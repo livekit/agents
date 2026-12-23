@@ -11,7 +11,7 @@ import jwt
 import pytest
 from aiohttp import web
 
-from livekit.agents import Agent, TextSession, VoiceSession, _core
+from livekit.agents import Agent, TextSession, VoiceSession, _core, inference
 from livekit.agents.a2a import RemoteAgent
 from livekit.agents.storage import AgentDBStorage, ContextStore, Storage, StorageError, Thread
 from tests.fakes import FakeLLM, tool_call, until
@@ -41,7 +41,9 @@ async def broker(
         if isinstance(reply, web.Response):
             return reply
         claims: dict[str, Any] = {"iss": "dev", "sub": "delegate", "exp": int(time.time()) + reply}
-        if d := body.get("delegate"):
+        if body.get("inference"):
+            claims.update(sub="agent", inference={"perform": True})
+        elif d := body.get("delegate"):
             claims["agentEndpoint"] = {
                 "call": True,
                 "agentName": d["agent"],
@@ -68,7 +70,19 @@ async def broker(
         }
         return web.json_response({"thread": {"threadId": "AT_one", "scope": "demo"}})
 
+    async def complete(request: web.Request) -> web.Response:
+        await request.read()
+        token = request.headers["Authorization"].removeprefix("Bearer ")
+        key = "a" * 32 if requests else "b" * 32
+        claims = jwt.decode(token, key, algorithms=["HS256"])
+        assert claims["sub"] == "agent" and claims["inference"]["perform"]
+        return web.Response(
+            text='data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+            content_type="text/event-stream",
+        )
+
     app = web.Application()
+    app.router.add_post("/v1/chat/completions", complete)
     app.router.add_post("/v1/token", mint)
     app.router.add_get("/v0/projects/p_/threads/AT_one", get)
     runner = web.AppRunner(app)
@@ -82,6 +96,23 @@ async def broker(
         yield requests
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_jobless_inference_uses_broker_only_without_keys(
+    broker: list[dict[str, Any]], explicit: bool
+) -> None:
+    project = os.environ["LIVEKIT_URL"]
+    url = project.replace("ws://", "http://") + "/v1"
+    async with inference.LLM(
+        "google/gemma-4-31b-it",
+        base_url=url,
+        api_key="key" if explicit else "",
+        api_secret="b" * 32 if explicit else "",
+    ) as model:
+        result = await Agent(instructions="Help.", llm=model).run("hi")
+        assert result.output == "ok"
+    assert broker == ([] if explicit else [{"project": project, "inference": True}])
 
 
 async def test_storage_requests_only_the_named_thread(broker: list[dict[str, Any]]) -> None:

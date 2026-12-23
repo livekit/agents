@@ -79,6 +79,10 @@ impl Broker {
         Ok(response.text().await?)
     }
 
+    pub async fn inference(&self) -> Result<String, TokenProviderError> {
+        self.request(json!({"inference":true})).await
+    }
+
     pub async fn thread(&self, grants: TokenGrants) -> Result<String, TokenProviderError> {
         self.request(json!({"thread":grants.agent_thread})).await
     }
