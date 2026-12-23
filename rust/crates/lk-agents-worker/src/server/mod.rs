@@ -416,7 +416,7 @@ impl ServerRuntime {
         let mut running = RunningServer { drain_requested, ..RunningServer::default() };
         match started {
             Some(Ok(status)) => {
-                running.started(&self, status, &resources.worker);
+                running.started(&self, status, &resources);
                 running.run(&self, &settles, &mut seen, &mut resources).await;
             }
             Some(Err(error)) => running.failure = Some(error),
@@ -719,9 +719,11 @@ impl ServerRuntime {
 
     fn drain_resources(
         &self,
-        worker: Option<WorkerClient>,
+        resources: &Resources,
         timeout: Option<Duration>,
     ) -> BoxFuture<'static, Result<(), DrainError>> {
+        let worker = resources.worker.clone();
+        let local = resources.public.is_some();
         let host = self.host.clone();
         let clock = self.rt.clock.clone();
         async move {
@@ -734,8 +736,7 @@ impl ServerRuntime {
                     }
                 }
             };
-            // Endpoint exchanges in flight finish beside the jobs, under the same deadline.
-            let drain = async { futures_util::future::join(host.drain_endpoints(), jobs).await.1 };
+            let drain = drain_jobs_and_endpoints(local, jobs, host.drain_endpoints());
             match timeout {
                 Some(timeout) => lk_agents_abi::timeout(&*clock, timeout, drain)
                     .await
@@ -744,6 +745,21 @@ impl ServerRuntime {
             }
         }
         .boxed()
+    }
+}
+
+async fn drain_jobs_and_endpoints(
+    local: bool,
+    jobs: impl Future<Output = Result<(), DrainError>>,
+    endpoints: impl Future<Output = ()>,
+) -> Result<(), DrainError> {
+    if local {
+        // Console and self-hosted jobs delegate back to this listener until they exit.
+        jobs.await?;
+        endpoints.await;
+        Ok(())
+    } else {
+        futures_util::future::join(endpoints, jobs).await.1
     }
 }
 
@@ -767,13 +783,13 @@ impl<'a> RunningServer<'a> {
         &mut self,
         server: &'a ServerRuntime,
         status: Arc<ServerStatus>,
-        worker: &Option<WorkerClient>,
+        resources: &Resources,
     ) {
         server.set_phase(ServerPhase::Running);
         self.health = Some(status.clone());
         if self.drain_requested {
             let timeout = server.control.with(|control| control.drain.flatten());
-            self.begin_drain(server, worker, timeout);
+            self.begin_drain(server, resources, timeout);
         }
         self.started_notification = Some((server.host.proxy.started(&telemetry::Cx::NONE), status));
     }
@@ -791,7 +807,7 @@ impl<'a> RunningServer<'a> {
             let flow = tokio::select! {
                 biased;
                 request = server.next_control(seen) => {
-                    self.on_control(server, request, &resources.worker)
+                    self.on_control(server, request, resources)
                 }
                 result = pending_notification(&mut self.started_notification), if self.started_notification.is_some() => {
                     self.on_started_notified(result)
@@ -813,13 +829,13 @@ impl<'a> RunningServer<'a> {
         &mut self,
         server: &ServerRuntime,
         request: Control,
-        worker: &Option<WorkerClient>,
+        resources: &Resources,
     ) -> ControlFlow<()> {
         if request.close {
             return ControlFlow::Break(());
         }
         if request.drain.is_some() && !self.drain_requested {
-            self.begin_drain(server, worker, request.drain.flatten());
+            self.begin_drain(server, resources, request.drain.flatten());
         }
         ControlFlow::Continue(())
     }
@@ -827,7 +843,7 @@ impl<'a> RunningServer<'a> {
     fn begin_drain(
         &mut self,
         server: &ServerRuntime,
-        worker: &Option<WorkerClient>,
+        resources: &Resources,
         timeout: Option<Duration>,
     ) {
         self.drain_requested = true;
@@ -835,7 +851,7 @@ impl<'a> RunningServer<'a> {
             status.draining.store(true, Ordering::Release);
         }
         server.set_phase(ServerPhase::Draining);
-        self.drain = Some(server.drain_resources(worker.clone(), timeout));
+        self.drain = Some(server.drain_resources(resources, timeout));
     }
 
     fn on_started_notified(&mut self, result: Result<(), HostError>) -> ControlFlow<()> {
