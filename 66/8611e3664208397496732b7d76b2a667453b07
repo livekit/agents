@@ -1,0 +1,21 @@
+tests/host/test_session_options.py
+  s_de8ce9bbefb21c::t_7b3b032c7f262d 7,29-69
+python/livekit-agents/livekit/agents/voice/_session_bindings.py
+  s_de8ce9bbefb21c::t_61a24e0674fee7 230-234
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "668611e3664208397496732b7d76b2a667453b07",
+  "prompts": {},
+  "sessions": {
+    "s_de8ce9bbefb21c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a2cc-81d4-7511-8d66-930677fb7f8b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
