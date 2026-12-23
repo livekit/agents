@@ -78,7 +78,7 @@ class Voice:
 class _TTSOptions:
     voice_id: str
     model: NotGivenOr[TTSModels | str]
-    language: str
+    language: NotGivenOr[str]
     engine: TTSEngines | str
     encoding: TTSEncoding
     sample_rate: int
@@ -87,7 +87,6 @@ class _TTSOptions:
     speed: int
     volume: int
     pitch: int
-    accent_code: NotGivenOr[str]
     stability: NotGivenOr[int]
     similarity: NotGivenOr[int]
     style: NotGivenOr[int]
@@ -101,7 +100,7 @@ class TTS(tts.TTS):
         *,
         voice_id: str = DEFAULT_VOICE_ID,
         model: NotGivenOr[TTSModels | str] = NOT_GIVEN,
-        language: str = DEFAULT_LANGUAGE,
+        language: NotGivenOr[str] = NOT_GIVEN,
         engine: TTSEngines | str = DEFAULT_ENGINE,
         encoding: TTSEncoding = "pcm",
         sample_rate: int = DEFAULT_SAMPLE_RATE,
@@ -110,7 +109,6 @@ class TTS(tts.TTS):
         speed: int = 0,
         volume: int = 0,
         pitch: int = 0,
-        accent_code: NotGivenOr[str] = NOT_GIVEN,
         stability: NotGivenOr[int] = NOT_GIVEN,
         similarity: NotGivenOr[int] = NOT_GIVEN,
         style: NotGivenOr[int] = NOT_GIVEN,
@@ -141,8 +139,11 @@ class TTS(tts.TTS):
                 (default), ``dynamic`` or ``dynamic-v2``. Aura: ``aura-flash``
                 (default) or ``aura-prime``. AI1: ``neural`` (default) or, for some
                 voices, ``generative``. Other voices have a single model.
-            language: Language code of the voice, e.g. ``en-US``. Use
-                ``multi-lang`` for Pro multilingual voices.
+            language: Language the voice speaks, as a code with a region, e.g.
+                ``fr-FR``. For Pro1, Pro2, ProPlus, FlashX, Aura and AI1 voices. Without
+                it, ProPlus, FlashX, Aura and the Pro2 ``dynamic`` models find the
+                language from the text, and Pro2 ``static`` speaks ``en-US``. Other
+                voices always speak their own language.
             engine: ``neural`` or ``standard``.
             encoding: Audio format requested from the API: ``pcm`` (raw 16-bit mono,
                 the default), ``mp3`` or ``wav``.
@@ -152,7 +153,6 @@ class TTS(tts.TTS):
             speed: Speaking speed, ``-100`` to ``100``.
             volume: Volume, ``-20`` to ``20``.
             pitch: Pitch, ``-100`` to ``100``.
-            accent_code: Accent or language override, e.g. ``fr-FR`` or ``auto``.
             stability: ProPlus and custom Pro voices, ``0`` to ``100``.
             similarity: ProPlus and custom Pro voices, ``0`` to ``100``.
             style: ProPlus voices.
@@ -185,7 +185,7 @@ class TTS(tts.TTS):
         self._opts = _TTSOptions(
             voice_id=voice_id,
             model=model,
-            language=_normalize_language(language),
+            language=(_normalize_language(language) if language else None) or NOT_GIVEN,
             engine=engine,
             encoding=encoding,
             sample_rate=sample_rate,
@@ -194,7 +194,6 @@ class TTS(tts.TTS):
             speed=speed,
             volume=volume,
             pitch=pitch,
-            accent_code=accent_code,
             stability=stability,
             similarity=similarity,
             style=style,
@@ -232,14 +231,13 @@ class TTS(tts.TTS):
         *,
         voice_id: NotGivenOr[str] = NOT_GIVEN,
         model: NotGivenOr[TTSModels | str | None] = NOT_GIVEN,
-        language: NotGivenOr[str] = NOT_GIVEN,
+        language: NotGivenOr[str | None] = NOT_GIVEN,
         engine: NotGivenOr[TTSEngines | str] = NOT_GIVEN,
         effect: NotGivenOr[str] = NOT_GIVEN,
         master_settings: NotGivenOr[TTSMasterSettings | str] = NOT_GIVEN,
         speed: NotGivenOr[int] = NOT_GIVEN,
         volume: NotGivenOr[int] = NOT_GIVEN,
         pitch: NotGivenOr[int] = NOT_GIVEN,
-        accent_code: NotGivenOr[str | None] = NOT_GIVEN,
         stability: NotGivenOr[int | None] = NOT_GIVEN,
         similarity: NotGivenOr[int | None] = NOT_GIVEN,
         style: NotGivenOr[int | None] = NOT_GIVEN,
@@ -248,7 +246,7 @@ class TTS(tts.TTS):
     ) -> None:
         """Update the synthesis options. Options left out keep their current value.
 
-        Pass ``None`` for ``model``, ``accent_code``, ``stability``, ``similarity``,
+        Pass ``None`` for ``model``, ``language``, ``stability``, ``similarity``,
         ``style``, ``speaker_boost`` or ``normalization`` to stop sending it, for
         example after switching from a ProPlus voice to another voice. ``model`` is
         also dropped when ``voice_id`` changes to a voice of another family, which has
@@ -264,14 +262,15 @@ class TTS(tts.TTS):
         updates: dict[str, Any] = {
             "voice_id": voice_id,
             "model": model,
-            "language": _normalize_language(language) if is_given(language) else NOT_GIVEN,
+            "language": (_normalize_language(language) if language else None)
+            if is_given(language)
+            else NOT_GIVEN,
             "engine": engine,
             "effect": effect,
             "master_settings": master_settings,
             "speed": speed,
             "volume": volume,
             "pitch": pitch,
-            "accent_code": accent_code,
             "stability": stability,
             "similarity": similarity,
             "style": style,
@@ -361,15 +360,16 @@ class TTS(tts.TTS):
 
 
 def _voice_family(voice_id: str) -> str:
-    # Voice ids start with the voice family: "ai3-Jony", "proplus-Richard".
+    # Voice ids start with the voice family: "ai3-Jony", "proplus-Richard". Custom Pro
+    # voices and voice clones are ProPlus voices, and their ids start with "proplus-" too.
     return voice_id.split("-", 1)[0]
 
 
-def _normalize_language(language: str) -> str:
-    # "multi-lang" is a Voicemaker value, not a BCP-47 tag: LanguageCode would
-    # turn it into "multi-Lang".
+def _normalize_language(language: str) -> str | None:
+    # The API lists multilingual voices under "multi-lang". It is not a language to
+    # speak, so it is the same as leaving the language out.
     if language.strip().lower() == MULTI_LANGUAGE:
-        return MULTI_LANGUAGE
+        return None
     return LanguageCode(language)
 
 
@@ -416,7 +416,9 @@ def _build_payload(text: str, opts: _TTSOptions) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "Engine": opts.engine,
         "VoiceId": opts.voice_id,
-        "LanguageCode": opts.language,
+        # Required by the API, which uses the voice's own language here. The language to
+        # speak is AccentCode.
+        "LanguageCode": opts.language if is_given(opts.language) else DEFAULT_LANGUAGE,
         "Text": text,
         "OutputFormat": opts.encoding,
         "SampleRate": str(opts.sample_rate),
@@ -428,7 +430,7 @@ def _build_payload(text: str, opts: _TTSOptions) -> dict[str, Any]:
         "ResponseType": "stream",
     }
     optional: dict[str, Any] = {
-        "AccentCode": opts.accent_code,
+        "AccentCode": opts.language,
         "model": opts.model,
         "Stability": opts.stability,
         "Similarity": opts.similarity,

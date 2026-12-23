@@ -139,11 +139,12 @@ async def test_synthesize_streams_audio() -> None:
     assert body["SampleRate"] == "24000"
     assert body["MasterSpeed"] == "0"
     assert "model" not in body
+    assert "AccentCode" not in body
 
 
 async def test_options_are_sent() -> None:
     fake = FakeVoicemaker()
-    async with serve(fake, voice_id="proplus-Richard", language="multi-lang") as tts:
+    async with serve(fake, voice_id="proplus-Richard", language="fr-FR") as tts:
         tts.update_options(model="turbo", stability=60, speed=10)
         assert tts.model == "proplus-turbo"
         assert tts.provider == "Voicemaker"
@@ -152,7 +153,7 @@ async def test_options_are_sent() -> None:
 
     body = fake.received[0]
     assert body["VoiceId"] == "proplus-Richard"
-    assert body["LanguageCode"] == "multi-lang"
+    assert body["AccentCode"] == "fr-FR"
     assert body["model"] == "turbo"
     assert body["Stability"] == 60
     assert body["MasterSpeed"] == "10"
@@ -303,21 +304,32 @@ def test_reported_model(voice_id: str, options: dict[str, str], model: str) -> N
     ("language", "sent"),
     [
         ("en_us", "en-US"),
-        ("en-US", "en-US"),
+        ("fr-FR", "fr-FR"),
         ("cmn-CN", "cmn-CN"),
-        ("multi-lang", "multi-lang"),
-        ("Multi-Lang", "multi-lang"),
+        # Not languages to speak: the voice's default is used
+        ("multi-lang", None),
+        ("Multi-Lang", None),
+        ("", None),
     ],
 )
-async def test_language_is_normalized(language: str, sent: str) -> None:
+async def test_language_is_the_spoken_language(language: str, sent: str | None) -> None:
     fake = FakeVoicemaker()
-    async with serve(fake, language=language) as tts:
-        async for _ in tts.synthesize("Hi.", conn_options=NO_RETRY):
-            pass
-        tts.update_options(language="fr-FR")
-        tts.update_options(language=language)
-        tts.update_options(speed=10)  # language is kept when left out
+    async with serve(fake, voice_id="proplus-Richard", language=language) as tts:
+        for options in ({}, {"language": "es-ES"}, {"speed": 10}, {"language": language}):
+            tts.update_options(**options)  # type: ignore[arg-type]
+            async for _ in tts.synthesize("Hi.", conn_options=NO_RETRY):
+                pass
+
+    # Kept when left out of update_options()
+    assert [body.get("AccentCode") for body in fake.received] == [sent, "es-ES", "es-ES", sent]
+    assert all(body["LanguageCode"] for body in fake.received)
+
+
+async def test_language_can_be_cleared() -> None:
+    fake = FakeVoicemaker()
+    async with serve(fake, voice_id="proplus-Richard", language="fr-FR") as tts:
+        tts.update_options(language=None)
         async for _ in tts.synthesize("Hi.", conn_options=NO_RETRY):
             pass
 
-    assert [body["LanguageCode"] for body in fake.received] == [sent, sent]
+    assert "AccentCode" not in fake.received[0]

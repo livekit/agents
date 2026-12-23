@@ -21,7 +21,7 @@ from livekit.agents import AgentSession
 from livekit.plugins import voicemaker
 
 session = AgentSession(
-    tts=voicemaker.TTS(voice_id="ai3-Jony", language="en-US"),
+    tts=voicemaker.TTS(voice_id="ai3-Jony"),
     # ... stt, llm, etc.
 )
 ```
@@ -29,5 +29,11 @@ session = AgentSession(
 Some voices come in several models, for example ProPlus voices:
 
 ```python
-tts = voicemaker.TTS(voice_id="proplus-Richard", model="turbo", language="multi-lang")
+tts = voicemaker.TTS(voice_id="proplus-Richard", model="turbo")
+```
+
+Multilingual voices such as ProPlus find the language from the text. Set `language` to choose it:
+
+```python
+tts = voicemaker.TTS(voice_id="proplus-Richard", model="turbo", language="fr-FR")
 ```

@@ -22,7 +22,7 @@ from livekit.agents import Plugin
 
 from .log import logger
 from .models import TTSEncoding, TTSEngines, TTSMasterSettings, TTSModels
-from .tts import DEFAULT_LANGUAGE, DEFAULT_VOICE_ID, TTS, ChunkedStream, Voice
+from .tts import DEFAULT_VOICE_ID, TTS, ChunkedStream, Voice
 from .version import __version__
 
 __all__ = [
@@ -34,7 +34,6 @@ __all__ = [
     "TTSMasterSettings",
     "TTSModels",
     "DEFAULT_VOICE_ID",
-    "DEFAULT_LANGUAGE",
     "__version__",
 ]
 
