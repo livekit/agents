@@ -51,7 +51,7 @@ class DecisionModel(llm.DecisionModel):
         model: Gemini decision model identifier.
         api_key: Gemini API key. Defaults to GOOGLE_API_KEY.
         client: Optional caller-owned client, used instead of ``api_key``. Pass one to
-            configure Vertex AI or other HTTP options.
+            configure HTTP options or to use Vertex AI.
     """
 
     def __init__(
@@ -74,8 +74,10 @@ class DecisionModel(llm.DecisionModel):
                     " GOOGLE_API_KEY environment variable"
                 )
             # Decisions are retried by ``evaluate`` through ``conn_options``.
+            # Explicit, so GOOGLE_GENAI_USE_VERTEXAI can't switch this client to Vertex AI.
             client = genai.Client(
                 api_key=gemini_api_key,
+                vertexai=False,
                 http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1)),
             )
         self._client = client
@@ -102,8 +104,9 @@ class DecisionModel(llm.DecisionModel):
                 model=self._model,
                 input=input,
                 questions={name: _encode_question(d) for name, d in decisions.items()},
-                # The SDK defaults to v1, which has no decisions endpoint (a bare 404).
-                api_version="v1beta",
+                # The Gemini Developer API defaults to v1, which has no decisions endpoint.
+                # Vertex AI keeps its default, which carries the project and location.
+                api_version=None if self._client.vertexai else "v1beta",
                 extra_headers=extra_headers,
                 timeout=conn_options.timeout,
             )

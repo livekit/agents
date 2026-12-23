@@ -9,3 +9,11 @@ This repository showcases three ways to build a voice assistant with Retrieval-A
 3. **`retrieval.py`**: Manually injects retrieved context into the system prompt using LlamaIndex's retriever. **Trade-off**: Provides fine-grained control but involves complex prompt engineering.
 
 **Current recommended way**: Use **`query_engine.py`** for its balance of flexibility and control, enabling function calling and custom behaviors without excessive complexity.
+
+## Running the example
+
+These scripts need `llama-index`, which the `voice_agents` project doesn't install. Add it for the run (Python 3.11 or later):
+
+```bash
+uv run --with llama-index query_engine.py console
+```

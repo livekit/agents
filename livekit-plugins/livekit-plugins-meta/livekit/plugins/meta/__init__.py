@@ -12,12 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Meta Muse Voice Transcribe plugin for LiveKit Agents."""
+"""Meta plugin for LiveKit Agents.
 
+Speech-to-text with Muse Voice Transcribe: ``STT()``.
+
+Speech-to-speech with Muse Realtime Voice: ``realtime.RealtimeModel()``.
+"""
+
+from . import realtime
 from .stt import STT, SpeechStream
 from .version import __version__
 
-__all__ = ["STT", "SpeechStream", "__version__"]
+__all__ = ["STT", "SpeechStream", "realtime", "__version__"]
 
 from livekit.agents import Plugin
 

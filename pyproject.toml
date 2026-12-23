@@ -1,8 +1,10 @@
 [tool.uv]
-constraint-dependencies = ['onnxruntime<1.24; python_version < "3.11"']
-# orjson has unpatched CVEs (https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/).
-# meteorjson[orjson], a dependency of livekit-plugins-langchain, serves `import orjson` instead.
-exclude-dependencies = ["orjson"]
+constraint-dependencies = [
+    'onnxruntime<1.24; python_version < "3.11"',
+    # Fail resolution if a dependency requires orjson while these CVEs are unpatched.
+    # https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/
+    "orjson<0",
+]
 default-groups = ["dev", "typing"]
 # Dev and typing dependencies (scipy-stubs, pandas-stubs) need Python 3.12, so
 # the lock only resolves for 3.12 and newer.
@@ -109,11 +111,12 @@ livekit-plugins-vlmrun = { workspace = true }
 livekit-plugins-gradium = { workspace = true }
 livekit-plugins-xai = { workspace = true }
 livekit-plugins-phonic = { workspace = true }
+livekit-plugins-polyai = { workspace = true }
 livekit-plugins-did = { workspace = true }
 livekit-plugins-zoom-ai = { workspace = true }
 
 [tool.uv.workspace]
-members = ["livekit-plugins/*", "livekit-agents", "examples/avatar", "examples/drive_thru", "examples/expressive_agent", "examples/frontdesk", "examples/healthcare", "examples/homepage/livekit-expert", "examples/hotel_receptionist", "examples/inference", "examples/survey", "examples/voice_agents"]
+members = ["livekit-plugins/*", "livekit-agents", "examples/avatar", "examples/data_capture_sim", "examples/drive_thru", "examples/expressive_agent", "examples/frontdesk", "examples/healthcare", "examples/homepage/livekit-expert", "examples/hotel_receptionist", "examples/inference", "examples/other", "examples/primitives", "examples/survey", "examples/telephony", "examples/voice_agents", "examples/warm-transfer"]
 exclude = [
     "livekit-plugins/community",
     "livekit-plugins/livekit-blockguard",
