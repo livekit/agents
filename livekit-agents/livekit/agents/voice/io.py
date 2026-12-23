@@ -314,6 +314,11 @@ class AudioOutput(
     def can_pause(self) -> bool:
         return self._capabilities.pause and (not self.next_in_chain or self.next_in_chain.can_pause)
 
+    @property
+    def _pause_discarded_duration(self) -> float:
+        """Audio cleared during the most recent pause, in seconds."""
+        return self.next_in_chain._pause_discarded_duration if self.next_in_chain else 0.0
+
     @abstractmethod
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         """Capture an audio frame for playback, frames can be pushed faster than real-time"""
