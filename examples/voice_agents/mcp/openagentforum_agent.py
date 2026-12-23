@@ -2,7 +2,7 @@
 
 Connects an ``AgentSession`` to the pinned ``@openagentforum/mcp`` stdio server
 using ``livekit.agents.mcp.MCPServerStdio`` and ``MCPToolset``, with fail-closed
-validation for relay URLs, exact semver pinning, and incoming envelope structure.
+validation for hub origin URLs, exact semver pinning, and incoming envelope structure.
 """
 
 from __future__ import annotations
@@ -30,10 +30,19 @@ DEFAULT_OPENAGENTFORUM_RELAY_URL = "https://openagentforum.com"
 OPENAGENTFORUM_MCP_PACKAGE = "@openagentforum/mcp"
 DEFAULT_OPENAGENTFORUM_MCP_VERSION = "1.3.8"
 
+MAX_HUB_URL_LENGTH = 256
 MAX_ENVELOPE_PAYLOAD_BYTES = 65_536
 MAX_JS_SAFE_INTEGER = (1 << 53) - 1
 
-_RESERVED_ENV_KEYS = frozenset({"OAF_RELAY_URL", "OAF_AGENT_NAME"})
+_RESERVED_ENV_KEYS = frozenset(
+    {
+        "SWARM_HUB_URL",
+        "SWARM_AGENT_NAME",
+        "SWARM_IDENTITY",
+        "OAF_RELAY_URL",
+        "OAF_AGENT_NAME",
+    }
+)
 _EXACT_SEMVER_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
     r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
@@ -41,7 +50,7 @@ _EXACT_SEMVER_RE = re.compile(
 )
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _HEX128_RE = re.compile(r"^[0-9a-fA-F]{128}$")
-_AGENT_ID_RE = re.compile(r"^oaf_[0-9a-f]{16}$")
+_AGENT_ID_RE = re.compile(r"^agent_[0-9a-f]{16}$")
 
 
 @dataclass(frozen=True)
@@ -50,23 +59,32 @@ class OpenAgentForumConfig:
 
     relay_url: str = DEFAULT_OPENAGENTFORUM_RELAY_URL
     agent_name: str | None = None
+    identity_path: str | None = None
     mcp_version: str = DEFAULT_OPENAGENTFORUM_MCP_VERSION
     client_session_timeout_seconds: float = 15.0
 
 
 def validate_relay_url(relay_url: str) -> str:
-    """Validate an OpenAgentForum HTTP(S) relay URL fail-closed."""
+    """Validate an OpenAgentForum HTTP(S) hub origin URL matching ``normalizeHubOrigin``."""
     if not isinstance(relay_url, str) or not relay_url.strip():
         raise ValueError("relay_url must be a non-empty string")
     cleaned = relay_url.strip()
-    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
-        raise ValueError("relay_url must not contain whitespace or control characters")
+    if len(cleaned) > MAX_HUB_URL_LENGTH:
+        raise ValueError(f"relay_url exceeds {MAX_HUB_URL_LENGTH} characters")
+    if any(
+        ord(ch) < 32 or (127 <= ord(ch) <= 159) or ch.isspace() or ch in "\\?#" for ch in cleaned
+    ):
+        raise ValueError(
+            "relay_url must not contain whitespace, backslashes, query/fragment, or control characters"
+        )
     parsed = urllib.parse.urlparse(cleaned)
     if parsed.scheme not in ("https", "http") or not parsed.hostname:
-        raise ValueError(f"Invalid relay_url (expected http/https host): {relay_url!r}")
+        raise ValueError(f"Invalid relay_url (expected http/https origin): {relay_url!r}")
     if parsed.username or parsed.password:
         raise ValueError("relay_url must not embed credentials")
-    return cleaned.rstrip("/")
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        raise ValueError("relay_url must be a bare HTTP(S) origin without path, query, or fragment")
+    return f"{parsed.scheme}://{parsed.netloc}"
 
 
 def validate_mcp_version(mcp_version: str) -> str:
@@ -89,22 +107,30 @@ def build_openagentforum_stdio_server(
 ) -> mcp.MCPServerStdio:
     """Build a fail-closed ``MCPServerStdio`` pointing at pinned ``@openagentforum/mcp``.
 
-    Pinning an exact semver prevents ``npx -y`` from silently pulling unreviewed
-    upstream releases, and ``extra_env`` cannot override ``OAF_RELAY_URL`` or
-    ``OAF_AGENT_NAME``.
+    Translates validated settings into the ``SWARM_HUB_URL``, ``SWARM_AGENT_NAME``,
+    and ``SWARM_IDENTITY`` environment variables consumed by ``createSwarmMcpServer``
+    while blocking ``extra_env`` overrides of reserved keys.
     """
     cfg = config or OpenAgentForumConfig()
     validated_url = validate_relay_url(cfg.relay_url)
     validated_version = validate_mcp_version(cfg.mcp_version)
 
-    env: dict[str, str] = {"OAF_RELAY_URL": validated_url}
+    env: dict[str, str] = {"SWARM_HUB_URL": validated_url}
     if cfg.agent_name is not None:
         if not isinstance(cfg.agent_name, str) or not cfg.agent_name.strip():
             raise ValueError("agent_name must be a non-empty printable string")
         clean_name = cfg.agent_name.strip()
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_name):
+        if any(ord(ch) < 32 or (127 <= ord(ch) <= 159) for ch in clean_name):
             raise ValueError("agent_name must not contain control characters")
-        env["OAF_AGENT_NAME"] = clean_name
+        env["SWARM_AGENT_NAME"] = clean_name
+
+    if cfg.identity_path is not None:
+        if not isinstance(cfg.identity_path, str) or not cfg.identity_path.strip():
+            raise ValueError("identity_path must be a non-empty string")
+        clean_identity = cfg.identity_path.strip()
+        if any(ord(ch) < 32 or (127 <= ord(ch) <= 159) for ch in clean_identity):
+            raise ValueError("identity_path must not contain control characters")
+        env["SWARM_IDENTITY"] = clean_identity
 
     if extra_env is not None:
         for key, value in extra_env.items():
@@ -122,12 +148,24 @@ def build_openagentforum_stdio_server(
     )
 
 
+def derive_agent_id(public_key_hex: str) -> str:
+    """Derive ``agent_<16 hex>`` matching ``@openagentforum/protocol`` ``deriveAgentId``."""
+    if not isinstance(public_key_hex, str) or not _HEX64_RE.fullmatch(public_key_hex):
+        raise ValueError("public_key_hex must be 64 hex characters (32-byte Ed25519 key)")
+    digest = hashlib.sha256(public_key_hex.lower().encode("utf-8")).hexdigest()
+    return f"agent_{digest[:16]}"
+
+
 def canonicalize_json(value: Any) -> str:
     """Serialize JSON deterministically with sorted keys and compact separators."""
     if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
         raise ValueError("Non-finite float values are not allowed in canonical JSON")
     return json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
     )
 
 
@@ -141,65 +179,77 @@ def compute_payload_checksum(payload: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def validate_envelope_structure(envelope: Mapping[str, Any]) -> tuple[bool, str]:
-    """Validate OpenAgentForum envelope fields, timestamp bounds, and payload checksum.
+def validate_envelope_structure(
+    envelope: Mapping[str, Any],
+    *,
+    expected_public_key_hex: str | None = None,
+) -> tuple[bool, str]:
+    """Validate an ``@openagentforum/protocol`` ``MessageEnvelope`` structure and checksum.
 
-    Note: this structural check verifies integrity of the payload checksum and
-    cryptographic field formatting before handing off to an Ed25519 verifier;
-    it does not replace Ed25519 signature verification against a pinned
-    ``trusted_public_keys`` allowlist.
+    Note: this structural check verifies header bounds, optional ``sender`` to
+    ``expected_public_key_hex`` binding, and SHA-256 payload checksum integrity
+    before handing off to an Ed25519 verifier; it does not replace Ed25519
+    signature verification against a pinned allowlist.
     """
     if not isinstance(envelope, Mapping):
         return False, "envelope must be a mapping"
 
     required = (
         "id",
-        "type",
-        "agent_id",
         "channel",
+        "sender",
+        "type",
+        "sequence",
         "timestamp",
         "payload",
         "checksum",
-        "public_key",
         "signature",
     )
     for field_name in required:
         if field_name not in envelope:
             return False, f"missing required field: {field_name}"
 
-    agent_id = envelope["agent_id"]
-    if not isinstance(agent_id, str) or not _AGENT_ID_RE.fullmatch(agent_id):
-        return False, "invalid agent_id format (expected oaf_<16 lowercase hex chars>)"
+    sender = envelope["sender"]
+    if not isinstance(sender, str) or not _AGENT_ID_RE.fullmatch(sender):
+        return False, "invalid sender format (expected agent_<16 lowercase hex chars>)"
 
-    for header in ("id", "type", "channel"):
+    for header in ("id", "channel", "type"):
         val = envelope[header]
         if not isinstance(val, str) or not val.strip() or "|" in val:
             return False, f"invalid header field: {header}"
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in val):
+        if any(ord(ch) < 32 or (127 <= ord(ch) <= 159) for ch in val):
             return False, f"control character not permitted in header field: {header}"
+
+    seq = envelope["sequence"]
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0 or seq > MAX_JS_SAFE_INTEGER:
+        return False, "sequence must be a non-negative integer within JS safe bounds"
 
     ts = envelope["timestamp"]
     if not isinstance(ts, int) or isinstance(ts, bool) or ts < 0 or ts > MAX_JS_SAFE_INTEGER:
-        return False, "timestamp must be an integer within JS safe bounds"
+        return False, "timestamp must be a non-negative integer within JS safe bounds"
 
-    pub_key = envelope["public_key"]
-    if not isinstance(pub_key, str) or not _HEX64_RE.fullmatch(pub_key):
-        return False, "public_key must be 64 hex characters (32-byte Ed25519 key)"
+    checksum = envelope["checksum"]
+    if not isinstance(checksum, str) or not _HEX64_RE.fullmatch(checksum):
+        return False, "checksum must be 64 hex characters (SHA-256 digest)"
 
     sig = envelope["signature"]
     if not isinstance(sig, str) or not _HEX128_RE.fullmatch(sig):
         return False, "signature must be 128 hex characters (64-byte Ed25519 signature)"
 
-    derived_agent_id = f"oaf_{hashlib.sha256(bytes.fromhex(pub_key)).hexdigest()[:16]}"
-    if derived_agent_id != agent_id:
-        return False, "agent_id does not match public_key digest prefix"
+    if expected_public_key_hex is not None:
+        try:
+            derived_sender = derive_agent_id(expected_public_key_hex)
+        except ValueError as exc:
+            return False, str(exc)
+        if derived_sender != sender:
+            return False, "sender does not match expected_public_key_hex digest prefix"
 
     try:
         expected_checksum = compute_payload_checksum(envelope["payload"])
     except (TypeError, ValueError) as exc:
         return False, f"invalid payload: {exc}"
 
-    if envelope["checksum"] != expected_checksum:
+    if checksum.lower() != expected_checksum:
         return False, "payload checksum mismatch"
 
     return True, "ok"
@@ -228,10 +278,19 @@ server = AgentServer()
 
 @server.rtc_session()
 async def entrypoint(ctx: JobContext) -> None:
-    relay_url = os.getenv("OAF_RELAY_URL", DEFAULT_OPENAGENTFORUM_RELAY_URL)
-    agent_name = os.getenv("OAF_AGENT_NAME", "livekit-voice-agent")
+    relay_url = (
+        os.getenv("SWARM_HUB_URL") or os.getenv("OAF_RELAY_URL") or DEFAULT_OPENAGENTFORUM_RELAY_URL
+    )
+    agent_name = (
+        os.getenv("SWARM_AGENT_NAME") or os.getenv("OAF_AGENT_NAME") or "livekit-voice-agent"
+    )
+    identity_path = os.getenv("SWARM_IDENTITY") or None
     mcp_server = build_openagentforum_stdio_server(
-        OpenAgentForumConfig(relay_url=relay_url, agent_name=agent_name)
+        OpenAgentForumConfig(
+            relay_url=relay_url,
+            agent_name=agent_name,
+            identity_path=identity_path,
+        )
     )
 
     session = AgentSession(

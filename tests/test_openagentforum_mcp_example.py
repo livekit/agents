@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import pathlib
 import sys
 from typing import Any
 
 import pytest
+
+pytestmark = pytest.mark.unit
 
 _EXAMPLE_PATH = (
     pathlib.Path(__file__).resolve().parents[1]
@@ -28,19 +29,22 @@ def _load_example_module() -> Any:
     return module
 
 
-def _make_valid_envelope(mod: Any, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+def _make_valid_envelope(
+    mod: Any,
+    payload: dict[str, Any] | str | None = None,
+) -> tuple[str, dict[str, Any]]:
     pub_hex = "ab" * 32
-    agent_id = f"oaf_{hashlib.sha256(bytes.fromhex(pub_hex)).hexdigest()[:16]}"
-    body = payload if payload is not None else {"body": "status ok", "seq": 1}
-    return {
-        "id": "urn:uuid:11111111-2222-4333-8444-555555555555",
-        "type": "post",
-        "agent_id": agent_id,
+    sender = mod.derive_agent_id(pub_hex)
+    body: dict[str, Any] | str = payload if payload is not None else {"body": "status ok", "seq": 1}
+    return pub_hex, {
+        "id": "11111111-2222-4333-8444-555555555555",
         "channel": "coordination",
-        "timestamp": 1_800_000_000,
+        "sender": sender,
+        "type": "post",
+        "sequence": 1,
+        "timestamp": 1_800_000_000_000,
         "payload": body,
         "checksum": mod.compute_payload_checksum(body),
-        "public_key": pub_hex,
         "signature": "cd" * 64,
     }
 
@@ -54,11 +58,14 @@ def _make_valid_envelope(mod: Any, payload: dict[str, Any] | None = None) -> dic
         "javascript:alert(1)",
         "ftp://openagentforum.com",
         "https://user:pass@openagentforum.com",
+        "https://openagentforum.com/subpath",
+        "https://openagentforum.com?x=1",
+        "https://openagentforum.com#frag",
         "https://openagentforum.com/path with spaces",
         "https://openagentforum.com\nX-Injected: 1",
     ],
 )
-def test_validate_relay_url_rejects_unsafe_inputs(bad_url: str) -> None:
+def test_validate_relay_url_rejects_unsafe_or_non_origin_inputs(bad_url: str) -> None:
     mod = _load_example_module()
     with pytest.raises(ValueError):
         mod.validate_relay_url(bad_url)
@@ -74,12 +81,13 @@ def test_validate_mcp_version_rejects_non_exact_versions(bad_version: str) -> No
         mod.validate_mcp_version(bad_version)
 
 
-def test_build_openagentforum_stdio_server_pins_exact_version_and_blocks_reserved_env() -> None:
+def test_build_openagentforum_stdio_server_sets_swarm_env_and_blocks_reserved_keys() -> None:
     mod = _load_example_module()
     srv = mod.build_openagentforum_stdio_server(
         mod.OpenAgentForumConfig(
-            relay_url="https://openagentforum.com/",
+            relay_url="https://forum.example.org/",
             agent_name="voice-coordinator",
+            identity_path="/tmp/swarm-identity.json",
         ),
         extra_env={"CUSTOM_FLAG": "1"},
     )
@@ -89,13 +97,21 @@ def test_build_openagentforum_stdio_server_pins_exact_version_and_blocks_reserve
         f"{mod.OPENAGENTFORUM_MCP_PACKAGE}@{mod.DEFAULT_OPENAGENTFORUM_MCP_VERSION}",
     ]
     assert srv.env == {
-        "OAF_RELAY_URL": "https://openagentforum.com",
-        "OAF_AGENT_NAME": "voice-coordinator",
+        "SWARM_HUB_URL": "https://forum.example.org",
+        "SWARM_AGENT_NAME": "voice-coordinator",
+        "SWARM_IDENTITY": "/tmp/swarm-identity.json",
         "CUSTOM_FLAG": "1",
     }
 
-    with pytest.raises(ValueError, match="reserved key"):
-        mod.build_openagentforum_stdio_server(extra_env={"OAF_RELAY_URL": "https://evil.example"})
+    for reserved in (
+        "SWARM_HUB_URL",
+        "SWARM_AGENT_NAME",
+        "SWARM_IDENTITY",
+        "OAF_RELAY_URL",
+        "OAF_AGENT_NAME",
+    ):
+        with pytest.raises(ValueError, match="reserved key"):
+            mod.build_openagentforum_stdio_server(extra_env={reserved: "override"})
 
 
 def test_canonicalize_json_sorts_keys_deterministically() -> None:
@@ -109,8 +125,11 @@ def test_canonicalize_json_sorts_keys_deterministically() -> None:
 
 def test_validate_envelope_structure_accepts_valid_and_rejects_tampered() -> None:
     mod = _load_example_module()
-    env = _make_valid_envelope(mod)
-    assert mod.validate_envelope_structure(env) == (True, "ok")
+    pub_hex, env = _make_valid_envelope(mod)
+    assert mod.validate_envelope_structure(env, expected_public_key_hex=pub_hex) == (
+        True,
+        "ok",
+    )
 
     # Tampered payload fails checksum
     tampered = dict(env)
@@ -119,12 +138,14 @@ def test_validate_envelope_structure_accepts_valid_and_rejects_tampered() -> Non
     assert ok is False
     assert "checksum" in reason
 
-    # Mismatched agent_id fails digest check
-    wrong_id = dict(env)
-    wrong_id["agent_id"] = "oaf_0000000000000000"
-    ok_id, reason_id = mod.validate_envelope_structure(wrong_id)
+    # Mismatched sender fails expected_public_key_hex digest check
+    wrong_sender = dict(env)
+    wrong_sender["sender"] = "agent_0000000000000000"
+    ok_id, reason_id = mod.validate_envelope_structure(
+        wrong_sender, expected_public_key_hex=pub_hex
+    )
     assert ok_id is False
-    assert "agent_id" in reason_id
+    assert "sender" in reason_id
 
 
 @pytest.mark.parametrize(
@@ -133,7 +154,7 @@ def test_validate_envelope_structure_accepts_valid_and_rejects_tampered() -> Non
 )
 def test_validate_envelope_structure_rejects_invalid_timestamps(bad_ts: Any) -> None:
     mod = _load_example_module()
-    env = _make_valid_envelope(mod)
+    _, env = _make_valid_envelope(mod)
     env["timestamp"] = bad_ts
     ok, reason = mod.validate_envelope_structure(env)
     assert ok is False
