@@ -60,9 +60,15 @@ struct Preroll {
     /// The `Head` entries in `pending`.
     head: usize,
     dropped_frames: u64,
-    /// Real audio received since the last serving attempt failed, including during open.
-    has_audio: bool,
+    /// Audio handed to the current attempt, excluding filler and flush boundaries.
+    delivered_audio: bool,
     ended: bool,
+}
+
+impl Preroll {
+    fn buffered_audio(&self) -> bool {
+        self.head > 0 || self.pending.iter().any(|item| matches!(item, PreFrame::Audio(_)))
+    }
 }
 
 impl Default for InputTee {
@@ -98,6 +104,7 @@ impl InputTee {
                     }
                     break preroll.ended;
                 }
+                preroll.delivered_audio |= preroll.buffered_audio();
                 preroll.head = 0;
                 preroll.pending.drain(..).collect()
             };
@@ -123,11 +130,10 @@ impl InputTee {
     ) -> Result<Option<Arc<dyn StreamInput<AudioFrame>>>, ProviderError> {
         let mut preroll = self.preroll.lock();
         let main = self.main.lock().clone();
-        if matches!(item, PreFrame::Audio(_) | PreFrame::Head(_)) {
-            preroll.has_audio = true;
-        }
         if main.is_none() {
             Self::buffer(&mut preroll, item)?;
+        } else if matches!(item, PreFrame::Audio(_) | PreFrame::Head(_)) {
+            preroll.delivered_audio = true;
         }
         Ok(main)
     }
@@ -168,13 +174,13 @@ impl InputTee {
 
     fn drained(&self) -> bool {
         let preroll = self.preroll.lock();
-        preroll.ended && !preroll.has_audio
+        preroll.ended && !preroll.delivered_audio && !preroll.buffered_audio()
     }
 
     fn clear_main(&self, failed: bool) {
         let mut preroll = self.preroll.lock();
         if failed {
-            preroll.has_audio = false;
+            preroll.delivered_audio = false;
         }
         *self.main.lock() = None;
     }

@@ -115,7 +115,7 @@ struct SttSess {
     flushes: AtomicUsize,
     ended: AtomicBool,
     closed: AtomicBool,
-    close_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    close_gate: Mutex<Option<lk_agents_net::signal::Cell<Option<()>>>>,
     /// Events this session handed to whoever was draining it.
     emitted: AtomicUsize,
 }
@@ -158,7 +158,7 @@ impl StreamOutput<SpeechEvent> for SttSessSource {
         Box::pin(async move {
             let gate = self.sess.close_gate.lock().take();
             if let Some(gate) = gate {
-                gate.notified().await;
+                let _ = gate.wait().await;
             }
             self.sess.closed.store(true, Ordering::SeqCst);
             self.rx.close();
@@ -437,12 +437,12 @@ async fn live_audio_moves_to_the_backup_after_a_delivered_transcript() {
     primary.send(0, Ok(speech(SpeechEventType::FinalTranscript, "hello")));
     let first = within("primary transcript", source.next()).await.unwrap().unwrap();
     assert_eq!(first.best_alternative().unwrap().text, "hello");
-    let closing = Arc::new(tokio::sync::Notify::new());
-    *primary.sess(0).close_gate.lock() = Some(closing.clone());
+    let (closing, gate) = lk_agents_net::signal::once();
+    *primary.sess(0).close_gate.lock() = Some(gate);
     primary.send(0, Err(boom("socket died")));
     until("primary teardown", || primary.sess(0).close_gate.lock().is_none()).await;
     sink.push(frame(2)).expect("frame during teardown");
-    closing.notify_one();
+    closing.resolve(());
     until("backup to open", || backup.sessions() == 1).await;
     until("primary probe", || primary.sessions() == 2).await;
     sink.end_input();
@@ -490,6 +490,50 @@ async fn each_stream_can_probe_an_unavailable_primary() {
 }
 
 #[tokio::test]
+async fn ending_the_stream_during_probe_cleanup_preserves_recovery() {
+    let primary = DuplexStt::new("primary", 1);
+    let backup = DuplexStt::new("backup", 0);
+    let fb = stt_chain(vec![primary.clone(), backup.clone()]);
+    let (_sink, source) =
+        fb.stream(&lk_agents_abi::telemetry::Cx::NONE, None, None).await.unwrap().unwrap().split();
+    until("probe and backup", || primary.sessions() == 1 && backup.sessions() == 1).await;
+    let (release, gate) = lk_agents_net::signal::once();
+    *primary.sess(0).close_gate.lock() = Some(gate);
+    primary.send(0, Ok(speech(SpeechEventType::FinalTranscript, "hello")));
+    until("probe teardown", || primary.sess(0).close_gate.lock().is_none()).await;
+    source.close(NO_DEADLINE).await;
+    release.resolve(());
+    until("probe recovered", || fb.chain().is_available(0)).await;
+    fb.aclose();
+}
+
+#[tokio::test]
+async fn evicting_the_last_buffered_frame_preserves_the_failure() {
+    let primary = DuplexStt::new("primary", 0);
+    let backup = DuplexStt::new("backup", 0);
+    let fb = stt_chain(vec![primary.clone(), backup.clone()]);
+    let (sink, mut source) =
+        fb.stream(&lk_agents_abi::telemetry::Cx::NONE, None, None).await.unwrap().unwrap().split();
+    until("primary", || primary.sessions() == 1).await;
+    let (release, gate) = lk_agents_net::signal::once();
+    *primary.sess(0).close_gate.lock() = Some(gate);
+    primary.send(0, Err(boom("disconnected")));
+    until("primary teardown", || primary.sess(0).close_gate.lock().is_none()).await;
+    sink.push(frame(1)).unwrap();
+    for _ in 0..super::InputTee::PREROLL_FRAMES {
+        sink.flush().unwrap();
+    }
+    assert!(sink.push(frame(2)).is_err(), "only flush boundaries remain");
+    sink.end_input();
+    release.resolve(());
+    let error = within("original error", source.next()).await.unwrap_err();
+    assert_eq!(error.message(), "disconnected");
+    assert_eq!(backup.sessions(), 0);
+    source.close(NO_DEADLINE).await;
+    fb.aclose();
+}
+
+#[tokio::test]
 async fn ending_during_backoff_requires_audio_to_retry() {
     for (buffered, refuse_retry) in [(false, false), (true, false), (true, true)] {
         let backup = DuplexStt::new("backup", 0);
@@ -514,7 +558,7 @@ async fn ending_during_backoff_requires_audio_to_retry() {
         primary.send(0, Ok(speech(SpeechEventType::InterimTranscript, "hel")));
         assert!(within("interim", source.next()).await.unwrap().is_some());
         primary.send(0, Err(boom("lost connection")));
-        until("backoff", || !fb.chain().is_available(0)).await;
+        until("failed attempt closed", || primary.sess(0).closed.load(Ordering::SeqCst)).await;
         if buffered {
             sink.push(frame(2)).unwrap();
         }
@@ -586,9 +630,11 @@ async fn speech_progress_resets_retries_but_usage_does_not() {
         assert_eq!(backup.sessions(), 0, "progress renewed the retry budget");
         primary.send(session, Ok(event));
         assert!(within("provider event", source.next()).await.unwrap().is_some());
+        assert!(fb.chain().is_available(0), "a retry keeps the primary eligible");
         primary.send(session, Err(boom("disconnect")));
     }
     until("backup after usage-only retry", || backup.sessions() == 1).await;
+    assert!(!fb.chain().is_available(0), "retries exhausted");
     backup.send(0, Ok(speech(SpeechEventType::FinalTranscript, "world")));
     let event = within("backup transcript", source.next()).await.unwrap().unwrap();
     assert_eq!(event.best_alternative().unwrap().text, "world");
@@ -612,7 +658,7 @@ async fn closing_during_backoff_reports_the_failed_attempt_once() {
         fb.stream(&lk_agents_abi::telemetry::Cx::NONE, None, None).await.unwrap().unwrap().split();
     until("primary", || primary.sessions() == 1).await;
     primary.send(0, Err(boom("disconnected")));
-    until("backoff", || !fb.chain().is_available(0)).await;
+    until("failed attempt closed", || primary.sess(0).closed.load(Ordering::SeqCst)).await;
     within("close", source.close(NO_DEADLINE)).await;
     assert_eq!(*primary.reports.lock(), [false]);
     assert_eq!(primary.sessions(), 1);

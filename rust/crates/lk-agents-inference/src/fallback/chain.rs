@@ -400,7 +400,7 @@ impl<B: Backend> FallbackChain<B> {
             conn: *conn,
             observer: Arc::clone(&self.observer),
             status: Arc::clone(&self.status),
-            closed: closed.clone(),
+            closed: self.stop.clone(),
             clock: self.clock.clone(),
             deadline,
             slot,
@@ -602,10 +602,10 @@ impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T
                     Attempt::Served(value) => self.served(&active, value),
                     Attempt::FailedAfterProgress(error) => {
                         self.request.reset_retries();
-                        self.failed(&active, error, false)
+                        ChainEvent::Failed { attempt: active.id, error, produced_output: false }
                     }
                     Attempt::Failed { error, produced_output } => {
-                        self.failed(&active, error, produced_output)
+                        ChainEvent::Failed { attempt: active.id, error, produced_output }
                     }
                 }
             }
@@ -619,26 +619,38 @@ impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T
         }
         // A cancellation, or the request's own deadline, is not the entry's failure.
         let reported = match &event {
-            ChainEvent::Failed { error, .. }
+            ChainEvent::Failed { error, produced_output, .. }
                 if error.api_kind() != Some(ApiErrorKind::Cancelled)
                     && !self.deadline.is_some_and(|at| self.chain.clock.now() >= at) =>
             {
-                Some(error.clone())
+                Some((error.clone(), *produced_output))
             }
             _ => None,
         };
         self.handle(event);
-        if let Some(error) = reported {
+        if let Some((error, produced_output)) = reported {
             let gave_up = self
                 .effects
                 .iter()
                 .any(|effect| matches!(effect, FallbackChainEffect::Finished(Err(_))));
-            if !gave_up && B::live_input_stop(self.req).is_some() {
-                self.pending_report = Some(index);
-                // The live probe and a retry would send the same audio to this provider.
-                if !self.request.will_attempt(index) {
-                    self.recover(index);
+            let live = B::live_input_stop(self.req).is_some();
+            // A live retry keeps the entry eligible. A concurrent probe would duplicate audio.
+            let retrying = live && !gave_up && self.request.will_attempt(index);
+            if !retrying && self.chain.observe_result(index, Err(&error)) {
+                self.chain.select(index, 0);
+                let probe = if live { !gave_up } else { !produced_output };
+                if probe && !self.cancel.is_cancelled() {
+                    self.chain.try_recovery(
+                        index,
+                        self.slot,
+                        self.req,
+                        &self.recover_conn,
+                        self.deadline,
+                    );
                 }
+            }
+            if live && !gave_up {
+                self.pending_report = Some(index);
             } else {
                 self.chain.entries[index].failed(error, !gave_up);
             }
@@ -652,32 +664,6 @@ impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T
         } else {
             ChainEvent::Succeeded { attempt: active.id }
         }
-    }
-
-    fn recover(&self, index: usize) {
-        if !self.cancel.is_cancelled() {
-            self.chain.try_recovery(index, self.slot, self.req, &self.recover_conn, self.deadline);
-        }
-    }
-
-    /// A timeout at the request's own deadline is not the entry's fault.
-    fn failed(
-        &self,
-        active: &RunningAttempt<T, S>,
-        error: ProviderError,
-        produced_output: bool,
-    ) -> ChainEvent {
-        let (chain, index) = (self.chain, active.index);
-        let failed = !(error.api_kind() == Some(ApiErrorKind::Timeout)
-            && self.deadline.is_some_and(|at| chain.clock.now() >= at))
-            && chain.observe_result(index, Err(&error));
-        if failed {
-            chain.select(index, 0);
-        }
-        if failed && !produced_output && B::live_input_stop(self.req).is_none() {
-            self.recover(index);
-        }
-        ChainEvent::Failed { attempt: active.id, error, produced_output }
     }
 
     fn finish(&mut self, result: Result<(), ProviderError>) -> Result<T, ProviderError> {
@@ -860,10 +846,14 @@ impl<B: Backend> RecoveryProbe<B> {
     /// probe is then told to stop and awaited, bounded, to close what it opened.
     async fn until_interrupted(&mut self) -> Option<Result<bool, ProviderError>> {
         use futures_util::future::{Either, select};
-        let stop = CancellationToken::new();
+        let owner = B::live_input_stop(&self.req).unwrap_or(&self.closed);
+        if owner.is_cancelled() {
+            return None;
+        }
+        let stop = owner.child_token();
         let recovery = self.backend.recover(&self.req, &self.conn, self.slot, stop.clone());
         let limit = crate::wait_for_deadline(self.clock.as_ref(), self.deadline);
-        let interruption = select(Box::pin(limit), Box::pin(self.closed.cancelled()));
+        let interruption = select(Box::pin(limit), Box::pin(owner.cancelled()));
         let mut recovery = match select(Box::pin(recovery), Box::pin(interruption)).await {
             Either::Left((outcome, _)) => return Some(outcome),
             Either::Right((_, recovery)) => recovery,
@@ -881,7 +871,11 @@ impl<B: Backend> RecoveryProbe<B> {
                     recovery.await
                 }
             };
-        // a verdict reached after the deadline or the close is no longer the probe's to report
+        // Ending live input stops reads, but a final transcript may already have arrived
+        // before teardown. The deadline and the entry generation still guard that verdict.
+        if B::live_input_stop(&self.req).is_some() {
+            return Some(verdict);
+        }
         if let Err(error) = verdict {
             log::debug!(target: lk_agents_abi::LOG_TARGET, "fallback probe failed while stopping: {error}");
         }
