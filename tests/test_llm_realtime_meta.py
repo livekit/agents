@@ -1707,6 +1707,7 @@ async def test_livekit_inference_routes_the_session_through_the_gateway(
         server,
         base_url="https://agent-gateway.livekit.cloud/v1",
         provider="meta",
+        region_restrictions="us",
         turn_detection="native_vad",
         endpointing_delay_ms=800,
         delegation="client",
@@ -1732,6 +1733,7 @@ async def test_livekit_inference_routes_the_session_through_the_gateway(
         )
         assert parse_qs(parsed.query) == {"model": ["meta/muse-realtime-voice-1.0"]}
         assert ws.headers["X-LiveKit-Inference-Provider"] == "meta"
+        assert ws.headers["X-LiveKit-Deployment-Tags"] == "us"
         assert ws.headers["User-Agent"].startswith("LiveKit Agents/")
         scheme, _, token = ws.headers["Authorization"].partition(" ")
         assert scheme == "Bearer" and token.count(".") == 2

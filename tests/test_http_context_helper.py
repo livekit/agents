@@ -131,6 +131,30 @@ def test_ssl_context_honors_env_override(monkeypatch: pytest.MonkeyPatch) -> Non
     assert ctx.cert_store_stats()["x509"] == _certifi_cert_count()
 
 
+@pytest.mark.parametrize("cert_file", [None, certifi.where()])
+def test_ssl_context_offers_http11_alpn(
+    monkeypatch: pytest.MonkeyPatch, cert_file: str | None
+) -> None:
+    """The context offers ALPN http/1.1, as aiohttp's default context does."""
+    if cert_file:
+        monkeypatch.setenv("SSL_CERT_FILE", cert_file)
+    else:
+        monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+
+    offered: list[list[str]] = []
+    real_set = ssl.SSLContext.set_alpn_protocols
+
+    def _spy(self: ssl.SSLContext, protocols: list[str]) -> None:
+        offered.append(list(protocols))
+        real_set(self, protocols)
+
+    monkeypatch.setattr(ssl.SSLContext, "set_alpn_protocols", _spy)
+
+    http_context._create_ssl_context()
+    assert offered == [["http/1.1"]]
+
+
 def test_ssl_context_falls_back_to_certifi_without_system_store(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

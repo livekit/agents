@@ -142,6 +142,12 @@ async def test_session_sends_the_target_and_no_conversation() -> None:
         await session.aclose()
 
 
+def test_region_restriction_reaches_the_realtime_model() -> None:
+    model = _model(_Gateway(), region_restrictions="eu")
+
+    assert model._realtime_model._inference_opts.region_restriction == "eu"
+
+
 async def test_prebuilt_voice_is_sent() -> None:
     gateway = _Gateway()
     session, socket = await _connected(gateway, voice="Puck")
