@@ -2,14 +2,18 @@
 
 This plugin supports overseas BytePlus [Seed TTS 3.0](https://docs.byteplus.com/en/docs/byteplusvoice/seed-tts-3)
 for complete text over HTTP or incremental text over a bidirectional WebSocket.
+The [LiveKit integration guide](https://docs.livekit.io/agents/models/tts/byteplus/)
+will be available after the plugin is released.
 
 ## Installation
 
-Before the package is published to PyPI, install the plugin from the repository root:
+To try this PR before release, install from the repository root:
 
 ```bash
 uv pip install -e ./livekit-agents -e ./livekit-plugins/livekit-plugins-byteplus
 ```
+
+After the first PyPI release, install with `pip install livekit-plugins-byteplus`.
 
 Set `BYTEPLUS_API_KEY` to a BytePlus API key authorized for the model and voice.
 3.0 uses `X-Api-Key` and `model_id="dola-seed-tts-3.0"`. Choose a speaker ID from the
@@ -55,16 +59,14 @@ audio for a batch. `use_tts_aligned_transcript=True` tells LiveKit to use this a
 Check the [language table](https://docs.byteplus.com/en/docs/byteplusvoice/seed-tts-3-0-language-support)
 for availability. The EU endpoint does not support subtitles.
 
-For realtime aligned captions, use the default PCM output. On the native WebSocket, words
-already covered by received audio can be delivered on a zero-sample frame, even when later
-words in the same event extend beyond that audio. This adds no silence or playback time.
-If an earlier batch is missing its alignment, later captions may wait so they stay in order.
-At normal session close, a played batch with no alignment gets a segment-level fallback when
-other batches have captions. Ogg Opus timing also depends on the decoder's next frame.
+For realtime aligned captions, use the default PCM output. The plugin forwards the words
+and times BytePlus returns. A segment with incomplete word timings is delivered as provider
+text without invented times. If BytePlus sends no alignment, the plugin has no provider
+caption for that audio.
 
 Keep LiveKit's [synchronized transcription](https://docs.livekit.io/agents/multimodality/text/#synchronized-transcription-forwarding)
 enabled and append deltas from `lk.transcription` on the client. The provider's word
-times are relative to the whole synthesis stream, including across `flush()` calls.
+times are relative to the whole synthesis stream, including across BytePlus wire batches.
 An alignment event can contain a sentence even though only its first word is playing.
 Rendering that event or the LLM text directly can show a paragraph too early. LiveKit
 paces the deltas against server-side playout; it cannot show a word on time if its
@@ -77,10 +79,11 @@ For low-latency Chinese input, the example keeps LiveKit's emoji filter and lets
 parse Markdown. LiveKit's default Markdown transform may hold text until punctuation or a
 separator before forwarding it to the plugin.
 
-`first_sentence_flush=True` can reduce the wait for the first audio when the LLM pauses at
-a sentence boundary. The plugin sends text immediately; a 120 ms pause at a recognized
-boundary can submit the first batch before `end_input()`. This may change prosody at that
-boundary. The option defaults to `False` for callers that manage batches themselves.
+With `first_sentence_flush=True`, the plugin uses LiveKit's sentence tokenizer to submit
+the first sentence once the next sentence has begun. A pause after `Dr.` alone does not
+trigger a batch. This option can reduce time to first audio for multi-sentence replies,
+but may change prosody at the boundary. By default, the plugin forwards text as it arrives
+and submits the remaining input on close.
 
 Use `instructions=["Warm and natural"]` for delivery instructions or put native
 [Audio Tags](https://docs.byteplus.com/en/docs/byteplusvoice/audiotags) in the text,
@@ -90,7 +93,7 @@ caller. It removes recognized directives from provider-aligned subtitles. A UI t
 the original LLM text can still show the tags; the plugin does not rewrite chat history.
 
 On the WebSocket, an isolated `[laughs]` waits for subsequent speech and is sent in the same
-text message, even across a manual `flush()`. If input ends without subsequent speech, the
+text message. If input ends without subsequent speech, the
 pending tag is discarded. BytePlus can acknowledge a tag-only batch without returning audio,
 so the plugin avoids submitting one. Keep a trailing laugh with its preceding speech in one
 `push_text()` call if no more text follows.
@@ -133,9 +136,11 @@ async with provider.stream() as audio:
         print(event.frame.samples_per_channel)
 ```
 
-Use that block inside the provider context from the HTTP example. A `flush()` submits
-a batch; the stream continues reading until the server ends the session. Interrupt by closing
-the stream. The plugin uses a fresh WebSocket for each stream and does not retry a reply
+Use that block inside the provider context from the HTTP example. Use **one stream per
+LiveKit segment**. If you call `flush()` explicitly, it ends that segment; create a new
+stream for more text. `end_input()` includes the final flush. The receiver keeps reading
+through the provider's `FLUSHED` events until `CLOSED`, so late subtitles are delivered.
+Interrupt by closing the stream. The plugin does not retry a reply
 after audio has been delivered. Retryable rate limits and server errors before output
 follow LiveKit's `APIConnectOptions`. BytePlus [error codes](https://docs.byteplus.com/en/docs/byteplusvoice/seed-tts-3-0-errors)
 and provider request IDs are available on errors.
@@ -147,7 +152,7 @@ and provider request IDs are available on errors.
 | Model and voice | Use `dola-seed-tts-3.0` and an authorized 3.0 voice. The old TTS and ICL models, preset IDs, and legacy App ID/access key authentication are unsupported. |
 | Audio | The plugin explicitly requests PCM at 24000 Hz by default. Ogg Opus requires 48000 Hz. MP3/Opus accept 64000 or 160000 bps; 8000 Hz MP3 accepts only 64000. Omit `bit_rate` for PCM. |
 | Speed and volume | Use `speed` and `volume` multipliers from 0.5 to 2.0. Both default to 1.0. |
-| Language and style | Use `language_code`, `instructions`, `session_id`, and `enable_markdown_filter`. |
+| Language and style | `language_code` accepts LiveKit language names and regional codes: `english` and `en-US` use `en`; `en-GB` and `zh-CN-x-sichuan` keep their specific voice dialect. |
 | Other 3.0 options | `text_normalization`, `pronunciation_dictionary` (a list of `term/correction` rules), and `similarity_boost` for cloned voices. |
 | HTTP-only | Plain text is limited to 10000 characters. Use `synthesize(document, ssml=True)` for complete SSML instead of plain text. `silence_duration` appends trailing silence on HTTP. |
 

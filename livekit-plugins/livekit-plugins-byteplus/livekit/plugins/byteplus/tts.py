@@ -24,13 +24,13 @@ import os
 import re
 import sys
 import unicodedata
-from bisect import bisect_right
 from collections import deque
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Collection, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Collection
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import cache
+from itertools import accumulate
 from types import SimpleNamespace
 from typing import Any, TypeVar
 from urllib.parse import quote, urlsplit
@@ -47,12 +47,15 @@ from livekit.agents import (
     APIError,
     APIStatusError,
     APITimeoutError,
+    LanguageCode,
+    tokenize,
     tts,
     utils,
 )
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr, TimedString
 from livekit.agents.utils import is_given
 
+from .log import logger
 from .models import (
     SUPPORTED_AUDIO_FORMATS,
     SUPPORTED_SAMPLE_RATES,
@@ -102,13 +105,9 @@ _HTTP_ONLY_TAGS = (
     "exhales|grunts|smacks lips|clicks tongue|laughing hysterically|swallows"
 ).split("|")
 _WS_TAG_PATTERN = re.compile(r"\[(?:" + "|".join(_WS_TAGS) + r")\]")
-_WS_STYLE_PATTERN = re.compile(r"\[(?:" + "|".join(_WS_STYLE_TAGS) + r")\]")
+_HELD_TAG_PATTERN = re.compile(r"\[(?:" + "|".join([*_WS_STYLE_TAGS, "laughs"]) + r")\]")
 _HTTP_TAG_PATTERN = re.compile(r"\[(?:" + "|".join(_WS_TAGS + _HTTP_ONLY_TAGS) + r")\]")
 
-_FINAL_REASONS = {
-    "TTS_STREAM_FINAL_REASON_FLUSHED": "flushed",
-    "TTS_STREAM_FINAL_REASON_CLOSED": "closed",
-}
 # WS and in-band HTTP error events have no failing HTTP status to inspect.
 _ERROR_STATUS = {
     name: status
@@ -142,12 +141,7 @@ _ERROR_STATUS = {
 _TAG_PREFIXES = {"[" + tag[:n] for tag in _WS_TAGS for n in range(len(tag) + 1)}
 _MAX_TAG_PREFIX = max(map(len, _TAG_PREFIXES))
 _CLEANUP_TIMEOUT = 1.0
-_FIRST_SENTENCE_IDLE = 0.12
-_LAUGH_TAG = "[laughs]"
-_TERMINAL_WORD = re.compile(r"(?<![\w.])([A-Za-z]{3,})\.$")
-_ABBREVIATIONS = frozenset(
-    "mrs prof rev gen sen gov rep inc ltd etc jan feb mar apr jun jul aug sep sept oct nov dec".split()
-)
+_LANGUAGE_IDS = {code.lower(): code for code in V3_LANGUAGES}
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,8 +221,8 @@ class TTS(tts.TTS):
             text_normalization: Normalize numbers, dates, and similar text.
             enable_markdown_filter: Parse Markdown in the text.
             silence_duration: Trailing silence from 0 to 30000 ms, for HTTP only.
-            first_sentence_flush: Submit the first complete sentence during a pause in streamed
-                text, so the server can start speaking while the producer is still running.
+            first_sentence_flush: Submit the first sentence as soon as LiveKit's tokenizer
+                recognizes the start of the next sentence, without waiting for end of input.
             http_session: Optional caller-managed session used by both transports.
 
         Raises:
@@ -373,8 +367,8 @@ class TTS(tts.TTS):
     ) -> tts.SynthesizeStream:
         """Send incremental text and receive audio on a bidirectional WebSocket.
 
-        A loose ``[laughs]`` waits for spoken text, even across a flush. If input
-        ends first, the tag is discarded instead of sending a tag-only request.
+        Use one stream per LiveKit segment. A loose ``[laughs]`` waits for spoken
+        text and is discarded if input ends first.
         """
         if self._opts.silence_duration:
             raise ValueError("silence_duration is only supported by the 3.0 HTTP endpoint")
@@ -438,266 +432,169 @@ class ChunkedStream(tts.ChunkedStream):
             raise
 
 
-class _Batch(tts.SynthesizeStream._FlushSentinel):
-    """An explicit wire flush, distinct from the base class's end-of-input sentinel."""
-
-
-class _WebSocketText:
-    """Keep split directives intact and send a laugh only alongside spoken text."""
-
-    def __init__(self) -> None:
-        self._partial = ""
-        self._held: list[str] = []
-        self._has_laugh = False
-        self._sent_in_batch = False
-
-    def push(self, token: str) -> str:
-        text = self._partial + token
-        left = text.rfind("[", -_MAX_TAG_PREFIX)
-        if left != -1 and text[left:] in _TAG_PREFIXES:
-            text, self._partial = text[:left], text[left:]
-        else:
-            self._partial = ""
-        ready = self._ready(text)
-        if ready:
-            self._sent_in_batch = True
-        return ready
-
-    def _ready(self, text: str) -> str:
-        if not text:
-            return ""
-        self._has_laugh |= _LAUGH_TAG in text
-        if text.isspace() or (
-            self._has_laugh and not any(c.isalnum() for c in _WS_TAG_PATTERN.sub("", text))
-        ):
-            self._held.append(text)
-            return ""
-        if self._held:
-            self._held.append(text)
-            text = "".join(self._held)
-            self._held.clear()
-        self._has_laugh = False
-        return text
-
-    def boundary(self, *, final: bool) -> str:
-        had_text, self._sent_in_batch = self._sent_in_batch, False
-        if not had_text and not self._partial and not self._has_laugh:
-            # Only whitespace is buffered. It belongs to the next text, not to
-            # a separate synthesis; at EOF there is nothing left to attach it to.
-            if final:
-                self._held.clear()
-            return ""
-        if (
-            not final
-            and self._partial
-            and (self._has_laugh or _LAUGH_TAG.startswith(self._partial))
-        ):
-            return ""  # A partial directive can't establish that a laugh has spoken context.
-        text = self._ready(self._partial)
-        self._partial = ""
-        if not self._held or (self._has_laugh and not final):
-            return text
-        tail = "".join(self._held)
-        self._held.clear()
-        if self._has_laugh:
-            self._has_laugh = False
-            tail = tail.replace(_LAUGH_TAG, "")
-            return tail if tail.strip() else ""
-        return tail
-
-
 class _WebSocketStream(tts.SynthesizeStream):
     def __init__(self, *, tts: TTS, conn_options: APIConnectOptions) -> None:
         self._opts = tts._opts
         self._session = tts._ensure_session()
-        self._audio: _AudioSink | None = None
-        self._auto_submit = tts._first_sentence_flush
-        self._idle_timer: asyncio.TimerHandle | None = None
-        self._wire_text = _WebSocketText()
-        self._input_decided = asyncio.Event()  # first wire-ready text, or empty EOF
+        self._first_sentence_flush = tts._first_sentence_flush
+        self._held = ""
+        self._has_speech = False
         super().__init__(tts=tts, conn_options=conn_options)
 
-    def _cancel_idle_timer(self) -> None:
-        if self._idle_timer is not None:
-            self._idle_timer.cancel()
-            self._idle_timer = None
-
-    def _on_input_idle(self) -> None:
-        self._idle_timer = None
-        if not self._task.done() and not self._received_audio:
-            self.flush()
-
-    @property
-    def _received_audio(self) -> bool:
-        return self._audio is not None and self._audio.samples > 0
-
-    def _push_wire_text(self, text: str) -> None:
-        if text:
-            super().push_text(text)
-            self._input_decided.set()
-
     def push_text(self, token: str) -> None:
-        if not token or self._input_ch.closed:
+        # Only wire-ready input belongs in the SDK's trace, metrics and retry buffer.
+        # Keep possible split tags intact; forward ordinary whitespace after speech.
+        text = self._held + token
+        left = text.rfind("[", -_MAX_TAG_PREFIX)
+        self._held = ""
+        if left >= 0 and text[left:] in _TAG_PREFIXES:
+            text, self._held = text[:left], text[left:]
+        literal = _HELD_TAG_PATTERN.sub("", text)
+        if any(c.isalnum() for c in literal):
+            self._has_speech = True
+        elif not self._has_speech or literal != text:
+            self._held = text + self._held
             return
-        # Buffer only wire-ready text for the base class: retries, metrics and
-        # alignment source offsets must see the same text that BytePlus sees.
-        self._push_wire_text(self._wire_text.push(token))
-        if not self._auto_submit:
-            return
-        self._cancel_idle_timer()
-        if self._received_audio or "[" in token:
-            # Do not introduce a batch boundary inside text using native style tags.
-            self._auto_submit = False
-            return
-        tail = self._pushed_text[-64:].rstrip().rstrip("\"'”’»」』")
-        if tail.endswith("."):
-            # A decimal point, initial, acronym or common abbreviation isn't a safe boundary.
-            match = _TERMINAL_WORD.search(tail)
-            if not match or match[1].lower() in _ABBREVIATIONS:
-                return
-        elif not tail.endswith(("?", "!", "。", "？", "！")):
-            return
-        self._idle_timer = asyncio.get_running_loop().call_later(
-            _FIRST_SENTENCE_IDLE, self._on_input_idle
-        )
-
-    def flush(self) -> None:
-        self._cancel_idle_timer()
-        self._auto_submit = False
-        # A wire batch is not a new LiveKit segment. Keep accumulating text and metrics
-        # until end_input, including tokens that arrive after this explicit flush.
-        if not self._input_ch.closed:
-            self._push_wire_text(self._wire_text.boundary(final=False))
-            event = _Batch()
-            self._input_ch.send_nowait(event)
-            self._input_buffer.append(event)
-
-    def end_input(self) -> None:
-        self._cancel_idle_timer()
-        self._push_wire_text(self._wire_text.boundary(final=True))
-        super().flush()
-        self._input_ch.close()
-        self._input_ended = True
-        self._input_decided.set()
-
-    async def aclose(self) -> None:
-        self._cancel_idle_timer()
-        await super().aclose()
+        super().push_text(text)
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         request_id = str(uuid4())
         output_emitter.initialize(
             request_id=request_id,
             sample_rate=self._opts.sample_rate,
-            num_channels=self._tts.num_channels,
+            num_channels=NUM_CHANNELS,
             mime_type="audio/pcm",
             stream=True,
         )
-        output_emitter.start_segment(segment_id=request_id)
-        if self._input_ended and not self._pushed_text:
+        # A quiet turn needs neither a connection nor a synthesis attempt.
+        async for first in self._input_ch:
+            if isinstance(first, str):
+                break
+        else:
             return
-        audio = self._audio = _AudioSink(output_emitter, self._opts)
-        ws: aiohttp.ClientWebSocketResponse | None = None
-
-        async def handshake() -> None:
-            nonlocal ws
+        output_emitter.start_segment(segment_id=request_id)
+        audio = _AudioSink(output_emitter, self._opts)
+        ws = None
+        try:
             start = asyncio.get_running_loop().time()
             async with timeout(self._conn_options.timeout):
                 ws = await _connect_ws(self._session, self._opts, request_id)
                 async with timeout(self._opts.request_timeout):
                     await ws.send_json({"event": "init", **_build_config(self._opts)})
-                async with timeout(self._opts.request_timeout):
-                    ready = await _receive(ws, request_id)
-                if ready.get("event") not in ("ready", "error"):
-                    raise APIConnectionError("BytePlus sent a synthesis event before ready")
-                _handle_event(ready, output_emitter=output_emitter, request_id=request_id)
+                    while True:
+                        event = await _receive(ws, request_id)
+                        kind = _event_kind(event, request_id)
+                        if kind == "ready":
+                            if session_id := event.get("session_id"):
+                                output_emitter._note_provider_request_id(session_id)
+                            break
+                        if kind == "error":
+                            raise _status_error(event, request_id=request_id)
+                        if kind != "unknown":
+                            raise _invalid("received a synthesis event before ready", request_id)
             self._acquire_time = asyncio.get_running_loop().time() - start
-
-        # Preconnect while the producer is working. A discarded turn needs neither
-        # a successful connection nor an error/retry from that speculative handshake.
-        acquiring = asyncio.create_task(handshake())
-        try:
-            await self._input_decided.wait()
-            if not self._pushed_text:
-                return
-            await acquiring
-            assert ws is not None
-            await self._exchange(ws, output_emitter, audio, request_id)
+            await self._exchange(ws, first, audio, output_emitter, request_id)
         except asyncio.CancelledError:
             if ws is not None and not ws.closed:
-                # An interrupted session has no documented resume sequence; never pool it.
                 with suppress(Exception):
                     async with timeout(_CLEANUP_TIMEOUT):
                         await ws.send_json({"event": "interrupt"})
             raise
         except asyncio.TimeoutError as exc:
             raise APITimeoutError(
-                "BytePlus WebSocket timed out", retryable=not self._received_audio
+                "BytePlus WebSocket timed out", retryable=not audio.samples
             ) from exc
         except aiohttp.ClientResponseError as exc:
             if exc.status == 499:
-                # LiveKit treats APIStatusError(499) as a locally cancelled synthesis.
                 raise APIConnectionError(
-                    "BytePlus WebSocket handshake rejected (499)", retryable=False
+                    "BytePlus handshake rejected (499)", retryable=False
                 ) from exc
             raise APIStatusError(
                 f"BytePlus WebSocket handshake failed: {exc.message}",
                 status_code=exc.status,
                 request_id=request_id,
-                retryable=not self._received_audio
-                and (exc.status in (408, 429) or exc.status >= 500),
+                retryable=not audio.samples and (exc.status in (408, 429) or exc.status >= 500),
             ) from exc
         except (aiohttp.ClientError, OSError) as exc:
             raise APIConnectionError(
-                "BytePlus WebSocket failed", retryable=not self._received_audio
+                "BytePlus WebSocket failed", retryable=not audio.samples
             ) from exc
         except APIError as exc:
-            # Playable samples are already queued. The emitter may still be draining them.
-            if self._received_audio:
+            if audio.samples:
                 exc.retryable = False
             raise
         finally:
-            acquiring.cancel()
-            await asyncio.gather(acquiring, return_exceptions=True)
+            await audio.aclose()
             if ws is not None:
                 with suppress(Exception):
                     async with timeout(_CLEANUP_TIMEOUT):
                         await ws.close()
 
+    async def _batches(self, first: str) -> AsyncIterator[str | None]:
+        """Yield wire text and optional batch boundaries within one LiveKit segment."""
+        splitter = (
+            tokenize.blingfire.SentenceTokenizer(min_sentence_len=1, retain_format=True)
+            if self._first_sentence_flush
+            else None
+        )
+        pending = ""
+        item: str | tts.SynthesizeStream._FlushSentinel = first
+        while True:
+            if isinstance(item, str):
+                if splitter is None:
+                    yield item
+                else:
+                    pending += item
+                    # Don't introduce a prosody boundary inside an expressive passage.
+                    if "[" in pending:
+                        yield pending
+                        pending, splitter = "", None
+                    else:
+                        sentences = splitter.tokenize(pending)
+                        if len(sentences) > 1 and any(s.strip() for s in sentences[1:]):
+                            yield sentences[0]
+                            yield None
+                            yield pending[len(sentences[0]) :]
+                            pending, splitter = "", None
+            else:
+                if pending:
+                    yield pending
+                    pending, splitter = "", None
+                if not self._input_ch.closed:
+                    yield None
+            try:
+                item = await anext(self._input_ch)
+            except StopAsyncIteration:
+                return
+
     async def _exchange(
         self,
         ws: aiohttp.ClientWebSocketResponse,
-        output: tts.AudioEmitter,
+        first: str,
         audio: _AudioSink,
+        output: tts.AudioEmitter,
         request_id: str,
     ) -> None:
+        pending: deque[bool] = deque()
         progress = asyncio.Event()
-        closed = False
-        closing = False
-        reading = False
-        final_expects_audio = False
-        final_text_end = 0
-        pending_batches: deque[tuple[bool, int]] = deque()
-
-        def submitted(expects_audio: bool, text_end: int) -> None:
-            pending_batches.append((expects_audio, text_end))
-            if len(pending_batches) == 1:
-                progress.set()
-
-        async def watch_response() -> None:
-            # An idle text producer has no deadline. Once flush or close submits
-            # work, bound the time to the next result without blocking further sends.
-            while not closed:
-                progress.clear()
-                if reading and (pending_batches or closing):
-                    async with timeout(self._opts.request_timeout):
-                        await progress.wait()
-                else:
-                    await progress.wait()
+        closing = closed = reading = final_expects_audio = False
 
         async def send() -> None:
-            nonlocal closing, final_expects_audio, final_text_end
-            final_expects_audio, final_text_end = await self._send_batches(ws, submitted)
+            nonlocal closing, final_expects_audio
+            dirty = False
+            async for item in self._batches(first):
+                async with timeout(self._opts.request_timeout):
+                    if item is None:
+                        if dirty:
+                            pending.append(final_expects_audio)
+                            progress.set()
+                            await ws.send_json({"event": "flush"})
+                            dirty = final_expects_audio = False
+                    elif item:
+                        self._mark_started()
+                        await ws.send_json({"event": "text", "content": item})
+                        dirty = True
+                        final_expects_audio |= any(c.isalnum() for c in item)
             closing = True
             progress.set()
             async with timeout(self._opts.request_timeout):
@@ -705,104 +602,50 @@ class _WebSocketStream(tts.SynthesizeStream):
 
         async def receive() -> None:
             nonlocal closed, reading
-            captions = _AlignmentOutput(
-                output,
-                self._opts.sample_rate,
-                _WS_TAG_PATTERN,
-                allow_carrier=True,
-                streaming=_StreamingAlignment(
-                    lambda: self._pushed_text,
-                    awaiting_boundary=lambda: bool(pending_batches) or closing,
-                    pcm=self._opts.audio_format == "pcm",
-                    sample_rate=self._opts.sample_rate,
-                ),
-            )
-            expects_any_audio = False
             while True:
                 reading = True
                 progress.set()
-                try:
-                    event = await _receive(ws, request_id)
-                finally:
-                    # Decode failures and file boundaries are local work. The
-                    # network response deadline applies only while reading.
-                    reading = False
-                    progress.set()
+                event = await _receive(ws, request_id)
+                reading = False
+                progress.set()
                 kind = _handle_event(
                     event,
                     output_emitter=output,
                     request_id=request_id,
                     audio=audio,
-                    captions=captions,
+                    tags=_WS_TAG_PATTERN,
                 )
                 if kind == "flushed":
-                    if pending_batches:
-                        expected, text_end = pending_batches.popleft()
-                        await audio.finish_batch(expected=expected)
-                        expects_any_audio |= expected
-                        captions.finish(audio.duration, text_end=text_end, expects_audio=expected)
+                    if pending:
+                        await audio.finish_batch(expected=pending.popleft())
                     output.flush()
                 elif kind == "closed":
                     if not closing:
-                        raise APIConnectionError("BytePlus ended the session before close")
-                    # Without intervening FLUSHED events, only the combined interval
-                    # can be checked. Alignment may arrive outside its audio interval.
-                    remaining_spoken = int(final_expects_audio) + sum(e for e, _ in pending_batches)
-                    await audio.finish_batch(expected=remaining_spoken > 0, final=True)
-                    if not self._received_audio:
-                        if expects_any_audio:
-                            raise APIConnectionError("BytePlus ended a spoken batch without audio")
-                        # Only non-spoken input remains valid here. Core's aggregate
-                        # no-frames check would otherwise reject e.g. a lone style tag.
-                        self._pushed_text = ""
-                    captions.finish(
-                        audio.duration,
-                        text_end=final_text_end,
-                        final=True,
-                        expects_audio=remaining_spoken == 1,
+                        raise _invalid("session ended before close", request_id)
+                    await audio.finish_batch(
+                        expected=final_expects_audio or any(pending), final=True
                     )
                     closed = True
                     progress.set()
                     return
                 elif kind == "ready":
-                    raise APIConnectionError("BytePlus sent ready twice", retryable=False)
+                    raise _invalid("received ready twice", request_id)
+
+        async def watch_response() -> None:
+            # A producer can pause indefinitely. Time only outstanding server responses.
+            while not closed:
+                progress.clear()
+                if reading and (pending or closing):
+                    async with timeout(self._opts.request_timeout):
+                        await progress.wait()
+                else:
+                    await progress.wait()
 
         tasks = [asyncio.create_task(coro) for coro in (receive(), send(), watch_response())]
         try:
             await asyncio.gather(*tasks)
         finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await audio.aclose()
-
-    async def _send_batches(
-        self, ws: aiohttp.ClientWebSocketResponse, submitted: Callable[[bool, int], None]
-    ) -> tuple[bool, int]:
-        dirty = False
-        expects_audio = False
-        text_end = 0
-        async for item in self._input_ch:
-            if isinstance(item, str):
-                text_end += len(item)
-                if not expects_audio:
-                    # Directions are silent; other spoken or vocal text normally produces audio.
-                    literal = _WS_STYLE_PATTERN.sub("", item) if "[" in item else item
-                    expects_audio = any(c.isalnum() for c in literal)
-                self._mark_started()
-                async with timeout(self._opts.request_timeout):
-                    await ws.send_json({"event": "text", "content": item})
-                dirty = True
-                # Uncongested aiohttp writes and buffered channel reads need not suspend.
-                if not self._input_ch.empty():
-                    await asyncio.sleep(0)
-            elif isinstance(item, _Batch) and dirty:
-                submitted(expects_audio, text_end)
-                async with timeout(self._opts.request_timeout):
-                    await ws.send_json({"event": "flush"})
-                dirty = False
-                expects_audio = False
-        return expects_audio, text_end
+            await utils.aio.cancel_and_wait(*tasks)
 
 
 class _OggAudioPages:
@@ -860,8 +703,8 @@ class _AudioSink:
         self.samples = 0
 
     @property
-    def duration(self) -> float:
-        return self.samples / self._rate
+    def sample_rate(self) -> int:
+        return self._rate
 
     def push(self, data: bytes) -> None:
         self._batch_has_bytes = True
@@ -1022,7 +865,12 @@ def _validate_options(opts: _TTSOptions) -> _TTSOptions:
     if opts.session_id is not None:
         _validate_non_empty_string("session_id", opts.session_id)
     if opts.language_code is not None:
-        _validate_choice("language_code", opts.language_code, V3_LANGUAGES)
+        _validate_non_empty_string("language_code", opts.language_code)
+        lang = LanguageCode(opts.language_code)
+        # Keep provider-specific casing (e.g. zh-CN-x-sichuan) for accepted variants.
+        language_code = _LANGUAGE_IDS.get(lang.lower(), lang.language)
+        _validate_choice("language_code", language_code, V3_LANGUAGES)
+        opts = replace(opts, language_code=language_code)
     for name, value in (
         ("text_normalization", opts.text_normalization),
         ("enable_markdown_filter", opts.enable_markdown_filter),
@@ -1167,11 +1015,13 @@ def _seconds(value: object) -> bool:
 
 def _event_kind(event: dict[str, Any], request_id: str) -> str:
     kind = event.get("event")
-    if kind == "ready" and isinstance(event.get("session_id", ""), str):
-        return "ready"
-    if kind == "audio" and isinstance(event.get("audio"), str) and event["audio"]:
-        return "audio"
-    if kind == "alignment":
+    if kind == "ready":
+        if isinstance(event.get("session_id", ""), str):
+            return "ready"
+    elif kind == "audio":
+        if isinstance(event.get("audio"), str) and event["audio"]:
+            return "audio"
+    elif kind == "alignment":
         words = event.get("words")
         if not isinstance(words, list) or not isinstance(event.get("text", ""), str):
             raise _invalid("invalid alignment event", request_id)
@@ -1185,11 +1035,13 @@ def _event_kind(event: dict[str, Any], request_id: str) -> str:
             ):
                 raise _invalid("invalid alignment word or timestamps", request_id)
         return "alignment"
-    if kind == "final" and event.get("is_final", True) is True:
-        reason = event.get("reason")
-        if isinstance(reason, str) and reason in _FINAL_REASONS:
-            return _FINAL_REASONS[reason]
-    if kind == "error":
+    elif kind == "final":
+        if event.get("is_final", True) is True:
+            if event.get("reason") == "TTS_STREAM_FINAL_REASON_FLUSHED":
+                return "flushed"
+            if event.get("reason") == "TTS_STREAM_FINAL_REASON_CLOSED":
+                return "closed"
+    elif kind == "error":
         details = event.get("error")
         if (
             isinstance(details, dict)
@@ -1201,7 +1053,79 @@ def _event_kind(event: dict[str, Any], request_id: str) -> str:
             and (details.get("param") is None or isinstance(details["param"], str))
         ):
             return "error"
-    raise _invalid("unknown or malformed server event", request_id)
+    elif (
+        isinstance(kind, str)
+        and kind.strip()
+        and kind.isprintable()
+        and kind not in ("init", "text", "flush", "close", "interrupt")
+    ):
+        logger.debug("Ignoring unknown BytePlus TTS event: %.64s", kind)
+        return "unknown"
+    raise _invalid("malformed or unexpected server event", request_id)
+
+
+def _visible_tokens(tokens: list[str], segment: str, tags: re.Pattern[str]) -> list[str]:
+    if not any("[" in token for token in tokens):
+        return tokens
+    # A directive can span provider words. Use the subtitle's own spacing if available.
+    offsets: list[int] = []
+    pos = 0
+    for token in tokens:
+        start = segment.find(token, pos)
+        if start < 0:
+            segment = "".join(tokens)
+            offsets = list(accumulate(map(len, tokens[:-1]), initial=0))
+            break
+        offsets.append(start)
+        pos = start + len(token)
+    hidden = bytearray(len(segment))
+    for match in tags.finditer(segment):
+        hidden[match.start() : match.end()] = b"\1" * len(match[0])
+    return [
+        "".join(c for i, c in enumerate(token, start) if not hidden[i])
+        for token, start in zip(tokens, offsets, strict=True)
+    ]
+
+
+def _timed_words(event: dict[str, Any], tags: re.Pattern[str]) -> list[TimedString]:
+    """Format one provider alignment. Never look up the LLM text or offset the audio clock."""
+    words = event["words"]
+    raw = event.get("text", "")
+    tokens = _visible_tokens([w["word"] for w in words], raw, tags)
+    pairs = [(w, t) for w, t in zip(words, tokens, strict=True) if t]
+    text = tags.sub("", raw)
+    if not any(token.strip() for _, token in pairs):
+        return [TimedString(text)] if text.strip() else []
+
+    def separators(s: str) -> bool:
+        return all(c.isspace() or unicodedata.category(c).startswith(("P", "S")) for c in s)
+
+    parts: list[str] = []
+    pos = 0
+    for _, token in pairs:
+        start = text.find(token, pos)
+        if start < 0:
+            # The service can spell out a number in words but use digits in its text.
+            # In that case the spoken tokens, with their actual timings, are authoritative.
+            parts = []
+            for _, spoken in pairs:
+                boundary = parts[-1][-1] + spoken[0] if parts else ""
+                space = " " if boundary.isascii() and boundary.isalnum() else ""
+                parts.append(space + spoken)
+            break
+        if not separators(text[pos:start]):
+            return [TimedString(text)]  # Provider text has a gap in word coverage.
+        end = start + len(token)
+        parts.append(text[pos:end])
+        pos = end
+    else:
+        if not separators(text[pos:]):
+            return [TimedString(text)]
+        parts[-1] += text[pos:]
+    return [
+        TimedString(piece, start_time=w["startTime"], end_time=w["endTime"])
+        for piece, (w, _) in zip(parts, pairs, strict=True)
+    ]
 
 
 def _reject_constant(token: str) -> None:
@@ -1231,7 +1155,6 @@ def _parse_record(raw: str | bytes, *, request_id: str, eof: bool) -> dict[str, 
         raise _invalid("invalid JSON in server event", request_id) from exc
     if not isinstance(event, dict):
         raise _invalid("expected a JSON object", request_id)
-    _event_kind(event, request_id)
     return event
 
 
@@ -1251,690 +1174,6 @@ def _truncated_json(exc: json.JSONDecodeError) -> bool:
         except json.JSONDecodeError as complete:
             return complete.pos == len(complete.doc)
     return False
-
-
-class _AlignmentCursor:
-    """Recover sentence-edge whitespace only while provider and source text agree."""
-
-    def __init__(self, source: Callable[[], str], *, offset: int = 0) -> None:
-        self._source = source
-        self._pos: int | None = offset
-        self.matched_end: int | None = None
-        self.consumed = offset
-
-    @property
-    def exhausted(self) -> bool:
-        return self._pos is not None and self._pos == len(self._source())
-
-    def restore(self, segment: str, tags: re.Pattern[str] | None = None) -> str:
-        self.matched_end = None
-        if self._pos is None:
-            return segment
-        source = self._source()
-
-        def skip_ignored(pos: int) -> int:
-            while pos < len(source):
-                if source[pos].isspace():
-                    pos += 1
-                elif tags and source[pos] == "[" and (tag := tags.match(source, pos)):
-                    pos = tag.end()
-                else:
-                    break
-            return pos
-
-        start = skip_ignored(self._pos)
-        body = segment.strip()
-        if not body:
-            return segment
-        end = start
-        if source.startswith(body, start):
-            end += len(body)
-        else:
-            # Compare spoken characters in place: skipping a known directive
-            # must not lose the wire offsets or search ahead to another phrase.
-            position = 0
-            while position < len(body):
-                char = body[position]
-                while tags and (tag := tags.match(source, end)):
-                    end = tag.end()
-                if end < len(source) and char.isspace() and source[end].isspace():
-                    end = skip_ignored(end)
-                    while position < len(body) and body[position].isspace():
-                        position += 1
-                    continue
-                if end >= len(source) or source[end] != char:
-                    self._pos = None
-                    return segment
-                end += 1
-                position += 1
-        self.matched_end = end
-        end = skip_ignored(end)
-        restored = source[self._pos : end]
-        self._pos = end
-        self.consumed = end
-        return tags.sub("", restored) if tags else restored
-
-    def restore_words(self, tokens: list[str], tags: re.Pattern[str] | None) -> list[str]:
-        # With no segment text, only commit the source offsets when every word
-        # matches in sequence. An ambiguous packet must not disable later matches.
-        pos, consumed = self._pos, self.consumed
-        restored = []
-        self.matched_end = None
-        for token in tokens:
-            restored.append(self.restore(token, tags))
-            if self.matched_end is None:
-                self._pos, self.consumed = pos, consumed
-                return tokens
-        return restored
-
-
-def _strip_timed_tags(tokens: list[str], segment: str, tags: re.Pattern[str]) -> list[str]:
-    # Prefer the full segment: "[inhales", "deeply]" may omit a separator,
-    # and "[hap", "py]" must not turn the literal "[hap py]" into a directive.
-    offsets: list[int] = []
-    pos = 0
-    for token in tokens:
-        pos = segment.find(token, pos)
-        if pos < 0:
-            segment = "".join(tokens)
-            offsets.clear()
-            pos = 0
-            for part in tokens:
-                offsets.append(pos)
-                pos += len(part)
-            break
-        offsets.append(pos)
-        pos += len(token)
-    hidden = bytearray(len(segment))
-    for match in tags.finditer(segment):
-        hidden[match.start() : match.end()] = b"\1" * len(match[0])
-    return [
-        "".join(c for j, c in enumerate(token, offset) if not hidden[j])
-        for token, offset in zip(tokens, offsets, strict=True)
-    ]
-
-
-def _timed_words(
-    event: dict[str, Any],
-    tag_pattern: re.Pattern[str] | None,
-    alignment: _AlignmentCursor | None = None,
-) -> tuple[str, list[TimedString], float | None]:
-    def spoken(text: str) -> str:
-        return tag_pattern.sub("", text) if tag_pattern and "[" in text else text
-
-    def separators(text: str) -> bool:
-        # The provider can omit a currency sign from a timed number ("$2.50" → "2.50").
-        return all(c.isspace() or unicodedata.category(c).startswith(("P", "S")) for c in text)
-
-    words = event["words"]
-    tokens = [w["word"] for w in words]
-    raw_text = event.get("text", "")
-    if tag_pattern and any("[" in t for t in tokens):
-        tokens = _strip_timed_tags(tokens, raw_text, tag_pattern)
-    words = [w for w, token in zip(words, tokens, strict=True) if token]
-    tokens = [token for token in tokens if token]
-    # A partial list can locate a packet in the audio even when it cannot
-    # render the whole segment at word precision.
-    start = next(
-        (float(w["startTime"]) for token, w in zip(tokens, words, strict=True) if token.strip()),
-        None,
-    )
-    segment = spoken(raw_text)
-    text = alignment.restore(segment, tag_pattern) if alignment and segment else segment
-    if not raw_text and alignment is not None:
-        tokens = alignment.restore_words(tokens, tag_pattern)
-    if start is None:
-        return text, [], None
-    if text and tokens:
-        # Some voices tokenize away spaces/punctuation. Restore them only if the
-        # provider's words match its own segment text in order (normalization can differ).
-        restored: list[str] = []
-        cursor = 0
-        for token in tokens:
-            index = text.find(token, cursor)
-            if index == -1 or not separators(text[cursor:index]):
-                if index >= 0 and not restored:
-                    return text, [], start  # Untimed spoken prefix.
-                break
-            end = index + len(token)
-            restored.append(text[cursor:end])
-            cursor = end
-        else:
-            if separators(text[cursor:]):
-                restored[-1] += text[cursor:]
-                marks = [
-                    TimedString(t, start_time=float(w["startTime"]), end_time=float(w["endTime"]))
-                    for t, w in zip(restored, words, strict=True)
-                ]
-                return text, marks, start
-            return text, [], start  # Untimed spoken suffix.
-        # Normalization or an untimed gap can prevent a word-for-word match.
-        # If an edge is visibly missing, use the audio bounds at batch completion.
-        last = text.rfind(tokens[-1])
-        if last >= 0 and not separators(text[last + len(tokens[-1]) :]):
-            return text, [], start
-        marks = [
-            TimedString(
-                text,
-                start_time=float(words[0]["startTime"]),
-                end_time=float(words[-1]["endTime"]),
-            )
-        ]
-        return text, marks, start
-    marks = [
-        TimedString(token, start_time=float(w["startTime"]), end_time=float(w["endTime"]))
-        for token, w in zip(tokens, words, strict=True)
-    ]
-    return text, marks, start
-
-
-@dataclass
-class _Caption:
-    text: str
-    words: list[TimedString]
-    source_end: int | None
-    source_start: int
-
-
-@dataclass(frozen=True)
-class _CaptionBatch:
-    text_end: int
-    start: float
-    end: float
-    can_fallback: bool
-
-
-@dataclass(frozen=True)
-class _NormalizedCoverage:
-    end: float
-    trailing_space: str
-
-
-@dataclass(frozen=True)
-class _CaptionPacket:
-    event: dict[str, Any]
-    text: str
-    words: list[TimedString]
-    start: float | None
-
-    @property
-    def spoken(self) -> str:
-        return (self.text or "".join(self.words)).strip()
-
-    def match(self, source: Callable[[], str], offset: int) -> tuple[_Caption, int] | None:
-        cursor = _AlignmentCursor(source, offset=offset)
-        text, words, _ = _timed_words(self.event, _WS_TAG_PATTERN, cursor)
-        if cursor.matched_end is None:
-            return None
-        return _Caption(text, words, cursor.matched_end, offset), cursor.consumed
-
-
-class _StreamingAlignment:
-    """Resolve packets at the first uncovered source position on one audio timeline."""
-
-    def __init__(
-        self,
-        source: Callable[[], str],
-        *,
-        awaiting_boundary: Callable[[], bool],
-        pcm: bool,
-        sample_rate: int,
-    ) -> None:
-        self._source = source
-        self._awaiting_boundary = awaiting_boundary
-        self._pcm = pcm
-        # BytePlus rounds alignment seconds separately from the exact PCM sample count.
-        # Match on the sample grid without changing the original word timestamps.
-        self._clock_slop = 0.5 / sample_rate if pcm else 0.0
-        self.boundaries: list[_CaptionBatch] = []
-        self.consumed = 0
-        self._packets: list[_CaptionPacket] = []
-        # Audio coverage can arrive before it proves any literal source offsets.
-        self._normalized: _NormalizedCoverage | None = None
-        self._timed_end = 0.0
-        self._received = False
-
-    def push(self, event: dict[str, Any]) -> Iterator[_Caption]:
-        text, words, start = _timed_words(event, _WS_TAG_PATTERN)
-        if not words and not any(c.isalnum() for c in text):
-            return
-        self._packets.append(_CaptionPacket(event, text, words, start))
-        self._received = True
-        yield from self._resolve(final=False)
-
-    def finish(
-        self, duration: float, text_end: int, *, expects_audio: bool, final: bool
-    ) -> Iterator[_Caption]:
-        start = self.boundaries[-1].end if self.boundaries else 0.0
-        if duration > start or not expects_audio or final:
-            # An Ogg page can straddle FLUSHED; don't invent an audio boundary
-            # for a batch that has not yielded any decodable samples yet.
-            self.boundaries.append(_CaptionBatch(text_end, start, duration, expects_audio))
-        yield from self._resolve(final=final)
-
-    def _later_match(self, packet: _CaptionPacket, index: int) -> int | None:
-        return next(
-            (
-                i + 1
-                for i in range(index, len(self.boundaries))
-                if packet.match(self._source, self.boundaries[i].text_end) is not None
-            ),
-            None,
-        )
-
-    def _clock(self, packet: _CaptionPacket) -> int | None:
-        if packet.start is None:
-            return None
-        return bisect_right(self.boundaries, packet.start + self._clock_slop, key=lambda b: b.end)
-
-    def audio_covers(self, duration: float, end: float) -> bool:
-        return end <= duration + self._clock_slop
-
-    def _repeat_is_resolved(
-        self, packet: _CaptionPacket, caption: _Caption, end: int, batch: _CaptionBatch | None
-    ) -> bool:
-        """Can the queued clocks place this literal before its other possible occurrences?"""
-        assert packet.start is not None and caption.source_end is not None
-        source = self._source()
-        limit = batch.text_end if batch else len(source)
-
-        def spoken(raw: str) -> str:
-            # Literal segment matching collapses whitespace runs but does not erase
-            # word boundaries ("any one" != "anyone"). Word-only packets can omit them.
-            sep = " " if packet.text.strip() else ""
-            return sep.join((_WS_TAG_PATTERN.sub("", raw) if "[" in raw else raw).split())
-
-        literal = spoken(source[self.consumed : caption.source_end])
-        region = spoken(source[self.consumed : limit])
-        last = region.rfind(literal)
-        if not literal or last <= 0:
-            return True
-
-        # Account for the other possible placements using source coverage, not packet
-        # counts: the second "Take care." may arrive as separate "Take" / "care." events.
-        needed = last - region.count(" ", 0, last)
-        compact = region.replace(" ", "")
-        following = sorted(
-            (p.start, i)
-            for i, p in enumerate(self._packets)
-            if p is not packet and p.start is not None and p.start >= packet.start
-        )
-        for start, i in following:
-            if self._pcm and batch is not None and start + self._clock_slop >= batch.end:
-                break
-            match = self._packets[i].match(self._source, end)
-            if match is None:
-                return False
-            _, next_end = match
-            span = spoken(source[end : min(next_end, limit)]).replace(" ", "")
-            needed -= len(span)
-            if needed <= 0 or (span and compact.find(span) == compact.rfind(span)):
-                return True  # Covered the last copy, or reached a uniquely placed later anchor.
-            end = next_end
-        return False
-
-    def _pick(
-        self, index: int, batch: _CaptionBatch | None, *, final: bool
-    ) -> tuple[int, _Caption, int] | None:
-        exact: tuple[int, _Caption, int] | None = None
-        exact_start = float("inf")
-        alternative: tuple[int, _Caption, int] | None = None
-        earliest = float("inf")
-        source = self._source()
-        for i, packet in enumerate(self._packets):
-            clock = self._clock(packet)
-            match = packet.match(self._source, self.consumed)
-            if match is not None:
-                caption, end = match
-                if self._pcm and clock is not None and clock != index:
-                    # A segment with an unmarked prefix can span earlier audio
-                    # than its first word. Literal repetition alone proves no such span.
-                    if (
-                        packet.words
-                        or clock < index
-                        or caption.source_end is None
-                        or caption.source_end <= self.boundaries[clock - 1].text_end
-                    ):
-                        continue
-                if (
-                    not final
-                    and not packet.words
-                    and (clock is None or not self._pcm)
-                    and (batch is None or end < batch.text_end)
-                    and self._later_match(packet, index) is not None
-                ):
-                    continue  # An untimed prefix can belong to either batch.
-                start = packet.start if packet.start is not None else float("inf")
-                if (
-                    exact is None
-                    or start < exact_start
-                    or (start == exact_start and end > exact[2])
-                ):
-                    exact = i, caption, end
-                    exact_start = start
-                continue
-
-            if not packet.words or packet.start is None or clock != index:
-                continue
-            if not self._pcm and self._later_match(packet, index) is not None:
-                continue  # A compressed codec can pad the preceding interval.
-            if packet.start >= earliest:
-                continue
-            batch_start = self.boundaries[index - 1].end if index else 0.0
-            if not final and not self.audio_covers(max(batch_start, self._timed_end), packet.start):
-                # This could be a normalized suffix after an earlier late packet.
-                continue
-            if batch is None and (
-                not self._pcm or self._awaiting_boundary() or not source[self.consumed :].strip()
-            ):
-                continue
-            suffix = source.find(packet.spoken, self.consumed + 1)
-            if self.consumed < suffix < (batch.text_end if batch else len(source)):
-                # A timed suffix can identify a gap, but the preceding caption
-                # may still arrive. Only fill that gap at CLOSED.
-                match = packet.match(self._source, suffix) if final else None
-                if match is None:
-                    continue
-                alternative = i, *match
-            else:
-                caption = _Caption(packet.text, packet.words, None, self.consumed)
-                alternative = i, caption, self.consumed
-            earliest = packet.start
-        if exact is not None and not final:
-            i, caption, end = exact
-            limit = batch.text_end if batch else len(source)
-            frontier = max(self._timed_end, self.boundaries[index - 1].end if index else 0.0)
-            if (
-                end < limit
-                and self._packets[i].start is not None
-                and not self.audio_covers(frontier, exact_start)
-                and not self._repeat_is_resolved(self._packets[i], caption, end, batch)
-            ):
-                return None
-        return exact or alternative
-
-    def _cover_normalized(self, index: int) -> _CaptionBatch | None:
-        coverage = self._normalized
-        if coverage is None:
-            return None
-        covered = bisect_right(
-            self.boundaries, coverage.end + self._clock_slop, lo=index, key=lambda b: b.end
-        )
-        if covered == index:
-            return None
-        batch = self.boundaries[covered - 1]
-        self.consumed = batch.text_end
-        if self.audio_covers(batch.end, coverage.end):
-            self._normalized = None
-        return batch
-
-    def _missing_separator(self, coverage: _NormalizedCoverage, start: int, end: int) -> str:
-        raw = _WS_TAG_PATTERN.sub("", self._source()[start:end])
-        suffix = raw[len(raw.rstrip()) :]
-        if not suffix.startswith(coverage.trailing_space):
-            return ""
-        return suffix[len(coverage.trailing_space) :]
-
-    def _normalized_caption(self, caption: _Caption, index: int) -> _Caption:
-        last = caption.words[-1]
-        end = last.end_time
-        assert is_given(end)
-        coverage = _NormalizedCoverage(end, last[len(last.rstrip()) :])
-        if self._normalized is None or end >= self._normalized.end:
-            self._normalized = coverage
-        batch = self._cover_normalized(index)
-        if batch is None or self._normalized is not None:
-            return caption
-        # Keep the original separator at the end of a fully covered batch.
-        suffix = self._missing_separator(coverage, caption.source_start, batch.text_end)
-        if suffix:
-            return replace(
-                caption,
-                words=[
-                    *caption.words[:-1],
-                    TimedString(
-                        str(last) + suffix, start_time=last.start_time, end_time=last.end_time
-                    ),
-                ],
-            )
-        return caption
-
-    def _gap(
-        self, batch: _CaptionBatch, index: int, *, anchor: _Caption | None = None
-    ) -> Iterator[_Caption]:
-        # Segments may be missing word times and have normalized spelling. Keep
-        # their text at segment precision, across the unresolved range up to
-        # the next known anchor. Don't assign them to one batch and replay
-        # original text for the others.
-        unplaced: list[str] = []
-        waiting: list[_CaptionPacket] = []
-        next_index = len(self.boundaries)
-        for packet in self._packets:
-            clock = self._clock(packet)
-            match = None if self._pcm and clock is not None else self._later_match(packet, index)
-            if match is None and (clock is None or (clock == index and not packet.words)):
-                unplaced.append(packet.text)
-                if clock is not None:
-                    next_index = min(next_index, clock + 1)
-            else:
-                waiting.append(packet)
-                if match is not None:
-                    next_index = min(next_index, match)
-                if clock is not None and clock > index:
-                    next_index = min(next_index, clock)
-        if anchor is not None:
-            end = anchor.source_start
-        elif unplaced:
-            end = self.boundaries[next_index - 1].text_end
-        else:
-            end = batch.text_end
-
-        self._packets = waiting
-        text = "".join(unplaced)
-        start = self.consumed
-        self.consumed = end
-        if not text and self._normalized is not None:
-            # The next literal anchor or CLOSED proves this source edge even if
-            # the normalized word finished before its batch's trailing silence.
-            if suffix := self._missing_separator(self._normalized, start, end):
-                at = self._normalized.end
-                yield _Caption(
-                    suffix, [TimedString(suffix, start_time=at, end_time=at)], end, start
-                )
-            return
-        if not text and batch.can_fallback and batch.end > batch.start:
-            text = _WS_TAG_PATTERN.sub("", self._source()[start:end])
-        if any(c.isalnum() for c in text):
-            yield _Caption(text, [], end, start)
-
-    def _resolve(self, *, final: bool) -> Iterator[_Caption]:
-        if not self._received:
-            return  # Leave the whole-turn fallback to LiveKit.
-        while True:
-            index = bisect_right(self.boundaries, self.consumed, key=lambda b: b.text_end)
-            coverage, start = self._normalized, self.consumed
-            if (covered := self._cover_normalized(index)) is not None:
-                # The timed text was already emitted. The new boundary can
-                # supply its separator, without replaying text or audio.
-                if (
-                    self._normalized is None
-                    and coverage is not None
-                    and (suffix := self._missing_separator(coverage, start, covered.text_end))
-                ):
-                    mark = TimedString(suffix, start_time=covered.end, end_time=covered.end)
-                    yield _Caption(suffix, [mark], None, start)
-                continue
-            batch = self.boundaries[index] if index < len(self.boundaries) else None
-            if batch is not None:
-                raw = self._source()[self.consumed : batch.text_end]
-                remaining = _WS_TAG_PATTERN.sub("", raw)
-                if not any(c.isalnum() for c in remaining):
-                    self.consumed = batch.text_end
-                    continue
-
-            selected = self._pick(index, batch, final=final)
-            if selected is not None:
-                i, caption, end = selected
-                self._packets.pop(i)
-                if end > self.consumed:
-                    if caption.source_start > self.consumed:
-                        assert batch is not None
-                        yield from self._gap(batch, index, anchor=caption)
-                    self.consumed = end
-                    if batch is not None and end >= batch.text_end:
-                        self._normalized = None
-                else:
-                    caption = self._normalized_caption(caption, index)
-                if caption.words and is_given(timed_end := caption.words[-1].end_time):
-                    self._timed_end = max(self._timed_end, timed_end)
-                yield caption
-                continue
-
-            if not final or batch is None:
-                return
-            yield from self._gap(batch, index)
-            self._normalized = None
-
-
-class _AlignmentOutput:
-    def __init__(
-        self,
-        output: tts.AudioEmitter,
-        sample_rate: int,
-        tag_pattern: re.Pattern[str] | None,
-        alignment: _AlignmentCursor | None = None,
-        *,
-        allow_carrier: bool = False,
-        streaming: _StreamingAlignment | None = None,
-    ) -> None:
-        self._output = output
-        self._sample_rate = sample_rate
-        self._tag_pattern = tag_pattern
-        self._alignment = alignment
-        self._allow_carrier = allow_carrier
-        self._streaming = streaming
-        self._end = 0.0
-        self._pending: deque[_Caption] = deque()
-        # Completed wire batches: source-text end offset and actual audio interval.
-        self._http_boundary: _CaptionBatch | None = None
-        self._final = False
-
-    def push(self, event: dict[str, Any], duration: float) -> None:
-        if self._streaming is None:
-            self._enqueue(event)
-        else:
-            self._pending.extend(self._streaming.push(event))
-        self._drain(duration)
-
-    def _enqueue(self, event: dict[str, Any]) -> None:
-        exhausted = self._alignment is not None and self._alignment.exhausted
-        source_start = self._alignment.consumed if self._alignment else 0
-        text, words, _ = _timed_words(event, self._tag_pattern, self._alignment)
-        if not words and (exhausted or not any(char.isalnum() for char in text)):
-            return
-        source_end = self._alignment.matched_end if self._alignment and event.get("text") else None
-        self._pending.append(_Caption(text, words, source_end, source_start))
-
-    def finish(
-        self,
-        duration: float,
-        *,
-        text_end: int,
-        final: bool = False,
-        expects_audio: bool = True,
-    ) -> None:
-        self._final = final
-        if self._streaming is not None:
-            self._pending.extend(
-                self._streaming.finish(duration, text_end, expects_audio=expects_audio, final=final)
-            )
-        elif duration > 0:
-            self._http_boundary = _CaptionBatch(text_end, 0.0, duration, False)
-        self._drain(duration)
-
-    def _interval(self, caption: _Caption) -> tuple[int, float, float] | None:
-        if self._streaming is None:
-            batch = self._http_boundary
-            return (batch.text_end, batch.start, batch.end) if batch else None
-        start = None
-        if caption.source_end is not None:
-            for batch in self._streaming.boundaries:
-                if start is None and caption.source_start < batch.text_end:
-                    start = batch.start
-                if start is not None and caption.source_end <= batch.text_end:
-                    return batch.text_end, start, batch.end
-        return None
-
-    def _drain(self, duration: float) -> None:
-        # PCM can drain before FLUSHED. A zero-sample frame follows the audio in
-        # the emitter queue, so covered words need not wait for the batch boundary.
-        can_carry = self._allow_carrier and duration > 0 and not self._final
-        while self._pending:
-            caption = self._pending[0]
-            if caption.words:
-                self._pending.popleft()
-                covered = 0
-                for i, word in enumerate(caption.words):
-                    if is_given(word.end_time):
-                        self._end = max(self._end, word.end_time)
-                    if (
-                        can_carry
-                        and self._streaming is not None
-                        and self._streaming.audio_covers(duration, self._end)
-                    ):
-                        covered = i + 1
-                if covered:
-                    self._emit(caption.words[:covered], carrier=True)
-                if covered < len(caption.words):
-                    # The next real audio can carry these marks. Queue them after
-                    # flushing the covered prefix so they cannot ride its empty frame.
-                    self._emit(caption.words[covered:], carrier=False)
-                continue
-
-            interval = self._interval(caption)
-            if interval is None:
-                # Keep subsequent timed captions queued too, preserving text
-                # order until this segment's audio boundary is available.
-                return
-            text_end, start, end = interval
-            if (
-                not self._final
-                and self._streaming is not None
-                and self._streaming.consumed < text_end
-                and not any(part.words for part in self._pending)
-            ):
-                # FLUSHED completes the audio, not its alignment. Keep a partial
-                # untimed caption until the next word or the rest of this batch
-                # establishes its end; otherwise it can overlap later words.
-                return
-            texts = []
-            while self._pending:
-                part = self._pending[0]
-                if part.words or self._interval(part) != interval:
-                    break
-                texts.append(self._pending.popleft().text)
-
-            if self._pending and self._pending[0].words:
-                following = self._pending[0].words[0].start_time
-                if is_given(following):
-                    end = max(start, min(end, following))
-            # Several late segments may share a boundary already consumed by a
-            # prior fallback. Keep their text at that boundary instead of dropping it.
-            start = min(end, max(start, self._end))
-            self._end = max(self._end, end)
-            self._emit(
-                [TimedString("".join(texts), start_time=start, end_time=end)],
-                carrier=can_carry,
-                flush=can_carry,
-            )
-
-    def _emit(self, marks: list[TimedString], *, carrier: bool, flush: bool = True) -> None:
-        self._output.push_timed_transcript(marks)
-        if carrier:
-            # The public PCM emitter processes this after the batch audio.
-            self._output.push_frame(rtc.AudioFrame.create(self._sample_rate, NUM_CHANNELS, 0))
-        if flush:
-            self._output.flush()
 
 
 def _status_error(
@@ -1961,27 +1200,29 @@ def _handle_event(
     *,
     output_emitter: tts.AudioEmitter,
     request_id: str,
-    audio: _AudioSink | None = None,
-    captions: _AlignmentOutput | None = None,
+    audio: _AudioSink,
+    tags: re.Pattern[str],
 ) -> str:
-    """Emit a record already validated by _parse_record. Only CLOSED ends the stream."""
-    kind: str = event["event"]
-    if kind == "final":
-        return _FINAL_REASONS[event["reason"]]
+    """Forward provider audio and subtitles on the same stream-wide audio clock."""
+    kind = _event_kind(event, request_id)
     if kind == "error":
         raise _status_error(event, request_id=request_id)
     if kind == "ready" and event.get("session_id"):
         output_emitter._note_provider_request_id(event["session_id"])
     elif kind == "audio":
-        assert audio is not None
         try:
             data = base64.b64decode(event["audio"], validate=True)
         except (binascii.Error, ValueError) as exc:
             raise _invalid("invalid base64 audio", request_id) from exc
         audio.push(data)
     elif kind == "alignment":
-        assert audio is not None and captions is not None
-        captions.push(event, audio.duration)
+        if marks := _timed_words(event, tags):
+            output_emitter.push_timed_transcript(marks)
+            if audio.samples:
+                # Late alignment may follow the last PCM frame, even after FLUSHED.
+                # Give the emitter a carrier without adding any playback time.
+                output_emitter.push_frame(rtc.AudioFrame.create(audio.sample_rate, NUM_CHANNELS, 0))
+                output_emitter.flush()
     return kind
 
 
@@ -2042,11 +1283,7 @@ async def _request_http(
     if opts.silence_duration is not None:
         body["silence_duration"] = opts.silence_duration
     provider_id = request_id
-    alignment = None if ssml else _AlignmentCursor(lambda: text)
     audio = _AudioSink(output_emitter, opts)
-    captions = _AlignmentOutput(
-        output_emitter, opts.sample_rate, None if ssml else _HTTP_TAG_PATTERN, alignment
-    )
     try:
         async with session.post(
             _request_url(opts, websocket=False),
@@ -2072,11 +1309,10 @@ async def _request_http(
                     output_emitter=output_emitter,
                     request_id=provider_id,
                     audio=audio,
-                    captions=captions,
+                    tags=_HTTP_TAG_PATTERN,
                 )
                 if kind == "closed":
                     await audio.finish_batch(expected=False, final=True)
-                    captions.finish(audio.duration, text_end=len(text), final=True)
                     return
             raise APIConnectionError(f"BytePlus TTS response ended before CLOSED ({provider_id})")
     except asyncio.TimeoutError as exc:
