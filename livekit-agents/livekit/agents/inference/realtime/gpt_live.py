@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict, overload
 from urllib.parse import urlencode
@@ -12,7 +13,9 @@ from livekit.agents import llm
 from livekit.agents._exceptions import APIStatusError
 from livekit.agents.inference._utils import (
     HEADER_INFERENCE_PROVIDER,
+    RegionRestriction,
     _resolve_provider,
+    _resolve_region_restrictions,
     create_access_token,
     create_api_error_from_response,
     get_default_inference_url,
@@ -36,7 +39,12 @@ from ...llm._realtime.gpt_live import (
     GPTLiveModel as _GPTLiveModel,
     GPTLiveSession as _GPTLiveSession,
 )
+from ...llm.delegation import DEFAULT_DETECTOR_MODEL
 from .._realtime_models import DuplexModels, OpenAIDuplexModels, is_google_duplex_model
+from ..llm import LLM as InferenceLLM
+
+# outside the EU, where the default detector model is not reliably served
+_REGIONAL_DETECTOR_MODEL = "openai/gpt-6-luna"
 
 # the gateway refuses a session.start it cannot run; reconnecting resends the same one
 _FATAL_ERROR_CODES = frozenset(
@@ -74,6 +82,8 @@ class OpenAIResponsesOptions(TypedDict, total=False):
 
 
 class OpenAIDuplexOptions(TypedDict, total=False):
+    speech_eagerness: types.SpeechEagerness
+    """How readily the model starts to reply when the caller pauses, as in ``GPTLiveModel``."""
     delegation: Literal["responses", "client", "decisions"]
     """Where delegated work goes, fixed for the life of the session. ``responses`` (the default)
     runs it on a backend model, so ``@function_tool`` works as usual; ``client`` hands it to the
@@ -92,6 +102,7 @@ class _InferenceOptions:
     provider: str | None
     api_key: str
     api_secret: str
+    region_restriction: RegionRestriction | None = None
 
 
 class DuplexModel(_GPTLiveModel):
@@ -103,6 +114,7 @@ class DuplexModel(_GPTLiveModel):
         model: OpenAIDuplexModels,
         *,
         provider: NotGivenOr[str | None] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
         api_secret: str | None = None,
@@ -120,6 +132,7 @@ class DuplexModel(_GPTLiveModel):
         model: str,
         *,
         provider: NotGivenOr[str | None] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
         api_secret: str | None = None,
@@ -136,6 +149,7 @@ class DuplexModel(_GPTLiveModel):
         model: DuplexModels | str,
         *,
         provider: NotGivenOr[str | None] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
         api_secret: str | None = None,
@@ -151,6 +165,11 @@ class DuplexModel(_GPTLiveModel):
             provider: Deprecated. Provider pinning will no longer be supported on
                 March 1, 2027. Omit this argument to let LiveKit route requests and
                 use fallback providers.
+            region_restrictions: Region whose provider endpoints may serve this model, such as
+                ``"eu"``. It also covers fallback models. A request that no endpoint there
+                can serve fails. See :data:`RegionRestriction`. It also applies to the default
+                ``delegation_recovery`` detector; restrict the model of your own ``detector``
+                yourself. It cannot be combined with decisions delegation or triggers.
             voice: Output voice, ``marin`` by default for GPT-Live.
             extra_kwargs: Model-specific options; :class:`OpenAIDuplexOptions` for GPT-Live.
                 Delegated work runs on the default service tier only.
@@ -171,25 +190,54 @@ class DuplexModel(_GPTLiveModel):
         if responses_options and responses_options.get("service_tier") not in (None, "default"):
             raise ValueError("LiveKit Inference runs GPT-Live delegation on the default tier only")
 
+        region_restriction = _resolve_region_restrictions(region_restrictions)
+        recovery = options.get("delegation_recovery", False)
+        regional_detector: llm.DelegationDetector | None = None
+        if region_restriction is not None:
+            # OpenAI does not say where in-session decisions run, so the gateway refuses them
+            if options.get("delegation") == "decisions" or options.get("triggers"):
+                raise ValueError("region_restrictions does not support decisions or triggers")
+            if recovery is not False:
+                recovery = {} if recovery is True else dict(recovery)
+                if not recovery.get("detector"):
+                    in_eu = region_restriction == "eu"
+                    detector_llm = InferenceLLM(
+                        DEFAULT_DETECTOR_MODEL if in_eu else _REGIONAL_DETECTOR_MODEL,
+                        # a verdict is only useful within the turn
+                        extra_kwargs={} if in_eu else {"reasoning_effort": "none"},
+                        base_url=base_url,
+                        api_key=api_key,
+                        api_secret=api_secret,
+                        region_restrictions=region_restriction,
+                    )
+                    regional_detector = llm.DelegationDetector(detector_llm)
+                    # the detector closes only a model it owns
+                    regional_detector._owned_model = detector_llm
+                    recovery["detector"] = regional_detector
+
         resolved_api_key, resolved_api_secret = resolve_credentials(api_key, api_secret)
 
         super().__init__(
             model=model,
             voice=voice if is_given(voice) else DEFAULT_VOICE,
+            speech_eagerness=options.get("speech_eagerness", NOT_GIVEN),
             delegation=options.get("delegation", "responses"),
             responses_options=responses_options if responses_options is not None else NOT_GIVEN,
             decisions_options=options.get("decisions_options", NOT_GIVEN),
             triggers=options.get("triggers", NOT_GIVEN),
-            delegation_recovery=options.get("delegation_recovery", False),
+            delegation_recovery=recovery,
             resend_unheard_results=options.get("resend_unheard_results", False),
             api_key="livekit-inference",
-            base_url=base_url or get_default_inference_url(),
+            base_url=base_url or get_default_inference_url(region_restriction),
             http_session=http_session,
             max_session_duration=max_session_duration,
             conn_options=conn_options,
         )
+        if regional_detector is not None:
+            self._owned_detector = regional_detector
         self._inference_opts = _InferenceOptions(
             provider=_resolve_provider(provider=provider),
+            region_restriction=region_restriction,
             api_key=resolved_api_key,
             api_secret=resolved_api_secret,
         )
@@ -221,7 +269,7 @@ class DuplexSession(_GPTLiveSession):
         opts = self._inference_model._inference_opts
         url, _ = super()._create_ws_url_and_headers()
         url = f"{url}?{urlencode({'model': self._opts.model})}"
-        headers = get_inference_headers()
+        headers = get_inference_headers(region_restriction=opts.region_restriction)
         # signed per connection, so a reconnect never presents an expired token
         headers["Authorization"] = f"Bearer {create_access_token(opts.api_key, opts.api_secret)}"
         if opts.provider:
