@@ -18,9 +18,9 @@ from aiohttp.test_utils import TestServer
 from livekit import rtc
 from livekit.agents import APIConnectOptions
 from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT, TimedString
-from livekit.agents.voice.io import TextOutput
+from livekit.agents.voice.io import AgentOutput, AudioOutput, AudioOutputCapabilities, TextOutput
 from livekit.plugins import selviaai
-from livekit.plugins.selviaai import _speech, avatar as avatar_module
+from livekit.plugins.selviaai import _speech, api as api_module, avatar as avatar_module
 
 pytestmark = [pytest.mark.unit, pytest.mark.plugin("selviaai")]
 
@@ -31,13 +31,14 @@ STARTING = (202, {"status": "starting", "retry_after": 0.01})
 
 
 class FakeAPI:
-    """Answers POSTs from a queue; ``gate`` holds an answer back, as a slow start would."""
+    """Answers starts from a queue; a cleared gate holds the answers back, as a slow server would."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, Any]] = []
         self.answers: deque[tuple[int, dict[str, Any]]] = deque()
-        self.gate = asyncio.Event()
+        self.gate, self.stop_gate = asyncio.Event(), asyncio.Event()
         self.gate.set()
+        self.stop_gate.set()
         self.url = ""
 
     @property
@@ -48,7 +49,10 @@ class FakeAPI:
         assert request.headers["Authorization"] == "Bearer sk"
         self.calls.append((request.path, await request.json() if request.can_read_body else None))
         if request.path == STOP:
+            await self.stop_gate.wait()
             return web.json_response({})
+        if request.method == "GET":
+            return web.json_response({"status": "ended", "end_reason": "session_limit"})
         await self.gate.wait()
         status, body = self.answers.popleft() if len(self.answers) > 1 else self.answers[0]
         return web.json_response(body, status=status)
@@ -58,16 +62,17 @@ class FakeAPI:
 async def fake_api() -> AsyncIterator[FakeAPI]:
     fake = FakeAPI()
     app = web.Application()
-    app.router.add_post("/{path:.*}", fake.handle)
+    app.router.add_route("*", "/{path:.*}", fake.handle)
     async with TestServer(app) as server:
         fake.url = str(server.make_url("/"))
         yield fake
 
 
 class FakeRoom(rtc.EventEmitter[str]):
-    """A room that is not connected, so the base class neither waits for the avatar nor removes it."""
+    """Not connected at first, so the base class doesn't wait for the avatar."""
 
     name = "room"
+    connected = False
 
     def __init__(self) -> None:
         super().__init__()
@@ -75,7 +80,7 @@ class FakeRoom(rtc.EventEmitter[str]):
         self.local_participant = self
 
     def isconnected(self) -> bool:
-        return False
+        return self.connected
 
     async def publish_data(
         self, payload: str, *, reliable: bool, destination_identities: list[str], topic: str
@@ -88,8 +93,30 @@ class FakeRoom(rtc.EventEmitter[str]):
 class FakeAgentSession(rtc.EventEmitter[str]):
     def __init__(self) -> None:
         super().__init__()
-        self.tails: list[Any] = []
-        self.output = SimpleNamespace(transcription=None, replace_audio_tail=self.tails.append)
+        self.output = AgentOutput(lambda: None, lambda: None, lambda: None)
+
+
+class FakeSound(AudioOutput):
+    """In place of the avatar's sound output and of the agent's own track."""
+
+    def __init__(self, *_: Any, **__: Any) -> None:
+        super().__init__(label="fake", capabilities=AudioOutputCapabilities(pause=False))
+        self.started = False
+
+    async def start(self) -> None:
+        self.started = True
+
+    async def capture_frame(self, frame: rtc.AudioFrame) -> None: ...
+
+    def flush(self) -> None: ...
+
+    def clear_buffer(self) -> None: ...
+
+
+class AvatarSound(FakeSound): ...
+
+
+class AgentTrack(FakeSound): ...
 
 
 class FakeJob:
@@ -106,7 +133,9 @@ class FakeJob:
 @pytest.fixture
 def avatar(fake_api: FakeAPI, monkeypatch: pytest.MonkeyPatch) -> selviaai.AvatarSession:
     monkeypatch.setattr(avatar_module, "get_job_context", lambda: FakeJob())
-    monkeypatch.setattr(avatar_module, "SelviaAIAudioOutput", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(avatar_module, "SelviaAIAudioOutput", AvatarSound)
+    monkeypatch.setattr(avatar_module, "_ParticipantAudioOutput", AgentTrack)
+    monkeypatch.setattr(avatar_module, "_REASON_DELAY", 0)
     monkeypatch.setenv("LIVEKIT_URL", "wss://livekit.test")
     return selviaai.AvatarSession(
         agent_id=7,
@@ -116,8 +145,11 @@ def avatar(fake_api: FakeAPI, monkeypatch: pytest.MonkeyPatch) -> selviaai.Avata
     )
 
 
-async def _start(avatar: selviaai.AvatarSession, agent: FakeAgentSession) -> None:
-    await avatar.start(agent, FakeRoom())  # type: ignore[arg-type]
+async def _start(avatar: selviaai.AvatarSession, agent: FakeAgentSession) -> FakeRoom:
+    room = FakeRoom()
+    await avatar.start(agent, room)  # type: ignore[arg-type]
+    room.connected = True
+    return room
 
 
 async def _until(condition: Any) -> None:
@@ -141,6 +173,14 @@ def test_api_key_is_required(monkeypatch: pytest.MonkeyPatch) -> None:
         selviaai.AvatarSession(agent_id=7)
 
 
+async def test_api_key_is_never_sent_unencrypted(avatar: selviaai.AvatarSession) -> None:
+    avatar._api_url = "http://talk.selviaai.com"
+    agent = FakeAgentSession()
+    with pytest.raises(selviaai.SelviaAIException, match="https://"):
+        await _start(avatar, agent)
+    assert _no_listeners(agent)
+
+
 async def test_start_waits_for_an_avatar_and_close_stops_it_once(
     avatar: selviaai.AvatarSession, fake_api: FakeAPI
 ) -> None:
@@ -154,13 +194,31 @@ async def test_start_waits_for_an_avatar_and_close_stops_it_once(
         "livekit": {"url": "wss://livekit.test", "token": "avatar-token"},
     }
     assert fake_api.calls == [(START, request)] * 2
-    assert avatar.session_id == "s1" and len(agent.tails) == 1
+    assert avatar.session_id == "s1" and isinstance(agent.output.audio, AvatarSound)
 
+    fake_api.stop_gate.clear()
     agent.emit("close", None)
-    await avatar.aclose()
+    closing = asyncio.create_task(avatar.aclose())
+    await _until(lambda: STOP in fake_api.paths)
+    await asyncio.sleep(0.02)
+    assert not closing.done()  # not before the session has really ended
+    fake_api.stop_gate.set()
+    await closing
     await avatar.aclose()
     assert fake_api.paths == [START, START, STOP]
     assert _no_listeners(agent)
+    assert isinstance(agent.output.audio, AvatarSound)  # a closed agent needs no track of its own
+
+
+async def test_start_gives_up_before_its_time_is_over(
+    avatar: selviaai.AvatarSession, fake_api: FakeAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(api_module, "_STARTING_TIMEOUT", api_module._ANSWER_TIMEOUT)
+    fake_api.answers.append(STARTING)
+    with pytest.raises(selviaai.SelviaAIException) as e:
+        await _start(avatar, FakeAgentSession())
+    assert e.value.code == "no_capacity"
+    assert fake_api.paths == [START]  # a second answer could have come too late
 
 
 @pytest.mark.parametrize(
@@ -190,7 +248,7 @@ async def test_refused_start_is_not_repeated_and_leaves_nothing(
         await _start(avatar, agent)
     assert (e.value.code, e.value.status_code) == (code, status)
     assert fake_api.paths == [START]
-    assert not agent.tails and _no_listeners(agent)
+    assert agent.output.audio is None and _no_listeners(agent)
 
 
 async def test_agent_closes_while_the_avatar_is_starting(
@@ -229,7 +287,7 @@ async def test_session_opened_after_giving_up_is_stopped(
     if closing:
         await closing
     assert fake_api.paths == [START, STOP]
-    assert not agent.tails and _no_listeners(agent)
+    assert agent.output.audio is None and _no_listeners(agent)
 
 
 async def test_close_does_not_wait_for_a_start_that_hangs(
@@ -245,6 +303,52 @@ async def test_close_does_not_wait_for_a_start_that_hangs(
     with pytest.raises(selviaai.SelviaAIException):
         await start
     assert fake_api.paths == [START, STOP]
+
+
+@pytest.mark.parametrize("agent_first", [False, True])
+@pytest.mark.parametrize("closed_by_app", [False, True])
+async def test_agent_goes_on_with_its_own_voice(
+    avatar: selviaai.AvatarSession,
+    fake_api: FakeAPI,
+    caplog: pytest.LogCaptureFixture,
+    agent_first: bool,
+    closed_by_app: bool,
+) -> None:
+    fake_api.answers.append(STARTED)
+    agent = FakeAgentSession()
+    own = AgentTrack()
+    if agent_first:
+        agent.output.audio = own
+    room = await _start(avatar, agent)
+    assert isinstance(agent.output.audio, AvatarSound)
+
+    if closed_by_app:
+        await avatar.aclose()
+    else:
+        room.emit("participant_disconnected", SimpleNamespace(identity="a visitor"))
+        assert avatar._left_atask is None
+        room.emit("participant_disconnected", SimpleNamespace(identity=avatar.avatar_identity))
+        assert avatar._left_atask is not None
+        await avatar._left_atask
+        [record] = [r for r in caplog.records if "left the room" in r.message]
+        assert record.levelname == "WARNING" and record.reason == "session_limit"  # type: ignore[attr-defined]
+    await asyncio.sleep(0)
+    assert isinstance(agent.output.audio, AgentTrack)
+    assert (agent.output.audio is own) == agent_first
+    assert agent.output.audio.started != agent_first  # its own track is in the room already
+    await avatar.aclose()
+    assert _no_listeners(agent) and not any(room._events.values())
+
+
+async def test_sound_output_set_by_the_app_is_kept(
+    avatar: selviaai.AvatarSession, fake_api: FakeAPI
+) -> None:
+    fake_api.answers.append(STARTED)
+    agent = FakeAgentSession()
+    await _start(avatar, agent)
+    agent.output.audio = other = FakeSound()
+    await avatar.aclose()
+    assert agent.output.audio is other
 
 
 # -- the words beside the sound --
@@ -362,3 +466,4 @@ async def test_transcript_is_passed_on_unchanged(
     agent.output.transcription.flush()
     assert got == ["Hi", "|"]
     await avatar.aclose()
+    assert agent.output.transcription is subtitles

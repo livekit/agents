@@ -33,13 +33,16 @@ await session.start(agent=Agent(...), room=ctx.room)
 
 `start()` returns once the avatar is in the room, normally after 2 to 8 seconds. When no avatar is free, one is started
 for you: that takes about 90 seconds, and `start()` waits for it up to 3 minutes. The session ends when the agent session
-closes, when your agent leaves the room, or when you call `aclose()`.
+closes, when your agent leaves the room, or when you call `aclose()`. On a free account it ends after 5 minutes.
+
+If the avatar leaves before your agent does, the agent goes on with its own voice, and the log says why the avatar left.
 
 ### Emotions
 
 The face follows the emotion of what is said, with nothing to tag. It is richest with `AgentSession(expressive=True)` and
 a voice that supports it: your model writes the mood, and the voice and the face both follow. Without it the avatar goes
-by the words. Voices that report word times make the timing of the expressions more exact.
+by the words. Voices that report word times make the timing of the expressions more exact. Leave `use_tts_aligned_transcript`
+off (the default) with `expressive=True`: aligned transcripts don't contain the mood, so the face would go by the words only.
 
 ### While the avatar is live
 

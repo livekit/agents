@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -44,6 +45,9 @@ class SelviaAIAPI:
         session: aiohttp.ClientSession,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
+        url = urlsplit(api_url)
+        if url.scheme != "https" and url.hostname not in ("localhost", "127.0.0.1", "::1"):
+            raise SelviaAIException("api_url must start with https://")
         self._headers = {"Authorization": f"Bearer {api_key}"}
         self._url = api_url.rstrip("/")
         self._session = session
@@ -58,11 +62,12 @@ class SelviaAIAPI:
         """
         give_up_at = time.monotonic() + _STARTING_TIMEOUT
         while True:
-            status, body = await self._post("/v1/sessions", payload)
+            status, body = await self._send("POST", "/v1/sessions", payload)
             if status != 202:
                 return body
             wait = float(body.get("retry_after") or 15)
-            if time.monotonic() + wait > give_up_at:
+            # ask again only when the answer still comes in time: a start can't be taken back
+            if time.monotonic() + wait + _ANSWER_TIMEOUT > give_up_at:
                 raise SelviaAIException(
                     "no avatar became free in time", code="no_capacity", status_code=status
                 )
@@ -74,21 +79,31 @@ class SelviaAIAPI:
             raise SelviaAIException("closed while the avatar was starting", code="closed")
 
     async def stop_session(self, session_id: str) -> None:
-        await self._post(f"/v1/sessions/{session_id}/stop", None, timeout=5.0)
+        await self._send("POST", f"/v1/sessions/{session_id}/stop", None, timeout=5.0)
 
-    async def change_stage(self, session_id: str, change: dict[str, Any]) -> dict[str, Any]:
-        _, body = await self._post(f"/v1/sessions/{session_id}/stage", change, timeout=15.0)
+    async def get_session(self, session_id: str) -> dict[str, Any]:
+        _, body = await self._send("GET", f"/v1/sessions/{session_id}", None, timeout=10.0)
         return body
 
-    async def _post(
-        self, path: str, payload: dict[str, Any] | None, *, timeout: float = _ANSWER_TIMEOUT
+    async def change_stage(self, session_id: str, change: dict[str, Any]) -> dict[str, Any]:
+        _, body = await self._send("POST", f"/v1/sessions/{session_id}/stage", change, timeout=15.0)
+        return body
+
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None,
+        *,
+        timeout: float = _ANSWER_TIMEOUT,
     ) -> tuple[int, dict[str, Any]]:
-        """POST, tried again only when the request can't have reached us: a session that did
+        """One request, tried again only when the request can't have reached us: a session that did
         start must not be started twice."""
         attempts = self._conn_options.max_retry + 1
         for attempt in range(1, attempts + 1):
             try:
-                async with self._session.post(
+                async with self._session.request(
+                    method,
                     self._url + path,
                     json=payload,
                     headers=self._headers,

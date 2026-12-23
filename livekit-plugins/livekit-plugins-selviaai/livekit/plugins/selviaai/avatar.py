@@ -31,7 +31,8 @@ from livekit.agents import (
     utils,
 )
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession
-from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
+from livekit.agents.voice.io import AudioOutput
+from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF, _ParticipantAudioOutput
 
 from ._speech import SelviaAIAudioOutput, SpeechNotes, TranscriptTap
 from .api import DEFAULT_API_URL, SelviaAIAPI
@@ -44,6 +45,8 @@ _AVATAR_AGENT_NAME = "selviaai-avatar-agent"
 
 # How long aclose() waits for a start that is still on its way; a job has 10 seconds to shut down.
 _CLOSE_TIMEOUT = 4.0
+# An ended session has its reason written down a moment after the avatar has left the room.
+_REASON_DELAY = 2.0
 
 
 class AvatarSession(BaseAvatarSession):
@@ -101,10 +104,15 @@ class AvatarSession(BaseAvatarSession):
         self.session_id: str | None = None
         self._start_atask: asyncio.Task[None] | None = None
         self._closed = asyncio.Event()
-        self._stopped = False
+        self._stop_atask: asyncio.Task[None] | None = None
         self._notes: SpeechNotes | None = None
         self._tapped: AgentSession | None = None
         self._close_atask: asyncio.Task[None] | None = None
+        self._left_atask: asyncio.Task[None] | None = None
+        self._output: SelviaAIAudioOutput | None = None
+        self._agent_voice: AudioOutput | None = None
+        self._agent_voice_atask: asyncio.Task[None] | None = None
+        self._agent_closed = False
 
     @property
     def avatar_identity(self) -> str:
@@ -156,18 +164,20 @@ class AvatarSession(BaseAvatarSession):
             raise
 
         self._notes = SpeechNotes(room, destination_identity=self._avatar_participant_identity)
-        agent_session.output.replace_audio_tail(
-            SelviaAIAudioOutput(
-                room,
-                destination_identity=self._avatar_participant_identity,
-                notes=self._notes,
-            )
+        self._output = SelviaAIAudioOutput(
+            room,
+            destination_identity=self._avatar_participant_identity,
+            notes=self._notes,
         )
+        # None when the avatar starts first, as it should: then the agent has no track of its own
+        self._agent_voice = _tail(agent_session.output.audio)
+        agent_session.output.replace_audio_tail(self._output)
         # The transcript output exists only once AgentSession.start() has made it, and setting one
         # before would replace it. Both events come before a reply's first text.
         agent_session.on("agent_state_changed", self._tap_transcript)
         agent_session.on("speech_created", self._tap_transcript)
         self._tap_transcript()
+        room.on("participant_disconnected", self._on_participant_disconnected)
 
     async def _create_token(
         self, room: rtc.Room, *, api_key: str | None, api_secret: str | None
@@ -247,20 +257,73 @@ class AvatarSession(BaseAvatarSession):
             await self._api(http_session).change_stage(self.session_id, change)
 
     async def aclose(self) -> None:
-        """End the avatar's session, and with it its billing."""
+        """End the avatar's session, and with it its billing. An agent that stays in the room goes on
+        with its own voice."""
         await self._stop()
+        if self._room is not None:
+            self._room.off("participant_disconnected", self._on_participant_disconnected)
+        if self._left_atask is not None:
+            await utils.aio.cancel_and_wait(self._left_atask)
+        self._release_agent()
         if self._tapped is not None:
-            self._tapped.off("agent_state_changed", self._tap_transcript)
-            self._tapped.off("speech_created", self._tap_transcript)
             self._tapped.off("close", self._on_agent_session_close)
             self._tapped = None
         if self._notes is not None:
             await self._notes.aclose()
         await super().aclose()
 
+    def _release_agent(self) -> None:
+        """Take the avatar out of the agent's sound and text; the agent is heard in the room again."""
+        agent, output, self._output = self._tapped, self._output, None
+        if agent is None:
+            return
+        agent.off("agent_state_changed", self._tap_transcript)
+        agent.off("speech_created", self._tap_transcript)
+        if isinstance(agent.output.transcription, TranscriptTap):
+            agent.output.transcription = agent.output.transcription.next_in_chain
+        if self._agent_closed or self._room is None or not self._room.isconnected():
+            return
+        if output is None or _tail(agent.output.audio) is not output:
+            return  # the app has set another output since
+        if self._agent_voice is None:
+            voice = _ParticipantAudioOutput(
+                self._room,
+                sample_rate=24000,
+                num_channels=1,
+                track_publish_options=rtc.TrackPublishOptions(
+                    source=rtc.TrackSource.SOURCE_MICROPHONE
+                ),
+            )
+            # not awaited: it is over only once somebody has subscribed to the track
+            self._agent_voice_atask = asyncio.create_task(voice.start())
+            self._agent_voice = voice
+        agent.output.replace_audio_tail(self._agent_voice)
+
     def _on_agent_session_close(self, _: Any) -> None:
         # the job may stay in the room for a while; an avatar without an agent has nothing to say
+        self._agent_closed = True
         self._close_atask = asyncio.create_task(self._stop())
+
+    def _on_participant_disconnected(self, participant: rtc.RemoteParticipant) -> None:
+        if participant.identity == self._avatar_participant_identity and not self._closed.is_set():
+            self._left_atask = asyncio.create_task(self._go_on_without_avatar())
+
+    async def _go_on_without_avatar(self) -> None:
+        """The avatar left before the agent did, for example at a free account's time limit."""
+        assert self.session_id is not None
+        self._release_agent()
+        reason = None
+        await asyncio.sleep(_REASON_DELAY)
+        try:
+            async with aiohttp.ClientSession() as http_session:
+                session = await self._api(http_session).get_session(self.session_id)
+            reason = session.get("end_reason")
+        except SelviaAIException as e:
+            logger.debug("could not ask why the avatar session ended", exc_info=e)
+        logger.warning(
+            "the avatar has left the room, the agent goes on with its voice only",
+            extra={"session_id": self.session_id, "reason": reason},
+        )
 
     async def _stop(self) -> None:
         self._closed.set()
@@ -272,12 +335,16 @@ class AvatarSession(BaseAvatarSession):
         await self._stop_session()
 
     async def _stop_session(self) -> None:
-        if self.session_id is None or self._stopped:
+        if self.session_id is None:
             return
-        self._stopped = True
+        if self._stop_atask is None:
+            self._stop_atask = asyncio.create_task(self._request_stop(self.session_id))
+        await asyncio.shield(self._stop_atask)
+
+    async def _request_stop(self, session_id: str) -> None:
         try:
             async with aiohttp.ClientSession() as http_session:
-                await self._api(http_session).stop_session(self.session_id)
+                await self._api(http_session).stop_session(session_id)
         except SelviaAIException as e:
             # it also ends by itself, about 15 seconds after the agent or the visitor has left
             logger.warning("could not stop the avatar session", exc_info=e)
@@ -289,3 +356,10 @@ class AvatarSession(BaseAvatarSession):
             session=http_session,
             conn_options=self._conn_options,
         )
+
+
+def _tail(output: AudioOutput | None) -> AudioOutput | None:
+    """Where the sound finally goes, below what LiveKit wraps around it."""
+    while output is not None and output.next_in_chain is not None:
+        output = output.next_in_chain
+    return output
