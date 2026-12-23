@@ -4,11 +4,8 @@ import asyncio
 import base64
 import json
 import os
-import re
-import struct
-import uuid
 from dataclasses import dataclass, replace
-from typing import Any, Literal, get_args
+from typing import Any, Literal
 from urllib.parse import urlencode
 
 import httpx2  # mistralai raises httpx2.TimeoutException from its http client
@@ -32,7 +29,7 @@ from mistralai.client import Mistral, models
 from mistralai.client.errors import HTTPValidationError, SDKError
 from mistralai.client.utils import generate_url, get_security, get_security_from_env
 
-from .models import TTSModels, TTSVoices, TTSVoxtral3Voices
+from .models import TTSModels, TTSVoices, warn_if_deprecated_model
 
 DEFAULT_MODEL: TTSModels = "voxtral-mini-tts-3"
 DEFAULT_VOICE: TTSVoices = "en_paul_neutral"
@@ -41,11 +38,7 @@ SAMPLE_RATE: int = 24000
 NUM_CHANNELS: int = 1
 
 RESPONSE_FORMAT = Literal["mp3", "wav", "pcm", "opus", "flac"]
-DEFAULT_RESPONSE_FORMAT: RESPONSE_FORMAT = "mp3"
-
-
-def _is_voxtral_3(model: str) -> bool:
-    return re.search(r"-tts-3(-|$)", model) is not None
+DEFAULT_RESPONSE_FORMAT: RESPONSE_FORMAT = "pcm"
 
 
 @dataclass
@@ -56,7 +49,7 @@ class _TTSOptions:
     ref_audio: str | None
     expressiveness: float | None = None
     phoneme_hints: dict[str, list[models.IPAPhoneme]] | None = None
-    use_realtime: bool = False
+    use_realtime: bool = True
 
 
 class TTS(tts.TTS):
@@ -70,7 +63,7 @@ class TTS(tts.TTS):
         response_format: NotGivenOr[RESPONSE_FORMAT] = NOT_GIVEN,
         expressiveness: NotGivenOr[float] = NOT_GIVEN,
         phoneme_hints: NotGivenOr[dict[str, list[models.IPAPhoneme]]] = NOT_GIVEN,
-        use_realtime: bool = False,
+        use_realtime: bool = True,
     ) -> None:
         """
         Create a new instance of MistralAI TTS.
@@ -80,26 +73,18 @@ class TTS(tts.TTS):
             api_key: Your Mistral AI API key. If not provided, will use the MISTRAL_API_KEY environment variable.
             model: The Mistral AI model to use for text-to-speech, default is "voxtral-mini-tts-3".
             voice: The voice ID to use for synthesis. Mutually exclusive with ``ref_audio``. Defaults to ``en_paul_neutral`` when neither is given.
-                The ``voice_<n>`` voices are only supported by latest model, which also accept the older voices.
             ref_audio: Base64-encoded audio sample (3–25 s) for zero-shot voice cloning. Mutually exclusive with ``voice``.
-            response_format: The audio format of synthesized speech, between ``mp3``, ``wav``, ``pcm``, ``opus`` or ``flac``. Defaults to ``mp3``.
+            response_format: The audio format of synthesized speech, between ``mp3``, ``wav``, ``pcm``, ``opus`` or ``flac``. Defaults to ``pcm``.
                 Ignored with ``use_realtime``: the speech streamed over the websocket is PCM.
-            expressiveness: How expressive the speech is, between 1 and 5. Only supported by latest model.
+            expressiveness: How expressive the speech is, between 1 and 5.
             phoneme_hints: Pronunciation hints mapping a (case-sensitive) word to its ordered list of IPA phones, e.g.
-                ``{"tomato": ["t", "ə", "m", "ɑ", "t", "oʊ"]}``. Only supported by latest model, and not with ``use_realtime``.
+                ``{"tomato": ["t", "ə", "m", "ɑ", "t", "oʊ"]}``.
             use_realtime: Whether to stream the speech over a realtime websocket while the text is generated,
-                instead of synthesizing it sentence by sentence over http. It doesn't support
-                ``phoneme_hints``. Only supported by latest model. Defaults to False.
+                instead of synthesizing it sentence by sentence over http. Defaults to ``True``.
         """
-        if is_given(voice) and is_given(ref_audio):
-            raise ValueError("Only one of 'voice' or 'ref_audio' may be provided, not both")
-
-        resolved_model = model if is_given(model) else DEFAULT_MODEL
-        resolved_hints = (phoneme_hints if is_given(phoneme_hints) else None) or None
-        if is_given(expressiveness) and not _is_voxtral_3(resolved_model):
-            raise ValueError("expressiveness is only supported by latest speech model")
-        _check_voice(resolved_model, voice if is_given(voice) else None)
-        _check_realtime(resolved_model, use_realtime, resolved_hints)
+        mistral_api_key = api_key if is_given(api_key) else os.environ.get("MISTRAL_API_KEY")
+        if not client and not mistral_api_key:
+            raise ValueError("Mistral AI API key is required. Set MISTRAL_API_KEY or pass api_key")
 
         super().__init__(
             capabilities=tts.TTSCapabilities(streaming=use_realtime),
@@ -107,24 +92,25 @@ class TTS(tts.TTS):
             num_channels=NUM_CHANNELS,
         )
         self._opts = _TTSOptions(
-            model=resolved_model,
-            voice=voice if is_given(voice) else (None if is_given(ref_audio) else DEFAULT_VOICE),
-            ref_audio=ref_audio if is_given(ref_audio) else None,
-            response_format=response_format
-            if is_given(response_format)
-            else DEFAULT_RESPONSE_FORMAT,
-            expressiveness=expressiveness if is_given(expressiveness) else None,
-            phoneme_hints=resolved_hints,
+            model=DEFAULT_MODEL,
+            voice=DEFAULT_VOICE,
+            response_format=DEFAULT_RESPONSE_FORMAT,
+            ref_audio=None,
             use_realtime=use_realtime,
         )
-
-        mistral_api_key = api_key if is_given(api_key) else os.environ.get("MISTRAL_API_KEY")
-        if not client and not mistral_api_key:
-            raise ValueError("Mistral AI API key is required. Set MISTRAL_API_KEY or pass api_key")
         self._client = client or Mistral(api_key=mistral_api_key)
         self._pool = utils.ConnectionPool[ClientConnection](
             connect_cb=self._connect_ws,
             close_cb=self._close_ws,
+        )
+        self.update_options(
+            model=model,
+            voice=voice,
+            ref_audio=ref_audio,
+            response_format=response_format,
+            expressiveness=expressiveness,
+            phoneme_hints=phoneme_hints,
+            use_realtime=use_realtime,
         )
 
     @property
@@ -150,39 +136,29 @@ class TTS(tts.TTS):
         Update the TTS options.
 
         Args:
-            model: The model to use for text-to-speech. Clears ``ref_audio``.
-            voice: The voice ID to use for synthesis. The ``voice_<n>`` voices are only supported by the Voxtral 3 models.
+            model: The model to use for text-to-speech.
+            voice: The voice ID to use for synthesis. Clears ``ref_audio``.
             ref_audio: Base64-encoded audio sample for zero-shot voice cloning. Clears ``voice``.
-            response_format: The audio format of synthesized speech, between ``mp3``, ``wav``, ``pcm``, ``opus`` or ``flac``. Defaults to ``mp3``.
-            expressiveness: How expressive the speech is, between 1 and 5. Only supported by the Voxtral 3 models.
-            phoneme_hints: Pronunciation hints mapping a word to its IPA phones. Only supported by the Voxtral 3 models,
-                and not with ``use_realtime``.
-            use_realtime: Whether to stream the speech over the realtime websocket api. Only supported by the Voxtral 3 models.
+            response_format: The audio format of synthesized speech, between ``mp3``, ``wav``, ``pcm``, ``opus`` or ``flac``. Defaults to ``pcm``.
+            expressiveness: How expressive the speech is, between 1 and 5.
+            phoneme_hints: Pronunciation hints mapping a word to its IPA phones.
+            use_realtime: Whether to stream the speech over the realtime websocket api.
         """
         if is_given(voice) and is_given(ref_audio):
             raise ValueError("Only one of 'voice' or 'ref_audio' may be provided, not both")
 
-        resolved_model = model if is_given(model) else self._opts.model
         resolved_expressiveness = (
             expressiveness if is_given(expressiveness) else self._opts.expressiveness
         )
-        if resolved_expressiveness is not None and not _is_voxtral_3(resolved_model):
-            raise ValueError("expressiveness is only supported by latest speech model")
-        resolved_voice: str | None
-        if is_given(voice):
-            resolved_voice = voice
-        else:
-            resolved_voice = None if is_given(ref_audio) else self._opts.voice
-        _check_voice(resolved_model, resolved_voice)
         resolved_hints = (
             phoneme_hints if is_given(phoneme_hints) else self._opts.phoneme_hints
         ) or None
         resolved_realtime = use_realtime if is_given(use_realtime) else self._opts.use_realtime
-        _check_realtime(resolved_model, resolved_realtime, resolved_hints)
 
         session = (self._opts.model, self._session())
 
         if is_given(model):
+            warn_if_deprecated_model(model)
             self._opts.model = model
         if is_given(voice):
             self._opts.voice = voice
@@ -272,6 +248,8 @@ class TTS(tts.TTS):
             session["voice"] = self._opts.voice
         if self._opts.expressiveness is not None:
             session["expressiveness"] = self._opts.expressiveness
+        if self._opts.phoneme_hints is not None:
+            session["phoneme_hints"] = self._opts.phoneme_hints
         return session
 
     async def _close_ws(self, ws: ClientConnection) -> None:
@@ -290,7 +268,7 @@ class ChunkedStream(tts.ChunkedStream):
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         try:
             output_emitter.initialize(
-                request_id=str(uuid.uuid4()),
+                request_id=utils.shortuuid(),
                 sample_rate=SAMPLE_RATE,
                 num_channels=NUM_CHANNELS,
                 mime_type=f"audio/{self._opts.response_format}",
@@ -313,11 +291,12 @@ class ChunkedStream(tts.ChunkedStream):
                 stream=True,
                 **params,
             )
+            pcm = _Float32ToInt16() if self._opts.response_format == "pcm" else None
             async for ev in stream:
                 if ev.event == "speech.audio.delta":
                     data = base64.b64decode(ev.data.audio_data)
-                    if self._opts.response_format == "pcm":
-                        data = _f32le_to_s16le(data)
+                    if pcm is not None:
+                        data = pcm.convert(data)
                     output_emitter.push(data)
                 elif ev.event == "speech.audio.done":
                     self._set_token_usage(
@@ -342,7 +321,7 @@ class ChunkedStream(tts.ChunkedStream):
 
 
 class SynthesizeStream(tts.SynthesizeStream):
-    """SynthesizeStream for the Voxtral 3 models: streams the text to the realtime websocket
+    """SynthesizeStream for MistralAI TTS: streams the text to the realtime websocket
     API as it is generated, and the speech back as it is synthesized."""
 
     def __init__(self, *, tts: TTS, conn_options: APIConnectOptions) -> None:
@@ -498,7 +477,7 @@ class _Float32ToInt16:
         usable = len(data) - len(data) % 4
         self._remainder = data[usable:]
         samples = np.frombuffer(data[:usable], dtype="<f4")
-        return bytes((np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes())
+        return (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
 
 
 async def _expect(ws: ClientConnection, event_type: str) -> None:
@@ -520,26 +499,6 @@ def _realtime_error(event: dict[str, Any]) -> APIStatusError:
         body=error,
         retryable=False,
     )
-
-
-def _f32le_to_s16le(data: bytes) -> bytes:
-    n = len(data) // 4
-    floats = struct.unpack(f"<{n}f", data)
-    return struct.pack(f"<{n}h", *(max(-32768, min(32767, int(s * 32767))) for s in floats))
-
-
-def _check_voice(model: str, voice: str | None) -> None:
-    if voice in frozenset(get_args(TTSVoxtral3Voices)) and not _is_voxtral_3(model):
-        raise ValueError(f"voice {voice!r} is only supported by latest model")
-
-
-def _check_realtime(
-    model: str, use_realtime: bool, phoneme_hints: dict[str, list[models.IPAPhoneme]] | None
-) -> None:
-    if (use_realtime or phoneme_hints is not None) and not _is_voxtral_3(model):
-        raise ValueError("use_realtime and phoneme_hints are only supported by latest speech model")
-    if use_realtime and phoneme_hints is not None:
-        raise ValueError("phoneme_hints is not supported with use_realtime")
 
 
 _SPLIT_AFTER_CHARS = 1500
