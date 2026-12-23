@@ -1,0 +1,62 @@
+docs/internals/processes.md
+  h_a827ab16c3c189 143-145,166-169
+docs/internals/telemetry.md
+  h_a827ab16c3c189 248
+python/livekit-agents/livekit/_agents_forkserver.py
+  h_a827ab16c3c189 1-6
+python/livekit-agents/livekit/agents/_websocket.py
+  h_a827ab16c3c189 39,286-287
+python/livekit-agents/livekit/agents/ipc/__init__.py
+  h_a827ab16c3c189 185
+python/livekit-agents/livekit/agents/ipc/_preload_forkserver.py
+  h_a827ab16c3c189 7,50-59
+python/livekit-agents/livekit/agents/ipc/child.py
+  h_a827ab16c3c189 96
+python/livekit-agents/livekit/agents/storage/__init__.py
+  h_a827ab16c3c189 9,187
+python/livekit-agents/livekit/agents/voice/agent_session.py
+  h_a827ab16c3c189 347,390-391
+rust/ai_slop/lk-agents-codegen/src/adapter.rs
+  h_a827ab16c3c189 543
+rust/ai_slop/lk-agents-codegen/src/decl/decl_tests.rs
+  h_a827ab16c3c189 137-138,151
+rust/crates/lk-agents-net/src/task.rs
+  h_a827ab16c3c189 123-128
+rust/crates/lk-agents-py/src/generated/agent.rs
+  h_a827ab16c3c189 447,514,529,673,700,829,855,866
+rust/crates/lk-agents-py/src/generated/text_session.rs
+  h_a827ab16c3c189 174,201,432,459
+rust/crates/lk-agents-py/src/generated/voice.rs
+  h_a827ab16c3c189 2787,3284,3305,3502,3535,3567,3861,3889,4016,4037,4070,4081,4103,4124,4278,4288,4336,4632,4914,5071
+rust/crates/lk-agents-py/src/py_calls.rs
+  h_a827ab16c3c189 175-177,239-240,889-898
+rust/crates/lk-agents-py/src/py_calls_tests.rs
+  h_a827ab16c3c189 219,321-353
+rust/crates/lk-agents-runtime/src/voice/session/owner.rs
+  h_a827ab16c3c189 159-164,168,258,262-265,374-376,497-498,506,631-644
+tests/e2e/forkserver_freeze.py
+  h_a827ab16c3c189 9,14,21,33,44-45
+tests/e2e/test_job_regressions.py
+  h_a827ab16c3c189 219-223
+tests/e2e/test_preload.py
+  h_a827ab16c3c189 265,284-285,288-293
+tests/e2e/test_room_io_regressions.py
+  h_a827ab16c3c189 158-163,165,172
+tests/host/test_callback_contexts.py
+  h_a827ab16c3c189 13,51,57,115-143,1087-1194
+tests/host/test_job_regressions.py
+  h_a827ab16c3c189 123
+tests/smoke/test_import_boundaries.py
+  h_a827ab16c3c189 164
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "08fafbd21eb560a0a2638a768cfa4db6a17373e3",
+  "prompts": {},
+  "humans": {
+    "h_a827ab16c3c189": {
+      "author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
