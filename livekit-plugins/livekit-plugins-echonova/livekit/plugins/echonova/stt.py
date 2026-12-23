@@ -109,6 +109,13 @@ class _SessionBoundary(stt.RecognizeStream._FlushSentinel):
         self.language = language
 
 
+class _TerminologyUpdate(stt.RecognizeStream._FlushSentinel):
+    """Queued with the input, so new terms precede the audio pushed after them."""
+
+    def __init__(self, message: str) -> None:
+        self.message = message
+
+
 _FAILED_SESSION_REASONS = frozenset(("insufficient_balance", "spending_limit", "upstream_error"))
 
 
@@ -378,8 +385,6 @@ class SpeechStream(stt.SpeechStream):
         # placed by the position of their audio in the stream, which a session that
         # starts by resending held audio does not change.
         self._clock_offset: float | None = None
-        self._control_queue: asyncio.Queue[str] = asyncio.Queue()
-        self._ws: aiohttp.ClientWebSocketResponse | None = None
         # A new session is wanted: now (new language, session limit), or at the next
         # segment boundary (session limit approaching).
         self._rotate_now = asyncio.Event()
@@ -425,11 +430,11 @@ class SpeechStream(stt.SpeechStream):
     ) -> None:
         if is_given(terminology):
             self._terminology = terminology
-            if self._ws is not None:
-                self._control_queue.put_nowait(
-                    json.dumps(
-                        {"type": "terminology", "terminology": terminology}, ensure_ascii=False
-                    )
+            if not self._input_ch.closed:
+                # a new session starts with the latest terms; this updates the current one
+                message = {"type": "terminology", "terminology": terminology}
+                self._input_ch.send_nowait(
+                    _TerminologyUpdate(json.dumps(message, ensure_ascii=False))
                 )
         if is_given(language) and language != self._opts.language:
             self._opts.language = language
@@ -479,9 +484,7 @@ class SpeechStream(stt.SpeechStream):
             await asyncio.wait_for(
                 self._await_session_started(ws, monitor), self._conn_options.timeout
             )
-            # the session starts with the latest terminology; queued updates are stale
-            while not self._control_queue.empty():
-                self._control_queue.get_nowait()
+            # the session starts with the latest terminology
             if self._terminology is not None:
                 await self._send_text(
                     ws,
@@ -490,7 +493,6 @@ class SpeechStream(stt.SpeechStream):
                         ensure_ascii=False,
                     ),
                 )
-            self._ws = ws
 
             drain_started = asyncio.Event()
             reconnect = asyncio.Event()
@@ -499,7 +501,7 @@ class SpeechStream(stt.SpeechStream):
                 asyncio.create_task(self._recv_task(ws, monitor, drain_started, reconnect)),
                 reconnect=reconnect,
                 background=[
-                    asyncio.create_task(self._control_task(ws, drain_started)),
+                    asyncio.create_task(self._keepalive_task(ws, drain_started)),
                     asyncio.create_task(self._rotation_timer()),
                 ],
                 drain_started=drain_started,
@@ -511,7 +513,6 @@ class SpeechStream(stt.SpeechStream):
             # Keep only the exception type: a transport error can carry the request URL.
             raise APIConnectionError(type(e).__name__) from None
         finally:
-            self._ws = None
             self._report_usage()
             await ws.close()
 
@@ -616,7 +617,9 @@ class SpeechStream(stt.SpeechStream):
 
         async for data in self._input_ch:
             at_boundary = False
-            if isinstance(data, _SessionBoundary):
+            if isinstance(data, _TerminologyUpdate):
+                await self._write(ws, data.message)
+            elif isinstance(data, _SessionBoundary):
                 self._language = data.language
                 if self._language != self._session_language:
                     self._rotate_now.set()
@@ -735,19 +738,16 @@ class SpeechStream(stt.SpeechStream):
                 await self._write(ws, _END_SEGMENT)
             start = end
 
-    async def _control_task(
+    async def _keepalive_task(
         self, ws: aiohttp.ClientWebSocketResponse, drain_started: asyncio.Event
     ) -> None:
-        """Send terminology updates, and a ping whenever the socket was quiet."""
+        """Send a ping whenever the socket was quiet."""
         while not drain_started.is_set():
-            wait = max(0.0, self._last_write + _KEEPALIVE_INTERVAL - time.monotonic())
-            try:
-                msg = await asyncio.wait_for(self._control_queue.get(), timeout=wait)
-            except asyncio.TimeoutError:
-                msg = _PING
-            if drain_started.is_set():
-                return
-            await self._write(ws, msg)
+            wait = self._last_write + _KEEPALIVE_INTERVAL - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+                continue
+            await self._write(ws, _PING)
 
     async def _rotation_timer(self) -> None:
         """Start a new session before the server's session length limit."""

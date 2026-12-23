@@ -411,6 +411,23 @@ async def test_terminology_is_sent_first_and_updated_live(
     assert not run.errors
 
 
+async def test_terminology_update_precedes_the_audio_pushed_after_it(
+    server: tuple[FakeEchoNova, str], http: aiohttp.ClientSession
+) -> None:
+    fake, _ = server
+    stt = make_stt(http, server, keywords=["KYC"])
+    async with open_stream(stt) as run:
+        await wait_until(lambda: bool(fake.sessions and fake.sessions[0].messages), "terminology")
+        stt.update_options(keywords=["IBAN"])
+        push(run.stream, 0.2)
+        run.stream.end_input()
+        await asyncio.wait_for(run.task, 2)
+
+    (session,) = fake.sessions
+    assert session.log[:3] == ["terminology", "terminology", "audio"]
+    assert session.messages[1]["terminology"] == {"keywords": ["IBAN"]}
+
+
 async def test_session_keyterms_merge_with_user_keywords(
     server: tuple[FakeEchoNova, str], http: aiohttp.ClientSession
 ) -> None:
