@@ -163,6 +163,17 @@ _GPT6_SAMPLING = {
             {"reasoning_effort": "low"},
         ),
         ("openai/gpt-6.1-terra", {"temperature": 0.2}, {}),
+        # gpt-6.3-astra, like gpt-6.1-sol, has no "none" rung, so it never keeps sampling params
+        (
+            "openai/gpt-6.3-astra",
+            {"temperature": 0.2, "top_p": 0.9, "reasoning_effort": "low"},
+            {"reasoning_effort": "low"},
+        ),
+        (
+            "gpt-6.3-astra",
+            {"temperature": 0.2, "reasoning": Reasoning(effort="none")},
+            {"reasoning": Reasoning(effort="none")},
+        ),
     ],
 )
 def test_drop_unsupported_params(model: str, params: dict[str, Any], expected: dict) -> None:

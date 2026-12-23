@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
@@ -45,7 +45,9 @@ from ..utils import is_given
 from ._utils import (
     HEADER_INFERENCE_PROVIDER,
     InferenceClass,
+    RegionRestriction,
     _resolve_provider,
+    _resolve_region_restrictions,
     _terminal_denial,
     access_token_available,
     create_access_token,
@@ -120,6 +122,7 @@ class _LLMOptions:
     use_websocket: bool = False
     # Responses reasoning fields; empty when set to None
     reasoning: NotGivenOr[dict[str, Any]] = NOT_GIVEN
+    region_restriction: RegionRestriction | None = None
 
 
 class LLM(llm.LLM):
@@ -162,6 +165,7 @@ class LLM(llm.LLM):
         api_key: str | None = None,
         api_secret: str | None = None,
         inference_class: InferenceClass | None = None,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         extra_kwargs: ResponsesOptions | dict[str, Any] | None = None,
         prompt_cache_breakpoints: bool | Literal["auto"] = "auto",
         use_websocket: bool = False,
@@ -172,14 +176,18 @@ class LLM(llm.LLM):
             provider: Deprecated. Provider pinning will no longer be supported on
                 March 1, 2027. Omit this argument to let LiveKit route requests and
                 use fallback providers.
+            region_restrictions: Region whose provider endpoints may serve this model, such as
+                ``"eu"``. It also covers fallback models. A request that no endpoint there
+                can serve fails. See :data:`RegionRestriction`.
         """
         super().__init__()
 
+        region_restriction = _resolve_region_restrictions(region_restrictions)
         lk_api_key, lk_api_secret = resolve_credentials(api_key, api_secret)
         self._opts = _LLMOptions(
             model=model,
             provider=_resolve_provider(provider=provider),
-            base_url=base_url if base_url else get_default_inference_url(),
+            base_url=base_url if base_url else get_default_inference_url(region_restriction),
             api_key=lk_api_key,
             api_secret=lk_api_secret,
             inference_class=inference_class,
@@ -187,6 +195,7 @@ class LLM(llm.LLM):
             prompt_cache_breakpoints=prompt_cache_breakpoints,
             use_websocket=use_websocket,
             reasoning=_reasoning_fields(reasoning) if is_given(reasoning) else NOT_GIVEN,
+            region_restriction=region_restriction,
         )
         self._check_reasoning()
         self._ws: ResponsesWebsocket | None = None
@@ -213,6 +222,7 @@ class LLM(llm.LLM):
             api_secret=self._opts.api_secret,
             provider=self._opts.provider,
             inference_class=self._opts.inference_class,
+            region_restriction=self._opts.region_restriction,
             extra_headers=lambda: dict(self._opts.extra_kwargs.get("extra_headers") or {}),
             timeout=None,
         )
@@ -395,7 +405,10 @@ class LLM(llm.LLM):
             )
             headers = {
                 **extra.get("extra_headers", {}),
-                **get_inference_headers(inference_class=effective_inference_class),
+                **get_inference_headers(
+                    inference_class=effective_inference_class,
+                    region_restriction=self._opts.region_restriction,
+                ),
             }
             if self._opts.provider:
                 headers[HEADER_INFERENCE_PROVIDER] = self._opts.provider
@@ -519,6 +532,7 @@ class _GatewayResponsesWebsocket(ResponsesWebsocket):
         api_secret: str,
         provider: str | None,
         inference_class: InferenceClass | None,
+        region_restriction: RegionRestriction | None,
         extra_headers: Callable[[], dict[str, str]],
         timeout: float | None,
     ) -> None:
@@ -533,6 +547,7 @@ class _GatewayResponsesWebsocket(ResponsesWebsocket):
         self._lk_api_secret = api_secret
         self._provider = provider
         self._inference_class = inference_class
+        self._region_restriction = region_restriction
         self._extra_headers = extra_headers
         # streams bound to this transport that have not finished
         self._holders = 0
@@ -541,7 +556,10 @@ class _GatewayResponsesWebsocket(ResponsesWebsocket):
         token = create_access_token(self._lk_api_key, self._lk_api_secret)
         headers = {
             **self._extra_headers(),
-            **get_inference_headers(inference_class=self._inference_class),
+            **get_inference_headers(
+                inference_class=self._inference_class,
+                region_restriction=self._region_restriction,
+            ),
             "Authorization": f"Bearer {token}",
         }
         if self._provider:

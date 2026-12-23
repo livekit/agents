@@ -108,6 +108,15 @@ _U3_PRO_MODELS = (
     "assemblyai-stt-3-7-realtime-agent",
 )
 
+# AssemblyAI retires these on 2027-02-01 and routes universal-streaming to a model it
+# advises against for voice agents.
+# UPDATE_ALL_INSTANCES(ASSEMBLYAI_RETIRING_STT): livekit-agents inference/stt.py
+_DEPRECATED_MODELS = (
+    "universal-streaming-english",
+    "universal-streaming-multilingual",
+    "universal-3-5-pro",
+)
+
 # Server-side cap on the number of steering codes, mirrored client-side so bad
 # input fails at construction/update time instead of as a websocket error.
 # AssemblyAI accepts at most 10 codes across all models (including Universal-3.6 Pro).
@@ -357,6 +366,17 @@ class STT(stt.STT):
                 "'u3-pro' is deprecated, use 'assemblyai-stt-3-7-realtime-agent' instead"
             )
             model = "assemblyai-stt-3-7-realtime-agent"
+
+        if model in _DEPRECATED_MODELS:
+            logger.warning(
+                "speech_model is deprecated; AssemblyAI retires it, so switch to the replacement model",
+                extra={
+                    "speech_model": model,
+                    "replacement_model": "assemblyai-stt-3-7-realtime-agent",
+                    "retirement_date": "2027-02-01",
+                    "hint": "use model='assemblyai-stt-3-7-realtime-agent'",
+                },
+            )
 
         # These parameters are only supported by the Universal-3 Pro family of models.
         if model not in _U3_PRO_MODELS:

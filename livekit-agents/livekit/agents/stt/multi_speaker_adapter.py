@@ -107,7 +107,10 @@ class MultiSpeakerAdapter(STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> SpeechEvent:
-        return await self._stt.recognize(buffer, language=language, conn_options=conn_options)
+        # retries are handled by STT.recognize on this adapter, don't multiply them
+        return await self._stt.recognize(
+            buffer, language=language, conn_options=replace(conn_options, max_retry=0)
+        )
 
     def stream(
         self,

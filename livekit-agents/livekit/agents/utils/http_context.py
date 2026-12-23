@@ -67,11 +67,12 @@ def _create_ssl_context() -> ssl.SSLContext:
 @functools.cache
 def _ssl_context_for(cafile: str | None, capath: str | None) -> ssl.SSLContext:
     if cafile or capath:
-        return ssl.create_default_context(cafile=cafile, capath=capath)
-
-    ctx = ssl.create_default_context()
-    if not _has_system_trust_store():
-        ctx.load_verify_locations(cafile=certifi.where())
+        ctx = ssl.create_default_context(cafile=cafile, capath=capath)
+    else:
+        ctx = ssl.create_default_context()
+        if not _has_system_trust_store():
+            ctx.load_verify_locations(cafile=certifi.where())
+    ctx.set_alpn_protocols(["http/1.1"])
     return ctx
 
 

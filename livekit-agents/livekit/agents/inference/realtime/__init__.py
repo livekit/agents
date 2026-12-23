@@ -1,3 +1,4 @@
+from . import meta as meta
 from .gemini_live_duplex import GeminiLiveDuplexModel, GeminiLiveDuplexSession
 from .gpt_live import (
     DecisionEventEnvelope,
