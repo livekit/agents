@@ -13,6 +13,7 @@ from livekit.agents import (
     NotGivenOr,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 
 from .log import logger
 
@@ -36,7 +37,10 @@ def _coalesce_with_deprecated(
 ) -> NotGivenOr[str]:
     # Prefer the new arg; fall back to the deprecated alias and warn only when it's used.
     if deprecated_value and not new_value:
-        logger.warning(f"`{deprecated_name}` is deprecated, use `{new_name}` instead")
+        logger.warning(
+            "Tavus option is deprecated; use the replacement option",
+            extra={"deprecated_option": deprecated_name, "replacement_option": new_name},
+        )
     return new_value or deprecated_value
 
 
@@ -44,7 +48,10 @@ def _deprecated_env(deprecated_name: str, new_name: str) -> str | None:
     # Read a deprecated env var, warning if it's set so callers migrate to `new_name`.
     value = os.getenv(deprecated_name)
     if value:
-        logger.warning(f"`{deprecated_name}` is deprecated, use `{new_name}` instead")
+        logger.warning(
+            "Tavus option is deprecated; use the replacement option",
+            extra={"deprecated_option": deprecated_name, "replacement_option": new_name},
+        )
     return value
 
 
@@ -214,14 +221,24 @@ class TavusAPI:
                     raise
                 logger.warning(
                     "failed to call tavus api",
-                    extra={"attempt": attempt + 1, "status_code": e.status_code},
+                    extra={
+                        "error_message": e.message,
+                        "retryable": e.retryable,
+                        "attempt": attempt + 1,
+                        "status_code": e.status_code,
+                    },
                 )
                 if attempt >= self._conn_options.max_retry:
                     raise
                 await asyncio.sleep(self._conn_options.retry_interval)
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 logger.warning(
-                    "failed to call tavus api", extra={"attempt": attempt + 1, "error": str(e)}
+                    "failed to call tavus api",
+                    extra={
+                        "attempt": attempt + 1,
+                        ATTR_LK_ERROR: str(e),
+                        ATTR_ERROR_TYPE: type(e).__name__,
+                    },
                 )
                 if attempt >= self._conn_options.max_retry:
                     raise APIConnectionError("Failed to call Tavus API after all retries") from e

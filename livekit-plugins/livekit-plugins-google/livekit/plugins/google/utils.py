@@ -170,7 +170,7 @@ class _GeminiJsonSchema:
 
     def _simplify(self, schema: dict[str, Any], refs_stack: tuple[str, ...]) -> None:
         for key in [k for k in schema if k not in self._ALLOWED_KEYS]:
-            logger.debug(f"dropping unsupported JSON Schema keyword: {key}")
+            logger.debug("dropped unsupported JSON Schema keyword", extra={"keyword": key})
             schema.pop(key, None)
 
         schema.pop("title", None)

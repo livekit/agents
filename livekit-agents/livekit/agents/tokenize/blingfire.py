@@ -14,6 +14,8 @@ __all__ = [
 
 # a danda, plus any closing quotes/brackets it ends, followed by whitespace
 _DANDA_BOUNDARY_RE = re.compile(r"[।॥][\"'”’»)]*(?=\s)")
+# a line break ends a sentence (e.g. bulleted/numbered lists without trailing punctuation)
+_NEWLINE_BOUNDARY_RE = re.compile(r"\r?\n")
 
 
 def _split_sentences(
@@ -24,10 +26,12 @@ def _split_sentences(
 
     _, offsets = blingfire.text_to_sentences_with_offsets(text)
 
-    # blingfire doesn't treat the danda ("।", "॥") used by Hindi, Bengali, etc. as a
-    # sentence terminator, so also end a sentence after a danda followed by whitespace
+    # blingfire doesn't treat the danda ("।", "॥") used by Hindi, Bengali, etc. or bare
+    # line breaks (e.g. unpunctuated lists) as sentence terminators, so include both
     ends = sorted(
-        {end for _, end in offsets} | {m.end() for m in _DANDA_BOUNDARY_RE.finditer(text)}
+        {end for _, end in offsets}
+        | {m.end() for m in _DANDA_BOUNDARY_RE.finditer(text)}
+        | {m.end() for m in _NEWLINE_BOUNDARY_RE.finditer(text)}
     )
 
     sentences: list[tuple[str, int, int]] = []
@@ -49,7 +53,7 @@ def _split_sentences(
         raw_sentence = text[start:]
         if retain_format:
             sentences.append((raw_sentence, start, len(text)))
-        elif sentence := raw_sentence.strip():
+        elif sentence := re.sub(r"\s*\n+\s*", " ", raw_sentence).strip():
             sentences.append((sentence, start, len(text)))
 
     return sentences

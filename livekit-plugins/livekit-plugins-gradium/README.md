@@ -83,3 +83,65 @@ The trade-off:
   an extra flush request, and a second preview if the words changed.
 - A sound the model does not transcribe (a breath, an "mm") while the VAD stays above the
   threshold does not keep the turn open.
+
+## Full-duplex TTS
+
+`FullDuplexTTS` speaks several voices together with Gradium's `full-duplex-tts` model. The speakers hear
+each other inside one session, so turn-taking and backchannels sound like a real conversation. The
+output is one mixed audio track, so it drops in wherever a TTS goes, including an `AgentSession`.
+
+The text picks its speaker with an inline `<speaker id="N">` tag. Text before the first tag goes
+to `speaker` (0 by default). Speaker IDs also accept single quotes or no quotes. Optional
+`</speaker>` tags are stripped, and the selected speaker continues until the next opening tag.
+
+```python
+from livekit.plugins import gradium
+
+tts = gradium.FullDuplexTTS(
+    voice_ids=["4SZHfMpw-p46Ywgs", "_6Aslh2DxfmnRLmP"],  # speaker 0, speaker 1
+    extra_json_config=gradium.FullDuplexTTSJsonConfig(turn_gap=4),
+)
+
+script = (
+    '<speaker id="0">So, chess. I keep losing to kids who move instantly,[[ha]] and then type gg. '
+    '<speaker id="1">[playful] That is the **most** humbling hobby you could pick.'
+)
+async for audio in tts.synthesize(script):
+    ...
+```
+
+Behind an LLM, tell the model to start each speaker's part with its tag. Gradium's
+[conversation tags](https://docs.gradium.ai/guides/conversation-tags) include listener reactions
+such as `[[oh wow]]`, emotions such as `[whispering]` or `[dramatic:1.5]`, `[laughter]`,
+`**stressed**` words and `<break time="1s"/>`. See the
+[Full-Duplex TTS guide](https://docs.gradium.ai/guides/full-duplex-tts) for how to write lines that
+sound natural.
+
+To let the LLM add emotions, sounds, pauses, and stress with LiveKit's `<expr>` markers, include
+`tts.markup.llm_instructions()` in your agent's instructions. `AgentSession(expressive=True)`
+does not inject these instructions for `FullDuplexTTS`. Gradium converts the markers in both
+`synthesize()` and `stream()`. If your prompt also uses Gradium's native `**stress**`
+markers, keep only the emoji filter so the Markdown filter doesn't strip them.
+
+```python
+from livekit.agents import Agent, AgentSession
+
+agent = Agent(
+    instructions='Write a dialogue. Start each speaker turn with <speaker id="0"> or '
+    '<speaker id="1">.\n\n' + (tts.markup.llm_instructions() or ""),
+)
+session = AgentSession(tts=tts, tts_text_transforms=["filter_emoji"])
+```
+
+Set `tts_text_transforms=None` to disable both text filters.
+
+- One `synthesize` call or one stream instance is one Gradium session. For streaming, call
+  `end_input()` after the script and create a fresh stream for each segment. Each stream starts with
+  the configured `speaker`. Add a speaker tag to select a different opening speaker.
+- Provide two or three voices. Speaker 0 is the first voice.
+- Omit `separate_output_streams` or set it to `False` in `extra_json_config`. Other values raise
+  `ValueError` because `FullDuplexTTS` emits one mixed track.
+- A misspelled emotion is skipped silently. Pass `log_level="warning"` to get the server's warning
+  in the `livekit.plugins.gradium` logger.
+- Use aligned transcripts (`use_tts_aligned_transcript=True`) so the speaker tags don't appear in
+  the transcription.

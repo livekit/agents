@@ -361,7 +361,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected Murf AI message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Murf AI message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 data = json.loads(msg.data)

@@ -30,6 +30,43 @@ _IMAGE_BYTES = b"fake image bytes"
 
 
 @pytest.mark.parametrize(
+    ("trailing_text", "inject_dummy", "expected_roles", "expected_text"),
+    [
+        ("", True, ["user", "model", "user"], "."),
+        ("", False, ["user", "model"], "What name should I use?"),
+        ("Avery", True, ["user", "model", "user"], "Avery"),
+    ],
+)
+def test_google_trailing_user_turn(
+    trailing_text: str, inject_dummy: bool, expected_roles: list[str], expected_text: str
+) -> None:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=["I need a taxi."])
+    chat_ctx.add_message(role="assistant", content=["What name should I use?"])
+    chat_ctx.add_message(role="user", content=[trailing_text])
+
+    turns, _ = chat_ctx.to_provider_format(format="google", inject_dummy_user_message=inject_dummy)
+
+    assert [turn["role"] for turn in turns] == expected_roles
+    assert turns[-1]["parts"] == [{"text": expected_text}]
+
+
+@pytest.mark.parametrize(("output_name", "expected_name"), [("", "lookup"), ("custom", "custom")])
+def test_google_function_response_name(output_name: str, expected_name: str) -> None:
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content="Check status")
+    chat_ctx.insert(FunctionCall(call_id="c1", name="lookup", arguments="{}"))
+    chat_ctx.insert(FunctionCallOutput(call_id="c1", name=output_name, output="42", is_error=False))
+
+    turns, _ = chat_ctx.to_provider_format(format="google")
+
+    call = turns[-2]["parts"][0]["function_call"]
+    response = turns[-1]["parts"][0]["function_response"]
+    assert call["id"] == response["id"] == "c1"
+    assert response["name"] == expected_name
+
+
+@pytest.mark.parametrize(
     ("mime_type", "expected_format"),
     [
         ("image/jpeg", "jpeg"),

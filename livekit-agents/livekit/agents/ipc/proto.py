@@ -22,6 +22,7 @@ class InitializeRequest:
     # if ping is higher than this, process is considered unresponsive
     high_ping_threshold: float = 0
     http_proxy: str = ""  # empty = None
+    http_proxy_from_env: bool = False
 
     def write(self, b: io.BytesIO) -> None:
         channel.write_bool(b, self.asyncio_debug)
@@ -29,6 +30,7 @@ class InitializeRequest:
         channel.write_float(b, self.ping_timeout)
         channel.write_float(b, self.high_ping_threshold)
         channel.write_string(b, self.http_proxy)
+        channel.write_bool(b, self.http_proxy_from_env)
 
     def read(self, b: io.BytesIO) -> None:
         self.asyncio_debug = channel.read_bool(b)
@@ -36,6 +38,7 @@ class InitializeRequest:
         self.ping_timeout = channel.read_float(b)
         self.high_ping_threshold = channel.read_float(b)
         self.http_proxy = channel.read_string(b)
+        self.http_proxy_from_env = channel.read_bool(b)
 
 
 @dataclass
@@ -262,6 +265,47 @@ class JoinTiming:
         self.timing.ParseFromString(channel.read_bytes(b))
 
 
+@dataclass
+class CreateJobTokenRequest:
+    """sent by the subprocess to the main process to get a token for its job with the
+    given claims (JSON); the main process asks the server with CreateJobTokenRequest"""
+
+    MSG_ID: ClassVar[int] = 13
+    request_id: str = ""
+    claims: str = ""
+
+    def write(self, b: io.BytesIO) -> None:
+        channel.write_string(b, self.request_id)
+        channel.write_string(b, self.claims)
+
+    def read(self, b: io.BytesIO) -> None:
+        self.request_id = channel.read_string(b)
+        self.claims = channel.read_string(b)
+
+
+@dataclass
+class CreateJobTokenResponse:
+    """response to a CreateJobTokenRequest; error is set when no token was created"""
+
+    MSG_ID: ClassVar[int] = 14
+    request_id: str = ""
+    token: str = ""
+    expires_at: int = 0  # unix seconds
+    error: str = ""
+
+    def write(self, b: io.BytesIO) -> None:
+        channel.write_string(b, self.request_id)
+        channel.write_string(b, self.token)
+        channel.write_long(b, self.expires_at)
+        channel.write_string(b, self.error)
+
+    def read(self, b: io.BytesIO) -> None:
+        self.request_id = channel.read_string(b)
+        self.token = channel.read_string(b)
+        self.expires_at = channel.read_long(b)
+        self.error = channel.read_string(b)
+
+
 IPC_MESSAGES = {
     InitializeRequest.MSG_ID: InitializeRequest,
     InitializeResponse.MSG_ID: InitializeResponse,
@@ -276,4 +320,6 @@ IPC_MESSAGES = {
     ShutdownRequestAck.MSG_ID: ShutdownRequestAck,
     ShuttingDown.MSG_ID: ShuttingDown,
     JoinTiming.MSG_ID: JoinTiming,
+    CreateJobTokenRequest.MSG_ID: CreateJobTokenRequest,
+    CreateJobTokenResponse.MSG_ID: CreateJobTokenResponse,
 }

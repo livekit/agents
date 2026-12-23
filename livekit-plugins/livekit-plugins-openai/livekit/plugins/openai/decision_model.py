@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from pydantic import ValidationError
 
 import openai
+from livekit import rtc
 from livekit.agents import (
     APIConnectionError,
     APIError,
@@ -103,6 +104,7 @@ class DecisionModel(llm.DecisionModel):
         decisions: Mapping[str, Decision],
         conn_options: APIConnectOptions,
         extra_headers: Mapping[str, str],
+        audio: rtc.AudioFrame | None = None,
     ) -> DecisionResponse:
         names = list(decisions)
         try:

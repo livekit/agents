@@ -8,7 +8,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -156,7 +156,9 @@ def test_update_options_warns_when_server_td_would_flip(
         session.update_options(turn_detection=changed_to)
 
     assert warns is any(
-        r.levelno == logging.WARNING and "resolved at session start" in r.getMessage()
+        r.levelno == logging.WARNING
+        and "changing session turn detection does not change server-side realtime turn detection"
+        == r.getMessage()
         for r in caplog.records
     )
 
@@ -328,9 +330,13 @@ class _TracingAudioOutput(FakeAudioOutput):
 
 
 async def _start_speech(
-    session: AgentSession, model: FakeRealtimeModel
+    session: AgentSession,
+    model: FakeRealtimeModel,
+    *,
+    text: str = "the weather today is",
+    then: str | None = None,
 ) -> tuple[utils.aio.Chan[rtc.AudioFrame], utils.aio.Chan[str]]:
-    """Drive one assistant generation and leave it mid-playout."""
+    """Drive one assistant generation and leave it mid-playout, with ``then`` a second message."""
     session.generate_reply()
     for _ in range(50):
         if model.active_session._reply_futs:
@@ -353,9 +359,24 @@ async def _start_speech(
             modalities=modalities,
         )
     )
+    if then is not None:
+        then_text, then_audio = utils.aio.Chan[str](), utils.aio.Chan[rtc.AudioFrame]()
+        then_text.send_nowait(then)
+        then_audio.send_nowait(_audio_frame(0.1))
+        then_text.close()
+        then_audio.close()
+        message_ch.send_nowait(
+            llm.MessageGeneration(
+                message_id="msg-2",
+                text_stream=then_text,
+                audio_stream=then_audio,
+                modalities=modalities,
+            )
+        )
     message_ch.close()
     function_ch.close()
-    text_ch.send_nowait("the weather today is")
+    if text:
+        text_ch.send_nowait(text)
     audio_ch.send_nowait(
         rtc.AudioFrame(
             data=b"\x00\x00" * 2400, sample_rate=24000, num_channels=1, samples_per_channel=2400
@@ -473,6 +494,161 @@ async def test_the_model_speaks_over_a_caller_who_is_still_talking() -> None:
 
         audio_ch.close()
         text_ch.close()
+
+
+@pytest.mark.parametrize(
+    ("caller", "cut_off"),
+    [("silent", False), ("still speaking", True), ("spoke and stopped", True)],
+)
+async def test_overlapping_speech_a_caller_turn_started_over_was_cut_off(
+    caller: str, cut_off: bool
+) -> None:
+    """The model keeps talking when the caller starts a turn, so it never marks the cut itself."""
+    model = FakeRealtimeModel(capabilities=fake_capabilities(supports_overlapping_speech=True))
+
+    async with AgentSession(llm=model, aec_warmup_duration=None) as session:
+        session.output.audio = _TracingAudioOutput()
+        await session.start(Agent(instructions="be concise"))
+        audio_ch, text_ch = await _start_speech(session, model)
+        speech = session.current_speech
+        assert speech is not None
+        if caller != "silent":
+            model.active_session.emit("input_speech_started", llm.InputSpeechStartedEvent())
+        if caller == "spoke and stopped":
+            model.active_session.emit(
+                "input_speech_stopped",
+                llm.InputSpeechStoppedEvent(user_transcription_enabled=False),
+            )
+        audio_ch.close()
+        text_ch.close()
+        await asyncio.wait_for(speech.wait_for_playout(), 5)
+
+        (message,) = speech.chat_items
+        assert isinstance(message, llm.ChatMessage)
+        assert message.interrupted is cut_off
+
+
+async def _noted_speech(
+    model: FakeRealtimeModel,
+    *,
+    text: str,
+    then: str | None = None,
+    cut: str,
+    result_after_generation: bool = False,
+) -> AsyncMock:
+    """Play one speech with a result the user must hear, cut off by the caller or the framework."""
+    async with AgentSession(llm=model, aec_warmup_duration=None) as session:
+        session.output.audio = _TracingAudioOutput()
+        await session.start(Agent(instructions="be concise"))
+        output = llm.FunctionCallOutput(call_id="c1", output="FAILED", is_error=False)
+        assert session._activity is not None
+        if not result_after_generation:
+            session._activity._unheard_results.add([output])
+        update = model.active_session._send_unheard_results_note = AsyncMock()  # type: ignore[method-assign]
+        audio_ch, text_ch = await _start_speech(session, model, text=text, then=then)
+        if result_after_generation:
+            output.created_at = time.time()
+            session._activity._unheard_results.add([output])
+        speech = session.current_speech
+        assert speech is not None
+        if cut == "caller":
+            model.active_session.emit("input_speech_started", llm.InputSpeechStartedEvent())
+        else:
+            speech.interrupt()
+        audio_ch.close()
+        text_ch.close()
+        await asyncio.wait_for(speech.wait_for_playout(), 5)
+        return update
+
+
+async def test_a_realtime_speech_the_caller_cut_off_is_noted_as_one_reply() -> None:
+    model = FakeRealtimeModel(capabilities=fake_capabilities(supports_overlapping_speech=True))
+    update = await _noted_speech(
+        model, text="The cancellation", then="didn't go through.", cut="caller"
+    )
+    (_, note) = update.call_args.args
+    assert '"FAILED"' in note and 'They heard up to: "The cancellation didn\'t go through."' in note
+
+
+async def test_a_realtime_speech_cut_off_before_a_word_is_noted() -> None:
+    update = await _noted_speech(FakeRealtimeModel(), text="", cut="framework")
+    (_, note) = update.call_args.args
+    assert "They heard none of that reply." in note
+
+
+async def test_a_realtime_speech_generated_before_a_result_is_not_about_it() -> None:
+    """It may still be playing when the result arrives, but it was not generated with it."""
+    update = await _noted_speech(
+        FakeRealtimeModel(), text="", cut="framework", result_after_generation=True
+    )
+    update.assert_not_called()
+
+
+async def test_a_realtime_reply_is_judged_by_its_own_generation_only() -> None:
+    """A tool follow-up reuses its speech handle, whose earlier message played in full."""
+    model = FakeRealtimeModel()
+    async with AgentSession(llm=model, aec_warmup_duration=None) as session:
+        session.output.audio = _TracingAudioOutput()
+        await session.start(Agent(instructions="be concise"))
+        output = llm.FunctionCallOutput(call_id="c1", output="FAILED", is_error=False)
+        assert session._activity is not None
+        session._activity._unheard_results.add([output])
+        send = model.active_session._send_unheard_results_note = AsyncMock()  # type: ignore[method-assign]
+        audio_ch, text_ch = await _start_speech(session, model, text="")
+        speech = session.current_speech
+        assert speech is not None
+        speech._item_added([llm.ChatMessage(role="assistant", content=["I'll check."])])
+        speech.interrupt()
+        audio_ch.close()
+        text_ch.close()
+        await asyncio.wait_for(speech.wait_for_playout(), 5)
+
+        (_, note) = send.call_args.args
+        assert "They heard none of that reply." in note
+
+
+async def test_a_realtime_reply_interrupted_before_the_model_answers_is_noted() -> None:
+    model = FakeRealtimeModel()
+    async with AgentSession(llm=model, aec_warmup_duration=None) as session:
+        session.output.audio = _TracingAudioOutput()
+        await session.start(Agent(instructions="be concise"))
+        output = llm.FunctionCallOutput(call_id="c1", output="FAILED", is_error=False)
+        assert session._activity is not None
+        session._activity._unheard_results.add([output])
+        send = model.active_session._send_unheard_results_note = AsyncMock()  # type: ignore[method-assign]
+        speech = session.generate_reply()
+        for _ in range(50):
+            if model.active_session._reply_futs:
+                break
+            await asyncio.sleep(0)
+        speech.interrupt()
+        await asyncio.wait_for(speech.wait_for_playout(), 5)
+
+        (_, note) = send.call_args.args
+        assert "They heard none of that reply." in note
+
+
+async def test_a_final_delegated_response_is_a_result_the_user_must_hear() -> None:
+    from livekit.agents.llm.delegation import _DelegatedResponse
+
+    model = FakeRealtimeModel()
+    async with AgentSession(llm=model, aec_warmup_duration=None) as session:
+        await session.start(Agent(instructions="be concise"))
+        assert session._activity is not None
+        for final in (False, True):
+            model.active_session.emit(
+                "_delegated_response",
+                _DelegatedResponse(
+                    delegation_id="d1",
+                    provider="openai",
+                    model="m",
+                    started_at=0,
+                    ended_at=1,
+                    text="The cancellation failed.",
+                    final=final,
+                ),
+            )
+            assert bool(session._activity._unheard_results) is final
 
 
 async def test_a_model_that_cannot_overlap_still_waits_the_caller_out() -> None:

@@ -497,7 +497,7 @@ async def test_reuse_session_across_handoff(model_factory: Callable[[], llm.Real
             reply_time = loop.time() - t0
             text = await asyncio.wait_for(_collect_text(gen), timeout=15)
 
-            assert "4" in text
+            assert "4" in text or "four" in text.lower()
             print(f"{label} handoff time: {handoff_time:.3f}s, reply time: {reply_time:.3f}s")
             timings.append((label, handoff_time, reply_time))
         finally:
