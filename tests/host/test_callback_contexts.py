@@ -10,7 +10,7 @@ import gzip
 import json
 import logging
 import threading
-from collections.abc import AsyncIterable, AsyncIterator, Callable
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from typing import TypedDict
@@ -48,11 +48,13 @@ from livekit.agents.a2a import A2ASessionContext, RemoteAgent
 from livekit.agents.llm import ChatContext, ChatMessage
 from livekit.agents.storage import ContextStore, Storage, Thread, TooLarge
 from livekit.agents.types import FlushSentinel
+from livekit.agents.voice import room_io
 from livekit.agents.voice.events import ConversationItemAddedEvent
 from livekit.protocol import agent as agent_proto
 from tests.fakes import (
     FakeAudioInput,
     FakeAudioOutput,
+    FakeDuplex,
     FakeLLM,
     FakeSTT,
     FakeTTS,
@@ -108,6 +110,35 @@ async def test_callbacks_run_on_the_callers_loop_with_its_context_vars() -> None
         for callback in ("instructions", "instructions", "tool")
         for label in ("first", "second")
     )
+
+
+def test_a_duplex_model_built_with_no_running_loop_opens_in_the_starts_context() -> None:
+    """A duplex model built with no running loop, as at import, opens its session on the loop
+    that started the session."""
+    model = FakeDuplex()
+    agent = Agent(instructions="Help.", llm=model)
+
+    async def start() -> None:
+        async with VoiceSession() as session:
+            await session.start(agent)
+
+    asyncio.run(start())
+
+    assert len(model.sessions) == 1
+
+
+def test_a_handoff_to_an_agent_built_with_no_running_loop_opens_its_duplex_model() -> None:
+    """An agent built with no running loop, as at import, takes the call it is handed."""
+    model = FakeDuplex()
+    second = Agent(instructions="Book.", llm=model)
+
+    async def hand_off() -> None:
+        async with VoiceSession() as session:
+            await session.start(Agent(instructions="Help.", llm=FakeDuplex()))
+            session.update_agent(second)
+            await until(lambda: model.sessions, "the second agent's model never opened")
+
+    asyncio.run(hand_off())
 
 
 async def test_a_node_generator_is_pulled_in_the_context_its_node_ran_in() -> None:
@@ -1051,6 +1082,114 @@ async def test_a_native_warning_carries_the_thread_the_sessions_storage_resolved
     assert getattr(record, "lk.thread_id", None) == (thread_id if bound else None)
     # A session is a call with or without a job or a thread.
     assert getattr(record, "lk.channel", None) == "voice"
+
+
+class ClosingProcessor(rtc.FrameProcessor[rtc.AudioFrame]):
+    """An application's processor, logging as the session's closed callback closes it."""
+
+    @property
+    def enabled(self) -> bool:
+        return True
+
+    @enabled.setter
+    def enabled(self, value: bool) -> None: ...
+
+    def _process(self, frame: rtc.AudioFrame) -> rtc.AudioFrame:
+        return frame
+
+    def _close(self) -> None:
+        logging.getLogger("test.session").warning("closing")
+
+
+class BrokenToolset(llm.Toolset):
+    async def setup(self) -> BrokenToolset:
+        raise ValueError("setup probe")
+
+
+@pytest.fixture
+async def session_store(thread_storage: Storage) -> AsyncIterator[tuple[ContextStore, Thread]]:
+    """A store bound to a thread of its own, which a session's storage resolves; and the thread."""
+    thread_id = (await thread_storage.threads.create_thread()).thread_id
+    activation = await _core._core_ContextStores(thread_storage.threads).bound(thread_id, "desk")
+    thread = Thread(thread_storage, thread_id, partition_key="desk")
+    store = ContextStore(activation=activation, thread=thread)
+    yield store, thread
+    store._close()
+
+
+@pytest.fixture
+def thread_logs(caplog: pytest.LogCaptureFixture) -> Iterator[Callable[[], dict[str, object]]]:
+    """The `lk.thread_id` of each line logged so far, by its message's first line."""
+    from livekit.agents.log import _GlobalLogFieldsFilter
+
+    def read() -> dict[str, object]:
+        _core.flush_logs()
+        return {
+            r.getMessage().splitlines()[0]: getattr(r, "lk.thread_id", None) for r in caplog.records
+        }
+
+    fields = _GlobalLogFieldsFilter()
+    caplog.handler.addFilter(fields)
+    yield read
+    caplog.handler.removeFilter(fields)
+
+
+@pytest.mark.parametrize("caller", [None, "AT_caller"])
+async def test_the_caller_of_start_continues_in_the_sessions_thread(
+    collector: Collector,
+    session_store: tuple[ContextStore, Thread],
+    thread_logs: Callable[[], dict[str, object]],
+    caller: str | None,
+) -> None:
+    """The code after `start()` runs under the session's span and in its thread, over the thread
+    it called from. So does the session's closed callback."""
+    store, thread = session_store
+    logger = logging.getLogger("test.session")
+    telemetry._activate(None, caller)
+    session = VoiceSession(llm=FakeLLM(["ok"]), thread=thread, context=store.bind())
+    logger.warning("before")
+    await session.start(
+        Agent(instructions="Help."),
+        room_options=room_io.RoomOptions(
+            audio_input=room_io.AudioInputOptions(noise_cancellation=ClosingProcessor())
+        ),
+    )
+    logger.warning("after")
+    with collector.tracer.start_as_current_span("app.after"):
+        pass
+    await session.aclose()
+
+    logged = thread_logs()
+    assert (logged["before"], logged["after"]) == (caller, thread.id)
+    assert logged["closing"] == thread.id
+    await collector.exported("app.after", "agent_session")
+    [after] = [s for s in collector.spans.values() if s["name"] == "app.after"]
+    assert _thread_of(after) == thread.id
+    assert collector.parents_of("app.after") == {"agent_session"}
+
+
+@pytest.mark.parametrize("caller", [None, "AT_caller"])
+async def test_a_start_that_fails_after_its_storage_opened_logs_the_sessions_thread(
+    session_store: tuple[ContextStore, Thread],
+    thread_logs: Callable[[], dict[str, object]],
+    caller: str | None,
+) -> None:
+    """The failure's own line and the cleanup it runs name the thread the storage resolved, not
+    the caller's."""
+    store, thread = session_store
+    telemetry._activate(None, caller)
+    session = VoiceSession(llm=FakeLLM(["ok"]), thread=thread, context=store.bind())
+    with pytest.raises(Exception, match="setup probe"):
+        await session.start(
+            Agent(instructions="Help.", tools=[BrokenToolset(id="broken")]),
+            room_options=room_io.RoomOptions(
+                audio_input=room_io.AudioInputOptions(noise_cancellation=ClosingProcessor())
+            ),
+        )
+    logged = thread_logs()
+    [failure] = [m for m in logged if m.startswith("the session could not start")]
+    assert logged[failure] == thread.id
+    assert logged["closing"] == thread.id
 
 
 async def test_a_native_warning_from_a_synchronously_started_task_carries_the_jobs_thread(
