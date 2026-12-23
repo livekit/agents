@@ -874,6 +874,30 @@ async def test_new_user_messages_are_all_sent_in_order(connect) -> None:
     await s.on_response_begin(1)
 
 
+@pytest.mark.parametrize("change", ["replaced", "edited"])
+async def test_unsent_user_message_follows_the_latest_context(connect, change: str) -> None:
+    h = connect()
+    s = h.session
+    await s.update_chat_ctx(llm.ChatContext.empty())
+    ctx = llm.ChatContext.empty()
+    staged = ctx.add_message(role="user", content="My order number is 42.")
+    await s.update_chat_ctx(ctx)
+
+    ctx = llm.ChatContext.empty()
+    if change == "replaced":
+        ctx.add_message(role="user", content="My order number is 24.")
+    else:
+        ctx.add_message(role="user", content="My order number is 24.", id=staged.id)
+    await s.update_chat_ctx(ctx)
+    s.generate_reply()
+    await tick()
+
+    assert h.sent_named("send_text") == [
+        {"text": "My order number is 24.", "trigger": TriggerMode.IMMEDIATE},
+    ]
+    await s.on_response_begin(1)
+
+
 async def test_say_sends_direct_speech_and_joins_streamed_text(connect) -> None:
     h = connect()
     s = h.session

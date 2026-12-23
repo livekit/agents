@@ -285,7 +285,7 @@ class RealtimeSession(
         self._last_turn_id: int | None = None
         self._open_requests: deque[asyncio.Future[GenerationCreatedEvent]] = deque()
         self._pending_uninterruptable: bool = False
-        self._pending_user_text: list[str] = []
+        self._pending_user_text: dict[str, str] = {}
 
         self._speech_starting_at: float | None = None
         self._user_turn_started_at: float | None = None
@@ -343,16 +343,22 @@ class RealtimeSession(
                 "Deepslate cannot load existing chat history, the session starts without it"
             )
 
+        pending_user_text: dict[str, str] = {}
         for item in chat_ctx.items:
-            if item.id not in existing_ids:
-                if item.type == "message" and item.role == "user" and not starting_history:
-                    if text := item.text_content:
-                        self._pending_user_text.append(text)
-                elif item.type == "function_call_output":
-                    if item.call_id not in self._outstanding_tool_calls:
-                        continue
-                    self._outstanding_tool_calls.remove(item.call_id)
-                    await self._session.send_tool_response(item.call_id, item.output)
+            if item.type != "message" or item.role != "user":
+                continue
+            is_new = item.id not in existing_ids and not starting_history
+            if (is_new or item.id in self._pending_user_text) and (text := item.text_content):
+                pending_user_text[item.id] = text
+        self._pending_user_text = pending_user_text
+
+        for item in chat_ctx.items:
+            if item.type != "function_call_output" or item.id in existing_ids:
+                continue
+            if item.call_id not in self._outstanding_tool_calls:
+                continue
+            self._outstanding_tool_calls.remove(item.call_id)
+            await self._session.send_tool_response(item.call_id, item.output)
 
         self._chat_ctx = chat_ctx.copy()
 
@@ -533,7 +539,8 @@ class RealtimeSession(
 
         async def submit() -> None:
             await self._session.initialize()
-            pending, self._pending_user_text = self._pending_user_text, []
+            pending = list(self._pending_user_text.values())
+            self._pending_user_text = {}
             if pending:
                 for text in pending[:-1]:
                     await self._session.send_text(text, trigger=TriggerMode.NO_TRIGGER)
