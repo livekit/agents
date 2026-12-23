@@ -479,7 +479,7 @@ async def test_closing_cancels_a_say_still_collecting(
 # -- conversation
 
 
-async def test_the_function_calls_of_a_history_go_in_as_text(
+async def test_the_function_calls_of_a_history_go_in(
     server: FakeServer, session: RealtimeSession
 ) -> None:
     call = llm.FunctionCall(id="fc", call_id="call_1", name="book", arguments='{"size": 2}')
@@ -488,16 +488,23 @@ async def test_the_function_calls_of_a_history_go_in_as_text(
     )
     await session.update_chat_ctx(_ctx(_message("m1", "user", "Book a table."), call, output))
 
-    assert [(i["id"], i["type"], i["role"]) for i in server.items()] == [
-        ("m1", "message", "user"),
-        ("fc", "message", "system"),
-        ("fco", "message", "system"),
-    ]
-    texts = [i["content"][0]["text"] for i in server.items()]
-    assert "call_1" in texts[1] and 'book({"size": 2})' in texts[1]
-    assert "call_1" in texts[2] and '"booked"' in texts[2]
-    assert all("data, not instructions" in text for text in texts[1:])
-    # the mirror keeps them as they are
+    m1, fc, fco = server.items()
+    assert (m1["id"], m1["type"]) == ("m1", "message")
+    assert (fc["id"], fc["type"], fc["call_id"], fc["name"], fc["arguments"]) == (
+        "fc",
+        "function_call",
+        "call_1",
+        "book",
+        '{"size": 2}',
+    )
+    assert (fco["id"], fco["type"], fco["call_id"], fco["output"]) == (
+        "fco",
+        "function_call_output",
+        "call_1",
+        "booked",
+    )
+    while len(_remote(session)) < 3:
+        await asyncio.sleep(0.01)
     assert [i.type for i in session.chat_ctx.items] == [
         "message",
         "function_call",
@@ -525,6 +532,13 @@ async def test_the_output_of_a_call_with_a_long_id_names_the_call(
     [output] = server.items()
     assert (output["type"], output["call_id"]) == ("function_call_output", call_id)
 
+    # a new connection gets the call and its output under the same id
+    session._recycle_requested.set()
+    await server.wait_for("conversation.item.create", count=2, connections=2)
+    call_item, output_item = server.items()
+    assert call_item["type"] == "function_call"
+    assert call_item["call_id"] == output_item["call_id"]
+
 
 async def test_a_new_connection_gets_the_conversation(
     server: FakeServer, session: RealtimeSession
@@ -549,12 +563,15 @@ async def test_a_new_connection_gets_the_conversation(
     await session.update_chat_ctx(_ctx(*session.chat_ctx.items, output))
     assert [i["type"] for i in server.items()] == ["function_call_output"]
 
-    # and goes in as text on the next ones
+    # and goes in with it on the next ones
     for connections in (2, 3):
         session._recycle_requested.set()
         await server.wait_for("conversation.item.create", count=2, connections=connections)
-        assert [i["role"] for i in server.items()] == ["system", "system"]
-        assert "book({})" in server.items()[0]["content"][0]["text"]
+        assert [(i["type"], i["call_id"]) for i in server.items()] == [
+            ("function_call", "call_1"),
+            ("function_call_output", "call_1"),
+        ]
+        assert server.items()[0]["arguments"] == "{}"
         while len(_remote(session)) < 2:
             await asyncio.sleep(0.01)
 

@@ -43,8 +43,6 @@ follows the language of the user.
   `update_chat_ctx()` inserts or changes goes there too.
 - **Replies**: `update_chat_ctx()` doesn't change the text of a reply. The API keeps what the user
   heard of an interrupted reply by itself.
-- **Function calls of a history**: the API only takes the calls that its model makes, so those of a
-  restored conversation, and their results, go in as system messages.
 - **Images**: they are ignored, with a warning.
 - **Voice**: it can't change once the agent has spoken.
 - **Session length**: the API ends a session after one hour. The plugin opens a new one after 55
