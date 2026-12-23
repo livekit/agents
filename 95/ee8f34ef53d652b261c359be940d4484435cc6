@@ -1,0 +1,23 @@
+rust/crates/lk-agents-inference/src/fallback/machine.rs
+  s_67af7094741da9::t_cf354a30158d93 39
+rust/crates/lk-agents-inference/src/fallback/stt.rs
+  s_67af7094741da9::t_904fb45a0b9a32 713-718
+rust/crates/lk-agents-inference/src/fallback/stt_tests.rs
+  s_67af7094741da9::t_eca8c7d7ac16a5 286-287,309,410-446
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "95ee8f34ef53d652b261c359be940d4484435cc6",
+  "prompts": {},
+  "sessions": {
+    "s_67af7094741da9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a4e1-261b-7951-a104-e9459d3b4802",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
