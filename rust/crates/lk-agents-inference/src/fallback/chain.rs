@@ -37,16 +37,6 @@ pub trait Backend: Send + Sync + 'static {
 
     fn resource_id(&self) -> ResourceId;
 
-    /// A probe that needs this request's live input cannot outlive it.
-    fn live_input_stop(_req: &Self::Req) -> Option<&CancellationToken> {
-        None
-    }
-
-    /// A replacement would receive no more input and could hide the previous failure.
-    fn input_drained(_req: &Self::Req) -> bool {
-        false
-    }
-
     /// `conn` was rewritten by [`conn_options_for_attempt`](crate::fallback::conn_options_for_attempt); pass it verbatim.
     async fn open(
         &self,
@@ -85,8 +75,12 @@ pub(crate) struct ChainCall {
 
 pub enum Attempt<T> {
     Served(T),
-    /// A live provider made progress. The next attempt continues with new input.
-    FailedAfterProgress(ProviderError),
+    /// A live stream failed with input still arriving: the next attempt takes the input from here,
+    /// replaying nothing. `progressed` restarts the entry's retries.
+    Disconnected {
+        error: ProviderError,
+        progressed: bool,
+    },
     Failed {
         error: ProviderError,
         /// Whether anything reached the consumer before the failure; prevents replay.
@@ -117,7 +111,6 @@ struct ChainState {
 /// A recovery probe or attempt in flight; it settles when its work ends, finished or dropped.
 #[derive(Debug)]
 struct Probe {
-    closed: CancellationToken,
     task: OwnedTask,
 }
 
@@ -317,9 +310,7 @@ impl<B: Backend> FallbackChain<B> {
         let effects = request.handle(ChainEvent::Wake, started).into();
         let recover_conn = conn_options_for_attempt(&caller_conn, &self.policy);
         for index in recovery_order {
-            if !self.is_available(index)
-                && (B::live_input_stop(req).is_none() || !request.will_attempt(index))
-            {
+            if !self.is_available(index) {
                 self.try_recovery(index, slot, req, &recover_conn, deadline);
             }
         }
@@ -335,7 +326,6 @@ impl<B: Backend> FallbackChain<B> {
             effects,
             active: None,
             served: None,
-            pending_report: None,
         })
     }
 
@@ -376,7 +366,7 @@ impl<B: Backend> FallbackChain<B> {
         let mut statuses = self.status.lock();
         let active = &mut statuses.backends[index].active;
         active.retain(|probe| !probe.task.is_finished());
-        active.push(Probe { task, closed: self.stop.clone() });
+        active.push(Probe { task });
     }
 
     /// Unless a live probe is already on `slot`.
@@ -389,10 +379,10 @@ impl<B: Backend> FallbackChain<B> {
         deadline: Option<Ts>,
     ) {
         if self.stop.is_cancelled() || deadline.is_some_and(|at| self.clock.now() >= at) {
+            // `tts:218-220,499-502`. Nothing would cancel a probe started from here.
             return;
         }
         let Some(generation) = self.free_probe_slot(index, slot) else { return };
-        let closed = B::live_input_stop(req).unwrap_or(&self.stop).clone();
         let probe = RecoveryProbe {
             backend: Arc::clone(&self.entries[index]),
             label: self.labels[index].clone(),
@@ -408,17 +398,14 @@ impl<B: Backend> FallbackChain<B> {
             generation,
         };
         let task = self.spawner.spawn(probe.run());
-        self.register_probe(index, slot, generation, Probe { closed, task });
+        self.register_probe(index, slot, generation, task);
     }
 
     /// The entry's probe generation, when the entry is open and `slot` has no live probe.
     fn free_probe_slot(&self, index: usize, slot: RecoveryMode) -> Option<u64> {
         let s = self.status.lock();
         let status = s.backends.get(index).filter(|status| !status.closed)?;
-        if status.recovery[slot as usize]
-            .as_ref()
-            .is_some_and(|p| !p.closed.is_cancelled() && !p.task.is_finished())
-        {
+        if status.recovery[slot as usize].as_ref().is_some_and(|p| !p.task.is_finished()) {
             return None;
         }
         Some(s.health.probe_generation(status.resource))
@@ -426,20 +413,16 @@ impl<B: Backend> FallbackChain<B> {
 
     /// A probe whose entry closed or whose generation went stale while it spawned is still owned
     /// by the entry, but no longer holds `slot`.
-    fn register_probe(&self, index: usize, slot: RecoveryMode, generation: u64, probe: Probe) {
+    fn register_probe(&self, index: usize, slot: RecoveryMode, generation: u64, task: OwnedTask) {
         let mut s = self.status.lock();
         let stale = s.backends.get(index).is_some_and(|status| {
             status.closed || s.health.probe_generation(status.resource) != generation
         });
         if let Some(status) = s.backends.get_mut(index) {
             if stale {
-                status.active.push(probe);
-            } else if let Some(previous) = status.recovery[slot as usize].replace(probe)
-                && !previous.task.is_finished()
-            {
-                // A previous request may still be closing its cancelled probe.
-                status.active.retain(|p| !p.task.is_finished());
-                status.active.push(previous);
+                status.active.push(Probe { task });
+            } else {
+                status.recovery[slot as usize] = Some(Probe { task });
             }
         }
     }
@@ -536,8 +519,6 @@ struct ChainRun<'c, B: Backend, T, S> {
     active: Option<RunningAttempt<T, S>>,
     /// The served value with its entry and selection id, until the machine finishes.
     served: Option<(T, usize, u64)>,
-    /// Live input may end during backoff before the next attempt can start.
-    pending_report: Option<usize>,
 }
 
 impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T, S> {
@@ -564,14 +545,6 @@ impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T
                 FallbackChainEffect::Finished(result) => return self.finish(result),
                 FallbackChainEffect::WakeAt(at) => self.sleep_until(at).await,
                 FallbackChainEffect::Start { attempt: id, index, .. } => {
-                    if let Some(previous) = self.pending_report.take() {
-                        let error = self.request.last_failure().expect("pending failure").clone();
-                        let drained = B::input_drained(self.req);
-                        self.chain.entries[previous].failed(error.clone(), !drained);
-                        if drained {
-                            return Err(error.into_final());
-                        }
-                    }
                     self.launch(id, index, state, &attempt)
                 }
                 FallbackChainEffect::Cancel { attempt: id } => self.cancel(id, state).await,
@@ -592,19 +565,24 @@ impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T
         };
         let clock = self.chain.clock.as_ref();
         let observation = active.observe(clock, self.deadline, &self.cancel).await;
+        let mut disconnected = false;
         let event = match observation {
             AttemptObservation::Interrupted(event) => event,
             AttemptObservation::Completed(outcome, updated_state) => {
                 if let Some(updated_state) = updated_state {
                     *state = updated_state;
                 }
+                disconnected = matches!(outcome, Attempt::Disconnected { .. });
                 match outcome {
                     Attempt::Served(value) => self.served(&active, value),
-                    Attempt::FailedAfterProgress(error) => {
-                        self.request.reset_retries();
+                    Attempt::Disconnected { error, progressed } => {
+                        if progressed {
+                            self.request.reset_retries();
+                        }
                         ChainEvent::Failed { attempt: active.id, error, produced_output: false }
                     }
                     Attempt::Failed { error, produced_output } => {
+                        self.entry_failed(active.index, &error, !produced_output);
                         ChainEvent::Failed { attempt: active.id, error, produced_output }
                     }
                 }
@@ -619,41 +597,26 @@ impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T
         }
         // A cancellation, or the request's own deadline, is not the entry's failure.
         let reported = match &event {
-            ChainEvent::Failed { error, produced_output, .. }
+            ChainEvent::Failed { error, .. }
                 if error.api_kind() != Some(ApiErrorKind::Cancelled)
                     && !self.deadline.is_some_and(|at| self.chain.clock.now() >= at) =>
             {
-                Some((error.clone(), *produced_output))
+                Some(error.clone())
             }
             _ => None,
         };
         self.handle(event);
-        if let Some((error, produced_output)) = reported {
+        if let Some(error) = reported {
             let gave_up = self
                 .effects
                 .iter()
                 .any(|effect| matches!(effect, FallbackChainEffect::Finished(Err(_))));
-            let live = B::live_input_stop(self.req).is_some();
-            // A live retry keeps the entry eligible. A concurrent probe would duplicate audio.
-            let retrying = live && !gave_up && self.request.will_attempt(index);
-            if !retrying && self.chain.observe_result(index, Err(&error)) {
-                self.chain.select(index, 0);
-                let probe = if live { !gave_up } else { !produced_output };
-                if probe && !self.cancel.is_cancelled() {
-                    self.chain.try_recovery(
-                        index,
-                        self.slot,
-                        self.req,
-                        &self.recover_conn,
-                        self.deadline,
-                    );
-                }
+            // A probe beside the retry would send the live audio to the provider twice, and one of a
+            // stream that gave up would hear none.
+            if disconnected && !self.request.retrying() {
+                self.entry_failed(index, &error, !gave_up);
             }
-            if live && !gave_up {
-                self.pending_report = Some(index);
-            } else {
-                self.chain.entries[index].failed(error, !gave_up);
-            }
+            self.chain.entries[index].failed(error, !gave_up);
         }
     }
 
@@ -666,19 +629,23 @@ impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T
         }
     }
 
+    /// A timeout at the request's own deadline is not the entry's fault; any other failure marks
+    /// it down and, when `probe`, starts its recovery probe.
+    fn entry_failed(&self, index: usize, error: &ProviderError, probe: bool) {
+        let chain = self.chain;
+        let failed = !(error.api_kind() == Some(ApiErrorKind::Timeout)
+            && self.deadline.is_some_and(|at| chain.clock.now() >= at))
+            && chain.observe_result(index, Err(error));
+        if failed {
+            chain.select(index, 0);
+        }
+        if failed && probe && !self.cancel.is_cancelled() {
+            chain.try_recovery(index, self.slot, self.req, &self.recover_conn, self.deadline);
+        }
+    }
+
     fn finish(&mut self, result: Result<(), ProviderError>) -> Result<T, ProviderError> {
-        // Cancellation or a deadline can end backoff without another Start.
-        if let Some(index) = self.pending_report.take() {
-            let error = self.request.last_failure().expect("pending failure");
-            self.chain.entries[index].failed(error.clone(), false);
-        }
         result?;
-        // Input can also end while the replacement opens. Its empty EOF isn't recovery.
-        if let Some(error) = self.request.last_failure()
-            && B::input_drained(self.req)
-        {
-            return Err(error.clone().into_final());
-        }
         let (value, index, attempt_id) =
             self.served.take().expect("the machine succeeds only after an attempt served");
         self.chain.mark_serving(index);
@@ -846,14 +813,10 @@ impl<B: Backend> RecoveryProbe<B> {
     /// probe is then told to stop and awaited, bounded, to close what it opened.
     async fn until_interrupted(&mut self) -> Option<Result<bool, ProviderError>> {
         use futures_util::future::{Either, select};
-        let owner = B::live_input_stop(&self.req).unwrap_or(&self.closed);
-        if owner.is_cancelled() {
-            return None;
-        }
-        let stop = owner.child_token();
+        let stop = CancellationToken::new();
         let recovery = self.backend.recover(&self.req, &self.conn, self.slot, stop.clone());
         let limit = crate::wait_for_deadline(self.clock.as_ref(), self.deadline);
-        let interruption = select(Box::pin(limit), Box::pin(owner.cancelled()));
+        let interruption = select(Box::pin(limit), Box::pin(self.closed.cancelled()));
         let mut recovery = match select(Box::pin(recovery), Box::pin(interruption)).await {
             Either::Left((outcome, _)) => return Some(outcome),
             Either::Right((_, recovery)) => recovery,
@@ -871,11 +834,7 @@ impl<B: Backend> RecoveryProbe<B> {
                     recovery.await
                 }
             };
-        // Ending live input stops reads, but a final transcript may already have arrived
-        // before teardown. The deadline and the entry generation still guard that verdict.
-        if B::live_input_stop(&self.req).is_some() {
-            return Some(verdict);
-        }
+        // a verdict reached after the deadline or the close is no longer the probe's to report
         if let Err(error) = verdict {
             log::debug!(target: lk_agents_abi::LOG_TARGET, "fallback probe failed while stopping: {error}");
         }

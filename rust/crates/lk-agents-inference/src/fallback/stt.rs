@@ -41,6 +41,8 @@ pub struct InputTee {
     next_id: AtomicU64,
     /// Replayed into the next serving stream; taken before `main`.
     preroll: Mutex<Preroll>,
+    /// Cancelled when the caller's stream ends, so no probe is left waiting on its audio.
+    finished: CancellationToken,
 }
 
 /// One buffered input. `Flush` keeps its position, or two utterances would merge.
@@ -60,15 +62,7 @@ struct Preroll {
     /// The `Head` entries in `pending`.
     head: usize,
     dropped_frames: u64,
-    /// Audio handed to the current attempt, excluding filler and flush boundaries.
-    delivered_audio: bool,
     ended: bool,
-}
-
-impl Preroll {
-    fn buffered_audio(&self) -> bool {
-        self.head > 0 || self.pending.iter().any(|item| matches!(item, PreFrame::Audio(_)))
-    }
 }
 
 impl Default for InputTee {
@@ -78,6 +72,7 @@ impl Default for InputTee {
             probes: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(0),
             preroll: Mutex::new(Preroll::default()),
+            finished: CancellationToken::new(),
         }
     }
 }
@@ -104,7 +99,6 @@ impl InputTee {
                     }
                     break preroll.ended;
                 }
-                preroll.delivered_audio |= preroll.buffered_audio();
                 preroll.head = 0;
                 preroll.pending.drain(..).collect()
             };
@@ -132,8 +126,6 @@ impl InputTee {
         let main = self.main.lock().clone();
         if main.is_none() {
             Self::buffer(&mut preroll, item)?;
-        } else if matches!(item, PreFrame::Audio(_) | PreFrame::Head(_)) {
-            preroll.delivered_audio = true;
         }
         Ok(main)
     }
@@ -172,16 +164,14 @@ impl InputTee {
         self.preroll.lock().dropped_frames
     }
 
+    /// The caller finished and no audio is buffered for another stream.
     fn drained(&self) -> bool {
         let preroll = self.preroll.lock();
-        preroll.ended && !preroll.delivered_audio && !preroll.buffered_audio()
+        preroll.ended
+            && !preroll.pending.iter().any(|i| matches!(i, PreFrame::Audio(_) | PreFrame::Head(_)))
     }
 
-    fn clear_main(&self, failed: bool) {
-        let mut preroll = self.preroll.lock();
-        if failed {
-            preroll.delivered_audio = false;
-        }
+    fn clear_main(&self) {
         *self.main.lock() = None;
     }
 
@@ -263,7 +253,6 @@ pub enum SttReq {
     Stream {
         language: Option<LanguageCode>,
         tee: Arc<InputTee>,
-        probe_stop: CancellationToken,
         offset: Option<LegOffset>,
         cx: telemetry::Cx,
     },
@@ -326,17 +315,6 @@ impl Backend for SttBackend {
 
     type Session = SttSession;
 
-    fn live_input_stop(req: &SttReq) -> Option<&CancellationToken> {
-        match req {
-            SttReq::Stream { probe_stop, .. } => Some(probe_stop),
-            SttReq::Batch { .. } => None,
-        }
-    }
-
-    fn input_drained(req: &SttReq) -> bool {
-        matches!(req, SttReq::Stream { tee, .. } if tee.drained())
-    }
-
     fn resource_id(&self) -> lk_agents_abi::resources::ResourceId {
         super::backend_resource(self.inner.as_ref(), self.inner.instance_id())
     }
@@ -362,7 +340,7 @@ impl Backend for SttBackend {
                     recognize_reported(stt, *conn, clock, cx, frames, language, ByChain).await?,
                 ))
             }
-            SttReq::Stream { language, tee, offset, cx, .. } => {
+            SttReq::Stream { language, tee, offset, cx } => {
                 let offset = offset.map(|o| o.at(self.clock.now()));
                 let (sink, source) =
                     stream_reported(stt, *conn, clock, cx, language.as_ref(), offset, ByChain)
@@ -412,10 +390,6 @@ impl SttBackend {
         cx: &telemetry::Cx,
         stop: CancellationToken,
     ) -> Result<bool, ProviderError> {
-        // Only the serving stream receives queued audio. A new probe needs future input.
-        if tee.preroll.lock().ended {
-            return Ok(false);
-        }
         let (sink, mut source) =
             stream_reported(stt, *conn, self.clock.clone(), cx, language, None, ByChain)
                 .await?
@@ -423,7 +397,12 @@ impl SttBackend {
                 .split();
         let id = tee.add_probe(sink);
         let verdict = loop {
-            match probe_next(source.as_mut(), &stop).await {
+            let next = tokio::select! {
+                biased;
+                next = probe_next(source.as_mut(), &stop) => next,
+                () = tee.finished.cancelled() => None,
+            };
+            match next {
                 None | Some(Ok(None)) => break Ok(false),
                 Some(Ok(Some(ev)))
                     if ev.kind == SpeechEventType::FinalTranscript
@@ -709,25 +688,18 @@ impl Stt for FallbackStt {
         let cx = cx.clone();
         Box::pin(async move {
             let tee = InputTee::new();
-            let probe_stop = self.chain.request_stop();
             let opened = self.chain.clock().now();
             let offset =
                 start_time_offset.map(|start_time_offset| LegOffset { start_time_offset, opened });
-            let req = SttReq::Stream {
-                language,
-                tee: Arc::clone(&tee),
-                probe_stop: probe_stop.clone(),
-                offset,
-                cx,
-            };
+            let req = SttReq::Stream { language, tee: Arc::clone(&tee), offset, cx };
             let call = ChainCall {
                 conn_options: self.caller_conn,
                 accepted_at: opened,
                 slot: RecoveryMode::Streaming,
             };
             let leg = Arc::new(SttLeg { tee: Arc::clone(&tee) });
-            let source =
-                self.chain.serve_stream(req, call, leg, |_, _| {}, probe_stop.drop_guard());
+            let finished = tee.finished.clone().drop_guard();
+            let source = self.chain.serve_stream(req, call, leg, |_, _| {}, finished);
             Ok(Some(lk_agents_abi::DuplexStream::new(
                 Box::new(TeeSink(tee)) as SttSink,
                 Box::new(source) as SttSource,
@@ -754,18 +726,23 @@ impl ServeAttempt<SttBackend, SpeechEvent> for SttLeg {
             let SttSession::Stream(mut source) = session else {
                 unreachable!("a Stream request opens Stream")
             };
-            // Usage may be generated locally even when the provider has stopped responding.
+            // A final transcript is a finished recognition, as in a standalone stream's retries.
             let outcome = forward(&chain, index, source.as_mut(), &stop, tx, |event| {
-                event.kind != SpeechEventType::RecognitionUsage
+                event.kind == SpeechEventType::FinalTranscript
             })
             .await;
-            self.tee.clear_main(matches!(outcome, Attempt::Failed { .. }));
+            // The dead stream leaves the tee before the next entry installs its own.
+            self.tee.clear_main();
             source.close(chain.clock().now().saturating_add(HOST_TEARDOWN_TIMEOUT)).await;
             match outcome {
-                Attempt::Failed { error, produced_output: true } if !self.tee.drained() => {
-                    Attempt::FailedAfterProgress(error)
+                // Sent audio is not replayed, so another entry would have nothing to transcribe.
+                Attempt::Failed { error, .. } if self.tee.drained() => {
+                    Attempt::Failed { error, produced_output: true }
                 }
-                other => other,
+                Attempt::Failed { error, produced_output: transcribed } => {
+                    Attempt::Disconnected { error, progressed: transcribed }
+                }
+                outcome => outcome,
             }
         })
     }
@@ -994,7 +971,7 @@ mod preroll_tests {
 
         sink.push(frame(1)).unwrap();
         // The failover: only what arrived in the gap is replayed.
-        tee.clear_main(true);
+        tee.clear_main();
         sink.push(frame(2)).unwrap();
 
         let second = Arc::new(Log::default());

@@ -196,7 +196,7 @@ pub struct ChainRequest {
     phase: Phase,
     policy: ChainPolicy,
     deadline: Option<Ts>,
-    /// Failures since the last provider progress, including same-host diagnostic ownership.
+    /// Every failure since the last progress, including same-host diagnostic ownership.
     failures: Vec<ProviderError>,
 }
 
@@ -223,7 +223,7 @@ impl ChainRequest {
         }
     }
 
-    /// A live stream may recover repeatedly. Retain only the current run of failures.
+    /// A live stream made progress: only consecutive failures exhaust an entry.
     pub(super) fn reset_retries(&mut self) {
         if let Phase::Active { attempts, .. } = &mut self.phase {
             attempts.reset_retries();
@@ -231,12 +231,9 @@ impl ChainRequest {
         }
     }
 
-    pub(super) fn last_failure(&self) -> Option<&ProviderError> {
-        self.failures.last()
-    }
-
-    pub(super) fn will_attempt(&self, index: usize) -> bool {
-        self.entries[self.cursor..].iter().any(|entry| entry.0 == index)
+    /// Whether the entry that just failed is tried again.
+    pub(super) fn retrying(&self) -> bool {
+        matches!(self.phase, Phase::Waiting(_))
     }
 
     pub fn handle(&mut self, event: ChainEvent, now: Ts) -> Vec<FallbackChainEffect> {
