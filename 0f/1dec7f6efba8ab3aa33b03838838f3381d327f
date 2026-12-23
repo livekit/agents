@@ -1,0 +1,29 @@
+docs/internals/telemetry.md
+  s_88b3bc58345f45::t_7f059229a1b25a 248
+python/livekit-agents/livekit/agents/voice/agent_session.py
+  s_88b3bc58345f45::t_4a71b29a2d97cd 347,390-391
+rust/crates/lk-agents-runtime/src/voice/session/owner.rs
+  s_88b3bc58345f45::t_1db494d79f013d 159-164,258,262-265,374-376,496-497,505,627-640
+tests/host/test_callback_contexts.py
+  s_88b3bc58345f45::t_959dc932d63058 13,49,1059-1166
+python/livekit-agents/livekit/agents/storage/__init__.py
+  s_88b3bc58345f45::t_55e74f0326afb3 9,186
+tests/host/test_job_regressions.py
+  s_88b3bc58345f45::t_101e21ece94edf 119
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0f1dec7f6efba8ab3aa33b03838838f3381d327f",
+  "prompts": {},
+  "sessions": {
+    "s_88b3bc58345f45": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2996c-56cf-75e3-8a6b-9d1d1d8619e1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
