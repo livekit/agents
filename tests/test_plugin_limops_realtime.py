@@ -32,6 +32,8 @@ class FakeServer:
         self.queries: list[dict[str, str]] = []
         # the events of each connection
         self.events: list[list[dict[str, Any]]] = []
+        # per connection, the calls that an output can answer
+        self.call_ids: list[set[str]] = []
         self.refuse_code: str | None = None
         self.opens_sessions = True
         # cleared to keep the next handshakes waiting
@@ -49,6 +51,7 @@ class FakeServer:
         self.headers.append(dict(request.headers))
         self.queries.append(dict(request.query))
         self.events.append(events := [])
+        self.call_ids.append(set())
         if not self.opens_sessions:
             await self.error("session_unavailable")
             return ws
@@ -66,6 +69,16 @@ class FakeServer:
             if self.refuse_code:
                 await self.error(self.refuse_code, event["event_id"])
                 return
+            # as the API does: an output answers a call of this connection, and a call id is unique
+            item, call_ids = event["item"], self.call_ids[-1]
+            known = item.get("call_id") in call_ids
+            if (item["type"] == "function_call_output" and not known) or (
+                item["type"] == "function_call" and known
+            ):
+                await self.error("invalid_value", event["event_id"])
+                return
+            if item["type"] == "function_call":
+                call_ids.add(item["call_id"])
             # the position that the client asked for, which isn't where the item goes
             await self.emit(
                 "conversation.item.added",
@@ -86,6 +99,8 @@ class FakeServer:
         await self.emit(event_type, response={"id": id, "status": status, "output": []})
 
     async def add_output_item(self, response_id: str, item: dict[str, Any]) -> None:
+        if item["type"] == "function_call":
+            self.call_ids[-1].add(item["call_id"])
         await self.emit(
             "response.output_item.added", response_id=response_id, output_index=0, item=item
         )
@@ -538,6 +553,9 @@ async def test_the_output_of_a_call_with_a_long_id_names_the_call(
     call_item, output_item = server.items()
     assert call_item["type"] == "function_call"
     assert call_item["call_id"] == output_item["call_id"]
+    # and the API takes both
+    while len(_remote(session)) < 2:
+        await asyncio.sleep(0.01)
 
 
 async def test_a_new_connection_gets_the_conversation(
