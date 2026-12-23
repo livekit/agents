@@ -175,10 +175,6 @@ pub trait ServerRuntime: Send + Sync + Sized + 'static {
     #[host(await)]
     async fn aclose(&self) -> Result<(), WorkerError>;
 
-    /// Stop admitting jobs and wait for active jobs without draining the server's endpoints.
-    #[host(await)]
-    async fn join_jobs(&self);
-
     /// A job in `room` with no dispatch: the console's, a notebook's.
     #[host(await)]
     async fn simulate_job(

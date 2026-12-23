@@ -1435,17 +1435,6 @@ impl ServerRuntime {
         })
     }
 
-    /// Stop admitting jobs and wait for active jobs without draining the server's endpoints.
-    fn join_jobs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        crate::py_calls::check_pid()?;
-        let this = ::std::sync::Arc::clone(&self.0);
-        crate::py_calls::future_into_py(py, async move {
-            let () = <ServerRuntimeImpl as ::lk_agents_abi::worker::server_host::ServerRuntime>::join_jobs(&this, )
-                .await;
-            Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
-        })
-    }
-
     /// A job in `room` with no dispatch: the console's, a notebook's.
     #[pyo3(signature = (room, *, fake_job, agent_identity = None, room_info = None, token = None))]
     fn simulate_job<'py>(

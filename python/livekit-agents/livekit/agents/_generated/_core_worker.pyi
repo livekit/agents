@@ -337,8 +337,6 @@ class ServerRuntime:
     async def drain(self, timeout: float | None = None) -> None:
         """`None` (or `0`) waits without a deadline; past it raises `TimeoutError`."""
     async def aclose(self) -> None: ...
-    async def join_jobs(self) -> None:
-        """Stop admitting jobs and wait for active jobs without draining the server's endpoints."""
     async def simulate_job(
         self,
         room: str,

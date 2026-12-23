@@ -615,10 +615,6 @@ impl ServerRuntime for AgentServerRuntime {
         closed.map_err(|error| WorkerError::Failed(error.to_string()))
     }
 
-    async fn join_jobs(&self) {
-        self.host.join_jobs().await;
-    }
-
     async fn simulate_job(
         &self,
         room: String,
