@@ -64,7 +64,7 @@ pub(super) fn init(c: &Class, m: &Method) -> Result<String, String> {
         .collect::<Vec<_>>()
         .join(", ");
     s.push_str(&format!(
-        "    fn __init__({all_args}) -> PyResult<()> {{\n{guard}        let once = || ::pyo3::exceptions::PyRuntimeError::new_err(\"{host}.__init__ runs once\");\n        if slf.get().0.get().is_some() {{\n            return Err(once());\n        }}\n{prelude}        let out = py.detach(|| {call}({})){err};\n        slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())\n    }}\n",
+        "    fn __init__({all_args}) -> PyResult<()> {{\n{guard}        let once = || ::pyo3::exceptions::PyRuntimeError::new_err(\"{host}.__init__ runs once\");\n        if slf.get().0.get().is_some() {{\n            return Err(once());\n        }}\n{prelude}        let out = crate::py_calls::detached(py, || {call}({})){err};\n        slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())\n    }}\n",
         passed.join(", ")
     ));
     Ok(s)

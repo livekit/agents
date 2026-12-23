@@ -52,6 +52,8 @@ pub struct SessionIdentity {
     pub job_id: Option<String>,
     pub room_name: Option<String>,
     pub agent_name: Option<String>,
+    /// The job's resolved conversation thread: `lk.thread_id` on the records that carry none.
+    pub thread_id: Option<String>,
 }
 
 /// Where Cloud telemetry goes and the credentials it is signed with.

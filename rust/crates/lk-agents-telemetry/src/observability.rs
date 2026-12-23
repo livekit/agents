@@ -298,6 +298,11 @@ impl<D: SpanDecl> ScopedSpan<D> {
         &self.cx
     }
 
+    /// The span and its children in `thread`, which its work resolved after it opened.
+    pub fn set_thread(&mut self, thread: &str) {
+        self.cx = self.cx.clone().with_thread(Some(thread));
+    }
+
     /// Ends the span; `None`: dropped without `end`, cancelled.
     fn finish(&self, outcome: Option<&dyn SpanEnd<D>>) {
         let Some(mut open) = self.open.lock().take() else { return };
@@ -321,6 +326,7 @@ impl<D: SpanDecl> ScopedSpan<D> {
         }
         let every = EverySpan {
             conversation_id: self.cx.conversation().map(str::to_owned),
+            thread_id: self.cx.thread().map(str::to_owned),
             error_type: error.map(|e| e.error_type()),
             cancelled: outcome.is_none().then_some(true),
         };
