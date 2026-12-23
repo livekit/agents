@@ -112,8 +112,8 @@ class TurnDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
     ) -> None:
         """
         Args:
-            version: ``"v1"`` (cloud) or ``"v1-mini"`` (local); defaults to cloud when inference
-                credentials are available and local otherwise.
+            version: ``"v1"`` (cloud) or ``"v1-mini"`` (local); defaults to cloud with explicit
+                inference credentials, a job token, or a LiveKit Cloud room key and secret.
             unlikely_threshold: Overrides of the server's end-of-turn thresholds, one value or
                 one per language.
             backchannel_threshold: Overrides of the backchannel thresholds.
@@ -127,8 +127,12 @@ class TurnDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
         """
         super().__init__()
         self._base_url = base_url if is_given(base_url) else get_default_inference_url()
-        self._api_key = default_api_key(api_key if is_given(api_key) else None)
-        self._api_secret = default_api_secret(api_secret if is_given(api_secret) else None)
+        key = api_key if is_given(api_key) else None
+        secret = api_secret if is_given(api_secret) else None
+        if not is_given(version) and not _core.use_cloud_detectors(key, secret):
+            version = "v1-mini"
+        self._api_key = default_api_key(key)
+        self._api_secret = default_api_secret(secret)
         selected = _core.eot_select(
             version if is_given(version) else None,
             self._base_url,

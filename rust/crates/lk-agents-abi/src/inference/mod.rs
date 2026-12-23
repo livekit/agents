@@ -64,6 +64,13 @@ pub trait InferenceCredentials {
         #[host(default = None)] api_secret: Option<String>,
     ) -> Result<GatewayCredentials, Invalid>;
 
+    /// Whether automatic turn and interruption detection can use the inference gateway.
+    #[host(function)]
+    fn use_cloud_detectors(
+        #[host(default = None)] api_key: Option<String>,
+        #[host(default = None)] api_secret: Option<String>,
+    ) -> bool;
+
     /// Names the host SDK on every inference request this process makes (`User-Agent`); the
     /// first name given holds.
     #[host(function)]

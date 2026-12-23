@@ -65,6 +65,7 @@ fn token_mode() {
 // Also catches a request outside a job that is sent without a token or with the worker token.
 fn a_model_needs_no_key_and_a_request_outside_a_job_fails_clearly() {
     serve_token_mode();
+    assert!(Credentials::use_cloud_detectors(None, None));
     let credentials = Credentials::inference_credentials(None, None, None).unwrap();
     assert_eq!((credentials.api_key.as_str(), credentials.api_secret.as_str()), ("", ""));
     lk_agents_inference::interruption::InterruptionOptions::new(

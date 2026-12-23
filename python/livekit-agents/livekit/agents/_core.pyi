@@ -82,6 +82,7 @@ from ._generated._core_inference import (
     stt_fallback_capabilities as stt_fallback_capabilities,
     tts_fallback_capabilities as tts_fallback_capabilities,
     tts_markup_provider_key as tts_markup_provider_key,
+    use_cloud_detectors as use_cloud_detectors,
 )
 from ._generated._core_invoke import (
     flush_logs as flush_logs,

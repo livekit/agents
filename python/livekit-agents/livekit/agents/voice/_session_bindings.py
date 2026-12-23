@@ -224,14 +224,11 @@ class SessionAdapter:
             log(verdict["message"])
         if not verdict["build"]:
             return None
+        if options.interruption_mode is None and not _core.use_cloud_detectors():
+            return None
         try:
             return inference.AdaptiveInterruptionDetector()
         except ValueError as e:
-            if options.interruption_mode is None:
-                try:
-                    inference.resolve_credentials(None, None)
-                except ValueError:
-                    return None
             logger.warning("failed to create AdaptiveInterruptionDetector", extra={"error": str(e)})
             return None
 
