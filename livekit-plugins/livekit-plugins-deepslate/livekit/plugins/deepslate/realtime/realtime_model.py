@@ -338,6 +338,10 @@ class RealtimeSession(
         existing_ids = {item.id for item in self._chat_ctx.items}
         starting_history = not self._chat_ctx_synced
         self._chat_ctx_synced = True
+        if starting_history and any(item.type == "message" for item in chat_ctx.items):
+            logger.warning(
+                "Deepslate cannot load existing chat history, the session starts without it"
+            )
 
         for item in chat_ctx.items:
             if item.id not in existing_ids:
@@ -384,7 +388,7 @@ class RealtimeSession(
         self._tools_dicts = tools_dicts
         self._tools = llm.ToolContext(tools)
         await self._sync_tool_choice()
-        logger.debug(f"updated tools: {[t['function']['name'] for t in tools_dicts]}")
+        logger.debug("updated tools", extra={"tools": [t["function"]["name"] for t in tools_dicts]})
 
     def update_options(self, *, tool_choice: NotGivenOr[ToolChoice | None] = NOT_GIVEN) -> None:
         """Apply a tool_choice constraint.
@@ -412,6 +416,8 @@ class RealtimeSession(
         if isinstance(tc, dict):
             name = tc.get("function", {}).get("name")
             return [t for t in self._tools_dicts if t.get("function", {}).get("name") == name]
+        if tc == "required":
+            logger.warning("tool_choice 'required' is not supported by Deepslate, using 'auto'")
         return self._tools_dicts
 
     async def _sync_tool_choice(self) -> None:
@@ -492,7 +498,7 @@ class RealtimeSession(
     ) -> list[ChatMessageDict]:
         """Request the server to export the current chat history and return it.
 
-        Also emitted via the ``chat_history_exported`` event.
+        Also emitted as a ``deepslate_server_event_received`` event with ``type="chat_history"``.
         """
         return await self._session.export_chat_history(await_pending, exclude_audio)
 
@@ -580,7 +586,7 @@ class RealtimeSession(
 
     def clear_audio(self) -> None:
         """Audio buffer clearing is not yet supported by the Deepslate backend."""
-        logger.warning("clear_audio not yet supported by Deepslate backend")
+        logger.debug("clear_audio is not supported by Deepslate")
 
     def interrupt(self) -> None:
         """Interrupt all currently open generations."""
@@ -700,10 +706,12 @@ class RealtimeSession(
         previous_bytes_played = gen.last_audio_bytes_played
         if audio_bytes_played < previous_bytes_played:
             logger.warning(
-                "Deepslate: ModelSpeechProgress.audio_bytes_played went "
-                f"backward for turn_id={turn_id} "
-                f"({audio_bytes_played} < {previous_bytes_played}); our playback "
-                "reports have possibly de-synced"
+                "speech progress went backward, playback reports may be out of sync",
+                extra={
+                    "turn_id": turn_id,
+                    "audio_bytes_played": audio_bytes_played,
+                    "previous_audio_bytes_played": previous_bytes_played,
+                },
             )
 
         bytes_per_second = (gen.audio_sample_rate or 24000) * (gen.audio_channels or 1) * 2
@@ -765,11 +773,8 @@ class RealtimeSession(
         reopened = gen is None
         if gen is None:
             logger.warning(
-                "Deepslate: tool call %s(%s) arrived after turn_id=%s had "
-                "already settled; running it on a reopened generation",
-                name,
-                call_id,
-                turn_id,
+                "tool call arrived after its turn settled, running it on a reopened generation",
+                extra={"function_name": name, "call_id": call_id, "turn_id": turn_id},
             )
             gen = self._create_generation(turn_id, reopened=True)
 
@@ -781,7 +786,7 @@ class RealtimeSession(
                 arguments=json.dumps(params),
             )
         )
-        logger.debug(f"tool call request: {name}({call_id})")
+        logger.debug("tool call request", extra={"function_name": name, "call_id": call_id})
 
         if reopened:
             gen.response_ended = True
@@ -826,7 +831,10 @@ class RealtimeSession(
         if fut is not None and not fut.done():
             fut.set_result(text)
         else:
-            logger.warning(f"received conversation_query_result for unknown query_id: '{query_id}'")
+            logger.warning(
+                "received a conversation query result for an unknown query",
+                extra={"query_id": query_id},
+            )
 
     def _fail_pending_requests(self, reason: str) -> None:
         for fut in self._pending_queries.values():
@@ -842,7 +850,10 @@ class RealtimeSession(
     async def on_error(self, category: str, message: str, trace_id: str | None) -> None:
         trace_suffix = f" (trace_id={trace_id})" if trace_id else ""
         error_msg = f"[Deepslate] {category}: {message}{trace_suffix}"
-        logger.error(error_msg)
+        logger.error(
+            "server error",
+            extra={"category": category, "error_message": message, "trace_id": trace_id},
+        )
         self.emit(
             "error",
             llm.RealtimeModelError(
@@ -1026,7 +1037,9 @@ class RealtimeSession(
                 if self._generations.get(gen.turn_id) is not gen:
                     return
                 if self._delivery_complete(gen):
-                    logger.debug(f"settling turn_id={gen.turn_id} after full playback")
+                    logger.debug(
+                        "settling turn after full playback", extra={"turn_id": gen.turn_id}
+                    )
                     self._settle_generation(gen)
                     return
                 if gen.audio_bytes > bytes_seen or gen.last_audio_bytes_played != played_before:
@@ -1034,27 +1047,32 @@ class RealtimeSession(
 
                 if bool(gen.raw_text) and not self._text_fully_spoken(gen):
                     logger.warning(
-                        "Deepslate: settling turn_id=%s with an incomplete live "
-                        "transcript, speech progress stalled at %s/%s characters "
-                        "(%s/%s audio bytes reported played)",
-                        gen.turn_id,
-                        len(gen.spoken_text),
-                        len(gen.raw_text),
-                        gen.last_audio_bytes_played,
-                        gen.audio_bytes,
+                        "settling turn with an incomplete live transcript, speech progress stalled",
+                        extra={
+                            "turn_id": gen.turn_id,
+                            "spoken_chars": len(gen.spoken_text),
+                            "total_chars": len(gen.raw_text),
+                            "audio_bytes_played": gen.last_audio_bytes_played,
+                            "audio_bytes": gen.audio_bytes,
+                        },
                     )
                 else:
                     logger.debug(
-                        f"settling turn_id={gen.turn_id} on playback watchdog "
-                        f"({gen.last_audio_bytes_played}/{gen.audio_bytes} audio "
-                        "bytes reported played)"
+                        "settling turn on playback watchdog",
+                        extra={
+                            "turn_id": gen.turn_id,
+                            "audio_bytes_played": gen.last_audio_bytes_played,
+                            "audio_bytes": gen.audio_bytes,
+                        },
                     )
                 self._settle_generation(gen)
                 return
         except asyncio.CancelledError:
             pass
         except Exception:
-            logger.exception(f"settle watchdog failed for turn_id={gen.turn_id}; settling")
+            logger.exception(
+                "settle watchdog failed, settling turn", extra={"turn_id": gen.turn_id}
+            )
             self._settle_generation(gen)
 
     def _settle_generation(self, gen: _ResponseGeneration, *, cancelled: bool = False) -> None:

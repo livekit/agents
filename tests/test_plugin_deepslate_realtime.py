@@ -818,6 +818,25 @@ async def test_history_from_session_start_is_not_resent_as_user_text(connect) ->
     await s.on_response_begin(1)
 
 
+async def test_starting_history_logs_that_it_is_not_loaded(connect, caplog) -> None:
+    h = connect()
+    history = llm.ChatContext.empty()
+    history.add_message(role="user", content="Please transfer me to the weather desk.")
+
+    with caplog.at_level("WARNING", logger=_realtime_model.logger.name):
+        await h.session.update_chat_ctx(llm.ChatContext.empty())
+        assert caplog.records == []
+        await h.session.update_chat_ctx(history)
+    assert caplog.records == []
+
+    h2 = connect()
+    with caplog.at_level("WARNING", logger=_realtime_model.logger.name):
+        await h2.session.update_chat_ctx(history)
+    assert [r.getMessage() for r in caplog.records] == [
+        "Deepslate cannot load existing chat history, the session starts without it"
+    ]
+
+
 async def test_spoken_user_turn_is_not_resent_as_user_text(connect) -> None:
     h = connect()
     s = h.session
@@ -1213,6 +1232,22 @@ async def test_update_options_tool_choice_filters_sent_tools(connect) -> None:
 
     sent = [[t["function"]["name"] for t in args["tools"]] for args in h.sent_named("update_tools")]
     assert sent == [["get_weather", "hang_up"], [], ["hang_up"], ["get_weather", "hang_up"]]
+
+
+async def test_required_tool_choice_sends_all_tools_and_warns(connect, caplog) -> None:
+    h = connect()
+    s = h.session
+    await s.update_tools([get_weather, hang_up])
+
+    with caplog.at_level("WARNING", logger=_realtime_model.logger.name):
+        s.update_options(tool_choice="required")
+        await tick()
+
+    [_, sent] = h.sent_named("update_tools")
+    assert [t["function"]["name"] for t in sent["tools"]] == ["get_weather", "hang_up"]
+    assert [r.getMessage() for r in caplog.records] == [
+        "tool_choice 'required' is not supported by Deepslate, using 'auto'"
+    ]
 
 
 async def test_push_audio_forwards_frames(connect) -> None:
