@@ -66,7 +66,7 @@ class TTS(tts.TTS):
         response_format: NotGivenOr[RESPONSE_FORMAT] = NOT_GIVEN,
         expressiveness: NotGivenOr[float] = NOT_GIVEN,
         phoneme_hints: NotGivenOr[dict[str, list[models.IPAPhoneme]]] = NOT_GIVEN,
-        use_realtime: bool = True,
+        use_realtime: NotGivenOr[bool] = NOT_GIVEN,
     ) -> None:
         """
         Create a new instance of MistralAI TTS.
@@ -84,14 +84,20 @@ class TTS(tts.TTS):
             phoneme_hints: Pronunciation hints mapping a (case-sensitive) word to its ordered list of IPA phones, e.g.
                 ``{"tomato": ["t", "ə", "m", "ɑ", "t", "oʊ"]}``.
             use_realtime: Whether to stream the speech over a realtime websocket while the text is generated,
-                instead of synthesizing it sentence by sentence over http. Defaults to ``True``.
+                instead of synthesizing it sentence by sentence over http. Defaults to ``True``
+                (``False`` for legacy ``voxtral-mini-tts-2603``).
         """
         mistral_api_key = api_key if is_given(api_key) else os.environ.get("MISTRAL_API_KEY")
         if not client and not mistral_api_key:
             raise ValueError("Mistral AI API key is required. Set MISTRAL_API_KEY or pass api_key")
 
+        resolved_model = model if is_given(model) else DEFAULT_MODEL
+        resolved_use_realtime = (
+            use_realtime if is_given(use_realtime) else resolved_model != "voxtral-mini-tts-2603"
+        )
+
         super().__init__(
-            capabilities=tts.TTSCapabilities(streaming=use_realtime),
+            capabilities=tts.TTSCapabilities(streaming=resolved_use_realtime),
             sample_rate=SAMPLE_RATE,
             num_channels=NUM_CHANNELS,
         )
@@ -100,11 +106,12 @@ class TTS(tts.TTS):
             voice=DEFAULT_VOICE,
             response_format=DEFAULT_RESPONSE_FORMAT,
             ref_audio=None,
-            use_realtime=use_realtime,
+            use_realtime=resolved_use_realtime,
         )
         self._client = client or Mistral(api_key=mistral_api_key)
         self._closing = False
         self._initialized = False
+        self._use_realtime_explicit = is_given(use_realtime)
         self._closing_ws: set[asyncio.Task[None]] = set()
         self._pool = utils.ConnectionPool[RealtimeSpeechConnection](
             connect_cb=self._connect_ws,
@@ -158,13 +165,22 @@ class TTS(tts.TTS):
         if is_given(voice) and is_given(ref_audio):
             raise ValueError("Only one of 'voice' or 'ref_audio' may be provided, not both")
 
+        resolved_model = model if is_given(model) else self._opts.model
         resolved_expressiveness = (
             expressiveness if is_given(expressiveness) else self._opts.expressiveness
         )
         resolved_hints = (
-            phoneme_hints if is_given(phoneme_hints) else self._opts.phoneme_hints
+            {word: phones.copy() for word, phones in phoneme_hints.items()}
+            if is_given(phoneme_hints)
+            else self._opts.phoneme_hints
         ) or None
-        resolved_realtime = use_realtime if is_given(use_realtime) else self._opts.use_realtime
+        if is_given(use_realtime):
+            self._use_realtime_explicit = True
+            resolved_realtime = use_realtime
+        elif not self._use_realtime_explicit:
+            resolved_realtime = resolved_model != "voxtral-mini-tts-2603"
+        else:
+            resolved_realtime = self._opts.use_realtime
 
         session = (self._opts.model, self._opts.use_realtime, self._session())
 
@@ -234,8 +250,9 @@ class TTS(tts.TTS):
         client_headers = getattr(cfg.async_client, "headers", None) or getattr(
             cfg.client, "headers", None
         )
+        excluded = HOP_BY_HOP_HEADERS | ({"authorization"} if cfg.security is not None else set())
         http_headers = (
-            {k: v for k, v in client_headers.items() if k.lower() not in HOP_BY_HOP_HEADERS}
+            {k: v for k, v in client_headers.items() if k.lower() not in excluded}
             if client_headers
             else None
         ) or None
@@ -337,7 +354,7 @@ class ChunkedStream(tts.ChunkedStream):
                 status_code=e.status_code,
                 request_id=e.headers.get("x-request-id"),
                 body=e.body,
-                retryable=e.status_code != 429,
+                retryable=e.status_code == 408 or e.status_code >= 500,
             ) from e
         except Exception as e:
             raise APIConnectionError() from e
@@ -561,7 +578,8 @@ class _Float32ToInt16:
         usable = len(data) - len(data) % 4
         self._remainder = data[usable:]
         samples = np.frombuffer(data[:usable], dtype="<f4")
-        return (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+        pcm: bytes = (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+        return pcm
 
 
 def _handshake_status_error(e: RealtimeSpeechException) -> APIStatusError | None:
@@ -578,7 +596,7 @@ def _handshake_status_error(e: RealtimeSpeechException) -> APIStatusError | None
         status_code=status_code,
         request_id=headers.get("x-request-id") if headers is not None else None,
         body=body.decode(errors="replace") if isinstance(body, bytes) else body,
-        retryable=status_code != 429,
+        retryable=status_code == 408 or status_code >= 500,
     )
 
 
