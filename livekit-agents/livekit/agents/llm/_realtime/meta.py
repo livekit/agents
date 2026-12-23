@@ -78,6 +78,7 @@ from livekit.agents import (
 )
 from livekit.agents.inference._utils import (
     HEADER_INFERENCE_PROVIDER,
+    RegionRestriction,
     create_access_token,
     get_inference_headers,
 )
@@ -142,6 +143,7 @@ class _InferenceOptions:
     api_key: str
     api_secret: str
     provider: str | None
+    region_restriction: RegionRestriction | None = None
 
 
 @dataclass
@@ -339,7 +341,7 @@ class RealtimeModel(llm.RealtimeModel):
         model = opts.session.model
         if not model.startswith(_INFERENCE_MODEL_PREFIX):
             model = _INFERENCE_MODEL_PREFIX + model
-        headers = get_inference_headers()
+        headers = get_inference_headers(region_restriction=opts.inference.region_restriction)
         # signed per connection, so a reconnect never presents an expired token
         headers["Authorization"] = (
             f"Bearer {create_access_token(opts.inference.api_key, opts.inference.api_secret)}"

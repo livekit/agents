@@ -956,7 +956,9 @@ async def test_connection_session_id_becomes_the_request_id(
 ) -> None:
     gateway = _Gateway()
     monkeypatch.setattr(
-        inference_stt, "get_inference_headers", lambda: {HEADER_SESSION_ID: "inference_connection"}
+        inference_stt,
+        "get_inference_headers",
+        lambda **_kwargs: {HEADER_SESSION_ID: "inference_connection"},
     )
     stream = _gateway_stt(gateway).stream(conn_options=_no_retry())
     try:
@@ -971,7 +973,9 @@ async def test_extra_headers_go_out_below_the_sdk_headers(
 ) -> None:
     gateway = _Gateway()
     monkeypatch.setattr(
-        inference_stt, "get_inference_headers", lambda: {HEADER_SESSION_ID: "inference_sdk"}
+        inference_stt,
+        "get_inference_headers",
+        lambda **_kwargs: {HEADER_SESSION_ID: "inference_sdk"},
     )
     monkeypatch.setattr(inference_stt, "create_access_token", lambda *_args: "token")
     stream = _gateway_stt(gateway).stream(
@@ -987,6 +991,14 @@ async def test_extra_headers_go_out_below_the_sdk_headers(
     assert headers[HEADER_CLIENT_FEATURE] == "AMD"
     assert headers[HEADER_SESSION_ID] == "inference_sdk"
     assert headers["Authorization"] == "Bearer token"
+
+
+async def test_region_restriction_is_sent_on_the_dial() -> None:
+    gateway = _Gateway(_final_then_hang_up)
+
+    await _run_to_end(_gateway_stt(gateway, region_restrictions="eu"))
+
+    assert gateway.headers[0]["X-LiveKit-Deployment-Tags"] == "eu"
 
 
 @pytest.mark.parametrize(
