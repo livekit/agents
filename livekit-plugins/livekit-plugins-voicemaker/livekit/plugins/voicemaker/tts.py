@@ -28,6 +28,7 @@ from livekit.agents import (
     APIError,
     APIStatusError,
     APITimeoutError,
+    LanguageCode,
     tts,
     utils,
 )
@@ -46,6 +47,7 @@ VOICE_CLONES_PAGE_SIZE = 50
 
 DEFAULT_VOICE_ID = "ai3-Jony"
 DEFAULT_LANGUAGE = "en-US"
+MULTI_LANGUAGE = "multi-lang"
 DEFAULT_ENGINE: TTSEngines = "neural"
 DEFAULT_SAMPLE_RATE = 24000
 NUM_CHANNELS = 1
@@ -179,7 +181,7 @@ class TTS(tts.TTS):
         self._session = http_session
         self._opts = _TTSOptions(
             voice_id=voice_id,
-            language=language,
+            language=_normalize_language(language),
             engine=engine,
             encoding=encoding,
             sample_rate=sample_rate,
@@ -199,9 +201,8 @@ class TTS(tts.TTS):
 
     @property
     def model(self) -> str:
-        if is_given(self._opts.pro_engine):
-            return str(self._opts.pro_engine)
-        return str(self._opts.engine)
+        # Voice ids start with the model family: "ai3-Jony", "proplus-Richard".
+        return self._opts.voice_id.split("-", 1)[0]
 
     @property
     def provider(self) -> str:
@@ -246,7 +247,7 @@ class TTS(tts.TTS):
         """
         updates: dict[str, Any] = {
             "voice_id": voice_id,
-            "language": language,
+            "language": _normalize_language(language) if is_given(language) else NOT_GIVEN,
             "engine": engine,
             "effect": effect,
             "master_settings": master_settings,
@@ -341,6 +342,14 @@ class TTS(tts.TTS):
         self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
     ) -> ChunkedStream:
         return ChunkedStream(tts=self, input_text=text, conn_options=conn_options)
+
+
+def _normalize_language(language: str) -> str:
+    # "multi-lang" is a Voicemaker value, not a BCP-47 tag: LanguageCode would
+    # turn it into "multi-Lang".
+    if language.strip().lower() == MULTI_LANGUAGE:
+        return MULTI_LANGUAGE
+    return LanguageCode(language)
 
 
 def _voice_from_api(v: dict[str, Any]) -> Voice:

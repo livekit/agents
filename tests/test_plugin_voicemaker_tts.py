@@ -145,7 +145,7 @@ async def test_options_are_sent() -> None:
     fake = FakeVoicemaker()
     async with serve(fake, voice_id="proplus-Richard", language="multi-lang") as tts:
         tts.update_options(pro_engine="turbo", stability=60, speed=10)
-        assert tts.model == "turbo"
+        assert tts.model == "proplus"
         assert tts.provider == "Voicemaker"
         async for _ in tts.synthesize("Hi.", conn_options=NO_RETRY):
             pass
@@ -162,7 +162,7 @@ async def test_cleared_options_are_not_sent() -> None:
     fake = FakeVoicemaker()
     async with serve(fake, voice_id="proplus-Richard", pro_engine="turbo", stability=60) as tts:
         tts.update_options(voice_id="ai3-Jony", pro_engine=None, stability=None)
-        assert tts.model == "neural"
+        assert tts.model == "ai3"
         async for _ in tts.synthesize("Hi.", conn_options=NO_RETRY):
             pass
 
@@ -256,3 +256,40 @@ def test_pcm_is_the_default() -> None:
 def test_bad_encoding() -> None:
     with pytest.raises(ValueError):
         voicemaker.TTS(api_key="key", encoding="ogg")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("voice_id", "model"),
+    [
+        ("ai3-Jony", "ai3"),
+        ("pro1-Catherine", "pro1"),
+        ("proplus-Richard", "proplus"),
+        ("flashx-Ara", "flashx"),
+    ],
+)
+def test_model_is_the_voice_family(voice_id: str, model: str) -> None:
+    assert voicemaker.TTS(api_key="key", voice_id=voice_id).model == model
+
+
+@pytest.mark.parametrize(
+    ("language", "sent"),
+    [
+        ("en_us", "en-US"),
+        ("en-US", "en-US"),
+        ("cmn-CN", "cmn-CN"),
+        ("multi-lang", "multi-lang"),
+        ("Multi-Lang", "multi-lang"),
+    ],
+)
+async def test_language_is_normalized(language: str, sent: str) -> None:
+    fake = FakeVoicemaker()
+    async with serve(fake, language=language) as tts:
+        async for _ in tts.synthesize("Hi.", conn_options=NO_RETRY):
+            pass
+        tts.update_options(language="fr-FR")
+        tts.update_options(language=language)
+        tts.update_options(speed=10)  # language is kept when left out
+        async for _ in tts.synthesize("Hi.", conn_options=NO_RETRY):
+            pass
+
+    assert [body["LanguageCode"] for body in fake.received] == [sent, sent]
