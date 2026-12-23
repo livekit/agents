@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from functools import cache
 from typing import Any
 
@@ -88,16 +89,28 @@ class Hyphenator:
         """
         # odd items are the numbers, even items are the text around them
         parts = _NUMBER.split(word)
+        # "24-48" and "1,000-2,000" are ranges, any other hyphen joins a phone number or a code
+        numbers = parts[1::2]
+        is_range = len(numbers) == 2 and (
+            all(len(n) <= 2 for n in numbers) or all(n.endswith("00") for n in numbers)
+        )
         syllables: list[tuple[str, int]] = []
         for i, part in enumerate(parts):
             # what joins this number to the previous and next one, or the numbers around a text
             before = parts[i - 1] if i > 1 else ""
             after = parts[i + 1] if i + 2 < len(parts) else ""
             if i % 2 == 1:
-                counts = _digit_syllables(part, before=before, after=after)
+                counts = _digit_syllables(
+                    part,
+                    before=before,
+                    is_code=not is_range and "-" in (before, after),
+                    is_price=unicodedata.category(parts[i - 1][-1:] or " ") == "Sc",
+                )
                 syllables.extend(zip(part, counts, strict=True))
             elif part == "." and before and after not in ("", "00"):
                 syllables.append((part, 1))  # "point"
+            elif part == "-" and is_range:
+                syllables.append((part, 1))  # "to"
             else:
                 if i > 0 and (ending := _ORDINAL_ENDING.match(part)):
                     syllables.append((ending.group(), 0))
@@ -119,24 +132,21 @@ class Hyphenator:
         return pieces
 
 
-def _digit_syllables(number: str, *, before: str, after: str) -> list[int]:
+def _digit_syllables(number: str, *, before: str, is_code: bool, is_price: bool) -> list[int]:
     """Syllables that each character of a number adds when it is read out in English.
 
-    `before` and `after` are the text that joins it to another number in the same word.
+    `before` is the text that joins it to the previous number in the same word.
     """
     if number == "00" and before in (":", "."):
         return [0, 0]  # silent in "10:00" and "$5.00"
 
-    # codes, phone numbers, years and decimals are read digit by digit, and so is a run too
-    # long to be a quantity (int() raises on more than 4300 digits)
-    round_number = number.endswith("000") and len(number) <= 15
-    if (
-        int(number[0]) == 0
-        or before in ("-", ".")
-        or after == "-"
-        or (len(number) > 3 and "," not in number and not round_number)
-    ):
-        # "ze-ro" and "sev-en"
+    # int() raises on more than 4300 digits, and nobody reads a run that long as a quantity
+    is_quantity = "," in number or (
+        not is_code
+        and (len(number) <= 3 or (len(number) <= 15 and (is_price or number.endswith("000"))))
+    )
+    if int(number[0]) == 0 or before == "." or not is_quantity:
+        # codes, phone numbers, years and decimals: one each, two for "ze-ro" and "sev-en"
         return [0 if c == "," else 2 if int(c) in (0, 7) else 1 for c in number]
 
     # anything else is read as a quantity: "two thou-sand three hun-dred for-ty"

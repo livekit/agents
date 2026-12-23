@@ -412,10 +412,16 @@ def test_hyphenate_word():
         ("1,000,000", "one mil-lion"),
         ("4,765.50", "four thou-sand sev-en hun-dred six-ty five point five ze-ro"),
         ("1,250.00", "one thou-sand two hun-dred fif-ty"),
+        ("$1234.56", "one thou-sand two hun-dred thir-ty four point five six"),
+        # ranges
+        ("1000-2000", "one thou-sand to two thou-sand"),
+        ("$1,000-2,000", "one thou-sand to two thou-sand"),
+        ("24-48", "twen-ty four to for-ty eight"),
         # read digit by digit
         ("482913", "four eight two nine one three"),
         ("4829137650", "four eight two nine one three sev-en six five ze-ro"),
         ("555-0132", "five five five ze-ro one three two"),
+        ("415-555-2000", "four one five five five five two ze-ro ze-ro ze-ro"),
         # times and dates
         ("11:15", "e-lev-en fif-teen"),
         ("10:00", "ten"),
@@ -462,6 +468,7 @@ def test_hyphenate_ordinal_ending_adds_no_syllable(word: str, syllables: int):
         pytest.param("1" + "0" * 15, 31, id="16 digits"),
         # int() raises ValueError on more than 4300 digits
         pytest.param("1" + "0" * 5000, 10001, id="5001 digits"),
+        pytest.param("$" + "9" * 5000, 5000, id="5000 digits after a currency sign"),
     ],
 )
 def test_hyphenate_long_number_digit_by_digit(word: str, syllables: int):
