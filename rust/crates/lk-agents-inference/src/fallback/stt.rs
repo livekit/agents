@@ -710,7 +710,12 @@ impl ServeAttempt<SttBackend, SpeechEvent> for SttLeg {
             let SttSession::Stream(mut source) = session else {
                 unreachable!("a Stream request opens Stream")
             };
-            let outcome = forward(&chain, index, source.as_mut(), &stop, tx, |_| true).await;
+            let mut outcome = forward(&chain, index, source.as_mut(), &stop, tx, |_| true).await;
+            // A live tee forwards only new audio, so switching cannot duplicate a transcript.
+            // After end_input there is no more audio to serve. Preserve the original error.
+            if let Attempt::Failed { produced_output, .. } = &mut outcome {
+                *produced_output &= self.tee.preroll.lock().ended;
+            }
             // The dead stream leaves the tee before the next entry installs its own.
             self.tee.clear_main();
             source.close(chain.clock().now().saturating_add(HOST_TEARDOWN_TIMEOUT)).await;

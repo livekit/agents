@@ -283,7 +283,8 @@ fn stt_chain(entries: Vec<Arc<DuplexStt>>) -> FallbackStt {
 #[tokio::test]
 async fn closing_the_fallback_stream_early_closes_the_serving_member() {
     let a = DuplexStt::new("a", 0);
-    let fb = stt_chain(vec![Arc::clone(&a)]);
+    let backup = DuplexStt::new("backup", 0);
+    let fb = stt_chain(vec![Arc::clone(&a), backup.clone()]);
     let (_sink, mut source) =
         within("stream", fb.stream(&lk_agents_abi::telemetry::Cx::NONE, None, None))
             .await
@@ -305,6 +306,7 @@ async fn closing_the_fallback_stream_early_closes_the_serving_member() {
         source.close(fb.chain().clock().now().saturating_add(lk_agents_abi::HOST_TEARDOWN_TIMEOUT)),
     )
     .await;
+    assert_eq!(backup.sessions(), 0, "closing the stream must not trigger fallback");
     assert_eq!(closed, Closed::Clean, "the task honoured the stop and reported done");
     assert!(
         a.sess(0).closed.load(Ordering::SeqCst),
@@ -401,6 +403,43 @@ async fn a_streaming_probe_shadows_the_live_audio_and_only_a_real_transcript_is_
         1,
         "a finished probe has left the tee and stops consuming the user's audio"
     );
+    source.close(NO_DEADLINE).await;
+    fb.aclose();
+}
+
+#[tokio::test]
+async fn live_audio_moves_to_the_backup_after_a_delivered_transcript() {
+    let primary = DuplexStt::new("primary", 0);
+    let backup = DuplexStt::new("backup", 0);
+    let fb = stt_chain(vec![primary.clone(), backup.clone()]);
+    let (sink, mut source) =
+        within("stream", fb.stream(&lk_agents_abi::telemetry::Cx::NONE, None, None))
+            .await
+            .expect("opened")
+            .expect("duplex")
+            .split();
+
+    sink.push(frame(1)).expect("first frame");
+    until("primary audio", || primary.sessions() == 1 && !primary.sess(0).frames.lock().is_empty())
+        .await;
+    primary.send(0, Ok(speech(SpeechEventType::FinalTranscript, "hello")));
+    let first = within("primary transcript", source.next()).await.unwrap().unwrap();
+    assert_eq!(first.best_alternative().unwrap().text, "hello");
+    primary.send(0, Err(boom("socket died")));
+
+    until("backup to open", || backup.sessions() == 1).await;
+    sink.push(frame(2)).expect("second frame");
+    sink.end_input();
+    let session = backup.sess(0);
+    until("backup input to finish", || session.ended.load(Ordering::SeqCst)).await;
+    assert_eq!(session.frames.lock().len(), 1, "no replay of transcribed audio");
+    assert_eq!(session.frames.lock()[0].data, frame(2).data);
+    backup.send(0, Ok(speech(SpeechEventType::FinalTranscript, "world")));
+    backup.end(0);
+    let second = within("backup transcript", source.next()).await.unwrap().unwrap();
+    assert_eq!(second.best_alternative().unwrap().text, "world");
+    assert_eq!(fb.active().label(), "backup");
+    assert!(within("clean end", source.next()).await.unwrap().is_none());
     source.close(NO_DEADLINE).await;
     fb.aclose();
 }

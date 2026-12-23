@@ -36,7 +36,7 @@ impl ChainPolicy {
     }
 
     /// `stt/fallback_adapter.py:57-59`: `attempt_timeout=10.0`, `max_retry_per_stt=1`,
-    /// `retry_interval=5`. Visible transcripts forbid replay.
+    /// `retry_interval=5`.
     pub fn stt_defaults() -> Self {
         ChainPolicy {
             max_retry_per_backend: 1,
