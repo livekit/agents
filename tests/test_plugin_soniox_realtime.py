@@ -6,7 +6,7 @@ import asyncio
 import base64
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -15,7 +15,8 @@ from unittest.mock import AsyncMock, MagicMock
 import aiohttp
 import pytest
 
-from livekit.agents import Agent, AgentSession, function_tool, llm
+from livekit import rtc
+from livekit.agents import Agent, AgentSession, ModelSettings, function_tool, llm
 from livekit.plugins.soniox import realtime
 
 from .fake_io import FakeAudioOutput
@@ -29,6 +30,7 @@ class _FakeOmnio:
     """The Omnio end of the WebSocket: records what the session sends and plays a script."""
 
     close_code = 1000
+    error: BaseException | None = None
 
     def __init__(self, interaction_id: str = "ix-1") -> None:
         self.interaction_id = interaction_id
@@ -46,6 +48,9 @@ class _FakeOmnio:
 
     async def send_bytes(self, data: bytes) -> None:
         pass
+
+    def exception(self) -> BaseException | None:
+        return self.error
 
     async def close(self) -> None:
         self.closed = True
@@ -121,6 +126,7 @@ async def _omnio_session(
     ws = _FakeOmnio()
     http = MagicMock()
     http.ws_connect = AsyncMock(return_value=ws)
+    model_kwargs = {"typing_enabled": True, "system_events_enabled": True, **model_kwargs}
     model = realtime.RealtimeModel(api_key="key", http_session=http, **model_kwargs)
     agent = agent or Agent(instructions="Be helpful.")
     async with AgentSession(llm=model) as session:
@@ -512,7 +518,7 @@ async def test_an_output_ends_without_an_audio_output() -> None:
         ws.speak(0, "hello there", 1.0)
         await asyncio.sleep(1.0)
         assert session.agent_state == "listening"
-        assert len(ws.dones(0)) == 1
+        assert [d["played_s"] for d in ws.dones(0)] == [1.0]
 
     assert _messages(agent) == [("assistant", "hello there", False)]
 
@@ -689,6 +695,18 @@ async def test_an_error_followed_by_the_end_is_reported_once() -> None:
     assert len(errors) == 1 and "internal_error" in errors[0]
 
 
+async def test_a_dropped_connection_reports_its_cause() -> None:
+    errors: list[str] = []
+    async with _omnio_session() as (session, _, ws, _):
+        session.on("error", lambda ev: errors.append(str(ev.error.error)))
+        ws.close_code = 1006
+        ws.error = aiohttp.ServerTimeoutError("No PONG received after 5.0 seconds")
+        ws._incoming.put_nowait(None)
+        await asyncio.sleep(0.1)
+
+    assert errors == ["Omnio connection closed (code 1006): No PONG received after 5.0 seconds"]
+
+
 async def test_rejected_typed_text_does_not_hold_back_later_instructions() -> None:
     async with _omnio_session() as (session, agent, ws, _):
         ctx = agent.chat_ctx.copy()
@@ -711,6 +729,37 @@ async def test_another_rejected_event_does_not_fail_the_reply() -> None:
         assert not handle.done()
         ws.speak(0, "hi there", 0.5)
         await asyncio.wait_for(handle.wait_for_playout(), timeout=5)
+
+
+async def test_instructions_without_system_events_fail_at_once() -> None:
+    async with _omnio_session(system_events_enabled=False) as (_, agent, ws, _):
+        reply = agent.realtime_llm_session.generate_reply(instructions="Greet the user.")
+        assert "system_events_enabled" in str(reply.exception())
+        assert ws.of("event") == []
+
+
+async def test_typed_input_without_typing_fails_at_once() -> None:
+    async with _omnio_session(typing_enabled=False) as (_, agent, ws, _):
+        ctx = agent.chat_ctx.copy()
+        ctx.add_message(role="user", content="hello")
+        await agent.update_chat_ctx(ctx)
+        reply = agent.realtime_llm_session.generate_reply()
+        assert "typing_enabled" in str(reply.exception())
+
+
+async def test_audio_taken_late_is_timed_from_its_first_frame() -> None:
+    class _SlowAudio(Agent):
+        async def realtime_audio_output_node(
+            self, audio: AsyncIterable[rtc.AudioFrame], model_settings: ModelSettings
+        ) -> AsyncIterable[rtc.AudioFrame]:
+            await asyncio.sleep(0.3)
+            async for frame in audio:
+                yield frame
+
+    async with _omnio_session(_SlowAudio(instructions="Be helpful.")) as (_, _, ws, _):
+        ws.speak(0, "hello there", 1.0)
+        await asyncio.sleep(3.0)
+        assert [d["played_s"] for d in ws.dones(0)] == [1.0]
 
 
 @pytest.mark.parametrize(
@@ -769,3 +818,225 @@ async def test_retracted_words_end_the_user_speech() -> None:
         ws.push({"type": "user_hearing", "final": "", "nonfinal": ""})
         await asyncio.sleep(0.1)
         assert session.user_state == "listening"
+
+
+@pytest.mark.parametrize("ready", [False, True])
+async def test_closing_before_the_interaction_starts_ends_the_start_at_once(ready: bool) -> None:
+    class _Silent(_FakeOmnio):
+        async def send_str(self, data: str) -> None:
+            if json.loads(data)["type"] == "stop":
+                await super().send_str(data)
+            else:
+                self.sent.append(json.loads(data))
+
+    ws = _Silent()
+    http = MagicMock()
+    http.ws_connect = AsyncMock(return_value=ws)
+    rt_session = realtime.RealtimeModel(api_key="key", http_session=http).session()
+    errors: list[Any] = []
+    rt_session.on("error", errors.append)
+    starting = asyncio.create_task(rt_session._update_session(instructions="x"))
+    await asyncio.sleep(0.1)
+    if ready:
+        rt_session._ready.set()
+    await asyncio.wait_for(rt_session.aclose(), timeout=1)
+    await asyncio.wait_for(starting, timeout=1)
+
+    assert errors == []
+    assert rt_session._send_task is None and rt_session._report_task is None
+    assert bool(ws.of("stop")) == ready
+
+
+async def test_a_stalled_connect_fails_with_an_error() -> None:
+    async def connect(*args: Any, **kwargs: Any) -> None:
+        await asyncio.Event().wait()
+
+    http = MagicMock()
+    http.ws_connect = connect
+    rt_session = realtime.RealtimeModel(api_key="key", http_session=http).session()
+    errors: list[str] = []
+    rt_session.on("error", lambda e: errors.append(str(e.error)))
+    await asyncio.wait_for(rt_session._update_session(instructions="x"), timeout=15)
+
+    assert errors == ["Omnio connection timed out"]
+
+
+async def test_a_greeting_that_arrives_with_ready_is_played() -> None:
+    class _Greeting(_FakeOmnio):
+        async def send_str(self, data: str) -> None:
+            await super().send_str(data)
+            if json.loads(data)["type"] == "create":
+                self.speak(0, "welcome to the bank", 1.0)
+
+    ws = _Greeting()
+    http = MagicMock()
+    http.ws_connect = AsyncMock(return_value=ws)
+    async with AgentSession(llm=realtime.RealtimeModel(api_key="key", http_session=http)) as s:
+        s.output.audio = _Output()
+        agent = Agent(instructions="Be helpful.")
+        await s.start(agent)
+        await asyncio.sleep(2.0)
+
+    assert ws.dones(0)[0]["played_s"] == 1.0
+    assert _messages(agent) == [("assistant", "welcome to the bank", False)]
+
+
+@pytest.mark.parametrize("queued_ended", [True, False])
+async def test_a_queued_output_plays_after_omnio_cancels_the_playing_one(
+    queued_ended: bool,
+) -> None:
+    async with _omnio_session() as (_, agent, ws, _):
+        ws.speak(0, "one two three four", 4.0)
+        ws.speak(1, "second answer", 1.0, end=queued_ended)
+        ws.speak(2, "third answer", 1.0)
+        await asyncio.sleep(1.0)
+        ws.push({"type": "agent_output_cancel", "output_index": 0, "cause": "agent"})
+        await asyncio.sleep(0.5)
+        if not queued_ended:
+            ws.push({"type": "agent_output_end", "output_index": 1})
+        await asyncio.sleep(3.0)
+
+    assert [ws.dones(i)[0]["played_s"] for i in (1, 2)] == [1.0, 1.0]
+    assert [len(ws.dones(i)) for i in range(3)] == [1, 1, 1]
+    assert ws.of("stop_agent_output") == []
+    assert _messages(agent)[1:] == [
+        ("assistant", "second answer", False),
+        ("assistant", "third answer", False),
+    ]
+
+
+async def test_a_tool_called_right_before_omnio_cancels_keeps_the_queued_output() -> None:
+    ran_at: list[float] = []
+    async with _omnio_session(_booking_agent(ran_at)) as (_, _, ws, _):
+        ws.speak(0, "one two three four", 4.0)
+        ws.speak(1, "second answer", 1.0)
+        await asyncio.sleep(1.0)
+        ws.push(_BOOK_CALL)
+        ws.push({"type": "agent_output_cancel", "output_index": 0, "cause": "agent"})
+        ws.speak(2, "third answer", 1.0)
+        await asyncio.sleep(3.0)
+
+    assert [[d["played_s"] for d in ws.dones(i)] for i in (1, 2)] == [[1.0], [1.0]]
+    assert ws.of("stop_agent_output") == []
+    assert len(ws.of("tool_result")) == 1
+
+
+async def test_the_user_interrupting_plays_nothing_of_a_queued_output() -> None:
+    async with _omnio_session() as (_, agent, ws, _):
+        ws.speak(0, "one two three four", 4.0)
+        ws.speak(1, "second answer", 1.0)
+        await asyncio.sleep(1.0)
+        ws.push({"type": "agent_output_cancel", "output_index": 0, "cause": "user"})
+        await asyncio.sleep(0.05)
+        ws.push({"type": "agent_output_cancel", "output_index": 1, "cause": "user"})
+        await asyncio.sleep(1.0)
+
+    assert [d["played_s"] for d in ws.dones(1)] == [0.0]
+    assert len(_messages(agent)) == 1
+
+
+async def test_typed_text_omnio_does_not_answer_does_not_hold_back_instructions() -> None:
+    async with _omnio_session() as (session, agent, ws, _):
+        ctx = agent.chat_ctx.copy()
+        ctx.add_message(role="user", content="hello")
+        await agent.update_chat_ctx(ctx)
+        ws.push({"type": "user_input", "text": "hello", "typed": True})
+        await asyncio.sleep(0.1)
+        session.generate_reply(instructions="Say goodbye.")
+        await asyncio.sleep(0.1)
+        assert [m["content"] for m in ws.of("event")] == ["Say goodbye."]
+
+
+async def test_an_item_too_long_for_omnio_leaves_the_rest_of_the_history() -> None:
+    chat_ctx = llm.ChatContext.empty()
+    chat_ctx.add_message(role="user", content="book it")
+    chat_ctx.items.append(llm.FunctionCall(call_id="c1", name="book", arguments="{}"))
+    chat_ctx.items.append(
+        llm.FunctionCallOutput(call_id="c1", name="book", output="x" * 50_001, is_error=False)
+    )
+    async with _omnio_session(_booking_agent([], chat_ctx)) as (_, _, ws, _):
+        history = ws.of("create")[0]["history"]
+
+    assert [item["type"] for item in history] == ["user_input", "tool_call"]
+
+
+async def test_languages_are_sent_as_omnio_codes() -> None:
+    async with _omnio_session(
+        language_hints=["en-US", "english", "de"], initial_language="en-US"
+    ) as (_, _, ws, _):
+        create = ws.of("create")[0]
+
+    assert create["language_hints"] == ["en", "de"]
+    assert create["initial_language"] == "en"
+
+
+@pytest.mark.parametrize("sample_rate", [24000, 48000])
+async def test_stereo_input_is_mixed_to_mono(sample_rate: int) -> None:
+    sent: list[bytes] = []
+
+    class _Recording(_FakeOmnio):
+        async def send_bytes(self, data: bytes) -> None:
+            sent.append(data)
+
+    http = MagicMock()
+    http.ws_connect = AsyncMock(return_value=_Recording())
+    rt_session = realtime.RealtimeModel(api_key="key", http_session=http).session()
+    await rt_session._update_session(instructions="x")
+    for _ in range(100):
+        rt_session.push_audio(
+            rtc.AudioFrame(
+                data=b"\x00\x00" * (sample_rate // 100) * 2,
+                sample_rate=sample_rate,
+                num_channels=2,
+                samples_per_channel=sample_rate // 100,
+            )
+        )
+    await asyncio.sleep(0.1)
+    await rt_session.aclose()
+
+    assert len(b"".join(sent)) / 2 / 24000 == pytest.approx(1.0, abs=0.05)
+
+
+async def test_each_output_reports_its_metrics() -> None:
+    async with _omnio_session() as (session, _, ws, _):
+        metrics: list[Any] = []
+        session.on("metrics_collected", lambda ev: metrics.append(ev.metrics))
+        ws.push({"type": "agent_output_start", "output_index": 0})
+        await asyncio.sleep(0.2)
+        ws.speak(0, "hello there", 1.0)
+        await asyncio.sleep(2.0)
+        ws.speak(1, "one two three four", 4.0, end=False)
+        await asyncio.sleep(1.0)
+        ws.push({"type": "agent_output_cancel", "output_index": 1, "cause": "user"})
+        await asyncio.sleep(0.1)
+
+    assert [(m.request_id, m.cancelled) for m in metrics] == [("omnio-0", False), ("omnio-1", True)]
+    assert metrics[0].ttft == pytest.approx(0.2, abs=0.05)
+    assert metrics[1].duration == pytest.approx(1.0, abs=0.05)
+
+
+async def test_a_broken_connection_is_logged_once(caplog: pytest.LogCaptureFixture) -> None:
+    class _Broken(_FakeOmnio):
+        async def send_bytes(self, data: bytes) -> None:
+            raise ConnectionResetError
+
+    http = MagicMock()
+    http.ws_connect = AsyncMock(return_value=_Broken())
+    rt_session = realtime.RealtimeModel(api_key="key", http_session=http).session()
+    await rt_session._update_session(instructions="x")
+    for _ in range(3):
+        rt_session.push_audio(rtc.AudioFrame(b"\x00\x00" * 240, 24000, 1, 240))
+    await asyncio.sleep(0.1)
+    await rt_session.aclose()
+
+    assert [r.message for r in caplog.records].count("failed to send to Omnio") == 1
+
+
+def test_a_parse_error_does_not_quote_the_message() -> None:
+    for message in (
+        {"type": "agent_output_text_end", "output_index": "secret", "text": "secret"},
+        ["secret"],
+    ):
+        with pytest.raises(ValueError) as error:
+            realtime.events.parse_server_event(json.dumps(message))
+        assert "secret" not in str(error.value)

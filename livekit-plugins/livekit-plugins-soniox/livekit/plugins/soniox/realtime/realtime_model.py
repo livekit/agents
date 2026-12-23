@@ -29,13 +29,15 @@ import os
 import re
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import aiohttp
 
 from livekit import rtc
-from livekit.agents import llm, utils
+from livekit.agents import LanguageCode, llm, utils
+from livekit.agents.metrics import RealtimeModelMetrics
+from livekit.agents.metrics.base import Metadata
 from livekit.agents.types import NOT_GIVEN, NotGivenOr, TimedString
 from livekit.agents.utils import is_given
 
@@ -54,9 +56,12 @@ MAX_AUDIO_MESSAGE_BYTES = 65536
 
 REPORT_INTERVAL = 0.25
 REPORT_POLL_INTERVAL = 0.1
+CONNECT_TIMEOUT = 10.0
+HEARTBEAT_INTERVAL = 10.0
 READY_TIMEOUT = 10.0
 REPLY_TIMEOUT = 10.0
 STOP_TIMEOUT = 3.0
+CANCEL_SETTLE_TIME = 0.1
 
 MAX_HISTORY_ITEMS = 500
 MAX_HISTORY_CHARS = 50_000
@@ -73,6 +78,7 @@ class _Output:
     function_ch: utils.aio.Chan[llm.FunctionCall]
     text_ch: utils.aio.Chan[str]
     audio_ch: utils.aio.Chan[rtc.AudioFrame]
+    created_at: float
     ended: bool = False
     cancelled: bool = False
     text_sent: bool = False
@@ -85,6 +91,8 @@ class _Output:
     play_end: float = 0.0
     pulled_all: bool = False
     reported_s: float = 0.0
+    received_s: float = 0.0
+    first_audio_at: float | None = None
 
     def close(self) -> None:
         for ch in (self.text_ch, self.audio_ch, self.function_ch, self.message_ch):
@@ -182,6 +190,11 @@ class RealtimeModel(llm.RealtimeModel):
         self._playout_delay = playout_delay
         self._http_session = http_session
         self._tool_timeout_secs = tool_timeout_secs
+        if is_given(language_hints):
+            # Omnio rejects repeated hints, and "en-US" and "en-GB" are both "en"
+            language_hints = list(dict.fromkeys(LanguageCode(h).language for h in language_hints))
+        if is_given(initial_language):
+            initial_language = LanguageCode(initial_language).language
         self._create_options: dict[str, Any] = {
             k: v
             for k, v in {
@@ -209,7 +222,7 @@ class RealtimeModel(llm.RealtimeModel):
 
     @property
     def provider(self) -> str:
-        return "soniox"
+        return "Soniox"
 
     def session(self, *, turn_detection_disabled: bool = False) -> RealtimeSession:
         if turn_detection_disabled:
@@ -249,6 +262,14 @@ class RealtimeSession(llm.RealtimeSession):
         # Typed texts Omnio has not returned as user input yet.
         self._typed_texts: list[str] = []
         self._omnio_cancelling = False
+        self._send_failed = False
+        # Generations to emit once the framework can play them; None while it can.
+        self._held_generations: (
+            list[
+                tuple[llm.GenerationCreatedEvent, asyncio.Future[llm.GenerationCreatedEvent] | None]
+            ]
+            | None
+        ) = []
         self._create_error: str | None = None
         self._user_speaking = False
         self._user_turn_started_at: float | None = None
@@ -293,7 +314,9 @@ class RealtimeSession(llm.RealtimeSession):
         try:
             await self._connect(instructions if is_given(instructions) else "")
         except Exception as e:
-            logger.error("failed to start the Omnio interaction", exc_info=e)
+            if self._closing:
+                logger.debug("session closed before the Omnio interaction started", exc_info=e)
+                return
             self._emit_error(e, recoverable=False)
 
     async def update_instructions(self, instructions: str) -> None:
@@ -339,10 +362,17 @@ class RealtimeSession(llm.RealtimeSession):
             raise llm.RealtimeError("Omnio needs instructions: set them on the Agent")
         http = self._omnio._http_session or utils.http_context.http_session()
         t0 = time.perf_counter()
-        self._ws = await http.ws_connect(
-            self._omnio._base_url,
-            headers={"Authorization": f"Bearer {self._omnio._api_key}"},
-        )
+        try:
+            self._ws = await asyncio.wait_for(
+                http.ws_connect(
+                    self._omnio._base_url,
+                    headers={"Authorization": f"Bearer {self._omnio._api_key}"},
+                    heartbeat=HEARTBEAT_INTERVAL,
+                ),
+                CONNECT_TIMEOUT,
+            )
+        except asyncio.TimeoutError as e:
+            raise llm.RealtimeError("Omnio connection timed out") from e
         self._report_connection_acquired(time.perf_counter() - t0)
         if self._closing:
             await self._ws.close()
@@ -356,11 +386,21 @@ class RealtimeSession(llm.RealtimeSession):
         finally:
             for w in waits:
                 w.cancel()
+        if self._closing:
+            raise llm.RealtimeError("the session closed")
         if not self._ready.is_set():
             reason = self._create_error or f"no answer within {READY_TIMEOUT:.0f} s"
             raise llm.RealtimeError(f"Omnio did not start the interaction: {reason}")
         self._send_task = asyncio.create_task(self._send_loop(), name="omnio-send")
         self._report_task = asyncio.create_task(self._report_loop(), name="omnio-report")
+        # the framework starts scheduling speech right after this returns, and drops earlier ones
+        asyncio.get_running_loop().call_soon(self._release_generations)
+
+    def _release_generations(self) -> None:
+        held, self._held_generations = self._held_generations or [], None
+        self._omnio_cancelling = False
+        for ev, reply in held:
+            self._deliver_generation(ev, reply)
 
     def _create_event(self, instructions: str) -> events.CreateEvent:
         tools = [
@@ -391,8 +431,14 @@ class RealtimeSession(llm.RealtimeSession):
         if self._closing:
             return
         self._closing = True
-        if self._ready.is_set() and not self._ended.is_set():
-            self._send(events.StopEvent())
+        if not self._ready.is_set():
+            # wakes a _connect that is waiting for Omnio
+            self._ended.set()
+        elif not self._ended.is_set():
+            if self._send_task is None:
+                await self._write(events.StopEvent())
+            else:
+                self._send(events.StopEvent())
             try:
                 await asyncio.wait_for(self._ended.wait(), STOP_TIMEOUT)
             except asyncio.TimeoutError:
@@ -422,7 +468,8 @@ class RealtimeSession(llm.RealtimeSession):
     def push_audio(self, frame: rtc.AudioFrame) -> None:
         if not self._ready.is_set() or self._ended.is_set():
             return
-        if frame.sample_rate != SAMPLE_RATE or frame.num_channels != NUM_CHANNELS:
+        frame = utils.audio.downmix_to_mono(frame)
+        if frame.sample_rate != SAMPLE_RATE:
             if self._input_resampler is None:
                 self._input_resampler = rtc.AudioResampler(
                     input_rate=frame.sample_rate,
@@ -485,11 +532,18 @@ class RealtimeSession(llm.RealtimeSession):
             self._pending_reply.cancel()
         fut: asyncio.Future[llm.GenerationCreatedEvent] = asyncio.Future()
         self._pending_reply = fut
+        options = self._omnio._create_options
         if self._user_text_sent:
             self._user_text_sent = False
+            if not options.get("typing_enabled"):
+                fut.set_exception(llm.RealtimeError("typed input needs typing_enabled=True"))
+                return fut
             if is_given(instructions) and instructions:
                 logger.warning("Omnio answers typed text itself: the instructions are not sent")
         elif is_given(instructions) and instructions:
+            if not options.get("system_events_enabled"):
+                fut.set_exception(llm.RealtimeError("instructions need system_events_enabled=True"))
+                return fut
             self._send(events.EventReportEvent(content=instructions, source="system"))
         else:
             logger.warning("generate_reply without instructions or user text: Omnio may not speak")
@@ -504,13 +558,14 @@ class RealtimeSession(llm.RealtimeSession):
 
     def interrupt(self) -> None:
         """Stop Omnio's outputs: ``stop_agent_output``, then each one's final report."""
+        # the framework calls this while it handles Omnio's own cancel, and once more if a tool
+        # call was pending; Omnio has already stopped that output, and its other outputs go on
+        if self._omnio_cancelling:
+            return
         live = [o for o in self._outputs.values() if not o.cancelled]
         if not live:
             return
-        # while it handles Omnio's own cancel the framework calls this; Omnio has already
-        # stopped, and a stop now could cut the output Omnio starts instead
-        if not self._omnio_cancelling:
-            self._send(events.StopAgentOutputEvent())
+        self._send(events.StopAgentOutputEvent())
         for output in live:
             self._cancel_output(output)
 
@@ -545,7 +600,8 @@ class RealtimeSession(llm.RealtimeSession):
             else:
                 await self._ws.send_str(json.dumps(message.to_payload()))
         except Exception as e:
-            if not self._closing:
+            if not self._closing and not self._send_failed:
+                self._send_failed = True
                 logger.warning("failed to send to Omnio", exc_info=e)
 
     #
@@ -573,6 +629,9 @@ class RealtimeSession(llm.RealtimeSession):
         if not self._closing and not self._ended.is_set():
             self._ended.set()
             reason = f"connection closed (code {self._ws.close_code})"
+            # aiohttp keeps the cause here, such as a missing heartbeat pong
+            if (exc := self._ws.exception()) is not None:
+                reason += f": {exc}"
             if self._ready.is_set():
                 self._emit_error(llm.RealtimeError(f"Omnio {reason}"), recoverable=False)
             else:
@@ -666,6 +725,8 @@ class RealtimeSession(llm.RealtimeSession):
 
     def _on_user_input(self, evt: events.UserInputEvent) -> None:
         self._end_user_speech()
+        if evt.typed:
+            self._user_text_sent = False
         started_at, self._user_turn_started_at = self._user_turn_started_at, None
         text = self._spoken_part(evt.text) if evt.typed else evt.text
         if not text.strip():
@@ -729,19 +790,43 @@ class RealtimeSession(llm.RealtimeSession):
             function_ch=utils.aio.Chan(),
             text_ch=utils.aio.Chan(),
             audio_ch=utils.aio.Chan(),
+            created_at=time.time(),
         )
+        self._send_message(output)
+        self._emit_generation(output.message_ch, output.function_ch, f"omnio-{index}")
+        return output
+
+    def _send_message(self, output: _Output) -> None:
         modalities: asyncio.Future[list[Literal["text", "audio"]]] = asyncio.Future()
         modalities.set_result(["audio", "text"])
         output.message_ch.send_nowait(
             llm.MessageGeneration(
-                message_id=f"omnio-{self._interaction_id}-{index}",
+                message_id=f"omnio-{self._interaction_id}-{output.index}",
                 text_stream=self._played_text(output),
                 audio_stream=self._played_audio(output),
                 modalities=modalities,
             )
         )
-        self._emit_generation(output.message_ch, output.function_ch, f"omnio-{index}")
-        return output
+
+    def _requeue_output(self, output: _Output) -> None:
+        """Move an output that has not played to a new generation, as its speech was interrupted."""
+        requeued = replace(output, message_ch=utils.aio.Chan(), function_ch=utils.aio.Chan())
+        self._outputs[output.index] = requeued
+        output.cancelled = True
+        output.message_ch.close()
+        output.function_ch.close()
+        self._send_message(requeued)
+        if requeued.ended:
+            requeued.message_ch.close()
+        self._deliver_generation(
+            llm.GenerationCreatedEvent(
+                message_stream=requeued.message_ch,
+                function_stream=requeued.function_ch,
+                user_initiated=False,
+                response_id=f"omnio-{output.index}",
+            ),
+            None,
+        )
 
     def _emit_generation(
         self,
@@ -756,10 +841,20 @@ class RealtimeSession(llm.RealtimeSession):
             user_initiated=False,
             response_id=response_id,
         )
-        if self._pending_reply is not None and not self._pending_reply.done():
+        reply, self._pending_reply = self._pending_reply, None
+        self._deliver_generation(ev, reply)
+
+    def _deliver_generation(
+        self,
+        ev: llm.GenerationCreatedEvent,
+        reply: asyncio.Future[llm.GenerationCreatedEvent] | None,
+    ) -> None:
+        if self._held_generations is not None:
+            self._held_generations.append((ev, reply))
+            return
+        if reply is not None and not reply.done():
             ev.user_initiated = True
-            self._pending_reply.set_result(ev)
-            self._pending_reply = None
+            reply.set_result(ev)
             return
         # The framework drops this during an agent handoff, so the output never gets its
         # ``done``; its interaction stops with the handoff.
@@ -767,12 +862,19 @@ class RealtimeSession(llm.RealtimeSession):
 
     async def _played_audio(self, output: _Output) -> AsyncIterator[rtc.AudioFrame]:
         """The output's audio, timing the playback from when the framework takes it."""
+        if output.cancelled:
+            return  # a requeued output's audio belongs to its new generation
         async for frame in output.audio_ch:
             if output.cancelled:
                 break
             now = time.perf_counter()
             if output.started_at is None:
                 output.started_at = now
+            elif output.pulled_all:
+                # _played_text took this for an output without audio: time it from here instead
+                output.started_at = output.play_end = now
+                output.pulled_s = 0.0
+                output.pulled_all = False
             # after a gap in Omnio's audio, playback resumes now, not where it ran dry
             output.play_end = max(output.play_end, now) + frame.duration
             output.pulled_s += frame.duration
@@ -784,6 +886,8 @@ class RealtimeSession(llm.RealtimeSession):
 
     async def _played_text(self, output: _Output) -> AsyncIterator[str]:
         """The output's text; none of it once the output is cancelled before it plays."""
+        if output.cancelled:
+            return
         async for text in output.text_ch:
             if output.cancelled and output.started_at is None:
                 break
@@ -793,8 +897,9 @@ class RealtimeSession(llm.RealtimeSession):
             # audio output
             await asyncio.sleep(REPORT_POLL_INTERVAL)
             if output.started_at is None and not output.cancelled:
-                # TODO: report the audio's length; with 0 s, Omnio assumes the user got none of it
                 output.started_at = output.play_end = time.perf_counter()
+                # the user got the whole text
+                output.pulled_s = output.received_s
                 output.pulled_all = True
 
     def _on_output_start(self, evt: events.AgentOutputStartEvent) -> None:
@@ -817,6 +922,9 @@ class RealtimeSession(llm.RealtimeSession):
             )
         if audio:
             samples = len(audio) // 2
+            if output.first_audio_at is None:
+                output.first_audio_at = time.time()
+            output.received_s += samples / SAMPLE_RATE
             output.audio_ch.send_nowait(
                 rtc.AudioFrame(
                     data=audio,
@@ -835,6 +943,7 @@ class RealtimeSession(llm.RealtimeSession):
         output = self._find(evt.output_index)
         if output is not None:
             output.ended = True
+            self._emit_metrics(output)
             if not output.text_sent and output.full_text:
                 output.text_ch.send_nowait(output.full_text)
             # the function stream stays open until playback ends: a tool call can follow its
@@ -856,12 +965,16 @@ class RealtimeSession(llm.RealtimeSession):
             self._cancel_output(output)
             self._user_speaking = True
             self._omnio_cancelling = True
-            try:
-                self.emit("input_speech_started", llm.InputSpeechStartedEvent())
-            finally:
-                self._omnio_cancelling = False
+            # Omnio cancels its queued outputs one by one: none may start before its own cancel
+            self._held_generations = self._held_generations or []
+            asyncio.get_running_loop().call_later(CANCEL_SETTLE_TIME, self._release_generations)
+            self.emit("input_speech_started", llm.InputSpeechStartedEvent())
             if evt.cause != "user":
                 self._end_user_speech()
+            # the framework interrupts the queued speeches too
+            for queued in list(self._outputs.values()):
+                if queued.started_at is None:
+                    self._requeue_output(queued)
         else:
             self._cancel_output(output)
 
@@ -869,8 +982,31 @@ class RealtimeSession(llm.RealtimeSession):
         """Stop the output and send its final report: what has played so far."""
         output.cancelled = True
         output.close()
+        if not output.ended:
+            self._emit_metrics(output)
         if output.index in self._outputs:
             self._finish(output, self._played_s(output))
+
+    def _emit_metrics(self, output: _Output) -> None:
+        if output.first_audio_at is None:
+            return
+        self.emit(
+            "metrics_collected",
+            RealtimeModelMetrics(
+                timestamp=output.created_at,
+                request_id=f"omnio-{output.index}",
+                ttft=output.first_audio_at - output.created_at,
+                duration=time.time() - output.created_at,
+                cancelled=output.cancelled,
+                label=self._omnio.label,
+                # Omnio reports no token counts
+                input_token_details=RealtimeModelMetrics.InputTokenDetails(),
+                output_token_details=RealtimeModelMetrics.OutputTokenDetails(),
+                metadata=Metadata(
+                    model_name=self._omnio.model, model_provider=self._omnio.provider
+                ),
+            ),
+        )
 
     #
     # playback reports
@@ -994,7 +1130,10 @@ def _to_history(chat_ctx: llm.ChatContext) -> list[dict[str, Any]]:
     kept: list[dict[str, Any]] = []
     chars = 0
     for entry in reversed(items):
-        chars += sum(len(entry.get(f) or "") for f in _HISTORY_TEXT_FIELDS)
+        size = sum(len(entry.get(f) or "") for f in _HISTORY_TEXT_FIELDS)
+        if size > MAX_HISTORY_CHARS:
+            continue
+        chars += size
         if len(kept) == MAX_HISTORY_ITEMS or chars > MAX_HISTORY_CHARS:
             break
         kept.append(entry)
@@ -1003,7 +1142,7 @@ def _to_history(chat_ctx: llm.ChatContext) -> list[dict[str, Any]]:
         call_ids = {e["call_id"] for e in kept if e["type"] == "tool_call"}
         kept = [e for e in kept if e["type"] != "tool_result" or e["call_id"] in call_ids]
         logger.warning(
-            "the history is too long for Omnio; sending only the latest items",
+            "the history is too long for Omnio; leaving out some items",
             extra={"sent_items": len(kept), "total_items": len(items)},
         )
     return kept

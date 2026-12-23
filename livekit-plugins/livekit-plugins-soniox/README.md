@@ -84,6 +84,9 @@ await session.start(Agent(instructions="You are a helpful assistant."), room=ctx
 - `session.say()` needs a TTS on the session, and Omnio is not told what it said.
 - Omnio's `tool_cancel` does not stop a tool that is already running; its result is not sent to
   Omnio.
+- Omnio says goodbye before it calls a tool that ends the call, so use
+  `EndCallTool(end_instructions=None)`. With the default, the session waits 5 s for a second
+  goodbye before it hangs up.
 - `user_state` turns `speaking` only when Omnio stops an output that is playing, and only briefly
   if the user was not the cause. A user who talks for longer than `user_away_timeout` (15 s by
   default) without interrupting the agent is marked `away` until their final transcript arrives.

@@ -217,7 +217,7 @@ class ServerEvent(BaseModel):
         type: The message type.
     """
 
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="allow", hide_input_in_errors=True)
 
     type: str
 
@@ -500,7 +500,7 @@ def parse_server_event(message: str | bytes) -> ServerEvent:
     except json.JSONDecodeError as e:
         raise ValueError(f"Invalid server message JSON: {e}") from e
     if not isinstance(data, dict) or not isinstance(data.get("type"), str):
-        raise ValueError(f"Server message is not an object with a string type: {message!r}")
+        raise ValueError("Server message is not an object with a string type")
 
     event_type = data["type"]
     model = _server_event_types.get(event_type, UnknownServerEvent)
