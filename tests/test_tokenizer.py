@@ -203,6 +203,8 @@ def test_blingfire_sent_tokenizer_keeps_german_dates(text: str):
         ("Das Zimmer ist die 312. Mai ist frei.", ["Das Zimmer ist die 312.", "Mai ist frei."]),
         # a name, not the short form of a month
         ("Das ist die Nummer 5. Jan übernimmt.", ["Das ist die Nummer 5.", "Jan übernimmt."]),
+        # "Dez" is ten in Portuguese
+        ("Já temos 5. Dez pessoas faltam.", ["Já temos 5.", "Dez pessoas faltam."]),
     ],
 )
 def test_blingfire_sent_tokenizer_still_splits_after_other_numbers(text: str, expected: list[str]):

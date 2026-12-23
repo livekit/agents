@@ -23,7 +23,7 @@ _GERMAN_MONTHS = (
     *("Januar", "Jänner", "Februar", "März", "April", "Mai", "Juni", "Juli", "August"),
     *("September", "Oktober", "November", "Dezember"),
 )
-_MIN_MONTH_LEN = 3  # "Mai", or the short form in "3. Dez."
+_MIN_SHORT_FORM_LEN = 3  # "Dez." or "Okt 2026", but not the initial in "5. J. Weber"
 _DAY_RE = re.compile(r"(?<![\w.,:])\d{1,2}\.$")
 _NEXT_WORD_RE = re.compile(r"\s*([^\W\d_]*)")
 # the year can still be incomplete in a stream ("5. Jan 20")
@@ -42,11 +42,16 @@ def _is_inside_german_date(text: str, end: int) -> bool:
     if next_word.end() == len(text):
         return True
 
-    # "Jan" is a first name too: "5. Jan. um zehn" and "5. Jan 2027" are dates, "5. Jan kommt" isn't
-    if next_word[1] == "Jan":
-        return _PERIOD_OR_YEAR_RE.match(text, next_word.end()) is not None
+    month = next_word[1]
+    if month in _GERMAN_MONTHS:
+        return True
 
-    return len(next_word[1]) >= _MIN_MONTH_LEN
+    # "Jan" is also a first name and "Dez" is ten in Portuguese, so a short form needs a period
+    # or a year after it: "5. Jan. um zehn" and "3. Okt 2026" are dates, "5. Jan kommt" isn't
+    return (
+        len(month) >= _MIN_SHORT_FORM_LEN
+        and _PERIOD_OR_YEAR_RE.match(text, next_word.end()) is not None
+    )
 
 
 def _split_sentences(
