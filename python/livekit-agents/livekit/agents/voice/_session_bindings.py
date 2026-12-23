@@ -227,6 +227,11 @@ class SessionAdapter:
         try:
             return inference.AdaptiveInterruptionDetector()
         except ValueError as e:
+            if options.interruption_mode is None:
+                try:
+                    inference.resolve_credentials(None, None)
+                except ValueError:
+                    return None
             logger.warning("failed to create AdaptiveInterruptionDetector", extra={"error": str(e)})
             return None
 
