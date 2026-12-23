@@ -245,6 +245,7 @@ does:
 | Python → Rust call | that variable, read at the entry: `entry_cx()` applies its thread to the `Cx` |
 | Python → Rust call, its tasks | the same variable becomes the native log scope: `future_into_py` scopes an awaited call's future, `py_calls::detached` scopes a synchronous call, so a task either spawns logs for its caller |
 | Rust task spawn | `TokioSpawner` gives a spawned task the log scope of the task or call that spawned it |
+| `VoiceSession.start()` → its caller | the thread the session's storage resolved, set in the caller's context as `start()` returns, next to the session's span |
 
 `run_stream` takes its caller's `Cx` and decides the run's thread once: the one the run's
 resources resolved, else the caller's. It takes nothing else from that `Cx`, so the run stays

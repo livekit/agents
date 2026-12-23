@@ -116,7 +116,7 @@ async def test_a_call_thread_warns_only_when_it_resolves_to_another_id(
     if warned:
         assert records[0].levelno == logging.WARNING
         assert records[0].__dict__["requested_thread_id"] == "AT_alias"
-        assert records[0].__dict__["resolved_thread_id"] == "AT_canonical"
+        assert records[0].__dict__["lk.thread_id"] == "AT_canonical"
 
 
 @pytest.fixture
