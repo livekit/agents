@@ -84,6 +84,14 @@ class KnowledgeTopic:
         return topic
 
 
+def _check_turn_detection(turn_detection: Any) -> None:
+    if getattr(turn_detection, "interrupt_response", None) is False:
+        raise ValueError(
+            "Dialog-RSN-1 doesn't support interrupt_response=False: the server rejects it "
+            "and drops the rest of the session update."
+        )
+
+
 class RealtimeModel(_openai.RealtimeModel):
     """PolyAI Dialog-RSN-1, ready to pass to ``AgentSession(llm=)``.
 
@@ -149,14 +157,7 @@ class RealtimeModel(_openai.RealtimeModel):
                 f"Dialog-RSN-1 needs an API key: pass api_key or set {API_KEY_ENV}. "
                 "Create one at https://studio.poly.ai (API Keys tab)."
             )
-        if (
-            is_given(turn_detection)
-            and getattr(turn_detection, "interrupt_response", None) is False
-        ):
-            raise ValueError(
-                "Dialog-RSN-1 doesn't support interrupt_response=False: the server rejects it "
-                "and drops the rest of the session update."
-            )
+        _check_turn_detection(turn_detection)
         conflicting = sorted(set(tool_speech or {}) & set(spoken_arguments or {}))
         if conflicting:
             raise ValueError(
@@ -207,6 +208,11 @@ class RealtimeModel(_openai.RealtimeModel):
     @property
     def provider(self) -> str:
         return "PolyAI"
+
+    def update_options(self, **kwargs: Any) -> None:
+        # before the base stores the options and passes them to every live session
+        _check_turn_detection(kwargs.get("turn_detection"))
+        super().update_options(**kwargs)
 
     def session(self, *, turn_detection_disabled: bool = False) -> RealtimeSession:
         sess = RealtimeSession(self, turn_detection_disabled=turn_detection_disabled)
@@ -260,6 +266,7 @@ class RealtimeSession(_openai.RealtimeSession):
         tool_choice: NotGivenOr[llm.ToolChoice | None] = NOT_GIVEN,
         **kwargs: Any,
     ) -> None:
+        _check_turn_detection(kwargs.get("turn_detection"))
         # Dialog-RSN-1 takes tool_choice "auto" only, and rejects the whole session.update for
         # anything else. LiveKit asks for "none" when an agent reaches its tool-call limit and
         # wants a final spoken answer, so hide the tools for that reply instead, and put them

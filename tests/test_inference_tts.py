@@ -7,6 +7,7 @@ import logging
 from collections import deque
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
@@ -245,6 +246,17 @@ async def test_failed_handshake_explains_exhausted_credits(
     assert caught.value.body == {"category": "MaxGatewayCredits"}
 
 
+async def test_region_restriction_is_sent_on_the_dial() -> None:
+    http_session = MagicMock()
+    http_session.ws_connect = AsyncMock(return_value=_FakeWebSocket([]))
+    tts = _make_tts(http_session=http_session, region_restrictions="eu")
+
+    await tts._connect_ws(timeout=1.0)
+
+    headers = http_session.ws_connect.await_args.kwargs["headers"]
+    assert headers["X-LiveKit-Deployment-Tags"] == "eu"
+
+
 async def test_dial_carries_model_and_session_id(monkeypatch: pytest.MonkeyPatch) -> None:
     websocket = _FakeWebSocket([])
 
@@ -258,7 +270,9 @@ async def test_dial_carries_model_and_session_id(monkeypatch: pytest.MonkeyPatch
 
     http_session = _FakeHTTPSession()
     monkeypatch.setattr(
-        inference_tts, "get_inference_headers", lambda: {HEADER_SESSION_ID: "inference_connection"}
+        inference_tts,
+        "get_inference_headers",
+        lambda **_kwargs: {HEADER_SESSION_ID: "inference_connection"},
     )
     tts = _make_tts(http_session=http_session)
 
