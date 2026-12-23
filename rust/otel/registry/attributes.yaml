@@ -260,19 +260,6 @@ groups:
     brief: Attributes declared in `lk_agents_abi::telemetry::spans::session`.
     attributes:
       - {id: lk.agent_label, type: string, stability: development, brief: Label of the agent running the activity.}
-      - id: lk.amd.category
-        type:
-          members:
-            - {id: human, value: human, brief: human, stability: development}
-            - {id: machine_ivr, value: machine-ivr, brief: machine-ivr, stability: development}
-            - {id: machine_vm, value: machine-vm, brief: machine-vm, stability: development}
-            - {id: machine_unavailable, value: machine-unavailable, brief: machine-unavailable, stability: development}
-            - {id: uncertain, value: uncertain, brief: uncertain, stability: development}
-        stability: development
-        brief: AMD classification.
-      - {id: lk.amd.delay, type: double, stability: development, brief: Seconds from the call start to the verdict., annotations: {livekit: {unit: s}}}
-      - {id: lk.amd.reason, type: string, stability: development, brief: Why the detector decided.}
-      - {id: lk.amd.speech_duration, type: double, stability: development, brief: Seconds of speech the detector heard., annotations: {livekit: {unit: s}}}
       - {id: lk.blocking.count, type: int, stability: development, brief: Event-loop stalls detected in the session.}
       - {id: lk.blocking.duration, type: double, stability: development, brief: Seconds the event loop was blocked., annotations: {livekit: {unit: s}}}
       - {id: lk.blocking.import, type: string, stability: development, brief: The file being imported during the stall.}
@@ -332,7 +319,6 @@ groups:
             - {id: away, value: away, brief: away, stability: development}
         stability: development
         brief: State before the transition.
-      - {id: lk.pii.amd.transcript, type: string, stability: development, brief: The transcript the verdict was made on., annotations: {livekit: {sensitivity: pii}}}
       - {id: lk.pii.rpc.payload, type: string, stability: development, brief: The payload's first 1024 characters; absent when empty., annotations: {livekit: {sensitivity: pii}}}
       - {id: lk.pii.rpc.response, type: string, stability: development, brief: "The response's first 1024 characters, on success.", annotations: {livekit: {sensitivity: pii}}}
       - {id: lk.pii.sip.phoneNumber, type: string, stability: development, brief: Phone number of a linked SIP participant., annotations: {livekit: {sensitivity: pii}}}
