@@ -58,9 +58,28 @@ For `scribe_v3_live` with `turn_prediction`, the plugin requests word timestamps
 by default so LiveKit can measure the endpointing delay from the last word.
 Pass `include_timestamps=False` when creating the STT instance to opt out.
 
-To start the LLM before Scribe commits, set `preflight_threshold=0.7` when you
-create `elevenlabs.STT`. Keep preemptive generation enabled on `AgentSession`.
-Use a threshold greater than 0 and less than 0.9. The default is `None` (disabled).
+Set `end_of_turn_threshold` to change the turn probability at which Scribe
+commits the turn, from 0.7 to 0.95. The server defaults to 0.9, and lower values
+end the turn sooner.
+
+To start the LLM before Scribe commits, set `eager_end_of_turn_threshold`, from
+0.3 to 0.95 and at most `end_of_turn_threshold`. Scribe then reports when the
+turn has probably ended and when the user resumes, and the plugin passes both on
+as a preflight and an interim transcript. Keep preemptive generation enabled on
+`AgentSession`.
+
+```python
+stt = elevenlabs.STT(
+    model="scribe_v3_live",
+    commit_strategy="turn_prediction",
+    end_of_turn_threshold=0.8,
+    eager_end_of_turn_threshold=0.5,
+    vad=silero.VAD.load(),
+)
+```
+
+`preflight_threshold` is a deprecated alias for `eager_end_of_turn_threshold`.
+Values under 0.3 are raised to 0.3.
 
 > **Warning:** With `scribe_v3_live` and `turn_prediction`, the server can force
 > a segment commit after approximately 36 seconds of audio while the user is
@@ -68,7 +87,8 @@ Use a threshold greater than 0 and less than 0.9. The default is `None` (disable
 > treats that commit as end of speech and can trigger an early agent response.
 
 The optional local `vad` helps detect forced segment commits during long turns.
-The plugin keeps the turn open when the last turn probability is below 0.9,
+The plugin keeps the turn open when the last turn probability is below
+`end_of_turn_threshold`,
 34–38 seconds of audio have been sent since the previous server commit, and
 local VAD still detects speech. The plugin still emits a final transcript for
 that segment.

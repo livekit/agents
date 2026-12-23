@@ -44,6 +44,7 @@ from livekit.agents.llm._realtime.gpt_live_types import (
     SessionUpdateConfig as SessionUpdateConfig,
     SessionUpdateEvent as SessionUpdateEvent,
     SessionUsageUpdatedEvent as SessionUsageUpdatedEvent,
+    SpeechEagerness as SpeechEagerness,
     ThinkingAppendEvent as ThinkingAppendEvent,
     TranscriptDeltaEvent as TranscriptDeltaEvent,
     Usage as Usage,

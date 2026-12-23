@@ -19,7 +19,7 @@ from google.rpc import error_details_pb2, status_pb2
 
 from livekit.agents import Agent, AgentSession
 from livekit.agents.llm import ChatContext, ChatMessage, FunctionCall, FunctionCallOutput
-from livekit.agents.metrics import LLMModelUsage
+from livekit.agents.metrics import LLMModelUsage, STTMetrics
 from livekit.agents.observability import Tagger
 from livekit.agents.telemetry.traces import _upload_session_report
 from livekit.agents.voice.agent_session import (
@@ -27,7 +27,12 @@ from livekit.agents.voice.agent_session import (
     _RECORDING_ALL_ON,
     RecordingOptions,
 )
-from livekit.agents.voice.events import CloseEvent, CloseReason
+from livekit.agents.voice.events import (
+    CloseEvent,
+    CloseReason,
+    MetricsCollectedEvent,
+    SessionUsageUpdatedEvent,
+)
 from livekit.agents.voice.report import SessionReport
 from livekit.protocol import metrics as proto_metrics
 
@@ -807,6 +812,50 @@ def test_make_session_report_duration_without_audio_recording() -> None:
     assert report.audio_recording_started_at is None
     assert report.duration is not None
     assert report.duration > 0
+
+
+@pytest.mark.parametrize("record", [False, {"audio": False, "transcript": True}])
+async def test_make_session_report_excludes_live_metrics_and_usage(
+    record: bool | RecordingOptions,
+) -> None:
+    from livekit.agents.job import JobContext
+
+    session = _create_simple_session()
+    metrics_events: list[MetricsCollectedEvent] = []
+    usage_events: list[SessionUsageUpdatedEvent] = []
+    session.on("metrics_collected", metrics_events.append)
+    session.on("session_usage_updated", usage_events.append)
+    await session.start(SimpleAgent(), record=record)
+    try:
+        stt = session.stt
+        assert stt is not None
+        for i in range(3):
+            stt.emit(
+                "metrics_collected",
+                STTMetrics(
+                    label="stt",
+                    request_id=str(i),
+                    timestamp=time.time(),
+                    duration=0.0,
+                    audio_duration=1.0,
+                    streamed=True,
+                ),
+            )
+    finally:
+        await _cleanup(session)
+
+    ctx = object.__new__(JobContext)
+    ctx._info = SimpleNamespace(job=_make_mock_job_ctx().job)
+    ctx._tagger = Tagger()
+    report = ctx.make_session_report(session)
+
+    assert len(metrics_events) == len(usage_events) == 3
+    assert report.events[-1].type == "close"
+    assert {event.type for event in report.events}.isdisjoint(
+        {"metrics_collected", "session_usage_updated"}
+    )
+    assert report.model_usage == usage_events[-1].usage.model_usage
+    assert report.to_dict()["usage"][0]["audio_duration"] == 3.0
 
 
 async def test_upload_audio_only_no_file() -> None:

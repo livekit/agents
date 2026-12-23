@@ -22,7 +22,7 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3 :: Only",
 ]
-dependencies = ["livekit-agents>=1.9.3"]
+dependencies = ["livekit-agents>=1.9.7"]
 
 [project.optional-dependencies]
 # Background voice cancellation. Native wheels for Linux (glibc 2.28+, x86_64/aarch64) and macOS.

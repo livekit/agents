@@ -30,11 +30,16 @@ The following models are supported by Gemini Developer API:
 - gemini-3.8-live
 - gemini-3.8-live-extended-thinking
 - gemini-4-live
+- gemini-live-1
 - gemini-3.1-flash-live-preview
 - gemini-2.5-flash-native-audio-preview-09-2025
 - gemini-2.5-flash-native-audio-preview-12-2025
 
 On the Gemini Developer API, `gemini-3.8-live` does not support `thinking_config.thinking_level`. Use `gemini-3.8-live-extended-thinking` for configurable thinking.
+
+`gemini-live-1` takes no conversation history: the plugin doesn't seed it with the chat context, and of later chat context changes only new user messages are sent. A new session would start without the conversation, so once connected, changes to instructions (on the Gemini API), voice, temperature or `tool_behavior` apply only when a new session starts, and the plugin logs a warning. The session declares every tool it has seen; for function tools, `update_tools` changes which ones may be called and calls to the others are refused. Provider tools such as `GoogleSearch` can't be narrowed this way and stay active until a new session, which declares only the tools set then. A tool the session never declared, or one whose parameters changed, is declared on the next new session, and calls to a tool with changed parameters are refused until then; a changed description alone refuses nothing. Replies are requested with realtime text, and tools are called only with `thinking_level` `LOW` or above. `enable_affective_dialog` and `proactivity` aren't supported and are ignored.
+
+`gemini-live-1` declares tools `NON_BLOCKING` by default. With `thinking_level` above `MINIMAL` the server rejects `BLOCKING` tools and `scheduling` on tool responses: `tool_behavior=BLOCKING` raises in the constructor (and is ignored with a warning in `update_options`), and `tool_response_scheduling` is dropped with a warning, so a tool result that wants no reply still gets a spoken answer. `thinking_budget` isn't supported; use `thinking_level`.
 
 And these on Vertex AI:
 
@@ -79,3 +84,18 @@ Known limits, which follow from publishing Gemini's stream as it arrives:
 If the avatar closes while the session keeps running, the agent's speech goes back to the audio output the session had before the avatar started. A reply playing at that moment is cut off, and speech queued behind it plays on that output. A session started after the avatar published no room audio of its own, so it has none to go back to.
 
 - [Configure Live Avatars](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/live-api/configure-live-avatars)
+
+## Gemini Live Duplex
+
+`gemini-live-duplex-1` is a full-duplex voice model: it listens and speaks at once, backchannels, and handles barge-in itself. It runs on the Live Interactions API rather than the Live API, so it has its own class:
+
+```python
+from livekit.agents import AgentSession
+from livekit.plugins import google
+
+session = AgentSession(
+    llm=google.realtime.GeminiLiveDuplexModel(voice="Kore"),
+)
+```
+
+It is available on the Gemini Developer API only, in English (`en-US`). Instructions, voice, and provider tools are fixed once the session starts; function tools can change. Each new interaction is seeded with the conversation so far, but the model takes no text mid-session, so `generate_reply()` is not supported: ask for a greeting in the instructions instead. Function tools and `google.tools.GoogleSearch()` run in the background while the model keeps talking. The API has no session resumption, so after a dropped connection the plugin starts a new interaction seeded with the conversation so far; calls still running at the drop are lost, and their results are dropped with a warning. Once the interaction exists, only an authentication or permission error ends the session; other error events are reported as recoverable and the conversation continues.

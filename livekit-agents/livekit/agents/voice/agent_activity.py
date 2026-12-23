@@ -1486,6 +1486,10 @@ class AgentActivity(RecognitionHooks):
             await self._agent.on_exit()
 
         async with self._lock:
+            if self._closed:
+                # A queued drain can acquire the lock after aclose() clears the exit task.
+                return None
+
             if self._on_exit_task is None:
                 self._on_exit_task = task = self._create_speech_task(
                     _traceable_on_exit(), name="AgentTask_on_exit"
@@ -2525,7 +2529,10 @@ class AgentActivity(RecognitionHooks):
         if (speech_handle := _SpeechHandleContextVar.get(None)) and (
             isinstance(ev, LLMMetrics) or isinstance(ev, TTSMetrics)
         ):
-            ev.speech_id = speech_handle.id
+            # a TTS fallback recovery check runs in the context of the speech whose request
+            # started it, but did not produce that speech's audio
+            if not (isinstance(ev, TTSMetrics) and ev.recovery):
+                ev.speech_id = speech_handle.id
         if (
             isinstance(ev, RealtimeModelMetrics)
             and self._realtime_spans is not None

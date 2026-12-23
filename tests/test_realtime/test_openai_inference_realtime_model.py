@@ -211,6 +211,22 @@ async def test_openai_environment_does_not_enable_azure_mode(
     await session.aclose()
 
 
+async def test_region_restriction_is_sent_on_the_dial(paused_realtime_main: None) -> None:
+    http_session = _FakeHTTPSession()
+    session = RealtimeModel(
+        "openai/gpt-realtime",
+        api_key="key",
+        api_secret="secret",
+        region_restrictions="eu",
+        http_session=http_session,  # type: ignore[arg-type]
+    ).session()
+
+    await session._create_ws_conn()
+
+    assert http_session.connections[0][1]["X-LiveKit-Deployment-Tags"] == "eu"
+    await session.aclose()
+
+
 async def test_connection_refreshes_livekit_auth_and_custom_headers(
     monkeypatch: pytest.MonkeyPatch,
     paused_realtime_main: None,
@@ -221,7 +237,9 @@ async def test_connection_refreshes_livekit_auth_and_custom_headers(
         "create_access_token",
         lambda key, secret: f"{next(tokens)}:{key}:{secret}",
     )
-    monkeypatch.setattr(inference_realtime, "get_inference_headers", lambda: {"X-Test": "custom"})
+    monkeypatch.setattr(
+        inference_realtime, "get_inference_headers", lambda **_kwargs: {"X-Test": "custom"}
+    )
     http_session = _FakeHTTPSession()
     model = RealtimeModel(
         "openai/gpt-realtime",
@@ -265,6 +283,106 @@ async def test_initial_session_update_omits_gateway_model_field(
     assert dumped["type"] == "session.update"
     assert dumped["session"]["type"] == "realtime"
     assert "model" not in dumped["session"]
+    await session.aclose()
+
+
+def test_fishaudio_model_has_fish_capabilities() -> None:
+    model = RealtimeModel("fishaudio/realtime-1-mini", api_key="key", api_secret="secret")
+
+    # the server continues the reply after a tool result; asking would cancel it first
+    assert model.capabilities.auto_tool_reply_generation is True
+    assert model.capabilities.per_response_tool_choice is False
+    assert model.capabilities.can_disable_turn_detection is True
+    # Fish sessions have no cap to recycle ahead of
+    assert model._opts.max_session_duration is None
+
+
+async def test_fishaudio_text_only_output_reaches_the_wire(paused_realtime_main: None) -> None:
+    model = RealtimeModel(
+        "fishaudio/realtime-1-mini", api_key="key", api_secret="secret", modalities=["text"]
+    )
+    session = model.session()
+
+    event = session._msg_ch.recv_nowait()
+    assert event["session"]["output_modalities"] == ["text"]
+    await session.aclose()
+
+
+async def test_fishaudio_session_speaks_the_fish_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+    paused_realtime_main: None,
+) -> None:
+    monkeypatch.setattr(
+        inference_realtime, "create_access_token", lambda key, secret: f"token:{key}:{secret}"
+    )
+    http_session = _FakeHTTPSession()
+    model = RealtimeModel(
+        "fishaudio/realtime-1-mini",
+        base_url="https://inference.example/v1",
+        api_key="key",
+        api_secret="secret",
+        http_session=http_session,  # type: ignore[arg-type]
+    )
+    session = model.session()
+
+    event = session._msg_ch.recv_nowait()
+    # the gateway forwards frames untouched: Fish gets its own session.update shape
+    assert event == {
+        "type": "session.update",
+        "event_id": event["event_id"],
+        "session": {
+            "type": "realtime",
+            "output_modalities": ["audio"],
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcm", "rate": 24000},
+                    "turn_detection": {"type": "semantic_vad"},
+                    "transcription": {},
+                },
+                "output": {"format": {"type": "audio/pcm", "rate": 24000}},
+            },
+            "fish": {"clock": "wall"},
+        },
+    }
+
+    await session._create_ws_conn()
+    url, headers, _ = http_session.connections[0]
+    assert parse_qs(urlparse(url).query) == {"model": ["fishaudio/realtime-1-mini"]}
+    assert headers["Authorization"] == "Bearer token:key:secret"
+    await session.aclose()
+
+
+async def test_fishaudio_session_is_not_quiet_while_a_tool_call_is_pending(
+    paused_realtime_main: None,
+) -> None:
+    model = RealtimeModel("fishaudio/realtime-1-mini", api_key="key", api_secret="secret")
+    session = model.session()
+    assert session._handoff_quiet() is True
+
+    session._pending_call_ids.add("call_1")  # type: ignore[attr-defined]
+    assert session._handoff_quiet() is False
+
+    # the result is sent but the server has not started the reply it continues with
+    chat_ctx = llm.ChatContext()
+    chat_ctx.items.append(
+        llm.FunctionCall(id="item_call", call_id="call_1", name="get_weather", arguments="{}")
+    )
+    chat_ctx.items.append(
+        llm.FunctionCallOutput(
+            id="item_out", call_id="call_1", name="get_weather", output="sunny", is_error=False
+        )
+    )
+    session._create_update_chat_ctx_events(chat_ctx)
+    assert session._handoff_quiet() is False
+
+    session._handle_response_created(
+        ResponseCreatedEvent.construct(
+            type="response.created",
+            event_id="evt",
+            response={"id": "resp_continuation", "object": "realtime.response", "output": []},
+        )
+    )
+    assert session.awaiting_tool_continuation is False  # type: ignore[attr-defined]
     await session.aclose()
 
 
