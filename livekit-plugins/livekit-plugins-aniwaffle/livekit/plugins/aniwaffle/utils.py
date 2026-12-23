@@ -23,17 +23,27 @@ from dataclasses import dataclass
 # then delivery, so the rank of a span is its depth in that order.
 _SPAN_RANKS = {
     **dict.fromkeys(
-        ("happy", "sad", "angry", "afraid", "disgusted", "surprised", "embarrassed"), 1
+        ("happy", "sad", "angry", "afraid", "disgusted", "surprised", "embarrassed", "aroused"), 1
     ),
     **dict.fromkeys(("whispering", "shouting"), 2),
 }
 _POSITION_RANKS = dict.fromkeys(("center", "left:near", "left:far", "right:near", "right:far"), 0)
 _SOUNDS = frozenset(
-    ("sighing", "gasping", "sniffing", "laughing", "groaning", "crying", "coughing")
+    (
+        "sighing",
+        "gasping",
+        "sniffing",
+        "laughing",
+        "groaning",
+        "crying",
+        "coughing",
+        "panting",
+        "licking",
+    )
 )
-# Known non-speech cues and restricted sounds are omitted. Other bracketed
+# Known non-speech cues that Waffle has no tag for are omitted. Other bracketed
 # phrases may contain ordinary speech, e.g. a meeting time or a place name.
-_SKIP_CUES = frozenset(("笑", "face:joy", "aroused", "panting", "licking", "moaning"))
+_SKIP_CUES = frozenset(("笑", "face:joy", "moaning"))
 # Match complete markup and a possible unfinished suffix in the same left-to-right
 # scan. A "<" inside a bracketed phrase (or "[" inside an attribute) belongs to
 # that match and cannot start another one. Bound how much text can be held back.
