@@ -112,6 +112,7 @@ class AvatarSession(BaseAvatarSession):
         self._close_atask: asyncio.Task[None] | None = None
         self._left_atask: asyncio.Task[None] | None = None
         self._output: SelviaAIAudioOutput | None = None
+        self._cut_off: asyncio.Event | None = None
         self._agent_voice: AudioOutput | None = None
         self._agent_voice_atask: asyncio.Task[None] | None = None
         self._agent_closed = False
@@ -261,12 +262,16 @@ class AvatarSession(BaseAvatarSession):
     async def aclose(self) -> None:
         """End the avatar's session, and with it its billing. An agent that stays in the room goes on
         with its own voice."""
-        await self._stop()
+        self._closed.set()
+        self._cut_off_reply()
+        # Not awaited yet: the agent's next reply must not go to an avatar that is on its way out.
+        stop = asyncio.create_task(self._stop())
         if self._room is not None:
             self._room.off("participant_disconnected", self._on_participant_disconnected)
         if self._left_atask is not None:
             await utils.aio.cancel_and_wait(self._left_atask)
         await self._release_agent()
+        await stop
         if self._tapped is not None:
             self._tapped.off("close", self._on_agent_session_close)
             self._tapped = None
@@ -281,23 +286,18 @@ class AvatarSession(BaseAvatarSession):
             return
         agent.off("agent_state_changed", self._tap_transcript)
         agent.off("speech_created", self._tap_transcript)
+        if self._cut_off is not None:
+            # The reply must be over before the switch: the new output would never report the end of
+            # a reply it got no sound of, and the agent would wait for it. Another text output in the
+            # middle of it would lose what was said so far.
+            try:
+                await asyncio.wait_for(self._cut_off.wait(), _REPLY_TIMEOUT)
+            except asyncio.TimeoutError:
+                logger.warning("the reply that lost its avatar did not end in time")
         if isinstance(agent.output.transcription, TranscriptTap):
             agent.output.transcription = agent.output.transcription.next_in_chain
         if output is None or not self._speaks_through(output):
             return
-        if output.in_reply and (reply := agent.current_speech) is not None:
-            # The sound the avatar had received ahead is gone, so the rest would come with a gap. The
-            # reply must be over before the switch: the new output would never report the end of a
-            # reply it got no sound of, and the agent would wait for it. Replies behind it stay.
-            over = asyncio.Event()
-            reply.add_done_callback(lambda _: over.set())
-            reply.interrupt(force=True)
-            try:
-                await asyncio.wait_for(over.wait(), _REPLY_TIMEOUT)
-            except asyncio.TimeoutError:
-                logger.warning("the reply that lost its avatar did not end in time")
-            if not self._speaks_through(output):
-                return
         if self._agent_voice is None:
             assert self._room is not None
             voice = _ParticipantAudioOutput(
@@ -314,6 +314,25 @@ class AvatarSession(BaseAvatarSession):
             agent.once("close", self._close_agent_voice)
         agent.output.replace_audio_tail(self._agent_voice)
         self._output = None  # only now: aclose() may take over from a switch that is still waiting
+
+    def _cut_off_reply(self) -> None:
+        """End the reply the avatar is saying, and only that one: replies queued behind it stay.
+
+        The sound the avatar had received ahead goes with it, so the rest would come with a gap.
+        Called at once when the avatar leaves, or the agent would count the reply as fully heard.
+        """
+        agent, output = self._tapped, self._output
+        if self._cut_off is not None or agent is None or output is None:
+            return
+        reply = agent.current_speech
+        if (
+            reply is not None
+            and self._speaks_through(output)
+            and (output.in_reply or agent.agent_state == "speaking")
+        ):
+            over = self._cut_off = asyncio.Event()
+            reply.add_done_callback(lambda _: over.set())
+            reply.interrupt(force=True)
 
     def _speaks_through(self, output: AudioOutput) -> bool:
         """Whether the agent is still there and the app hasn't set another output since."""
@@ -343,6 +362,7 @@ class AvatarSession(BaseAvatarSession):
 
     def _on_participant_disconnected(self, participant: rtc.RemoteParticipant) -> None:
         if participant.identity == self._avatar_participant_identity and not self._closed.is_set():
+            self._cut_off_reply()
             self._left_atask = asyncio.create_task(self._go_on_without_avatar())
 
     async def _go_on_without_avatar(self) -> None:

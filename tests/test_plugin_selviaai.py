@@ -95,6 +95,7 @@ class FakeAgentSession(rtc.EventEmitter[str]):
         super().__init__()
         self.output = AgentOutput(lambda: None, lambda: None, lambda: None)
         self.current_speech: FakeReply | None = None
+        self.agent_state = "thinking"
 
 
 class FakeReply:
@@ -103,6 +104,8 @@ class FakeReply:
     def __init__(self, agent: FakeAgentSession) -> None:
         self.agent = agent
         self.output_at_end: AudioOutput | None = None
+        self.text_output_at_end: TextOutput | None = None
+        self.interrupted = False
         self.callbacks: list[Any] = []
 
     def add_done_callback(self, callback: Any) -> None:
@@ -110,10 +113,12 @@ class FakeReply:
 
     def interrupt(self, *, force: bool) -> None:
         assert force  # also a reply that visitors can't interrupt
+        self.interrupted = True
         asyncio.get_running_loop().call_later(0.01, self._end)
 
     def _end(self) -> None:
         self.output_at_end = self.agent.output.audio
+        self.text_output_at_end = self.agent.output.transcription
         for callback in self.callbacks:
             callback(self)
 
@@ -378,6 +383,19 @@ async def test_agent_goes_on_with_its_own_voice(
     assert _no_listeners(agent)
 
 
+async def test_reply_the_avatar_was_still_playing_is_cut_off_at_once(
+    avatar: selviaai.AvatarSession, fake_api: FakeAPI
+) -> None:
+    fake_api.answers.append(STARTED)
+    agent = FakeAgentSession()
+    room = await _start(avatar, agent)
+    reply = agent.current_speech = FakeReply(agent)
+    agent.agent_state = "speaking"  # all its sound was sent, so the output has nothing pending
+    room.emit("participant_disconnected", SimpleNamespace(identity=avatar.avatar_identity))
+    assert reply.interrupted  # a moment later the agent would count it as heard to the end
+    await avatar.aclose()
+
+
 @pytest.mark.parametrize("agent_closes", [False, True])
 async def test_close_during_the_switch(
     avatar: selviaai.AvatarSession, fake_api: FakeAPI, agent_closes: bool
@@ -395,6 +413,22 @@ async def test_close_during_the_switch(
         await avatar._left_atask
     await avatar.aclose()
     assert isinstance(agent.output.audio, AvatarSound if agent_closes else AgentTrack)
+
+
+async def test_close_gives_the_agent_its_voice_before_the_server_has_answered(
+    avatar: selviaai.AvatarSession, fake_api: FakeAPI
+) -> None:
+    fake_api.answers.append(STARTED)
+    fake_api.stop_gate.clear()
+    agent = FakeAgentSession()
+    await _start(avatar, agent)
+    closing = asyncio.create_task(avatar.aclose())
+    while STOP not in fake_api.paths:
+        await asyncio.sleep(0.01)
+    assert not closing.done()
+    assert isinstance(agent.output.audio, AgentTrack)  # the next reply is heard in the room
+    fake_api.stop_gate.set()
+    await closing
 
 
 async def test_sound_output_set_by_the_app_is_kept(
@@ -522,5 +556,9 @@ async def test_transcript_is_passed_on_unchanged(
     await agent.output.transcription.capture_text("Hi")
     agent.output.transcription.flush()
     assert got == ["Hi", "|"]
+    tap = agent.output.transcription
+    reply = agent.current_speech = FakeReply(agent)
+    agent.agent_state = "speaking"
     await avatar.aclose()
+    assert reply.text_output_at_end is tap  # changed in the middle, what was said would be lost
     assert agent.output.transcription is subtitles
