@@ -285,7 +285,7 @@ class RealtimeSession(
         self._last_turn_id: int | None = None
         self._open_requests: deque[asyncio.Future[GenerationCreatedEvent]] = deque()
         self._pending_uninterruptable: bool = False
-        self._pending_user_text: str | None = None
+        self._pending_user_text: list[str] = []
 
         self._speech_starting_at: float | None = None
         self._user_turn_started_at: float | None = None
@@ -343,7 +343,7 @@ class RealtimeSession(
             if item.id not in existing_ids:
                 if item.type == "message" and item.role == "user" and not starting_history:
                     if text := item.text_content:
-                        self._pending_user_text = text
+                        self._pending_user_text.append(text)
                 elif item.type == "function_call_output":
                     if item.call_id not in self._outstanding_tool_calls:
                         continue
@@ -527,19 +527,15 @@ class RealtimeSession(
 
         async def submit() -> None:
             await self._session.initialize()
-            if self._pending_user_text:
+            pending, self._pending_user_text = self._pending_user_text, []
+            if pending:
+                for text in pending[:-1]:
+                    await self._session.send_text(text, trigger=TriggerMode.NO_TRIGGER)
                 if utils.is_given(instructions):
-                    await self._session.send_text(
-                        self._pending_user_text,
-                        trigger=TriggerMode.NO_TRIGGER,
-                    )
+                    await self._session.send_text(pending[-1], trigger=TriggerMode.NO_TRIGGER)
                     await self._session.trigger_inference(instructions=instructions)
                 else:
-                    await self._session.send_text(
-                        self._pending_user_text,
-                        trigger=TriggerMode.IMMEDIATE,
-                    )
-                self._pending_user_text = None
+                    await self._session.send_text(pending[-1], trigger=TriggerMode.IMMEDIATE)
             else:
                 await self._session.trigger_inference(
                     instructions=instructions if utils.is_given(instructions) else None
@@ -614,7 +610,7 @@ class RealtimeSession(
 
         for gen in list(self._generations.values()):
             self._settle_generation(gen, cancelled=True)
-        self._fail_pending_queries("the session was closed")
+        self._fail_pending_requests("the session was closed")
 
         if not self._audio_ch.closed:
             self._audio_ch.close()
@@ -628,8 +624,8 @@ class RealtimeSession(
 
     async def on_connecting(self) -> None:
         if self._was_ready:
-            # The server drops queries of the previous connection
-            self._fail_pending_queries("the session reconnected")
+            # The server drops requests of the previous connection
+            self._fail_pending_requests("the session reconnected")
         self._outstanding_tool_calls.clear()
         for gen in list(self._generations.values()):
             self._settle_generation(gen, cancelled=True)
@@ -775,7 +771,7 @@ class RealtimeSession(
                 call_id,
                 turn_id,
             )
-            gen = self._create_generation(turn_id)
+            gen = self._create_generation(turn_id, reopened=True)
 
         self._outstanding_tool_calls.add(call_id)
         gen.function_ch.send_nowait(
@@ -832,11 +828,16 @@ class RealtimeSession(
         else:
             logger.warning(f"received conversation_query_result for unknown query_id: '{query_id}'")
 
-    def _fail_pending_queries(self, reason: str) -> None:
+    def _fail_pending_requests(self, reason: str) -> None:
         for fut in self._pending_queries.values():
             if not fut.done():
                 fut.set_exception(llm.RealtimeError(f"conversation query failed: {reason}"))
         self._pending_queries.clear()
+
+        for request in self._open_requests:
+            if not request.done():
+                request.set_exception(llm.RealtimeError(f"request failed: {reason}"))
+        self._open_requests.clear()
 
     async def on_error(self, category: str, message: str, trace_id: str | None) -> None:
         trace_suffix = f" (trace_id={trace_id})" if trace_id else ""
@@ -920,10 +921,15 @@ class RealtimeSession(
             turn_id = self._last_turn_id if self._last_turn_id is not None else 0
         return self._generations.get(turn_id)
 
-    def _create_generation(self, turn_id: int) -> _ResponseGeneration:
-        request = self._open_requests.popleft() if self._open_requests else None
-        is_uninterruptable = self._pending_uninterruptable
-        self._pending_uninterruptable = False
+    def _create_generation(self, turn_id: int, *, reopened: bool = False) -> _ResponseGeneration:
+        # A reopened generation only carries a late tool call, so it leaves the
+        # waiting request and the uninterruptable flag to the next real reply
+        request = None
+        is_uninterruptable = False
+        if not reopened:
+            request = self._open_requests.popleft() if self._open_requests else None
+            is_uninterruptable = self._pending_uninterruptable
+            self._pending_uninterruptable = False
 
         response_id = utils.shortuuid("resp_")
         gen = _ResponseGeneration(

@@ -259,9 +259,6 @@ def test_model_capabilities_follow_tts_config() -> None:
     assert audio.label == LABEL
 
 
-# ------------------------------------------------------------ Settling turns
-
-
 async def test_audio_turn_settles_on_final_snapshot_after_full_playback(connect) -> None:
     h = connect()
     s = h.session
@@ -435,9 +432,6 @@ async def test_settled_turn_without_text_ends_its_text_stream_with_empty_chunk(c
     assert await h.generations[0].text_chunks() == [""]
 
 
-# ------------------------------------------------------- Interrupting turns
-
-
 async def test_vad_barge_in_cancels_open_generation(connect) -> None:
     h = connect()
     s = h.session
@@ -604,7 +598,24 @@ async def test_tool_call_for_settled_turn_runs_on_reopened_generation(connect) -
     assert h.tool_responses() == [("call_1", "sunny")]
 
 
-# --------------------------------------------------------- Turn bookkeeping
+async def test_reopened_generation_leaves_the_waiting_request_to_the_next_reply(connect) -> None:
+    h = connect(audio=False)
+    s = h.session
+    await s.on_response_begin(1)
+    await s.on_response_end(1)
+    await s.speak_direct("Please hold.", uninterruptable=True)
+    fut = s.say("Please hold.")
+    await tick()
+
+    await s.on_tool_call("call_1", "get_weather", {}, 1)
+    await tick()
+
+    assert not fut.done()
+    await s.on_response_begin(2)
+    ev = await fut
+    assert ev is h.generations[2].event
+    await h.barge_in()
+    assert not h.generations[2].settled
 
 
 async def test_late_output_for_settled_turn_is_dropped(connect) -> None:
@@ -640,9 +651,6 @@ async def test_missing_turn_id_falls_back_to_the_last_turn(connect) -> None:
     assert await latest.text() == "Hi."
     assert len(await latest.frames()) == 1
     assert [c.call_id for c in latest.calls()] == ["call_1"]
-
-
-# ------------------------------------------------- generate_reply and say
 
 
 async def test_generate_reply_resolves_with_next_generation(connect) -> None:
@@ -828,6 +836,25 @@ async def test_spoken_user_turn_is_not_resent_as_user_text(connect) -> None:
     await s.on_response_begin(1)
 
 
+async def test_new_user_messages_are_all_sent_in_order(connect) -> None:
+    h = connect()
+    s = h.session
+    await s.update_chat_ctx(llm.ChatContext.empty())
+    ctx = llm.ChatContext.empty()
+    ctx.add_message(role="user", content="My order number is 42.")
+    ctx.add_message(role="user", content="Where is it?")
+    await s.update_chat_ctx(ctx)
+
+    s.generate_reply()
+    await tick()
+
+    assert h.sent_named("send_text") == [
+        {"text": "My order number is 42.", "trigger": TriggerMode.NO_TRIGGER},
+        {"text": "Where is it?", "trigger": TriggerMode.IMMEDIATE},
+    ]
+    await s.on_response_begin(1)
+
+
 async def test_say_sends_direct_speech_and_joins_streamed_text(connect) -> None:
     h = connect()
     s = h.session
@@ -855,9 +882,6 @@ async def test_send_text_forwards_trigger_mode(connect) -> None:
         {"text": "hello", "trigger": TriggerMode.NO_TRIGGER},
         {"text": "now", "trigger": TriggerMode.IMMEDIATE},
     ]
-
-
-# ------------------------------------------------------ Side-channel requests
 
 
 async def test_query_conversation_resolves_with_matching_result(connect) -> None:
@@ -912,6 +936,38 @@ async def test_pending_query_survives_the_first_connect(connect) -> None:
     await s.on_conversation_query_result(query["query_id"], "A summary.")
 
     assert await task == "A summary."
+
+
+@pytest.mark.parametrize("operation", ["generate_reply", "say"])
+@pytest.mark.parametrize("ending", ["close", "reconnect"])
+async def test_pending_request_fails_when_the_session_ends(
+    connect, operation: str, ending: str
+) -> None:
+    h = connect(generate_reply_timeout=0)
+    s = h.session
+    await s.on_session_initialized()
+    fut = s.generate_reply() if operation == "generate_reply" else s.say("Hi")
+    await tick()
+
+    if ending == "close":
+        await h.aclose()
+    else:
+        await s.on_connecting()
+
+    with pytest.raises(llm.RealtimeError):
+        await fut
+
+
+async def test_pending_request_survives_the_first_connect(connect) -> None:
+    h = connect()
+    s = h.session
+    fut = s.generate_reply()
+    await tick()
+
+    await s.on_connecting()
+    await s.on_response_begin(1)
+
+    assert (await fut) is h.generations[0].event
 
 
 async def test_sessions_of_one_model_keep_their_own_instructions() -> None:
@@ -1076,9 +1132,6 @@ async def test_session_duration_is_reported_once_on_close(connect) -> None:
     assert all(m.label == LABEL and m.request_id == "" for m in h.duration_metrics())
 
 
-# ------------------------------------------------------------ Configuration
-
-
 async def test_update_instructions_reconfigures_system_prompt(connect) -> None:
     h = connect()
     await h.session.update_instructions("Be nice.")
@@ -1160,9 +1213,6 @@ async def test_update_options_tool_choice_filters_sent_tools(connect) -> None:
 
     sent = [[t["function"]["name"] for t in args["tools"]] for args in h.sent_named("update_tools")]
     assert sent == [["get_weather", "hang_up"], [], ["hang_up"], ["get_weather", "hang_up"]]
-
-
-# ------------------------------------------------------------ Audio and close
 
 
 async def test_push_audio_forwards_frames(connect) -> None:
