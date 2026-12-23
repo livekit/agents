@@ -17,6 +17,28 @@ _DANDA_BOUNDARY_RE = re.compile(r"[।॥][\"'”’»)]*(?=\s)")
 # a line break ends a sentence (e.g. bulleted/numbered lists without trailing punctuation)
 _NEWLINE_BOUNDARY_RE = re.compile(r"\r?\n")
 
+# German writes the day of a date with a period and the month with a capital letter ("am 3.
+# Dezember"), which looks like the end of a sentence to blingfire
+_GERMAN_MONTHS = (
+    *("Januar", "Jänner", "Februar", "März", "April", "Mai", "Juni", "Juli", "August"),
+    *("September", "Oktober", "November", "Dezember"),
+)
+_MIN_MONTH_LEN = 3  # "Mai", or the short form in "3. Dez."
+_DAY_RE = re.compile(r"(?<![\w.,:])\d{1,2}\.$")
+_NEXT_WORD_RE = re.compile(r"\s*([^\W\d_]*)")
+
+
+def _is_inside_german_date(text: str, end: int) -> bool:
+    if not _DAY_RE.search(text, max(0, end - 3), end):
+        return False
+
+    next_word = _NEXT_WORD_RE.match(text, end)
+    if next_word is None or not any(m.startswith(next_word[1]) for m in _GERMAN_MONTHS):
+        return False
+
+    # a stream can stop in the middle of the month ("3. De"): wait for the rest of it
+    return len(next_word[1]) >= _MIN_MONTH_LEN or next_word.end() == len(text)
+
 
 def _split_sentences(
     text: str, min_sentence_len: int, *, retain_format: bool = False
@@ -29,7 +51,7 @@ def _split_sentences(
     # blingfire doesn't treat the danda ("।", "॥") used by Hindi, Bengali, etc. or bare
     # line breaks (e.g. unpunctuated lists) as sentence terminators, so include both
     ends = sorted(
-        {end for _, end in offsets}
+        {end for _, end in offsets if not _is_inside_german_date(text, end)}
         | {m.end() for m in _DANDA_BOUNDARY_RE.finditer(text)}
         | {m.end() for m in _NEWLINE_BOUNDARY_RE.finditer(text)}
     )
