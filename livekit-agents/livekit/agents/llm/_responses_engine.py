@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from typing import Any, Protocol, cast
 
 import aiohttp
@@ -32,6 +32,7 @@ from .._exceptions import (
     APIConnectionError,
     APIStatusError,
     APITimeoutError,
+    create_api_error_from_http,
     retry_after_from_headers,
 )
 from ..inference.llm import drop_unsupported_params
@@ -99,6 +100,14 @@ class ResponsesWebsocket:
                 ),
                 timeout,
             )
+        except aiohttp.WSServerHandshakeError as e:
+            headers: Mapping[str, str] = e.headers or {}
+            raise create_api_error_from_http(
+                e.message,
+                status=e.status,
+                request_id=headers.get("x-request-id") or headers.get("X-Request-Id"),
+                retry_after=retry_after_from_headers(headers, status_code=e.status),
+            ) from e
         except aiohttp.ClientError as e:
             raise APIConnectionError("failed to connect to OpenAI Responses WebSocket") from e
         except asyncio.TimeoutError as e:
