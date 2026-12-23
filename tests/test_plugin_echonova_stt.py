@@ -667,6 +667,27 @@ async def test_language_change_keeps_resampled_audio_in_its_session(
     assert len(second.audio) == int(0.2 * BYTES_PER_SECOND)
 
 
+async def test_language_switched_and_back_before_its_audio_is_sent(
+    server: tuple[FakeEchoNova, str], http: aiohttp.ClientSession
+) -> None:
+    fake, _ = server
+    fake.texts = ["مرحبا", "hello"]
+    stt = make_stt(http, server, language="en")
+    async with open_stream(stt) as run:
+        await wait_until(lambda: bool(fake.sessions) and fake.sessions[0].started, "a session")
+        # both switches are queued before the first one is read
+        stt.update_options(language="ar")
+        push(run.stream, 0.2)
+        stt.update_options(language="en")
+        push(run.stream, 0.2)
+        run.stream.end_input()
+        await asyncio.wait_for(run.task, 2)
+
+    assert [s.request.query["language"] for s in fake.sessions] == ["en", "ar", "en"]
+    assert [len(s.audio) for s in fake.sessions] == [0, *[int(0.2 * BYTES_PER_SECOND)] * 2]
+    assert run.finals() == ["مرحبا", "hello"]
+
+
 async def test_session_rotates_at_a_segment_boundary_before_its_limit(
     server: tuple[FakeEchoNova, str],
     http: aiohttp.ClientSession,

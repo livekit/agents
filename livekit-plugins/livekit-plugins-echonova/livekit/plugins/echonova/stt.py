@@ -105,6 +105,9 @@ class _SessionBoundary(stt.RecognizeStream._FlushSentinel):
     """Queued with the input where a language change takes effect: audio before it
     goes to the current session, audio after it to a session in the new language."""
 
+    def __init__(self, language: str) -> None:
+        self.language = language
+
 
 _FAILED_SESSION_REASONS = frozenset(("insufficient_balance", "spending_limit", "upstream_error"))
 
@@ -369,6 +372,8 @@ class SpeechStream(stt.SpeechStream):
         self._opts = opts
         self._terminology = stt._terminology()
         self._send_lock = asyncio.Lock()
+        # The language at the input's read position; queued changes move it.
+        self._language = opts.language
         # Time on the caller's timeline of the stream's first audio. Transcripts are
         # placed by the position of their audio in the stream, which a session that
         # starts by resending held audio does not change.
@@ -398,7 +403,7 @@ class SpeechStream(stt.SpeechStream):
 
     def _reset_session_state(self) -> None:
         self._session_id = ""
-        self._session_language = self._opts.language
+        self._session_language = self._language
         self._max_session_seconds = 0.0
         self._last_error_code: str | None = None
         self._session_end: _SessionEnd = "server"
@@ -434,7 +439,7 @@ class SpeechStream(stt.SpeechStream):
                     for frame in self._resampler.flush():
                         self._input_ch.send_nowait(frame)
                 # in order with the audio, so no frame lands in the wrong session
-                self._input_ch.send_nowait(_SessionBoundary())
+                self._input_ch.send_nowait(_SessionBoundary(language))
 
     async def _run(self) -> None:
         quick_closes = 0
@@ -513,7 +518,7 @@ class SpeechStream(stt.SpeechStream):
     async def _connect_ws(self) -> aiohttp.ClientWebSocketResponse:
         params = {
             "sample_rate": str(self._opts.sample_rate),
-            "language": str(self._opts.language),
+            "language": str(self._session_language),
             "encoding": "pcm_s16le",
         }
         t0 = time.perf_counter()
@@ -612,7 +617,8 @@ class SpeechStream(stt.SpeechStream):
         async for data in self._input_ch:
             at_boundary = False
             if isinstance(data, _SessionBoundary):
-                if self._opts.language != self._session_language:
+                self._language = data.language
+                if self._language != self._session_language:
                     self._rotate_now.set()
             elif isinstance(data, rtc.AudioFrame):
                 if self._clock_offset is None:
@@ -841,7 +847,7 @@ class SpeechStream(stt.SpeechStream):
                 request_id=request_id,
                 alternatives=[
                     stt.SpeechData(
-                        language=_language_code(data.get("language"), self._opts.language),
+                        language=_language_code(data.get("language"), self._session_language),
                         text=text,
                         start_time=offset + start,
                         end_time=offset + self._segment_floor,
