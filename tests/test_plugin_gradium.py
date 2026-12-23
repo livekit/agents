@@ -19,7 +19,14 @@ from livekit.agents import (
     APIStatusError,
     APITimeoutError,
 )
-from livekit.plugins.gradium import STT, TTS
+from livekit.plugins.gradium import (
+    STT,
+    TTS,
+    FullDuplexTTS,
+    FullDuplexTTSJsonConfig,
+    full_duplex_tts,
+    speaker_tag,
+)
 from livekit.plugins.gradium.stt import SpeechStream, STTOptions
 
 pytestmark = [pytest.mark.unit, pytest.mark.virtual_time]
@@ -159,22 +166,24 @@ def _make_tts(
     *,
     close_code: int | None = None,
     tts_kwargs: dict[str, Any] | None = None,
+    tts_cls: type = TTS,
     **ws_kwargs: Any,
 ):
     ws = FakeWebSocket(frames, close_code=close_code, **ws_kwargs)
     session = FakeSession(ws)
-    tts = TTS(api_key="test-key", http_session=session, **(tts_kwargs or {}))  # type: ignore[arg-type]
+    tts = tts_cls(api_key="test-key", http_session=session, **(tts_kwargs or {}))
     return tts, session, ws
 
 
-async def _drain(tts, conn_options: APIConnectOptions) -> None:
-    async for _ in tts.synthesize("hello world", conn_options=conn_options):
+async def _drain(tts, conn_options: APIConnectOptions, text: str = "hello world") -> None:
+    async for _ in tts.synthesize(text, conn_options=conn_options):
         pass
 
 
-async def _drain_stream(tts, conn_options: APIConnectOptions) -> None:
+async def _drain_stream(tts, conn_options: APIConnectOptions, *chunks: str) -> None:
     async with tts.stream(conn_options=conn_options) as stream:
-        stream.push_text("hello world")
+        for chunk in chunks or ("hello world",):
+            stream.push_text(chunk)
         stream.end_input()
         async for _ in stream:
             pass
@@ -536,3 +545,416 @@ async def test_setup_asks_for_48khz_pcm_by_name(drain):
     await drain(tts, CONN_OPTS)
     assert ws.sent[0]["output_format"] == "pcm_48000"
     assert tts.sample_rate == 48000
+
+
+# --- FullDuplexTTS -------------------------------------------------------------------
+
+VOICES = ["voice-a", "voice-b"]
+
+
+def _make_full_duplex_tts(frames: list[Any], *, close_code: int | None = None, **tts_kwargs: Any):
+    """`_make_tts` for a FullDuplexTTS with two voices unless `voice_ids` is given."""
+    tts_kwargs.setdefault("voice_ids", VOICES)
+    return _make_tts(frames, close_code=close_code, tts_kwargs=tts_kwargs, tts_cls=FullDuplexTTS)
+
+
+def _sent_lines(ws: FakeWebSocket) -> list[tuple[int, str]]:
+    """The `(speaker_id, text)` of every text message the plugin sent."""
+    return [(m["speaker_id"], m["text"]) for m in ws.sent if m["type"] == "text"]
+
+
+async def test_full_duplex_setup_names_every_voice_and_tags_become_speaker_ids():
+    # One session carries the whole script: speaker 0's voice is `voice_id`, the others
+    # follow in order, and each tagged turn goes out as a message with that speaker's id,
+    # the tag itself removed.
+    tts, _, ws = _make_full_duplex_tts(
+        [READY, AUDIO, EOS], extra_json_config=FullDuplexTTSJsonConfig(turn_gap=4)
+    )
+    script = f"{speaker_tag(0)}Hi, I'm Harper. {speaker_tag(1)}[playful] And I'm Russell."
+    await _drain(tts, CONN_OPTS, script)
+
+    assert ws.sent[0] == {
+        "type": "setup",
+        "model_name": "full-duplex-tts",
+        "output_format": "pcm_48000",
+        "voice_id": "voice-a",
+        "additional_voice_ids": ["voice-b"],
+        "json_config": json.dumps({"turn_gap": 4, "separate_output_streams": False}),
+    }
+    assert _sent_lines(ws) == [(0, "Hi, I'm Harper."), (1, "[playful] And I'm Russell.")]
+    assert ws.sent[-1] == {"type": "end_of_stream"}
+
+
+async def test_full_duplex_text_before_the_first_tag_goes_to_the_default_speaker():
+    # `speaker` only decides who says the untagged opening; tags take over after it.
+    tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS], speaker=1)
+    await _drain(tts, CONN_OPTS, f"Hello there {speaker_tag(0)}hi")
+    assert _sent_lines(ws) == [(1, "Hello there"), (0, "hi")]
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        # nothing given: the plugin defaults apply
+        (None, {"turn_gap": 4, "temp": 0.7}),
+        # a dataclass overrides only the fields it sets
+        (FullDuplexTTSJsonConfig(turn_gap=20), {"turn_gap": 20, "temp": 0.7}),
+        # a dict also carries keys the dataclass does not name, but never separate tracks
+        (
+            {"turn_gap": 20, "max_padding": 3},
+            {"turn_gap": 20, "temp": 0.7, "max_padding": 3},
+        ),
+        ({"separate_output_streams": False}, {"turn_gap": 4, "temp": 0.7}),
+    ],
+)
+async def test_full_duplex_json_config_merges_defaults_then_caller_config(
+    monkeypatch, extra, expected
+):
+    # The session's json_config is the plugin defaults, overridden by the caller's
+    # `extra_json_config`, and always asks for one mixed track since this TTS plays one.
+    monkeypatch.setattr(
+        full_duplex_tts, "DEFAULT_JSON_CONFIG", FullDuplexTTSJsonConfig(turn_gap=4, temp=0.7)
+    )
+    tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS], extra_json_config=extra)
+    await _drain(tts, CONN_OPTS)
+    assert json.loads(ws.sent[0]["json_config"]) == {
+        **expected,
+        "separate_output_streams": False,
+    }
+
+
+def test_full_duplex_rejects_separate_output_streams_at_construction():
+    with pytest.raises(ValueError, match="separate_output_streams=False"):
+        _make_full_duplex_tts([], extra_json_config={"separate_output_streams": True})
+
+
+async def test_full_duplex_rejects_separate_output_streams_without_applying_update():
+    tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+    with pytest.raises(ValueError, match="separate_output_streams=False"):
+        tts.update_options(
+            voice_ids=["new-a", "new-b"],
+            speaker=1,
+            extra_json_config={"turn_gap": 20, "separate_output_streams": True},
+        )
+
+    await _drain(tts, CONN_OPTS)
+    assert ws.sent[0]["voice_id"] == VOICES[0]
+    assert ws.sent[0]["additional_voice_ids"] == VOICES[1:]
+    assert json.loads(ws.sent[0]["json_config"]) == {"separate_output_streams": False}
+    assert _sent_lines(ws) == [(0, "hello world")]
+
+
+async def test_full_duplex_stream_parses_tags_split_across_pushes():
+    # LLM deltas cut text anywhere. Messages must still end on whitespace (the server
+    # reads a message boundary as a word boundary), a tag cut in two must still switch
+    # the speaker, and other markup such as a break tag must reach the server whole.
+    tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+    chunks = [
+        "So, ch",
+        "ess. <spe",
+        'aker id="1',
+        '">Same',
+        " here.",
+        "<break time",
+        '="1s"/> Bye.',
+    ]
+    await _drain_stream(tts, CONN_OPTS, *chunks)
+
+    lines = _sent_lines(ws)
+    assert all(text == text.strip() for _, text in lines)
+    assert " ".join(text for speaker, text in lines if speaker == 0) == "So, chess."
+    assert " ".join(text for speaker, text in lines if speaker == 1) == (
+        'Same here.<break time="1s"/> Bye.'
+    )
+    assert ws.sent[-1] == {"type": "end_of_stream"}
+
+
+async def test_full_duplex_accepts_single_quoted_and_closing_speaker_tags():
+    script = """<speaker id="0">Hi</speaker><speaker id='1'>Hey</speaker> again."""
+    expected = [(0, "Hi"), (1, "Hey"), (1, "again.")]
+    tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+    await _drain(tts, CONN_OPTS, script)
+    assert _sent_lines(ws) == [(0, "Hi"), (1, "Hey again.")]
+
+    for chunks in [list(script), *([script[:i], script[i:]] for i in range(1, len(script)))]:
+        tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+        await _drain_stream(tts, CONN_OPTS, *chunks)
+        assert _sent_lines(ws) == expected
+
+
+@pytest.mark.parametrize("control", ['<break time="1s"/>', "[[oh wow]]", "**very happy**"])
+async def test_full_duplex_stream_keeps_controls_whole(control):
+    # Whitespace inside a control must never become a message boundary, including when
+    # a delta ends immediately after the control. Exercise every two-delta split and
+    # character-at-a-time input, reusing the websocket helpers to check actual messages.
+    script = f"Hello,{control}"
+    chunkings = [[script[:i], script[i:]] for i in range(1, len(script))]
+    for chunks in [[script], list(script), *chunkings]:
+        tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+        await _drain_stream(tts, CONN_OPTS, *chunks)
+        assert _sent_lines(ws) == [(0, script)]
+
+
+@pytest.mark.parametrize("separator", ["", " "])
+@pytest.mark.parametrize("word", ["hour,", "**hour**"])
+async def test_full_duplex_stream_keeps_listener_reaction_with_its_word(separator, word):
+    pair = f"{word}{separator}[[oh wow]]"
+    script = f"It took us an {pair} which felt illegal."
+    chunkings = ((script[:i], script[i:]) for i in range(1, len(script)))
+    for chunks in [(script,), tuple(script), *chunkings]:
+        tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+        await _drain_stream(tts, CONN_OPTS, *chunks)
+        texts = [text for _, text in _sent_lines(ws)]
+        assert " ".join(texts) == script
+        assert any(pair in text for text in texts)
+
+
+async def test_full_duplex_lowers_expressive_markup_for_each_speaker():
+    from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT
+
+    script = (
+        '<speaker id="0"><expr type="expression" label="playful"/> That was '
+        '<expr type="prosody" label="emphasis">too loud</expr>[[wow]] today.'
+        '<speaker id="1"><expr type="sound" label="laughter"/> '
+        '<expr type="break" label="500ms"/> Sorry.'
+    )
+    expected = [
+        (0, "[playful] That was **too loud**[[wow]] today."),
+        (1, '[laughter] <break time="0.5s"/> Sorry.'),
+    ]
+    echoed_words = [
+        {"type": "text", "text": "**loud**", "start_s": 0.1, "stop_s": 0.4, "stream_id": 0},
+        {"type": "text", "text": "Sorry.", "start_s": 1.0, "stop_s": 1.4, "stream_id": 1},
+    ]
+    tts, _, ws = _make_full_duplex_tts([READY, *echoed_words, AUDIO, EOS])
+    timed = []
+    async for ev in tts.synthesize(script, conn_options=CONN_OPTS):
+        timed.extend(ev.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, []))
+    assert _sent_lines(ws) == expected
+    assert [(str(w), w.start_time, w.end_time, w.speaker_id) for w in timed] == [
+        ("loud ", 0.1, 0.4, "0"),
+        ("Sorry. ", 1.0, 1.4, "1"),
+    ]
+
+    for chunks in [(script,), tuple(script)]:
+        tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+        await _drain_stream(tts, CONN_OPTS, *chunks)
+        lines = _sent_lines(ws)
+        for speaker, text in expected:
+            assert " ".join(line for index, line in lines if index == speaker) == text
+        assert any("**too loud**[[wow]]" in line for _, line in lines)
+
+
+async def test_full_duplex_stream_preserves_emphasis_at_content_limit():
+    words = "a " * 63 + "bc"  # 128 characters
+    script = f'Hi <expr type="prosody" label="emphasis">{words}</expr> done'
+    tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+
+    await _drain_stream(tts, CONN_OPTS, *script)
+
+    assert _sent_lines(ws) == [(0, "Hi"), (0, f"**{words}**"), (0, "done")]
+
+
+def test_full_duplex_ignores_invalid_expr_labels_and_limits_pauses():
+    tts, _, _ = _make_full_duplex_tts([])
+    text = (
+        '<expr type="expression" label="sad:high"/>Hello '
+        '<expr type="sound" label="laughter:2"/>there '
+        '<expr type="break" label="10ms"/> '
+        '<expr type="break" label="3s"/> '
+        '<expr type="break" label="invalid"/>'
+    )
+    assert tts.markup.convert(text).strip() == 'Hello there <break time="0.1s"/> <break time="2s"/>'
+
+
+def test_full_duplex_expr_instructions_respect_sound_steering():
+    tts, _, _ = _make_full_duplex_tts([])
+    instructions = tts.markup.llm_instructions(
+        speech_steering={"nonverbal_sounds": {"laughing": False}}
+    )
+    assert instructions is not None
+    assert "laughter" not in instructions
+    assert '<expr type="sound" label="breath"/>' in instructions
+    assert '<expr type="prosody" label="emphasis">' in instructions
+
+
+def test_full_duplex_parser_closing_tag_separates_words():
+    tts, _, _ = _make_full_duplex_tts([])
+    parser = full_duplex_tts._ScriptParser(0, tts.markup)
+    assert parser.flush("Hi</speaker>there") == [(0, "Hi there")]
+    assert parser.flush("Hey</speaker> again.") == [(0, "Hey again.")]
+
+
+@pytest.mark.parametrize(
+    ("script", "one_shot_text", "streamed_texts"),
+    [
+        ("Hello</speaker>! Next.", "Hello! Next.", ["Hello!", "Next."]),
+        ("Hi</speaker>there", "Hi there", ["Hi", "there"]),
+        ("Hi</speaker>**there**", "Hi **there**", ["Hi", "**there**"]),
+        (
+            'Hi</speaker><expr type="prosody" label="emphasis">there</expr>',
+            "Hi **there**",
+            ["Hi", "**there**"],
+        ),
+        (
+            'Hi</speaker><expr type="expression" label="happy"/>there',
+            "Hi [happy]there",
+            ["Hi", "[happy]there"],
+        ),
+        (
+            'A<expr type="prosody" label="emphasis"> big </expr>B',
+            "A **big** B",
+            ["A **big** B"],
+        ),
+        ("Hello</speaker>", "Hello", ["Hello"]),
+    ],
+)
+async def test_full_duplex_closing_tag_boundaries(script, one_shot_text, streamed_texts):
+    tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+    await _drain(tts, CONN_OPTS, script)
+    assert _sent_lines(ws) == [(0, one_shot_text)]
+
+    chunkings = ([script[:i], script[i:]] for i in range(1, len(script)))
+    for chunks in [[script], list(script), *chunkings]:
+        tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+        await _drain_stream(tts, CONN_OPTS, *chunks)
+        assert _sent_lines(ws) == [(0, text) for text in streamed_texts]
+
+
+@pytest.mark.parametrize("literal", ["< 5", "<3"])
+def test_full_duplex_parser_streams_literal_angle_brackets(literal):
+    tts, _, _ = _make_full_duplex_tts([])
+    parser = full_duplex_tts._ScriptParser(0, tts.markup)
+    assert parser.push("If the value is ") == [(0, "If the value")]
+    assert parser.push(f"{literal} we stop. Then ") == [(0, f"is {literal} we stop.")]
+    assert parser.flush() == [(0, "Then")]
+
+
+@pytest.mark.parametrize("opener", ["<break ", "[", "[[", "**"])
+def test_full_duplex_parser_recovers_from_unclosed_control(opener):
+    tts, _, _ = _make_full_duplex_tts([])
+    parser = full_duplex_tts._ScriptParser(0, tts.markup)
+    assert parser.push(f"Start {opener}") == []
+    prose = "More dialogue follows. " * 10
+    released = [text for _, text in parser.push(prose)]
+    assert released
+    remaining = [text for _, text in parser.flush()]
+    assert " ".join(released + remaining) == f"Start {opener}{prose}".strip()
+
+
+async def test_full_duplex_stream_releases_text_around_controls():
+    # Text before and after the reaction still streams with one word of lookahead.
+    tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+    await _drain_stream(
+        tts, CONN_OPTS, "Hello there,[[oh ", "wow]] friend ", speaker_tag(1), "Good bye"
+    )
+    assert _sent_lines(ws) == [
+        (0, "Hello"),
+        (0, "there,[[oh wow]]"),
+        (0, "friend"),
+        (1, "Good"),
+        (1, "bye"),
+    ]
+
+
+async def test_full_duplex_stream_finishes_at_flush_and_new_stream_resets_speaker():
+    first_ws = FakeWebSocket([READY, AUDIO, EOS])
+    second_ws = FakeWebSocket([READY, AUDIO, EOS])
+    session = FakeSession(first_ws, second_ws)
+    tts = FullDuplexTTS(
+        voice_ids=VOICES,
+        api_key="test-key",
+        http_session=session,  # type: ignore[arg-type]
+    )
+
+    async def synthesize_first_segment():
+        async with tts.stream(conn_options=CONN_OPTS) as stream:
+            stream.flush()  # An empty flush leaves the stream open for its script.
+            stream.push_text(f"{speaker_tag(1)}First.")
+            stream.flush()
+            return [audio async for audio in stream]
+
+    assert await asyncio.wait_for(synthesize_first_segment(), timeout=1)
+    await _drain_stream(tts, CONN_OPTS, "Second.")
+
+    assert len(session.connects) == 2
+    assert _sent_lines(first_ws) == [(1, "First.")]
+    assert _sent_lines(second_ws) == [(0, "Second.")]
+    assert first_ws.sent[-1] == second_ws.sent[-1] == {"type": "end_of_stream"}
+
+
+async def test_full_duplex_stream_retries_when_dialogue_produces_no_audio():
+    first_ws = FakeWebSocket([READY, EOS])
+    second_ws = FakeWebSocket([READY, AUDIO, EOS])
+    session = FakeSession(first_ws, second_ws)
+    tts = FullDuplexTTS(
+        voice_ids=VOICES,
+        api_key="test-key",
+        http_session=session,  # type: ignore[arg-type]
+    )
+    opts = APIConnectOptions(max_retry=1, retry_interval=0, timeout=5)
+
+    await _drain_stream(tts, opts, speaker_tag(1), "Hello.", speaker_tag(0))
+
+    assert len(session.connects) == 2
+    assert _sent_lines(first_ws) == _sent_lines(second_ws) == [(1, "Hello.")]
+
+
+async def test_full_duplex_sends_options_and_speaker_ids_unchecked():
+    # Beyond the voice count, the plugin does not validate: a speaker without a voice and
+    # out-of-range tuning go to the server as given, so the server stays the only judge of
+    # what a model accepts.
+    tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS], extra_json_config={"turn_gap": 999})
+    await _drain(tts, CONN_OPTS, f"hello {speaker_tag(5)}hi")
+
+    assert json.loads(ws.sent[0]["json_config"]) == {
+        "turn_gap": 999,
+        "separate_output_streams": False,
+    }
+    assert _sent_lines(ws) == [(0, "hello"), (5, "hi")]
+
+
+@pytest.mark.parametrize("voice_ids", [[], ["only-one"]])
+async def test_full_duplex_needs_at_least_two_voices(voice_ids):
+    # A full-duplex session needs speaker 0's voice plus at least one more: fewer fails
+    # at construction and in update_options, before any session is opened.
+    with pytest.raises(ValueError, match="at least two voice_ids"):
+        _make_full_duplex_tts([], voice_ids=voice_ids)
+
+    tts, session, _ = _make_full_duplex_tts([])
+    with pytest.raises(ValueError, match="at least two voice_ids"):
+        tts.update_options(voice_ids=voice_ids)
+    assert session.connects == []
+
+
+async def test_full_duplex_server_rejection_propagates_as_is():
+    # Since the plugin does not validate, a rejected session must surface the server's own
+    # error frame unchanged, with the close code that decides whether it is retried.
+    error = {"type": "error", "message": "turn_gap should be between 0 and 250", "code": 1011}
+    tts, _, _ = _make_full_duplex_tts([error, "close"], close_code=1011)
+
+    with pytest.raises(APIStatusError, match="turn_gap should be between 0 and 250") as excinfo:
+        await _drain(tts, CONN_OPTS)
+    assert type(excinfo.value) is APIStatusError
+    assert excinfo.value.body == error
+    assert excinfo.value.status_code == 1011
+
+
+async def test_full_duplex_update_options_applies_to_the_next_session():
+    # Voices, default speaker and tuning changed after construction are what the next
+    # session is opened with.
+    tts, _, ws = _make_full_duplex_tts([READY, AUDIO, EOS])
+    tts.update_options(
+        voice_ids=["a", "b", "c"],
+        speaker=2,
+        extra_json_config=FullDuplexTTSJsonConfig(turn_gap=20),
+    )
+    await _drain(tts, CONN_OPTS, f"hello {speaker_tag(0)}hi")
+
+    assert ws.sent[0]["voice_id"] == "a"
+    assert ws.sent[0]["additional_voice_ids"] == ["b", "c"]
+    assert json.loads(ws.sent[0]["json_config"]) == {
+        "turn_gap": 20,
+        "separate_output_streams": False,
+    }
+    assert _sent_lines(ws) == [(2, "hello"), (0, "hi")]

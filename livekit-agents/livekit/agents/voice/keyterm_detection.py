@@ -234,6 +234,7 @@ class KeytermDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
         # bound per agent activity (see start/aclose)
         self._stt: STT | None = None
         self._llm: LLM | None = options["llm"] if isinstance(options["llm"], LLM) else None
+        self._owns_llm = False
         self._session: AgentSession | None = None
         self._turn_count = 0
         self._detect_task: asyncio.Task[None] | None = None
@@ -272,26 +273,51 @@ class KeytermDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
             )
             return
 
-        detect_llm = _resolve_detection_llm(self._detection["llm"])
-        if detect_llm is None:
-            logger.warning(
-                "keyterm detection is enabled but no detection LLM is available; skipping"
-            )
-            return
+        if self._llm is None:
+            detect_llm = _resolve_detection_llm(self._detection["llm"])
+            if detect_llm is None:
+                logger.warning(
+                    "keyterm detection is enabled but no detection LLM is available; skipping"
+                )
+                return
+            self._llm = detect_llm
+            self._owns_llm = not isinstance(self._detection["llm"], LLM)
 
-        self._llm = detect_llm
-        detect_llm.on("metrics_collected", self._forward_metrics)
+        self._llm.on("metrics_collected", self._forward_metrics)
         self._session = session
         self._turn_count = 0
         session.on("conversation_item_added", self._on_conversation_item_added)
 
-    def swap_stt(self, stt: STT | None) -> None:
-        """Rebind the recognizer in place, keeping any running detection."""
+    def swap_stt(self, stt: STT | None, *, session: AgentSession | None = None) -> None:
+        """Rebind the recognizer in place, keeping detection in sync with its capabilities."""
         if stt is self._stt:
             return
+        if not self._detection["enabled"]:
+            self._stt = stt
+            if stt is not None and self.keyterms:
+                stt._update_session_keyterms(self.keyterms)
+            return
+        if stt is None or not stt.capabilities.keyterms:
+            self._stop_detection()
+            self._stt = stt
+            return
+        if self._session is None and session is not None:
+            # detection was skipped when the previous recognizer couldn't consume keyterms
+            self.start(session, stt=stt)
+            return
         self._stt = stt
-        if stt is not None and self.keyterms:
+        if self.keyterms:
             stt._update_session_keyterms(self.keyterms)
+
+    def _stop_detection(self) -> None:
+        if self._session is not None:
+            self._session.off("conversation_item_added", self._on_conversation_item_added)
+            self._session = None
+        if self._llm is not None:
+            self._llm.off("metrics_collected", self._forward_metrics)
+        if self._detect_task is not None:
+            self._detect_task.cancel()
+            self._detect_task = None
 
     async def aclose(self) -> None:
         """Stop detection for the current activity; keyterm state is kept."""
@@ -303,6 +329,10 @@ class KeytermDetector(rtc.EventEmitter[Literal["metrics_collected"]]):
         if self._detect_task is not None:
             await aio.cancel_and_wait(self._detect_task)
             self._detect_task = None
+        if self._owns_llm and self._llm is not None:
+            await self._llm.aclose()
+            self._llm = None
+            self._owns_llm = False
 
     def _forward_metrics(self, ev: LLMMetrics) -> None:
         self.emit("metrics_collected", ev)
