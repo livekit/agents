@@ -35,6 +35,13 @@ SERIALIZERS: dict[str, Callable[[llm.ChatItem], agent_pb.ChatContext.ChatItem]] 
     "telemetry_traces": encode_chat_item,
 }
 
+# Fields a serializer leaves out on purpose, keyed by the ChatItem oneof name.
+OMITTED_FIELDS: dict[str, set[str]] = {
+    # TODO: @chenghao-mou FunctionCall.extra can contain private provider metadata.
+    # Omit it until we define a serialization and redaction policy.
+    "function_call": {"extra"},
+}
+
 # sub-millisecond, so a serializer that truncates timestamps diverges from one that doesn't
 _TS = 1_700_000_000.0005
 
@@ -120,7 +127,7 @@ def _oneof_payload(pb_item: agent_pb.ChatContext.ChatItem) -> tuple[str, Message
 @pytest.mark.parametrize("item", SATURATED_ITEMS, ids=lambda i: i.type)
 def test_every_proto_field_is_populated(serializer: str, item: llm.ChatItem) -> None:
     which, payload = _oneof_payload(SERIALIZERS[serializer](item))
-    dropped = _unset_fields(payload)
+    dropped = [f for f in _unset_fields(payload) if f not in OMITTED_FIELDS.get(which, set())]
     assert not dropped, f"{serializer} drops {which}: {', '.join(dropped)}"
 
 

@@ -204,7 +204,7 @@ class DecisionModelFallbackAdapter(DecisionModel[Literal["decision_availability_
 
         all_failed = not any(status.available for status in self._status)
         if all_failed:
-            logger.error("all decision models are unavailable, retrying..")
+            logger.error("all decision models are unavailable, retrying")
 
         for i, (model, status) in enumerate(zip(self._models, self._status, strict=True)):
             if status.available or all_failed:
@@ -218,11 +218,14 @@ class DecisionModelFallbackAdapter(DecisionModel[Literal["decision_availability_
                     )
                 except APIError as e:
                     logger.warning(
-                        "%s failed, switching to next decision model: %s", _name(model), e
+                        "decision model failed; switching to next model",
+                        exc_info=e,
+                        extra={"model": model.model, "model_label": model.label},
                     )
                 except Exception:
                     logger.exception(
-                        f"{_name(model)} unexpected error, switching to next decision model"
+                        "decision model failed; switching to the next model",
+                        extra={"model": _name(model)},
                     )
                 else:
                     self._set_available(model, status, True)
@@ -288,9 +291,13 @@ class DecisionModelFallbackAdapter(DecisionModel[Literal["decision_availability_
                         extra_headers=extra_headers,
                     )
                 except Exception as e:
-                    logger.debug("%s recovery attempt failed: %s", _name(model), e)
+                    logger.debug(
+                        "decision model recovery attempt failed",
+                        exc_info=e,
+                        extra={"model": model.model, "model_label": model.label},
+                    )
                     return
-            logger.info(f"{_name(model)} recovered")
+            logger.info("decision model recovered", extra={"model": _name(model)})
             self._set_available(model, status, True)
 
         status.recovering_task = asyncio.create_task(_recover())

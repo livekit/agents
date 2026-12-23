@@ -558,9 +558,13 @@ class GeminiTranslationSession(TranslationModelSession[None]):
                     self._emit_error(e, recoverable=True)
                     retry_interval = self._opts.conn_options._interval_for_retry(self._num_retries)
                     logger.warning(
-                        f"Gemini Live translation connection failed, retrying in {retry_interval}s",
+                        "Gemini Live translation connection failed, retrying",
                         exc_info=e,
-                        extra={"attempt": self._num_retries, "max_retries": max_retries},
+                        extra={
+                            "attempt": self._num_retries,
+                            "max_retries": max_retries,
+                            "retry_interval_s": retry_interval,
+                        },
                     )
                     await asyncio.sleep(retry_interval)
                     self._num_retries += 1

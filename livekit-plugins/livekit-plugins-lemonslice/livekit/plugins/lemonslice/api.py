@@ -18,6 +18,7 @@ from livekit.agents import (
     NotGivenOr,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 
 from .log import logger
 from .meeting.room import JoinMeetingResult
@@ -149,7 +150,7 @@ class LemonSliceAPI:
 
         response_data = await self._post(payload, image_bytes=image_bytes)
         session_id = response_data["session_id"]
-        logger.debug(f"LemonSlice Session ID = {session_id}")
+        logger.debug("created a LemonSlice session", extra={"session_id": session_id})
         return session_id  # type: ignore
 
     async def join_meeting(
@@ -275,14 +276,19 @@ class LemonSliceAPI:
                         logger.error(
                             "LemonSlice API returned an error",
                             extra={
+                                "error_message": e.message,
+                                "retryable": e.retryable,
                                 "status_code": e.status_code,
-                                "body": e.body,
+                                "lk.pii.body": e.body,
                             },
                         )
                         if not e.retryable:
                             raise e
                     elif isinstance(e, APIConnectionError):
-                        logger.warning("failed to call LemonSlice api", extra={"error": str(e)})
+                        logger.warning(
+                            "failed to call LemonSlice api",
+                            extra={ATTR_LK_ERROR: str(e), ATTR_ERROR_TYPE: type(e).__name__},
+                        )
                     else:
                         logger.exception("failed to call lemonslice api")
 

@@ -7,7 +7,7 @@ import json
 import os
 import weakref
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar, cast, overload
 from urllib.parse import urlencode
@@ -38,6 +38,8 @@ from ..utils import is_given
 from ..utils.aio.websocket import WebSocketCloseError
 from ._utils import (
     HEADER_SESSION_ID,
+    RegionRestriction,
+    _resolve_region_restrictions,
     create_access_token,
     create_api_error_from_response,
     get_default_inference_url,
@@ -89,9 +91,14 @@ SpeechmaticsModels = Literal[
     "speechmatics/linden-1",
 ]
 InworldModels = Literal["inworld/inworld-stt-1",]
-GoogleModels = Literal["google/gemini-3.5-transcribe-live",]
+GoogleModels = Literal[
+    "google/gemini-transcribe-live-1",
+    "google/gemini-3.5-transcribe-live",
+]
 OpenAIModels = Literal["openai/gpt-live-transcribe",]
 MetaModels = Literal["meta/muse-voice-transcribe-1.0",]
+MicrosoftModels = Literal["microsoft/mai-transcribe-2-streaming",]
+FishAudioModels = Literal["fishaudio/transcribe-stream-2",]
 
 
 class CartesiaOptions(TypedDict, total=False):
@@ -213,7 +220,7 @@ class GoogleOptions(TypedDict, total=False):
     # empty list, to let the model detect the language itself.
     # https://ai.google.dev/gemini-api/docs/live-api/live-transcribe
     language_codes: list[str]  # BCP-47 codes, e.g. ["en-US", "es-ES"]
-    custom_vocabulary: list[str]  # up to 1000 terms that bias recognition
+    custom_vocabulary: list[str]  # up to 1000 terms, each 1 to 200 characters
 
 
 class OpenAIOptions(TypedDict, total=False):
@@ -242,6 +249,30 @@ class MetaOptions(TypedDict, total=False):
     keywords: list[str]
     language_bias: list[str]
     diarize: bool
+
+
+class FishAudioOptions(TypedDict, total=False):
+    """Options for ``fishaudio/transcribe-stream-2``, passed as ``extra_kwargs``.
+
+    The gateway rejects any key not listed here.
+
+    Attributes:
+        turn_detection_mode: How Fish ends a turn. ``"auto"`` (default) uses Fish's
+            end-of-turn model; ``"vad"`` ends on silence.
+        eager_eot: Send a preflight transcript when the turn has probably ended. ``"auto"``
+            mode only. Defaults to True.
+        silence_timeout_ms: Silence that ends a turn: 3000-60000 in ``"auto"`` mode,
+            300-60000 in ``"vad"`` mode.
+        tag_audio_events: Keep sound tags such as ``[laughter]`` in transcripts.
+            Defaults to False.
+        keyterms: Terms that bias recognition. Up to 100 terms, each 1 to 32 characters.
+    """
+
+    turn_detection_mode: Literal["auto", "vad"]
+    eager_eot: bool
+    silence_timeout_ms: int
+    tag_audio_events: bool
+    keyterms: list[str]
 
 
 # Diarization is requested via different extra_kwargs keys across
@@ -281,14 +312,22 @@ def _keyterms_key_for_model(model: NotGivenOr[str]) -> str | None:
         return "keyterm"
     if model.startswith("assemblyai/"):
         return "keyterms_prompt"
+    if model.startswith("google/"):
+        return "custom_vocabulary"
     if _is_openai_model(model) or model.startswith("meta/"):
         return "keywords"
+    if model.startswith("fishaudio/"):
+        return "keyterms"
     return None
 
 
-# The gateway refuses a Muse session whose keywords break either limit (MetaOptions).
-_META_MAX_KEYWORDS = 1000
-_META_MAX_KEYWORD_CHARS = 200
+# (max terms, min chars, max chars) the gateway enforces per provider; a session whose
+# keyterms break them is refused.
+_BOUNDED_KEYTERM_LIMITS: dict[str, tuple[int, int, int]] = {
+    "google": (1000, 1, 200),
+    "meta": (1000, 0, 200),
+    "fishaudio": (100, 1, 32),
+}
 
 
 def _keyterms_extra_for_model(
@@ -322,23 +361,28 @@ def _keyterms_extra_for_model(
     existing = extra_kwargs.get(key, [])
     if isinstance(existing, str):
         existing = [existing]
-    if isinstance(model, str) and model.startswith("meta/"):
-        # configured keywords pass through as given; session terms fill what room is left
+    if key == "custom_vocabulary" and existing is None:
+        existing = []
+    limits = _BOUNDED_KEYTERM_LIMITS.get(_provider_for_model(model) or "")
+    if limits is not None:
+        # configured terms take precedence; session terms fill what room is left
+        max_terms, min_chars, max_chars = limits
         keywords = list(dict.fromkeys(existing))
         for term in session_keyterms:
-            if len(keywords) >= _META_MAX_KEYWORDS:
+            if len(keywords) >= max_terms:
                 break
-            if term not in keywords and len(term) <= _META_MAX_KEYWORD_CHARS:
+            if term not in keywords and min_chars <= len(term) <= max_chars:
                 keywords.append(term)
         if warn and (dropped := [t for t in dict.fromkeys(session_keyterms) if t not in keywords]):
             # counts only: session keyterms come from transcripts
             logger.warning(
-                "dropped %d of %d session keyterms: Muse accepts at most %d keywords "
-                "of up to %d characters each, and configured keywords come first",
-                len(dropped),
-                len(session_keyterms),
-                _META_MAX_KEYWORDS,
-                _META_MAX_KEYWORD_CHARS,
+                "dropped excess or oversized session keyterms; configured keywords take precedence",
+                extra={
+                    "dropped_count": len(dropped),
+                    "session_keyterm_count": len(session_keyterms),
+                    "max_keywords": max_terms,
+                    "max_keyword_chars": max_chars,
+                },
             )
         return {key: keywords}
     return {key: list(dict.fromkeys([*existing, *session_keyterms]))}
@@ -374,10 +418,12 @@ def _drop_ineffective_language_hint(
     del extra_kwargs["language_hint"]
     if warn:
         logger.warning(
-            "removed `language_hint` for model '%s': the gateway applies a hint only in "
-            "'multi' language mode, and this session's language is '%s'",
-            model,
-            language if is_given(language) else "unset",
+            "removed language_hint because the session language is not multi",
+            extra={
+                "model": model,
+                "language": language if is_given(language) else "unset",
+                "expected_language": "multi",
+            },
         )
     return True
 
@@ -420,6 +466,7 @@ _WORD_ALIGNED_MODELS = frozenset(
         "xai/stt-2",
         "speechmatics/enhanced",
         "speechmatics/standard",
+        "fishaudio/transcribe-stream-2",
     }
 )
 
@@ -474,6 +521,11 @@ def _is_openai_model(model: str) -> bool:
     return model == "openai" or model.startswith("openai/")
 
 
+def _is_microsoft_model(model: str) -> bool:
+    # a bare "microsoft" resolves to the provider's default model on the gateway
+    return model == "microsoft" or model.startswith("microsoft/")
+
+
 def _provider_for_model(model: NotGivenOr[STTModels | str]) -> str | None:
     """The provider a model name belongs to (the part before "/"), or None if unknown."""
     if not (is_given(model) and isinstance(model, str)):
@@ -484,14 +536,14 @@ def _provider_for_model(model: NotGivenOr[STTModels | str]) -> str | None:
 def _needs_client_endpointing(model: NotGivenOr[STTModels | str]) -> bool:
     """True for models that finalize a turn only when the client sends session.finalize.
 
-    Speechmatics RT and OpenAI gpt-live-transcribe detect no turns themselves, so without a
-    VAD-driven finalize they return interim transcripts and no finals.
+    Speechmatics RT, OpenAI gpt-live-transcribe and Microsoft MAI-Transcribe detect no turns
+    themselves, so without a VAD-driven finalize they return interim transcripts and no finals.
     """
     if not (is_given(model) and isinstance(model, str)):
         return False
     if model.startswith("speechmatics/"):
         return model != "speechmatics/linden-1"
-    return _is_openai_model(model)
+    return _is_openai_model(model) or _is_microsoft_model(model)
 
 
 def _required_sample_rate(model: NotGivenOr[STTModels | str]) -> int | None:
@@ -501,14 +553,44 @@ def _required_sample_rate(model: NotGivenOr[STTModels | str]) -> int | None:
     return None
 
 
+# AssemblyAI retires these on 2027-02-01 and routes universal-streaming to a model it
+# advises against for voice agents.
+# UPDATE_ALL_INSTANCES(ASSEMBLYAI_RETIRING_STT): livekit-plugins-assemblyai stt.py
+_ASSEMBLYAI_RETIREMENT_DATE = "2027-02-01"
+_DEPRECATED_MODELS: dict[str, str] = {
+    "assemblyai/universal-streaming": "assemblyai/assemblyai-stt-3-7-realtime-agent",
+    "assemblyai/universal-streaming-multilingual": "assemblyai/assemblyai-stt-3-7-realtime-agent",
+    "assemblyai/universal-3-5-pro": "assemblyai/assemblyai-stt-3-7-realtime-agent",
+}
+
+
+def _warn_if_deprecated(model: NotGivenOr[STTModels | str]) -> None:
+    if not (is_given(model) and isinstance(model, str)):
+        return
+    replacement = _DEPRECATED_MODELS.get(model)
+    if replacement is not None:
+        logger.warning(
+            "STT model is deprecated; after its retirement date LiveKit Inference serves it "
+            "with the replacement model, billed at the replacement's price",
+            extra={
+                "model": model,
+                "replacement_model": replacement,
+                "retirement_date": _ASSEMBLYAI_RETIREMENT_DATE,
+                "hint": f"use model='{replacement}'",
+            },
+        )
+
+
 def _warn_if_sample_rate_refused(model: NotGivenOr[STTModels | str], sample_rate: int) -> None:
     required = _required_sample_rate(model)
     if required is not None and sample_rate != required:
         logger.warning(
-            "model %r takes audio only at %d Hz; the gateway will refuse %d Hz",
-            model,
-            required,
-            sample_rate,
+            "model requires a different sample rate; the gateway will reject this audio",
+            extra={
+                "model": model,
+                "expected_sample_rate_hz": required,
+                "actual_sample_rate_hz": sample_rate,
+            },
         )
 
 
@@ -522,10 +604,7 @@ def _resolve_vad_for_model(
         return vad_instance
     needs_vad = _needs_client_endpointing(model)
     if vad_instance is not None and not needs_vad:
-        logger.warning(
-            "`vad` will be ignored: model %r handles endpointing server-side.",
-            model,
-        )
+        logger.warning("ignoring vad because the model handles endpointing", extra={"model": model})
         return None
     if needs_vad and vad_instance is None:
         from .vad import VAD
@@ -560,6 +639,8 @@ STTModels = (
     | GoogleModels
     | OpenAIModels
     | MetaModels
+    | MicrosoftModels
+    | FishAudioModels
     | Literal["auto"]  # automatically select a provider based on the language
 )
 STTEncoding = Literal["pcm_s16le"]
@@ -582,6 +663,7 @@ class STTOptions:
     fallback: NotGivenOr[list[FallbackModel]]
     conn_options: NotGivenOr[APIConnectOptions]
     external_endpointing: bool = False
+    region_restriction: RegionRestriction | None = None
 
 
 class STT(stt.STT):
@@ -599,6 +681,7 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[CartesiaOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None: ...
 
@@ -616,6 +699,7 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[DeepgramOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None: ...
 
@@ -633,6 +717,7 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[DeepgramFluxOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None: ...
 
@@ -650,6 +735,7 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[AssemblyaiOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
         external_endpointing: bool = False,
@@ -669,6 +755,7 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[XaiOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None: ...
 
@@ -686,6 +773,7 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[SpeechmaticsOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
     ) -> None: ...
@@ -704,6 +792,7 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[InworldOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None: ...
 
@@ -721,6 +810,7 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[GoogleOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None: ...
 
@@ -738,6 +828,26 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[OpenAIOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+        vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        model: MicrosoftModels,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        encoding: NotGivenOr[STTEncoding] = NOT_GIVEN,
+        sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        api_secret: NotGivenOr[str] = NOT_GIVEN,
+        http_session: aiohttp.ClientSession | None = None,
+        extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
+        fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
     ) -> None: ...
@@ -756,6 +866,26 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[MetaOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+        vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        model: FishAudioModels,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        encoding: NotGivenOr[STTEncoding] = NOT_GIVEN,
+        sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        api_secret: NotGivenOr[str] = NOT_GIVEN,
+        http_session: aiohttp.ClientSession | None = None,
+        extra_kwargs: NotGivenOr[FishAudioOptions] = NOT_GIVEN,
+        fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
     ) -> None: ...
@@ -774,6 +904,7 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
         external_endpointing: bool = False,
@@ -802,8 +933,10 @@ class STT(stt.STT):
             | GoogleOptions
             | OpenAIOptions
             | MetaOptions
+            | FishAudioOptions
         ] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
         external_endpointing: bool = False,
@@ -823,11 +956,14 @@ class STT(stt.STT):
             extra_kwargs (dict, optional): Extra kwargs to pass to the STT model.
             fallback (FallbackModelType, optional): Fallback models - either a list of model names,
                 a list of FallbackModel instances.
+            region_restrictions: Region whose provider endpoints may serve this model, such as
+                ``"eu"``. It also covers fallback models. A request that no endpoint there
+                can serve fails. See :data:`RegionRestriction`.
             conn_options (APIConnectOptions, optional): Connection options for request attempts.
             vad (VAD, optional): External Voice Activity Detector. When provided, each audio
                 frame is forwarded to the VAD and `session.finalize` is sent to the inference
                 gateway on end of speech. Used for Speechmatics RT (enhanced/standard), OpenAI
-                gpt-live-transcribe, and AssemblyAI with `external_endpointing=True`.
+                gpt-live-transcribe, Microsoft MAI-Transcribe, and AssemblyAI with `external_endpointing=True`.
                 Speechmatics RT and OpenAI use a default VAD when none is passed.
             external_endpointing (bool): Let AgentSession's turn handling or a direct call to
                 the stream's `flush()` finalize a turn on AssemblyAI. A supplied `vad` drives
@@ -865,6 +1001,8 @@ class STT(stt.STT):
         models = [model]
         if is_given(fallback_models):
             models.extend(item["model"] for item in fallback_models)
+        for item in models:
+            _warn_if_deprecated(item)
         aligned_transcript: Literal["word", False] = (
             "word" if all(_aligned_transcript_for_model(item) for item in models) else False
         )
@@ -885,7 +1023,10 @@ class STT(stt.STT):
             ),
         )
 
-        lk_base_url = base_url if is_given(base_url) else get_default_inference_url()
+        region_restriction = _resolve_region_restrictions(region_restrictions)
+        lk_base_url = (
+            base_url if is_given(base_url) else get_default_inference_url(region_restriction)
+        )
 
         lk_api_key = (
             api_key
@@ -917,6 +1058,7 @@ class STT(stt.STT):
             api_secret=lk_api_secret,
             extra_kwargs=dict(extra_kwargs) if is_given(extra_kwargs) else {},
             fallback=fallback_models,
+            region_restriction=region_restriction,
             conn_options=conn_options if is_given(conn_options) else DEFAULT_API_CONNECT_OPTIONS,
             external_endpointing=external_endpointing,
         )
@@ -1009,6 +1151,7 @@ class STT(stt.STT):
                 if is_given(parsed_language) and not is_given(language):
                     language = parsed_language
 
+            _warn_if_deprecated(model)
             self._opts.model = model
             self._vad = _resolve_vad_for_model(
                 model,
@@ -1082,9 +1225,11 @@ class STT(stt.STT):
         ):
             if len(text) > _ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS:
                 logger.debug(
-                    "truncating agent_context carryover from %d to %d chars",
-                    len(text),
-                    _ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS,
+                    "truncated agent context before sending it to the STT provider",
+                    extra={
+                        "original_chars": len(text),
+                        "limit_chars": _ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS,
+                    },
                 )
                 text = text[-_ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS:]
             self.update_options(extra={"agent_context": text})
@@ -1381,12 +1526,13 @@ class SpeechStream(stt.SpeechStream):
         required = _required_sample_rate(model)
         if required is not None and required != self._opts.sample_rate:
             logger.warning(
-                "live stream stays on %r: %r takes audio only at %d Hz, this stream was "
-                "created at %d Hz",
-                self._opts.model,
-                model,
-                required,
-                self._opts.sample_rate,
+                "keeping the current STT model because the new model requires a different sample rate",
+                extra={
+                    "current_model": self._opts.model,
+                    "requested_model": model,
+                    "expected_sample_rate_hz": required,
+                    "actual_sample_rate_hz": self._opts.sample_rate,
+                },
             )
             return True
         return False
@@ -1631,7 +1777,10 @@ class SpeechStream(stt.SpeechStream):
                         retryable=True,
                     )
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected LiveKit Inference STT message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected LiveKit STT message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
                 data = json.loads(msg.data)
                 kind = data.get("type")
@@ -1729,12 +1878,16 @@ class SpeechStream(stt.SpeechStream):
                     done, _ = await asyncio.wait(
                         (connection.reader, inactivity), return_when=asyncio.FIRST_COMPLETED
                     )
+                    # An active reader failure takes precedence over a simultaneous timeout.
+                    if (
+                        connection is self._connection
+                        and connection.reader in done
+                        and (inactivity not in done or not connection.reader.cancelled())
+                    ):
+                        connection.reader.result()
+                        return
                     if inactivity in done:
                         return
-                    if connection is not self._connection:
-                        continue
-                    connection.reader.result()
-                    return
             finally:
                 await utils.aio.gracefully_cancel(inactivity)
 
@@ -1848,7 +2001,7 @@ class SpeechStream(stt.SpeechStream):
             base_url = base_url.replace("http", "ws", 1)
         headers = {
             **self._extra_headers,
-            **get_inference_headers(),
+            **get_inference_headers(region_restriction=opts.region_restriction),
             "Authorization": f"Bearer {create_access_token(opts.api_key, opts.api_secret)}",
         }
         session_id = headers.get(HEADER_SESSION_ID)

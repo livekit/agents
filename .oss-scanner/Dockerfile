@@ -43,10 +43,10 @@ RUN uv run --no-sync python -c "import nltk; nltk.download('punkt_tab', download
     && uv run --no-sync python -c "import tiktoken; [tiktoken.get_encoding(e) for e in ('o200k_base', 'cl100k_base')]"
 RUN uv run --no-sync python - <<'PY'
 from livekit.agents import Plugin
-from livekit.plugins import browser, turn_detector
+from livekit.plugins import turn_detector
 
 for plugin in Plugin.registered_plugins:
-    if plugin.package in (browser.__package__, turn_detector.__package__):
+    if plugin.package == turn_detector.__package__:
         plugin.download_files()
 PY
 

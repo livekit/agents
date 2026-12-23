@@ -81,6 +81,7 @@ class ProcPool(utils.EventEmitter[EventTypes]):
         memory_limit_mb: float,
         http_proxy: str | None,
         loop: asyncio.AbstractEventLoop,
+        http_proxy_from_env: bool = False,
         create_job_token: Callable[[str, str], Awaitable[agent.CreateJobTokenResponse]]
         | None = None,
     ) -> None:
@@ -100,6 +101,7 @@ class ProcPool(utils.EventEmitter[EventTypes]):
         self._memory_warn_mb = memory_warn_mb
         self._default_num_idle_processes = num_idle_processes
         self._http_proxy = http_proxy
+        self._http_proxy_from_env = http_proxy_from_env
         self._target_idle_processes = num_idle_processes
         self._create_job_token = create_job_token
 
@@ -204,9 +206,8 @@ class ProcPool(utils.EventEmitter[EventTypes]):
             )
 
         logger.error(
-            "failed to acquire process for job after %d attempts",
-            MAX_ACQUIRE_ATTEMPTS,
-            extra={"job_id": job_id},
+            "failed to acquire process for job after exhausting retries",
+            extra={"job_id": job_id, "max_attempts": MAX_ACQUIRE_ATTEMPTS},
         )
         raise RuntimeError(f"no process became available after {MAX_ACQUIRE_ATTEMPTS} attempts")
 
@@ -257,9 +258,8 @@ class ProcPool(utils.EventEmitter[EventTypes]):
                 close_task.add_done_callback(self._close_tasks.discard)
                 if attempt == MAX_LAUNCH_ATTEMPTS - 1:
                     logger.error(
-                        "failed to launch job on process after %d attempts",
-                        MAX_LAUNCH_ATTEMPTS,
-                        extra={"job_id": info.job.id},
+                        "failed to launch job on process after exhausting retries",
+                        extra={"job_id": info.job.id, "max_attempts": MAX_LAUNCH_ATTEMPTS},
                     )
                     raise
                 logger.warning(
@@ -294,6 +294,7 @@ class ProcPool(utils.EventEmitter[EventTypes]):
                 ping_interval=2.5,
                 high_ping_threshold=0.5,
                 http_proxy=self._http_proxy,
+                http_proxy_from_env=self._http_proxy_from_env,
                 loop=self._loop,
                 on_join_timing=_on_join_timing,
                 create_job_token=self._create_job_token,
@@ -316,6 +317,7 @@ class ProcPool(utils.EventEmitter[EventTypes]):
                 memory_warn_mb=self._memory_warn_mb,
                 memory_limit_mb=self._memory_limit_mb,
                 http_proxy=self._http_proxy,
+                http_proxy_from_env=self._http_proxy_from_env,
                 on_join_timing=_on_join_timing,
                 create_job_token=self._create_job_token,
             )

@@ -41,6 +41,7 @@ from livekit.agents.llm import (
     FunctionToolCall,
     InputTranscriptionCompleted,
     RawFunctionTool,
+    RealtimeModelFallbackAdapter,
     ToolFlag,
     Toolset,
     ToolsetError,
@@ -59,6 +60,7 @@ from livekit.agents.voice.tool_executor import UPDATE_TEMPLATE
 from livekit.agents.voice.turn import _StreamingTurnDetector
 
 from .fake_llm import FakeLLM
+from .fake_realtime import FakeRealtimeModel, fake_capabilities
 from .fake_session import FakeActions, create_session, run_session
 from .fake_vad import FakeVAD
 
@@ -2359,14 +2361,23 @@ async def test_preemptive_generation(
 @pytest.mark.parametrize(
     "preflight, final, expected",
     [
-        ("hello how are you", "Hello, how are you?", True),
-        ("مرحبا كيف حالك", "مرحبا، كيف حالك؟", True),
-        ("نعم أريد الحجز", "نعم، أريد الحجز؛", True),
+        ("hello, how are you", "Hello, how are you?", True),
+        ("cómo estás", "¿Cómo estás?", True),
+        ("hola", "¡Hola!", True),
+        ("مرحبا، كيف حالك", "مرحبا، كيف حالك؟", True),
         ("آپ کیسے ہیں", "آپ کیسے ہیں۔", True),
         ("आप कैसे हैं", "आप कैसे हैं।", True),
-        ("你好 我很好", "你好，我很好。", True),
-        # different words must still invalidate the preemptive generation
+        ("你好，我很好", "你好，我很好。", True),
+        ("你好吗 我很好", "你好吗？我很好！", True),
+        ("No cancele la reserva", "No, cancele la reserva.", False),
+        ("No, ¡cancele la reserva!", "¡No cancele la reserva!", False),
+        ("نعم أريد الحجز", "نعم، أريد الحجز؛", False),
+        ("你好 我很好", "你好，我很好。", False),
+        ("はい 予約します", "はい、予約します。", False),
         ("مرحبا كيف حالك", "مرحبا كيف حالكم؟", False),
+        ("Transfer 1.5 dollars", "Transfer 15 dollars", False),
+        ("Set it to -5", "Set it to 5", False),
+        ("The rate is 5%", "The rate is 5", False),
     ],
 )
 def test_preemptive_transcripts_equivalent(preflight: str, final: str, expected: bool) -> None:
@@ -2586,6 +2597,9 @@ class _TestRecognitionHooks:
     def on_overlap_speech(self, ev: inference.OverlappingSpeechEvent) -> None:
         if ev.is_interruption:
             self.interruptions.append(ev)
+
+    def on_interruption_error(self, error: inference.InterruptionDetectionError) -> None:
+        raise AssertionError("Unexpected interruption detector error") from error.error
 
     def on_backchannel_confirmed(self) -> None:
         pass
@@ -2816,7 +2830,7 @@ async def test_deprecated_keyterms_options_maps_to_stt_context(caplog) -> None:
         opts = session._opts.stt_context_options
         assert opts["keyterms"] == ["Acme"]
         assert opts["forward_chat_context"] is True  # default still applies
-        assert "keyterms_options is deprecated" in caplog.text
+        assert any(getattr(r, "options", None) == "keyterms_options" for r in caplog.records)
     finally:
         await session.aclose()
 
@@ -2944,6 +2958,41 @@ async def test_runtime_endpointing_opts_survive_handoff() -> None:
         await session.aclose()
 
 
+async def test_session_close_during_a_handoff_runs_on_exit_once() -> None:
+    exit_started = asyncio.Event()
+    release_exit = asyncio.Event()
+    exits = 0
+
+    class DepartingAgent(Agent):
+        async def on_exit(self) -> None:
+            nonlocal exits
+            exits += 1
+            exit_started.set()
+            await release_exit.wait()
+
+    async with AgentSession(llm=FakeLLM()) as session:
+        await session.start(DepartingAgent(instructions="old agent"))
+        session.update_agent(Agent(instructions="new agent"))
+        handoff = session._update_activity_atask
+        assert handoff is not None
+
+        async def close_during_handoff() -> None:
+            await exit_started.wait()
+            # set() doesn't yield, so this drain queues before the handoff's close.
+            # The drain inside session.aclose() then queues behind that close.
+            release_exit.set()
+            await session.drain()
+            await session.aclose()
+
+        try:
+            await asyncio.wait_for(close_during_handoff(), timeout=SESSION_TIMEOUT)
+        finally:
+            release_exit.set()
+            await asyncio.wait_for(handoff, timeout=SESSION_TIMEOUT)
+
+    assert exits == 1
+
+
 class FlushMultiSegmentAgent(Agent):
     """Agent whose llm_node flushes the reply into two segments via FlushSentinel."""
 
@@ -3017,3 +3066,94 @@ async def test_pipeline_multi_segment_interrupted() -> None:
     assert len(assistant_msgs) == 1
     assert assistant_msgs[0].interrupted is True
     assert "How are you?" not in (assistant_msgs[0].text_content or "")
+
+
+async def test_a_failed_start_closes_what_it_opened_and_keeps_the_callers_io() -> None:
+    """aclose skips a session that never started, so start closes what it opened."""
+    from .fake_io import FakeAudioInput
+
+    model = FakeRealtimeModel()
+    model.bring_up_error = RuntimeError("cannot start")
+    session = AgentSession(llm=model)
+    session.input.audio = audio_input = FakeAudioInput()
+    with pytest.raises(RuntimeError, match="cannot start"):
+        await session.start(Agent(instructions="hi"))
+    assert model.active_session.closed
+    assert session.input.audio is audio_input
+
+
+async def test_a_cancelled_start_closes_what_it_opened(monkeypatch: pytest.MonkeyPatch) -> None:
+    from livekit.agents.voice import room_io
+
+    from .fake_realtime import FakeRealtimeSession
+
+    bringing_up = asyncio.Event()
+
+    async def hang(self: FakeRealtimeSession, chat_ctx: ChatContext) -> None:
+        bringing_up.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(FakeRealtimeSession, "update_chat_ctx", hang)
+    model = FakeRealtimeModel()
+    session = AgentSession(llm=model)
+    start = asyncio.create_task(
+        session.start(
+            Agent(instructions="hi"),
+            capture_run=True,
+            room=rtc.Room(),
+            room_options=room_io.RoomOptions(audio_input=False, audio_output=False),
+        )
+    )
+    await bringing_up.wait()
+    opened = session._room_io
+    assert opened is not None and session._activity is not None
+
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    assert session._room_io is None and session._activity is None
+    assert session._global_run_state is None
+    assert model.active_session.closed
+    assert opened._init_atask is not None and opened._init_atask.done()
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
+def _user_lines(chat_ctx: ChatContext) -> list[str | None]:
+    return [
+        item.text_content
+        for item in chat_ctx.items
+        if item.type == "message" and item.role == "user"
+    ]
+
+
+async def test_a_turn_still_open_when_the_session_closes_is_kept_in_the_history() -> None:
+    model = FakeRealtimeModel(capabilities=fake_capabilities(audio_output=False))
+
+    async with AgentSession(llm=model) as session:
+        await session.start(Agent(instructions="test"))
+        model.active_session.closing_transcript = InputTranscriptionCompleted(
+            item_id="item_open_at_close",
+            transcript="thank you, take care",
+            is_final=True,
+        )
+
+    assert _user_lines(session.history) == ["thank you, take care"]
+
+
+async def test_a_turn_still_open_when_the_model_is_swapped_reaches_the_next_model() -> None:
+    primary = FakeRealtimeModel(capabilities=fake_capabilities(audio_output=False))
+    backup = FakeRealtimeModel(capabilities=fake_capabilities(audio_output=False))
+    adapter = RealtimeModelFallbackAdapter([primary, backup])
+
+    async with AgentSession(llm=adapter) as session:
+        await session.start(Agent(instructions="test"))
+        primary.active_session.closing_transcript = InputTranscriptionCompleted(
+            item_id="item_open_at_swap",
+            transcript="thank you, take care",
+            is_final=True,
+        )
+
+        await adapter.restart_session(switch_model=True)
+
+        assert _user_lines(session.history) == ["thank you, take care"]
+        assert _user_lines(backup.active_session.chat_ctx) == ["thank you, take care"]

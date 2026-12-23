@@ -43,6 +43,7 @@ from livekit.agents import (
     stt,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, is_given
 
@@ -401,7 +402,10 @@ class SpeechStream(stt.SpeechStream):
                     raise _session_error(data, ws.close_code)
                 elif kind == "session_limit":
                     # the server ends the session next; the stream then opens a new one
-                    logger.warning("AirCaps AI session limit: %s", data.get("message"))
+                    logger.warning(
+                        "AirCaps AI session limit reached",
+                        extra={ATTR_LK_ERROR: data.get("message")},
+                    )
 
         try:
             # the session is over when the receive side sees `finished` after `finish`
@@ -531,7 +535,8 @@ class SpeechStream(stt.SpeechStream):
         kept.reverse()
         if dropped_s:
             logger.warning(
-                "dropped %.1f s of audio that queued while connecting to AirCaps AI", dropped_s
+                "dropped audio buffered while connecting to AirCaps AI",
+                extra={"dropped_duration_s": dropped_s},
             )
         return kept
 

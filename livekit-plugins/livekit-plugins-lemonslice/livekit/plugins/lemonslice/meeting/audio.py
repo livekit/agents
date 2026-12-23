@@ -171,9 +171,9 @@ async def stream_meeting_relay(
             raise
         except Exception:
             logger.warning(
-                "meeting relay disconnected; retrying in %ss",
-                backoff_time,
+                "meeting relay disconnected, retrying",
                 exc_info=True,
+                extra={"retry_delay_s": backoff_time},
             )
         if not stop.is_set():
             await asyncio.sleep(backoff_time)

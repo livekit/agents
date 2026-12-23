@@ -20,7 +20,6 @@ import asyncio
 import dataclasses
 import json
 import os
-import ssl
 import weakref
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -54,8 +53,6 @@ bytes_per_frame = {
     "pcm_s16le": 2,
     "pcm_mulaw": 1,
 }
-
-ssl_context = ssl._create_unverified_context()
 
 
 @dataclass
@@ -195,7 +192,10 @@ class STT(stt.STT):
                 ("vad_speech_pad_ms", is_given(vad_speech_pad_ms)),
             ):
                 if unsupported:
-                    logger.warning("%s does not apply to model=%r and was ignored", name, model)
+                    logger.warning(
+                        "option does not apply to the Baseten model; ignoring it",
+                        extra={"option": name, "model": model},
+                    )
             mode = segmentation_mode if is_given(segmentation_mode) else "server_vad"
             self._streaming_v2 = streaming_v2_stt._StreamingV2Backend(
                 model_endpoint=model_endpoint,
@@ -234,7 +234,10 @@ class STT(stt.STT):
             return
 
         if is_given(segmentation_mode):
-            logger.warning("segmentation_mode does not apply to model=%r and was ignored", model)
+            logger.warning(
+                "segmentation_mode does not apply to the Baseten model; ignoring it",
+                extra={"model": model},
+            )
 
         if model == "qwen3-asr":
             self._qwen3 = qwen3_stt._Qwen3Backend(
@@ -426,7 +429,8 @@ class STT(stt.STT):
             ):
                 if is_given(value):
                     logger.warning(
-                        "%s does not apply to model=%r and was ignored", name, self._model_name
+                        "option does not apply to the Baseten model; ignoring it",
+                        extra={"option": name, "model": self._model_name},
                     )
             return
         if self._streaming_v2 is not None:
@@ -442,7 +446,8 @@ class STT(stt.STT):
             ):
                 if is_given(value):
                     logger.warning(
-                        "%s does not apply to model=%r and was ignored", name, self._model_name
+                        "option does not apply to the Baseten model; ignoring it",
+                        extra={"option": name, "model": self._model_name},
                     )
             return
         if is_given(vad_threshold):
@@ -553,7 +558,7 @@ class SpeechStream(stt.SpeechStream):
 
                     for frame in frames:
                         if len(frame.data) % 2 != 0:
-                            logger.warning("Frame data size not aligned to float32 (multiple of 4)")
+                            logger.warning("frame data size not aligned to float32 (multiple of 4)")
 
                         int16_array = np.frombuffer(frame.data, dtype=np.int16)
                         await ws.send_bytes(int16_array.tobytes())
@@ -581,7 +586,9 @@ class SpeechStream(stt.SpeechStream):
                     return
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.error("Unexpected Baseten message type: %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Baseten message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 try:
@@ -599,7 +606,10 @@ class SpeechStream(stt.SpeechStream):
                         raise APIStatusError("Baseten STT returned an error", body=data)
                     # Skip non-transcription status messages.
                     if msg_type and msg_type not in ("transcription",):
-                        logger.debug("Ignoring message type: %s", msg_type)
+                        logger.debug(
+                            "ignored an unsupported Baseten message",
+                            extra={"message_type": msg_type},
+                        )
                         continue
 
                     is_final = data.get("is_final", True)
@@ -695,7 +705,7 @@ class SpeechStream(stt.SpeechStream):
                 except APIError:
                     raise
                 except Exception:
-                    logger.exception("Failed to process message from Baseten")
+                    logger.exception("failed to process message from Baseten")
 
         ws: aiohttp.ClientWebSocketResponse | None = None
 
@@ -730,12 +740,10 @@ class SpeechStream(stt.SpeechStream):
         - ``streaming_vad_config`` – server-side Silero VAD configuration
         """
         headers = {
-            "Authorization": f"Api-Key {self._api_key}",
+            "Authorization": f"Bearer {self._api_key}",
         }
 
-        ws = await self._session.ws_connect(
-            self._model_endpoint, headers=headers, ssl=ssl_context, autoping=False
-        )
+        ws = await self._session.ws_connect(self._model_endpoint, headers=headers, autoping=False)
 
         # Build metadata matching Baseten's StreamingWhisperInput schema.
         # See: https://docs.baseten.co/reference/inference-api/predict-endpoints/streaming-transcription-api

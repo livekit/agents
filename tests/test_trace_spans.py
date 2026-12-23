@@ -307,6 +307,8 @@ def _make_recognition(*, min_delay: float, with_detector: bool = False) -> Audio
     ar._last_language = None
     ar._last_emitted_prediction = None
     ar._user_turn_span = None
+    ar._held_user_turns = []
+    ar._realtime_transcription = False
     ar._user_turn_start = None
     ar._eou_wait_span = None
     ar._eou_wait_started_at_ns = None
@@ -1209,9 +1211,8 @@ async def test_tts_fallback_nests_instance_requests_directly(
             _ = [audio async for audio in stream]
     finally:
         for status in adapter._status:
-            for task in (status.recovering_synthesize_task, status.recovering_stream_task):
-                if task is not None:
-                    await asyncio.gather(task, return_exceptions=True)
+            if status.recovering_task is not None:
+                await asyncio.gather(status.recovering_task, return_exceptions=True)
         await adapter.aclose()
         await primary.aclose()
         await secondary.aclose()

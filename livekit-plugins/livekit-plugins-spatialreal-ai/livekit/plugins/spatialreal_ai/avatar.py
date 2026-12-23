@@ -114,10 +114,16 @@ def _int_env(name: str, default: int) -> int:
     try:
         value = int(raw)
     except ValueError:
-        logger.warning("%s=%r is invalid; using %d", name, raw, default)
+        logger.warning(
+            "invalid environment setting; using the default",
+            extra={"variable": name, "lk.pii.actual_value": raw, "default_value": default},
+        )
         return default
     if value <= 0:
-        logger.warning("%s=%d must be > 0; using %d", name, value, default)
+        logger.warning(
+            "environment setting must be positive; using the default",
+            extra={"variable": name, "actual_value": value, "default_value": default},
+        )
         return default
     return value
 
@@ -313,7 +319,7 @@ class AvatarSession(BaseAvatarSession):
     ) -> None:
         """Start the SpatialReal avatar session and attach it to the agent output."""
         if self._initialized:
-            logger.warning("Avatar session already initialized")
+            logger.warning("avatar session already initialized")
             return
 
         # Validate before super().start(): it registers listeners and a join task, and a
@@ -436,7 +442,7 @@ class AvatarSession(BaseAvatarSession):
                     await provider.close()
                     logger.debug("SpatialReal avatar session closed")
                 except Exception as e:
-                    logger.warning("Error closing SpatialReal avatar session", exc_info=e)
+                    logger.warning("error closing SpatialReal avatar session", exc_info=e)
 
             # The base class removes the avatar participant from the room and unregisters
             # what it registered in start(). It reads _agent_session and _room, so it runs
@@ -444,7 +450,7 @@ class AvatarSession(BaseAvatarSession):
             try:
                 await super().aclose()
             except Exception as e:
-                logger.warning("Error in base avatar session close", exc_info=e)
+                logger.warning("error in base avatar session close", exc_info=e)
 
             self._initialized = False
             self._room = None
@@ -747,7 +753,7 @@ class AvatarSession(BaseAvatarSession):
         try:
             await provider.interrupt()
         except Exception as e:
-            logger.warning("Failed to interrupt SpatialReal avatar", exc_info=e)
+            logger.warning("failed to interrupt SpatialReal avatar", exc_info=e)
 
     # --- framework events ---------------------------------------------------------------
 
@@ -821,7 +827,7 @@ class AvatarSession(BaseAvatarSession):
             try:
                 await provider.resume()
             except Exception as e:
-                logger.warning("Failed to resume SpatialReal avatar playback", exc_info=e)
+                logger.warning("failed to resume SpatialReal avatar playback", exc_info=e)
             self._set_held(False)
             logger.debug(
                 "SpatialReal avatar playback resumed (server-side)",
@@ -832,7 +838,7 @@ class AvatarSession(BaseAvatarSession):
         try:
             await provider.pause()
         except Exception as e:
-            logger.warning("Failed to pause SpatialReal avatar playback", exc_info=e)
+            logger.warning("failed to pause SpatialReal avatar playback", exc_info=e)
             return
         self._set_held(True)
         logger.debug(
