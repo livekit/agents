@@ -99,22 +99,24 @@ impl lk_agents_abi::a2a::remote::RemoteConfiguration for RemoteInteraction {
     }
 
     fn _core_dev_delegation(
+        cx: lk_agents_abi::telemetry::Cx,
         endpoint: String,
         project_url: String,
         api_key: String,
         api_secret: String,
     ) -> bool {
-        lk_agents_net::dev_token::Broker::from_env(&project_url, &api_key, &api_secret)
+        lk_agents_net::dev_token::Broker::for_job(&project_url, &api_key, &api_secret, cx.job())
             .is_some_and(|broker| broker.serves(&endpoint))
     }
 
     async fn _core_dev_card_token(
+        cx: lk_agents_abi::telemetry::Cx,
         endpoint: String,
         project_url: String,
         api_key: String,
         api_secret: String,
     ) -> Result<Option<String>, AgentClientError> {
-        let project = Project::new(project_url, api_key, api_secret);
+        let project = Project::new(project_url, api_key, api_secret, cx.job());
         let Some(broker) = project.serving(&endpoint)?.and_then(|p| p.broker) else {
             return Ok(None);
         };
@@ -134,7 +136,7 @@ impl lk_agents_abi::a2a::remote::RemoteConfiguration for RemoteInteraction {
         if token.is_some() {
             return Ok(token);
         }
-        let project = Project::new(project_url, api_key, api_secret);
+        let project = Project::new(project_url, api_key, api_secret, None);
         let Some(project) = project.serving(&endpoint)? else {
             return Ok(None);
         };

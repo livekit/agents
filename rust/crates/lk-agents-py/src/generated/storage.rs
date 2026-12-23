@@ -116,6 +116,7 @@ impl Storage {
     ) -> PyResult<Storage> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
+        let cx = crate::py_calls::entry_cx()?;
         let local = local
             .map(|v| {
                 crate::generated::records::storage_class::local_storage_options_from_py(v.as_any())
@@ -129,7 +130,7 @@ impl Storage {
                 crate::py_values::extract_at::<::std::time::Duration>(v.as_any(), "renew_interval")
             })
             .transpose()?;
-        let out = py.detach(|| <StorageImpl as ::lk_agents_abi::storage::Storage>::new(&env, local, url, api_key, api_secret, lease_ttl, renew_interval, holder)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = py.detach(|| <StorageImpl as ::lk_agents_abi::storage::Storage>::new(&env, cx, local, url, api_key, api_secret, lease_ttl, renew_interval, holder)).map_err(|e: ::lk_agents_abi::storage::StorageError| <::lk_agents_abi::storage::StorageError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(Storage(::std::sync::Arc::new(out)))
     }
 

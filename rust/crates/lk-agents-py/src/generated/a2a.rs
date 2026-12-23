@@ -627,9 +627,10 @@ impl CoreRemoteInteraction {
         remote_id: ::std::option::Option<::std::string::String>,
     ) -> PyResult<CoreRemoteInteraction> {
         crate::py_calls::check_pid()?;
+        let cx = crate::py_calls::entry_cx()?;
         let function_call =
             crate::generated::records::chat_items::chat_item_from_py(function_call.as_any())?;
-        let out = py.detach(|| <CoreRemoteInteractionImpl as ::lk_agents_abi::a2a::remote::RemoteInteraction>::new(endpoint, function_call, project_url, api_key, api_secret, remote_id)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = py.detach(|| <CoreRemoteInteractionImpl as ::lk_agents_abi::a2a::remote::RemoteInteraction>::new(cx, endpoint, function_call, project_url, api_key, api_secret, remote_id)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(CoreRemoteInteraction(::std::sync::Arc::new(out)))
     }
 
@@ -897,7 +898,8 @@ pub fn _core_dev_delegation(
     api_secret: ::std::string::String,
 ) -> PyResult<bool> {
     crate::py_calls::check_pid()?;
-    let out = py.detach(|| <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_dev_delegation(endpoint, project_url, api_key, api_secret));
+    let cx = crate::py_calls::entry_cx()?;
+    let out = py.detach(|| <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_dev_delegation(cx, endpoint, project_url, api_key, api_secret));
     ::pyo3::PyResult::Ok(out)
 }
 
@@ -912,8 +914,9 @@ pub fn _core_dev_card_token<'py>(
     api_secret: ::std::string::String,
 ) -> PyResult<Bound<'py, PyAny>> {
     crate::py_calls::check_pid()?;
+    let cx = crate::py_calls::entry_cx()?;
     crate::py_calls::future_into_py(py, async move {
-        let out = <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_dev_card_token(endpoint, project_url, api_key, api_secret).await.map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_dev_card_token(cx, endpoint, project_url, api_key, api_secret).await.map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
         Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any(out, py))
     })
 }

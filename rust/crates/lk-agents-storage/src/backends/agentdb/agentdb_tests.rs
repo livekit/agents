@@ -249,6 +249,7 @@ async fn cloud_task_views_preserve_every_state_and_label_presence_and_refuse_inv
     let mut peer = Peer::tasks().await;
     let storage = Namespace::new(
         &ProcessEnv::current_runtime(),
+        lk_agents_abi::telemetry::Cx::NONE,
         None,
         Some(peer.url.clone()),
         Some("key".into()),
@@ -717,6 +718,7 @@ async fn cloud_thread_listing_caps_pages() {
     });
     let storage = Namespace::new(
         &ProcessEnv::current_runtime(),
+        lk_agents_abi::telemetry::Cx::NONE,
         None,
         Some(url),
         Some("key".into()),

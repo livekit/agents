@@ -325,6 +325,7 @@ impl HostStorageClass for Namespace {
 
     fn new(
         env: &ProcessEnv,
+        cx: lk_agents_abi::telemetry::Cx,
         local: Option<host::LocalStorageOptions>,
         url: Option<String>,
         api_key: Option<String>,
@@ -357,7 +358,7 @@ impl HostStorageClass for Namespace {
                 let key = setting(api_key, "LIVEKIT_API_KEY").unwrap_or_default();
                 let secret = setting(api_secret, "LIVEKIT_API_SECRET").unwrap_or_default();
                 let minter = if let Some(broker) =
-                    lk_agents_net::dev_token::Broker::from_env(&url, &key, &secret)
+                    lk_agents_net::dev_token::Broker::for_job(&url, &key, &secret, cx.job())
                 {
                     TokenMinter::Dev(broker)
                 } else if url.is_empty() || key.is_empty() || secret.is_empty() {
@@ -376,7 +377,8 @@ impl HostStorageClass for Namespace {
         };
         let (backend, a2a_tasks) = (OnceCell::new(), Arc::default());
         let holder = holder.filter(|h| !h.is_empty()).unwrap_or_else(|| env.lease_holder());
-        let (cx, env) = (env.tracer.root(), env.clone());
+        let cx = env.tracer.root().with_job(cx.job().cloned());
+        let env = env.clone();
         Ok(Self { config, backend, a2a_tasks, env, holder, cx })
     }
 
@@ -801,6 +803,7 @@ mod tests {
         env.runtime = runtime;
         let storage = Namespace::new(
             &env,
+            lk_agents_abi::telemetry::Cx::NONE,
             None,
             Some("wss://project.livekit.cloud".into()),
             Some("key".into()),

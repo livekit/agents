@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     from livekit.api.access_token import Claims
 
     from .evals import SimulationContext
-    from .storage import Thread
+    from .storage import AgentDBStorage, Thread
     from .storage.context import ContextStore
     from .voice.agent_session import RecordingOptions, VoiceSession
 
@@ -191,6 +191,13 @@ class JobContext:
         self._proc = proc
         # A job thread reads options given to AgentServer in code only from here.
         self._server_env = server_env
+        self._uses_job_tokens = (
+            not info.fake_job
+            and bool(server_env.get("LIVEKIT_TOKEN"))
+            and not server_env.get("LIVEKIT_API_KEY")
+            and not server_env.get("LIVEKIT_API_SECRET")
+        )
+        self._job_storage: dict[AgentDBStorage, _core.Storage] = {}
         self._info = info
         self._room = room
         self._run = run
@@ -244,6 +251,9 @@ class JobContext:
                 logger.info(f"session recording saved to {Path(kept).resolve()}")
 
     async def _on_cleanup(self) -> None:
+        for storage in self._job_storage.values():
+            await storage.aclose()
+        self._job_storage.clear()
         await asyncio.to_thread(self._tempdir.cleanup)
 
         for handler in self._handlers_with_filter:

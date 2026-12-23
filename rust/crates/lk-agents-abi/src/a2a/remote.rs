@@ -181,6 +181,7 @@ pub trait RemoteInteraction: Send + Sync + Sized + 'static {
     /// and verifies a shared thread; empty when there is none.
     #[host(new)]
     fn new(
+        cx: crate::telemetry::Cx,
         endpoint: String,
         function_call: ChatItem,
         project_url: String,
@@ -286,6 +287,7 @@ pub trait RemoteConfiguration: Send + Sync + Sized + 'static {
     /// Whether a call without a thread can delegate through the CLI.
     #[host(function)]
     fn _core_dev_delegation(
+        cx: crate::telemetry::Cx,
         endpoint: String,
         project_url: String,
         api_key: String,
@@ -295,6 +297,7 @@ pub trait RemoteConfiguration: Send + Sync + Sized + 'static {
     /// Discover a delegated endpoint in dev mode without granting thread access.
     #[host(function)]
     async fn _core_dev_card_token(
+        cx: crate::telemetry::Cx,
         endpoint: String,
         project_url: String,
         api_key: String,

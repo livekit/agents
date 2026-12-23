@@ -237,6 +237,7 @@ impl CurrentScope {
             server_setting("LIVEKIT_URL").unwrap_or_default(),
             server_setting("LIVEKIT_API_KEY").unwrap_or_default(),
             server_setting("LIVEKIT_API_SECRET").unwrap_or_default(),
+            bound.job(),
         );
         Self::for_target(&project, endpoint, ControlTarget::ThreadId(thread_id))
     }

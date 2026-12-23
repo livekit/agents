@@ -215,6 +215,7 @@ pub(super) async fn run(
         call_id: call.call_id.clone(),
     });
     let interaction = match RemoteInteraction::new(
+        lk_agents_abi::telemetry::Cx::NONE,
         ENDPOINT.into(),
         ChatItem::FunctionCall(call.clone()),
         String::new(),

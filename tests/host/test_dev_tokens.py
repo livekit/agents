@@ -11,12 +11,14 @@ import jwt
 import pytest
 from aiohttp import web
 
-from livekit.agents import Agent, TextSession, VoiceSession, _core, inference
+from livekit.agents import Agent, JobContext, TextSession, VoiceSession, _core, inference
 from livekit.agents.a2a import RemoteAgent
 from livekit.agents.storage import AgentDBStorage, ContextStore, Storage, StorageError, Thread
+from livekit.protocol import agent as protocol_agent
 from tests.fakes import FakeLLM, tool_call, until
 
 from .a2a_peer import Peer
+from .conftest import RunJob
 
 
 @pytest.fixture
@@ -380,3 +382,33 @@ async def test_broker_uses_decoded_endpoint_names(
     assert peer.messages
     assert broker[0]["delegate"]["agent"] == "front desk"
     assert broker[0]["delegate"]["deployment"] == deployment
+
+
+@pytest.mark.parametrize("thread_id", ["", "AT_assigned"])
+async def test_rtc_job_cannot_use_the_workers_broker(
+    run_job: RunJob, broker: list[dict[str, Any]], thread_id: str
+) -> None:
+    storage = AgentDBStorage()
+    denied: list[str] = []
+
+    async def entrypoint(ctx: JobContext) -> None:
+        try:
+            for db in (storage, AgentDBStorage()):
+                try:
+                    await db.threads.get_thread("AT_one")
+                except StorageError as error:
+                    denied.append(str(error))
+        finally:
+            ctx.shutdown("done")
+
+    try:
+        job = protocol_agent.Job(id="AJ_scoped", thread_id=thread_id)
+        env = {name: os.environ[name] for name in ("LIVEKIT_TOKEN", "LIVEKIT_URL")}
+        await run_job(entrypoint, job, env=env, fake_job=False)
+        assert len(denied) == 2 and all("assigned thread" in error for error in denied)
+        assert broker == []
+        # The same handle outside the job still serves jobless callers.
+        assert (await storage.threads.get_thread("AT_one")).scope == "demo"
+        assert len(broker) == 1
+    finally:
+        await storage.aclose()

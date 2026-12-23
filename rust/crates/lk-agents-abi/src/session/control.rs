@@ -25,6 +25,7 @@ pub trait RemoteCancellation: Send + Sync {
 /// Installed only by an explicit binding declaration. Loading or serializing state cannot
 /// create this capability, and closing the context store invalidates it.
 pub trait BoundSessionControl: Send + Sync {
+    fn job(&self) -> Option<&crate::telemetry::record::JobKey>;
     fn thread_id(&self) -> Result<Option<String>, StorageError>;
     fn ended(&self) -> BoxFuture<'_, ()>;
     fn commands(&self) -> Result<Option<Arc<dyn super::SessionCommands>>, StorageError>;

@@ -37,7 +37,7 @@ from ..job import (
     callable_name,
 )
 from ..log import logger
-from ..storage import DEFAULT_PARTITION_KEY, Storage, _call_thread
+from ..storage import DEFAULT_PARTITION_KEY, AgentDBStorage, Storage, _call_thread
 from ..utils import aio, log_exceptions
 
 _T = TypeVar("_T")
@@ -125,14 +125,18 @@ class _JobProc:
 
     async def _core_start_job(self, job: StartJob) -> _core.JobRun:
         run = self._start_job(job.info)
-        if self._args.storage is not None:
-            self._job_ctx._thread = await _call_thread(
-                self._args.storage, job.info.job, partition_key=self._args.partition_key
-            )
-        await self._job_ctx._prepare_store(self._args.partition_key)
-        thread = self._job_ctx._thread
-        # The root span must exist before the job task can run.
-        run.start_trace(job, thread.id if thread is not None else None)
+        if self._job_ctx._uses_job_tokens and self._executor_type == JobExecutorType.PROCESS:
+            os.environ.pop("LIVEKIT_DEV_TOKEN_BROKER", None)
+        # The parent can answer CreateJobToken only after this callback returns.
+        self._defer_store = self._job_ctx._uses_job_tokens and isinstance(
+            self._args.storage, AgentDBStorage
+        )
+        if self._defer_store:
+            run.start_trace(job, job.info.job.thread_id or None)
+        else:
+            await self._prepare_store()
+            thread = self._job_ctx._thread
+            run.start_trace(job, thread.id if thread is not None else None)
         job_task = self._tasks.spawn(self._run_job_task(), name="job_task")
         job_task.add_done_callback(lambda _: self._client.stop())
         return run
@@ -204,7 +208,16 @@ class _JobProc:
 
         return self._tasks.spawn(run(), name=name, context=ctx)
 
+    async def _prepare_store(self) -> None:
+        if self._args.storage is not None:
+            self._job_ctx._thread = await _call_thread(
+                self._args.storage, self._job_ctx.job, partition_key=self._args.partition_key
+            )
+        await self._job_ctx._prepare_store(self._args.partition_key)
+
     async def _core_start_entrypoint(self) -> asyncio.Task[None]:
+        if self._defer_store:
+            await self._in_job(self._prepare_store(), "job_prepare_store")
         # Here so stalls are parented under the entrypoint's span, current at this point.
         self._loop_monitor.start(
             self._job_ctx.job.id, whole_process=self._executor_type == JobExecutorType.PROCESS

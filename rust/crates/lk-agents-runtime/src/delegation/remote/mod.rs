@@ -79,6 +79,7 @@ impl Port for RemoteInteraction {
     type Env = ProcessEnv;
 
     fn new(
+        cx: lk_agents_abi::telemetry::Cx,
         endpoint: String,
         function_call: ChatItem,
         project_url: String,
@@ -95,7 +96,7 @@ impl Port for RemoteInteraction {
         let remote_id = configuration::remote_id(&endpoint, remote_id)?;
         let id = InteractionId { remote_id, endpoint, parent_call_id: function_call.id.clone() };
         let policy = Policy::new(id).map_err(protocol)?;
-        let project = Project::new(project_url, api_key, api_secret);
+        let project = Project::new(project_url, api_key, api_secret, cx.job());
         let state = State {
             policy,
             call: function_call,
@@ -1135,10 +1136,15 @@ fn dev_scope(session: Option<String>, remote_id: &str) -> ControlTarget {
 
 impl Project {
     /// The project the host passes, serving the endpoints of the server this process runs.
-    fn new(url: String, api_key: String, api_secret: String) -> Self {
+    fn new(
+        url: String,
+        api_key: String,
+        api_secret: String,
+        job: Option<&lk_agents_abi::telemetry::record::JobKey>,
+    ) -> Self {
         let endpoints =
             lk_agents_net::env::server_setting("LIVEKIT_AGENT_ENDPOINTS_URL").unwrap_or_default();
-        let broker = lk_agents_net::dev_token::Broker::from_env(&url, &api_key, &api_secret);
+        let broker = lk_agents_net::dev_token::Broker::for_job(&url, &api_key, &api_secret, job);
         Self { url, api_key, api_secret, endpoints, broker }
     }
 

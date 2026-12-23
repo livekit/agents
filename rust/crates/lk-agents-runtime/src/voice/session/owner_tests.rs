@@ -356,6 +356,7 @@ async fn local_thread(env: &ProcessEnv) -> (Arc<lk_agents_storage::storage::Name
     };
     let namespace = lk_agents_storage::storage::Namespace::new(
         env,
+        lk_agents_abi::telemetry::Cx::NONE,
         Some(local),
         None,
         None,

@@ -442,6 +442,7 @@ async fn verified_delegation(
     .unwrap()
     .unwrap();
     let interaction = lk_agents_runtime::delegation::remote::RemoteInteraction::new(
+        lk_agents_abi::telemetry::Cx::NONE,
         ENDPOINT.into(),
         call(),
         ENDPOINT.into(),
