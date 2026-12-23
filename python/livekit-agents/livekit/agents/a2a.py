@@ -403,7 +403,7 @@ class A2AEndpoint:
 
     @property
     def url(self) -> str | None:
-        """``https://<project>.livekit.cloud/agents/<agent>/<deployment>/<endpoint>`` when
+        """``https://<host>/agents/<agent>/<deployment>/<endpoint>`` on the project's host when
         LiveKit Cloud routes the endpoint; its path when the worker serves it itself."""
         if self._url:
             return self._url
