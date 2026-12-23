@@ -145,8 +145,8 @@ async def test_audio_follows_each_format(
 
 
 def test_mulaw_matches_g711() -> None:
-    pcm = np.array([0, 32124, -32124, 1000, -1000, 32767, -32768], dtype="<i2")
+    pcm = np.array([0, 32124, -32124, 1000, -1000, 32767, -32768, -3, -4, -5], dtype="<i2")
     encoded = _encode_mulaw(pcm.tobytes())
-    assert encoded == bytes([0xFF, 0x80, 0x00, 0xCE, 0x4E, 0x80, 0x00])
+    assert encoded == bytes([0xFF, 0x80, 0x00, 0xCE, 0x4E, 0x80, 0x00, 0x7F, 0x7F, 0x7E])
     decoded = np.frombuffer(_decode_mulaw(encoded), dtype="<i2")
-    assert decoded.tolist() == [0, 32124, -32124, 988, -988, 32124, -32124]
+    assert decoded.tolist() == [0, 32124, -32124, 988, -988, 32124, -32124, 0, 0, -8]

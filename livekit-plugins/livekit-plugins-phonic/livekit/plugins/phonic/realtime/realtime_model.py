@@ -138,7 +138,7 @@ def _check_tool_configs(configs: NotGivenOr[list[PhonicToolConfig]]) -> None:
 def _encode_mulaw(pcm: bytes) -> bytes:
     """Encode 16-bit PCM as 8-bit G.711 mu-law."""
     samples = np.frombuffer(pcm, dtype="<i2").astype(np.int32)
-    magnitude = np.minimum(np.abs(samples), 32635) + 0x84
+    magnitude = np.minimum(np.abs(samples) - (samples < 0), 32635) + 0x84
     exponent = np.floor(np.log2(magnitude)).astype(np.int32) - 7
     mantissa = (magnitude >> (exponent + 3)) & 0x0F
     sign = np.where(samples < 0, 0x80, 0)
