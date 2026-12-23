@@ -369,6 +369,10 @@ class SpeechStream(stt.SpeechStream):
         self._opts = opts
         self._terminology = stt._terminology()
         self._send_lock = asyncio.Lock()
+        # Time on the caller's timeline of the stream's first audio. Transcripts are
+        # placed by the position of their audio in the stream, which a session that
+        # starts by resending held audio does not change.
+        self._clock_offset: float | None = None
         self._control_queue: asyncio.Queue[str] = asyncio.Queue()
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         # A new session is wanted: now (new language, session limit), or at the next
@@ -389,6 +393,7 @@ class SpeechStream(stt.SpeechStream):
         self._held_from = 0  # position of the first held byte
         self._transcribed_to = 0  # transcripts cover the audio before this position
         self._held_segment_ends: deque[int] = deque()  # ends not transcribed yet
+        self._session_start = 0  # position of this session's first byte
         self._reset_session_state()
 
     def _reset_session_state(self) -> None:
@@ -400,10 +405,9 @@ class SpeechStream(stt.SpeechStream):
         self._rotating = False
         self._segment_audio = False  # audio was sent since the last end_segment
         self._made_progress = False  # a transcript arrived on this session
-        self._resent = 0.0  # seconds of held audio this session started with
         self._last_write = 0.0
         # Seconds of audio sent and reported as usage on this session. The provider
-        # counts segment time from the session's first frame, as start_time_offset does.
+        # counts segment time from the session's first frame.
         self._audio_sent = 0.0
         self._audio_reported = 0.0
         self._segment_floor = 0.0
@@ -463,8 +467,6 @@ class SpeechStream(stt.SpeechStream):
         self._rotate_now.clear()
         self._rotate_at_boundary = False
         ws = await self._connect_ws()
-        # the provider's segment clock restarts with this session's first frame
-        self._input_ch.restart_provider_clock()
         try:
             monitor = utils.aio.WebSocketMonitor(
                 ws, liveness_timeout=self._conn_options.liveness_timeout
@@ -604,6 +606,7 @@ class SpeechStream(stt.SpeechStream):
                     self._hold(audio)
                     await self._send_audio(ws, audio)
 
+        self._session_start = self._held_from
         await self._resend_held_audio(ws)
 
         async for data in self._input_ch:
@@ -612,6 +615,9 @@ class SpeechStream(stt.SpeechStream):
                 if self._opts.language != self._session_language:
                     self._rotate_now.set()
             elif isinstance(data, rtc.AudioFrame):
+                if self._clock_offset is None:
+                    # reading the first frame anchors the offset on its capture time
+                    self._clock_offset = self.start_time_offset
                 await send_audio(self._audio_bstream.write(data.data.tobytes()))
             else:
                 await self._end_segment(ws, self._audio_bstream.flush())
@@ -712,7 +718,6 @@ class SpeechStream(stt.SpeechStream):
             self._held_segment_ends.popleft()
         audio = bytes(self._held_audio)
         ends = [end - self._held_from for end in self._held_segment_ends]
-        self._resent = len(audio) / (2 * self._opts.sample_rate)
         chunk = self._opts.sample_rate // 10 * 2
         start = 0
         for end in [*ends, len(audio)]:
@@ -821,8 +826,8 @@ class SpeechStream(stt.SpeechStream):
         self._made_progress = True
         duration = _as_float(data.get("durationSeconds"))
         self._on_segment_transcribed(duration)
-        # resent audio was spoken before the audio this session's clock starts at
-        offset = max(0.0, self.start_time_offset - self._resent)
+        clock = self.start_time_offset if self._clock_offset is None else self._clock_offset
+        offset = clock + self._session_start / (2 * self._opts.sample_rate)
         start = self._segment_floor
         end = min(start + duration, self._audio_sent) if duration > 0 else self._audio_sent
         self._segment_floor = max(end, start)

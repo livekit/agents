@@ -471,6 +471,10 @@ async def test_server_restart_mid_turn_resends_the_open_segment(
     assert len(second.audio) == int(0.36 * BYTES_PER_SECOND)
     assert second.log.count("end_segment") == 1
     assert run.finals() == ["أولا", "ثانيا"]
+    # the resent audio keeps its place in the conversation
+    final = [e for e in run.events if e.type == SpeechEventType.FINAL_TRANSCRIPT][1]
+    assert final.alternatives[0].start_time == pytest.approx(0.3, abs=0.01)
+    assert final.alternatives[0].end_time == pytest.approx(0.66, abs=0.01)
     assert not run.errors
 
 
