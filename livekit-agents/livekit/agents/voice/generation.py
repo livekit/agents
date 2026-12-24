@@ -832,13 +832,17 @@ async def forward_generation(
         if audio_output is not None:
             assert playout_fut is not None
             out.tts_failed = tts_data is not None and tts_data.error is not None
-            if out.tts_failed and (audio_out is None or not audio_out.has_captured_own_frame):
+            played_own_frame = audio_out is not None and audio_out.has_captured_own_frame
+            if out.tts_failed and not played_own_frame:
                 # none of its audio played, so the playout event belongs to an earlier segment
                 return out
-            playback_ev = playout_fut.result()
             out.played = "partial" if out.tts_failed else "full"
-            out.playback_position = playback_ev.playback_position
-            out.synchronized_transcript = playback_ev.synchronized_transcript
+            if played_own_frame:
+                # without a frame of its own (e.g. a text-only realtime message), the playout
+                # event belongs to an earlier segment as well
+                playback_ev = playout_fut.result()
+                out.playback_position = playback_ev.playback_position
+                out.synchronized_transcript = playback_ev.synchronized_transcript
         elif text_out is not None and text_out.text:
             out.played = "full"
         return out
