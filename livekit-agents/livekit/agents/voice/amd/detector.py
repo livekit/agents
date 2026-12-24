@@ -272,7 +272,7 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
         wait_timeout: Seconds of inactivity after a ``wait`` prediction before AMD
             completes with reason ``wait_timeout``. Overrides the stage's idle timeout
             until the next prediction. Set to zero to finish as soon as AMD is idle.
-            AMD waits up to 300 ms for a committed turn's missing AMD transcript
+            AMD waits for active endpointing and up to 300 ms for a missing AMD transcript
             before starting this timer. By default, the timer is disabled.
         timeout: Hard limit from the start of listening. Tune it for your calls:
             lower it when AMD only needs to tell a person from a machine and the
@@ -1412,9 +1412,16 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
         ):
             self._finish(AMDReason.INFERENCE_TIMEOUT)
             return
+        recognition = activity._audio_recognition if activity is not None else None
+        endpointing = recognition._end_of_turn_task if recognition is not None else None
         busy = (
             self._pending_turn is not None
-            or (self._should_wait and self._awaiting_amd_final)
+            or (
+                self._should_wait
+                and (
+                    self._awaiting_amd_final or (endpointing is not None and not endpointing.done())
+                )
+            )
             or reply_held
             or self._session.user_state == "speaking"
             or bool(self._speeches)

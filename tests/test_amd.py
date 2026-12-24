@@ -4664,6 +4664,44 @@ async def test_wait_does_not_block_completion_or_allow_a_reply_afterward(reason:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_wait_timeout_pauses_until_endpointing_settles(cancel: bool) -> None:
+    async with running(
+        wait_timeout=0.1,
+        session_options={
+            "stt": FakeSTT(),
+            "turn_handling": {"turn_detection": "stt", "endpointing": {"min_delay": 0.5}},
+        },
+    ) as (detector, session, classifier, _):
+        hooks = await commit(detector, session, classifier)
+        classifier.prediction(1, AMDCategory.WAIT)
+        assert not await hooks.should_reply(llm.ChatContext())
+        recognition = session._activity._audio_recognition
+        recognition._process_stt_event(stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH))
+        recognition._process_stt_event(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+                alternatives=[stt.SpeechData(text="Hello?", language=LanguageCode("en"))],
+            )
+        )
+        recognition._process_stt_event(stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH))
+        await asyncio.sleep(0.2)
+        assert detector.lifecycle is AMDLifecycle.ACTIVE
+        if cancel:
+            recognition._end_of_turn_task.cancel()
+            await asyncio.sleep(0.05)
+            assert detector.lifecycle is AMDLifecycle.ACTIVE
+            assert (
+                await asyncio.wait_for(detector.execute(), 0.1)
+            ).reason is AMDReason.WAIT_TIMEOUT
+        else:
+            request = await classifier.request()
+            assert request.current_turn.text_content == "Hello?"
+            classifier.prediction(2, AMDCategory.HUMAN)
+            assert (await detector.execute()).category is AMDCategory.HUMAN
+
+
+@pytest.mark.asyncio
 async def test_zero_wait_timeout_finishes_immediately_without_a_pending_final() -> None:
     async with running(wait_timeout=0) as (detector, session, classifier, _):
         await commit(detector, session, classifier)
