@@ -40,10 +40,10 @@ from mistralai.client.models import (
 )
 
 from .log import logger
-from .models import ChatModels
+from .models import ChatModels, warn_if_deprecated_model
 from .tools import MistralTool
 
-DEFAULT_MODEL: ChatModels = "mistral-small-latest"
+DEFAULT_MODEL: ChatModels = "mistral-5-nano"
 
 
 @dataclass
@@ -109,7 +109,7 @@ class LLM(llm.LLM):
             api_key: Your Mistral AI API key.  If not provided, will use
                 the ``MISTRAL_API_KEY`` environment variable.
             model: The Mistral AI model to use, default is
-                ``"mistral-small-latest"``.
+                ``"mistral-5-nano"``.
             temperature: The temperature to use the LLM with.
             top_p: Nucleus sampling parameter.
             presence_penalty: Penalize new tokens based on their presence
@@ -125,9 +125,7 @@ class LLM(llm.LLM):
                 Conversations API stores them by default; pass ``False`` to opt out.
                 The plugin sends the full chat context with every request, so it
                 never relies on a stored conversation.
-            reasoning_effort: How much the model reasons before answering, for models
-                with adjustable reasoning such as ``mistral-small-2603`` and
-                ``mistral-medium-3-5``. With ``"none"`` the model thinks minimally.
+            reasoning_effort: How much the model reasons before answering.
                 Left unset, the server default applies.
             api_mode: Deprecated and ignored, the LLM always uses the Conversations API.
         """
@@ -146,6 +144,7 @@ class LLM(llm.LLM):
             store=store if is_given(store) else None,
             reasoning_effort=reasoning_effort if is_given(reasoning_effort) else None,
         )
+        warn_if_deprecated_model(self._opts.model)
 
         mistral_api_key = api_key if is_given(api_key) else os.environ.get("MISTRAL_API_KEY")
         if not client and not mistral_api_key:
@@ -182,6 +181,7 @@ class LLM(llm.LLM):
     ) -> None:
         if is_given(model):
             self._opts.model = model
+            warn_if_deprecated_model(model)
         if is_given(max_completion_tokens):
             self._opts.max_completion_tokens = max_completion_tokens
         if is_given(temperature):
