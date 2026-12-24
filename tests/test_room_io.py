@@ -673,6 +673,35 @@ async def test_roomio_away_timer_waits_for_linked_participant(unlinked_reason: s
         assert session.user_state == "away"
 
 
+async def test_roomio_wait_for_ready_survives_a_timed_out_waiter() -> None:
+    room = _FakeRoom()
+    caller = MagicMock(
+        spec=rtc.RemoteParticipant,
+        identity="caller",
+        sid="PA_caller",
+        attributes={},
+        kind=rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
+    )
+    room_io = RoomIO(
+        MagicMock(spec=AgentSession),
+        room,
+        options=RoomOptions(
+            audio_input=False, audio_output=False, text_input=False, text_output=False
+        ),
+    )
+    await room_io.start()
+    try:
+        patient = asyncio.create_task(room_io.wait_for_ready())
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(room_io.wait_for_ready(), timeout=0.05)
+
+        room.remote_participants[caller.identity] = caller
+        room.emit("participant_connected", caller)
+        await asyncio.wait_for(patient, timeout=1.0)
+    finally:
+        await room_io.aclose()
+
+
 @pytest.mark.parametrize("initial_identity", [None, "waiting-caller"])
 async def test_roomio_set_participant_wakes_initial_waiter(initial_identity: str | None) -> None:
     room = _FakeRoom()

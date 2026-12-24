@@ -321,7 +321,8 @@ class TranslationRoomIO:
 
     async def wait_for_ready(self) -> None:
         """Wait until the source track is linked and the translated track is published."""
-        await self._ready_fut
+        # shielded: a cancelled waiter must not cancel readiness itself
+        await asyncio.shield(self._ready_fut)
 
     def set_track(self, track_sid: str | None) -> None:
         """Translate another track.
