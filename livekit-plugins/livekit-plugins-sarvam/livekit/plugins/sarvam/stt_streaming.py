@@ -613,6 +613,8 @@ class RealtimeSpeechStream(stt.SpeechStream):
         self._connection_offset: float | None = None
         # loop time at which the current connection opened
         self._connected_at = 0.0
+        # an utterance has started and Sarvam hasn't sent its final, which may follow its end
+        self._final_due = False
         # set when Sarvam closed the current connection at its session limit
         self._session_limit_error: WebSocketCloseError | None = None
         self._logger = logger
@@ -982,17 +984,19 @@ class RealtimeSpeechStream(stt.SpeechStream):
     def _reconnect_after_session_limit(self, error: WebSocketCloseError) -> bool:
         """Finish a session Sarvam closed at its limit; return whether to open another.
 
-        Returns ``False`` when input has ended, as there is nothing left to send. Raises
-        ``error`` if the connection was too young to have reached the limit.
+        Returns ``False`` when input has ended and every utterance has its final. Raises
+        ``error`` if input has ended with a final still due, or if the connection was too
+        young to have reached the limit.
         """
-        input_exhausted = self._input_exhausted()
-        if not input_exhausted and not self._old_enough_for_session_limit():
-            raise error
         self._flush_terminal_utterance()
         if self._utterance_in_progress or self._manual_speech_started:
             self._emit_end_of_speech()
         self._emit_local_usage_fallback()
-        if input_exhausted:
+        if not self._old_enough_for_session_limit():
+            raise error
+        if self._input_exhausted():
+            if self._final_due:
+                raise error
             return False
         self._logger.info(
             "Sarvam closed the realtime STT session at its time limit, reconnecting",
@@ -1023,6 +1027,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
 
         self._reset_utterance_state()
         self._utterance_in_progress = False
+        self._final_due = False
         self._manual_speech_started = False
 
         # the connection URL carries the current options, so no update is pending
@@ -1057,6 +1062,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
         """
         self._reset_utterance_state()
         self._utterance_in_progress = True
+        self._final_due = True
         self._event_ch.send_nowait(
             stt.SpeechEvent(
                 type=stt.SpeechEventType.START_OF_SPEECH,
@@ -1368,6 +1374,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
         elif event == "vad.speech_start":
             self._reset_utterance_state()
             self._utterance_in_progress = True
+            self._final_due = True
             utterance_idx = data.get("utterance_idx")
             self._utterance_idx = utterance_idx if isinstance(utterance_idx, int) else None
             self._event_ch.send_nowait(
@@ -1381,6 +1388,8 @@ class RealtimeSpeechStream(stt.SpeechStream):
         elif event == "transcript.partial":
             self._send_transcript_event(stt.SpeechEventType.INTERIM_TRANSCRIPT, data)
         elif event == "transcript.final":
+            # an empty final counts too: Sarvam has nothing more to say about the utterance
+            self._final_due = False
             if self._active_endpointing == "vad":
                 if self._is_valid_transcript(data):
                     self._pending_final_data = data

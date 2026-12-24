@@ -47,7 +47,8 @@ def _bare_stream(**conn: Any) -> sarvam_stt.SpeechStream:
     stream._audio_buffer = []
     stream._sent_samples = 0
     stream._end_speech_sample = None
-    stream._release_at_end_speech = False
+    stream._unplaced_final_sample = None
+    stream._flush_unsent = False
     stream._connection_offset = None
     return stream
 
@@ -1779,7 +1780,10 @@ class _LimitStream:
 
     def __init__(self, server: SarvamServer) -> None:
         self.stt = sarvam_stt.STT(
-            api_key="sk_test", sample_rate=16000, input_audio_codec="pcm_s16le"
+            api_key="sk_test",
+            sample_rate=16000,
+            input_audio_codec="pcm_s16le",
+            flush_signal=True,
         )
         self.errors: list[Any] = []
         self.stt.on("error", self.errors.append)
@@ -1867,6 +1871,72 @@ async def test_session_limit_mid_utterance_ends_the_turn_once(limit) -> None:
     await second.send(START_SPEECH, _final("नमस्ते"), END_SPEECH)
     await until(lambda: len(opened.types()) == 5)
     assert opened.types()[2:] == ["start_of_speech", "final_transcript", "end_of_speech"]
+    assert opened.errors == []
+
+
+async def test_session_limit_before_the_last_final_is_an_error(limit) -> None:
+    server, opened = limit
+    first = await server.connection(0)
+    opened.stream.push_frame(_pcm_frame(100, 1))
+    await first.send(START_SPEECH)
+    await until(lambda: opened.types() == ["start_of_speech"])
+    opened.stream.end_input()
+    await until(lambda: {"type": "flush"} in first.events)
+
+    # the final is lost with the connection, so the stream can't end as if it were complete
+    await first.close()
+    with pytest.raises(WebSocketCloseError, match="Session time limit exceeded"):
+        await asyncio.wait_for(opened.done, timeout=2)
+    assert opened.types() == ["start_of_speech", "end_of_speech"]
+    assert [error.recoverable for error in opened.errors] == [False]
+
+
+async def test_session_limit_does_not_resend_transcribed_audio(limit) -> None:
+    server, opened = limit
+    first = await server.connection(0)
+    opened.stream.push_frame(_pcm_frame(200, 1))
+    await until(lambda: len(first.audio) == 6400)
+    # Sarvam sends 0 when it has no speech_end, and END_SPEECH never comes
+    await first.send(START_SPEECH, _final("हाँ", speech_end=0))
+    await until(lambda: len(opened.finals()) == 1)
+    opened.stream.push_frame(_pcm_frame(100, 2))
+    await until(lambda: len(first.audio) == 9600)
+
+    await first.close()
+    second = await server.connection(1)
+    opened.stream.push_frame(_pcm_frame(50, 3))
+    # only what was sent after the final could be missing from it
+    expected = _pcm_frame(100, 2).data.tobytes() + _pcm_frame(50, 3).data.tobytes()
+    await until(lambda: len(second.audio) >= len(expected))
+    assert bytes(second.audio) == expected
+    assert opened.errors == []
+
+
+async def test_session_limit_during_a_flush_sends_it_on_the_new_connection(limit) -> None:
+    server, opened = limit
+    first = await server.connection(0)
+    opened.stream.push_frame(_pcm_frame(100, 1))
+    await until(lambda: len(first.audio) == 3200)
+    ws = opened.stream._ws
+    assert ws is not None
+    send = ws.send_str
+
+    async def close_before_flush(data: str) -> None:
+        if "flush" in data:
+            await first.close()
+            await until(lambda: ws.closed)
+        await send(data)
+
+    ws.send_str = close_before_flush  # type: ignore[method-assign]
+    opened.stream.flush()
+
+    second = await server.connection(1)
+    await until(lambda: second.events == [{"type": "flush"}])
+    # the flush follows the audio it closes, and is sent once
+    assert bytes(second.audio) == _pcm_frame(100, 1).data.tobytes()
+    opened.stream.push_frame(_pcm_frame(50, 2))
+    await until(lambda: len(second.audio) == 4800)
+    assert second.events == [{"type": "flush"}]
     assert opened.errors == []
 
 

@@ -1014,8 +1014,10 @@ class SpeechStream(stt.SpeechStream):
         self._sent_samples = 0
         # _sent_samples when an END_SPEECH no transcript has used yet arrived
         self._end_speech_sample: int | None = None
-        # a transcript with no usable speech_end came before its END_SPEECH
-        self._release_at_end_speech = False
+        # _sent_samples when a transcript with no usable speech_end came before its END_SPEECH
+        self._unplaced_final_sample: int | None = None
+        # a flush signal not written yet; the next connection sends it if this one closes first
+        self._flush_unsent = False
         # PCM sent that no finished utterance covers, up to RECONNECT_REPLAY_S
         self._recent_audio = bytearray()
         # stream-timeline position of the current connection's first sample when it opened
@@ -1476,16 +1478,19 @@ class SpeechStream(stt.SpeechStream):
 
         Returns:
             ``True`` to open a new connection, or ``False`` when input has ended and there
-            is nothing left to send on one.
+            is nothing left to send or receive.
 
         Raises:
-            WebSocketCloseError: If the connection was too young to have reached the limit.
+            WebSocketCloseError: If the connection was too young to have reached the limit,
+                or input has ended and the last utterance's final never came.
         """
-        # the last flush leaves the input before the audio it closes is sent, so check both
-        if self._input_ch.closed and self._input_ch.empty() and not self._audio_buffer:
-            return False
         if not self._old_enough_for_session_limit():
             raise error
+        # the last flush leaves the input before the audio it closes is sent, so check both
+        if self._input_ch.closed and self._input_ch.empty() and not self._audio_buffer:
+            if self._utterance_open.is_set():
+                raise error
+            return False
         self._logger.info(
             "Sarvam closed the connection at its session limit, reconnecting",
             extra=self._build_log_context(),
@@ -1590,6 +1595,7 @@ class SpeechStream(stt.SpeechStream):
         self._mark_utterance_settled()
         # the flush closed the utterance on the old connection, so nothing needs replaying
         self._recent_audio.clear()
+        self._flush_unsent = False
         self._try_commit_utterance()
         self._emit_end_of_speech()
 
@@ -1627,6 +1633,9 @@ class SpeechStream(stt.SpeechStream):
         connection's timeline, so the new connection is anchored where it starts there
         rather than on the next frame read, which may come later or not at all.
         """
+        if self._unplaced_final_sample is not None:
+            # its END_SPEECH never came, but it can't cover more than had been sent by then
+            self._release_up_to(self._unplaced_final_sample)
         replay_samples = len(self._recent_audio) // 2
         if replay_samples or self._audio_buffer:
             start = self._sent_samples - replay_samples
@@ -1637,7 +1646,7 @@ class SpeechStream(stt.SpeechStream):
             self._connection_offset = None
         self._sent_samples = 0
         self._end_speech_sample = None
-        self._release_at_end_speech = False
+        self._unplaced_final_sample = None
 
     async def _send_pcm(self, ws: aiohttp.ClientWebSocketResponse, pcm: bytes) -> None:
         """Send 16-bit PCM samples in Sarvam's audio message and keep them for replay."""
@@ -1705,9 +1714,20 @@ class SpeechStream(stt.SpeechStream):
                         extra={**self._build_log_context(), "chunk_count": chunks_sent},
                     )
 
+        async def send_flush() -> None:
+            nonlocal flushed
+            await send_tail()
+            await ws.send_str(json.dumps({"type": "flush"}))
+            self._flush_unsent = False
+            flushed = True
+            # the flush closes whatever was open, so none of it needs replaying
+            self._recent_audio.clear()
+
         try:
             # audio carried over from the previous connection goes out first
             await send_full_chunks()
+            if self._flush_unsent:
+                await send_flush()
 
             async for frame in self._input_ch:
                 if isinstance(frame, rtc.AudioFrame):
@@ -1720,12 +1740,11 @@ class SpeechStream(stt.SpeechStream):
                     await send_full_chunks()
 
                 elif isinstance(frame, self._FlushSentinel):
-                    await send_tail()
                     if self._opts.flush_signal:
-                        await ws.send_str(json.dumps({"type": "flush"}))
-                        flushed = True
-                        # the flush closes whatever was open, so none of it needs replaying
-                        self._recent_audio.clear()
+                        self._flush_unsent = True
+                        await send_flush()
+                    else:
+                        await send_tail()
 
             await send_tail()
             utterance_open = self._speaking or self._pending_eos
@@ -1896,14 +1915,14 @@ class SpeechStream(stt.SpeechStream):
         ):
             boundary = int(speech_end * self._opts.sample_rate)
             # a real boundary beats waiting for END_SPEECH, which may come after more audio
-            self._release_at_end_speech = False
+            self._unplaced_final_sample = None
         elif self._end_speech_sample is not None:
             # no usable speech_end (Sarvam sends 0 when it has none), so go by what had
             # been sent when END_SPEECH arrived
             boundary = self._end_speech_sample
         else:
             # nothing marks where it ended yet, so wait for END_SPEECH rather than guess
-            self._release_at_end_speech = True
+            self._unplaced_final_sample = self._sent_samples
             return
         self._end_speech_sample = None
         self._release_up_to(boundary)
@@ -2005,8 +2024,8 @@ class SpeechStream(stt.SpeechStream):
                 self._logger.debug("speech started", extra=self._build_log_context())
 
         elif signal_type == "END_SPEECH":
-            if self._release_at_end_speech:
-                self._release_at_end_speech = False
+            if self._unplaced_final_sample is not None:
+                self._unplaced_final_sample = None
                 self._release_up_to(self._sent_samples)
             else:
                 self._end_speech_sample = self._sent_samples

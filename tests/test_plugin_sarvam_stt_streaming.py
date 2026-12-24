@@ -44,6 +44,7 @@ def _make_stream(
     stream._drain_started = asyncio.Event()
     stream._utterance_idx = None
     stream._utterance_in_progress = False
+    stream._final_due = False
     stream._active_endpointing = endpointing
     stream._pending_endpointing = None
     stream._endpointing_update_acknowledged = False
@@ -2633,6 +2634,35 @@ async def test_session_limit_during_the_last_write_sends_it_on_a_new_session(lim
     await until(lambda: {"event": "end"} in second.events)
     assert len(second.audio) == 960
     assert opened.errors == []
+
+
+async def test_session_limit_before_the_last_final_is_an_error(limit) -> None:
+    server, opened = limit
+    first = await server.connection(0)
+    await first.send(_speech_start(), _speech_end())  # the final follows the speech end
+    await until(lambda: opened.types() == ["start_of_speech", "end_of_speech"])
+    opened.stream.end_input()
+    await until(lambda: {"event": "end"} in first.events)
+
+    # the final is lost with the session, so the stream can't end as if it were complete
+    await first.close()
+    with pytest.raises(WebSocketCloseError, match="Session time limit exceeded"):
+        await asyncio.wait_for(opened.done, timeout=2)
+    assert [error.recoverable for error in opened.errors] == [False]
+
+
+async def test_session_limit_after_the_last_final_ends_cleanly(limit) -> None:
+    server, opened = limit
+    first = await server.connection(0)
+    await first.send(_speech_start(), _speech_end(), _final(""))  # an empty final settles it too
+    await until(lambda: opened.types() == ["start_of_speech", "end_of_speech"])
+    opened.stream.end_input()
+    await until(lambda: {"event": "end"} in first.events)
+
+    await first.close()
+    await asyncio.wait_for(opened.done, timeout=2)
+    assert opened.errors == []
+    assert len(server.connections) == 1
 
 
 async def test_another_1008_close_is_still_an_error(limit) -> None:
