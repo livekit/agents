@@ -774,7 +774,9 @@ class GPTLiveSession(
         t0 = time.perf_counter()
         try:
             ws = await asyncio.wait_for(
-                self._live_model._ensure_http_session().ws_connect(url=url, headers=headers),
+                self._live_model._ensure_http_session().ws_connect(
+                    url=url, headers=headers, autoping=False
+                ),
                 self._opts.conn_options.timeout,
             )
             self._report_connection_acquired(time.perf_counter() - t0)
@@ -795,6 +797,10 @@ class GPTLiveSession(
 
     async def _run_ws(self, ws_conn: aiohttp.ClientWebSocketResponse) -> None:
         closing = False
+        # notices a socket that dropped without a close frame, which receive() alone never does
+        monitor = utils.aio.websocket.WebSocketMonitor(
+            ws_conn, liveness_timeout=self._opts.conn_options.liveness_timeout
+        )
 
         async def _close_ws() -> None:
             nonlocal closing
@@ -844,8 +850,16 @@ class GPTLiveSession(
         async def _recv_task() -> None:
             while True:
                 try:
-                    msg = await ws_conn.receive()
-                except (aiohttp.ClientError, ConnectionError, asyncio.TimeoutError):
+                    msg = await monitor.receive()
+                except utils.aio.websocket.WebSocketCloseError:
+                    if closing or self._session_closed_fut.done():
+                        return
+                    raise APIConnectionError(
+                        f"{self._live_model._provider_label} connection closed unexpectedly"
+                    ) from None
+                except APIConnectionError:
+                    if closing or self._session_closed_fut.done():
+                        return
                     raise APIConnectionError("GPT-Live receive failed") from None
                 if msg.type in (
                     aiohttp.WSMsgType.CLOSED,

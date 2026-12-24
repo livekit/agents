@@ -60,6 +60,11 @@ class _FakeWS:
         self.sent: list[dict[str, Any]] = []
         self.auto_start = auto_start
         self.session: GPTLiveSession | None = None
+        self.close_code: int | None = None
+        self.incoming: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
+
+    async def ping(self) -> None:
+        self.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.PONG, b"", ""))
 
     async def send_str(self, data: str) -> None:
         event = json.loads(data)
@@ -73,8 +78,8 @@ class _FakeWS:
                 {"type": "session.closed", "reason": "close_requested", "usage": {"seconds": 0}}
             )
 
-    async def receive(self) -> None:
-        await asyncio.Event().wait()
+    async def receive(self) -> aiohttp.WSMessage:
+        return await self.incoming.get()
 
     async def close(self) -> None:
         pass
@@ -101,6 +106,10 @@ class _LifecycleWS:
         self.started = asyncio.Event()
         self.close_requested = asyncio.Event()
         self.closed = asyncio.Event()
+        self.close_code: int | None = None
+
+    async def ping(self) -> None:
+        self.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.PONG, b"", ""))
 
     def emit(self, event: dict[str, Any]) -> None:
         self.incoming.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps(event), ""))
@@ -3273,3 +3282,28 @@ async def test_a_delegation_keeps_its_span_across_a_handoff_that_reuses_the_sess
     assert all(r.parent and r.parent.span_id == delegation.context.span_id for r in requests)
     assert delegation.attributes[trace_types.ATTR_ERROR_TYPE] == "session_closed"
     assert_trace_well_formed(spans)
+
+
+async def test_silent_socket_is_reported_as_a_lost_connection(monkeypatch) -> None:
+    class _DeadWS(_FakeWS):
+        async def ping(self) -> None:
+            pass  # a half-open connection never answers
+
+    ws = _DeadWS(auto_start=True)
+
+    async def _create_ws_conn(self: GPTLiveSession) -> _FakeWS:
+        ws.session = self
+        return ws
+
+    monkeypatch.setattr(GPTLiveSession, "_create_ws_conn", _create_ws_conn)
+    model = GPTLiveModel(api_key="test-key", conn_options=APIConnectOptions(max_retry=0))
+    session = model.session()
+    failed: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    session.on("error", lambda ev: failed.done() or failed.set_result(ev))
+
+    ev = await asyncio.wait_for(failed, 30)
+
+    assert isinstance(ev.error, APIConnectionError)
+    assert "receive failed" in str(ev.error)
+    with contextlib.suppress(Exception):
+        await session.aclose()
