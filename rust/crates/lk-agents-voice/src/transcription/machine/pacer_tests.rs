@@ -140,6 +140,24 @@ fn a_cut_keeps_the_words_whose_audio_ended() {
     assert_eq!(heard.as_deref(), Some("one"), "\"two\" was shown but still playing");
 }
 
+// Catches: a reply in Chinese or Japanese, which has no blanks, heard as one long word: any cut left
+// it unfinished, so nothing was heard and the interrupted reply had no item.
+#[test]
+fn a_cut_keeps_the_characters_heard_of_text_without_blanks() {
+    // Four characters over 0.4 s, 0.1 s each; the comma goes with the one before it.
+    let p = paced("一二，三四", 0.4);
+    let (_, effects) = p.step(TranscriptPacerEvent::PlaybackFinished {
+        position: Duration::from_millis(260),
+        interrupted: true,
+    });
+    assert_eq!(shown(&effects), "一二，三");
+    let heard = effects.iter().find_map(|e| match e {
+        TranscriptSyncEffect::ReportHeard(h) => Some(h.text.clone()),
+        _ => None,
+    });
+    assert_eq!(heard.as_deref(), Some("一二，"), "\"三\" was still playing");
+}
+
 // Catches: a sink that reports no progress (`DataStreamAudioOutput`, an avatar) cut after
 // seconds of speech leaving nothing heard, so the interrupted reply had no item and the caller
 // no transcript.

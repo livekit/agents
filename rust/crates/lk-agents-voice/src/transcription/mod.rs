@@ -4,6 +4,8 @@ pub mod machine;
 
 use lk_agents_abi::TranscriptChunk;
 use lk_agents_core::lexer::{Lexer, Projector, Rules, Unit, Units, View, Vocabulary};
+use lk_agents_core::tokenize::split_words;
+use machine::pacer::SYNC_TOKENIZER;
 use std::time::Duration;
 
 /// What was heard of one segment: the words, where the playhead stopped, whether it played out.
@@ -79,6 +81,18 @@ struct HeardWord {
     spoken: bool,
 }
 
+impl HeardWord {
+    /// Whether `next` is the rest of this word: no blank between them, and no word starting there,
+    /// as each Chinese or Japanese character is one.
+    fn continued_by(&self, next: &str) -> bool {
+        let at = self.text.chars().count();
+        continues_word(&self.text, next)
+            && split_words(&format!("{}{next}", self.text), SYNC_TOKENIZER)
+                .iter()
+                .all(|word| word.start != at)
+    }
+}
+
 impl HeardWords {
     /// A piece shown from `start` to `end` seconds into the segment.
     pub fn push(&mut self, text: &str, spoken: bool, start: f64, end: f64) {
@@ -87,7 +101,7 @@ impl HeardWords {
                 last.text.push_str(text);
                 (last.end, last.spoken) = (end, spoken);
             }
-            Some(last) if continues_word(&last.text, text) => {
+            Some(last) if last.continued_by(text) => {
                 last.text.push_str(text);
                 last.end = last.end.max(end);
             }
