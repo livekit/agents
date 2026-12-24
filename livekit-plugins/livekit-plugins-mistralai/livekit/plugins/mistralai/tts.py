@@ -2,19 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
-import re
-import struct
-import uuid
+import time
 from dataclasses import dataclass, replace
-from typing import Any, Literal, get_args
-from urllib.parse import urlencode
+from typing import Any, Literal
 
 import httpx2  # mistralai raises httpx2.TimeoutException from its http client
 import numpy as np
-from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import ConnectionClosed, InvalidStatus
+from websockets.exceptions import ConcurrencyError, ConnectionClosed
 from websockets.protocol import State
 
 from livekit.agents import (
@@ -30,9 +27,10 @@ from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGive
 from livekit.agents.utils import is_given
 from mistralai.client import Mistral, models
 from mistralai.client.errors import HTTPValidationError, SDKError
-from mistralai.client.utils import generate_url, get_security, get_security_from_env
+from mistralai.extra.exceptions import RealtimeSpeechException
+from mistralai.extra.realtime.speech import RealtimeSpeech, RealtimeSpeechConnection
 
-from .models import TTSModels, TTSVoices, TTSVoxtral3Voices
+from .models import HOP_BY_HOP_HEADERS, TTSModels, TTSVoices, warn_if_deprecated_model
 
 DEFAULT_MODEL: TTSModels = "voxtral-mini-tts-3"
 DEFAULT_VOICE: TTSVoices = "en_paul_neutral"
@@ -41,11 +39,7 @@ SAMPLE_RATE: int = 24000
 NUM_CHANNELS: int = 1
 
 RESPONSE_FORMAT = Literal["mp3", "wav", "pcm", "opus", "flac"]
-DEFAULT_RESPONSE_FORMAT: RESPONSE_FORMAT = "mp3"
-
-
-def _is_voxtral_3(model: str) -> bool:
-    return re.search(r"-tts-3(-|$)", model) is not None
+DEFAULT_RESPONSE_FORMAT: RESPONSE_FORMAT = "pcm"
 
 
 @dataclass
@@ -54,9 +48,10 @@ class _TTSOptions:
     voice: TTSVoices | str | None
     response_format: RESPONSE_FORMAT
     ref_audio: str | None
+    voice_locale: str | None = None
     expressiveness: float | None = None
     phoneme_hints: dict[str, list[models.IPAPhoneme]] | None = None
-    use_realtime: bool = False
+    use_realtime: bool = True
 
 
 class TTS(tts.TTS):
@@ -66,11 +61,12 @@ class TTS(tts.TTS):
         api_key: NotGivenOr[str] = NOT_GIVEN,
         model: NotGivenOr[TTSModels | str] = NOT_GIVEN,
         voice: NotGivenOr[TTSVoices | str] = NOT_GIVEN,
+        voice_locale: NotGivenOr[str | None] = NOT_GIVEN,
         ref_audio: NotGivenOr[str] = NOT_GIVEN,
         response_format: NotGivenOr[RESPONSE_FORMAT] = NOT_GIVEN,
         expressiveness: NotGivenOr[float] = NOT_GIVEN,
         phoneme_hints: NotGivenOr[dict[str, list[models.IPAPhoneme]]] = NOT_GIVEN,
-        use_realtime: bool = False,
+        use_realtime: NotGivenOr[bool] = NOT_GIVEN,
     ) -> None:
         """
         Create a new instance of MistralAI TTS.
@@ -80,52 +76,57 @@ class TTS(tts.TTS):
             api_key: Your Mistral AI API key. If not provided, will use the MISTRAL_API_KEY environment variable.
             model: The Mistral AI model to use for text-to-speech, default is "voxtral-mini-tts-3".
             voice: The voice ID to use for synthesis. Mutually exclusive with ``ref_audio``. Defaults to ``en_paul_neutral`` when neither is given.
-                The ``voice_<n>`` voices are only supported by latest model, which also accept the older voices.
+            voice_locale: Optional language or accent locale for a localized custom voice (e.g. ``"fr"``, ``"en_gb"``).
             ref_audio: Base64-encoded audio sample (3–25 s) for zero-shot voice cloning. Mutually exclusive with ``voice``.
-            response_format: The audio format of synthesized speech, between ``mp3``, ``wav``, ``pcm``, ``opus`` or ``flac``. Defaults to ``mp3``.
+            response_format: The audio format of synthesized speech, between ``mp3``, ``wav``, ``pcm``, ``opus`` or ``flac``. Defaults to ``pcm``.
                 Ignored with ``use_realtime``: the speech streamed over the websocket is PCM.
-            expressiveness: How expressive the speech is, between 1 and 5. Only supported by latest model.
+            expressiveness: How expressive the speech is, between 1 and 5.
             phoneme_hints: Pronunciation hints mapping a (case-sensitive) word to its ordered list of IPA phones, e.g.
-                ``{"tomato": ["t", "ə", "m", "ɑ", "t", "oʊ"]}``. Only supported by latest model, and not with ``use_realtime``.
+                ``{"tomato": ["t", "ə", "m", "ɑ", "t", "oʊ"]}``.
             use_realtime: Whether to stream the speech over a realtime websocket while the text is generated,
-                instead of synthesizing it sentence by sentence over http. It doesn't support
-                ``phoneme_hints``. Only supported by latest model. Defaults to False.
+                instead of synthesizing it sentence by sentence over http. Defaults to ``True``
+                (``False`` for legacy ``voxtral-mini-tts-2603``).
         """
-        if is_given(voice) and is_given(ref_audio):
-            raise ValueError("Only one of 'voice' or 'ref_audio' may be provided, not both")
+        mistral_api_key = api_key if is_given(api_key) else os.environ.get("MISTRAL_API_KEY")
+        if not client and not mistral_api_key:
+            raise ValueError("Mistral AI API key is required. Set MISTRAL_API_KEY or pass api_key")
 
         resolved_model = model if is_given(model) else DEFAULT_MODEL
-        resolved_hints = (phoneme_hints if is_given(phoneme_hints) else None) or None
-        if is_given(expressiveness) and not _is_voxtral_3(resolved_model):
-            raise ValueError("expressiveness is only supported by latest speech model")
-        _check_voice(resolved_model, voice if is_given(voice) else None)
-        _check_realtime(resolved_model, use_realtime, resolved_hints)
+        resolved_use_realtime = (
+            use_realtime if is_given(use_realtime) else resolved_model != "voxtral-mini-tts-2603"
+        )
 
         super().__init__(
-            capabilities=tts.TTSCapabilities(streaming=use_realtime),
+            capabilities=tts.TTSCapabilities(streaming=resolved_use_realtime),
             sample_rate=SAMPLE_RATE,
             num_channels=NUM_CHANNELS,
         )
         self._opts = _TTSOptions(
-            model=resolved_model,
-            voice=voice if is_given(voice) else (None if is_given(ref_audio) else DEFAULT_VOICE),
-            ref_audio=ref_audio if is_given(ref_audio) else None,
-            response_format=response_format
-            if is_given(response_format)
-            else DEFAULT_RESPONSE_FORMAT,
-            expressiveness=expressiveness if is_given(expressiveness) else None,
-            phoneme_hints=resolved_hints,
-            use_realtime=use_realtime,
+            model=DEFAULT_MODEL,
+            voice=DEFAULT_VOICE,
+            response_format=DEFAULT_RESPONSE_FORMAT,
+            ref_audio=None,
+            use_realtime=resolved_use_realtime,
         )
-
-        mistral_api_key = api_key if is_given(api_key) else os.environ.get("MISTRAL_API_KEY")
-        if not client and not mistral_api_key:
-            raise ValueError("Mistral AI API key is required. Set MISTRAL_API_KEY or pass api_key")
         self._client = client or Mistral(api_key=mistral_api_key)
-        self._pool = utils.ConnectionPool[ClientConnection](
+        self._closing = False
+        self._initialized = False
+        self._closing_ws: set[asyncio.Task[None]] = set()
+        self._pool = utils.ConnectionPool[RealtimeSpeechConnection](
             connect_cb=self._connect_ws,
             close_cb=self._close_ws,
         )
+        self.update_options(
+            model=model,
+            voice=voice,
+            voice_locale=voice_locale,
+            ref_audio=ref_audio,
+            response_format=response_format,
+            expressiveness=expressiveness,
+            phoneme_hints=phoneme_hints,
+            use_realtime=resolved_use_realtime,
+        )
+        self._initialized = True
 
     @property
     def model(self) -> str:
@@ -140,6 +141,7 @@ class TTS(tts.TTS):
         *,
         model: NotGivenOr[TTSModels | str] = NOT_GIVEN,
         voice: NotGivenOr[TTSVoices | str] = NOT_GIVEN,
+        voice_locale: NotGivenOr[str | None] = NOT_GIVEN,
         ref_audio: NotGivenOr[str] = NOT_GIVEN,
         response_format: NotGivenOr[RESPONSE_FORMAT] = NOT_GIVEN,
         expressiveness: NotGivenOr[float] = NOT_GIVEN,
@@ -150,46 +152,40 @@ class TTS(tts.TTS):
         Update the TTS options.
 
         Args:
-            model: The model to use for text-to-speech. Clears ``ref_audio``.
-            voice: The voice ID to use for synthesis. The ``voice_<n>`` voices are only supported by the Voxtral 3 models.
-            ref_audio: Base64-encoded audio sample for zero-shot voice cloning. Clears ``voice``.
-            response_format: The audio format of synthesized speech, between ``mp3``, ``wav``, ``pcm``, ``opus`` or ``flac``. Defaults to ``mp3``.
-            expressiveness: How expressive the speech is, between 1 and 5. Only supported by the Voxtral 3 models.
-            phoneme_hints: Pronunciation hints mapping a word to its IPA phones. Only supported by the Voxtral 3 models,
-                and not with ``use_realtime``.
-            use_realtime: Whether to stream the speech over the realtime websocket api. Only supported by the Voxtral 3 models.
+            model: The model to use for text-to-speech.
+            voice: The voice ID to use for synthesis. Clears ``ref_audio``.
+            voice_locale: Optional language or accent locale for a localized custom voice (e.g. ``"fr"``, ``"en_gb"``).
+            ref_audio: Base64-encoded audio sample for zero-shot voice cloning. Clears ``voice`` and ``voice_locale``.
+            response_format: The audio format of synthesized speech, between ``mp3``, ``wav``, ``pcm``, ``opus`` or ``flac``. Defaults to ``pcm``.
+            expressiveness: How expressive the speech is, between 1 and 5.
+            phoneme_hints: Pronunciation hints mapping a word to its IPA phones.
+            use_realtime: Whether to stream the speech over the realtime websocket api.
         """
         if is_given(voice) and is_given(ref_audio):
             raise ValueError("Only one of 'voice' or 'ref_audio' may be provided, not both")
 
-        resolved_model = model if is_given(model) else self._opts.model
         resolved_expressiveness = (
             expressiveness if is_given(expressiveness) else self._opts.expressiveness
         )
-        if resolved_expressiveness is not None and not _is_voxtral_3(resolved_model):
-            raise ValueError("expressiveness is only supported by latest speech model")
-        resolved_voice: str | None
-        if is_given(voice):
-            resolved_voice = voice
-        else:
-            resolved_voice = None if is_given(ref_audio) else self._opts.voice
-        _check_voice(resolved_model, resolved_voice)
         resolved_hints = (
             phoneme_hints if is_given(phoneme_hints) else self._opts.phoneme_hints
         ) or None
         resolved_realtime = use_realtime if is_given(use_realtime) else self._opts.use_realtime
-        _check_realtime(resolved_model, resolved_realtime, resolved_hints)
 
-        session = (self._opts.model, self._session())
+        session = (self._opts.model, self._opts.use_realtime, self._session())
 
         if is_given(model):
+            warn_if_deprecated_model(model)
             self._opts.model = model
         if is_given(voice):
             self._opts.voice = voice
             self._opts.ref_audio = None
+        if is_given(voice_locale):
+            self._opts.voice_locale = voice_locale or None
         if is_given(ref_audio):
             self._opts.ref_audio = ref_audio
             self._opts.voice = None
+            self._opts.voice_locale = None
         if is_given(response_format):
             self._opts.response_format = response_format
         self._opts.expressiveness = resolved_expressiveness
@@ -197,11 +193,13 @@ class TTS(tts.TTS):
         self._opts.use_realtime = resolved_realtime
 
         self._capabilities.streaming = resolved_realtime
-        if session != (self._opts.model, self._session()):
+        if session != (self._opts.model, self._opts.use_realtime, self._session()):
             self._pool.invalidate()
+            if self._initialized:
+                self.prewarm()
 
     def prewarm(self) -> None:
-        if self._capabilities.streaming:
+        if self._capabilities.streaming and not self._closing:
             self._pool.prewarm()
 
     def synthesize(
@@ -217,65 +215,72 @@ class TTS(tts.TTS):
         return SynthesizeStream(tts=self, conn_options=conn_options)
 
     async def aclose(self) -> None:
+        self._closing = True
         await self._pool.aclose()
+        if self._closing_ws:
+            await asyncio.gather(*self._closing_ws, return_exceptions=True)
         await super().aclose()
 
-    async def _acquire(self, timeout: float) -> ClientConnection:
+    async def _acquire(self, timeout: float) -> tuple[RealtimeSpeechConnection, float, bool]:
+        started = time.perf_counter()
         while True:
-            ws = await self._pool.get(timeout=timeout)
-            if ws.state is State.OPEN:
-                return ws
-            self._pool.remove(ws)
+            conn = await self._pool.get(timeout=timeout)
+            if not conn.is_closed and conn._websocket.state is State.OPEN:
+                return conn, time.perf_counter() - started, self._pool.last_connection_reused
+            self._pool.remove(conn)
 
-    async def _connect_ws(self, timeout: float) -> ClientConnection:
-        config = self._client.sdk_configuration
-        base_url, _ = config.get_server_details()
-        url = generate_url(base_url, "/v1/audio/speech/realtime", None)
-        url = url.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
+    def _discard(self, conn: RealtimeSpeechConnection) -> None:
+        """Drop a socket cut off mid-request (e.g. barge-in) and warm the next one."""
+        self._pool.remove(conn)
+        self.prewarm()
 
-        query = {"model": self._opts.model}
-        headers: dict[str, str] = {}
-        security = config.security
-        if callable(security):
-            security = security()
-        resolved_security = get_security_from_env(security, models.Security)
-        if resolved_security is not None:
-            security_headers, security_query = get_security(resolved_security)
-            headers |= security_headers
-            query |= {key: values[-1] for key, values in security_query.items() if values}
-
-        async def _connect() -> ClientConnection:
-            ws = await connect(
-                f"{url}?{urlencode(query)}",
-                additional_headers=headers,
-                user_agent_header=config.user_agent,
-                open_timeout=timeout,
-            )
-            try:
-                await _expect(ws, "session.created")
-                # configure the whole session with a single update before any text is sent
-                await ws.send(json.dumps({"type": "session.update", "session": self._session()}))
-                await _expect(ws, "session.updated")
-            except BaseException:
-                await ws.close()
-                raise
-            return ws
-
-        return await asyncio.wait_for(_connect(), timeout=timeout)
+    async def _connect_ws(self, timeout: float) -> RealtimeSpeechConnection:
+        cfg = self._client.sdk_configuration
+        rt = RealtimeSpeech(cfg)
+        client_headers = getattr(cfg.async_client, "headers", None) or getattr(
+            cfg.client, "headers", None
+        )
+        http_headers = (
+            {k: v for k, v in client_headers.items() if k.lower() not in HOP_BY_HOP_HEADERS}
+            if client_headers
+            else None
+        ) or None
+        return await asyncio.wait_for(
+            rt.connect(
+                model=self._opts.model,
+                voice_id=self._opts.voice if self._opts.ref_audio is None else None,
+                voice_locale=self._opts.voice_locale if self._opts.ref_audio is None else None,
+                ref_audio=self._opts.ref_audio,
+                response_format="pcm",
+                streaming_mode="responsive",
+                expressiveness=self._opts.expressiveness,
+                phoneme_hints=self._opts.phoneme_hints,
+                timeout_ms=int(timeout * 1000),
+                http_headers=http_headers,
+            ),
+            timeout=timeout,
+        )
 
     def _session(self) -> dict[str, Any]:
-        """The settings of the realtime session, sent with a ``session.update`` message."""
+        """The settings of the realtime session, used to detect when the pool must be invalidated."""
         session: dict[str, Any] = {"streaming_mode": "responsive", "response_format": "pcm"}
         if self._opts.ref_audio is not None:
             session["ref_audio"] = self._opts.ref_audio
         elif self._opts.voice is not None:
             session["voice"] = self._opts.voice
+            if self._opts.voice_locale is not None:
+                session["voice_locale"] = self._opts.voice_locale
         if self._opts.expressiveness is not None:
             session["expressiveness"] = self._opts.expressiveness
+        if self._opts.phoneme_hints is not None:
+            session["phoneme_hints"] = self._opts.phoneme_hints
         return session
 
-    async def _close_ws(self, ws: ClientConnection) -> None:
-        await ws.close()
+    async def _close_ws(self, conn: RealtimeSpeechConnection) -> None:
+        """Run the closing handshake off the critical path so the next reply does not wait."""
+        task = asyncio.create_task(_close_quietly(conn))
+        self._closing_ws.add(task)
+        task.add_done_callback(self._closing_ws.discard)
 
 
 class ChunkedStream(tts.ChunkedStream):
@@ -290,7 +295,7 @@ class ChunkedStream(tts.ChunkedStream):
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         try:
             output_emitter.initialize(
-                request_id=str(uuid.uuid4()),
+                request_id=utils.shortuuid(),
                 sample_rate=SAMPLE_RATE,
                 num_channels=NUM_CHANNELS,
                 mime_type=f"audio/{self._opts.response_format}",
@@ -300,6 +305,8 @@ class ChunkedStream(tts.ChunkedStream):
                 if self._opts.ref_audio is not None
                 else {"voice_id": self._opts.voice or DEFAULT_VOICE}
             )
+            if self._opts.ref_audio is None and self._opts.voice_locale is not None:
+                params["voice_locale"] = self._opts.voice_locale
             if self._opts.expressiveness is not None:
                 params["expressiveness"] = self._opts.expressiveness
             if self._opts.phoneme_hints is not None:
@@ -313,11 +320,12 @@ class ChunkedStream(tts.ChunkedStream):
                 stream=True,
                 **params,
             )
+            pcm = _Float32ToInt16() if self._opts.response_format == "pcm" else None
             async for ev in stream:
                 if ev.event == "speech.audio.delta":
                     data = base64.b64decode(ev.data.audio_data)
-                    if self._opts.response_format == "pcm":
-                        data = _f32le_to_s16le(data)
+                    if pcm is not None:
+                        data = pcm.convert(data)
                     output_emitter.push(data)
                 elif ev.event == "speech.audio.done":
                     self._set_token_usage(
@@ -335,14 +343,14 @@ class ChunkedStream(tts.ChunkedStream):
                 status_code=e.status_code,
                 request_id=e.headers.get("x-request-id"),
                 body=e.body,
-                retryable=e.status_code != 429,
+                retryable=e.status_code == 408 or e.status_code >= 500,
             ) from e
         except Exception as e:
             raise APIConnectionError() from e
 
 
 class SynthesizeStream(tts.SynthesizeStream):
-    """SynthesizeStream for the Voxtral 3 models: streams the text to the realtime websocket
+    """SynthesizeStream for MistralAI TTS: streams the text to the realtime websocket
     API as it is generated, and the speech back as it is synthesized."""
 
     def __init__(self, *, tts: TTS, conn_options: APIConnectOptions) -> None:
@@ -358,52 +366,55 @@ class SynthesizeStream(tts.SynthesizeStream):
             stream=True,
         )
 
+        text = await self._next_text(until_flush=False)
+        if text is None:
+            return
+
         try:
-            ws = await self._tts._acquire(self._conn_options.timeout)
+            conn, acquire_s, reused = await self._tts._acquire(self._conn_options.timeout)
+            self._acquire_time = acquire_s
+            self._connection_reused = reused
             try:
-                await self._synthesize(ws, output_emitter)
+                await self._synthesize(conn, text, output_emitter)
             except BaseException:
-                self._tts._pool.remove(ws)
+                self._tts._discard(conn)
                 raise
-            self._tts._pool.put(ws)
+            self._tts._pool.put(conn)
 
         except APIError:
             raise
-        except InvalidStatus as e:
-            body = e.response.body
-            raise APIStatusError(
-                str(e),
-                status_code=e.response.status_code,
-                request_id=e.response.headers.get("x-request-id"),
-                body=body.decode(errors="replace"),
-                retryable=e.response.status_code != 429,
-            ) from e
+        except RealtimeSpeechException as e:
+            if (status_error := _handshake_status_error(e)) is not None:
+                raise status_error from e
+            close = e.__cause__.rcvd if isinstance(e.__cause__, ConnectionClosed) else None
+            code = e.code if e.code is not None else (close.code if close is not None else None)
+            reason = (close.reason if close is not None else None) or str(e)
+            if (close_error := _ws_close_error(code, reason)) is not None:
+                raise close_error from e
+            raise APIConnectionError() from e
         except ConnectionClosed as e:
-            if e.rcvd is not None and e.rcvd.code == 1008:
-                raise APIStatusError(
-                    e.rcvd.reason or "the realtime speech connection was rejected",
-                    status_code=e.rcvd.code,
-                    body=e.rcvd.reason,
-                    retryable=False,
-                ) from e
+            if (
+                e.rcvd is not None
+                and (close_error := _ws_close_error(e.rcvd.code, e.rcvd.reason or "")) is not None
+            ):
+                raise close_error from e
             raise APIConnectionError() from e
         except (asyncio.TimeoutError, TimeoutError) as e:
             raise APITimeoutError() from e
         except Exception as e:
             raise APIConnectionError() from e
 
-    async def _synthesize(self, ws: ClientConnection, output_emitter: tts.AudioEmitter) -> None:
-        text = await self._next_text(until_flush=False)
-        if text is None:
-            return
-
+    async def _synthesize(
+        self, conn: RealtimeSpeechConnection, first_text: str, output_emitter: tts.AudioEmitter
+    ) -> None:
         output_emitter.start_segment(segment_id=utils.shortuuid())
         input_tokens = output_tokens = 0
+        text: str | None = first_text
 
         while text is not None:
             flushed = asyncio.Event()
-            send = asyncio.create_task(self._send_text(ws, text, flushed))
-            recv = asyncio.create_task(self._recv_audio(ws, flushed, output_emitter))
+            send = asyncio.create_task(self._send_text(conn, text, flushed))
+            recv = asyncio.create_task(self._recv_audio(conn, flushed, output_emitter))
             try:
                 (split, rest), usage = await asyncio.gather(send, recv)
             finally:
@@ -416,8 +427,8 @@ class SynthesizeStream(tts.SynthesizeStream):
             else:
                 text = await self._next_text(until_flush=True) if split else None
 
-        output_emitter.end_segment()
         self._set_token_usage(input_tokens=input_tokens, output_tokens=output_tokens)
+        output_emitter.end_segment()
 
     async def _next_text(self, *, until_flush: bool) -> str | None:
         """The next text to synthesize, or None when the segment (with `until_flush`) or the
@@ -431,45 +442,85 @@ class SynthesizeStream(tts.SynthesizeStream):
         return None
 
     async def _send_text(
-        self, ws: ClientConnection, text: str, flushed: asyncio.Event
+        self, conn: RealtimeSpeechConnection, text: str, flushed: asyncio.Event
     ) -> tuple[bool, str]:
-        """Send the text of a request up to the end of the segment. Returns whether the request
-        was cut short, so that the segment goes on, and the part of the text which didn't fit in
-        it, to send first in the next request."""
+        """Send the text of a request up to the end of the segment, coalescing queued chunks into
+        one append per `_APPEND_INTERVAL_S` and riding trailing text on `input_text.flush`. Returns
+        whether the request was cut short, so that the segment goes on, and the part of the text
+        which didn't fit in it, to send first in the next request."""
         self._mark_started()
         head, rest = _cut(text, _MAX_REQUEST_CHARS, force=True)
-        await ws.send(json.dumps({"type": "input_text.append", "text": head}))
-        sent = len(head)
+        pending = head
+        taken = len(head)
         split = bool(rest)
 
         if not split:
-            async for item in self._input_ch:
-                if isinstance(item, self._FlushSentinel):
+            loop = asyncio.get_running_loop()
+            due = loop.time() + _APPEND_INTERVAL_S
+            while True:
+                item = await self._next_input(due if pending else None)
+                if isinstance(item, _AppendDue):
+                    await conn.send_text(pending)
+                    pending = ""
+                    due = loop.time() + _APPEND_INTERVAL_S
+                    continue
+                if not isinstance(item, str):
                     break
 
-                head, rest = _cut(item, _MAX_REQUEST_CHARS - sent, force=False)
-                if head:
-                    await ws.send(json.dumps({"type": "input_text.append", "text": head}))
-                    sent += len(head)
+                chunk_head, chunk_rest = _cut(item, _MAX_REQUEST_CHARS - taken, force=False)
+                if chunk_head:
+                    if not pending:
+                        due = loop.time() + _APPEND_INTERVAL_S
+                    pending += chunk_head
+                    taken += len(chunk_head)
                 if (
-                    rest
-                    or sent >= _MAX_REQUEST_CHARS
-                    or (sent >= _SPLIT_AFTER_CHARS and head.rstrip(" ").endswith(_SENTENCE_ENDS))
+                    chunk_rest
+                    or taken >= _MAX_REQUEST_CHARS
+                    or (
+                        taken >= _SPLIT_AFTER_CHARS
+                        and chunk_head.rstrip(" ").endswith(_SENTENCE_ENDS)
+                    )
                 ):
+                    rest = chunk_rest
                     split = True
                     break
 
-        await ws.send(json.dumps({"type": "input_text.flush"}))
+        await conn.flush(pending or None)
         flushed.set()
         return split, rest
 
+    async def _next_input(
+        self, due: float | None
+    ) -> str | tts.SynthesizeStream._FlushSentinel | _AppendDue | None:
+        if not self._input_ch.empty():
+            return self._input_ch.recv_nowait()
+        if self._input_ch.closed:
+            return None
+        if due is None:
+            try:
+                return await self._input_ch.recv()
+            except utils.aio.ChanClosed:
+                return None
+        remaining = due - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return _AppendDue()
+        try:
+            return await asyncio.wait_for(self._input_ch.recv(), timeout=remaining)
+        except (asyncio.TimeoutError, TimeoutError):
+            return _AppendDue()
+        except utils.aio.ChanClosed:
+            return None
+
     async def _recv_audio(
-        self, ws: ClientConnection, flushed: asyncio.Event, output_emitter: tts.AudioEmitter
+        self,
+        conn: RealtimeSpeechConnection,
+        flushed: asyncio.Event,
+        output_emitter: tts.AudioEmitter,
     ) -> dict[str, int]:
         pcm = _Float32ToInt16()
         while True:
             try:
-                message = await asyncio.wait_for(ws.recv(), self._conn_options.timeout)
+                message = await asyncio.wait_for(conn._websocket.recv(), self._conn_options.timeout)
             except (asyncio.TimeoutError, TimeoutError):
                 # nothing is expected until the text is flushed, it can still be generated
                 if flushed.is_set():
@@ -487,6 +538,24 @@ class SynthesizeStream(tts.SynthesizeStream):
                 raise _realtime_error(event)
 
 
+class _AppendDue:
+    """Marker returned when the coalescing window elapses with no further queued input."""
+
+
+async def _close_quietly(conn: RealtimeSpeechConnection) -> None:
+    reader = asyncio.create_task(_drain_ws(conn))
+    try:
+        await conn.close()
+    finally:
+        await utils.aio.gracefully_cancel(reader)
+
+
+async def _drain_ws(conn: RealtimeSpeechConnection) -> None:
+    with contextlib.suppress(ConnectionClosed, ConcurrencyError):
+        async for _ in conn._websocket:
+            pass
+
+
 class _Float32ToInt16:
     """Converts the float32 PCM of the realtime API to 16-bit PCM, whatever how it is chunked."""
 
@@ -498,17 +567,44 @@ class _Float32ToInt16:
         usable = len(data) - len(data) % 4
         self._remainder = data[usable:]
         samples = np.frombuffer(data[:usable], dtype="<f4")
-        return bytes((np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes())
+        pcm: bytes = (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+        return pcm
 
 
-async def _expect(ws: ClientConnection, event_type: str) -> None:
-    event = json.loads(await ws.recv())
-    if event.get("type") == "error":
-        raise _realtime_error(event)
-    if event.get("type") != event_type:
-        raise APIConnectionError(
-            f"expected {event_type} from the realtime speech API, got {event.get('type')}"
+def _handshake_status_error(e: RealtimeSpeechException) -> APIStatusError | None:
+    """Map a websocket handshake rejection (e.g. HTTP 401/403/404) to an APIStatusError."""
+    response = getattr(e.__cause__, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if not isinstance(status_code, int):
+        return None
+
+    headers = getattr(response, "headers", None)
+    body = getattr(response, "body", None)
+    return APIStatusError(
+        str(e),
+        status_code=status_code,
+        request_id=headers.get("x-request-id") if headers is not None else None,
+        body=body.decode(errors="replace") if isinstance(body, bytes) else body,
+        retryable=status_code == 408 or status_code >= 500,
+    )
+
+
+def _ws_close_error(code: int | None, reason: str) -> APIStatusError | None:
+    if code == _FORBIDDEN_CLOSE_CODE:
+        return APIStatusError(
+            reason or "the realtime speech connection was refused",
+            status_code=403,
+            body=reason,
+            retryable=False,
         )
+    if code == 1008:
+        return APIStatusError(
+            reason or "the realtime speech connection was rejected",
+            status_code=code,
+            body=reason,
+            retryable="internal server error" in reason.lower(),
+        )
+    return None
 
 
 def _realtime_error(event: dict[str, Any]) -> APIStatusError:
@@ -522,26 +618,8 @@ def _realtime_error(event: dict[str, Any]) -> APIStatusError:
     )
 
 
-def _f32le_to_s16le(data: bytes) -> bytes:
-    n = len(data) // 4
-    floats = struct.unpack(f"<{n}f", data)
-    return struct.pack(f"<{n}h", *(max(-32768, min(32767, int(s * 32767))) for s in floats))
-
-
-def _check_voice(model: str, voice: str | None) -> None:
-    if voice in frozenset(get_args(TTSVoxtral3Voices)) and not _is_voxtral_3(model):
-        raise ValueError(f"voice {voice!r} is only supported by latest model")
-
-
-def _check_realtime(
-    model: str, use_realtime: bool, phoneme_hints: dict[str, list[models.IPAPhoneme]] | None
-) -> None:
-    if (use_realtime or phoneme_hints is not None) and not _is_voxtral_3(model):
-        raise ValueError("use_realtime and phoneme_hints are only supported by latest speech model")
-    if use_realtime and phoneme_hints is not None:
-        raise ValueError("phoneme_hints is not supported with use_realtime")
-
-
+_FORBIDDEN_CLOSE_CODE = 4403
+_APPEND_INTERVAL_S = 0.05
 _SPLIT_AFTER_CHARS = 1500
 _MAX_REQUEST_CHARS = 2500
 _SENTENCE_ENDS = (".", "!", "?", "…", "\n")

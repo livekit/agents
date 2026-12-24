@@ -4006,7 +4006,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "livekit-agents", editable = "livekit-agents" },
-    { name = "mistralai", extras = ["realtime"], specifier = ">=3.5.0,<4.0.0" },
+    { name = "mistralai", extras = ["realtime"], specifier = ">=3.14.0,<4.0.0" },
 ]
 
 [[package]]
@@ -5021,7 +5021,7 @@ wheels = [
 
 [[package]]
 name = "mistralai"
-version = "3.5.0"
+version = "3.14.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "eval-type-backport" },
@@ -5033,9 +5033,9 @@ dependencies = [
     { name = "python-dateutil" },
     { name = "typing-inspection" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6d/37/893316c192ded60ed2190617b2be38d85b40ca6718c68646078d21c8e81d/mistralai-3.5.0.tar.gz", hash = "sha256:4543d240dc8b89a7009467fdc1848aaa2421515118983a4474eb9e37bb097bc4", size = 747818, upload-time = "2026-10-25T19:53:53.516Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/35/a8/ae7a18e39dd6d1bce7836e1266a76547a72790112e2427fe71aef9de19d8/mistralai-3.14.0.tar.gz", hash = "sha256:d3a8172de31cc94d0394bfc864645d279c9ff79f817de473bc3b783745787969", size = 836794, upload-time = "2026-12-22T12:26:14.566Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ce/99/d658c482f3054895c10969abd54fd6e42e8279615d45e29007021793ab03/mistralai-3.5.0-py3-none-any.whl", hash = "sha256:41837ed438d878bd405d09f4650430e023ea7b67a8d44e4e4be86aa1c912e4b6", size = 1752572, upload-time = "2026-10-25T19:53:51.412Z" },
+    { url = "https://files.pythonhosted.org/packages/b0/3a/c4b16add4233b1b326d56fb8557d5eedfbde0fdf1fcb835e3a64374ed921/mistralai-3.14.0-py3-none-any.whl", hash = "sha256:7792b65bf63834883f6291824c4c2b2d460bdf5d5332dfdb1786dcb0b2c85f71", size = 2019757, upload-time = "2026-12-22T12:26:12.559Z" },
 ]
 
 [package.optional-dependencies]

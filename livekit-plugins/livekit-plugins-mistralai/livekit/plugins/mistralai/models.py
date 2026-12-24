@@ -1,5 +1,42 @@
 from typing import Literal
 
+from .log import logger
+
+HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "host",  # websockets derives Host from the WS URL; forwarding it causes duplicate Host headers
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+
+DEPRECATED_MODELS: dict[str, tuple[str, str]] = {
+    "voxtral-mini-tts-2603": ("voxtral-mini-tts-3", "2027-04-30"),
+    "voxtral-mini-transcribe-realtime-2602": ("voxtral-mini-transcribe-realtime-3", "2027-02-28"),
+    "voxtral-mini-realtime-2602": ("voxtral-mini-transcribe-realtime-3", "2027-02-28"),
+    "voxtral-mini-2602": ("voxtral-mini-transcribe-3", "2027-02-28"),
+}
+
+
+def warn_if_deprecated_model(model: str) -> None:
+    if (info := DEPRECATED_MODELS.get(model)) is not None:
+        replacement, retirement_date = info
+        logger.warning(
+            "model is deprecated and will be retired",
+            extra={
+                "model": model,
+                "replacement_model": replacement,
+                "retirement_date": retirement_date,
+                "hint": f"use model='{replacement}'",
+            },
+        )
+
+
 ChatModels = Literal[
     "mistral-large-latest",
     "mistral-large-4",
@@ -12,19 +49,23 @@ ChatModels = Literal[
 
 STTModels = Literal[
     "voxtral-mini-transcribe-realtime-3",
+    "voxtral-mini-transcribe-realtime-3-1",
     "voxtral-mini-transcribe-3",
+    "voxtral-mini-transcribe-3-1",
     "voxtral-small-transcribe-3",
+    "voxtral-small-transcribe-3-1",
     "voxtral-mini-transcribe-realtime-2602",
     "voxtral-mini-2602",
 ]
 
 TTSModels = Literal[
     "voxtral-mini-tts-3",
+    "voxtral-mini-tts-3-1",
     "voxtral-mini-tts-latest",
     "voxtral-mini-tts-2603",
 ]
 
-TTSVoxtral2Voices = Literal[
+TTSVoices = Literal[
     "gb_jane_confident",
     "gb_jane_confused",
     "gb_jane_curious",
@@ -55,10 +96,6 @@ TTSVoxtral2Voices = Literal[
     "en_paul_happy",
     "en_paul_neutral",
     "en_paul_sad",
-]
-
-# only supported by the Voxtral 3 models, which also accept the Voxtral 2 voices
-TTSVoxtral3Voices = Literal[
     "voice_479",  # Maryam, ar
     "voice_3143",  # Jordi, ca
     "voice_481",  # Heidi, de
@@ -96,5 +133,3 @@ TTSVoxtral3Voices = Literal[
     "voice_3144",  # Huong, vi
     "voice_3142",  # Mei, zh
 ]
-
-TTSVoices = TTSVoxtral2Voices | TTSVoxtral3Voices
