@@ -247,6 +247,27 @@ async fn a_capture_during_a_reload_names_only_the_kept_jobs_that_still_wait() {
 }
 
 #[tokio::test]
+async fn only_local_endpoints_stay_open_until_jobs_finish() {
+    for local in [true, false] {
+        let (finish, active) = tokio::sync::oneshot::channel();
+        let jobs = async {
+            active.await.unwrap();
+            Ok(())
+        };
+        let draining = std::cell::Cell::new(false);
+        let endpoints = async { draining.set(true) };
+        let drain = drain_jobs_and_endpoints(local, jobs, endpoints);
+        tokio::pin!(drain);
+
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        assert_eq!(draining.get(), !local);
+        finish.send(()).unwrap();
+        drain.await.unwrap();
+        assert!(draining.get());
+    }
+}
+
+#[tokio::test]
 async fn server_drain_close_callers_join_without_holding_a_lifecycle_lock() {
     let host = Host::new();
     let runtime = ServerRuntime::new(hosted(&host), Some(blocking_io()), crate::test_rt());
