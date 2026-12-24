@@ -470,8 +470,8 @@ by their expected length. A sentence end is likelier to get a pause than a
 comma, and a pause where the text has no break is taken for a hesitation. The
 estimate is usually within about 0.1 s, but a number or an ID a voice reads
 unexpectedly can put the words after it seconds off until the next pause, so a
-voice's own timings are always preferred. Behind `StreamAdapter`, each chunk's
-audio holds its own words. The transcript follows the playback reports. From
+voice's own timings are always preferred. A voice behind `StreamAdapter` is
+always placed by the estimate. The transcript follows the playback reports. From
 `on_playback_started`, words advance with elapsed time, never past the audio
 sent to the output, so a sink that reports only its start and finish still
 shows words as they are spoken. `on_playback_progressed`, when a sink reports

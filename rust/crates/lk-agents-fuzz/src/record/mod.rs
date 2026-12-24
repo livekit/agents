@@ -659,13 +659,11 @@ pub enum TaskEnd {
 pub struct TranscriptSetup {
     /// A synchroniser paces the transcript against the audio (`sync_transcription`).
     pub synchronized: bool,
-    /// The voice aligns its words (it says so, or the stream adapter stamps for it): the
-    /// transcript follows its stamps.
+    /// The voice says it aligns its words, and no stream adapter wraps it: the transcript follows
+    /// its stamps.
     pub aligned: bool,
-    /// Every word spoken comes back stamped: by the voice, or by the stream adapter.
+    /// Every word spoken comes back stamped by the voice.
     pub stamps: bool,
-    /// The voice does not stream: the session's stream adapter stamps each sentence itself.
-    pub adapted: bool,
     /// The voice plays in another process that reports each segment's end with no give-up timer
     /// (the avatar): a report that lands after the agent cut the segment is taken by the next
     /// one, so which speech a release belongs to is not the journal's to say.

@@ -11,9 +11,9 @@ use crate::{
     record::{Handle, Recording, Shown, TranscriptSetup},
 };
 
-// The option is the agent's, else the session's. A non-streaming voice is stamped by the stream
-// adapter, one stamp per sentence. A voice that advertises alignment but stamps nothing falls back
-// to the model's text (`text_conservation` judges that). The transcript keeps its own text
+// The option is the agent's, else the session's. A non-streaming voice goes through the stream
+// adapter, which claims no word timings. A voice that advertises alignment but stamps nothing falls
+// back to the model's text (`text_conservation` judges that). The transcript keeps its own text
 // (markdown, emoji) and takes the voice's timings: every forwarded piece starts at a stamp the
 // voice gave, and a piece with a word shows the word the voice said there (case, punctuation and
 // blanks ignored); silent pieces show at the next word's stamp.
@@ -53,7 +53,6 @@ impl Rule for AlignedTranscriptFollowsTts {
         guarantee: "With a voice that aligns its words, the transcript is shown on the voice's stamps: each piece at a stamp the voice gave, each word at the stamp of the word the voice said.",
         examples: &[
             aligned_and_shown_at_stamps,
-            a_sentence_shown_from_its_stamp,
             off_forwards_the_model_text,
             a_word_split_across_syntheses,
         ],
@@ -95,8 +94,7 @@ impl Rule for AlignedTranscriptFollowsTts {
                     setup.aligned || start.is_none(),
                     format!("{text:?} was forwarded with the voice's stamp, the option being off"),
                 );
-                // An adapted voice's stamps are the adapter's, one per sentence.
-                let Some(start) = start.filter(|_| !setup.adapted) else { continue };
+                let Some(start) = *start else { continue };
                 let word = normalized(said);
                 check.expect(
                     speech,
@@ -184,17 +182,12 @@ fn shown_at_stamps(
     shown: &[Shown<'_>],
     check: &mut Check,
 ) {
-    // Each stamp's first and past-last character, whitespace ignored, and the stamp. The words of
-    // one stamp (an adapted voice's sentence) are said one after the other: the first starts at it.
+    // Each stamped word's first and past-last character, whitespace ignored, and its stamp.
     let mut words: Vec<(usize, usize, f64)> = Vec::new();
     let mut at = 0;
     for (text, start) in forwarded {
         let len = text.chars().filter(|c| !c.is_whitespace()).count();
-        let start = start.unwrap_or_default();
-        match words.last_mut() {
-            Some((_, last, stamp)) if (*stamp - start).abs() <= EPSILON => *last += len,
-            _ => words.push((at, at + len, start)),
-        }
+        words.push((at, at + len, start.unwrap_or_default()));
         at += len;
     }
     let mut at = 0;
@@ -276,19 +269,6 @@ fn aligned_and_shown_at_stamps() -> Recording {
         .journal(shown(",", 0.002))
         .journal(shown(" ", 0.004))
         .journal(shown("I ", 0.005))
-        .speech(1, Handle::finished())
-        .done()
-}
-
-/// An adapted voice stamps "Sure, I" once, at its start: "I" is shown after "Sure,".
-fn a_sentence_shown_from_its_stamp() -> Recording {
-    Authored::new()
-        .transcript(TranscriptSetup { adapted: true, stamps: false, ..setup(true) })
-        .journal(requested())
-        .journal(forwarded("Sure, ", Some(0.0)))
-        .journal(forwarded("I ", Some(0.0)))
-        .journal(shown("Sure,", 0.0))
-        .journal(shown(" I ", 0.005))
         .speech(1, Handle::finished())
         .done()
 }

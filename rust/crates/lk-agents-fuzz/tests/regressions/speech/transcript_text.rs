@@ -146,6 +146,48 @@ fn words_keep_pace_with_a_speaker_that_reports_no_progress() {
     }
 }
 
+/// A voice that makes one request per sentence (`openai.TTS`) knows when each sentence starts, not
+/// each word. Its words are still shown as they are said, and a cut keeps the ones heard, not the
+/// whole sentence, even if the voice claims word timings. https://github.com/livekit/agents/issues/9485
+#[test]
+fn a_sentence_voice_cut_mid_sentence_keeps_the_words_heard() {
+    for tts_alignment in [TtsAlignment::None, TtsAlignment::Words, TtsAlignment::Missing] {
+        let setup = Setup {
+            sync_transcription: true,
+            chunked_tts: true,
+            tts_alignment,
+            ..Setup::default()
+        };
+        let record = simulate(async {
+            let mut run = Run::start(&setup, 0, Default::default()).await;
+            let text = AgentText(TWELVE.into());
+            let say = Input::Say { text, input: SayInput::Words, allow: None, to_ctx: true };
+            run.apply(&say).await;
+            crate::playout::apply_with_playout(&mut run, &Input::Advance { ms: Millis(2_000) })
+                .await;
+            run.apply(&Input::Interrupt { force: true, wait: false }).await;
+            run.apply(&Input::Advance { ms: Millis(3_000) }).await;
+            run.record
+        });
+        let shown: String = shown(&record).iter().map(|(_, w)| w.as_str()).collect();
+        let events = record.host_view().events();
+        let saved = events.iter().find_map(|(_, event)| match event {
+            SessionEvent::ConversationItemAdded { item, .. } => item
+                .as_message()
+                .filter(|m| m.role == Role::Assistant)
+                .and_then(|m| m.raw_text_content()),
+            _ => None,
+        });
+        let count = |text: &str| text.split_whitespace().count();
+        let saved = saved.expect("the scenario: some words were heard");
+        let at = format!("2 s into the sentence, alignment {tts_alignment:?}");
+        assert!((3..=9).contains(&count(&saved)), "{at}: the history kept {saved:?}");
+        assert!((3..=9).contains(&count(&shown)), "{at}: the captions said {shown:?}");
+        let (failures, _) = check_all(&record);
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+}
+
 /// The transcription output gets one flush per segment with text: none as the synchroniser
 /// attaches it, and none as the session closes with nothing more said.
 #[test]

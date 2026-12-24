@@ -111,40 +111,6 @@ fn an_aligned_delta_starts_where_the_voice_says() {
     assert_eq!(shown(&effects), " two");
 }
 
-// Catches: a sentence stamped whole (a voice behind the `StreamAdapter`) reaching the pacer word by
-// word, each with the sentence's start, and every word planned at that start: a cut soon after it
-// kept the whole sentence as heard.
-#[test]
-fn the_words_of_one_stamp_are_said_one_after_the_other() {
-    let mut p = TranscriptPacer::new(TranscriptPacerOptions::default());
-    for word in ["one ", "two ", "three ", "four"] {
-        let (next, _) = p.step(TranscriptPacerEvent::Text {
-            chunk: lk_agents_abi::TranscriptChunk::new(word),
-            start_time: Some(0.0),
-            end_time: None,
-        });
-        p = next;
-    }
-    for ev in [
-        TranscriptPacerEvent::TextEnd,
-        TranscriptPacerEvent::Audio { secs: 2.0 },
-        TranscriptPacerEvent::AudioEnd,
-    ] {
-        p = p.step(ev).0;
-    }
-    let (p, effects) = p.step(TranscriptPacerEvent::Position(Duration::from_millis(800)));
-    assert_eq!(shown(&effects), "one two", "two of four words in 0.8 of 2 s");
-    let (_, effects) = p.step(TranscriptPacerEvent::PlaybackFinished {
-        position: Duration::from_millis(800),
-        interrupted: true,
-    });
-    let heard = effects.iter().find_map(|e| match e {
-        TranscriptSyncEffect::ReportHeard(h) => Some(h.text.clone()),
-        _ => None,
-    });
-    assert_eq!(heard.as_deref(), Some("one"), "\"two\" was still playing");
-}
-
 fn shown(effects: &[TranscriptSyncEffect]) -> String {
     effects
         .iter()
