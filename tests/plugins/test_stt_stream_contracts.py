@@ -48,7 +48,6 @@ from livekit.plugins import (
     rtzr,
     sarvam,
     simplismart,
-    slng,
     smallestai,
     soniox,
     speechmatics,
@@ -311,12 +310,6 @@ CASES: dict[str, SttCase] = {
         make=lambda peer: simplismart.STT(api_key="key", base_url=peer.url, streaming=True),
         speech=[b"hello"],
         error=None,
-    ),
-    "slng": SttCase(
-        make=lambda peer: slng.STT(api_key="key", model="deepgram/nova:3", slng_base_url=peer.url),
-        speech=[{"type": "partial_transcript", "transcript": "hello"}],
-        error=[{"type": "error", "message": "invalid audio", "code": 400}],
-        hello=[{"type": "ready"}],
     ),
     "smallestai": SttCase(
         make=lambda peer: smallestai.STT(api_key="key", base_url=peer.url, vad_events=True),

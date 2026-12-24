@@ -33,7 +33,6 @@ from livekit.plugins import (
     spatius,
     synthesia,
     tavus,
-    trugen,
 )
 
 if TYPE_CHECKING:
@@ -198,11 +197,6 @@ AVATARS: dict[str, Avatar] = {
         lambda url, options: tavus.AvatarSession(api_key="key", api_url=url, conn_options=options),
         "POST /conversations",
         {"conversation_id": "s"},
-    ),
-    "trugen": Avatar(
-        lambda url, options: trugen.AvatarSession(api_key="key", api_url=url, conn_options=options),
-        "POST /v1/sessions",
-        {},
     ),
 }
 
