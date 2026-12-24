@@ -81,16 +81,20 @@ async def test_a_transcript_without_a_time_is_not_placed_at_the_streams_start() 
     events: list[stt.SpeechEvent] = []
     reader = asyncio.create_task(_collect(stream, events))
     try:
-        for start, end in [(offset, offset), (offset + 1.0, offset + 2.0)]:
+        for start, end in [(offset, offset), (offset + 1.0, offset + 2.0), (offset + 3.0, 0.0)]:
             provider.reports.put_nowait(
                 stt.Transcript("hello", EN, final=True, start_time=start, end_time=end)
             )
-        await until(lambda: [e.type for e in events].count(FINAL) == 2, "both finals")
+        await until(lambda: [e.type for e in events].count(FINAL) == 3, "the finals")
     finally:
         await stream.aclose()
         await reader
     finals = [e.alternatives[0] for e in events if e.type == FINAL]
-    assert [(f.start_time, f.end_time) for f in finals] == [(0.0, 0.0), (11.0, 12.0)]
+    assert [(f.start_time, f.end_time) for f in finals] == [
+        (0.0, 0.0),
+        (11.0, 12.0),
+        (13.0, 0.0),
+    ]
 
 
 async def _collect(stream: stt.RecognizeStream, events: list[stt.SpeechEvent]) -> None:
