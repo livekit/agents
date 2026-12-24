@@ -2262,3 +2262,55 @@ async def test_standard_close_code_keeps_retry_policy(monkeypatch):
     assert exc_info.value.close_code == 1011
     assert exc_info.value.body == "internal error"
     assert exc_info.value.retryable
+
+
+async def test_turn_with_null_optional_fields_does_not_crash():
+    """Explicit null fields in Turn payloads (such as language_code on partials)
+    must fall back to defaults instead of crashing LanguageCode() or iteration."""
+    stream = _make_stream_for_unit_test()
+    stream._process_stream_event(
+        {
+            "type": "Turn",
+            "end_of_turn": False,
+            "turn_is_formatted": False,
+            "transcript": None,
+            "utterance": None,
+            "language_code": None,
+            "words": [
+                {"text": "hello", "start": None, "end": None, "confidence": None},
+            ],
+        }
+    )
+
+    interim = [e for e in _drain_events(stream) if e.type == SpeechEventType.INTERIM_TRANSCRIPT]
+    assert len(interim) == 1
+    assert interim[0].alternatives[0].language == "en"
+    assert interim[0].alternatives[0].text == "hello"
+
+    stream._process_stream_event(
+        {
+            "type": "Turn",
+            "end_of_turn": True,
+            "turn_is_formatted": True,
+            "transcript": None,
+            "utterance": None,
+            "language_code": "",
+            "words": None,
+        }
+    )
+
+    finals = [e for e in _drain_events(stream) if e.type == SpeechEventType.FINAL_TRANSCRIPT]
+    assert len(finals) == 1
+    assert finals[0].alternatives[0].language == "en"
+    assert finals[0].alternatives[0].text == ""
+
+
+async def test_error_event_with_null_error_text_raises_api_error():
+    """An Error message with null error text must still raise APIError."""
+    from livekit.agents import APIError
+
+    stream = _make_stream_for_unit_test()
+    with pytest.raises(APIError) as exc_info:
+        stream._process_stream_event({"type": "Error", "error_code": 3006, "error": None})
+
+    assert exc_info.value.retryable is True
