@@ -47,7 +47,7 @@ import time
 import aiohttp
 
 from livekit import rtc
-from livekit.agents import AgentSession, utils
+from livekit.agents import AgentSession, ConversationItemAddedEvent, utils
 from livekit.agents.metrics.base import AvatarMetrics, Metadata
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 
@@ -58,7 +58,7 @@ from .api import (
     normalize_api_url,
     normalize_origin,
 )
-from .languages import MESHLITE_LANGUAGES, spoken_language_of
+from .languages import lip_language_of, spoken_language_of
 from .log import logger
 
 DEFAULT_SAMPLE_RATE = 24000
@@ -100,8 +100,9 @@ class AvatarSession(BaseAvatarSession):
             room.
         avatar_id: MeshLite avatar to show. Defaults to ``MESHLITE_AVATAR_ID``,
             else the workspace default avatar.
-        language: language the agent starts in (``"en"``, ``"fr"`` or
-            ``"zh-CN"``): it picks the first lip model.
+        language: language the agent starts in, in any format
+            :class:`LanguageCode` accepts (``"en"``, ``"en-US"``, ``"french"``,
+            ``"zh"``). English, French and Chinese (Mandarin) have a lip model.
         visitor_identity: identity of the browser participant whose page shows
             the face. When omitted, the first standard (non-agent, non-SIP)
             remote participant, the one :class:`AgentSession` links to.
@@ -111,8 +112,9 @@ class AvatarSession(BaseAvatarSession):
         follow_language: after each reply, tell the page the language the
             agent spoke (when it is clear) so the lips follow a conversation
             that changes language.
-        max_session_tokens: how many session tokens the visitor page may get
-            during this session (first start plus reloads and retries).
+        max_session_tokens: how many times the visitor page may ask for a
+            session token during this session (first start, reloads and
+            retries). Failed attempts count too.
         api_url: MeshLite control plane. Defaults to ``MESHLITE_API_URL``,
             else ``https://console.meshlite.io``.
         http_session: optional ``aiohttp.ClientSession``; by default the job's
@@ -153,8 +155,8 @@ class AvatarSession(BaseAvatarSession):
             raise ValueError(
                 "MESHLITE_ORIGIN must be set: the website origin authorized in the MeshLite console"
             )
-        if language is not None and language not in MESHLITE_LANGUAGES:
-            raise ValueError(f"language must be one of {', '.join(MESHLITE_LANGUAGES)}")
+        if language is not None:
+            language = lip_language_of(language)
         if visitor_identity is not None and (
             not isinstance(visitor_identity, str) or not visitor_identity.strip()
         ):
@@ -190,7 +192,6 @@ class AvatarSession(BaseAvatarSession):
         self._http_session = http_session
         self._own_http_session: aiohttp.ClientSession | None = None
 
-        self._audio_output: DataStreamAudioOutput | None = None
         self._starting = False
         self._started = False
         self._closed = False
@@ -198,7 +199,7 @@ class AvatarSession(BaseAvatarSession):
         self._language_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
         self._token_busy = False
-        self._tokens_issued = 0
+        self._token_attempts = 0
         self._last_token_at = 0.0
         self._session_handed: asyncio.Event = asyncio.Event()
 
@@ -219,20 +220,6 @@ class AvatarSession(BaseAvatarSession):
     def visitor_identity(self) -> str | None:
         """Identity of the participant whose page shows the face (known after start)."""
         return self._visitor_identity
-
-    @property
-    def audio_output(self) -> DataStreamAudioOutput | None:
-        return self._audio_output
-
-    @property
-    def origin(self) -> str:
-        """Website origin the MeshLite sessions are bound to."""
-        return self._origin
-
-    @property
-    def language(self) -> str | None:
-        """Language of the current lip model, as far as the agent knows."""
-        return self._language
 
     async def start(self, agent_session: AgentSession, room: rtc.Room) -> None:
         if self._closed:
@@ -270,7 +257,6 @@ class AvatarSession(BaseAvatarSession):
                 wait_playback_start=True,
             )
             agent_session.output.replace_audio_tail(output)
-            self._audio_output = output
 
             if self._follow_language:
                 agent_session.on("conversation_item_added", self._on_reply_language)
@@ -317,12 +303,15 @@ class AvatarSession(BaseAvatarSession):
             raise rtc.RpcError(SESSION_FAILED_ERROR, "not the visitor of this avatar")
         if self._token_busy:
             raise rtc.RpcError(SESSION_BUSY_ERROR, "a session is already being created")
-        if self._tokens_issued >= self._max_session_tokens:
+        if self._token_attempts >= self._max_session_tokens:
             raise rtc.RpcError(SESSION_LIMIT_ERROR, "session limit reached for this conversation")
         now = time.monotonic()
-        if self._tokens_issued and now - self._last_token_at < _TOKEN_MIN_INTERVAL:
+        if self._token_attempts and now - self._last_token_at < _TOKEN_MIN_INTERVAL:
             raise rtc.RpcError(SESSION_BUSY_ERROR, "too many session requests, retry in a moment")
         self._token_busy = True
+        # Counted before the request: a page that retries after errors is paced
+        # and capped like any other.
+        self._token_attempts += 1
         try:
             session = await create_client_session(
                 self._http(),
@@ -345,9 +334,8 @@ class AvatarSession(BaseAvatarSession):
                 json.dumps({"code": error.code, "retryable": error.retryable}),
             ) from None
         finally:
+            self._last_token_at = time.monotonic()
             self._token_busy = False
-        self._tokens_issued += 1
-        self._last_token_at = time.monotonic()
         self._session_handed.set()
         logger.debug("MeshLite session handed to the visitor page")
         return json.dumps({"sessionToken": session.session_token, "expiresAt": session.expires_at})
@@ -376,14 +364,14 @@ class AvatarSession(BaseAvatarSession):
         ``follow_language=True`` the plugin already does it after each reply.
 
         Args:
-            language: ``"en"``, ``"fr"`` or ``"zh-CN"``.
+            language: English, French or Chinese (Mandarin), in any format
+                :class:`LanguageCode` accepts (``"en-US"``, ``"french"``, ``"zh"``).
 
         Returns:
             ``True`` when the page applied it, ``False`` when it could not
             (older SDK, page not attached yet).
         """
-        if language not in MESHLITE_LANGUAGES:
-            raise ValueError(f"language must be one of {', '.join(MESHLITE_LANGUAGES)}")
+        language = lip_language_of(language)
         room, identity = self._room, self._visitor_identity
         if self._closed or not self._started or room is None or identity is None:
             raise RuntimeError("start the MeshLite AvatarSession before setting its language")
@@ -413,12 +401,12 @@ class AvatarSession(BaseAvatarSession):
             self._language = language
             return True
 
-    def _on_reply_language(self, event: object) -> None:
-        item = getattr(event, "item", None)
-        if getattr(item, "role", None) != "assistant":
+    def _on_reply_language(self, event: ConversationItemAddedEvent) -> None:
+        item = event.item
+        if item.type != "message" or item.role != "assistant":
             return
-        text = getattr(item, "text_content", None)
-        language = spoken_language_of(text) if isinstance(text, str) else None
+        text = item.text_content
+        language = spoken_language_of(text) if text else None
         if language is None or language == self._language or self._closed:
             return
         task = asyncio.ensure_future(self._follow(language))

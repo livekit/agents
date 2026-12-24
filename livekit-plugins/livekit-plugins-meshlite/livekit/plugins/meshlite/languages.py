@@ -24,6 +24,8 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from livekit.agents import LanguageCode
+
 MESHLITE_LANGUAGES = ("en", "fr", "zh-CN")
 """Language codes the MeshLite web SDK has a lip model for."""
 
@@ -39,6 +41,22 @@ _ENGLISH_WORDS = frozenset(
 _HAN = re.compile("[㐀-鿿]")
 _ACCENTS = re.compile("[éèêàâùûçôîïë]", re.IGNORECASE)
 _WORDS = re.compile("[a-z']+")
+
+
+def lip_language_of(language: str) -> str:
+    """Return the lip-model code for a language in any common format.
+
+    Args:
+        language: A language name or code (``"french"``, ``"en-US"``, ``"zh"``).
+
+    Raises:
+        ValueError: If MeshLite has no lip model for this language.
+    """
+    base = LanguageCode(language).language
+    for code in MESHLITE_LANGUAGES:
+        if LanguageCode(code).language == base:
+            return code
+    raise ValueError(f"language must be one of {', '.join(MESHLITE_LANGUAGES)}, got {language!r}")
 
 
 def spoken_language_of(text: str) -> str | None:

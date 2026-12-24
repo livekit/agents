@@ -18,11 +18,12 @@ import pytest
 from aiohttp import web
 
 from livekit import rtc
+from livekit.agents import ConversationItemAddedEvent, llm
 from livekit.agents.voice.avatar import DataStreamAudioOutput
 from livekit.plugins import meshlite
 from livekit.plugins.meshlite import avatar as avatar_module
 
-pytestmark = [pytest.mark.unit, pytest.mark.plugin("meshlite")]
+pytestmark = pytest.mark.unit
 
 
 @pytest.fixture(autouse=True)
@@ -165,8 +166,8 @@ class FakeSession:
             callback(*args)
 
     def say(self, text: str, role: str = "assistant") -> None:
-        item = SimpleNamespace(type="message", role=role, text_content=text, metrics={})
-        self.emit("conversation_item_added", SimpleNamespace(item=item, created_at=0.0))
+        item = llm.ChatMessage(role=role, content=[text])
+        self.emit("conversation_item_added", ConversationItemAddedEvent(item=item))
 
 
 class FakeMeshLite:
@@ -259,13 +260,20 @@ def test_keys_and_origin_are_required(monkeypatch) -> None:
         meshlite.AvatarSession(api_key=PUBLISHABLE, publishable_key=PUBLISHABLE, origin=ORIGIN)
 
 
-def test_settings_come_from_the_environment(monkeypatch) -> None:
+async def test_settings_come_from_the_environment(meshlite_api, monkeypatch) -> None:
     monkeypatch.setenv("MESHLITE_API_KEY", SECRET)
     monkeypatch.setenv("MESHLITE_PUBLISHABLE_KEY", PUBLISHABLE)
     monkeypatch.setenv("MESHLITE_ORIGIN", "https://WWW.Example.com/")
-    avatar = meshlite.AvatarSession()
-    assert avatar.origin == "https://www.example.com"
+    monkeypatch.setenv("MESHLITE_API_URL", meshlite_api.url)
+    room, identity = FakeRoom(), visitor()
+    avatar = meshlite.AvatarSession(visitor_identity=identity)
     assert avatar.provider == "meshlite"
+    await avatar.start(FakeSession(), room)
+    await room.rpc(meshlite.SESSION_TOKEN_RPC, identity)
+    request = meshlite_api.requests[0]
+    assert request["headers"]["Authorization"] == f"Bearer {SECRET}"
+    assert request["body"]["origin"] == "https://www.example.com"
+    await avatar.aclose()
 
 
 @pytest.mark.parametrize(
@@ -286,7 +294,7 @@ def test_origin_must_be_an_exact_https_origin(origin: str) -> None:
 
 
 def test_local_http_origin_is_accepted_for_tests() -> None:
-    assert make(origin="http://localhost:8080").origin == "http://localhost:8080"
+    make(origin="http://localhost:8080")  # does not raise
 
 
 def test_secret_key_never_travels_in_clear_text() -> None:
@@ -325,7 +333,6 @@ async def test_start_routes_voice_and_offers_the_session_to_the_page() -> None:
     await asyncio.sleep(0)  # playback RPC handlers are registered on the next loop turn
     output = session.output.audio
     assert isinstance(output, DataStreamAudioOutput)
-    assert output is avatar.audio_output
     assert output.sample_rate == meshlite.DEFAULT_SAMPLE_RATE
     assert output.can_pause is False
     handlers = room.local_participant._rpc_handlers
@@ -449,9 +456,44 @@ async def test_refusal_is_reported_without_secrets(meshlite_api, caplog) -> None
     assert refused.value.code == meshlite.SESSION_FAILED_ERROR
     assert json.loads(refused.value.data) == {"code": "ORIGIN_NOT_ALLOWED", "retryable": False}
     assert SECRET not in caplog.text and SECRET not in str(refused.value.data)
-    # A refused request does not use up the cap.
+    # The page can still get a session once MeshLite accepts it.
     meshlite_api.status = 201
     assert json.loads(await room.rpc(meshlite.SESSION_TOKEN_RPC, identity))["sessionToken"]
+    await avatar.aclose()
+
+
+async def test_failed_requests_are_paced(meshlite_api, monkeypatch) -> None:
+    monkeypatch.setattr(avatar_module, "_TOKEN_MIN_INTERVAL", 60.0)
+    meshlite_api.status = 500
+    avatar, room, _, identity = await started(meshlite_api.url)
+    codes = []
+    for _ in range(3):
+        with pytest.raises(rtc.RpcError) as refused:
+            await room.rpc(meshlite.SESSION_TOKEN_RPC, identity)
+        codes.append(refused.value.code)
+    assert codes == [
+        meshlite.SESSION_FAILED_ERROR,
+        meshlite.SESSION_BUSY_ERROR,
+        meshlite.SESSION_BUSY_ERROR,
+    ]
+    assert len(meshlite_api.requests) == 1
+    await avatar.aclose()
+
+
+async def test_failed_requests_count_toward_the_cap(meshlite_api) -> None:
+    meshlite_api.status = 500
+    avatar, room, _, identity = await started(meshlite_api.url, max_session_tokens=2)
+    codes = []
+    for _ in range(3):
+        with pytest.raises(rtc.RpcError) as refused:
+            await room.rpc(meshlite.SESSION_TOKEN_RPC, identity)
+        codes.append(refused.value.code)
+    assert codes == [
+        meshlite.SESSION_FAILED_ERROR,
+        meshlite.SESSION_FAILED_ERROR,
+        meshlite.SESSION_LIMIT_ERROR,
+    ]
+    assert len(meshlite_api.requests) == 2
     await avatar.aclose()
 
 
@@ -573,10 +615,35 @@ async def test_lips_follow_the_language_the_agent_speaks() -> None:
     session.say("Of course, we can go back to English if you like.")
     await asyncio.sleep(0.01)
     assert languages_sent(room) == ["en", "fr", "zh-CN", "en"]
-    assert avatar.language == "en"
     rpc = room.local_participant.rpcs[0]
     assert rpc["destination_identity"] == identity
     assert rpc["response_timeout"] == pytest.approx(5.0)
+    await avatar.aclose()
+
+
+@pytest.mark.parametrize(
+    ("language", "lip_model"),
+    [
+        ("en", "en"),
+        ("en-US", "en"),
+        ("french", "fr"),
+        ("fr_CA", "fr"),
+        ("zh", "zh-CN"),
+        ("zh-CN", "zh-CN"),
+        ("cmn-Hans-CN", "zh-CN"),
+    ],
+)
+async def test_common_language_formats_are_accepted(
+    meshlite_api, language: str, lip_model: str
+) -> None:
+    avatar, room, _, identity = await started(meshlite_api.url, language=language)
+    await room.rpc(meshlite.SESSION_TOKEN_RPC, identity)
+    assert meshlite_api.requests[0]["body"]["conversation"]["language"] == lip_model
+    await avatar.aclose()
+
+    avatar, room, _, _ = await started()
+    assert await avatar.set_language(language) is True
+    assert languages_sent(room) == [lip_model]
     await avatar.aclose()
 
 
@@ -607,13 +674,11 @@ async def test_older_page_answers_unsupported_and_is_asked_again(caplog) -> None
     with caplog.at_level(logging.INFO, logger="livekit.plugins.meshlite"):
         session.say("Bien sûr, je vais vous expliquer comment ça marche.")
         await asyncio.sleep(0.01)
-    assert avatar.language is None
     assert "1.11.62" in caplog.text
     room.local_participant.rpc_result = "ok"
     session.say("Oui, et c'est très simple pour vous.")
     await asyncio.sleep(0.01)
     assert languages_sent(room) == ["fr", "fr"]
-    assert avatar.language == "fr"
     await avatar.aclose()
 
 
