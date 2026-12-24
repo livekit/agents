@@ -73,8 +73,6 @@ def _extra_args() -> dict[str, dict[str, object]]:
             "voice": "voice",
             "sample_rate": 24000,
         },
-        "slng.STT": {"model": "deepgram/nova:3"},
-        "slng.TTS": {"model": "cartesia/sonic:3", "voice": "voice"},
     }
 
 
