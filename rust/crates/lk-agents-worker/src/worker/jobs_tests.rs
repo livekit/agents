@@ -157,6 +157,57 @@ async fn close(rig: Rig, task: Run) {
     tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap();
 }
 
+fn termination_message(id: &str) -> ServerMessage {
+    let termination = protocol::JobTermination { job_id: id.into() };
+    ServerMessage { message: Some(server_message::Message::Termination(termination)) }
+}
+
+// Catches a termination lost while an assigned job waits for its process.
+#[tokio::test(start_paused = true)]
+async fn termination_cancels_only_the_matching_launch() {
+    let (mut rig, task) = running(runtime_rig(), 0);
+    for id in ["stop", "keep"] {
+        rig.accept(id).await;
+        assert_eq!(rig.started.recv().await, Some("decision"));
+        if id == "keep" {
+            // Before assignment the worker does not hold this job.
+            rig.peer.send(Ok(termination_message(id))).unwrap();
+        }
+        rig.peer.send(Ok(assignment_message(id))).unwrap();
+        assert_eq!(rig.started.recv().await, Some("launch"));
+    }
+    rig.peer.send(Ok(termination_message("stop"))).unwrap();
+    // A replay on the same connection must not revive the cancelled launch.
+    rig.peer.send(Ok(assignment_message("stop"))).unwrap();
+    until_sent(&mut rig.sent, |m| job_status(m, "stop") == Some(JobStatus::JsFailed)).await;
+    assert_eq!(rig.started.recv().await, Some("terminate"));
+    rig.launches.add_permits(2);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(rig.handle.snapshot().active_jobs, 1);
+    assert_eq!(rig.launches.available_permits(), 1);
+    close(rig, task).await;
+}
+
+// A late termination must not replace a completed child's status with launch failure.
+#[tokio::test(start_paused = true)]
+async fn termination_preserves_completion_before_the_launch_receipt() {
+    let (mut rig, task) = running(runtime_rig(), 0);
+    rig.accept("done").await;
+    rig.peer.send(Ok(assignment_message("done"))).unwrap();
+    assert_eq!(rig.started.recv().await, Some("decision"));
+    assert_eq!(rig.started.recv().await, Some("launch"));
+    rig.handle
+        .send(WorkerCommand::JobStatus { job_id: "done".into(), status: JobStatus::JsSuccess })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    rig.peer.send(Ok(termination_message("done"))).unwrap();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    rig.launches.add_permits(1);
+    until_sent(&mut rig.sent, |m| job_status(m, "done") == Some(JobStatus::JsSuccess)).await;
+    assert!(rig.started.try_recv().is_err());
+    close(rig, task).await;
+}
+
 // Catches: a repeated offer or assignment of one job launching it twice.
 #[tokio::test(start_paused = true)]
 async fn worker_registration_vectors_duplicate_availability_launches_once() {
@@ -1076,9 +1127,7 @@ async fn a_kept_job_terminated_before_its_launch_ends_when_it_is_adopted() {
     };
     handle.send(WorkerCommand::MigrateJobs(vec![kept_job(), other.clone()])).unwrap();
     until_sent(&mut sent, |m| matches!(m.message, Some(Sent::MigrateJob(_)))).await;
-    let termination = protocol::JobTermination { job_id: "AJ_1".into() };
-    let termination = server_message::Message::Termination(termination);
-    peer.send(Ok(ServerMessage { message: Some(termination) })).unwrap();
+    peer.send(Ok(termination_message("AJ_1"))).unwrap();
     // The worker reads the termination before the next command.
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert!(terminated.try_recv().is_err(), "the job has no process yet");
@@ -1102,9 +1151,7 @@ async fn a_kept_job_terminated_before_its_token_gets_no_token() {
     let asking = ask(&handle, CLAIMS);
     let request = until_sent(&mut sent, |m| matches!(m.message, Some(Sent::CreateJobToken(_))));
     let Some(Sent::CreateJobToken(request)) = request.await.message else { unreachable!() };
-    let termination = protocol::JobTermination { job_id: "AJ_1".into() };
-    let termination = server_message::Message::Termination(termination);
-    peer.send(Ok(ServerMessage { message: Some(termination) })).unwrap();
+    peer.send(Ok(termination_message("AJ_1"))).unwrap();
     peer.send(answer(&request.request_id, "signed", "")).unwrap();
     let error = asking.await.unwrap().unwrap_err();
     assert!(error.message.contains("terminated the job"), "{error}");
