@@ -1014,8 +1014,8 @@ class SpeechStream(stt.SpeechStream):
         self._sent_samples = 0
         # _sent_samples when an END_SPEECH no transcript has used yet arrived
         self._end_speech_sample: int | None = None
-        # _sent_samples when a transcript with no usable speech_end came before its END_SPEECH
-        self._unplaced_final_sample: int | None = None
+        # a transcript with no usable speech_end came before its END_SPEECH
+        self._release_at_end_speech = False
         # a flush signal not written yet; the next connection sends it if this one closes first
         self._flush_unsent = False
         # PCM sent that no finished utterance covers, up to RECONNECT_REPLAY_S
@@ -1633,9 +1633,6 @@ class SpeechStream(stt.SpeechStream):
         connection's timeline, so the new connection is anchored where it starts there
         rather than on the next frame read, which may come later or not at all.
         """
-        if self._unplaced_final_sample is not None:
-            # its END_SPEECH never came, but it can't cover more than had been sent by then
-            self._release_up_to(self._unplaced_final_sample)
         replay_samples = len(self._recent_audio) // 2
         if replay_samples or self._audio_buffer:
             start = self._sent_samples - replay_samples
@@ -1646,7 +1643,7 @@ class SpeechStream(stt.SpeechStream):
             self._connection_offset = None
         self._sent_samples = 0
         self._end_speech_sample = None
-        self._unplaced_final_sample = None
+        self._release_at_end_speech = False
 
     async def _send_pcm(self, ws: aiohttp.ClientWebSocketResponse, pcm: bytes) -> None:
         """Send 16-bit PCM samples in Sarvam's audio message and keep them for replay."""
@@ -1915,14 +1912,14 @@ class SpeechStream(stt.SpeechStream):
         ):
             boundary = int(speech_end * self._opts.sample_rate)
             # a real boundary beats waiting for END_SPEECH, which may come after more audio
-            self._unplaced_final_sample = None
+            self._release_at_end_speech = False
         elif self._end_speech_sample is not None:
             # no usable speech_end (Sarvam sends 0 when it has none), so go by what had
             # been sent when END_SPEECH arrived
             boundary = self._end_speech_sample
         else:
             # nothing marks where it ended yet, so wait for END_SPEECH rather than guess
-            self._unplaced_final_sample = self._sent_samples
+            self._release_at_end_speech = True
             return
         self._end_speech_sample = None
         self._release_up_to(boundary)
@@ -2024,8 +2021,8 @@ class SpeechStream(stt.SpeechStream):
                 self._logger.debug("speech started", extra=self._build_log_context())
 
         elif signal_type == "END_SPEECH":
-            if self._unplaced_final_sample is not None:
-                self._unplaced_final_sample = None
+            if self._release_at_end_speech:
+                self._release_at_end_speech = False
                 self._release_up_to(self._sent_samples)
             else:
                 self._end_speech_sample = self._sent_samples

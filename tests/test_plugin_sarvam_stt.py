@@ -47,7 +47,7 @@ def _bare_stream(**conn: Any) -> sarvam_stt.SpeechStream:
     stream._audio_buffer = []
     stream._sent_samples = 0
     stream._end_speech_sample = None
-    stream._unplaced_final_sample = None
+    stream._release_at_end_speech = False
     stream._flush_unsent = False
     stream._connection_offset = None
     return stream
@@ -1891,22 +1891,24 @@ async def test_session_limit_before_the_last_final_is_an_error(limit) -> None:
     assert [error.recoverable for error in opened.errors] == [False]
 
 
-async def test_session_limit_does_not_resend_transcribed_audio(limit) -> None:
+async def test_session_limit_keeps_audio_a_final_may_not_cover(limit) -> None:
     server, opened = limit
     first = await server.connection(0)
     opened.stream.push_frame(_pcm_frame(200, 1))
     await until(lambda: len(first.audio) == 6400)
-    # Sarvam sends 0 when it has no speech_end, and END_SPEECH never comes
-    await first.send(START_SPEECH, _final("हाँ", speech_end=0))
-    await until(lambda: len(opened.finals()) == 1)
-    opened.stream.push_frame(_pcm_frame(100, 2))
+    await first.send(START_SPEECH)
+    opened.stream.push_frame(_pcm_frame(100, 2))  # the next turn starts before the final arrives
     await until(lambda: len(first.audio) == 9600)
+    # Sarvam sends 0 when it has no speech_end, and END_SPEECH never comes
+    await first.send(_final("हाँ", speech_end=0))
+    await until(lambda: len(opened.finals()) == 1)
 
     await first.close()
     second = await server.connection(1)
     opened.stream.push_frame(_pcm_frame(50, 3))
-    # only what was sent after the final could be missing from it
-    expected = _pcm_frame(100, 2).data.tobytes() + _pcm_frame(50, 3).data.tobytes()
+    # nothing says where the final ended, so all of it is sent again rather than lost
+    frames = [_pcm_frame(200, 1), _pcm_frame(100, 2), _pcm_frame(50, 3)]
+    expected = b"".join(frame.data.tobytes() for frame in frames)
     await until(lambda: len(second.audio) >= len(expected))
     assert bytes(second.audio) == expected
     assert opened.errors == []
