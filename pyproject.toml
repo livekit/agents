@@ -23,6 +23,7 @@ required-environments = [
 livekit-agents = { workspace = true }
 livekit-plugins-aircaps = { workspace = true }
 livekit-plugins-anam = { workspace = true }
+livekit-plugins-aniwaffle = { workspace = true }
 livekit-plugins-anthropic = { workspace = true }
 livekit-plugins-assemblyai = { workspace = true }
 livekit-plugins-avatario = { workspace = true }
