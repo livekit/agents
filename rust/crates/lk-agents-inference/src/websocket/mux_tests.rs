@@ -68,6 +68,31 @@ async fn closing_the_pool_fails_live_streams_but_invalidation_lets_them_finish()
     assert_eq!(second.ended().await.unwrap_err().attempt_error().error_kind, ErrorKind::Connection);
 }
 
+// A peer failure can use a fresh socket. A closed pool cannot supply one.
+#[tokio::test]
+async fn a_shared_stream_retries_a_peer_failure_but_not_pool_shutdown() {
+    let clock = Arc::new(VirtualClock::new());
+    let provider = Provider::default();
+    let mux = mux(&clock, &provider, quiet(), pool(Some(1), None));
+    let (protocol, _input) = Protocol::new(quiet());
+    let run = Run::spawn(Session::shared(
+        Arc::clone(&protocol) as Arc<dyn WebSocketHost>,
+        options(3),
+        "fake".into(),
+        env(&clock),
+        Arc::clone(&mux),
+        "a".into(),
+    ));
+    until("opened", || provider.count() == 1 && provider.socket(0).sent() == ["open a"]).await;
+    provider.socket(0).close(Some(1011), Some("the provider failed"));
+    until("reconnected", || provider.count() == 2 && provider.socket(1).sent() == ["open a"]).await;
+
+    mux.aclose().await;
+    let error = run.ended().await.unwrap_err().attempt_error();
+    assert_eq!((error.error_kind, error.retryable), (ErrorKind::Connection, false));
+    assert_eq!(*protocol.retried.lock(), [ErrorKind::Server]);
+}
+
 // Every route must receive the end even when no stream sends another frame.
 #[tokio::test]
 async fn closing_a_shared_socket_fails_every_live_route() {

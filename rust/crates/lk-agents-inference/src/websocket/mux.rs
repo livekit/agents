@@ -671,7 +671,11 @@ impl Drop for Reader {
         // Pool shutdown can cancel the reader while the peer is silent. Each context
         // holds the socket, so dropping the reader alone cannot close its channel.
         if !self.state.with(|state| matches!(state, State::Ended(_))) {
-            self.finish(Err(ApiError::connection(Some("the shared socket closed".into())).into()));
+            let mut error = ApiError::connection(Some("the shared socket closed".into()));
+            if self.mux.upgrade().is_none_or(|mux| mux.sockets.with(|sockets| sockets.closed)) {
+                error = error.into_final();
+            }
+            self.finish(Err(error.into()));
         }
     }
 }
