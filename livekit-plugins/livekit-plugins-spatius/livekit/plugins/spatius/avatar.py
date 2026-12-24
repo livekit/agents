@@ -30,11 +30,8 @@ from livekit.agents import (
     NOT_GIVEN,
     AgentSession,
     NotGivenOr,
-    RunContext,
-    ToolError,
     UserStateChangedEvent,
     get_job_context,
-    llm,
     utils,
 )
 from livekit.agents.voice import SpeechHandle
@@ -319,37 +316,6 @@ class AvatarSession(BaseAvatarSession):
         if emotion not in self.available_emotions:
             raise SpatiusException(f"Unsupported emotion; choose from {self.available_emotions}")
         self._audio.select_expression(speech_handle, emotion)
-
-    def expression_tool(self) -> llm.RawFunctionTool:
-        """Build an opt-in LiveKit tool with this Spectrum avatar's expression vocabulary."""
-        if not self.available_emotions:
-            raise SpatiusException("Start a Spectrum avatar before creating its expression tool")
-
-        @llm.function_tool(
-            raw_schema={
-                "name": "set_reply_expression",
-                "description": "Choose a facial expression before speaking this reply. Skip for the default expression.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "emotion": {"type": "string", "enum": list(self.available_emotions)}
-                    },
-                    "required": ["emotion"],
-                    "additionalProperties": False,
-                },
-            }
-        )
-        async def select(raw_arguments: dict[str, object], context: RunContext) -> str:
-            emotion = raw_arguments.get("emotion")
-            if not isinstance(emotion, str):
-                raise ToolError("Provide one emotion label")
-            try:
-                self.set_reply_expression(emotion, speech_handle=context.speech_handle)
-            except SpatiusException as exc:
-                raise ToolError(str(exc)) from exc
-            return f"Selected {emotion} for this reply. Continue with the spoken answer."
-
-        return select
 
     async def start(
         self,

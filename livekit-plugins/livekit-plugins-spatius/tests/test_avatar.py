@@ -17,10 +17,9 @@ from spatius import (
 )
 
 from livekit import api, rtc
-from livekit.agents import Agent, AgentSession, UserStateChangedEvent, llm
+from livekit.agents import Agent, AgentSession, UserStateChangedEvent
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 from livekit.plugins.spatius import AvatarSession, SpatiusException
-from tests.fake_llm import FakeLLM, FakeLLMResponse
 from tests.fake_tts import FakeTTS
 
 pytestmark = pytest.mark.unit
@@ -102,7 +101,7 @@ async def test_sdk_session_uses_room_transport_and_extra_params(spectrum: bool) 
             else:
                 assert session.available_emotions == ()
                 with pytest.raises(SpatiusException, match="Spectrum"):
-                    session.expression_tool()
+                    session.set_reply_expression("Neutral", speech_handle=MagicMock())
                 egress = sdk.config.livekit_egress
                 assert egress.room_name == "test-room"
                 assert egress.extra_attributes["livekit_agent_identity"] == "test-agent"
@@ -311,35 +310,9 @@ async def test_spectrum_forwards_speech_boundaries_without_cutting_off_playback(
     assert sent.empty()
 
 
-async def test_expression_tool_selects_only_its_own_spoken_reply() -> None:
-    @llm.function_tool
-    async def lookup() -> str:
-        """Check the booking."""
-        return "confirmed"
-
+async def test_manual_expression_applies_only_to_the_selected_reply() -> None:
     label = "Warm Welcome"
-    call = llm.FunctionToolCall(
-        name="set_reply_expression", arguments=json.dumps({"emotion": label}), call_id="c1"
-    )
-    model = FakeLLM(
-        fake_responses=[
-            FakeLLMResponse(
-                input="Hello",
-                content="Let me check.",
-                tool_calls=[llm.FunctionToolCall(name="lookup", arguments="{}", call_id="c0")],
-                ttft=0,
-                duration=0,
-            ),
-            FakeLLMResponse(input="confirmed", content="", tool_calls=[call], ttft=0, duration=0),
-            FakeLLMResponse(
-                input=f"Selected {label} for this reply. Continue with the spoken answer.",
-                content="Welcome!",
-                ttft=0,
-                duration=0,
-            ),
-        ]
-    )
-    session = AgentSession(llm=model, tts=FakeTTS(fake_audio_duration=0.08))
+    session = AgentSession(tts=FakeTTS(fake_audio_duration=0.08))
     rpc = {}
     sdk = MagicMock(spec=SpectrumSession)
     sdk.get_avatar_detail.return_value = AvatarDetail(("Neutral", label), "Neutral")
@@ -358,12 +331,11 @@ async def test_expression_tool_selects_only_its_own_spoken_reply() -> None:
 
     sdk.send_audio.side_effect = play
     async with aclosing(await _start_spectrum(session, sdk, rpc)) as avatar, aclosing(session):
-        tool = avatar.expression_tool()
         assert avatar.available_emotions == ("Neutral", label)
-        schema = tool.info.raw_schema
-        assert schema["parameters"]["properties"]["emotion"]["enum"] == ["Neutral", label]
-        await session.start(Agent(instructions="Greet guests.", tools=[lookup, tool]))
-        reply = session.generate_reply(user_input="Hello")
+        await session.start(Agent(instructions="Greet guests."))
+        await asyncio.wait_for(asyncio.shield(session.say("Let me check.")), 5)
+        reply = session.say("Welcome!")
+        avatar.set_reply_expression(label, speech_handle=reply)
         await asyncio.wait_for(asyncio.shield(reply), 5)
         assert events[0] == "audio" and events.count("end") == 2
         second = events.index("end") + 1
