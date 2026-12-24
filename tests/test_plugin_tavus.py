@@ -120,6 +120,32 @@ async def test_malformed_success_body_is_not_retried():
     assert isinstance(exc_info.value.__cause__, ValueError)
 
 
+async def test_non_json_success_content_type_is_not_retried():
+    """A 200 served as text/html raises ContentTypeError, which is an aiohttp.ClientError,
+    so it used to fall into the retry path and POST a second conversation."""
+
+    class _RequestInfo:
+        real_url = "https://api.tavus.io/v2/conversations"
+
+    class _WrongContentTypeResponse(_Response):
+        async def json(self) -> dict[str, Any]:
+            raise aiohttp.ContentTypeError(_RequestInfo(), ())
+
+    class _WrongContentTypeSession(_ScriptedSession):
+        def post(self, url: str, **kwargs: Any) -> _Response:
+            self.posts += 1
+            return _WrongContentTypeResponse(200)
+
+    session = _WrongContentTypeSession([200])
+
+    with pytest.raises(APIConnectionError) as exc_info:
+        await _api(session)._post("conversations", {})
+
+    assert session.posts == 1
+    assert exc_info.value.retryable is False
+    assert isinstance(exc_info.value.__cause__, aiohttp.ContentTypeError)
+
+
 async def test_network_error_is_retried_and_chained():
     session = _ScriptedSession([aiohttp.ClientConnectionError("connection refused")])
 
