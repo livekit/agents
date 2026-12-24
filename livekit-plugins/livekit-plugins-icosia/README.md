@@ -43,8 +43,8 @@ async def entrypoint(ctx: JobContext) -> None:
         tts=openai.TTS(),
     )
 
-    await avatar.start(session, room=ctx.room)
     await session.start(agent=Agent(instructions="You are a helpful AI host."), room=ctx.room)
+    await avatar.start(session, room=ctx.room)
 ```
 
-`AvatarSession` attaches as the session's audio tail (`replace_audio_tail`), resamples arbitrary TTS frames into 24 kHz 16-bit signed little-endian mono PCM over the `icosia.v1` WebSocket, maps `clear_buffer()` barge-ins to `intervene.interrupt`, publishes subtitles on data-channel topic `ico.subtitle`, and ends the ICOSIA session via `DELETE /v1/sessions/{id}` on shutdown while restoring the previous audio sink.
+`AvatarSession` attaches as the session's audio tail (`replace_audio_tail`), resamples arbitrary TTS frames into 24 kHz 16-bit signed little-endian mono PCM over the `icosia.v1` WebSocket, maps `clear_buffer()` barge-ins to `intervene.interrupt`, publishes subtitles on data-channel topic `ico.subtitle`, and ends the ICOSIA session via `DELETE /v1/sessions/{id}` on shutdown. Starting `session.start(...)` before `avatar.start(...)` installs the room audio sink so closing the avatar mid-session restores room audio; if `avatar.start(...)` is called before `session.start(...)` to avoid publishing a local agent audio track, closing the avatar detaches the wrapped audio output cleanly.

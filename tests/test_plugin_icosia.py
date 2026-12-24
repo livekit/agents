@@ -24,19 +24,23 @@ import pytest
 from aiohttp import WSMsgType, web
 
 from livekit import api as lk_api, rtc
+from livekit.agents import AgentSession
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession
 from livekit.agents.voice.io import AudioOutput, AudioOutputCapabilities
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
+from livekit.agents.voice.transcription.synchronizer import TranscriptSynchronizer
 from livekit.plugins.icosia import (
     ICOSIA_SAMPLE_RATE,
     AvatarSession,
     IcosiaAPIClient,
     IcosiaAPIError,
     IcosiaCommandError,
+    IcosiaError,
     IcosiaRealtimeController,
     Pcm24kMonoResampler,
     downmix_int16_to_mono,
 )
+from livekit.plugins.icosia.avatar import _audio_tail
 
 
 class _DummyAudioOutput(AudioOutput):
@@ -105,7 +109,10 @@ class _MockIcosiaServer:
     expected_api_key: str = "ik_test_livekit_mock"
     fail_next_create_429: bool = False
     queue_first_poll: bool = False
+    stay_queued: bool = False
     fail_first_command_busy: bool = False
+    fail_session_start: bool = False
+    hold_speech_done: bool = False
 
     requests: list[tuple[str, str, dict[str, str]]] = field(default_factory=list)
     ws_json_events: list[dict[str, Any]] = field(default_factory=list)
@@ -189,7 +196,7 @@ class _MockIcosiaServer:
             )
         self._seq += 1
         sid = f"sess_{self._seq}"
-        state = "queued" if self.queue_first_poll else "ready"
+        state = "queued" if (self.queue_first_poll or self.stay_queued) else "ready"
         self.active_sessions[sid] = {"id": sid, "state": state, "quality": "720p"}
         return web.json_response(self.active_sessions[sid], status=201)
 
@@ -204,7 +211,7 @@ class _MockIcosiaServer:
                 {"error": {"code": "not_found", "message": "Session not found"}},
                 status=404,
             )
-        if sess["state"] == "queued":
+        if sess["state"] == "queued" and not self.stay_queued:
             self._poll_counts[sid] = self._poll_counts.get(sid, 0) + 1
             if self._poll_counts[sid] >= 2:
                 sess["state"] = "ready"
@@ -250,6 +257,16 @@ class _MockIcosiaServer:
             cmd_id = str(ev.get("id", ""))
 
             if kind == "session.start":
+                if self.fail_session_start:
+                    await ws.send_json(
+                        {
+                            "event": "error",
+                            "id": cmd_id,
+                            "code": "init_failed",
+                            "message": "Simulated avatar startup failure",
+                        }
+                    )
+                    continue
                 if sid in self.active_sessions:
                     self.active_sessions[sid]["state"] = "live"
                 await ws.send_json(
@@ -273,7 +290,8 @@ class _MockIcosiaServer:
                 cid = cmd_id or current_clip_id or ""
                 current_clip_id = None
                 await ws.send_json({"event": "command.on_air", "id": cid})
-                await ws.send_json({"event": "command.done", "id": cid})
+                if not self.hold_speech_done:
+                    await ws.send_json({"event": "command.done", "id": cid})
             elif kind == "intervene.interrupt":
                 current_clip_id = None
                 await ws.send_json({"event": "command.accepted", "id": cmd_id})
@@ -470,3 +488,180 @@ async def test_avatar_session_lifecycle_and_audio_tail_restore() -> None:
 
     assert id(fake_session.output.audio) == id(prev_sink)
     assert any(m == "DELETE" and p == "/v1/sessions/sess_1" for m, p, _ in server.requests)
+
+
+@pytest.mark.unit
+async def test_real_agent_session_transcription_wrapper_restore_and_detach() -> None:
+    server = _MockIcosiaServer()
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    fake_room = _FakeRoom()
+
+    # 1. Session-first: room audio sink wrapped by TranscriptSynchronizer -> restored on aclose()
+    session_first = AgentSession[Any]()
+    prev_sink = _DummyAudioOutput()
+    sync_first = TranscriptSynchronizer(next_in_chain_audio=prev_sink, next_in_chain_text=None)
+    session_first.output.audio = sync_first.audio_output
+    avatar_first = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+    try:
+        await avatar_first.start(
+            session_first,
+            fake_room,  # type: ignore[arg-type]
+            livekit_url="wss://example.livekit.cloud",
+            livekit_api_key=lk_key,
+            livekit_api_secret=lk_secret,
+        )
+        assert session_first.output.audio is sync_first.audio_output
+        assert _audio_tail(session_first.output.audio) is avatar_first.audio_output
+
+        await avatar_first.aclose()
+        assert session_first.output.audio is sync_first.audio_output
+        assert id(_audio_tail(session_first.output.audio)) == id(prev_sink)
+    finally:
+        await avatar_first.aclose()
+        await sync_first.aclose()
+        await session_first.aclose()
+
+    # 2. Avatar-first: no prior sink, RoomIO wraps avatar sink in TranscriptSynchronizer -> detached
+    session_avatar_first = AgentSession[Any]()
+    avatar_second = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+    sync_second: TranscriptSynchronizer | None = None
+    try:
+        await avatar_second.start(
+            session_avatar_first,
+            fake_room,  # type: ignore[arg-type]
+            livekit_url="wss://example.livekit.cloud",
+            livekit_api_key=lk_key,
+            livekit_api_secret=lk_secret,
+        )
+        assert session_avatar_first.output.audio is avatar_second.audio_output
+        assert session_avatar_first.output.audio is not None
+        sync_second = TranscriptSynchronizer(
+            next_in_chain_audio=session_avatar_first.output.audio,
+            next_in_chain_text=None,
+        )
+        session_avatar_first.output.audio = sync_second.audio_output
+
+        await avatar_second.aclose()
+        assert session_avatar_first.output.audio is None
+    finally:
+        await avatar_second.aclose()
+        if sync_second is not None:
+            await sync_second.aclose()
+        await session_avatar_first.aclose()
+        await server.stop()
+
+
+@pytest.mark.unit
+async def test_post_flush_barge_in_reports_interrupted_once() -> None:
+    server = _MockIcosiaServer(hold_speech_done=True)
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    fake_session = _FakeAgentSession()
+    fake_room = _FakeRoom()
+
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+    try:
+        await avatar.start(
+            fake_session,  # type: ignore[arg-type]
+            fake_room,  # type: ignore[arg-type]
+            livekit_url="wss://example.livekit.cloud",
+            livekit_api_key=lk_key,
+            livekit_api_secret=lk_secret,
+        )
+        audio_out = avatar.audio_output
+        assert audio_out is not None
+        finished_events: list[Any] = []
+        audio_out.on("playback_finished", finished_events.append)
+
+        for _ in range(25):  # 500 ms total audio
+            await audio_out.capture_frame(_pcm_frame(sample_rate=24_000, num_channels=1, ms=20))
+        audio_out.flush()
+        await asyncio.sleep(0.05)
+
+        audio_out.clear_buffer()
+        ev = await asyncio.wait_for(audio_out.wait_for_playout(), timeout=5.0)
+        assert ev.interrupted is True
+        assert 0.0 <= ev.playback_position < 0.5
+        await asyncio.sleep(0.05)
+        assert len(finished_events) == 1
+    finally:
+        await avatar.aclose()
+        await server.stop()
+
+
+@pytest.mark.unit
+async def test_startup_failure_rolls_back_queued_and_ws_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    fake_room = _FakeRoom()
+
+    # 1. Queue polling timeout deletes the queued session
+    server_queue = _MockIcosiaServer(stay_queued=True)
+    base_url_queue = await server_queue.start()
+    avatar_queue = AvatarSession(
+        api_key=server_queue.expected_api_key,
+        base_url=base_url_queue,
+        keepalive_interval_s=0,
+    )
+    orig_wait = avatar_queue._client.wait_for_session_slot
+
+    async def _fast_timeout_wait(session_id: str) -> Any:
+        return await orig_wait(session_id, timeout_s=0.05, poll_interval_s=0.01)
+
+    monkeypatch.setattr(avatar_queue._client, "wait_for_session_slot", _fast_timeout_wait)
+    try:
+        with pytest.raises(IcosiaError, match="remained queued"):
+            await avatar_queue.start(
+                _FakeAgentSession(),  # type: ignore[arg-type]
+                fake_room,  # type: ignore[arg-type]
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+        assert server_queue.active_sessions == {}
+        assert any(
+            m == "DELETE" and p == "/v1/sessions/sess_1" for m, p, _ in server_queue.requests
+        )
+    finally:
+        await avatar_queue.aclose()
+        await server_queue.stop()
+
+    # 2. Realtime session.start error closes WS and deletes the allocated session
+    server_ws = _MockIcosiaServer(fail_session_start=True)
+    base_url_ws = await server_ws.start()
+    avatar_ws = AvatarSession(
+        api_key=server_ws.expected_api_key,
+        base_url=base_url_ws,
+        keepalive_interval_s=0,
+    )
+    try:
+        with pytest.raises(IcosiaCommandError):
+            await avatar_ws.start(
+                _FakeAgentSession(),  # type: ignore[arg-type]
+                fake_room,  # type: ignore[arg-type]
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+        assert server_ws.active_sessions == {}
+        assert any(m == "DELETE" and p == "/v1/sessions/sess_1" for m, p, _ in server_ws.requests)
+    finally:
+        await avatar_ws.aclose()
+        await server_ws.stop()

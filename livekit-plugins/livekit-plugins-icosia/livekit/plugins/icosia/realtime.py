@@ -114,7 +114,7 @@ class IcosiaRealtimeController:
         except asyncio.CancelledError:
             return
         except Exception as exc:
-            logger.warning("ICOSIA control WebSocket read error: %s", exc)
+            logger.warning("ICOSIA control WebSocket read error", exc_info=exc)
         finally:
             close_code = close_code if close_code is not None else ws.close_code
             self._fail_pending(f"Control WebSocket closed (code={close_code})")
@@ -133,7 +133,11 @@ class IcosiaRealtimeController:
                 logger.info("Reconnected ICOSIA control WebSocket for session %s", self.session_id)
                 return
             except Exception as exc:
-                logger.warning("ICOSIA WebSocket reconnect attempt %d failed: %s", attempt + 1, exc)
+                logger.warning(
+                    "ICOSIA WebSocket reconnect attempt %d failed",
+                    attempt + 1,
+                    exc_info=exc,
+                )
 
     def _fail_pending(self, message: str) -> None:
         err = IcosiaError(message)

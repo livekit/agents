@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import os
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from livekit import api as lk_api, rtc
@@ -55,6 +56,23 @@ DEFAULT_AVATAR_IDENTITY = "icosia-avatar-agent"
 DEFAULT_AVATAR_NAME = "icosia-avatar-agent"
 
 
+def _audio_tail(output: voice_io.AudioOutput | None) -> voice_io.AudioOutput | None:
+    while output is not None and output.next_in_chain is not None:
+        output = output.next_in_chain
+    return output
+
+
+@dataclass
+class _ActiveClip:
+    clip_id: str
+    started_at: float
+    done_future: asyncio.Future[CommandReceipt] | None
+    bytes_sent: int = 0
+    flushed: bool = False
+    finished: bool = False
+    finish_task: asyncio.Task[None] | None = None
+
+
 class IcosiaAudioOutput(voice_io.AudioOutput):
     """LiveKit ``AudioOutput`` sink that streams TTS audio to ICOSIA ICO-1."""
 
@@ -75,10 +93,8 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
         self._chunk_bytes = max(2, chunk_bytes - (chunk_bytes % 2))
         self._resampler = Pcm24kMonoResampler(target_rate=ICOSIA_SAMPLE_RATE)
 
-        self._capturing = False
-        self._clip_id: str | None = None
-        self._clip_done_future: asyncio.Future[CommandReceipt] | None = None
-        self._clip_bytes_sent = 0
+        self._active_clip: _ActiveClip | None = None
+        self._closed = False
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     def _spawn(self, coro: Any) -> asyncio.Task[Any]:
@@ -90,94 +106,116 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
     def _clip_duration_s(self, byte_count: int) -> float:
         return byte_count / float(ICOSIA_SAMPLE_RATE * ICOSIA_SAMPLE_WIDTH_BYTES)
 
+    def _estimated_played_s(self, clip: _ActiveClip) -> float:
+        submitted = self._clip_duration_s(clip.bytes_sent)
+        elapsed = max(0.0, time.time() - clip.started_at)
+        return min(submitted, elapsed)
+
+    def _complete_clip(
+        self, clip: _ActiveClip, *, playback_position: float, interrupted: bool
+    ) -> None:
+        if clip.finished:
+            return
+        clip.finished = True
+        if self._active_clip is clip:
+            self._active_clip = None
+        self.on_playback_finished(
+            playback_position=playback_position,
+            interrupted=interrupted,
+        )
+
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         """Capture an audio frame, resample to 24 kHz mono PCM16, and stream to ICO-1."""
+        if self._closed:
+            return
+        if (
+            self._active_clip is not None
+            and self._active_clip.flushed
+            and not self._active_clip.finished
+        ):
+            finish_task = self._active_clip.finish_task
+            if finish_task is not None and not finish_task.done():
+                await asyncio.shield(finish_task)
+
         await super().capture_frame(frame)
-        if not self._capturing:
-            self._capturing = True
-            self._clip_bytes_sent = 0
+        if self._active_clip is None:
             self._resampler.reset()
             clip_id, done_fut = await self._controller.open_audio_clip(
                 when="now", wait_for_done=True
             )
-            self._clip_id = clip_id
-            self._clip_done_future = done_fut
-            self.on_playback_started(created_at=time.time())
+            now = time.time()
+            self._active_clip = _ActiveClip(clip_id=clip_id, started_at=now, done_future=done_fut)
+            self.on_playback_started(created_at=now)
 
         pcm = self._resampler.push(frame)
         if pcm:
-            await self._send_chunked(pcm)
+            await self._send_chunked(self._active_clip, pcm)
 
-    async def _send_chunked(self, pcm: bytes) -> None:
+    async def _send_chunked(self, clip: _ActiveClip, pcm: bytes) -> None:
         for offset in range(0, len(pcm), self._chunk_bytes):
             chunk = pcm[offset : offset + self._chunk_bytes]
             await self._controller.send_audio_bytes(chunk)
-            self._clip_bytes_sent += len(chunk)
+            clip.bytes_sent += len(chunk)
 
     def flush(self) -> None:
         """Flush buffered audio and finish the current speech clip."""
-        if not self._capturing:
+        clip = self._active_clip
+        if clip is None or clip.flushed:
             return
         super().flush()
-        self._capturing = False
-
-        clip_id = self._clip_id
-        done_fut = self._clip_done_future
+        clip.flushed = True
         tail = self._resampler.flush()
-        bytes_before_tail = self._clip_bytes_sent
-        self._clip_id = None
-        self._clip_done_future = None
-        self._clip_bytes_sent = 0
+        clip.finish_task = self._spawn(self._finish_clip(clip, tail))
 
-        if clip_id is not None:
-            self._spawn(self._finish_clip(clip_id, done_fut, tail, bytes_before_tail))
-
-    async def _finish_clip(
-        self,
-        clip_id: str,
-        done_fut: asyncio.Future[CommandReceipt] | None,
-        tail: bytes,
-        bytes_before_tail: int,
-    ) -> None:
-        total_bytes = bytes_before_tail
+    async def _finish_clip(self, clip: _ActiveClip, tail: bytes) -> None:
         try:
-            if tail:
+            if tail and not clip.finished:
                 await self._controller.send_audio_bytes(tail)
-                total_bytes += len(tail)
-            await self._controller.close_audio_clip(clip_id)
-            if done_fut is not None and not done_fut.done():
-                await asyncio.wait_for(asyncio.shield(done_fut), timeout=30.0)
-        except Exception as exc:
-            logger.debug("ICOSIA audio clip %s completion notice: %s", clip_id, exc)
-        finally:
-            self.on_playback_finished(
-                playback_position=self._clip_duration_s(total_bytes),
-                interrupted=False,
+                clip.bytes_sent += len(tail)
+            if not clip.finished:
+                await self._controller.close_audio_clip(clip.clip_id)
+            if not clip.finished and clip.done_future is not None and not clip.done_future.done():
+                await asyncio.wait_for(clip.done_future, timeout=30.0)
+        except asyncio.CancelledError:
+            self._complete_clip(
+                clip,
+                playback_position=self._estimated_played_s(clip),
+                interrupted=True,
             )
+            raise
+        except Exception as exc:
+            logger.debug("ICOSIA audio clip %s completion notice", clip.clip_id, exc_info=exc)
+            self._complete_clip(
+                clip,
+                playback_position=self._estimated_played_s(clip),
+                interrupted=True,
+            )
+            return
+        self._complete_clip(
+            clip,
+            playback_position=self._clip_duration_s(clip.bytes_sent),
+            interrupted=False,
+        )
 
     def clear_buffer(self) -> None:
         """Interrupt active speech immediately and discard buffered audio."""
-        was_capturing = self._capturing
-        bytes_sent = self._clip_bytes_sent
-
-        if was_capturing:
+        clip = self._active_clip
+        if clip is not None and not clip.flushed:
             super().flush()
-            self._capturing = False
+            clip.flushed = True
 
-        if self._clip_done_future is not None and not self._clip_done_future.done():
-            self._clip_done_future.cancel()
-        self._clip_id = None
-        self._clip_done_future = None
-        self._clip_bytes_sent = 0
         self._resampler.reset()
 
-        self._spawn(self._send_interrupt())
+        if clip is not None and not clip.finished:
+            played = self._estimated_played_s(clip)
+            if clip.done_future is not None and not clip.done_future.done():
+                clip.done_future.cancel()
+            if clip.finish_task is not None and not clip.finish_task.done():
+                clip.finish_task.cancel()
+            self._complete_clip(clip, playback_position=played, interrupted=True)
 
-        if was_capturing:
-            self.on_playback_finished(
-                playback_position=self._clip_duration_s(bytes_sent),
-                interrupted=True,
-            )
+        if not self._closed:
+            self._spawn(self._send_interrupt())
 
     async def _send_interrupt(self) -> None:
         try:
@@ -190,10 +228,23 @@ class IcosiaAudioOutput(voice_io.AudioOutput):
                 wait_for="accepted",
             )
         except Exception as exc:
-            logger.debug("ICOSIA interrupt command error: %s", exc)
+            logger.debug("ICOSIA interrupt command error", exc_info=exc)
 
     async def aclose(self) -> None:
         """Cancel any pending background tasks."""
+        self._closed = True
+        clip = self._active_clip
+        if clip is not None and not clip.finished:
+            if not clip.flushed:
+                super().flush()
+                clip.flushed = True
+            played = self._estimated_played_s(clip)
+            if clip.done_future is not None and not clip.done_future.done():
+                clip.done_future.cancel()
+            if clip.finish_task is not None and not clip.finish_task.done():
+                clip.finish_task.cancel()
+            self._complete_clip(clip, playback_position=played, interrupted=True)
+
         for task in list(self._bg_tasks):
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -249,9 +300,9 @@ class AvatarSession(BaseAvatarSession[Any]):
         self._controller: IcosiaRealtimeController | None = None
         self._audio_output: IcosiaAudioOutput | None = None
         self._previous_audio_output: voice_io.AudioOutput | None = None
-        self._used_replace_tail = False
         self._keepalive_task: asyncio.Task[None] | None = None
         self._close_task: asyncio.Task[None] | None = None
+        self._reap_tasks: set[asyncio.Task[None]] = set()
         self._ready_info: SessionReadyInfo | None = None
         self._session_ref: AgentSession[Any] | None = None
         self._close_handler: Any = None
@@ -286,18 +337,12 @@ class AvatarSession(BaseAvatarSession[Any]):
         self, agent_session: AgentSession[Any], sink: IcosiaAudioOutput
     ) -> None:
         output = agent_session.output
-        cur = output.audio
-        while cur is not None and cur.next_in_chain is not None:
-            cur = cur.next_in_chain
-        self._previous_audio_output = cur
-
         if hasattr(output, "replace_audio_tail"):
+            self._previous_audio_output = _audio_tail(output.audio)
             output.replace_audio_tail(sink)
-            self._used_replace_tail = True
         else:
             self._previous_audio_output = output.audio
             output.audio = sink
-            self._used_replace_tail = False
 
     def _restore_audio_output(self) -> None:
         if self._session_ref is None or self._audio_output is None:
@@ -305,14 +350,15 @@ class AvatarSession(BaseAvatarSession[Any]):
         output = self._session_ref.output
         prev = self._previous_audio_output
         self._previous_audio_output = None
-        if prev is None:
-            if output.audio is self._audio_output:
-                output.audio = None
+        if _audio_tail(output.audio) is not self._audio_output:
             return
-        if self._used_replace_tail and hasattr(output, "replace_audio_tail"):
-            output.replace_audio_tail(prev)
-        else:
+        if prev is None:
+            output.audio = None
+            return
+        if output.audio is self._audio_output or not hasattr(output, "replace_audio_tail"):
             output.audio = prev
+        else:
+            output.replace_audio_tail(prev)
 
     async def start(
         self,
@@ -324,10 +370,6 @@ class AvatarSession(BaseAvatarSession[Any]):
         livekit_api_secret: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
         """Start the ICOSIA avatar, publish it into the LiveKit room, and bind audio output."""
-        await super().start(agent_session, room)
-        self._closed = False
-        self._session_ref = agent_session
-
         lk_url = (
             (livekit_url if is_given(livekit_url) else os.getenv("LIVEKIT_URL")) or ""
         ).strip()
@@ -384,59 +426,85 @@ class AvatarSession(BaseAvatarSession[Any]):
                 .to_jwt()
             )
 
-        avatar_id = self._avatar_id
-        if not avatar_id:
-            avatars = await self._client.list_avatars()
-            ready_avatar = next((a for a in avatars if a.get("status") == "ready"), None)
-            if not ready_avatar:
-                raise IcosiaError("No ready avatars found on this ICOSIA account.")
-            avatar_id = str(ready_avatar["id"])
+        await super().start(agent_session, room)
+        self._closed = False
+        self._session_ref = agent_session
 
-        session = await self._client.create_session(
-            quality=self._quality,
-            wait_s=2,
-            idle_timeout_s=self._idle_timeout_s,
-            max_duration_s=self._max_duration_s,
-        )
-        if session.state == "queued":
-            session = await self._client.wait_for_session_slot(session.id)
-        self._session_id = session.id
+        try:
+            avatar_id = self._avatar_id
+            if not avatar_id:
+                avatars = await self._client.list_avatars()
+                ready_avatar = next((a for a in avatars if a.get("status") == "ready"), None)
+                if not ready_avatar:
+                    raise IcosiaError("No ready avatars found on this ICOSIA account.")
+                avatar_id = str(ready_avatar["id"])
 
-        controller = IcosiaRealtimeController(self._client, session.id)
-        ready = await controller.start_avatar(
-            avatar_id=avatar_id,
-            profile=self._profile,
-            idle_mode=self._idle_mode,
-            aspect_ratio=self._aspect_ratio,
-            scene_prompt=self._scene_prompt,
-            outputs=[
-                {
-                    "type": "livekit",
-                    "id": "lk-room",
-                    "url": lk_url,
-                    "token": lk_token,
-                    "identity": self._avatar_participant_identity,
-                    "data_channel": self._data_channel,
-                }
-            ],
-        )
+            create_task = asyncio.create_task(
+                self._client.create_session(
+                    quality=self._quality,
+                    wait_s=2,
+                    idle_timeout_s=self._idle_timeout_s,
+                    max_duration_s=self._max_duration_s,
+                )
+            )
+            try:
+                session = await asyncio.shield(create_task)
+            except BaseException:
 
-        self._controller = controller
-        self._ready_info = ready
-        self._audio_output = IcosiaAudioOutput(controller)
-        self._attach_audio_output(agent_session, self._audio_output)
+                async def _reap_created(task: asyncio.Task[Any]) -> None:
+                    with contextlib.suppress(BaseException):
+                        created = await task
+                        await self._client.end_session(created.id)
 
-        if hasattr(agent_session, "on"):
+                reap_task = asyncio.create_task(_reap_created(create_task))
+                self._reap_tasks.add(reap_task)
+                reap_task.add_done_callback(self._reap_tasks.discard)
+                raise
 
-            def _on_close(_ev: Any) -> None:
-                if not self._closed and self._close_task is None:
-                    self._close_task = asyncio.create_task(self.aclose())
+            self._session_id = session.id
+            if session.state == "queued":
+                session = await self._client.wait_for_session_slot(session.id)
 
-            self._close_handler = _on_close
-            agent_session.on("close", _on_close)
+            controller = IcosiaRealtimeController(self._client, session.id)
+            self._controller = controller
+            ready = await controller.start_avatar(
+                avatar_id=avatar_id,
+                profile=self._profile,
+                idle_mode=self._idle_mode,
+                aspect_ratio=self._aspect_ratio,
+                scene_prompt=self._scene_prompt,
+                outputs=[
+                    {
+                        "type": "livekit",
+                        "id": "lk-room",
+                        "url": lk_url,
+                        "token": lk_token,
+                        "identity": self._avatar_participant_identity,
+                        "data_channel": self._data_channel,
+                    }
+                ],
+            )
 
-        if self._keepalive_interval_s > 0:
-            self._keepalive_task = asyncio.create_task(self._keepalive_loop())
+            self._ready_info = ready
+            self._audio_output = IcosiaAudioOutput(controller)
+            self._attach_audio_output(agent_session, self._audio_output)
+
+            if hasattr(agent_session, "on"):
+
+                def _on_close(_ev: Any) -> None:
+                    if not self._closed and self._close_task is None:
+                        self._close_task = asyncio.create_task(self.aclose())
+
+                self._close_handler = _on_close
+                agent_session.on("close", _on_close)
+
+            if self._keepalive_interval_s > 0:
+                self._keepalive_task = asyncio.create_task(self._keepalive_loop())
+        except BaseException:
+            cleanup_task = asyncio.create_task(self.aclose())
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(cleanup_task)
+            raise
 
     async def _keepalive_loop(self) -> None:
         while self._session_id is not None:
@@ -446,7 +514,7 @@ class AvatarSession(BaseAvatarSession[Any]):
             except asyncio.CancelledError:
                 return
             except Exception as exc:
-                logger.warning("ICOSIA keepalive failed: %s", exc)
+                logger.warning("ICOSIA keepalive failed", exc_info=exc)
 
     def _require_controller(self) -> IcosiaRealtimeController:
         if self._controller is None:
@@ -575,6 +643,11 @@ class AvatarSession(BaseAvatarSession[Any]):
             self._session_id = None
             with contextlib.suppress(Exception):
                 await self._client.end_session(sid)
+
+        if self._reap_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*list(self._reap_tasks), return_exceptions=True)
+            self._reap_tasks.clear()
 
         await self._client.aclose()
         await super().aclose()
