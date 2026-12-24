@@ -99,6 +99,7 @@ _DEFAULT_HUMAN_INSTRUCTIONS = (
 class AMDOptions:
     idle_timeout: float
     voicemail_idle_timeout: float
+    wait_timeout: float | None
     timeout: float
     inference_timeout: float
     machine_silence_threshold: float
@@ -268,6 +269,11 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
         idle_timeout: Silent, inactive time before AMD completes outside voicemail.
         voicemail_idle_timeout: Silent, inactive time in voicemail. Starts after
             playback finishes, to allow a delayed post-message menu to arrive.
+        wait_timeout: Seconds of inactivity after a ``wait`` prediction before AMD
+            completes with reason ``wait_timeout``. Overrides the stage's idle timeout
+            until the next prediction. Set to zero to finish as soon as AMD is idle.
+            AMD waits for active endpointing and up to 300 ms for a missing AMD transcript
+            before starting this timer. By default, the timer is disabled.
         timeout: Hard limit from the start of listening. Tune it for your calls:
             lower it when AMD only needs to tell a person from a machine and the
             agent need not answer one, and raise it when the agent must get
@@ -305,6 +311,7 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
         opening_instructions: str | None = None,
         idle_timeout: float = 10.0,
         voicemail_idle_timeout: float = 10.0,
+        wait_timeout: float | None = None,
         timeout: float = 60.0,
         inference_timeout: float = 2.0,
         machine_silence_threshold: float = _MACHINE_SILENCE_THRESHOLD,
@@ -317,6 +324,8 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
             or max_uncertain_turns < 1
         ):
             raise ValueError("amd timeouts and max_uncertain_turns must be positive")
+        if wait_timeout is not None and wait_timeout < 0:
+            raise ValueError("wait_timeout must be non-negative")
         if max_inference_timeouts < 1:
             raise ValueError("max_inference_timeouts must be positive")
         if machine_silence_threshold < 0:
@@ -375,6 +384,7 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
         self._options = AMDOptions(
             idle_timeout=idle_timeout,
             voicemail_idle_timeout=voicemail_idle_timeout,
+            wait_timeout=wait_timeout,
             timeout=timeout,
             inference_timeout=inference_timeout,
             machine_silence_threshold=machine_silence_threshold,
@@ -404,6 +414,7 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
         self._speech_duration = 0.0
         self._speech_since_commit = False
         self._pending_turn: Turn | None = None
+        self._awaiting_amd_final = False
         self._latest: AMDPredictionEvent | None = None
         self._run: _AMDResources | None = None
         self._speeches: set[SpeechHandle] = set()
@@ -828,6 +839,7 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
         )
         self._turns[turn.turn_id] = turn
         self._voicemail_turn_id = None
+        self._awaiting_amd_final = late_final is not None and not turn_transcript.transcript
         if turn_transcript.transcript:
             self._start_classification(turn, late_final)
             self._add_realtime_transcript(turn)
@@ -869,6 +881,7 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
                 self._chat_ctx.add_transcript(turn)
                 self._add_realtime_transcript(turn)
             return
+        self._awaiting_amd_final = False
         if late is not None:
             turn.transcript = dataclasses.replace(turn.transcript, amd=late)
             if turn.prediction is None:
@@ -1399,9 +1412,16 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
         ):
             self._finish(AMDReason.INFERENCE_TIMEOUT)
             return
+        recognition = activity._audio_recognition if activity is not None else None
+        endpointing = recognition._end_of_turn_task if recognition is not None else None
         busy = (
             self._pending_turn is not None
-            or self._should_wait  # hold music or an advertisement; the hard timeout still applies
+            or (
+                self._should_wait
+                and (
+                    self._awaiting_amd_final or (endpointing is not None and not endpointing.done())
+                )
+            )
             or reply_held
             or self._session.user_state == "speaking"
             or bool(self._speeches)
@@ -1411,12 +1431,13 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
         if busy:
             self._idle_deadline = None
         elif self._idle_deadline is None:
-            timeout = (
-                self._options.voicemail_idle_timeout
-                if self._state is AMDCategory.MACHINE_VM
-                else self._options.idle_timeout
-            )
-            self._idle_deadline = now + timeout
+            timeout: float | None = self._options.idle_timeout
+            if self._should_wait:
+                timeout = self._options.wait_timeout
+            elif self._state is AMDCategory.MACHINE_VM:
+                timeout = self._options.voicemail_idle_timeout
+            if timeout is not None:
+                self._idle_deadline = now + timeout
         self._arm_timer(now=now)
 
     def _deadline_at(self, now: float) -> float | None:
@@ -1451,7 +1472,9 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
                 if self._inference_deadline is not None and now >= self._inference_deadline:
                     self._timeout_inference()
                 elif self._idle_deadline is not None and now >= self._idle_deadline:
-                    self._finish(AMDReason.IDLE_TIMEOUT)
+                    self._finish(
+                        AMDReason.WAIT_TIMEOUT if self._should_wait else AMDReason.IDLE_TIMEOUT
+                    )
                 self._prediction_changed.set()
                 self._update_idle()
 
