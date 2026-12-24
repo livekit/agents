@@ -11,12 +11,16 @@ import pytest
 
 from livekit import rtc
 from livekit.agents import Agent, AgentSession, AgentTask, RunContext, function_tool, llm, utils
-from livekit.agents.llm import FunctionToolCall
+from livekit.agents.llm import FunctionToolCall, ToolFlag
 from livekit.agents.llm.async_toolset import AsyncToolset
 from livekit.agents.llm.chat_context import ChatContext, FunctionCall, FunctionCallOutput
 from livekit.agents.llm.delegation import _DelegatedResponse
 from livekit.agents.voice.agent_activity import AgentActivity
-from livekit.agents.voice.events import FunctionToolsExecutedEvent, SpeechCreatedEvent
+from livekit.agents.voice.events import (
+    FunctionToolsExecutedEvent,
+    SpeechCreatedEvent,
+    ToolCallEnded,
+)
 from livekit.agents.voice.generation import (
     _RUNNING_PLACEHOLDER_KEY,
     _UNHEARD_RESULTS_NOTE_ID,
@@ -452,6 +456,516 @@ async def test_interrupt_timeout_releases_the_running_pipeline_tool() -> None:
     assert "still in progress" in output.output
     [final] = _outputs(agent.chat_ctx, "1_final")
     assert "order 42 shipped" in final.output
+
+
+# --- released tools cancelled on session close --------------------------------------
+
+_RELEASED_PROMISE = "will be delivered to you"
+_CANCELLED_TOOL_OUTPUT = "The tool call was cancelled."
+
+
+def _history_outputs(chat_ctx: llm.ChatContext) -> list[str]:
+    return [item.output for item in chat_ctx.items if item.type == "function_call_output"]
+
+
+def _assert_cancelled_final_pair(
+    chat_ctx: llm.ChatContext, call_id: str, *, preserved: list[str]
+) -> None:
+    """The first update stays, and a silent `_final` cancellation pair is appended after it."""
+    entries = _tool_entries(chat_ctx, call_id)
+    outputs = [item for item in entries if item.type == "function_call_output"]
+    for text in preserved:
+        assert any(text in item.output for item in outputs), outputs
+    assert any(
+        item.type == "function_call" and item.call_id == f"{call_id}_final" for item in entries
+    ), entries
+    assert outputs[-1].call_id == f"{call_id}_final"
+    assert outputs[-1].output == _CANCELLED_TOOL_OUTPUT
+    assert outputs[-1].is_error is True
+    assert outputs[-1].reply_required is False
+    assert entries[-1] is outputs[-1]
+
+
+def _ended_statuses(updates: list[Any]) -> list[str]:
+    return [update.status for update in updates if isinstance(update, ToolCallEnded)]
+
+
+class _LookupAgent(Agent):
+    def __init__(
+        self,
+        *,
+        cancellable: bool = True,
+        hang: bool = True,
+        chat_ctx: ChatContext | None = None,
+    ) -> None:
+        self.started = asyncio.Event()
+        self._hang = hang
+        flags = ToolFlag.CANCELLABLE if cancellable else ToolFlag.NONE
+
+        @function_tool(flags=flags)
+        async def lookup(ctx: RunContext) -> str:
+            """Look something up."""
+            self.started.set()
+            if self._hang:
+                await asyncio.Event().wait()
+            else:
+                await asyncio.sleep(TOOL_DURATION)
+            return "found it"
+
+        super().__init__(instructions="You look things up.", chat_ctx=chat_ctx, tools=[lookup])
+
+
+class _RecordingLLM(FakeLLM):
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.chat_ctxs: list[ChatContext] = []
+
+    def chat(self, *, chat_ctx: ChatContext, **kwargs: Any) -> Any:  # type: ignore[override]
+        self.chat_ctxs.append(chat_ctx.copy())
+        return super().chat(chat_ctx=chat_ctx, **kwargs)
+
+
+def _lookup_llm() -> FakeLLM:
+    return FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(
+                input="Look it up.",
+                content="",
+                ttft=0.1,
+                duration=0.2,
+                tool_calls=[FunctionToolCall(name="lookup", arguments="{}", call_id="call_1")],
+            ),
+            FakeLLMResponse(input="found it", content="Done.", ttft=0.1, duration=0.2),
+        ]
+    )
+
+
+async def _session_with_running_lookup(
+    agent: _LookupAgent,
+) -> tuple[AgentSession, asyncio.Task[Any], list[Any]]:
+    session = AgentSession[None](llm=_lookup_llm())
+    updates: list[Any] = []
+    session.on("tool_execution_updated", lambda ev: updates.append(ev.update))
+    await session.start(agent)
+
+    async def _run() -> Any:
+        return await session.run(user_input="Look it up.")
+
+    run = asyncio.create_task(_run())
+    await asyncio.wait_for(agent.started.wait(), timeout=SESSION_TIMEOUT)
+    return session, run, updates
+
+
+async def test_close_cancels_released_tool_and_appends_final_cancellation() -> None:
+    """aclose() keeps the released-tool placeholder and appends a silent `_final` cancellation."""
+    agent = _LookupAgent()
+    session, run, updates = await _session_with_running_lookup(agent)
+
+    await asyncio.wait_for(session.aclose(), timeout=SESSION_TIMEOUT)
+    await asyncio.gather(run, return_exceptions=True)
+
+    assert _ended_statuses(updates) == ["cancelled"]
+    for chat_ctx in (session.history, agent.chat_ctx):
+        _assert_cancelled_final_pair(chat_ctx, "call_1", preserved=[_RELEASED_PROMISE])
+
+
+async def test_interrupt_then_close_cancels_released_tool_and_appends_final_cancellation() -> None:
+    """A user interrupt releases the tool; a later close appends the `_final` cancellation."""
+    agent = _LookupAgent()
+    session, run, updates = await _session_with_running_lookup(agent)
+
+    session.interrupt()
+    await asyncio.sleep(INTERRUPTION_TIMEOUT + 0.5)
+    await asyncio.wait_for(session.aclose(), timeout=SESSION_TIMEOUT)
+    await asyncio.gather(run, return_exceptions=True)
+
+    assert _ended_statuses(updates) == ["cancelled"]
+    for chat_ctx in (session.history, agent.chat_ctx):
+        _assert_cancelled_final_pair(chat_ctx, "call_1", preserved=[_RELEASED_PROMISE])
+
+
+async def test_resumed_session_sees_final_cancellation_after_placeholder() -> None:
+    """A session resumed from closed history sees the placeholder and the later cancellation."""
+    agent = _LookupAgent()
+    session, run, _ = await _session_with_running_lookup(agent)
+    await asyncio.wait_for(session.aclose(), timeout=SESSION_TIMEOUT)
+    await asyncio.gather(run, return_exceptions=True)
+
+    llm = _RecordingLLM(
+        fake_responses=[
+            FakeLLMResponse(input="Did it work?", content="Let me check.", ttft=0.1, duration=0.2)
+        ]
+    )
+    resumed = AgentSession[None](llm=llm)
+    await resumed.start(_LookupAgent(chat_ctx=session.history.copy()))
+    try:
+        await asyncio.wait_for(resumed.run(user_input="Did it work?"), timeout=SESSION_TIMEOUT)
+    finally:
+        await resumed.aclose()
+
+    _assert_cancelled_final_pair(llm.chat_ctxs[0], "call_1", preserved=[_RELEASED_PROMISE])
+
+
+async def test_close_waits_for_non_cancellable_tool() -> None:
+    """A default tool is not cancelled on close; its result still lands after the placeholder."""
+    agent = _LookupAgent(cancellable=False, hang=False)
+    session, run, updates = await _session_with_running_lookup(agent)
+
+    await asyncio.wait_for(session.aclose(), timeout=SESSION_TIMEOUT)
+    await asyncio.gather(run, return_exceptions=True)
+
+    assert _ended_statuses(updates) == ["done"]
+    outputs = _history_outputs(session.history)
+    assert any("found it" in output for output in outputs), outputs
+
+
+async def test_released_cancellable_tool_still_delivers_result_while_session_open() -> None:
+    """Releasing a CANCELLABLE tool must still deliver the real result if the session stays open."""
+    agent = _LookupAgent(hang=False)
+    session, run, updates = await _session_with_running_lookup(agent)
+
+    try:
+        session.interrupt()
+        await asyncio.sleep(TOOL_DURATION + INTERRUPTION_TIMEOUT)
+        await asyncio.wait_for(run, timeout=SESSION_TIMEOUT)
+
+        assert _ended_statuses(updates) == ["done"]
+        [final] = _outputs(session.history, "call_1_final")
+        assert "found it" in final.output
+    finally:
+        await session.aclose()
+
+
+def _tool_entries(
+    chat_ctx: llm.ChatContext, call_id: str
+) -> list[llm.FunctionCall | llm.FunctionCallOutput]:
+    return [
+        item
+        for item in chat_ctx.items
+        if item.type in ("function_call", "function_call_output")
+        and (item.call_id == call_id or item.call_id.startswith(f"{call_id}_"))
+    ]
+
+
+class _BookingLookupAgent(Agent):
+    def __init__(self) -> None:
+        self.updated = asyncio.Event()
+
+        @function_tool(flags=ToolFlag.CANCELLABLE)
+        async def lookup(ctx: RunContext) -> str:
+            """Look something up."""
+            await ctx.update("booking reference ABC123 submitted")
+            self.updated.set()
+            await asyncio.Event().wait()
+            return "found it"
+
+        super().__init__(instructions="You look things up.", tools=[lookup])
+
+
+class _ProgressLookupAgent(Agent):
+    def __init__(self, chat_ctx: ChatContext | None = None) -> None:
+        self.progressed = asyncio.Event()
+
+        @function_tool(flags=ToolFlag.CANCELLABLE)
+        async def lookup(ctx: RunContext) -> str:
+            """Look something up."""
+            await ctx.update("step one")
+            await ctx.update("step two")
+            self.progressed.set()
+            await asyncio.Event().wait()
+            return "found it"
+
+        super().__init__(instructions="You look things up.", chat_ctx=chat_ctx, tools=[lookup])
+
+
+async def test_close_after_two_progress_updates_records_terminal_cancellation() -> None:
+    """Later progress reports stay; cancellation is the last entry for that tool."""
+    agent = _ProgressLookupAgent()
+    session = AgentSession[None](llm=_lookup_llm())
+    updates: list[Any] = []
+    session.on("tool_execution_updated", lambda ev: updates.append(ev.update))
+    await session.start(agent)
+
+    async def _run() -> Any:
+        return await session.run(user_input="Look it up.")
+
+    run = asyncio.create_task(_run())
+    await asyncio.wait_for(agent.progressed.wait(), timeout=SESSION_TIMEOUT)
+    for _ in range(100):
+        if any("step two" in output for output in _history_outputs(session.history)):
+            break
+        await asyncio.sleep(0.05)
+    else:
+        raise AssertionError("second progress update never landed in history")
+
+    await asyncio.wait_for(session.aclose(), timeout=SESSION_TIMEOUT)
+    await asyncio.gather(run, return_exceptions=True)
+
+    assert _ended_statuses(updates) == ["cancelled"]
+    for chat_ctx in (session.history, agent.chat_ctx):
+        _assert_cancelled_final_pair(chat_ctx, "call_1", preserved=["step one", "step two"])
+
+    llm = _RecordingLLM(
+        fake_responses=[
+            FakeLLMResponse(input="Did it work?", content="Let me check.", ttft=0.1, duration=0.2)
+        ]
+    )
+    resumed = AgentSession[None](llm=llm)
+    await resumed.start(_ProgressLookupAgent(chat_ctx=session.history.copy()))
+    try:
+        await asyncio.wait_for(resumed.run(user_input="Did it work?"), timeout=SESSION_TIMEOUT)
+    finally:
+        await resumed.aclose()
+
+    _assert_cancelled_final_pair(llm.chat_ctxs[0], "call_1", preserved=["step one", "step two"])
+
+
+async def test_cancel_after_single_progress_update_preserves_booking_reference() -> None:
+    """A single progress update is kept; cancellation is appended as a `_final` pair."""
+    agent = _BookingLookupAgent()
+    session = AgentSession[None](llm=_lookup_llm())
+    updates: list[Any] = []
+    session.on("tool_execution_updated", lambda ev: updates.append(ev.update))
+    await session.start(agent)
+
+    async def _run() -> Any:
+        return await session.run(user_input="Look it up.")
+
+    run = asyncio.create_task(_run())
+    await asyncio.wait_for(agent.updated.wait(), timeout=SESSION_TIMEOUT)
+    for _ in range(100):
+        if any(
+            "booking reference ABC123 submitted" in output
+            for output in _history_outputs(session.history)
+        ):
+            break
+        await asyncio.sleep(0.05)
+    else:
+        raise AssertionError("booking reference update never landed in history")
+
+    await asyncio.wait_for(session.aclose(), timeout=SESSION_TIMEOUT)
+    await asyncio.gather(run, return_exceptions=True)
+
+    assert _ended_statuses(updates) == ["cancelled"]
+    for chat_ctx in (session.history, agent.chat_ctx):
+        _assert_cancelled_final_pair(
+            chat_ctx, "call_1", preserved=["booking reference ABC123 submitted"]
+        )
+
+
+async def test_cancel_records_final_pair_when_realtime_chat_ctx_update_fails() -> None:
+    """A failed provider sync still records cancellation locally and keeps the tool cancelled."""
+    from livekit.agents.voice.tool_executor import _RunningTasks
+
+    updated = asyncio.Event()
+
+    class ToolAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="test")
+
+        @function_tool(flags=ToolFlag.CANCELLABLE)
+        async def lookup(self, ctx: RunContext) -> str:
+            """Look something up."""
+            await ctx.update("booking reference ABC123 submitted")
+            updated.set()
+            await asyncio.Event().wait()
+            return "found it"
+
+    model = FakeRealtimeModel(capabilities=fake_capabilities())
+    session = AgentSession(llm=model)
+    session.output.audio = FakeAudioOutput()
+    updates: list[Any] = []
+    session.on("tool_execution_updated", lambda ev: updates.append(ev.update))
+    agent = ToolAgent()
+    await session.start(agent)
+    try:
+        rt_session = model.active_session
+        session.generate_reply()
+        while not rt_session._reply_futs:
+            await asyncio.sleep(0)
+        _start_realtime_tool_reply(rt_session, with_message=False)
+
+        await asyncio.wait_for(updated.wait(), timeout=SESSION_TIMEOUT)
+        for _ in range(100):
+            if any(
+                "booking reference ABC123 submitted" in output
+                for output in _history_outputs(session.history)
+            ):
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError("booking reference update never landed in history")
+
+        rt_session.update_error = RuntimeError("realtime chat context update failed")
+        running = _RunningTasks[session]["1"]
+        await running.executor.cancel("1")
+
+        assert _ended_statuses(updates) == ["cancelled"]
+        for chat_ctx in (session.history, agent.chat_ctx):
+            _assert_cancelled_final_pair(
+                chat_ctx, "1", preserved=["booking reference ABC123 submitted"]
+            )
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+async def test_close_skips_realtime_sync_when_cancelled_tool_records_final_pair() -> None:
+    """Closing skips the provider sync; the `_final` cancellation still lands locally."""
+    updated = asyncio.Event()
+
+    class ToolAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="test")
+
+        @function_tool(flags=ToolFlag.CANCELLABLE)
+        async def lookup(self, ctx: RunContext) -> str:
+            """Look something up."""
+            await ctx.update("booking reference ABC123 submitted")
+            updated.set()
+            await asyncio.Event().wait()
+            return "found it"
+
+    model = FakeRealtimeModel(capabilities=fake_capabilities())
+    session = AgentSession(llm=model)
+    session.output.audio = FakeAudioOutput()
+    updates: list[Any] = []
+    session.on("tool_execution_updated", lambda ev: updates.append(ev.update))
+    agent = ToolAgent()
+    await session.start(agent)
+    rt_session = model.active_session
+    session.generate_reply()
+    while not rt_session._reply_futs:
+        await asyncio.sleep(0)
+    _start_realtime_tool_reply(rt_session, with_message=False)
+
+    await asyncio.wait_for(updated.wait(), timeout=SESSION_TIMEOUT)
+    for _ in range(100):
+        if any(
+            "booking reference ABC123 submitted" in output
+            for output in _history_outputs(session.history)
+        ):
+            break
+        await asyncio.sleep(0.05)
+    else:
+        raise AssertionError("booking reference update never landed in history")
+
+    synced_before_close = [
+        item.call_id for item in rt_session.chat_ctx.items if item.type == "function_call_output"
+    ]
+    await asyncio.wait_for(session.aclose(), timeout=SESSION_TIMEOUT)
+    await model.aclose()
+
+    assert _ended_statuses(updates) == ["cancelled"]
+    for chat_ctx in (session.history, agent.chat_ctx):
+        _assert_cancelled_final_pair(
+            chat_ctx, "1", preserved=["booking reference ABC123 submitted"]
+        )
+    synced_after_close = [
+        item.call_id for item in rt_session.chat_ctx.items if item.type == "function_call_output"
+    ]
+    assert "1_final" not in synced_after_close
+    assert synced_after_close == synced_before_close
+
+
+async def test_close_skips_realtime_sync_when_tool_finishes_normally() -> None:
+    """A tool that returns during close still records locally without a provider sync."""
+    updated = asyncio.Event()
+
+    class ToolAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="test")
+
+        @function_tool
+        async def lookup(self, ctx: RunContext) -> str:
+            """Look something up."""
+            await ctx.update("working")
+            updated.set()
+            await asyncio.sleep(TOOL_DURATION)
+            return "found it"
+
+    model = FakeRealtimeModel(capabilities=fake_capabilities())
+    session = AgentSession(llm=model)
+    session.output.audio = FakeAudioOutput()
+    updates: list[Any] = []
+    session.on("tool_execution_updated", lambda ev: updates.append(ev.update))
+    agent = ToolAgent()
+    await session.start(agent)
+    rt_session = model.active_session
+    session.generate_reply()
+    while not rt_session._reply_futs:
+        await asyncio.sleep(0)
+    _start_realtime_tool_reply(rt_session, with_message=False)
+
+    await asyncio.wait_for(updated.wait(), timeout=SESSION_TIMEOUT)
+    for _ in range(100):
+        if any("working" in output for output in _history_outputs(session.history)):
+            break
+        await asyncio.sleep(0.05)
+    else:
+        raise AssertionError("progress update never landed in history")
+
+    await asyncio.wait_for(session.aclose(), timeout=SESSION_TIMEOUT)
+    await model.aclose()
+
+    assert _ended_statuses(updates) == ["done"]
+    for chat_ctx in (session.history, agent.chat_ctx):
+        [final] = _outputs(chat_ctx, "1_final")
+        assert "found it" in final.output
+    assert _outputs(rt_session.chat_ctx, "1_final") == []
+
+
+async def test_finished_tool_records_history_when_realtime_chat_ctx_update_fails() -> None:
+    """A failed provider sync still records a finished tool's `_final` pair in history."""
+    updated = asyncio.Event()
+    release = asyncio.Event()
+
+    class ToolAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="test")
+
+        @function_tool
+        async def lookup(self, ctx: RunContext) -> str:
+            """Look something up."""
+            await ctx.update("working")
+            updated.set()
+            await release.wait()
+            return "found it"
+
+    model = FakeRealtimeModel(capabilities=fake_capabilities())
+    session = AgentSession(llm=model)
+    session.output.audio = FakeAudioOutput()
+    agent = ToolAgent()
+    await session.start(agent)
+    try:
+        rt_session = model.active_session
+        session.generate_reply()
+        while not rt_session._reply_futs:
+            await asyncio.sleep(0)
+        _start_realtime_tool_reply(rt_session, with_message=False)
+
+        await asyncio.wait_for(updated.wait(), timeout=SESSION_TIMEOUT)
+        for _ in range(100):
+            if any("working" in output for output in _history_outputs(session.history)):
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError("progress update never landed in history")
+
+        rt_session.update_error = RuntimeError("realtime chat context update failed")
+        release.set()
+        for _ in range(100):
+            if _outputs(session.history, "1_final"):
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError("finished tool output never landed in history")
+
+        [final] = _outputs(session.history, "1_final")
+        assert "found it" in final.output
+    finally:
+        await session.aclose()
+        await model.aclose()
 
 
 # --- running tool placeholders in the LLM context -----------------------------------
