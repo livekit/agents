@@ -491,7 +491,7 @@ mod playout_finish_lost {
             Input::Advance { ms: Millis(1_500) },
             Input::PlayoutProgressed { segment: Ref::new(0), ms: Millis(10_000) },
             Input::PlayoutFinishLost { segment: Ref::new(0) },
-            Input::Advance { ms: Millis(2_100) },
+            Input::Advance { ms: Millis(5_100) },
         ];
         let run = simulate(async {
             let mut run = Run::start(&Setup::default(), 0, Default::default()).await;
@@ -885,6 +885,206 @@ mod speculative_segment_takes_current_output {
             assert_eq!(shown, "Words synthesised ahead.");
             let outcome = finish(run, Outcome::default()).await;
             assert!(outcome.failures.is_empty(), "{:#?}", outcome.failures);
+        });
+    }
+}
+
+mod paused_output_stops_the_finish_deadline {
+    //! The time the session holds an output paused does not count toward its lost-finish deadline.
+    use lk_agents_abi::{ChatItem, Role};
+    use lk_agents_fuzz::drive::{Run, Setup, simulate};
+    use lk_agents_fuzz::input::{AgentText, Confidence, Count, Input, Millis, Ref, SayInput};
+    use lk_agents_voice::events::SessionEvent;
+
+    /// A line of `audio_ms` said and handed to the voice whole.
+    fn said(audio_ms: u32) -> Vec<Input> {
+        vec![
+            Input::Advance { ms: Millis(100) },
+            Input::Say {
+                text: AgentText("A long answer.".into()),
+                input: SayInput::Audio,
+                allow: None,
+                to_ctx: true,
+            },
+            Input::FeedAudio { stream: Ref::new(0), chunks: Count(audio_ms / 10) },
+            Input::FeedEnd { stream: Ref::new(0) },
+        ]
+    }
+
+    /// The person's sound with no words, long enough to pause the agent: the pause is lifted
+    /// `false_interruption_timeout` (2 s) after it ends.
+    fn noise() -> [Input; 5] {
+        [
+            Input::VadStart { vad: Ref::new(0), speech_ms: Millis(100) },
+            Input::Advance { ms: Millis(100) },
+            Input::VadInference {
+                vad: Ref::new(0),
+                probability: Confidence(90),
+                speaking: true,
+                duration: Millis(800),
+            },
+            Input::Advance { ms: Millis(500) },
+            Input::VadEnd { vad: Ref::new(0), silence_ms: Millis(250) },
+        ]
+    }
+
+    /// The speaker plays `ms` more of the line; `finishes` reports its end.
+    fn plays(ms: u64, finishes: bool) -> Vec<Input> {
+        let segment = Ref::new(0);
+        let mut inputs = vec![
+            Input::Advance { ms: Millis(ms) },
+            Input::PlayoutProgressed { segment, ms: Millis(ms) },
+        ];
+        if finishes {
+            inputs.push(Input::PlayoutFinished { segment });
+            inputs.push(Input::Advance { ms: Millis(100) });
+        }
+        inputs
+    }
+
+    /// Whether each line the agent's history took was flagged cut off.
+    fn lines_cut(inputs: Vec<Vec<Input>>) -> Vec<bool> {
+        let setup = Setup { stt: true, vad: true, pausable_output: true, ..Setup::default() };
+        let run = simulate(async {
+            let mut run = Run::start(&setup, 0, Default::default()).await;
+            for input in inputs.iter().flatten() {
+                run.apply(input).await;
+            }
+            run
+        });
+        run.record
+            .host_view()
+            .events()
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                SessionEvent::ConversationItemAdded { item, .. } => match item.as_ref() {
+                    ChatItem::Message(m) if m.role == Role::Assistant => Some(m.interrupted),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    // Catches: a reply handed to an output paused for longer than its audio plus the lost-finish
+    // margin failed with "playback report timed out", never played.
+    #[test]
+    fn a_reply_handed_to_a_paused_output_plays_when_the_pause_is_lifted() {
+        let cut = lines_cut(vec![
+            said(1_000),
+            noise().into(),
+            vec![Input::Advance { ms: Millis(1_500) }],
+            noise().into(),
+            vec![
+                Input::Advance { ms: Millis(2_100) },
+                Input::PlayoutStarted { segment: Ref::new(0) },
+            ],
+            plays(1_000, true),
+        ]);
+        assert_eq!(cut, [false]);
+    }
+
+    // Catches: the pause before a reply's first audio used up part of the lost-finish deadline, so
+    // the reply was cut part way and its whole text kept with the cut-off flag.
+    #[test]
+    fn a_reply_that_waited_out_a_pause_plays_to_its_end() {
+        let cut = lines_cut(vec![
+            said(3_000),
+            noise().into(),
+            vec![
+                Input::Advance { ms: Millis(2_100) },
+                Input::PlayoutStarted { segment: Ref::new(0) },
+            ],
+            plays(1_500, false),
+            plays(1_500, true),
+        ]);
+        assert_eq!(cut, [false]);
+    }
+
+    // Catches: a line resumed after a false interruption lost its tail to the same deadline.
+    #[test]
+    fn a_line_resumed_after_a_false_interruption_plays_to_its_end() {
+        let cut = lines_cut(vec![
+            said(4_000),
+            vec![
+                Input::Advance { ms: Millis(100) },
+                Input::PlayoutStarted { segment: Ref::new(0) },
+            ],
+            plays(3_100, false),
+            noise().into(),
+            vec![Input::Advance { ms: Millis(2_100) }],
+            plays(900, true),
+        ]);
+        assert_eq!(cut, [false]);
+    }
+
+    // Pins: the deadline runs on after the resume, so a finish never reported is still lost.
+    #[test]
+    fn a_finish_lost_after_the_resume_is_still_caught() {
+        let cut = lines_cut(vec![
+            said(4_000),
+            vec![
+                Input::Advance { ms: Millis(100) },
+                Input::PlayoutStarted { segment: Ref::new(0) },
+            ],
+            plays(3_100, false),
+            noise().into(),
+            vec![Input::Advance { ms: Millis(2_100) }],
+            plays(900, false),
+            vec![
+                Input::PlayoutFinishLost { segment: Ref::new(0) },
+                Input::Advance { ms: Millis(5_000) },
+            ],
+        ]);
+        assert_eq!(cut, [true]);
+    }
+
+    // Catches: an output that started later than the lost-finish margin had its reply failed as
+    // never played.
+    #[test]
+    fn a_line_that_starts_late_plays_whole() {
+        let cut = lines_cut(vec![
+            said(1_000),
+            vec![
+                Input::Advance { ms: Millis(3_500) },
+                Input::PlayoutStarted { segment: Ref::new(0) },
+            ],
+            plays(1_000, true),
+        ]);
+        assert_eq!(cut, [false]);
+    }
+
+    // Catches: an output that reports no progress had its reply failed when its finish came later
+    // than the audio plus the margin.
+    #[test]
+    fn a_finish_later_than_the_audio_is_not_cut_without_progress() {
+        let cut = lines_cut(vec![
+            said(1_000),
+            vec![
+                Input::Advance { ms: Millis(100) },
+                Input::PlayoutStarted { segment: Ref::new(0) },
+                Input::Advance { ms: Millis(4_000) },
+                Input::PlayoutFinished { segment: Ref::new(0) },
+                Input::Advance { ms: Millis(100) },
+            ],
+        ]);
+        assert_eq!(cut, [false]);
+    }
+
+    // Pins: an output that reports nothing after the hand-over ends the speech at its audio plus
+    // 5 s, and not before.
+    #[test]
+    fn an_output_that_reports_nothing_ends_the_speech_at_its_audio_and_the_margin() {
+        let setup = Setup { stt: true, vad: true, pausable_output: true, ..Setup::default() };
+        simulate(async {
+            let mut run = Run::start(&setup, 0, Default::default()).await;
+            // handed over at 0.1 s, so due at 6.1 s
+            for input in said(1_000).iter().chain(&[Input::Advance { ms: Millis(5_900) }]) {
+                run.apply(input).await;
+            }
+            assert!(!run.record.host_view().speeches()[0].is_done(), "ended before its limit");
+            run.apply(&Input::Advance { ms: Millis(200) }).await;
+            assert!(run.record.host_view().speeches()[0].is_done(), "outlived its limit");
         });
     }
 }

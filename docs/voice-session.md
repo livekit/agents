@@ -519,8 +519,9 @@ capture holds nothing the output must report, so the output, and every link of
 its chain, stays usable for the next speech.
 
 Playback completion waits are bounded by the delivered audio duration and a
-transport allowance. A missing completion report cannot hold the speech or
-session open indefinitely, and a timeout does not count unreported audio as heard.
+transport allowance, not counting time the session holds the output paused. A
+missing completion report cannot hold the speech or session open indefinitely,
+and a timeout does not count unreported audio as heard.
 
 After `clear_buffer`, the output keeps the cut segment until its sink reports
 `on_playback_finished` for it, since the old audio may still be playing. A sink

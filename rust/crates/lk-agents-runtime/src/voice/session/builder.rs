@@ -227,6 +227,7 @@ impl DriverBuilder {
     ) -> Self {
         let view = lk_agents_voice::agent_session::SessionView {
             launch_holds: Default::default(),
+            paused: None,
             config: config.clone(),
             agent: agent.clone(),
             agent_scope: 0,
