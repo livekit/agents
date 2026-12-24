@@ -905,12 +905,16 @@ async def test_a_working_task_correction_keeps_the_original_call_as_the_only_res
 async def test_a_forwarded_voice_answer_is_not_reasked_when_the_agent_returns(peer: Peer) -> None:
     """Native answer forwarding clears presentation even while the remote task keeps working."""
     peer.question = "Which date?"
+    pending: list[str] = []
 
     def frontend(history: ChatContext) -> str | FunctionToolCall:
         if (last_input(history) or "").startswith("Ask the person this"):
             return "Which date?"
         calls = [item for item in history.items if item.type == "function_call"]
         if latest_human(history) == "Any news?":
+            pending.extend(
+                item.output for item in history.items if item.type == "function_call_output"
+            )
             return "The Friday search is still running."
         if latest_human(history) == "Friday":
             if not any("Friday" in item.arguments for item in calls):
@@ -974,6 +978,8 @@ async def test_a_forwarded_voice_answer_is_not_reasked_when_the_agent_returns(pe
         await session.generate_reply(user_input="Any news?")
         await session.wait_for_idle()
         assert said(session, "The Friday search is still running.")
+        assert "Remote task remote-task is running" in pending[0]
+        assert "Which date?" not in pending[0]
         assert (
             sum(
                 item.type == "message"
@@ -1435,6 +1441,68 @@ async def test_a_result_that_arrives_during_the_persons_turn_is_in_the_reply_to_
         else:
             assert not announced
         assert sum(isinstance(event.update, ToolCallEnded) for event in updates) == 1
+
+
+async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(peer: Peer) -> None:
+    """The person cuts a question off and says "go on": the record has only the words they heard,
+    so without the question on its call the model makes up the rest."""
+    questions = ["A room is 90 dollars, or 120 with breakfast. Which one?", "For how many nights?"]
+    turns = 0
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any]]:
+        nonlocal turns
+        turns += 1
+        done = turns > len(questions)
+        text = "Booked" if done else questions[turns - 1]
+        task = travel_task(message, "hotel", text, completed=done)[0]["task"]
+        task["status"]["message"]["messageId"] = f"hotel-{turns}"
+        peer.task_snapshot = task
+        return [{"task": {**task, "status": {"state": "TASK_STATE_WORKING"}}}, {"task": task}]
+
+    peer.events = events
+    read: dict[str, str] = {}
+
+    def desk(history: ChatContext) -> str | FunctionToolCall:
+        head, _ = instruction(history)
+        if head.startswith(("Ask the person", "Present ")):
+            return "A room is 90 dollars"
+        said = latest_human(history) or ""
+        calls = [item for item in history.items if item.type == "function_call"]
+        outputs = [item.output for item in history.items if item.type == "function_call_output"]
+        if not calls:
+            return tool_call("travel", request=said)
+        if said.startswith("Go on"):
+            read[said] = outputs[0]
+            return "Okay."
+        if len(calls) == ["Book a room", "With breakfast", "Two nights"].index(said):
+            return tool_call("travel", request=said, task_id="hotel")
+        return "One moment."
+
+    async with VoiceSession(
+        context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help with travel.",
+                tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+                llm=FakeLLM(desk),
+            )
+        )
+        for n, said_next in enumerate(["Book a room", "With breakfast", "Two nights"], 1):
+            await session.generate_reply(user_input=said_next)
+
+            def presented(expected: int = n) -> bool:
+                return assistant_replies(session).count("A room is 90 dollars") == expected
+
+            await until(presented, "the question or the result was not presented")
+            await session.wait_for_idle()
+            await session.generate_reply(user_input=f"Go on {n}")
+
+    first, second, last = read["Go on 1"], read["Go on 2"], read["Go on 3"]
+    assert "Remote task hotel is running" in first and questions[0] in first
+    assert questions[1] in second and questions[0] not in second
+    assert last == "Booked"
 
 
 async def test_an_unheard_progress_announcement_is_withdrawn_when_its_question_arrives(

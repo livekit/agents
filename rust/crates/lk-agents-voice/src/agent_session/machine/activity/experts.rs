@@ -9,8 +9,8 @@ use crate::experts::{ExpertTool, Floor, PendingRequest, Presentation, Resolution
 use crate::generation::ReplySource;
 use crate::tool_executor::{CallId, Delivery, HostedTool, ToolOutcome, answer};
 use crate::trace::InterruptCause;
-use lk_agents_abi::llm::tool_executor::ASK_IN_OWN_WORDS;
-use lk_agents_abi::{ChatContext, ChatItem, ChatMessage, Ts};
+use lk_agents_abi::llm::tool_executor::{ASK_IN_OWN_WORDS, WAITING_PREFIX};
+use lk_agents_abi::{ChatContext, ChatItem, ChatMessage, FunctionCallOutput, Ts};
 use lk_agents_core::delegation::remote::facts::IDS_ARE_NOT_SPOKEN;
 use lk_agents_core::markup::ChatMessageExt;
 use serde_json::json;
@@ -157,11 +157,13 @@ impl VoiceDriver {
         request: &lk_agents_abi::session::InputRequestRef,
     ) -> bool {
         let consumed = self.session.experts.response_queued(request);
-        if consumed {
-            let at = self.step.now.saturating_add(FOLLOW_UP_WAIT);
-            self.set_deadline(crate::agent_session::effects::Timer::ExpertFollowUp, at);
+        if consumed.is_empty() {
+            return false;
         }
-        consumed
+        self.record_questions(consumed.iter().map(|request| (request.output_id.as_str(), None)));
+        let at = self.step.now.saturating_add(FOLLOW_UP_WAIT);
+        self.set_deadline(crate::agent_session::effects::Timer::ExpertFollowUp, at);
+        true
     }
 
     /// The answered task stayed silent: other tasks' questions no longer wait for it.
@@ -222,6 +224,9 @@ impl VoiceDriver {
                     self.say_exact(now, text, call);
                 }
                 Presentation::Questions(questions) => {
+                    self.record_questions(
+                        questions.iter().map(|q| (q.output_id.as_str(), Some(q.question.as_str()))),
+                    );
                     let verbatim = questions.iter().any(|q| q.verbatim);
                     let speech = match questions.as_slice() {
                         [q] if q.verbatim => self.say_tool_text(now, q.question.clone(), outside),
@@ -292,6 +297,35 @@ impl VoiceDriver {
                     self.present_outcomes(now, &outputs);
                 }
             }
+        }
+    }
+
+    /// Keep the full question on its call even if speech is cut short. Once a response
+    /// is queued, restore the running fact while the expert works on the answer.
+    fn record_questions<'a>(
+        &mut self,
+        questions: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    ) {
+        let waiting = format!("\n{WAITING_PREFIX}");
+        let mut outputs = Vec::new();
+        for (id, question) in questions {
+            let Some(entry) = self.session.chat_ctx.entry(id) else { continue };
+            let ChatItem::FunctionCallOutput(output) = &entry.item else { continue };
+            let fact =
+                output.output.split_once(&waiting).map_or(output.output.as_str(), |(fact, _)| fact);
+            let text = match question {
+                Some(question) => format!("{fact}{waiting}{question}"),
+                None => fact.to_owned(),
+            };
+            if output.output != text {
+                outputs.push(ChatItem::FunctionCallOutput(FunctionCallOutput {
+                    output: text,
+                    ..output.clone()
+                }));
+            }
+        }
+        if !outputs.is_empty() {
+            self.replace_items(outputs);
         }
     }
 

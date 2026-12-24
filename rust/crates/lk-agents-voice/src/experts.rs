@@ -834,7 +834,8 @@ impl Experts {
 
     /// A checkpointed outgoing operation owns this exact response. It is no longer a
     /// promptable question; this says nothing about peer acceptance or output delivery.
-    pub fn response_queued(&mut self, reference: &InputRequestRef) -> bool {
+    /// Returns the calls whose pending output no longer needs the question.
+    pub fn response_queued(&mut self, reference: &InputRequestRef) -> Vec<PendingRequest> {
         let waiting: Vec<_> = self
             .delegations
             .iter()
@@ -849,14 +850,13 @@ impl Experts {
                 })
             })
             .collect();
-        let consumed = !waiting.is_empty();
-        for request in waiting {
-            self.answer(&request)
+        for request in &waiting {
+            self.answer(request)
                 .expect("the exact waiting occurrence was checked in this transition");
         }
         self.responses.remove(reference);
         self.prompted_responses.remove(reference);
-        consumed
+        waiting
     }
 
     /// An eligible agent gets one normal planning turn for responses retained while it was away.
