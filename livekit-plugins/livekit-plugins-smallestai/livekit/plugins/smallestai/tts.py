@@ -19,6 +19,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -31,6 +32,7 @@ from livekit.agents import (
     APITimeoutError,
     LanguageCode,
     create_api_error_from_http,
+    tokenize,
     tts,
     utils,
 )
@@ -52,6 +54,69 @@ SMALLEST_WS_URL = "wss://api.smallest.ai/waves/v1/tts/live"
 # (see _run), so a too-short value costs a truncated tail, not a corrupted response.
 _CONTINUATIONS_IDLE_TIMEOUT = 0.6
 
+_SENTENCE_END = re.compile(r"[.!?]+[\"')\]]*\s")
+_CLAUSE_END = re.compile(r"[,;:—]\s")
+
+
+class _EagerChunker:
+    """Turns an LLM token stream into speakable chunks for ``auto_mode``.
+
+    The first chunk is released early so audio can start sooner: at the first sentence
+    end, or at the first clause break (``,`` ``;`` ``:`` or an em dash) once it holds
+    ``first_chunk_min_chars``. A first sentence with no punctuation is cut at a word
+    boundary once it reaches ``first_chunk_max_chars``. After that, text goes out one
+    sentence at a time, each at least ``min_chunk_chars`` long, and run-on text is cut at
+    a word boundary at ``max_chunk_chars``. Punctuation only counts once whitespace follows it,
+    so decimals and thousands separators ("3.5", "1,000") are never split. Continuations
+    carry prosody across chunks, so an early first chunk still sounds continuous.
+    """
+
+    def __init__(
+        self,
+        *,
+        first_chunk_min_chars: int,
+        first_chunk_max_chars: int = 60,
+        min_chunk_chars: int = 20,
+        max_chunk_chars: int = 150,
+    ) -> None:
+        self._first_min = first_chunk_min_chars
+        self._first_max = first_chunk_max_chars
+        self._min = min_chunk_chars
+        self._max = max_chunk_chars
+        self._buf = ""
+        self._sent_first = False
+
+    def push(self, text: str) -> list[str]:
+        self._buf += text
+        out: list[str] = []
+        while True:
+            cut = self._next_cut()
+            if cut is None:
+                return out
+            chunk, self._buf = self._buf[:cut].strip(), self._buf[cut:]
+            if chunk:
+                out.append(chunk)
+                self._sent_first = True
+
+    def flush(self) -> str:
+        chunk, self._buf = self._buf.strip(), ""
+        return chunk
+
+    def _next_cut(self) -> int | None:
+        for m in _SENTENCE_END.finditer(self._buf):
+            if not self._sent_first or m.end() >= self._min:
+                return m.end()
+        if not self._sent_first:
+            for m in _CLAUSE_END.finditer(self._buf):
+                if m.end() >= self._first_min:
+                    return m.end()
+        cap = self._max if self._sent_first else self._first_max
+        if len(self._buf) >= cap:
+            space = self._buf.rfind(" ", 0, cap)
+            if space > 0:
+                return space + 1
+        return None
+
 
 @dataclass
 class _TTSOptions:
@@ -66,8 +131,15 @@ class _TTSOptions:
     word_timestamps: bool
     max_buffer_flush_ms: int
     use_continuations: bool
-    max_buffer_delay_ms: int
+    # None means "not explicitly set": resolved against `auto_mode` at payload-build time
+    # (see `_resolve_max_buffer_delay_ms`) so toggling `auto_mode` later via
+    # `update_options` keeps picking the right mode-dependent default instead of being
+    # stuck with whichever default applied when the option was first resolved.
+    max_buffer_delay_ms: int | None
     pronunciation_dicts: list[str] | None
+    auto_mode: bool
+    sentence_tokenizer: tokenize.SentenceTokenizer | None
+    first_chunk_min_chars: int
     base_url: str
     ws_url: str
 
@@ -87,8 +159,11 @@ class TTS(tts.TTS):
         word_timestamps: bool = False,
         max_buffer_flush_ms: int = 0,
         use_continuations: bool = True,
-        max_buffer_delay_ms: int = 3000,
+        max_buffer_delay_ms: NotGivenOr[int] = NOT_GIVEN,
         pronunciation_dicts: list[str] | None = None,
+        auto_mode: bool = False,
+        sentence_tokenizer: NotGivenOr[tokenize.SentenceTokenizer] = NOT_GIVEN,
+        first_chunk_min_chars: int = 25,
         base_url: str = SMALLEST_BASE_URL,
         ws_url: str = SMALLEST_WS_URL,
         http_session: aiohttp.ClientSession | None = None,
@@ -137,12 +212,26 @@ class TTS(tts.TTS):
                 set False to fall back to the legacy protocol.
             max_buffer_delay_ms: Upper bound (0-5000ms) on how long the server holds a
                 buffered fragment waiting for a clean sentence boundary before speaking it
-                anyway. Only applies when ``use_continuations`` is True. Defaults to 3000ms
-                (the server default).
+                anyway. Only applies when ``use_continuations`` is True. Defaults to 0 when
+                ``auto_mode`` is on (whole sentences are sent, so nothing needs holding) and
+                to 3000ms (the server default) otherwise.
             pronunciation_dicts: IDs of pronunciation dictionaries (created via the
                 Smallest AI ``/pronunciation-dicts`` endpoint) to apply during synthesis,
                 overriding how specific words are pronounced. Applies to both HTTP
                 synthesize() and WebSocket streaming.
+            auto_mode: Split the LLM token stream into sentences in the plugin and send each
+                sentence as one continuation fragment, so the server can speak it right away
+                without holding text back to find a sentence boundary. Only applies when
+                ``use_continuations`` is True. Defaults to False (the server's own
+                sentence-boundary buffering, via ``max_buffer_delay_ms``); set True to opt in.
+            sentence_tokenizer: Optional LiveKit sentence tokenizer for ``auto_mode`` (for
+                example ``tokenize.blingfire.SentenceTokenizer()``, which is what the
+                ElevenLabs plugin uses). By default the plugin's own chunker is used: it
+                sends the first chunk early (first sentence end, or first clause break once
+                ``first_chunk_min_chars`` long) and whole sentences after that, which starts
+                audio sooner than a lookahead sentence tokenizer.
+            first_chunk_min_chars: Minimum length of an early first chunk cut at a clause
+                break, for the default ``auto_mode`` chunker. Defaults to 25.
             base_url: Base URL for the Smallest AI HTTP API.
             ws_url: WebSocket URL for low-latency streaming synthesis.
             http_session: An existing aiohttp ClientSession to use.
@@ -180,8 +269,11 @@ class TTS(tts.TTS):
             word_timestamps=word_timestamps,
             max_buffer_flush_ms=max_buffer_flush_ms,
             use_continuations=use_continuations,
-            max_buffer_delay_ms=max_buffer_delay_ms,
+            max_buffer_delay_ms=max_buffer_delay_ms if is_given(max_buffer_delay_ms) else None,
             pronunciation_dicts=list(pronunciation_dicts) if pronunciation_dicts else None,
+            auto_mode=auto_mode,
+            sentence_tokenizer=sentence_tokenizer if is_given(sentence_tokenizer) else None,
+            first_chunk_min_chars=first_chunk_min_chars,
             base_url=base_url,
             ws_url=ws_url,
         )
@@ -237,6 +329,7 @@ class TTS(tts.TTS):
         use_continuations: NotGivenOr[bool] = NOT_GIVEN,
         max_buffer_delay_ms: NotGivenOr[int] = NOT_GIVEN,
         pronunciation_dicts: NotGivenOr[list[str] | None] = NOT_GIVEN,
+        auto_mode: NotGivenOr[bool] = NOT_GIVEN,
     ) -> None:
         """Update TTS options."""
         if is_given(model):
@@ -272,6 +365,8 @@ class TTS(tts.TTS):
             self._opts.pronunciation_dicts = (
                 list(pronunciation_dicts) if pronunciation_dicts else None
             )
+        if is_given(auto_mode):
+            self._opts.auto_mode = auto_mode
 
     def synthesize(
         self,
@@ -378,9 +473,11 @@ class SynthesizeStream(tts.SynthesizeStream):
         # server's alphanumeric/length constraints.
         context_id = request_id
         # opened: a fragment was sent under context_id. finalized: the closing
-        # (`continue: false`) fragment was sent. Used to detect an interrupted context
-        # (e.g. barge-in cancels this stream mid-way) so we can tell the server to drop it.
-        ctx_state = {"opened": False, "finalized": False}
+        # (`continue: false`) fragment was sent. finalized_at: when that happened (used by
+        # _recv_task to measure a drain window that starts *after* finalization). Used to
+        # detect an interrupted context (e.g. barge-in cancels this stream mid-way) so we
+        # can tell the server to drop it.
+        ctx_state: dict[str, Any] = {"opened": False, "finalized": False, "finalized_at": None}
 
         try:
             async with self._tts._pool.connection(timeout=self._conn_options.timeout) as ws:
@@ -471,31 +568,89 @@ class SynthesizeStream(tts.SynthesizeStream):
             payload["pronunciation_dicts"] = self._opts.pronunciation_dicts
         if self._opts.use_continuations:
             payload["context_id"] = context_id
-            payload["max_buffer_delay_ms"] = self._opts.max_buffer_delay_ms
+            payload["max_buffer_delay_ms"] = _resolve_max_buffer_delay_ms(self._opts)
         else:
             payload["max_buffer_flush_ms"] = self._opts.max_buffer_flush_ms
         return payload
 
     async def _send_task(
-        self, ws: aiohttp.ClientWebSocketResponse, context_id: str, ctx_state: dict[str, bool]
+        self, ws: aiohttp.ClientWebSocketResponse, context_id: str, ctx_state: dict[str, Any]
     ) -> bool:
         # Forward each token as it arrives (continuous streaming) instead of buffering
         # the whole segment, so the server can begin synthesis before the text is
         # complete. The flush sentinel (or end of input) closes the segment. Returns
         # whether any non-whitespace text was actually sent.
         sent_any = False
-        async for data in self._input_ch:
-            if isinstance(data, self._FlushSentinel):
-                break
-            if not data.strip():
-                continue
-            token_pkt = {**self._base_payload(context_id), "text": data, "continue": True}
-            if not self._opts.use_continuations:
-                token_pkt["flush"] = False
-            self._mark_started()
-            await ws.send_str(json.dumps(token_pkt))
-            sent_any = True
-            ctx_state["opened"] = True
+        if self._opts.use_continuations and self._opts.auto_mode:
+            # Chunk on the client, like the ElevenLabs plugin's auto_mode: buffer LLM
+            # tokens into sentences and send each whole sentence as one fragment. The
+            # server never has to wait for a boundary (max_buffer_delay_ms defaults to 0
+            # here), and it never synthesizes a word-sized fragment on its own.
+
+            async def _send_chunk(text: str) -> None:
+                nonlocal sent_any
+                if not text.strip():
+                    return
+                pkt = {**self._base_payload(context_id), "text": text + " ", "continue": True}
+                self._mark_started()
+                await ws.send_str(json.dumps(pkt))
+                sent_any = True
+                ctx_state["opened"] = True
+
+            if self._opts.sentence_tokenizer is not None:
+                sent_stream = self._opts.sentence_tokenizer.stream()
+
+                async def _feed() -> None:
+                    async for data in self._input_ch:
+                        if isinstance(data, self._FlushSentinel):
+                            break
+                        sent_stream.push_text(data)
+                    sent_stream.end_input()
+
+                async def _consume() -> None:
+                    async for ev in sent_stream:
+                        await _send_chunk(ev.token)
+
+                feed_task = asyncio.create_task(_feed())
+                consume_task = asyncio.create_task(_consume())
+                try:
+                    # Supervise both together: if push_text()/end_input() raises inside
+                    # _feed, sent_stream's channel never closes, so _consume would hang
+                    # forever waiting on it (and vice versa if _consume raises). Waiting
+                    # for the first exception - rather than just the one we happen to
+                    # await - cancels whichever side is still running and surfaces the
+                    # failure instead of leaving this turn open indefinitely.
+                    done, pending = await asyncio.wait(
+                        [feed_task, consume_task], return_when=asyncio.FIRST_EXCEPTION
+                    )
+                    for task in pending:
+                        await utils.aio.gracefully_cancel(task)
+                    for task in done:
+                        task.result()
+                finally:
+                    await utils.aio.gracefully_cancel(feed_task, consume_task)
+                    await sent_stream.aclose()
+            else:
+                chunker = _EagerChunker(first_chunk_min_chars=self._opts.first_chunk_min_chars)
+                async for data in self._input_ch:
+                    if isinstance(data, self._FlushSentinel):
+                        break
+                    for chunk in chunker.push(data):
+                        await _send_chunk(chunk)
+                await _send_chunk(chunker.flush())
+        else:
+            async for data in self._input_ch:
+                if isinstance(data, self._FlushSentinel):
+                    break
+                if not data.strip():
+                    continue
+                token_pkt = {**self._base_payload(context_id), "text": data, "continue": True}
+                if not self._opts.use_continuations:
+                    token_pkt["flush"] = False
+                self._mark_started()
+                await ws.send_str(json.dumps(token_pkt))
+                sent_any = True
+                ctx_state["opened"] = True
 
         # Only close when text was sent; an empty segment produces no `complete`, so
         # closing it would leave _recv_task waiting until the connection timeout.
@@ -505,13 +660,14 @@ class SynthesizeStream(tts.SynthesizeStream):
                 final_pkt["flush"] = True
             await ws.send_str(json.dumps(final_pkt))
             ctx_state["finalized"] = True
+            ctx_state["finalized_at"] = asyncio.get_event_loop().time()
         return sent_any
 
     async def _recv_task(
         self,
         ws: aiohttp.ClientWebSocketResponse,
         output_emitter: tts.AudioEmitter,
-        ctx_state: dict[str, bool],
+        ctx_state: dict[str, Any],
     ) -> bool:
         """Returns whether completion was protocol-confirmed (safe to reuse the pooled
         connection) — always True for legacy, never True for continuations, which has
@@ -549,19 +705,35 @@ class SynthesizeStream(tts.SynthesizeStream):
         # server still warming up, not silence after completion - keep polling (bounded
         # by the same rolling `inactivity_deadline`) until either audio shows up or the
         # deadline raises a real timeout, instead of returning a silent empty segment.
+        # See `_is_drained` for how "finalized" vs. "actually drained" is told apart.
         event_loop = asyncio.get_event_loop()
         inactivity_deadline = event_loop.time() + self._conn_options.timeout
         received_chunk = False
+        last_event_time = event_loop.time()
         while True:
+            now = event_loop.time()
+            finalized_at = ctx_state["finalized_at"]
+            if _is_drained(
+                received_chunk=received_chunk,
+                finalized_at=finalized_at,
+                last_event_time=last_event_time,
+                now=now,
+            ):
+                return False
+            wait_timeout = _drain_wait_timeout(
+                received_chunk=received_chunk,
+                finalized_at=finalized_at,
+                last_event_time=last_event_time,
+                now=now,
+            )
             try:
-                msg = await self._recv_one(ws, timeout=_CONTINUATIONS_IDLE_TIMEOUT)
+                msg = await self._recv_one(ws, timeout=wait_timeout)
             except asyncio.TimeoutError:
-                if ctx_state["finalized"] and received_chunk:
-                    return False
                 if event_loop.time() >= inactivity_deadline:
                     raise
                 continue
             inactivity_deadline = event_loop.time() + self._conn_options.timeout
+            last_event_time = event_loop.time()
             status, _ = self._parse_status_event(msg, output_emitter)
             if status == "chunk":
                 received_chunk = True
@@ -615,6 +787,45 @@ class SynthesizeStream(tts.SynthesizeStream):
             )
             raise APIConnectionError("SmallestAI TTS error")
         return status, event
+
+
+def _is_drained(
+    *, received_chunk: bool, finalized_at: float | None, last_event_time: float, now: float
+) -> bool:
+    """Whether a continuations context can be considered fully drained.
+
+    Not "any idle timeout after finalization" - a full ``_CONTINUATIONS_IDLE_TIMEOUT`` of
+    silence must have elapsed since the *later* of finalization and the last frame actually
+    received, so a wait that was already in flight when finalization happened gets topped up
+    instead of being credited retroactively (see the caller for the scenario this prevents).
+    """
+    return (
+        received_chunk
+        and finalized_at is not None
+        and now - max(finalized_at, last_event_time) >= _CONTINUATIONS_IDLE_TIMEOUT
+    )
+
+
+def _drain_wait_timeout(
+    *, received_chunk: bool, finalized_at: float | None, last_event_time: float, now: float
+) -> float:
+    """How long the next receive should wait, once eligible to drain.
+
+    Caps the wait at however much of the idle window is actually left, instead of always
+    waiting a full `_CONTINUATIONS_IDLE_TIMEOUT`: finalizing mid-poll shouldn't tack on an
+    extra, unneeded pause before `_is_drained` would next return True - the agent's next
+    speech segment is blocked on this task returning.
+    """
+    if finalized_at is None or not received_chunk:
+        return _CONTINUATIONS_IDLE_TIMEOUT
+    drain_deadline = max(finalized_at, last_event_time) + _CONTINUATIONS_IDLE_TIMEOUT
+    return max(0.0, min(_CONTINUATIONS_IDLE_TIMEOUT, drain_deadline - now))
+
+
+def _resolve_max_buffer_delay_ms(opts: _TTSOptions) -> int:
+    if opts.max_buffer_delay_ms is not None:
+        return opts.max_buffer_delay_ms
+    return 0 if opts.auto_mode else 3000
 
 
 def _to_smallest_options(opts: _TTSOptions) -> dict[str, Any]:
