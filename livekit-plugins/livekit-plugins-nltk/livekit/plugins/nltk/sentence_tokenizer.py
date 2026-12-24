@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import re
 from dataclasses import dataclass
 
 import nltk  # type: ignore
@@ -12,6 +13,20 @@ from livekit.agents import LanguageCode
 # https://www.nltk.org/_modules/nltk/tokenize/punkt.html
 # this code is using a whitespace to concatenate small sentences together
 # (languages such as Chinese and Japanese are not yet supported)
+
+
+# the lookbehind keeps the split linear on long whitespace runs
+_LINE_BREAK_RE = re.compile(r"(?<!\s)\s*\n\s*")
+
+
+def _split_sentences(text: str, language: str) -> list[str]:
+    # punkt never ends a sentence at a line break
+    return [
+        line
+        for sentence in nltk.tokenize.sent_tokenize(text, language)
+        for line in _LINE_BREAK_RE.split(sentence)
+        if line
+    ]
 
 
 @dataclass
@@ -45,7 +60,7 @@ class SentenceTokenizer(agents.tokenize.SentenceTokenizer):
 
     def tokenize(self, text: str, *, language: str | None = None) -> list[str]:
         config = self._sanitize_options(language=language)
-        sentences = nltk.tokenize.sent_tokenize(text, config.language)
+        sentences = _split_sentences(text, config.language)
         new_sentences = []
         buff = ""
         for sentence in sentences:
@@ -62,7 +77,7 @@ class SentenceTokenizer(agents.tokenize.SentenceTokenizer):
     def stream(self, *, language: str | None = None) -> agents.tokenize.SentenceStream:
         config = self._sanitize_options(language=language)
         return agents.tokenize.BufferedSentenceStream(
-            tokenizer=functools.partial(nltk.tokenize.sent_tokenize, language=config.language),
+            tokenizer=functools.partial(_split_sentences, language=config.language),
             min_token_len=self._config.min_sentence_len,
             min_ctx_len=self._config.stream_context_len,
         )
