@@ -258,6 +258,7 @@ fn info(turn: u64, transcript: &str) -> EndOfTurnInfo {
         late: false,
         snapshot: Default::default(),
         promoted: None,
+        stamped_at: None,
     }
 }
 

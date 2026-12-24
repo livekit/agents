@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Why an item exists. Carried on `ItemAdded`, in the trace, and on the record.
 #[derive(Debug, Clone, PartialEq, Eq, Vocabulary)]
 pub enum Source {
-    /// One per merged turn, stamped at the turn's onset.
+    /// One per merged turn, stamped when the turn is committed.
     UserTurn {
         turn: TurnId,
     },
