@@ -639,6 +639,7 @@ class LLM(llm.LLM):
             inference_class if is_given(inference_class) else self._opts.inference_class
         )
 
+        # Dynamically set the access token for the LiveKit Inference Gateway API
         self._client.api_key = create_access_token(self._opts.api_key, self._opts.api_secret)
         return LLMStream(
             self,

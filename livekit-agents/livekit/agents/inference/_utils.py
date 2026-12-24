@@ -43,6 +43,7 @@ HEADER_JOB_ID = "X-LiveKit-Job-ID"
 HEADER_AGENT_ID = "X-LiveKit-Agent-ID"
 HEADER_SESSION_ID = "X-LiveKit-Session-ID"
 HEADER_WORKER_TOKEN = "X-LiveKit-Worker-Token"
+# LiveKit Inference Gateway routing header names.
 HEADER_INFERENCE_PROVIDER = "X-LiveKit-Inference-Provider"
 HEADER_INFERENCE_PRIORITY = "X-LiveKit-Inference-Priority"
 HEADER_DEPLOYMENT_TAGS = "X-LiveKit-Deployment-Tags"
