@@ -24,7 +24,6 @@ async def entrypoint(ctx: JobContext) -> None:
 
     agent = Agent(
         instructions="You are a hotel concierge. Give guests short, practical answers.",
-        tools=[avatar.expression_tool()],  # enum comes from avatar.available_emotions
     )
     await session.start(agent=agent, room=ctx.room)
     session.generate_reply(instructions="Welcome the guest and ask how you can help.")
