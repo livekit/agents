@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -105,7 +105,10 @@ class MultiSpeakerAdapter(STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> SpeechEvent:
-        return await self._stt.recognize(buffer, language=language, conn_options=conn_options)
+        # retries are handled by STT.recognize on this adapter, don't multiply them
+        return await self._stt.recognize(
+            buffer, language=language, conn_options=replace(conn_options, max_retry=0)
+        )
 
     def stream(
         self,
@@ -127,7 +130,7 @@ class MultiSpeakerAdapterWrapper(RecognizeStream):
         language: NotGivenOr[str],
         conn_options: APIConnectOptions,
     ):
-        super().__init__(stt=stt, conn_options=conn_options)
+        super().__init__(stt=stt, conn_options=conn_options, num_channels=None)
         self._wrapped_stt = wrapped_stt
         self._language = language
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 from collections.abc import AsyncIterable
 from typing import TYPE_CHECKING, Any
@@ -36,6 +37,9 @@ class StreamAdapter(STT):
 
         # TODO(theomonnom): The segment_id needs to be populated!
         self._stt.on("metrics_collected", self._on_metrics_collected)
+        # the wrapped STT already emits metrics with its own label, model/provider and usage,
+        # which we forward above; don't emit a duplicate measurement from the adapter itself
+        self._recognize_metrics_needed = False
 
     @property
     def wrapped_stt(self) -> STT:
@@ -62,8 +66,11 @@ class StreamAdapter(STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> SpeechEvent:
+        # retries are handled by STT.recognize on this adapter, don't multiply them
         return await self._stt.recognize(
-            buffer=buffer, language=language, conn_options=conn_options
+            buffer=buffer,
+            language=language,
+            conn_options=dataclasses.replace(conn_options, max_retry=0),
         )
 
     def stream(
@@ -100,7 +107,9 @@ class StreamAdapterWrapper(RecognizeStream):
         language: NotGivenOr[str],
         conn_options: APIConnectOptions,
     ) -> None:
-        super().__init__(stt=stt, conn_options=DEFAULT_STREAM_ADAPTER_API_CONNECT_OPTIONS)
+        super().__init__(
+            stt=stt, conn_options=DEFAULT_STREAM_ADAPTER_API_CONNECT_OPTIONS, num_channels=None
+        )
         self._vad = vad
         self._wrapped_stt = wrapped_stt
         self._wrapped_stt_conn_options = conn_options

@@ -9,6 +9,11 @@ TurnDetectionMode = Literal["auto", "vad", "manual"]
 ConverseLanguages = Literal["en", "zh", "ja", "es", "pt", "fr", "de", "ko"]
 """Languages the agent can speak in a Converse (Duplex API) conversation."""
 
+RealtimeModels = Literal["realtime-1-mini"]
+
+RealtimeClock = Literal["input", "wall"]
+"""What paces the Realtime API's reply audio: the caller's audio or the wall clock."""
+
 OutputFormat = Literal["wav", "pcm", "mp3", "opus"]
 
 LatencyMode = Literal["normal", "balanced", "low"]

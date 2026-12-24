@@ -21,12 +21,7 @@ from livekit import rtc
 from .. import inference, llm, stt, tokenize, utils, vad
 from .._exceptions import APIError
 from ..inference.eot.base import MIN_SILENCE_DURATION_MS
-from ..inference.interruption import (
-    _AgentSpeechEndedSentinel,
-    _AgentSpeechStartedSentinel,
-    _OverlapSpeechEndedSentinel,
-    _OverlapSpeechStartedSentinel,
-)
+from ..inference.interruption import _TracedOverlapSpeechStartedEvent
 from ..language import LanguageCode
 from ..log import logger
 from ..stt import SpeechEvent
@@ -195,6 +190,7 @@ class RecognitionHooks(Protocol):
     def interruption_by_audio_activity_enabled(self, enabled: bool) -> None: ...
 
     def on_overlap_speech(self, ev: inference.OverlappingSpeechEvent) -> None: ...
+    def on_interruption_error(self, error: inference.InterruptionDetectionError) -> None: ...
     def on_backchannel_confirmed(self) -> None: ...
     def on_start_of_speech(self, ev: vad.VADEvent | None, speech_start_time: float) -> None: ...
     def on_vad_inference_done(self, ev: vad.VADEvent) -> None: ...
@@ -350,7 +346,7 @@ class AudioRecognition:
         endpointing: BaseEndpointing,
         stt: io.STTNode | None,
         vad: vad.VAD | None,
-        interruption_detection: inference.AdaptiveInterruptionDetector | None,
+        interruption_detection: inference.InterruptionDetector | None,
         turn_detection: TurnDetectionMode | None,
         stt_model: str | None = None,
         stt_provider: str | None = None,
@@ -381,6 +377,7 @@ class AudioRecognition:
         self._stt_turn_ended = False
 
         self._sample_rate: int | None = None
+        self._num_channels = 1
 
         # set on END_OF_SPEECH, cleared on START_OF_SPEECH; _speaking is its inverse.
         # exposed as an event so _wait_for_inactive can level-wait on it
@@ -634,7 +631,7 @@ class AudioRecognition:
             )
 
         if self._adaptive_interruption_active:
-            self._interruption_ch.send_nowait(_AgentSpeechStartedSentinel())  # type: ignore[union-attr]
+            self._interruption_ch.send_nowait(inference.AgentSpeechStartedEvent())  # type: ignore[union-attr]
 
         if self._speaking:
             self._on_start_of_overlap_speech(
@@ -668,7 +665,7 @@ class AudioRecognition:
             # close any unresolved overlap before resetting the detector
             self._on_end_of_overlap_speech(ended_at=ended_at, agent_ended=True)
 
-        self._interruption_ch.send_nowait(_AgentSpeechEndedSentinel())  # type: ignore[union-attr]
+        self._interruption_ch.send_nowait(inference.AgentSpeechEndedEvent())  # type: ignore[union-attr]
 
         self._overlap_open = False
 
@@ -732,13 +729,21 @@ class AudioRecognition:
         self._overlap_in_current_turn = True
         self._overlap_open = True
         self._transcript_gate_active = True
-        self._interruption_ch.send_nowait(  # type: ignore[union-attr]
-            _OverlapSpeechStartedSentinel(
+        event: inference.OverlapSpeechStartedEvent
+        if user_speaking_span is not None and isinstance(
+            self._interruption_detection, inference.AdaptiveInterruptionDetector
+        ):
+            event = _TracedOverlapSpeechStartedEvent(
                 speech_duration=speech_duration,
-                user_speaking_span=user_speaking_span,
+                started_at=started_at,
+                _user_speaking_span=user_speaking_span,
+            )
+        else:
+            event = inference.OverlapSpeechStartedEvent(
+                speech_duration=speech_duration,
                 started_at=started_at,
             )
-        )
+        self._interruption_ch.send_nowait(event)  # type: ignore[union-attr]
 
     def _on_end_of_speech(
         self,
@@ -784,7 +789,9 @@ class AudioRecognition:
                 user_speaking_span.set_attribute(trace_types.ATTR_IS_INTERRUPTION, "false")
 
         self._interruption_ch.send_nowait(  # type: ignore[union-attr]
-            _OverlapSpeechEndedSentinel(ended_at=ended_at or time.time(), agent_ended=agent_ended)
+            inference.OverlapSpeechEndedEvent(
+                ended_at=ended_at or time.time(), agent_ended=agent_ended
+            )
         )
 
     @property
@@ -883,6 +890,7 @@ class AudioRecognition:
         speech). VAD and the interruption channel always receive ``frame``.
         """
         self._sample_rate = frame.sample_rate
+        self._num_channels = frame.num_channels
         if self._stt_pipeline is not None:
             # a node that declared no timeline counts from this frame (see input_started_at)
             if self._stt_pipeline.input_started_at is None:
@@ -1065,7 +1073,7 @@ class AudioRecognition:
         return pipeline
 
     def _update_interruption_detection(
-        self, interruption_detection: inference.AdaptiveInterruptionDetector | None
+        self, interruption_detection: inference.InterruptionDetector | None
     ) -> None:
         self._flush_held_transcripts()
         self._interruption_detection = interruption_detection
@@ -1221,7 +1229,7 @@ class AudioRecognition:
                 if can_flush and self._stt_pipeline is not None:
                     self._stt_flush_requested = self._stt_pipeline.flush()
                 elif audio_detached and self._sample_rate:
-                    silence = utils.audio.silence_frame(0.2, self._sample_rate)
+                    silence = utils.audio.silence_frame(0.2, self._sample_rate, self._num_channels)
                     num_frames = max(0, int(math.ceil(stt_flush_duration / silence.duration)))
                     for _ in range(num_frames):
                         self._push_audio(silence)
@@ -2294,14 +2302,23 @@ class AudioRecognition:
     @utils.log_exceptions(logger=logger)
     async def _interruption_task(
         self,
-        interruption_detection: inference.AdaptiveInterruptionDetector,
+        interruption_detection: inference.InterruptionDetector,
         audio_input: AsyncIterable[inference.InterruptionDataFrameType],
         task: asyncio.Task[None] | None,
     ) -> None:
         if task is not None:
             await aio.cancel_and_wait(task)
 
-        stream = interruption_detection.stream()
+        try:
+            stream = interruption_detection.stream()
+        except Exception as exc:
+            if self._interruption_ch is audio_input:
+                self._hooks.on_interruption_error(
+                    inference.InterruptionDetectionError(
+                        label=interruption_detection.label, error=exc, recoverable=False
+                    )
+                )
+            return
 
         @utils.log_exceptions(logger=logger)
         async def _forward() -> None:

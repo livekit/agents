@@ -324,6 +324,39 @@ async def test_recognize_reports_usage_once() -> None:
     assert received[0].label == wrapped.label
 
 
+class _AlwaysFailingRecordingSTT(_RecordingSTT):
+    def __init__(self) -> None:
+        super().__init__()
+        self.attempts = 0
+
+    async def _recognize_impl(
+        self,
+        buffer: AudioBuffer,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        conn_options: APIConnectOptions = _CONN,
+    ) -> SpeechEvent:
+        self.attempts += 1
+        raise APIConnectionError("boom")
+
+
+async def test_recognize_does_not_multiply_retries() -> None:
+    wrapped = _AlwaysFailingRecordingSTT()
+    adapter = MultiSpeakerAdapter(stt=wrapped)
+    errors: list[Any] = []
+    adapter.on("error", errors.append)
+
+    with pytest.raises(APIConnectionError) as exc_info:
+        await adapter.recognize(
+            [_silence()], conn_options=APIConnectOptions(max_retry=2, retry_interval=0.0)
+        )
+
+    assert "failed to recognize speech after 3 attempts" in str(exc_info.value)
+    # max_retry + 1 attempts, not (max_retry + 1) ** 2
+    assert wrapped.attempts == 3
+    assert [e.recoverable for e in errors] == [True, True, False]
+
+
 async def test_stream_reports_usage_once() -> None:
     adapter, wrapped = _adapter()
     received: list[STTMetrics] = []

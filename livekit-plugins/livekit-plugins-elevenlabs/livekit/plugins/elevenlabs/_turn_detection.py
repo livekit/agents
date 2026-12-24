@@ -29,6 +29,10 @@ if TYPE_CHECKING:
     from .stt import STTOptions
 
 
+# the server's default end_of_turn_threshold
+TURN_END_THRESHOLD = 0.9
+
+
 class TurnDetection:
     """Guard forced segment commits and uncommitted partials using local VAD."""
 
@@ -170,6 +174,11 @@ class TurnDetection:
             self._start_partial_timeout()
         return text_changed
 
+    @property
+    def awaiting_final(self) -> bool:
+        """Whether a commit was seen whose final transcript has not been emitted yet."""
+        return bool(self._pending_commit_results)
+
     def on_committed_transcript(self, data: dict[str, Any], *, final_message_type: str) -> bool:
         """Return whether this final transcript is a suspected forced commit.
 
@@ -214,7 +223,7 @@ class TurnDetection:
             and not self._num_pending_client_commits
             and 34.0 <= self._audio_duration_since_commit <= 38.0
             and self._last_turn_probability is not None
-            and self._last_turn_probability < 0.9
+            and self._last_turn_probability < self._opts.resolved_end_of_turn_threshold
             and self._vad_speaking
         )
         if is_forced_commit and has_text:

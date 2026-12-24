@@ -357,11 +357,12 @@ def test_the_aligned_transcript_capability_follows_the_options(words: bool) -> N
 
 def test_model_and_provider() -> None:
     assert reson8.STT(api_key="k").provider == "Reson8"
-    assert reson8.STT(api_key="k").model == "resonant-1"
-    assert reson8.STT(api_key="k", model="rumble-2").model == "rumble-2"
+    assert reson8.STT(api_key="k").model == "rumble-2"
+    assert reson8.STT(api_key="k", model=None).model == "resonant-1"
+    assert reson8.STT(api_key="k", model="resonant-1").model == "resonant-1"
 
     biasing = BiasingOptions(custom_model_id="m1")
-    assert reson8.STT(api_key="k", biasing=biasing).model == "resonant-1"
+    assert reson8.STT(api_key="k", biasing=biasing).model == "rumble-2"
 
 
 def test_an_unlisted_model_is_sent_without_local_checks() -> None:

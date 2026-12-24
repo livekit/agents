@@ -107,6 +107,15 @@ _U3_PRO_MODELS = (
     "assemblyai-stt-3-7-realtime-agent",
 )
 
+# AssemblyAI retires these on 2027-02-01 and routes universal-streaming to a model it
+# advises against for voice agents.
+# UPDATE_ALL_INSTANCES(ASSEMBLYAI_RETIRING_STT): livekit-agents inference/stt.py
+_DEPRECATED_MODELS = (
+    "universal-streaming-english",
+    "universal-streaming-multilingual",
+    "universal-3-5-pro",
+)
+
 # Server-side cap on the number of steering codes, mirrored client-side so bad
 # input fails at construction/update time instead of as a websocket error.
 # AssemblyAI accepts at most 10 codes across all models (including Universal-3.6 Pro).
@@ -356,6 +365,17 @@ class STT(stt.STT):
                 "'u3-pro' is deprecated, use 'assemblyai-stt-3-7-realtime-agent' instead"
             )
             model = "assemblyai-stt-3-7-realtime-agent"
+
+        if model in _DEPRECATED_MODELS:
+            logger.warning(
+                "speech_model is deprecated; AssemblyAI retires it, so switch to the replacement model",
+                extra={
+                    "speech_model": model,
+                    "replacement_model": "assemblyai-stt-3-7-realtime-agent",
+                    "retirement_date": "2027-02-01",
+                    "hint": "use model='assemblyai-stt-3-7-realtime-agent'",
+                },
+            )
 
         # These parameters are only supported by the Universal-3 Pro family of models.
         if model not in _U3_PRO_MODELS:
@@ -1017,6 +1037,9 @@ class SpeechStream(stt.SpeechStream):
         end_of_turn = data.get("end_of_turn", False)
         end_of_turn_confidence = data.get("end_of_turn_confidence")
         turn_is_formatted = data.get("turn_is_formatted", False)
+        emit_final = end_of_turn and (
+            not (is_given(self._opts.format_turns) and self._opts.format_turns) or turn_is_formatted
+        )
         utterance = data.get("utterance", "")
         transcript = data.get("transcript", "")
         language = LanguageCode(data.get("language_code", "en"))
@@ -1067,19 +1090,18 @@ class SpeechStream(stt.SpeechStream):
             for word in words
         ]
 
-        # words are cumulative
         if timed_words:
-            interim_text = " ".join(word for word in timed_words)
             start_time = timed_words[0].start_time or start_time
             end_time = timed_words[-1].end_time or end_time
             confidence = sum(word.confidence or 0.0 for word in timed_words) / len(timed_words)
 
+        if timed_words and not emit_final:
             interim_event = stt.SpeechEvent(
                 type=stt.SpeechEventType.INTERIM_TRANSCRIPT,
                 alternatives=[
                     stt.SpeechData(
                         language=language,
-                        text=interim_text,
+                        text=" ".join(timed_words),
                         start_time=start_time,
                         end_time=end_time,
                         words=timed_words,
@@ -1138,9 +1160,7 @@ class SpeechStream(stt.SpeechStream):
             )
             self._last_preflight_start_time = end_time
 
-        if end_of_turn and (
-            not (is_given(self._opts.format_turns) and self._opts.format_turns) or turn_is_formatted
-        ):
+        if emit_final:
             final_event = stt.SpeechEvent(
                 type=stt.SpeechEventType.FINAL_TRANSCRIPT,
                 alternatives=[

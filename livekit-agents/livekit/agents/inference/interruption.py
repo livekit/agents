@@ -12,7 +12,7 @@ from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field
 from enum import Enum
 from time import perf_counter_ns
-from typing import Annotated, Any, Literal, TypeAlias
+from typing import Annotated, Any, Literal, Protocol, TypeAlias, runtime_checkable
 
 import aiohttp
 import numpy as np
@@ -223,50 +223,88 @@ class OverlappingSpeechEvent(BaseModel):
 _EMPTY_CACHE_ENTRY = InterruptionCacheEntry(created_at=0)
 
 
-# region: Sentinel classes
-class _AgentSpeechStartedSentinel:
-    pass
+@dataclass(frozen=True)
+class AgentSpeechStartedEvent:
+    """The agent started playing audio."""
 
 
-class _AgentSpeechEndedSentinel:
-    pass
+@dataclass(frozen=True)
+class AgentSpeechEndedEvent:
+    """The agent stopped playing audio."""
 
 
-class _OverlapSpeechStartedSentinel:
-    def __init__(
-        self,
-        speech_duration: float,
-        started_at: float,
-        user_speaking_span: trace.Span | None = None,
-    ) -> None:
-        self._speech_duration = speech_duration
-        self._user_speaking_span = user_speaking_span
-        self._started_at = started_at
+@dataclass(frozen=True)
+class OverlapSpeechStartedEvent:
+    """User speech began to overlap agent speech.
+
+    ``started_at`` is the overlap start time in Unix seconds. ``speech_duration``
+    is the amount of user speech already detected, in seconds.
+    """
+
+    speech_duration: float
+    started_at: float
 
 
-class _OverlapSpeechEndedSentinel:
-    def __init__(self, ended_at: float, agent_ended: bool = False) -> None:
-        self._ended_at = ended_at
-        self._agent_ended = agent_ended
+@dataclass(frozen=True)
+class _TracedOverlapSpeechStartedEvent(OverlapSpeechStartedEvent):
+    _user_speaking_span: trace.Span = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class OverlapSpeechEndedEvent:
+    """User and agent speech stopped overlapping.
+
+    ``ended_at`` is the overlap end time in Unix seconds. If the agent stopped
+    first, ``agent_ended`` is true and this event precedes
+    :class:`AgentSpeechEndedEvent`. The user may still be speaking.
+    """
+
+    ended_at: float
+    agent_ended: bool = False
 
 
 class _FlushSentinel:
     pass
 
 
-# endregion: Sentinel classes
-
 InterruptionDataFrameType: TypeAlias = (
     rtc.AudioFrame
-    | _AgentSpeechStartedSentinel
-    | _AgentSpeechEndedSentinel
-    | _OverlapSpeechStartedSentinel
-    | _OverlapSpeechEndedSentinel
-    | _FlushSentinel
+    | AgentSpeechStartedEvent
+    | AgentSpeechEndedEvent
+    | OverlapSpeechStartedEvent
+    | OverlapSpeechEndedEvent
 )
 
 
-class AdaptiveInterruptionDetector(
+@runtime_checkable
+class InterruptionStream(Protocol):
+    """I/O stream returned by :meth:`InterruptionDetector.stream`.
+
+    The session pushes user audio frames and speech boundary events, and consumes
+    one :class:`OverlappingSpeechEvent` verdict per overlap.
+    """
+
+    def push_frame(self, frame: InterruptionDataFrameType) -> None:
+        """Push a user audio frame or a speech boundary event. Called on the event loop, so
+        it must not block."""
+
+    def flush(self) -> None:
+        """Mark the end of the current segment."""
+
+    def end_input(self) -> None:
+        """Mark the end of input; no more frames will be pushed."""
+
+    async def aclose(self) -> None:
+        """Close the stream and release its resources."""
+
+    def __aiter__(self) -> AsyncIterator[OverlappingSpeechEvent]: ...
+
+    async def __anext__(self) -> OverlappingSpeechEvent:
+        """Return the next verdict: ``is_interruption=True`` interrupts the agent, ``False``
+        marks the overlap as a backchannel."""
+
+
+class InterruptionDetector(
     rtc.EventEmitter[
         Literal[
             "overlapping_speech",
@@ -274,7 +312,51 @@ class AdaptiveInterruptionDetector(
             "metrics_collected",
         ]
     ],
+    ABC,
 ):
+    """Base class for detectors that classify user speech overlapping the agent's speech
+    as a genuine interruption or a backchannel.
+
+    Pass an instance as ``turn_handling={"interruption": {"mode": detector}}`` on
+    ``AgentSession`` or ``Agent`` to use it instead of the built-in
+    :class:`AdaptiveInterruptionDetector`. An instance is used only when it is the first
+    ``mode`` set, checked on the agent and then on the session, so a session's detector
+    does not override an agent's ``"vad"`` or ``"adaptive"``. It is ignored, with a warning,
+    when the session cannot detect interruptions, for example without a VAD or an STT.
+
+    The session reads verdicts from :meth:`stream` and listens to the detector's
+    ``"metrics_collected"`` (:class:`~livekit.agents.metrics.InterruptionMetrics`) and
+    ``"error"`` (:class:`InterruptionDetectionError`) events. A non-recoverable error makes
+    the session fall back to VAD-based interruptions.
+    """
+
+    @property
+    @abstractmethod
+    def model(self) -> str:
+        """Name of the model behind the detector, e.g. for metrics metadata."""
+
+    @property
+    @abstractmethod
+    def provider(self) -> str:
+        """Name of the model's provider, e.g. for metrics metadata."""
+
+    @property
+    def label(self) -> str:
+        """Identifies the detector in :class:`InterruptionDetectionError`. Defaults to the
+        class's qualified name."""
+        return f"{type(self).__module__}.{type(self).__name__}"
+
+    @abstractmethod
+    def stream(
+        self, *, conn_options: APIConnectOptions = DEFAULT_INTERRUPTION_CONN_OPTIONS
+    ) -> InterruptionStream:
+        """Open a new stream of overlap verdicts. Called on the event loop, so it must not
+        block. If opening the stream raises, the session falls back to VAD-based
+        interruption. Report failures after opening through the detector's ``error`` event.
+        """
+
+
+class AdaptiveInterruptionDetector(InterruptionDetector):
     def __init__(
         self,
         *,
@@ -394,11 +476,7 @@ class AdaptiveInterruptionDetector(
     def stream(
         self, *, conn_options: APIConnectOptions = DEFAULT_INTERRUPTION_CONN_OPTIONS
     ) -> InterruptionWebSocketStream:
-        try:
-            stream = InterruptionWebSocketStream(model=self, conn_options=conn_options)
-        except Exception as e:
-            self._emit_error(e, recoverable=False)
-            raise
+        stream = InterruptionWebSocketStream(model=self, conn_options=conn_options)
         self._streams.add(stream)
         return stream
 
@@ -427,7 +505,7 @@ class InterruptionStreamBase(ABC):
         self._opts = model._opts
         self._session = model._ensure_session()
 
-        self._input_ch = aio.Chan[InterruptionDataFrameType]()
+        self._input_ch = aio.Chan[InterruptionDataFrameType | _FlushSentinel]()
         self._event_ch = aio.Chan[OverlappingSpeechEvent]()
         self._audio_buffer = AudioArrayBuffer(
             buffer_size=int(self._opts.max_audio_duration * self._opts.sample_rate),
@@ -588,15 +666,17 @@ class InterruptionStreamBase(ABC):
             match input_frame:
                 case _FlushSentinel():
                     continue
-                case _AgentSpeechStartedSentinel() | _AgentSpeechEndedSentinel():
+                case AgentSpeechStartedEvent() | AgentSpeechEndedEvent():
                     await _reset_state()
-                    self._agent_speech_started = isinstance(
-                        input_frame, _AgentSpeechStartedSentinel
-                    )
+                    self._agent_speech_started = isinstance(input_frame, AgentSpeechStartedEvent)
                     continue
-                case _OverlapSpeechStartedSentinel() if self._agent_speech_started:
-                    self._overlap_started_at = input_frame._started_at
-                    self._user_speech_span = input_frame._user_speaking_span
+                case OverlapSpeechStartedEvent() if self._agent_speech_started:
+                    self._overlap_started_at = input_frame.started_at
+                    self._user_speech_span = (
+                        input_frame._user_speaking_span
+                        if isinstance(input_frame, _TracedOverlapSpeechStartedEvent)
+                        else None
+                    )
                     self._overlap_started = True
                     self._accumulated_samples = 0
                     self._overlap_count += 1
@@ -608,7 +688,7 @@ class InterruptionStreamBase(ABC):
                             0,
                             len(self._audio_buffer)
                             - (
-                                int(input_frame._speech_duration * self._sample_rate)
+                                int(input_frame.speech_duration * self._sample_rate)
                                 + self._prefix_size
                             ),
                         )
@@ -621,7 +701,7 @@ class InterruptionStreamBase(ABC):
                     )
                     self._cache.clear()
                     continue
-                case _OverlapSpeechEndedSentinel():
+                case OverlapSpeechEndedEvent():
                     if self._overlap_started and self._overlap_started_at is not None:
                         logger.trace("overlap speech ended, stopping interruption inference")
                         self._user_speech_span = None
@@ -636,8 +716,8 @@ class InterruptionStreamBase(ABC):
                             entry=last_entry or _EMPTY_CACHE_ENTRY,
                             is_interruption=False,
                             started_at=self._overlap_started_at,
-                            ended_at=input_frame._ended_at,
-                            agent_ended=input_frame._agent_ended,
+                            ended_at=input_frame.ended_at,
+                            agent_ended=input_frame.agent_ended,
                         )
                         ev.num_requests = await self._num_requests.get_and_reset()
                         self.send(ev)

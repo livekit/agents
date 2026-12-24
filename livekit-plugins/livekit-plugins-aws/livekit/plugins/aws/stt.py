@@ -237,7 +237,12 @@ class SpeechStream(stt.SpeechStream):
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
         credentials: Credentials | None = None,
     ) -> None:
-        super().__init__(stt=stt, conn_options=conn_options, sample_rate=opts.sample_rate)
+        super().__init__(
+            stt=stt,
+            conn_options=conn_options,
+            sample_rate=opts.sample_rate,
+            num_channels=opts.number_of_channels if is_given(opts.number_of_channels) else 1,
+        )
         self._opts = opts
         self._credentials = credentials
         self._http_client: AWSCRTHTTPClient | None = None

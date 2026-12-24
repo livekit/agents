@@ -33,6 +33,7 @@ from livekit.agents.inference._utils import HEADER_CLIENT_FEATURE, HEADER_SESSIO
 from livekit.agents.inference.stt import (
     STT,
     FallbackModel,
+    FishAudioOptions,
     MetaOptions,
     OpenAIOptions,
     SpeechStream,
@@ -161,6 +162,8 @@ def test_constructor_normalizes_fallback() -> None:
         ("deepgram", {"diarize": True}, True),
         ("deepgram", {"diarize": False}, False),
         ("xai/stt-1", {"diarize": True}, True),
+        ("meta/muse-voice-transcribe-1.0", {"diarize": True}, True),
+        ("meta/muse-voice-transcribe-1.0", {"language_bias": ["English"]}, False),
         ("assemblyai/universal-streaming", {"speaker_labels": True}, True),
     ],
 )
@@ -328,6 +331,9 @@ def test_carryover_reaches_only_fallback_instances_with_native_support() -> None
         ("openai/gpt-live-transcribe", True, 24000),
         ("openai/gpt-live-transcribe:en", True, 24000),
         ("openai", True, 24000),
+        ("microsoft/mai-transcribe-2-streaming", True, 16000),
+        ("microsoft/mai-transcribe-2-streaming:en", True, 16000),
+        ("microsoft", True, 16000),
         ("speechmatics/enhanced", True, 16000),
         ("speechmatics/linden-1", False, 16000),
         ("deepgram/nova-3", False, 16000),
@@ -456,6 +462,41 @@ def test_meta_session_keyterms_fit_the_keyword_limits() -> None:
     # configured first and untouched; a duplicate and an over-long term are skipped;
     # only one session term fits under the 1,000 cap
     assert merged == {"keywords": [*configured, "Acme Support"]}
+
+
+def test_google_session_keyterms_fit_the_custom_vocabulary_limits() -> None:
+    configured = [f"product-{i}" for i in range(999)]
+    max_length_term = "é" * 200
+    merged = _keyterms_extra_for_model(
+        "google/gemini-transcribe-live-1",
+        extra_kwargs={"custom_vocabulary": configured},
+        session_keyterms=["product-0", "", "x" * 201, max_length_term, "Overflow"],
+    )
+    assert merged == {"custom_vocabulary": [*configured, max_length_term]}
+
+
+def test_fishaudio_keyterms_map_to_keyterms() -> None:
+    opts: FishAudioOptions = {"keyterms": ["LiveKit"], "turn_detection_mode": "vad"}
+    stt = _make_stt("fishaudio/transcribe-stream-2", extra_kwargs=opts)
+    assert stt._opts.extra_kwargs == opts
+    assert stt.capabilities.keyterms is True
+    assert stt.capabilities.aligned_transcript == "word"
+    assert _keyterms_extra_for_model(
+        "fishaudio/transcribe-stream-2",
+        extra_kwargs={"keyterms": "LiveKit"},
+        session_keyterms=["LiveKit", "Aura"],
+    ) == {"keyterms": ["LiveKit", "Aura"]}
+
+
+def test_fishaudio_session_keyterms_fit_the_keyterm_limits() -> None:
+    configured = [f"product-{i}" for i in range(99)]
+    max_length_term = "x" * 32
+    merged = _keyterms_extra_for_model(
+        "fishaudio/transcribe-stream-2",
+        extra_kwargs={"keyterms": configured},
+        session_keyterms=["product-0", "", "x" * 33, max_length_term, "Overflow"],
+    )
+    assert merged == {"keyterms": [*configured, max_length_term]}
 
 
 def test_meta_dropped_session_keyterms_warn_with_counts_only(
@@ -969,7 +1010,9 @@ async def test_connection_session_id_becomes_the_request_id(
 ) -> None:
     gateway = _Gateway()
     monkeypatch.setattr(
-        inference_stt, "get_inference_headers", lambda: {HEADER_SESSION_ID: "inference_connection"}
+        inference_stt,
+        "get_inference_headers",
+        lambda **_kwargs: {HEADER_SESSION_ID: "inference_connection"},
     )
     stream = _gateway_stt(gateway).stream(conn_options=_no_retry())
     try:
@@ -984,7 +1027,9 @@ async def test_extra_headers_go_out_below_the_sdk_headers(
 ) -> None:
     gateway = _Gateway()
     monkeypatch.setattr(
-        inference_stt, "get_inference_headers", lambda: {HEADER_SESSION_ID: "inference_sdk"}
+        inference_stt,
+        "get_inference_headers",
+        lambda **_kwargs: {HEADER_SESSION_ID: "inference_sdk"},
     )
     monkeypatch.setattr(inference_stt, "create_access_token", lambda *_args: "token")
     stream = _gateway_stt(gateway).stream(
@@ -1000,6 +1045,14 @@ async def test_extra_headers_go_out_below_the_sdk_headers(
     assert headers[HEADER_CLIENT_FEATURE] == "AMD"
     assert headers[HEADER_SESSION_ID] == "inference_sdk"
     assert headers["Authorization"] == "Bearer token"
+
+
+async def test_region_restriction_is_sent_on_the_dial() -> None:
+    gateway = _Gateway(_final_then_hang_up)
+
+    await _run_to_end(_gateway_stt(gateway, region_restrictions="eu"))
+
+    assert gateway.headers[0]["X-LiveKit-Deployment-Tags"] == "eu"
 
 
 @pytest.mark.parametrize(
@@ -1113,6 +1166,49 @@ async def test_linden_session_keyterms_reach_session_create() -> None:
     # the user's entry keeps its sounds_like; a session term it already covers is not duplicated
     extra = gateway.messages("session.create")[0]["settings"]["extra"]
     assert extra["additional_vocab"] == [user_entry, {"content": "LiveKit"}]
+
+
+@pytest.mark.parametrize(
+    "model", ["google/gemini-transcribe-live-1", "google/gemini-3.5-transcribe-live"]
+)
+@pytest.mark.parametrize(
+    "extra_kwargs",
+    [{}, {"custom_vocabulary": None}, {"custom_vocabulary": ["LiveKit"]}],
+    ids=["omitted-vocabulary", "null-vocabulary", "with-vocabulary"],
+)
+async def test_google_session_keyterms_reach_the_gateway(
+    model: str, extra_kwargs: dict[str, Any]
+) -> None:
+    gateway = _Gateway()
+    stt = _gateway_stt(gateway, model, extra_kwargs=extra_kwargs)
+    assert stt.capabilities.keyterms
+    stt._update_session_keyterms(["LiveKit", "Initial"])
+
+    async with stt.stream(conn_options=_no_retry()) as stream:
+        await asyncio.wait_for(gateway.seen["session.create"].wait(), 1)
+        settings = gateway.messages("session.create")[0]["settings"]
+        assert settings["extra"]["custom_vocabulary"] == ["LiveKit", "Initial"]
+
+        socket = gateway.sockets[0]
+        socket.reply("interim_transcript", transcript="hello", language="en")
+        speech_start = await asyncio.wait_for(anext(stream), 1)
+        assert speech_start.type == SpeechEventType.START_OF_SPEECH
+
+        stt._update_session_keyterms(["Updated"])
+        await asyncio.sleep(0.01)
+        assert not gateway.messages("session.update")
+
+        socket.reply("final_transcript", transcript="hello", language="en")
+        await asyncio.wait_for(gateway.seen["session.update"].wait(), 1)
+        gateway.seen["session.update"].clear()
+        stt._update_session_keyterms([])
+        await asyncio.wait_for(gateway.seen["session.update"].wait(), 1)
+
+    configured = extra_kwargs.get("custom_vocabulary") or []
+    assert [
+        message["settings"]["extra"]["custom_vocabulary"]
+        for message in gateway.messages("session.update")
+    ] == [[*configured, "Updated"], configured]
 
 
 @pytest.mark.parametrize("close_code", [1000, 1011])
@@ -2311,3 +2407,39 @@ async def test_initial_language_hint_is_judged_on_the_snapshot_sent() -> None:
     created = gateway.messages("session.create")[0]["settings"]
     assert created["language"] == "multi"
     assert created["extra"]["language_hint"] == ["en", "es"]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "assemblyai/universal-streaming",
+        "assemblyai/universal-streaming-multilingual",
+        "assemblyai/universal-3-5-pro",
+    ],
+)
+def test_retiring_assemblyai_models_warn(model: str, caplog: pytest.LogCaptureFixture) -> None:
+    def deprecation_records() -> list[logging.LogRecord]:
+        return [r for r in caplog.records if getattr(r, "retirement_date", None) == "2027-02-01"]
+
+    with caplog.at_level(logging.WARNING):
+        _make_stt(model)
+    (record,) = deprecation_records()
+    assert record.model == model
+    assert record.replacement_model == "assemblyai/assemblyai-stt-3-7-realtime-agent"
+
+    caplog.clear()
+    stt = _make_stt("deepgram/nova-3")
+    with caplog.at_level(logging.WARNING):
+        stt.update_options(model=model)
+    assert len(deprecation_records()) == 1
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        _make_stt("deepgram/nova-3", fallback=[model])
+    assert len(deprecation_records()) == 1
+
+
+def test_the_voice_agent_assemblyai_model_does_not_warn(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING):
+        _make_stt("assemblyai/assemblyai-stt-3-7-realtime-agent")
+    assert not [r for r in caplog.records if hasattr(r, "retirement_date")]

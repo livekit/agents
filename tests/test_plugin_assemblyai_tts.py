@@ -21,7 +21,7 @@ from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT
 
 pytestmark = pytest.mark.plugin("assemblyai")
 
-AUDREY = "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3"  # the default voice
+MONTGOMERY = "aai-montgomery"  # the default voice
 
 SAMPLE_RATE = 24000
 # 80 ms per Audio frame at 24 kHz pcm_s16le, as the service sends
@@ -65,7 +65,7 @@ def _split_opening(marks: str) -> tuple[str, str]:
 
 
 def _word_units(text: str, language: str) -> list[str]:
-    """The units of a WordBoundaries frame, as the service returns them.
+    """The units of a WordTimestamps frame, as the service returns them.
 
     Whitespace-delimited tokens. In Japanese, Chinese and Cantonese a token is split into
     its Han and kana characters and the runs between them: a run with letters or digits
@@ -113,20 +113,34 @@ def _token_units(token: str) -> list[str]:
     return units
 
 
+def _bool_param(value: str | None) -> bool | None:
+    """A boolean query parameter as the service reads it (true/false/1/0, in any case);
+    None when it isn't sent."""
+    return None if value is None else value.lower() in ("true", "1")
+
+
 @dataclass
 class _Session:
     params: dict[str, str]
     authorization: str | None
     received: list[dict[str, Any]] = field(default_factory=list)
     ws: web.WebSocketResponse | None = None
+    # the type of the frame the session's word timings are sent in; None when they're off
+    word_timings_frame: str | None = None
 
 
 class _FakeServer:
     """A local stand-in for wss://tts.us.assemblyai.com/v1/ws.
 
     Each Flush is answered with `frames_per_request` Audio frames, a FlushDone and
-    (unless disabled) a WordBoundaries frame with one entry per unit (_word_units()). The
+    (unless disabled) a WordTimestamps frame with one entry per unit (_word_units()). The
     remaining knobs reproduce the orderings the protocol allows and the plugin must survive.
+
+    As the service does, a session that sends `word_timestamps` gets WordTimestamps frames
+    and `word_timestamps` in Begin, and one that sends `word_boundaries`, or neither, the
+    earlier names: WordBoundaries and `word_boundaries`. With `legacy_names` the fake is a
+    server that predates `word_timestamps`: it ignores the parameter and always answers
+    with the earlier names.
 
     `flush_id_model` picks how request ids continue after a Cancel:
     - "live": what the production service does today. The next request takes the id of
@@ -140,47 +154,50 @@ class _FakeServer:
         *,
         frames_per_request: int = 3,
         frame_delay: float = 0.0,
-        word_boundaries: bool = True,
-        drop_word_boundaries: bool | set[int] = False,
+        word_timestamps: bool = True,
+        drop_word_timestamps: bool | set[int] = False,
         connect_error: dict[str, Any] | None = None,
         error_after_begin: dict[str, Any] | None = None,
         tail_frames_after_cancel: int = 0,
         cancelled_delay: float = 0.0,
-        late_word_boundaries: bool = False,
-        hold_late_word_boundaries: bool = False,
+        late_word_timestamps: bool = False,
+        hold_late_word_timestamps: bool = False,
         error_after_flush_dones: tuple[int, dict[str, Any]] | None = None,
         begin_delay: float = 0.0,
         flush_id_model: Literal["live", "documented"] = "live",
         session_seconds: float = 3600,
-        word_boundaries_after_cancelled: bool = False,
+        word_timestamps_after_cancelled: bool = False,
         silent_texts: frozenset[str] = frozenset(),
+        legacy_names: bool = False,
     ) -> None:
         self.frames_per_request = frames_per_request
-        # requests synthesized without any audio (and so without WordBoundaries)
+        # requests synthesized without any audio (and so without WordTimestamps)
         self.silent_texts = silent_texts
         self.frame_delay = frame_delay
-        self.word_boundaries = word_boundaries
-        self.drop_word_boundaries = drop_word_boundaries
+        # False: the service can't supply word timings, and Begin says so
+        self.word_timestamps = word_timestamps
+        self.legacy_names = legacy_names
+        self.drop_word_timestamps = drop_word_timestamps
         self.connect_error = connect_error
         self.error_after_begin = error_after_begin
         # Audio frames of the cancelled request still sent between Cancel and Cancelled
         self.tail_frames_after_cancel = tail_frames_after_cancel
         self.cancelled_delay = cancelled_delay
-        # send WordBoundaries(N) after the first Audio of request N+1
-        self.late_word_boundaries = late_word_boundaries
-        # keep a late WordBoundaries for the next request even when none is queued, so it
+        # send WordTimestamps(N) after the first Audio of request N+1
+        self.late_word_timestamps = late_word_timestamps
+        # keep a late WordTimestamps for the next request even when none is queued, so it
         # can outlast the stream that owns it
-        self.hold_late_word_boundaries = hold_late_word_boundaries
+        self.hold_late_word_timestamps = hold_late_word_timestamps
         # (count, Error frame): Error + close after that many FlushDone frames
         self.error_after_flush_dones = error_after_flush_dones
         self.begin_delay = begin_delay
         self.flush_id_model = flush_id_model
         self.session_seconds = session_seconds
         # echoed in Begin as if the account set it; the fake doesn't enforce it
-        # hold the WordBoundaries of completed requests until the first Cancel, then send
+        # hold the WordTimestamps of completed requests until the first Cancel, then send
         # them right after its Cancelled
-        self.word_boundaries_after_cancelled = word_boundaries_after_cancelled
-        self._held_word_boundaries: list[dict[str, Any]] = []
+        self.word_timestamps_after_cancelled = word_timestamps_after_cancelled
+        self._held_word_timestamps: list[dict[str, Any]] = []
         self.sessions: list[_Session] = []
         self.flush_dones = 0
         # audio of every request, in order, for asserting what reached the client
@@ -222,6 +239,18 @@ class _FakeServer:
             )
             return ws
 
+        # the parameter the client names decides the names it gets back
+        timestamps = (
+            None if self.legacy_names else _bool_param(session.params.get("word_timestamps"))
+        )
+        boundaries = _bool_param(session.params.get("word_boundaries"))
+        name = "word_boundaries" if timestamps is None else "word_timestamps"
+        requested = next((v for v in (timestamps, boundaries) if v is not None), True)
+        if self.word_timestamps and requested:
+            session.word_timings_frame = (
+                "WordBoundaries" if timestamps is None else "WordTimestamps"
+            )
+
         if self.begin_delay:
             await asyncio.sleep(self.begin_delay)
         await ws.send_json(
@@ -236,8 +265,8 @@ class _FakeServer:
                     "sample_rate": int(session.params.get("sample_rate", SAMPLE_RATE)),
                     "encoding": session.params.get("encoding"),
                     "inactivity_timeout": None,
-                    "word_boundaries": self.word_boundaries
-                    and session.params.get("word_boundaries") == "true",
+                    name: session.word_timings_frame is not None,
+                    f"{name}_requested": requested,
                     "voice_clone": False,
                     "voice_clone_preprocess": False,
                 },
@@ -256,8 +285,7 @@ class _FakeServer:
         state = {"flush_id": 0, "timeline_ms": 0, "in_flight": 0}
         buffer: list[str] = []
         queue: asyncio.Queue[tuple[int | None, str] | None] = asyncio.Queue()
-        language = session.params.get("language", "english")
-        worker = asyncio.create_task(self._synthesize(ws, queue, state, language))
+        worker = asyncio.create_task(self._synthesize(ws, queue, state, session))
 
         try:
             async for msg in ws:
@@ -294,11 +322,11 @@ class _FakeServer:
                     if self.cancelled_delay:
                         await asyncio.sleep(self.cancelled_delay)
                     await ws.send_json({"type": "Cancelled", "audio_duration_seconds": 0.0})
-                    if self.word_boundaries_after_cancelled:
-                        self.word_boundaries_after_cancelled = False
-                        for held in self._held_word_boundaries:
+                    if self.word_timestamps_after_cancelled:
+                        self.word_timestamps_after_cancelled = False
+                        for held in self._held_word_timestamps:
                             await ws.send_json(held)
-                    worker = asyncio.create_task(self._synthesize(ws, queue, state, language))
+                    worker = asyncio.create_task(self._synthesize(ws, queue, state, session))
                 elif kind == "Terminate":
                     break
         finally:
@@ -311,11 +339,12 @@ class _FakeServer:
         ws: web.WebSocketResponse,
         queue: asyncio.Queue[tuple[int | None, str] | None],
         state: dict[str, int],
-        language: str,
+        session: _Session,
     ) -> None:
+        language = session.params.get("language", "english")
         late: dict[str, Any] | None = None
         while True:
-            if late is not None and queue.empty() and not self.hold_late_word_boundaries:
+            if late is not None and queue.empty() and not self.hold_late_word_timestamps:
                 # nothing follows to trail behind
                 await ws.send_json(late)
                 late = None
@@ -356,16 +385,16 @@ class _FakeServer:
                 await ws.send_json(error)
                 await ws.close(code=error["error_code"], message=b"See Error message for details")
                 return
-            dropped = self.drop_word_boundaries
+            dropped = self.drop_word_timestamps
             if (
-                self.word_boundaries
+                session.word_timings_frame is not None
                 and num_frames
                 and not (dropped is True or (isinstance(dropped, set) and flush_id in dropped))
             ):
                 tokens = _word_units(text, language)
                 step = duration_ms // max(len(tokens), 1)
-                word_boundaries = {
-                    "type": "WordBoundaries",
+                word_timestamps = {
+                    "type": session.word_timings_frame,
                     "flush_id": flush_id,
                     "audio_start_ms": audio_start_ms,
                     "words": [
@@ -378,12 +407,12 @@ class _FakeServer:
                         for i, token in enumerate(tokens)
                     ],
                 }
-                if self.word_boundaries_after_cancelled:
-                    self._held_word_boundaries.append(word_boundaries)
-                elif self.late_word_boundaries:
-                    late = word_boundaries
+                if self.word_timestamps_after_cancelled:
+                    self._held_word_timestamps.append(word_timestamps)
+                elif self.late_word_timestamps:
+                    late = word_timestamps
                 else:
-                    await ws.send_json(word_boundaries)
+                    await ws.send_json(word_timestamps)
 
 
 def _make_tts(srv: _FakeServer, **kwargs: Any):  # noqa: ANN202
@@ -420,16 +449,16 @@ def test_voice_and_language() -> None:
     from livekit.plugins.assemblyai import TTS
     from livekit.plugins.assemblyai.tts import _voice_id
 
-    # nothing given: Audrey, the server's default language (English) and its default model
+    # nothing given: Montgomery, the server's default language (English) and its default model
     tts = TTS(api_key="k")
     assert (tts._opts.voice, tts._opts.language, tts._opts.model) == (None, None, None)
-    assert _voice_id(tts._opts) == AUDREY
+    assert _voice_id(tts._opts) == MONTGOMERY
     # the server's default model, until a session's Begin names the model it runs
     assert tts.model == "assemblyai-tts-1-1"
 
-    # Audrey for English, set or not; another language gets the server's default voice
+    # Montgomery for English, set or not; another language gets the server's default voice
     for language in ("en", "en-US", "english"):
-        assert _voice_id(TTS(api_key="k", language=language)._opts) == AUDREY
+        assert _voice_id(TTS(api_key="k", language=language)._opts) == MONTGOMERY
     assert _voice_id(TTS(api_key="k", language="es")._opts) is None
     assert _voice_id(TTS(api_key="k", language="ja")._opts) is None
 
@@ -572,8 +601,8 @@ def test_update_options_sets_each_field_on_its_own() -> None:
     tts = TTS(api_key="k", voice="aai-anna")
     tts.update_options(language="fr")  # the voice is kept: the server judges the pair
     assert (tts._opts.voice, tts._opts.language) == ("aai-anna", "french")
-    tts.update_options(voice="aai-linda-3")
-    assert (tts._opts.voice, tts._opts.language) == ("aai-linda-3", "french")
+    tts.update_options(voice="aai-montgomery")
+    assert (tts._opts.voice, tts._opts.language) == ("aai-montgomery", "french")
 
 
 def test_split_request_text() -> None:
@@ -725,7 +754,7 @@ async def test_stream_sends_one_request_per_sentence() -> None:
         "language": "english",
         "sample_rate": "24000",
         "encoding": "pcm_s16le",
-        "word_boundaries": "true",
+        "word_timestamps": "true",
     }
 
     generates = [f["text"] for f in srv.frames("Generate")]
@@ -796,8 +825,8 @@ async def test_interrupted_stream_cancels_and_frees_the_socket(flush_id_model: s
     assert "".join(timed) == "After the interruption. "
 
 
-async def test_missing_word_boundaries_fall_back_to_sentence_timing() -> None:
-    async with _FakeServer(drop_word_boundaries=True) as srv:
+async def test_missing_word_timestamps_fall_back_to_sentence_timing() -> None:
+    async with _FakeServer(drop_word_timestamps=True) as srv:
         tts = _make_tts(srv)
         _, timed, _ = await _speak(
             tts, ["The first sentence is right here. The second one is over there."]
@@ -812,8 +841,8 @@ async def test_missing_word_boundaries_fall_back_to_sentence_timing() -> None:
     assert timed[1].start_time == pytest.approx(srv.frames_per_request * 0.08)
 
 
-async def test_one_missing_word_boundaries_keeps_transcript_order() -> None:
-    async with _FakeServer(drop_word_boundaries={0}) as srv:
+async def test_one_missing_word_timestamps_keeps_transcript_order() -> None:
+    async with _FakeServer(drop_word_timestamps={0}) as srv:
         tts = _make_tts(srv)
         _, timed, _ = await _speak(
             tts, ["The first sentence is right here. The second one is over there."]
@@ -828,28 +857,62 @@ async def test_one_missing_word_boundaries_keeps_transcript_order() -> None:
     assert starts == sorted(starts)
 
 
-async def test_session_without_word_boundaries_paces_per_sentence() -> None:
-    async with _FakeServer(word_boundaries=False) as srv:
+EARLIER_NAMES = pytest.mark.parametrize(
+    "legacy_names", [False, True], ids=["word_timestamps", "word_boundaries"]
+)
+
+
+@EARLIER_NAMES
+async def test_word_timings_under_either_name(
+    legacy_names: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A server that predates `word_timestamps` sends the same timings under the earlier
+    names: WordBoundaries frames, and `word_boundaries` in Begin."""
+    async with _FakeServer(legacy_names=legacy_names) as srv:
         tts = _make_tts(srv)
-        _, timed, _ = await _speak(
-            tts, ["The first sentence is right here. The second one is over there."]
-        )
+        with caplog.at_level(logging.WARNING):
+            _, timed, _ = await _speak(tts, ["The first sentence. The second one."])
+        await tts.aclose()
+
+    session = srv.sessions[0]
+    assert session.params["word_timestamps"] == "true"
+    assert "word_boundaries" not in session.params
+    assert session.word_timings_frame == ("WordBoundaries" if legacy_names else "WordTimestamps")
+    # one entry per word: the frames' timings, not the per-sentence fallback
+    assert [str(t) for t in timed] == ["The ", "first ", "sentence. ", "The ", "second ", "one. "]
+    assert "cannot supply word timings" not in caplog.text
+
+
+@EARLIER_NAMES
+async def test_session_without_word_timestamps_paces_per_sentence(
+    legacy_names: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    async with _FakeServer(word_timestamps=False, legacy_names=legacy_names) as srv:
+        tts = _make_tts(srv)
+        with caplog.at_level(logging.WARNING):
+            _, timed, _ = await _speak(
+                tts, ["The first sentence is right here. The second one is over there."]
+            )
         await tts.aclose()
 
     assert [str(t) for t in timed] == [
         "The first sentence is right here. ",
         "The second one is over there. ",
     ]
+    assert "cannot supply word timings" in caplog.text
 
 
-async def test_word_timestamps_disabled() -> None:
-    async with _FakeServer() as srv:
+@EARLIER_NAMES
+async def test_word_timestamps_disabled(legacy_names: bool) -> None:
+    async with _FakeServer(legacy_names=legacy_names) as srv:
         tts = _make_tts(srv, word_timestamps=False)
         assert tts.capabilities.aligned_transcript is False
         _, timed, _ = await _speak(tts, ["Nothing timed here."])
         await tts.aclose()
 
-    assert srv.sessions[0].params["word_boundaries"] == "false"
+    assert srv.sessions[0].params["word_timestamps"] == "false"
+    # a server that predates the parameter ignores it and sends timings anyway
+    assert srv.sessions[0].word_timings_frame == ("WordBoundaries" if legacy_names else None)
     assert timed == []
 
 
@@ -888,7 +951,7 @@ async def test_update_options_opens_a_new_session() -> None:
         await tts.aclose()
 
     assert [(s.params.get("voice_id"), s.params.get("language")) for s in srv.sessions] == [
-        (AUDREY, None),
+        (MONTGOMERY, None),
         ("aai-paul", "italian"),
     ]
 
@@ -976,7 +1039,7 @@ async def test_model_not_taken_from_a_session_opened_before_update_options() -> 
 
 async def test_language_without_voice_gets_the_languages_default_voice() -> None:
     async with _FakeServer() as srv:
-        tts = _make_tts(srv)  # neither set: Audrey
+        tts = _make_tts(srv)  # neither set: Montgomery
         await _speak(tts, ["Hello."])
         tts.update_options(language="ja")  # the server picks the language's voice
         await _speak(tts, ["こんにちは。"])
@@ -987,10 +1050,10 @@ async def test_language_without_voice_gets_the_languages_default_voice() -> None
         await tts.aclose()
 
     assert [(s.params.get("voice_id"), s.params.get("language")) for s in srv.sessions] == [
-        (AUDREY, None),
+        (MONTGOMERY, None),
         (None, "japanese"),
         ("aai-anna", "japanese"),
-        (AUDREY, None),
+        (MONTGOMERY, None),
     ]
 
 
@@ -1046,7 +1109,7 @@ async def test_cjk_transcript_without_word_timings_is_not_spaced() -> None:
     from livekit.agents import tokenize
 
     sentences = ["我用iPhone15拍照。", "你好，世界！"]
-    async with _FakeServer(drop_word_boundaries=True) as srv:
+    async with _FakeServer(drop_word_timestamps=True) as srv:
         tts = _make_tts(
             srv, language="zh", tokenizer=tokenize.blingfire.SentenceTokenizer(min_sentence_len=1)
         )
@@ -1056,7 +1119,7 @@ async def test_cjk_transcript_without_word_timings_is_not_spaced() -> None:
     assert [str(t) for t in timed] == sentences
 
 
-@pytest.mark.parametrize("drop_word_boundaries", [False, True], ids=["timed", "untimed"])
+@pytest.mark.parametrize("drop_word_timestamps", [False, True], ids=["timed", "untimed"])
 @pytest.mark.parametrize(
     ("language", "text", "transcript"),
     [
@@ -1077,11 +1140,11 @@ async def test_cjk_transcript_without_word_timings_is_not_spaced() -> None:
     ids=["mixed-lines", "ja-digit", "zh-quote", "zh-quote-spaced", "english"],
 )
 async def test_transcript_keeps_the_input_spacing(
-    language: str, text: str, transcript: str | None, drop_word_boundaries: bool
+    language: str, text: str, transcript: str | None, drop_word_timestamps: bool
 ) -> None:
     from livekit.agents import tokenize
 
-    async with _FakeServer(drop_word_boundaries=drop_word_boundaries) as srv:
+    async with _FakeServer(drop_word_timestamps=drop_word_timestamps) as srv:
         tts = _make_tts(
             srv,
             language=language,
@@ -1095,13 +1158,13 @@ async def test_transcript_keeps_the_input_spacing(
     assert "".join(timed) == (transcript or "{}").format(text)
 
 
-@pytest.mark.parametrize("drop_word_boundaries", [False, True], ids=["timed", "untimed"])
+@pytest.mark.parametrize("drop_word_timestamps", [False, True], ids=["timed", "untimed"])
 async def test_transcript_drops_the_space_the_tokenizer_joins_sentences_with(
-    drop_word_boundaries: bool,
+    drop_word_timestamps: bool,
 ) -> None:
     from livekit.agents import tokenize
 
-    async with _FakeServer(drop_word_boundaries=drop_word_boundaries) as srv:
+    async with _FakeServer(drop_word_timestamps=drop_word_timestamps) as srv:
         tts = _make_tts(
             srv, language="zh", tokenizer=tokenize.blingfire.SentenceTokenizer(min_sentence_len=1)
         )
@@ -1260,9 +1323,9 @@ async def test_flush_before_any_text_does_not_end_the_input(
     assert transcript == "".join(chunks) + _request_separator(chunks[-1])
 
 
-@pytest.mark.parametrize("drop_word_boundaries", [False, True], ids=["timed", "untimed"])
+@pytest.mark.parametrize("drop_word_timestamps", [False, True], ids=["timed", "untimed"])
 async def test_transcript_falls_back_to_the_text_sent_when_the_tokenizer_rewrites_it(
-    drop_word_boundaries: bool, caplog: pytest.LogCaptureFixture
+    drop_word_timestamps: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     from livekit.agents import tokenize
     from livekit.agents.tokenize import blingfire, token_stream
@@ -1281,7 +1344,7 @@ async def test_transcript_falls_back_to_the_text_sent_when_the_tokenizer_rewrite
                 tokenizer=split, min_token_len=1, min_ctx_len=1
             )
 
-    async with _FakeServer(drop_word_boundaries=drop_word_boundaries) as srv:
+    async with _FakeServer(drop_word_timestamps=drop_word_timestamps) as srv:
         tts = _make_tts(srv, language="zh", tokenizer=_Rewriting())
         with caplog.at_level(logging.DEBUG, logger="livekit.plugins.assemblyai"):
             _, timed, _ = await _speak(tts, ["你好。\nTom & Jerry.\n世界。\nBye."])
@@ -1416,12 +1479,12 @@ async def test_second_interrupt_before_the_first_cancelled(flush_id_model: str) 
 
 
 @FLUSH_ID_MODELS
-async def test_word_boundaries_after_cancelled_are_dropped(flush_id_model: str) -> None:
+async def test_word_timestamps_after_cancelled_are_dropped(flush_id_model: str) -> None:
     """Timings of a completed request that trail the Cancel don't reach the next reply."""
     async with _FakeServer(
         frames_per_request=10,
         frame_delay=0.03,
-        word_boundaries_after_cancelled=True,
+        word_timestamps_after_cancelled=True,
         flush_id_model=flush_id_model,
     ) as srv:
         tts = _make_tts(srv)
@@ -1477,7 +1540,7 @@ async def test_cancel_after_some_requests_completed(flush_id_model: str) -> None
 
 
 async def test_word_timings_arrive_while_waiting_for_more_text() -> None:
-    """A sentence's trailing WordBoundaries are read during the pause before the next one."""
+    """A sentence's trailing WordTimestamps are read during the pause before the next one."""
     async with _FakeServer() as srv:
         tts = _make_tts(srv)
         timed: list[Any] = []
@@ -1496,14 +1559,14 @@ async def test_word_timings_arrive_while_waiting_for_more_text() -> None:
         await tts.aclose()
 
     assert all(isinstance(t.start_time, float) for t in timed)
-    assert len(timed) == 3  # one per word: the WordBoundaries, not the untimed fallback
+    assert len(timed) == 3  # one per word: the WordTimestamps, not the untimed fallback
 
 
-async def test_word_boundaries_from_the_previous_stream_are_ignored(
+async def test_word_timestamps_from_the_previous_stream_are_ignored(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The last request's timings outlast the grace and land in the next stream."""
-    async with _FakeServer(late_word_boundaries=True, hold_late_word_boundaries=True) as srv:
+    async with _FakeServer(late_word_timestamps=True, hold_late_word_timestamps=True) as srv:
         tts = _make_tts(srv)
         await _speak(tts, ["The first reply."])
         with caplog.at_level(logging.WARNING):
@@ -1515,8 +1578,8 @@ async def test_word_boundaries_from_the_previous_stream_are_ignored(
     assert "unknown request" not in caplog.text
 
 
-async def test_word_boundaries_trailing_the_next_requests_audio() -> None:
-    async with _FakeServer(late_word_boundaries=True) as srv:
+async def test_word_timestamps_trailing_the_next_requests_audio() -> None:
+    async with _FakeServer(late_word_timestamps=True) as srv:
         tts = _make_tts(srv)
         _, timed, _ = await _speak(
             tts,
@@ -1534,9 +1597,9 @@ async def test_word_boundaries_trailing_the_next_requests_audio() -> None:
     assert timed[-1].end_time == pytest.approx(3 * request_duration)
 
 
-async def test_missing_word_boundaries_do_not_hold_back_audio() -> None:
+async def test_missing_word_timestamps_do_not_hold_back_audio() -> None:
     """Only the end-of-segment marker waits for timings; the audio itself is released."""
-    async with _FakeServer(drop_word_boundaries=True) as srv:
+    async with _FakeServer(drop_word_timestamps=True) as srv:
         tts = _make_tts(srv)
         loop = asyncio.get_running_loop()
         stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5))
@@ -1552,10 +1615,10 @@ async def test_missing_word_boundaries_do_not_hold_back_audio() -> None:
         await stream.aclose()
         await tts.aclose()
 
-    from livekit.plugins.assemblyai.tts import _WORD_BOUNDARIES_GRACE
+    from livekit.plugins.assemblyai.tts import _WORD_TIMESTAMPS_GRACE
 
     assert all_audio_at is not None
-    assert all_audio_at < _WORD_BOUNDARIES_GRACE / 2
+    assert all_audio_at < _WORD_TIMESTAMPS_GRACE / 2
 
 
 async def test_interrupt_while_connecting_leaks_no_tasks() -> None:

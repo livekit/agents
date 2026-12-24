@@ -37,6 +37,7 @@ class SessionReport:
     room: str
     options: AgentSessionOptions
     events: list[AgentEvent]
+    """Session events, excluding live ``metrics_collected`` and ``session_usage_updated`` events."""
     chat_history: ChatContext
     audio_recording_path: Path | None = None
     audio_recording_started_at: float | None = None
