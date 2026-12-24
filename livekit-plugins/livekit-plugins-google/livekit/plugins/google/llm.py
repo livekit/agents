@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 from collections.abc import Iterable
@@ -716,6 +717,8 @@ class LLMStream(llm.LLMStream):
                 config.automatic_continuation = False
 
             response_generated = False
+            # a signature that comes before any output waits for it, so a retry drops it
+            pending_signature: llm.ChatChunk | None = None
             finish_reason: types.FinishReason | None = None
             # Long decode: a turn too large for one request comes back in pieces, each carrying
             # the token that resumes it. The SDK follows those tokens itself, but without a stop
@@ -823,12 +826,16 @@ class LLMStream(llm.LLMStream):
                         for part in candidate.content.parts:
                             chat_chunk = self._parse_part(request_id, part)
                             if chat_chunk is not None:
-                                # Only count parts that actually produce output. Thought
-                                # summaries (dropped in _parse_part) must not mark the
-                                # response as generated, otherwise a thought-only turn would
-                                # be treated as successful and skip the retry below.
-                                response_generated = True
-                                retryable = False
+                                # a thought- or signature-only turn must still reach the retry below
+                                if chat_chunk.has_response():
+                                    response_generated = True
+                                    retryable = False
+                                    if pending_signature is not None:
+                                        self._event_ch.send_nowait(pending_signature)
+                                        pending_signature = None
+                                elif not response_generated:
+                                    pending_signature = chat_chunk
+                                    continue
                                 self._event_ch.send_nowait(chat_chunk)
                 except (APIStatusError, APIConnectionError):
                     raise
@@ -995,16 +1002,22 @@ class LLMStream(llm.LLMStream):
             )
             return chat_chunk
 
-        if not part.text:
-            return None
-
         # Drop thought summaries: when include_thoughts is enabled Gemini streams its
         # reasoning back as parts flagged part.thought=True. These must not reach
         # ChoiceDelta.content, otherwise TTS would speak the model's internal reasoning.
         if part.thought:
             return None
 
+        # Gemini signs text replies too, often on a trailing part with no text. Base64
+        # keeps the chat context JSON-serializable.
+        extra = None
+        if _requires_thought_signatures(self._model) and part.thought_signature:
+            encoded = base64.b64encode(part.thought_signature).decode()
+            extra = {"google": {"thought_signature": encoded}}
+        elif not part.text:
+            return None
+
         return llm.ChatChunk(
             id=id,
-            delta=llm.ChoiceDelta(content=part.text, role="assistant"),
+            delta=llm.ChoiceDelta(content=part.text or None, role="assistant", extra=extra),
         )

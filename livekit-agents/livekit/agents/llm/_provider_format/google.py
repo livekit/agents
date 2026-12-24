@@ -64,6 +64,7 @@ def to_chat_ctx(
             current_role = role
 
         if msg.type == "message":
+            text_part: dict[str, Any] | None = None
             for content in msg.content:
                 if isinstance(content, llm.ImageContent):
                     parts.append(_to_image_part(content))
@@ -73,7 +74,12 @@ def to_chat_ctx(
                     parts.append({"text": json.dumps(content)})
                 elif content:
                     # str or Instructions
-                    parts.append({"text": str(content)})
+                    text_part = {"text": str(content)}
+                    parts.append(text_part)
+            # Gemini signs a text reply too; send its signature back on the reply's text
+            sig = msg.extra.get("google", {}).get("thought_signature")
+            if thought_signatures is not None and msg.role == "assistant" and text_part and sig:
+                text_part["thought_signature"] = sig
         elif msg.type == "function_call":
             call_names[msg.call_id] = msg.name
             fc_part: dict[str, Any] = {
