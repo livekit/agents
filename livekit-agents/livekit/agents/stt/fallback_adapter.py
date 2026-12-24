@@ -363,7 +363,15 @@ class FallbackRecognizeStream(RecognizeStream):
         self._language = language
         self._fallback_adapter = stt
         self._recovering_streams: list[RecognizeStream] = []
+        self._recovering_close_tasks: dict[RecognizeStream, asyncio.Task[None]] = {}
         self._main_stream: RecognizeStream | None = None
+
+    async def _close_recovering_stream(self, stream: RecognizeStream) -> None:
+        close_task = self._recovering_close_tasks.get(stream)
+        if close_task is None:
+            close_task = asyncio.create_task(stream.aclose())
+            self._recovering_close_tasks[stream] = close_task
+        await asyncio.shield(close_task)
 
     @property
     def manual_flush(self) -> bool:
@@ -419,70 +427,78 @@ class FallbackRecognizeStream(RecognizeStream):
                 with contextlib.suppress(RuntimeError):
                     main_stream.end_input()
 
-        for i, stt in enumerate(self._fallback_adapter._stt_instances):
-            stt_status = self._fallback_adapter._status[i]
-            if stt_status.available or all_failed:
-                try:
-                    main_stream = stt.stream(
-                        language=self._language,
-                        conn_options=dataclasses.replace(
-                            self._conn_options,
-                            max_retry=self._fallback_adapter._max_retry_per_stt,
-                            timeout=self._fallback_adapter._attempt_timeout,
-                            retry_interval=self._fallback_adapter._retry_interval,
-                        ),
-                    )
-                    self._main_stream = main_stream
-                    main_stream._on_provider_progress = self._mark_provider_progress
-                    _seed(main_stream)
-
-                    if forward_input_task is None or forward_input_task.done():
-                        forward_input_task = asyncio.create_task(_forward_input_task())
-
+        try:
+            for i, stt in enumerate(self._fallback_adapter._stt_instances):
+                stt_status = self._fallback_adapter._status[i]
+                if stt_status.available or all_failed:
                     try:
-                        should_set_active = True
-                        async with main_stream:
-                            async for ev in main_stream:
-                                if should_set_active:
-                                    should_set_active = False
-                                    self._fallback_adapter._active_instance = stt
-                                self._event_ch.send_nowait(ev)
+                        main_stream = stt.stream(
+                            language=self._language,
+                            conn_options=dataclasses.replace(
+                                self._conn_options,
+                                max_retry=self._fallback_adapter._max_retry_per_stt,
+                                timeout=self._fallback_adapter._attempt_timeout,
+                                retry_interval=self._fallback_adapter._retry_interval,
+                            ),
+                        )
+                        self._main_stream = main_stream
+                        main_stream._on_provider_progress = self._mark_provider_progress
+                        _seed(main_stream)
 
-                    except asyncio.TimeoutError:
-                        logger.warning(
-                            "STT timed out; switching to the next model",
-                            extra={"streamed": True, "stt": stt.label},
-                        )
-                        raise
-                    except APIError as e:
-                        logger.warning(
-                            "STT failed; switching to next model",
-                            extra={"streamed": True, "stt": stt.label},
-                            exc_info=e,
-                        )
-                        raise
+                        if forward_input_task is None or forward_input_task.done():
+                            forward_input_task = asyncio.create_task(_forward_input_task())
+
+                        try:
+                            should_set_active = True
+                            async with main_stream:
+                                async for ev in main_stream:
+                                    if should_set_active:
+                                        should_set_active = False
+                                        self._fallback_adapter._active_instance = stt
+                                    self._event_ch.send_nowait(ev)
+
+                        except asyncio.TimeoutError:
+                            logger.warning(
+                                "STT timed out; switching to the next model",
+                                extra={"streamed": True, "stt": stt.label},
+                            )
+                            raise
+                        except APIError as e:
+                            logger.warning(
+                                "STT failed; switching to next model",
+                                extra={"streamed": True, "stt": stt.label},
+                                exc_info=e,
+                            )
+                            raise
+                        except Exception:
+                            logger.exception(
+                                "STT failed; switching to the next model",
+                                extra={"streamed": True, "stt": stt.label},
+                            )
+                            raise
+
+                        return
                     except Exception:
-                        logger.exception(
-                            "STT failed; switching to the next model",
-                            extra={"streamed": True, "stt": stt.label},
-                        )
-                        raise
+                        if stt_status.available:
+                            stt_status.available = False
+                            self._stt.emit(
+                                "stt_availability_changed",
+                                AvailabilityChangedEvent(stt=stt, available=False),
+                            )
 
-                    return
-                except Exception:
-                    if stt_status.available:
-                        stt_status.available = False
-                        self._stt.emit(
-                            "stt_availability_changed",
-                            AvailabilityChangedEvent(stt=stt, available=False),
-                        )
+                self._try_recovery(stt)
+        finally:
+            if forward_input_task is not None:
+                await aio.cancel_and_wait(forward_input_task)
 
-            self._try_recovery(stt)
-
-        if forward_input_task is not None:
-            await aio.cancel_and_wait(forward_input_task)
-
-        await asyncio.gather(*[stream.aclose() for stream in self._recovering_streams])
+            if self._recovering_streams:
+                await asyncio.gather(
+                    *[
+                        self._close_recovering_stream(stream)
+                        for stream in list(self._recovering_streams)
+                    ],
+                    return_exceptions=True,
+                )
 
         raise APIConnectionError(
             f"all STTs failed ({[stt.label for stt in self._fallback_adapter._stt_instances]}) after {time.time() - start_time} seconds"  # noqa: E501
@@ -506,7 +522,7 @@ class FallbackRecognizeStream(RecognizeStream):
             async def _recover_stt_task() -> None:
                 try:
                     nb_transcript = 0
-                    async with stream:
+                    try:
                         async for ev in stream:
                             if ev.type == SpeechEventType.FINAL_TRANSCRIPT:
                                 if not ev.alternatives or not ev.alternatives[0].text:
@@ -514,6 +530,8 @@ class FallbackRecognizeStream(RecognizeStream):
 
                                 nb_transcript += 1
                                 break
+                    finally:
+                        await self._close_recovering_stream(stream)
 
                     if nb_transcript == 0:
                         return
@@ -541,8 +559,12 @@ class FallbackRecognizeStream(RecognizeStream):
                     )
                     raise
 
+            def _on_recovery_done(_: asyncio.Task[None]) -> None:
+                self._recovering_streams.remove(stream)
+                self._recovering_close_tasks.pop(stream, None)
+
             stt_status.recovering_stream_task = task = asyncio.create_task(_recover_stt_task())
-            task.add_done_callback(lambda _: self._recovering_streams.remove(stream))
+            task.add_done_callback(_on_recovery_done)
 
     async def _metrics_monitor_task(self, event_aiter: AsyncIterable[SpeechEvent]) -> None:
         async for _ in event_aiter:
