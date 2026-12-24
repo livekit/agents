@@ -151,6 +151,7 @@ class _GeminiJsonSchema:
 
     def simplify(self) -> dict[str, Any] | None:
         self._simplify(self.schema, refs_stack=())
+        self._describe_number_enums(self.schema)
         # If the schema is an OBJECT with no properties, return None.
         if self.schema.get("type") == types.Type.OBJECT and not self.schema.get("properties"):
             return None
@@ -192,11 +193,20 @@ class _GeminiJsonSchema:
             refs_stack += (key,)
             schema_def = self.defs[key]
             self._simplify(schema_def, refs_stack)
-            schema.update(schema_def)
+            self._merge_keeping_description(schema, schema_def)
             return
 
-        if "enum" in schema and "type" not in schema:
-            schema["type"] = self._infer_type(schema["enum"][0])
+        if enum := schema.get("enum"):
+            values = [v for v in enum if v is not None]
+            if values and len(values) < len(enum):
+                # Literal["a", None] lists null as a value, Gemini takes it as a flag
+                schema["enum"] = values
+                schema["nullable"] = True
+
+            if "type" not in schema:
+                # one float makes the whole enum a number
+                sample = next((v for v in values if isinstance(v, float)), schema["enum"][0])
+                schema["type"] = self._infer_type(sample)
 
         # Convert type value to Gemini format
         if "type" in schema and schema["type"] != "null":
@@ -227,10 +237,12 @@ class _GeminiJsonSchema:
                         mapped_any_of.append(item_schema)
 
                 if has_null and len(any_of) == 2 and non_null_schema:
-                    schema.update(non_null_schema)
+                    self._merge_keeping_description(schema, non_null_schema)
                     schema["nullable"] = True
                 else:
                     schema["any_of"] = mapped_any_of
+                    if has_null:
+                        schema["nullable"] = True
 
         type_ = schema.get("type")
 
@@ -238,6 +250,47 @@ class _GeminiJsonSchema:
             self._object(schema, refs_stack)
         elif type_ == types.Type.ARRAY:
             self._array(schema, refs_stack)
+
+    def _describe_number_enums(self, node: Any) -> None:
+        """Move the values of number enums into the description, Gemini only has string enums.
+
+        Sending them as strings would let the model answer "1", which Literal[1, 2] rejects.
+        This runs after `_simplify` so that the hint is added to the description a field ends
+        up with, instead of replacing it when a `$ref` or an optional type is merged.
+        """
+        if not isinstance(node, dict):
+            return
+        values = node.get("enum")
+        if isinstance(values, list) and values and all(type(v) in (int, float) for v in values):
+            del node["enum"]
+            if "type" not in node:  # a branch `_simplify` didn't visit
+                is_float = any(isinstance(v, float) for v in values)
+                node["type"] = types.Type.NUMBER if is_float else types.Type.INTEGER
+            hint = f"Allowed values: {', '.join(map(str, values))}"
+            description = node.get("description")
+            node["description"] = f"{description}\n{hint}" if description else hint
+        # only walk the keys that hold subschemas, `example` and the like are literal data
+        for key in ("properties", "defs"):
+            children = node.get(key)
+            if isinstance(children, dict):
+                for child in children.values():
+                    self._describe_number_enums(child)
+        self._describe_number_enums(node.get("items"))
+        # `_simplify` doesn't reach `defs` or untyped objects, so unions there keep `anyOf`
+        for key in ("any_of", "anyOf", "prefixItems"):
+            children = node.get(key)
+            if isinstance(children, list):
+                for child in children:
+                    self._describe_number_enums(child)
+
+    @staticmethod
+    def _merge_keeping_description(schema: dict[str, Any], merged: dict[str, Any]) -> None:
+        # pydantic puts the field's description next to the `$ref`/`anyOf`, it beats the
+        # docstring of the referenced class
+        description = schema.get("description")
+        schema.update(merged)
+        if description:
+            schema["description"] = description
 
     def _infer_type(self, value: Any) -> str:
         if isinstance(value, int):

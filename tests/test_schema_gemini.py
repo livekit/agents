@@ -1,9 +1,11 @@
+import copy
 import datetime
-from typing import Literal
+from enum import IntEnum
+from typing import Any, Literal
 
 import pytest
 from google.genai import types
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, create_model
 
 from livekit.agents import llm
 from livekit.agents.llm import function_tool
@@ -401,6 +403,132 @@ async def test_const_becomes_a_single_value_enum():
     )
 
 
+class Priority(IntEnum):
+    LOW = 1
+    HIGH = 2
+
+
+def _integer(description: str, **extra: Any) -> dict:
+    return {"type": types.Type.INTEGER, "description": description, **extra}
+
+
+# Gemini only has string enums, so the values of a number enum go into the description
+@pytest.mark.parametrize(
+    ("annotation", "expected"),
+    [
+        (Literal[1, 2], _integer("Allowed values: 1, 2")),
+        (Literal[3], _integer("Allowed values: 3")),
+        (Priority, _integer("Allowed values: 1, 2")),
+        (Literal[1, None], _integer("Allowed values: 1", nullable=True)),
+        (Literal[1, 2] | None, _integer("Allowed values: 1, 2", nullable=True)),
+        (Literal[None, "a"], {"type": types.Type.STRING, "enum": ["a"], "nullable": True}),
+    ],
+)
+async def test_enum_is_valid_for_gemini(annotation: Any, expected: dict):
+    # both fields share the $defs entry of Priority, which is then simplified twice
+    model = create_model("Rating", value=(annotation, ...), other=(annotation, ...))
+    schema = utils.to_response_format(model)
+    assert schema["properties"] == {"value": expected, "other": expected}
+    types.Schema.model_validate(schema)
+
+
+@pytest.mark.parametrize("annotation", [Literal[1, 2], Literal[1, 2] | None, Priority])
+async def test_number_enum_keeps_the_field_description(annotation: Any):
+    model = create_model("Rating", value=(annotation, Field(description="How urgent it is")))
+    schema = utils.to_response_format(model)
+    assert schema["properties"]["value"]["description"] == "How urgent it is\nAllowed values: 1, 2"
+
+
+# an example is literal data, a number enum inside it is not a schema to rewrite
+async def test_number_enum_inside_example_is_left_alone():
+    example = {"type": "integer", "enum": [1, 2]}
+    params = utils._GeminiJsonSchema(
+        {
+            "type": "object",
+            "properties": {
+                "level": {"type": "integer", "enum": [1, 2]},
+                "filter": {"type": "object", "example": example},
+            },
+        }
+    ).simplify()
+    assert params["properties"]["filter"]["example"] == example
+    assert params["properties"]["level"] == _integer("Allowed values: 1, 2")
+    types.Schema.model_validate(params)
+
+
+class DocumentedPriority(IntEnum):
+    """Standard priority scale"""
+
+    LOW = 1
+    HIGH = 2
+
+
+# the docstring of the enum lives in $defs and must not replace the field's own description
+@pytest.mark.parametrize(
+    ("annotation", "default"), [(DocumentedPriority, ...), (DocumentedPriority | None, None)]
+)
+async def test_documented_number_enum_keeps_the_field_description(annotation: Any, default: Any):
+    model = create_model(
+        "Escalation",
+        urgency=(annotation, Field(default, description="Urgency of the escalation")),
+    )
+    description = utils.to_response_format(model)["properties"]["urgency"]["description"]
+    assert "Urgency of the escalation" in description
+    assert "Allowed values: 1, 2" in description
+
+
+class Ticket(BaseModel):
+    priority: Priority
+
+
+# number enums nested in lists, optional lists, unions and referenced models are rewritten too
+async def test_nested_number_enums_are_valid_for_gemini():
+    model = create_model(
+        "Queue",
+        levels=(list[Priority] | None, None),
+        tickets=(list[Ticket], ...),
+        mixed=(Priority | str | None, None),
+    )
+    schema = utils.to_response_format(model)
+    properties = schema["properties"]
+    assert properties["levels"]["items"] == _integer("Allowed values: 1, 2")
+    assert properties["tickets"]["items"]["properties"]["priority"] == _integer(
+        "Allowed values: 1, 2"
+    )
+    assert properties["mixed"]["any_of"][0] == _integer("Allowed values: 1, 2")
+    types.Schema.model_validate(schema)
+
+
+# the second schema has no type, so it is inferred from all the values
+@pytest.mark.parametrize("speed", [{"type": "number", "enum": [1, 0.5]}, {"enum": [1, 0.5]}])
+async def test_float_enum_is_valid_for_gemini(speed: dict):
+    params = utils._GeminiJsonSchema({"type": "object", "properties": {"speed": speed}}).simplify()
+    assert params["properties"]["speed"] == {
+        "type": types.Type.NUMBER,
+        "description": "Allowed values: 1, 0.5",
+    }
+
+
+async def test_integer_literal_tool_argument_on_live_api():
+    @function_tool
+    async def rate(stars: Literal[1, 2, 3]) -> None:
+        """Rate the call."""
+
+    [tool], _ = utils.create_tools_config(llm.ToolContext([rate]), use_parameters_json_schema=False)
+    stars = tool.function_declarations[0].parameters.properties["stars"]
+    assert (stars.type, stars.description) == (types.Type.INTEGER, "Allowed values: 1, 2, 3")
+
+
+async def test_union_with_several_types_stays_nullable():
+    class Model(BaseModel):
+        value: int | str | None
+
+    schema = types.Schema.model_validate(utils.to_response_format(Model))
+    value = schema.properties["value"]
+    assert [s.type for s in value.any_of] == [types.Type.INTEGER, types.Type.STRING]
+    assert value.nullable is True
+
+
 def _raw_tool(name: str, parameters: dict) -> llm.RawFunctionTool:
     return function_tool(
         lambda raw_arguments: None,
@@ -417,3 +545,53 @@ async def test_rejected_tool_names_itself():
 
     with pytest.raises(ValueError, match="tool bad has a schema Gemini rejected"):
         utils.create_tools_config(llm.ToolContext([bad]), use_parameters_json_schema=False)
+
+
+_EXAMPLE = {"type": "integer", "enum": [1, 2]}
+_UNION = [{"type": "integer", "enum": [1, 2], "example": _EXAMPLE}, {"type": "string"}]
+
+
+# `_simplify` leaves Gemini-native `defs` and untyped objects as written, so a union in
+# them keeps the JSON Schema spelling `anyOf`
+@pytest.mark.parametrize(
+    ("parameters", "path"),
+    [
+        (
+            {
+                "type": "object",
+                "properties": {"choice": {"ref": "#/defs/Choice"}},
+                "defs": {"Choice": {"anyOf": _UNION}},
+            },
+            ("defs", "Choice"),
+        ),
+        ({"properties": {"choice": {"anyOf": _UNION}}}, ("properties", "choice")),
+    ],
+)
+@pytest.mark.parametrize(
+    ("branch", "type_"),
+    [
+        (_UNION[0], types.Type.INTEGER),
+        ({"enum": [1, 2], "example": _EXAMPLE}, types.Type.INTEGER),
+        ({"enum": [1, 0.5], "example": _EXAMPLE}, types.Type.NUMBER),
+    ],
+)
+async def test_number_enum_in_camel_case_union_of_raw_tool(
+    parameters: dict, path: tuple, branch: dict, type_: types.Type
+):
+    parameters = copy.deepcopy(parameters)
+    container = parameters[path[0]][path[1]]
+    container["anyOf"] = [dict(branch), *container["anyOf"][1:]]
+    tool = _raw_tool("pick", parameters)
+
+    [gemini_tool], _ = utils.create_tools_config(
+        llm.ToolContext([tool]), use_parameters_json_schema=False
+    )
+    params = gemini_tool.function_declarations[0].parameters
+    integer = getattr(params, path[0])[path[1]].any_of[0]
+    values = ", ".join(map(str, branch["enum"]))
+    assert (integer.enum, integer.type, integer.description) == (
+        None,
+        type_,
+        f"Allowed values: {values}",
+    )
+    assert integer.example == _EXAMPLE
