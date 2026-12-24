@@ -32,7 +32,14 @@ from livekit.protocol import agent
 
 from .. import _hosted_logs
 from .._token_mode import INFERENCE_CLAIMS, OBSERVABILITY_CLAIMS, token_mode_token
-from ..job import JobContext, JobExecutorType, JobProcess, RunningJobInfo, _JobContextVar
+from ..job import (
+    JobContext,
+    JobExecutorType,
+    JobProcess,
+    RunningJobInfo,
+    _callable_name,
+    _JobContextVar,
+)
 from ..log import _add_global_log_fields, logger
 from ..telemetry import loop_monitor, trace_types, tracer, utils as trace_utils
 from ..telemetry.traces import _end_job_token_source, _resource
@@ -796,8 +803,8 @@ def _is_framework_callback(fnc: Any) -> bool:
     return module == "livekit.agents" or module.startswith("livekit.agents.")
 
 
-def _callback_name(fnc: Any) -> str:
-    return str(getattr(fnc, "__qualname__", None) or getattr(fnc, "__name__", None) or repr(fnc))
+def _callback_name(fnc: Callable[..., Any]) -> str:
+    return _callable_name(fnc, qualified=True)
 
 
 def _server_timestamp_seconds(value: int) -> float:
