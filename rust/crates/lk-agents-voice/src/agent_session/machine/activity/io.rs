@@ -5,13 +5,16 @@
 //! Audio frames use the data plane; provider observations use the session's ordered queue.
 //! Provider utterance normalization belongs to STT, conversational timing to recognition.
 
-use crate::agent_session::effects::{AudioOp, StreamKind, VoiceEffect};
+use crate::agent_session::effects::{AudioOp, StreamKind, Timer, VoiceEffect};
 use crate::agent_session::{IoKind, VoiceDriver};
 use crate::audio::{AudioChannel, ChannelEnd, on_leg_ended};
 use crate::data_plane::AudioInputRouterCommand;
 use crate::trace::{CoreStep, InputKind, InputStep, OutputKind, Step, TurnStep};
 use lk_agents_abi::resources::ResourceId;
 use lk_agents_abi::{ChatMessage, Maybe, Role, Ts};
+
+/// Before a recogniser that gave up is opened again.
+const STT_REOPEN_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub(crate) struct AgentInput {
     /// Mirrors what the data plane holds.
@@ -192,11 +195,17 @@ impl VoiceDriver {
         };
         let live = open == wanted && open != 0 && !self.session.closing_past_edge();
         match (outcome, live) {
-            (Err(_), _) => {
+            (Err(error), _) => {
                 self.record_trace(CoreStep::PortFailure(match leg {
                     StreamKind::Stt => "the new agent's STT could not be opened",
                     StreamKind::Vad => "the new agent's VAD could not be opened",
                 }));
+                if live
+                    && leg == StreamKind::Stt
+                    && !self.input.sinks.contains_key(&AudioChannel::Stt)
+                {
+                    self.stt_gave_up(now, error);
+                }
             }
             (Ok(sink), false) => {
                 self.record_trace(InputStep::LegOpenDiscarded { leg: leg.leg() });
@@ -277,7 +286,26 @@ impl VoiceDriver {
         if let Some(error) = error
             && leg == lk_agents_abi::voice::events::Leg::Stt
         {
-            self.report_error(now, crate::events::ErrorSource::Stt, false, error, None);
+            if recogniser_gone {
+                self.stt_gave_up(now, error);
+            } else {
+                self.report_error(now, crate::events::ErrorSource::Stt, false, error, None);
+            }
+        }
+    }
+
+    /// No stream listens any more: another opens after a delay, unless the errors since the last
+    /// transcript exceed `max_unrecoverable_errors` and close the session.
+    fn stt_gave_up(&mut self, now: Ts, error: lk_agents_abi::errors::ProviderError) {
+        self.report_error(now, crate::events::ErrorSource::Stt, false, error, None);
+        if self.session.closing.is_none() {
+            self.set_deadline(Timer::SttReopen, now.saturating_add(STT_REOPEN_DELAY));
+        }
+    }
+
+    pub(crate) fn reopen_failed_stt(&mut self) {
+        if !self.input.sinks.contains_key(&AudioChannel::Stt) && self.session.closing.is_none() {
+            self.reopen_stt();
         }
     }
 

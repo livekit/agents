@@ -238,6 +238,8 @@ pub enum Timer {
     UserTurnEnd,
     /// A released user turn's tail heard no audio for long: its input ends.
     UserTurnTail,
+    /// The session's recogniser gave up: a fresh stream opens.
+    SttReopen,
     /// A callback the driver waits on: past it, the callback counts as failed.
     Hook(crate::agent_session::HookId),
     /// `audio_recognition._bounce_eou_task`.
