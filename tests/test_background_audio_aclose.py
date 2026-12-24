@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
 import pytest
 
 from livekit import rtc
@@ -86,3 +88,47 @@ async def test_cancelled_aclose_keeps_thinking_sounds() -> None:
     release.set()
     player._play_tasks.remove(slow)
     await player.aclose()
+
+
+def _tone(
+    sample_rate: int, num_channels: int, *, duration: float, hz: float
+) -> list[rtc.AudioFrame]:
+    n = int(sample_rate * duration)
+    samples = (np.sin(2 * np.pi * hz * np.arange(n) / sample_rate) * 10000).astype(np.int16)
+    data = np.repeat(samples[:, None], num_channels, axis=1)
+    block = sample_rate // 10
+    return [
+        rtc.AudioFrame(
+            data[i : i + block].tobytes(), sample_rate, num_channels, len(data[i : i + block])
+        )
+        for i in range(0, n, block)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sample_rate, num_channels", [(24000, 1), (16000, 1), (48000, 2)])
+async def test_play_converts_frames_to_the_mixer_format(
+    sample_rate: int, num_channels: int
+) -> None:
+    player, _ = await _started_player()
+    captured: list[rtc.AudioFrame] = []
+
+    async def _capture(frame: rtc.AudioFrame) -> None:
+        captured.append(frame)
+
+    player._audio_source.capture_frame = _capture  # type: ignore[method-assign]
+
+    async def _frames() -> AsyncIterator[rtc.AudioFrame]:
+        for frame in _tone(sample_rate, num_channels, duration=0.5, hz=440.0):
+            yield frame
+
+    await player.play(_frames())
+    await player.aclose()
+
+    out = np.concatenate([np.frombuffer(f.data, dtype=np.int16) for f in captured])
+    audible = np.flatnonzero(np.abs(out) > 100)
+    played = out[audible[0] : audible[-1] + 1].astype(np.float64)
+    # the mixer plays 48 kHz mono: a frame in another format must keep its duration and pitch
+    assert len(played) / 48000 == pytest.approx(0.5, abs=0.01)
+    peak_hz = np.fft.rfftfreq(len(played), 1 / 48000)[np.argmax(np.abs(np.fft.rfft(played)))]
+    assert peak_hz == pytest.approx(440.0, abs=5.0)
