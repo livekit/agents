@@ -1094,9 +1094,7 @@ class LLM(llm.LLM):
         ] = NOT_GIVEN,
         extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
     ) -> LLMStream:
-        extra = {}
-        if is_given(extra_kwargs):
-            extra.update(extra_kwargs)
+        extra: dict[str, Any] = {}
 
         if is_given(self._opts.extra_body):
             extra["extra_body"] = self._opts.extra_body
@@ -1142,6 +1140,10 @@ class LLM(llm.LLM):
 
         if is_given(self._opts.prompt_cache_options):
             extra["prompt_cache_options"] = self._opts.prompt_cache_options
+
+        # per-call extra_kwargs override the constructor options above
+        if is_given(extra_kwargs):
+            extra.update(extra_kwargs)
 
         parallel_tool_calls = (
             parallel_tool_calls if is_given(parallel_tool_calls) else self._opts.parallel_tool_calls
