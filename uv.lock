@@ -3240,6 +3240,7 @@ source = { virtual = "examples/voice_agents" }
 dependencies = [
     { name = "duckduckgo-search" },
     { name = "livekit-agents", extra = ["deepgram", "elevenlabs", "mcp", "openai", "silero", "turn-detector"] },
+    { name = "livekit-plugins-ai-coustics" },
     { name = "python-dotenv" },
 ]
 
@@ -3247,6 +3248,7 @@ dependencies = [
 requires-dist = [
     { name = "duckduckgo-search", specifier = ">=8.0" },
     { name = "livekit-agents", extras = ["openai", "elevenlabs", "deepgram", "silero", "turn-detector", "mcp"], editable = "livekit-agents" },
+    { name = "livekit-plugins-ai-coustics", specifier = "~=0.3" },
     { name = "python-dotenv", specifier = ">=1.0" },
 ]
 
