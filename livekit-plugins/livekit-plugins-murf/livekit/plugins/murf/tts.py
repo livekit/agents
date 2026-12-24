@@ -48,6 +48,9 @@ from .models import (
 
 API_AUTH_HEADER = "api-key"
 
+# Murf closes a socket after 3 minutes of inactivity, and a parked socket does not show it.
+_MAX_SESSION_DURATION = 170
+
 
 @dataclass
 class _TTSOptions:
@@ -147,7 +150,7 @@ class TTS(tts.TTS):
         self._pool = utils.ConnectionPool[aiohttp.ClientWebSocketResponse](
             connect_cb=self._connect_ws,
             close_cb=self._close_ws,
-            max_session_duration=300,
+            max_session_duration=_MAX_SESSION_DURATION,
             mark_refreshed_on_get=True,
         )
         self._streams = weakref.WeakSet[SynthesizeStream]()
