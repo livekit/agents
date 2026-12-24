@@ -329,12 +329,15 @@ impl TranscriptPacer {
     fn plan(&mut self, chunk: TranscriptChunk, start_time: Option<f64>, end_time: Option<f64>) {
         self.saw_text = true;
         if let Some(t) = start_time {
-            // An aligned delta is a word boundary: the held word belongs to the previous onset.
-            let held = self.words.flush();
-            self.plan_tokens(held);
-            self.base = Some(t);
+            // The deltas of one stamp share its onset: each is said after the one before it. A new
+            // onset is a word boundary: the held word belongs to the previous one.
+            if self.base != Some(t) {
+                let held = self.words.flush();
+                self.plan_tokens(held);
+                self.base = Some(t);
+                self.offset = 0.0;
+            }
             self.limit = end_time.filter(|end| *end >= t);
-            self.offset = 0.0;
         }
         if chunk.expression.is_some() {
             self.expression.clone_from(&chunk.expression);

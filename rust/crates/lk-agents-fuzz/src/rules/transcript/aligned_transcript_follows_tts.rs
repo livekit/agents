@@ -53,6 +53,7 @@ impl Rule for AlignedTranscriptFollowsTts {
         guarantee: "With a voice that aligns its words, the transcript is shown on the voice's stamps: each piece at a stamp the voice gave, each word at the stamp of the word the voice said.",
         examples: &[
             aligned_and_shown_at_stamps,
+            a_sentence_shown_from_its_stamp,
             off_forwards_the_model_text,
             a_word_split_across_syntheses,
         ],
@@ -183,12 +184,17 @@ fn shown_at_stamps(
     shown: &[Shown<'_>],
     check: &mut Check,
 ) {
-    // Each stamped word's first and past-last character, whitespace ignored, and its stamp.
+    // Each stamp's first and past-last character, whitespace ignored, and the stamp. The words of
+    // one stamp (an adapted voice's sentence) are said one after the other: the first starts at it.
     let mut words: Vec<(usize, usize, f64)> = Vec::new();
     let mut at = 0;
     for (text, start) in forwarded {
         let len = text.chars().filter(|c| !c.is_whitespace()).count();
-        words.push((at, at + len, start.unwrap_or_default()));
+        let start = start.unwrap_or_default();
+        match words.last_mut() {
+            Some((_, last, stamp)) if (*stamp - start).abs() <= EPSILON => *last += len,
+            _ => words.push((at, at + len, start)),
+        }
         at += len;
     }
     let mut at = 0;
@@ -270,6 +276,19 @@ fn aligned_and_shown_at_stamps() -> Recording {
         .journal(shown(",", 0.002))
         .journal(shown(" ", 0.004))
         .journal(shown("I ", 0.005))
+        .speech(1, Handle::finished())
+        .done()
+}
+
+/// An adapted voice stamps "Sure, I" once, at its start: "I" is shown after "Sure,".
+fn a_sentence_shown_from_its_stamp() -> Recording {
+    Authored::new()
+        .transcript(TranscriptSetup { adapted: true, stamps: false, ..setup(true) })
+        .journal(requested())
+        .journal(forwarded("Sure, ", Some(0.0)))
+        .journal(forwarded("I ", Some(0.0)))
+        .journal(shown("Sure,", 0.0))
+        .journal(shown(" I ", 0.005))
         .speech(1, Handle::finished())
         .done()
 }
