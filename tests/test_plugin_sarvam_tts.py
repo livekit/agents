@@ -101,6 +101,26 @@ def test_v4_rejects_v3_speaker_names() -> None:
     assert tts._opts.speaker == "ritu_hi_medical"
 
 
+@pytest.mark.parametrize(
+    "speaker",
+    ["anand", "tarun", "sunny", "mani", "gokul", "vijay", "mohit", "rehan", "soham"],
+)
+def test_v3_accepts_speakers_the_api_serves(speaker: str) -> None:
+    assert _make_tts(model="bulbul:v3", speaker=speaker)._opts.speaker == speaker
+
+
+@pytest.mark.parametrize("speaker", ["amelia", "sophia"])
+def test_v3_rejects_speakers_the_api_refuses(speaker: str) -> None:
+    with pytest.raises(ValueError, match="not compatible"):
+        _make_tts(model="bulbul:v3", speaker=speaker)
+
+
+def test_v3_speaker_lists_agree() -> None:
+    v3 = sarvam_models.MODEL_SPEAKER_COMPATIBILITY["bulbul:v3"]
+    assert sorted(v3["female"] + v3["male"]) == sorted(v3["all"])
+    assert set(v3["all"]) == set(get_args(sarvam_models.SarvamTTSSpeakers))
+
+
 def test_v4_request_fields() -> None:
     tts = _make_tts(model="bulbul:v4-flash", dict_id="dict-1")
 
