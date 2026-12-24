@@ -27,6 +27,7 @@ from livekit.agents import (
 from livekit.agents.a2a import RemoteAgent
 from livekit.agents.llm import ChatContext, FunctionToolCall
 from livekit.agents.storage import ContextStore
+from livekit.agents.voice.events import ToolCallEnded, ToolExecutionUpdatedEvent
 from tests.fakes import (
     FakeAudioInput,
     FakeLLM,
@@ -1333,6 +1334,107 @@ async def test_results_ready_together_are_presented_in_one_reply(peer: Peer) -> 
             "each call is not resolved exactly once",
         )
         assert assistant_replies(session).count("Both reports are exported.") == 1
+
+
+# Catches: a turn answered from a call that still reads as running after its result arrived, which
+# denies the result, takes the floor it waits for, and lets the next short turn do it again.
+@pytest.mark.parametrize("scenario", ["normal", "edited", "interrupted"])
+async def test_a_result_that_arrives_during_the_persons_turn_is_in_the_reply_to_it(
+    peer: Peer,
+    scenario: str,
+) -> None:
+    def events(message: dict[str, Any]) -> list[dict[str, Any]]:
+        done = travel_task(message, "booking-42", "Booked for Friday", completed=True)
+        status = {"state": "TASK_STATE_WORKING"}
+        return [{"task": {"id": "booking-42", "contextId": "trip", "status": status}}, *done]
+
+    peer.events = events
+    peer.response_gate = asyncio.Event()
+    blocked = Hang()
+    updates: list[ToolExecutionUpdatedEvent] = []
+    announced: list[Any] = []
+
+    def desk(history: ChatContext) -> str | FunctionToolCall | list[Any]:
+        head, data = instruction(history)
+        if head.startswith("Present "):
+            announced.append(data)
+            return "It is booked for Friday."
+        if latest_human(history) == "Take your time":
+            outputs = [i.output for i in history.items if i.type == "function_call_output"]
+            if "Booked for Friday" not in outputs:
+                return "Still on it."
+            if scenario == "edited" and not any(
+                item.text_content == "Guest caller" for item in history.messages()
+            ):
+                return "Missing edit."
+            if scenario == "interrupted":
+                return [blocked, "It is booked for Friday."]
+            return "It is booked for Friday."
+        if latest_human(history) == "Hello again":
+            return "Hi."
+        if not any(item.type == "function_call" for item in history.items):
+            return tool_call("travel", request="Book Friday")
+        return "I'm checking."
+
+    store = ContextStore()
+    microphone = FakeAudioInput()
+    async with VoiceSession(
+        context=store.bind(),
+        delegation=DelegationOptions(routing_model=None),
+        vad=FakeVAD(),
+        stt=FakeSTT(["Book Friday", "Take your time", "Hello again"]),
+        turn_handling={"turn_detection": None, "endpointing": {"min_delay": 0.1}},
+        aec_warmup_duration=None,
+    ) as session:
+        session.input.audio = microphone
+        session.on("tool_execution_updated", updates.append)
+
+        @session.on_user_turn_completed
+        async def result_arrives(ctx: Any, turn_ctx: ChatContext, message: Any) -> None:
+            if message.text_content != "Take your time" or peer.response_gate is None:
+                return
+            if scenario == "edited":
+                turn_ctx.add_message(role="system", content="Guest caller")
+            peer.response_gate.set()
+            while True:
+                saved = await store.load_session()
+                task = saved.remote_agents[peer.url].tasks["booking-42"].task
+                if task.status.state == pb.TASK_STATE_COMPLETED:
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)  # from the saved observation to the call's own update
+
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help with travel.",
+                tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+                llm=FakeLLM(desk),
+            )
+        )
+        microphone.speak(0.4)
+        await until(lambda: said(session, "I'm checking."), "the request was not acknowledged")
+        await session.wait_for_idle()
+        microphone.speak(0.4)
+        if scenario == "interrupted":
+            await until(blocked.started.is_set, "the reply did not include the result")
+            microphone.speak(0.8)
+            await until(blocked.ended.is_set, "the next turn did not interrupt the reply")
+        await until(
+            lambda: said(session, "It is booked for Friday."), "the person never heard the result"
+        )
+        await session.wait_for_idle()
+        expected = ["I'm checking."]
+        if scenario == "interrupted":
+            expected.append("Hi.")
+        assert assistant_replies(session) == [*expected, "It is booked for Friday."]
+        if scenario == "interrupted":
+            assert announced[-1] == [
+                {"tool": "travel", "is_error": False, "output": "Booked for Friday"}
+            ]
+        else:
+            assert not announced
+        assert sum(isinstance(event.update, ToolCallEnded) for event in updates) == 1
 
 
 async def test_an_unheard_progress_announcement_is_withdrawn_when_its_question_arrives(

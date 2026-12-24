@@ -93,6 +93,8 @@ pub enum Presentation {
     /// Results ready together, presented in one reply; each resolves its own originating call.
     /// A verbatim result is presented alone, like exact output.
     Outcomes(Vec<Resolution>),
+    /// Already resolved call outputs whose reply was interrupted before delivery.
+    Unheard(Vec<String>),
 }
 
 /// The pending input request a person's reply is collected for.
@@ -167,6 +169,14 @@ struct Asked {
     repeated: bool,
 }
 
+/// A resolved call included in a human turn. If its speech ends without delivery, the
+/// result is still owed at the next idle opportunity.
+#[derive(Debug, Clone)]
+struct IncludedResult {
+    output_id: String,
+    speech: Option<SpeechId>,
+}
+
 /// The queue's records: serializable delegation references, queued events in order, and the
 /// asked questions. Saved under the frontend conversation's identity when the application
 /// persists frontend delivery; never a live await.
@@ -197,6 +207,8 @@ pub struct Experts {
     /// Live output receipts have no meaning after a call ends; communication owns recovery.
     #[serde(skip)]
     presentations: BTreeMap<SpeechId, Vec<PendingRequest>>,
+    #[serde(skip)]
+    included: Vec<IncludedResult>,
     /// Admitted human responses awaiting an eligible live continuation; never persisted here.
     #[serde(skip)]
     responses: BTreeMap<InputRequestRef, lk_agents_abi::ChatMessage>,
@@ -428,6 +440,16 @@ impl Experts {
         if !floor.free {
             return None;
         }
+        let unheard: Vec<_> = self
+            .included
+            .extract_if(.., |result| {
+                result.speech.is_none() && floor.reaches(&self.delegations[&result.output_id].tool)
+            })
+            .map(|result| result.output_id)
+            .collect();
+        if !unheard.is_empty() {
+            return Some(Presentation::Unheard(unheard));
+        }
         self.pass();
         let awaiting = self.awaiting_person();
         let reaches = |output_id: &str| floor.reaches(&self.delegations[output_id].tool);
@@ -620,7 +642,7 @@ impl Experts {
 
     /// Every presentable result up to the next ordered output (exact text or a verbatim
     /// result), which keeps its place.
-    fn take_outcomes(&mut self, floor: Floor<'_>) -> Vec<Resolution> {
+    pub(crate) fn take_outcomes(&mut self, floor: Floor<'_>) -> Vec<Resolution> {
         let mut taken = Vec::new();
         let mut ordered = false;
         let mut rest = VecDeque::new();
@@ -883,12 +905,29 @@ impl Experts {
         })
     }
 
+    pub(crate) fn included(&mut self, speech: SpeechId, outputs: Vec<String>) {
+        self.included.extend(
+            outputs.into_iter().map(|output_id| IncludedResult { output_id, speech: Some(speech) }),
+        );
+    }
+
+    pub(crate) fn reply_ended(&mut self, speech: SpeechId, retry: bool) {
+        self.included.retain_mut(|result| {
+            if result.speech != Some(speech) {
+                return true;
+            }
+            result.speech = None;
+            retry
+        });
+    }
+
     /// Scheduled questions have no delivery authority until that speech reports actual words.
     pub fn presenting(&mut self, speech: SpeechId, requests: Vec<PendingRequest>) {
         self.presentations.insert(speech, requests);
     }
 
     pub fn delivered(&mut self, speech: SpeechId) -> Vec<InputRequestRef> {
+        self.included.retain(|result| result.speech != Some(speech));
         let requests = self.presentations.remove(&speech).unwrap_or_default();
         // A late receipt belongs to the words actually delivered, even if a newer input has
         // superseded that occurrence. Shared input state decides response eligibility.

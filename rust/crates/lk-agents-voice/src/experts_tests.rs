@@ -589,6 +589,22 @@ fn exports_running(count: usize) -> Experts {
 }
 
 #[test]
+fn an_interrupted_result_waits_for_its_expert_and_a_free_floor() {
+    let tools = [exports()];
+    let mut experts = exports_running(1);
+    experts.outcome("export_0", value("Sales exported"));
+    let busy = Floor { free: false, ..floor(&tools) };
+    let ready = experts.take_outcomes(busy);
+    experts.included(SpeechId(1), ready.into_iter().map(|r| r.output_id).collect());
+    experts.reply_ended(SpeechId(1), true);
+    assert_eq!(experts.next(busy), None);
+    assert_eq!(experts.next(floor(&[refunds()])), None);
+    assert_eq!(experts.next(Floor { task: true, ..floor(&tools) }), None);
+    assert_eq!(experts.next(floor(&tools)), Some(Presentation::Unheard(vec!["export_0".into()])));
+    assert_eq!(experts.next(floor(&tools)), None);
+}
+
+#[test]
 fn results_ready_together_are_one_presentation_up_to_the_next_ordered_output() {
     let tools = [exports()];
     let mut experts = exports_running(4);

@@ -313,10 +313,11 @@ impl VoiceDriver {
             self.emit_eou_metrics(info, speech);
             return;
         }
+        let TurnEdits { instructions, mut chat_ctx, user_text } = edits;
+        let outcomes = self.include_ready_outcomes(now, chat_ctx.as_mut());
         // A preemptive generation for another turn, against a record since changed, or whose
         // request the hook edited, answers a question this turn is not asking.
-        let edited =
-            edits.instructions.is_some() || edits.chat_ctx.is_some() || edits.user_text.is_some();
+        let edited = instructions.is_some() || chat_ctx.is_some() || user_text.is_some();
         if let Some(preemptive) = self.activity.preemptive.take()
             && (preemptive.turn != info.turn_id
                 || edited
@@ -326,7 +327,6 @@ impl VoiceDriver {
             self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
         }
         let adopted = self.adopt_preemptive_generation(now, &info.new_transcript);
-        let TurnEdits { instructions, chat_ctx, user_text } = edits;
         let user = self.user_turn_item(info, user_text.as_deref());
         if let Some(preemptive) = adopted {
             if let Some(state) = self.activity.speech_scheduler.speech_mut(preemptive) {
@@ -341,11 +341,13 @@ impl VoiceDriver {
             self.emit_eou_metrics(info, Some(preemptive));
             return;
         }
-        self.start_speech(
+        let turn_instructions = self.outcome_instructions(&outcomes);
+        let speech = self.start_speech(
             now,
             SpeechSpec {
                 new_message: Some(user),
                 chat_ctx,
+                turn_instructions,
                 turn: Some(info.turn_id),
                 instructions_override: instructions,
                 end_of_turn: Some(info.clone()),
@@ -356,6 +358,7 @@ impl VoiceDriver {
                 )
             },
         );
+        self.session.experts.included(speech, outcomes);
     }
 
     /// Emitted once the reply speech exists so it carries its id; never for a turn with no reply.
@@ -1062,6 +1065,12 @@ impl VoiceDriver {
 
     pub(crate) fn release_speech(&mut self, now: Ts, speech: SpeechId) {
         self.session.experts.presentation_ended(speech);
+        let scheduler = &self.activity.speech_scheduler;
+        // A turn can end silently. Retry its result on its own, and retry that presentation
+        // only on interruption so an empty model response cannot spin on the idle floor.
+        let retry = scheduler.kind(speech) == Some(SpeechKind::TurnReply)
+            || scheduler.speech(speech).is_some_and(|s| s.interrupted());
+        self.session.experts.reply_ended(speech, retry);
         let s = &mut self.session;
         let (requests, usage, mut run) = (&mut s.requests, &mut s.usage, s.runs.usage());
         requests.retain(|(of, _), unmeasured| {
