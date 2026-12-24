@@ -1504,6 +1504,41 @@ async def test_audio_output_excludes_discarded_audio_after_resume() -> None:
 
 
 @pytest.mark.asyncio
+async def test_audio_output_reports_only_audio_cleared_during_current_pause() -> None:
+    frame = rtc.AudioFrame(bytes(24000 * 2), 48000, 1, 24000)  # 500ms
+    held_frame = rtc.AudioFrame(bytes(4800 * 2), 48000, 1, 4800)  # 100ms
+
+    with patch("livekit.rtc.AudioSource", _QueuedAudioSource):
+        output = _ParticipantAudioOutput(
+            _FakeRoom(),
+            sample_rate=48000,
+            num_channels=1,
+            track_publish_options=rtc.TrackPublishOptions(),
+        )
+    output._subscribed_fut.set_result(None)
+    forward_task = asyncio.create_task(output._forward_audio())
+
+    try:
+        await output.capture_frame(frame)
+        await asyncio.sleep(0)
+        output._audio_source.queued_duration = 0.2
+        output.pause()
+        held = asyncio.create_task(output.capture_frame(held_frame))
+        while output._audio_source.clear_count == 0:
+            await asyncio.sleep(0)
+        output.resume()
+        await held
+        assert output._pause_discarded_duration == pytest.approx(0.2)
+
+        output.pause()
+        output.resume()
+        assert output._pause_discarded_duration == 0.0
+    finally:
+        output.resume()
+        await utils.aio.cancel_and_wait(forward_task)
+
+
+@pytest.mark.asyncio
 async def test_audio_output_finishes_playout_when_paused_after_forwarding_drains() -> None:
     frame = rtc.AudioFrame(bytes(960 * 2), 48000, 1, 960)  # 20ms
 
