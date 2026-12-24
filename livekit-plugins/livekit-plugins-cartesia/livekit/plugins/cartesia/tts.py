@@ -469,6 +469,7 @@ class SynthesizeStream(tts.SynthesizeStream):
 
         async def _recv_task(ws: aiohttp.ClientWebSocketResponse, cartesia_context_id: str) -> None:
             current_segment_id: str | None = None
+            pushed_transcript = False
             await input_sent_event.wait()
             skip_aligning = False
             while True:
@@ -533,12 +534,19 @@ class SynthesizeStream(tts.SynthesizeStream):
                                     # merge the remaining whitespace to the next sentence
                                     sent_tokens[0] = sent + sent_tokens[0]
                             else:
-                                word = f"{word} "
+                                # the spoken form differs from the text (e.g. with
+                                # use_normalized_timestamps); keep the space before it
+                                leading = sent[: len(sent) - len(sent.lstrip())]
+                                if not sent.strip():
+                                    # only the end-of-input padding is left
+                                    leading = " " if leading and pushed_transcript else ""
+                                word = f"{leading}{word} "
                                 skip_aligning = True
 
                         output_emitter.push_timed_transcript(
                             TimedString(text=word, start_time=start, end_time=end)
                         )
+                        pushed_transcript = True
                 elif data.get("phoneme_timestamps"):
                     pass  # phoneme_timestamps are received but not surfaced by the output emitter
                 elif data.get("type") == "error":

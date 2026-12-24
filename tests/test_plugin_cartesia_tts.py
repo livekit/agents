@@ -387,3 +387,102 @@ def test_sonic_3_rejects_non_numeric_speed(speed):
 
     with pytest.raises(ValueError, match="speed must be a number for sonic-3"):
         TTS(api_key=SECRET_API_KEY, model="sonic-3", speed=speed)
+
+
+class _WordTimestampsFakeWS(_FakeWS):
+    """Return the given words as one word_timestamps message after the input ends."""
+
+    def __init__(self, words: list[str]) -> None:
+        super().__init__()
+        self._words = words
+
+    async def receive(self, timeout: float | None = None) -> _FakeMsg:
+        if not self._built:
+            self._built = True
+            await self._end_pkt_sent.wait()
+            ctx = self._context_id or ""
+            n = len(self._words)
+            self._queue.append(_FakeMsg.text({"context_id": ctx, "data": _b64(b"\x01" * 160)}))
+            self._queue.append(
+                _FakeMsg.text(
+                    {
+                        "type": "timestamps",
+                        "context_id": ctx,
+                        "word_timestamps": {
+                            "words": self._words,
+                            "start": [i * 0.1 for i in range(n)],
+                            "end": [(i + 1) * 0.1 for i in range(n)],
+                        },
+                    }
+                )
+            )
+            self._queue.append(_FakeMsg.text({"context_id": ctx, "done": True}))
+        return self._queue.popleft()
+
+
+async def _timed_transcript(text: str, words: list[str]) -> str:
+    from livekit.agents import APIConnectOptions
+    from livekit.agents.types import USERDATA_TIMED_TRANSCRIPT
+    from livekit.plugins.cartesia import TTS
+
+    tts = TTS(api_key=SECRET_API_KEY, use_normalized_timestamps=True)
+    tts._pool = _FakePool(_WordTimestampsFakeWS(words))  # type: ignore[assignment]
+
+    stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5.0))
+    stream.push_text(text)
+    stream.end_input()
+
+    out: list[str] = []
+    async for ev in stream:
+        out.extend(ev.frame.userdata.get(USERDATA_TIMED_TRANSCRIPT, None) or [])
+    return "".join(out)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "words", "expected"),
+    [
+        # the spoken form differs from the text in the middle of a sentence
+        (
+            "Your total is $249.90, due today.",
+            "Your total is two hundred dollars, due today.".split(),
+            "Your total is two hundred dollars, due today. ",
+        ),
+        (
+            "Call 555-0123 for help.",
+            "Call five, five, five. for help.".split(),
+            "Call five, five, five. for help. ",
+        ),
+        # ... at the first word of the second sentence
+        (
+            "Thanks for waiting on the line. Dr. Smith will see you now.",
+            "Thanks for waiting on the line. doctor Smith will see you now.".split(),
+            "Thanks for waiting on the line. doctor Smith will see you now. ",
+        ),
+        # ... at the first word: there is no space before it to keep
+        (
+            "Dr. Smith will see you now.",
+            "doctor Smith will see you now.".split(),
+            "doctor Smith will see you now. ",
+        ),
+        # one more word than the text: a single space, not the end-of-input padding too
+        (
+            "Hello world.",
+            "Hello world. extra".split(),
+            "Hello world. extra ",
+        ),
+        # nothing was sent: no space before the first word
+        ("", ["hello"], "hello "),
+        # every word matches the text: unchanged
+        (
+            "The meeting moved to Friday.",
+            "The meeting moved to Friday.".split(),
+            "The meeting moved to Friday.",
+        ),
+    ],
+)
+async def test_normalized_timestamps_keep_the_space_before_the_first_unmatched_word(
+    text: str, words: list[str], expected: str
+):
+    # a trailing space after the last word is harmless and was there before
+    assert (await _timed_transcript(text, words)).rstrip() == expected.rstrip()
