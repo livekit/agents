@@ -67,7 +67,7 @@ from .events import (
     ToolSpec,
 )
 from .pretty_printer import AnsiColors, log_event_data, log_message
-from .types import MODALITIES, REALTIME_MODELS, SONIC1_VOICES, SONIC2_VOICES, TURN_DETECTION
+from .types import MODALITIES, REALTIME_MODELS, SONIC2_VOICES, TURN_DETECTION
 
 DEFAULT_INPUT_SAMPLE_RATE = 16000
 DEFAULT_OUTPUT_SAMPLE_RATE = 24000
@@ -324,9 +324,9 @@ class RealtimeModel(llm.RealtimeModel):
     def __init__(
         self,
         *,
-        model: REALTIME_MODELS | str = "amazon.nova-2-sonic-v1:0",
+        model: REALTIME_MODELS | str = "amazon.nova-2-5-sonic",
         modalities: MODALITIES = "mixed",
-        voice: NotGivenOr[SONIC1_VOICES | SONIC2_VOICES | str] = NOT_GIVEN,
+        voice: NotGivenOr[SONIC2_VOICES | str] = NOT_GIVEN,
         temperature: NotGivenOr[float] = NOT_GIVEN,
         top_p: NotGivenOr[float] = NOT_GIVEN,
         max_tokens: NotGivenOr[int] = NOT_GIVEN,
@@ -338,9 +338,9 @@ class RealtimeModel(llm.RealtimeModel):
         """Instantiate a new RealtimeModel.
 
         Args:
-            model (REALTIME_MODELS | str): Bedrock model ID for realtime inference. Defaults to "amazon.nova-2-sonic-v1:0".
-            modalities (MODALITIES): Input/output mode. "audio" for audio-only (Sonic 1.0), "mixed" for audio + text input (Sonic 2.0). Defaults to "mixed".
-            voice (SONIC1_VOICES | SONIC2_VOICES | str | NotGiven): Voice id for TTS output. Defaults to "tiffany".
+            model (REALTIME_MODELS | str): Bedrock model ID for realtime inference. Defaults to "amazon.nova-2-5-sonic".
+            modalities (MODALITIES): Input/output mode. "audio" for audio-only, "mixed" for audio + text input. Defaults to "mixed".
+            voice (SONIC2_VOICES | str | NotGiven): Voice id for TTS output. Defaults to "tiffany".
             temperature (float | NotGiven): Sampling temperature (0-1). Defaults to DEFAULT_TEMPERATURE.
             top_p (float | NotGiven): Nucleus sampling probability mass. Defaults to DEFAULT_TOP_P.
             max_tokens (int | NotGiven): Upper bound for tokens emitted by the model. Defaults to DEFAULT_MAX_TOKENS.
@@ -380,50 +380,6 @@ class RealtimeModel(llm.RealtimeModel):
         self._sessions = weakref.WeakSet[RealtimeSession]()
 
     @classmethod
-    def with_nova_sonic_1(
-        cls,
-        *,
-        voice: NotGivenOr[SONIC1_VOICES | str] = NOT_GIVEN,
-        temperature: NotGivenOr[float] = NOT_GIVEN,
-        top_p: NotGivenOr[float] = NOT_GIVEN,
-        max_tokens: NotGivenOr[int] = NOT_GIVEN,
-        tool_choice: NotGivenOr[llm.ToolChoice | None] = NOT_GIVEN,
-        region: NotGivenOr[str] = NOT_GIVEN,
-        turn_detection: TURN_DETECTION = "MEDIUM",
-        generate_reply_timeout: float = 10.0,
-    ) -> RealtimeModel:
-        """Create a RealtimeModel configured for Nova Sonic 1.0 (audio-only).
-
-        Args:
-            voice (SONIC1_VOICES | str | NotGiven): Voice id for TTS output. Import SONIC1_VOICES from livekit.plugins.aws.experimental.realtime for supported values. Defaults to "tiffany".
-            temperature (float | NotGiven): Sampling temperature (0-1). Defaults to DEFAULT_TEMPERATURE.
-            top_p (float | NotGiven): Nucleus sampling probability mass. Defaults to DEFAULT_TOP_P.
-            max_tokens (int | NotGiven): Upper bound for tokens emitted. Defaults to DEFAULT_MAX_TOKENS.
-            tool_choice (llm.ToolChoice | None | NotGiven): Strategy for tool invocation.
-            region (str | NotGiven): AWS region. Defaults to "us-east-1".
-            turn_detection (TURN_DETECTION): Turn-taking sensitivity. Defaults to "MEDIUM".
-            generate_reply_timeout (float): Timeout for generate_reply() calls. Defaults to 10.0.
-
-        Returns:
-            RealtimeModel: Configured for Nova Sonic 1.0 with audio-only modalities.
-
-        Example:
-            model = RealtimeModel.with_nova_sonic_1(voice="matthew", tool_choice="auto")
-        """
-        return cls(
-            model="amazon.nova-sonic-v1:0",
-            modalities="audio",
-            voice=voice,
-            temperature=temperature,
-            top_p=top_p,
-            max_tokens=max_tokens,
-            tool_choice=tool_choice,
-            region=region,
-            turn_detection=turn_detection,
-            generate_reply_timeout=generate_reply_timeout,
-        )
-
-    @classmethod
     def with_nova_sonic_2(
         cls,
         *,
@@ -436,7 +392,7 @@ class RealtimeModel(llm.RealtimeModel):
         turn_detection: TURN_DETECTION = "MEDIUM",
         generate_reply_timeout: float = 10.0,
     ) -> RealtimeModel:
-        """Create a RealtimeModel configured for Nova Sonic 2.0 (audio + text input).
+        """Create a RealtimeModel configured for Nova 2 Sonic (audio + text input).
 
         Args:
             voice (SONIC2_VOICES | str | NotGiven): Voice id for TTS output. Import SONIC2_VOICES from livekit.plugins.aws.experimental.realtime for supported values. Defaults to "tiffany".
@@ -449,7 +405,7 @@ class RealtimeModel(llm.RealtimeModel):
             generate_reply_timeout (float): Timeout for generate_reply() calls. Defaults to 10.0.
 
         Returns:
-            RealtimeModel: Configured for Nova Sonic 2.0 with mixed modalities (audio + text input).
+            RealtimeModel: Configured for Nova 2 Sonic with mixed modalities (audio + text input).
 
         Example:
             model = RealtimeModel.with_nova_sonic_2(voice="tiffany", max_tokens=10_000)
@@ -480,7 +436,7 @@ class RealtimeModel(llm.RealtimeModel):
         turn_detection: TURN_DETECTION = "MEDIUM",
         generate_reply_timeout: float = 10.0,
     ) -> RealtimeModel:
-        """Create a RealtimeModel configured for Nova Sonic 2.5 (audio + text input).
+        """Create a RealtimeModel configured for Nova 2.5 Sonic (audio + text input, default model).
 
         Args:
             voice (SONIC2_VOICES | str | NotGiven): Voice id for TTS output. Import SONIC2_VOICES from livekit.plugins.aws.experimental.realtime for supported values. Defaults to "tiffany".
@@ -493,7 +449,7 @@ class RealtimeModel(llm.RealtimeModel):
             generate_reply_timeout (float): Timeout for generate_reply() calls. Defaults to 10.0.
 
         Returns:
-            RealtimeModel: Configured for Nova Sonic 2.5 with mixed modalities (audio + text input).
+            RealtimeModel: Configured for Nova 2.5 Sonic with mixed modalities (audio + text input).
 
         Example:
             model = RealtimeModel.with_nova_sonic_2_5(voice="tiffany", max_tokens=10_000)
@@ -564,7 +520,6 @@ class RealtimeSession(  # noqa: F811
         self._event_builder = seb(
             prompt_name=str(uuid.uuid4()),
             audio_content_name=str(uuid.uuid4()),
-            model=self._realtime_model._model,
         )
         self._input_resampler: rtc.AudioResampler | None = None
         self._bstream = utils.audio.AudioByteStream(
@@ -860,7 +815,6 @@ class RealtimeSession(  # noqa: F811
         self._event_builder = seb(
             prompt_name=str(uuid.uuid4()),
             audio_content_name=str(uuid.uuid4()),
-            model=self._realtime_model._model,
         )
         self._tool_results_ch = utils.aio.Chan[dict[str, str]]()
         self._audio_input_chan = utils.aio.Chan[bytes]()
@@ -1926,7 +1880,7 @@ class RealtimeSession(  # noqa: F811
                 )
                 continue
 
-            # Handle new user messages (Nova 2.0 text input)
+            # Handle new user messages (text input, mixed modalities)
             # Only send if it's NOT an audio transcription (audio messages are tracked in _audio_message_ids)
             if (
                 item.type == "message"
@@ -2255,12 +2209,12 @@ class RealtimeSession(  # noqa: F811
         If both parameters are sent, the same flow will strip the user_input out of the initial call
         and send the instructions on to this method.
 
-        For Nova Sonic 2.0 and any supporting model:
+        With modalities="mixed" (the default):
             - Sends instructions as interactive text if provided
             - Triggers model response generation
 
-        For Nova Sonic 1.0:
-            - Not supported (no text input capability)
+        With modalities="audio":
+            - Not supported (text input disabled)
             - Logs warning and returns empty future
 
         Args:
@@ -2285,8 +2239,7 @@ class RealtimeSession(  # noqa: F811
         if self._realtime_model.modalities != "mixed":
             logger.warning(
                 "generate_reply() is not supported by this model (requires mixed modalities). "
-                "Skipping generate_reply call. Use modalities='mixed' or Nova Sonic 2.0 "
-                "to enable this feature"
+                "Skipping generate_reply call. Use modalities='mixed' to enable this feature"
             )
 
             # Return a completed future with empty streams so the caller doesn't hang
@@ -2308,7 +2261,7 @@ class RealtimeSession(  # noqa: F811
             )
             return fut
 
-        # Nova 2.0: Only send if instructions provided
+        # Only send if instructions provided
         if is_given(instructions):
             logger.info(
                 "sending reply instructions",
@@ -2377,7 +2330,7 @@ class RealtimeSession(  # noqa: F811
         return asyncio.Future[llm.GenerationCreatedEvent]()
 
     async def _send_text_message(self, text: str, interactive: bool = True) -> None:
-        """Internal method to send text message to Nova Sonic 2.0.
+        """Internal method to send text message to Nova Sonic.
 
         Args:
             text (str): The text message to send to the model.

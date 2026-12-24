@@ -1,15 +1,12 @@
 """
-Regression tests for Nova Sonic turn-detection serialization in sessionStart.
+Tests for Nova Sonic sessionStart serialization and RealtimeModel defaults.
 
-Nova Sonic 2 and later (amazon.nova-2-sonic-v1:0, amazon.nova-2-5-sonic) reject
-the sessionStart event with a ValidationException unless the turn-detection
-setting is nested under turnDetectionConfiguration.  Nova Sonic 1
-(amazon.nova-sonic-v1:0) predates controllable endpointing and uses the legacy
-flat endpointingSensitivity field.
+Nova 2 Sonic and Nova 2.5 Sonic reject the sessionStart event with a
+ValidationException unless the turn-detection setting is nested under
+turnDetectionConfiguration, so SonicEventBuilder always emits the nested form.
 
-SonicEventBuilder serializes model-aware: Nova 1 is the special case that keeps
-the flat form; every other model id (including cross-region inference-profile
-ids such as us.amazon.nova-2-sonic-v1:0) → nested form.
+RealtimeModel defaults to Nova 2.5 Sonic. Nova Sonic 1.0 (amazon.nova-sonic-v1:0)
+was deprecated and is no longer supported.
 """
 
 import importlib.util
@@ -53,53 +50,61 @@ for _mod in _AWS_STUBS:
         sys.modules[_mod] = MagicMock()
 
 
-def _session_start(model: str, sensitivity: Literal["HIGH", "MEDIUM", "LOW"] = "HIGH") -> dict:
+def _session_start(sensitivity: Literal["HIGH", "MEDIUM", "LOW"] = "HIGH") -> dict:
     from livekit.plugins.aws.experimental.realtime.events import SonicEventBuilder
 
-    builder = SonicEventBuilder("prompt-name", "audio-content-name", model=model)
+    builder = SonicEventBuilder("prompt-name", "audio-content-name")
     payload = builder.create_session_start_event(endpointing_sensitivity=sensitivity)
     return json.loads(payload)["event"]["sessionStart"]
 
 
 class TestSessionStartTurnDetection:
-    """Model-aware serialization of the turn-detection setting."""
+    """Serialization of the turn-detection setting."""
 
-    def test_nova_sonic_2_nests_under_turn_detection_configuration(self):
-        ss = _session_start("amazon.nova-2-sonic-v1:0")
+    @pytest.mark.parametrize("sensitivity", ["HIGH", "MEDIUM", "LOW"])
+    def test_nests_under_turn_detection_configuration(
+        self, sensitivity: Literal["HIGH", "MEDIUM", "LOW"]
+    ):
+        ss = _session_start(sensitivity)
 
-        assert ss["turnDetectionConfiguration"]["endpointingSensitivity"] == "HIGH"
-        # the legacy flat field must not be emitted for Nova 2
+        assert ss["turnDetectionConfiguration"]["endpointingSensitivity"] == sensitivity
+        # the legacy flat field (Nova Sonic 1.0 only) must never be emitted
         assert "endpointingSensitivity" not in ss
 
-    def test_nova_sonic_1_keeps_flat_field(self):
-        ss = _session_start("amazon.nova-sonic-v1:0")
 
-        assert ss["endpointingSensitivity"] == "HIGH"
-        # the nested field must not be emitted for Nova 1
-        assert "turnDetectionConfiguration" not in ss
+class TestRealtimeModelDefaults:
+    """Nova 2.5 Sonic is the default; Nova Sonic 1.0 is removed."""
 
-    def test_nova_sonic_2_5_nests_under_turn_detection_configuration(self):
-        ss = _session_start("amazon.nova-2-5-sonic")
+    def test_default_model_is_nova_2_5_sonic(self):
+        from livekit.plugins.aws.experimental.realtime import RealtimeModel
 
-        assert ss["turnDetectionConfiguration"]["endpointingSensitivity"] == "HIGH"
-        assert "endpointingSensitivity" not in ss
+        model = RealtimeModel()
 
-    def test_cross_region_inference_profile_uses_nested_form(self):
-        # Bedrock cross-region inference profiles prefix the model id with a
-        # region group (us./eu./apac.); these are still Nova 2 and must nest.
-        ss = _session_start("us.amazon.nova-2-sonic-v1:0")
+        assert model.model == "amazon.nova-2-5-sonic"
+        assert model.modalities == "mixed"
 
-        assert ss["turnDetectionConfiguration"]["endpointingSensitivity"] == "HIGH"
-        assert "endpointingSensitivity" not in ss
+    def test_with_nova_sonic_2_5_matches_default(self):
+        from livekit.plugins.aws.experimental.realtime import RealtimeModel
 
-    def test_nova_sonic_2_5_cross_region_inference_profile_uses_nested_form(self):
-        ss = _session_start("us.amazon.nova-2-5-sonic")
+        model = RealtimeModel.with_nova_sonic_2_5()
 
-        assert ss["turnDetectionConfiguration"]["endpointingSensitivity"] == "HIGH"
-        assert "endpointingSensitivity" not in ss
+        assert model.model == RealtimeModel().model
+        assert model.modalities == "mixed"
 
-    def test_nova_sonic_1_cross_region_inference_profile_keeps_flat_field(self):
-        ss = _session_start("us.amazon.nova-sonic-v1:0")
+    def test_with_nova_sonic_2_still_available(self):
+        from livekit.plugins.aws.experimental.realtime import RealtimeModel
 
-        assert ss["endpointingSensitivity"] == "HIGH"
-        assert "turnDetectionConfiguration" not in ss
+        model = RealtimeModel.with_nova_sonic_2()
+
+        assert model.model == "amazon.nova-2-sonic-v1:0"
+        assert model.modalities == "mixed"
+
+    def test_nova_sonic_1_removed(self):
+        from typing import get_args
+
+        from livekit.plugins.aws.experimental import realtime
+        from livekit.plugins.aws.experimental.realtime import REALTIME_MODELS, RealtimeModel
+
+        assert not hasattr(RealtimeModel, "with_nova_sonic_1")
+        assert not hasattr(realtime, "SONIC1_VOICES")
+        assert "amazon.nova-sonic-v1:0" not in get_args(REALTIME_MODELS)

@@ -102,10 +102,7 @@ class TurnDetectionConfiguration(BaseModel):
 
 class SessionStart(BaseModel):
     inferenceConfiguration: InferenceConfiguration
-    # Nova Sonic 1 used a flat field; Nova Sonic 2 requires it nested under
-    # turnDetectionConfiguration. Exactly one is populated per model.
-    endpointingSensitivity: TURN_DETECTION | None = None
-    turnDetectionConfiguration: TurnDetectionConfiguration | None = None
+    turnDetectionConfiguration: TurnDetectionConfiguration
 
 
 class InputTextContentStart(BaseModel):
@@ -235,14 +232,9 @@ class Event(BaseModel):
 
 
 class SonicEventBuilder:
-    def __init__(
-        self, prompt_name: str, audio_content_name: str, model: str = "amazon.nova-2-sonic-v1:0"
-    ):
+    def __init__(self, prompt_name: str, audio_content_name: str):
         self.prompt_name = prompt_name
         self.audio_content_name = audio_content_name
-        # Sonic 1 uses the legacy flat endpointingSensitivity field; Sonic 2 and
-        # later require the nested turnDetectionConfiguration in sessionStart.
-        self._uses_turn_detection_configuration = "amazon.nova-sonic-v1" not in model
 
     @classmethod
     def get_event_type(cls, json_data: dict) -> str:
@@ -382,18 +374,12 @@ class SonicEventBuilder:
         inference = InferenceConfiguration(
             maxTokens=max_tokens, topP=top_p, temperature=temperature
         )
-        if self._uses_turn_detection_configuration:
-            session_start = SessionStart(
-                inferenceConfiguration=inference,
-                turnDetectionConfiguration=TurnDetectionConfiguration(
-                    endpointingSensitivity=endpointing_sensitivity
-                ),
-            )
-        else:
-            session_start = SessionStart(
-                inferenceConfiguration=inference,
-                endpointingSensitivity=endpointing_sensitivity,
-            )
+        session_start = SessionStart(
+            inferenceConfiguration=inference,
+            turnDetectionConfiguration=TurnDetectionConfiguration(
+                endpointingSensitivity=endpointing_sensitivity
+            ),
+        )
         event = Event(event=SessionStartEvent(sessionStart=session_start))
         return event.model_dump_json(exclude_none=True)  # was exclude_none=False
 
@@ -436,7 +422,7 @@ class SonicEventBuilder:
         content_name: str,
         role: ROLE,
     ) -> str:
-        """Create text content start event with interactive=True for Nova Sonic 2.0."""
+        """Create text content start event with interactive=True (mixed modalities)."""
         event = Event(
             event=InputTextContentStartEvent(
                 contentStart=InputTextContentStart(
