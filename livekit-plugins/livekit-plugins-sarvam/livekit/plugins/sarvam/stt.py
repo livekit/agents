@@ -52,6 +52,7 @@ from livekit.agents.utils import AudioBuffer
 from livekit.agents.utils.aio.websocket import WebSocketCloseError
 from livekit.agents.utils.misc import is_given
 
+from . import _utils
 from ._utils import KEYTERMS_MODELS, merge_keyterms, validate_keyterms
 from .log import logger
 
@@ -989,6 +990,10 @@ class SpeechStream(stt.SpeechStream):
         self._server_request_id = server_request_id
 
         self._ws: aiohttp.ClientWebSocketResponse | None = None
+        # loop time at which the current connection opened
+        self._connected_at = 0.0
+        # set when Sarvam closed the current connection at its session limit
+        self._session_limit_error: WebSocketCloseError | None = None
 
         self._utterance_speech_start_wall: float | None = None
         self._pending_final_data: dict[str, Any] | None = None
@@ -1322,11 +1327,13 @@ class SpeechStream(stt.SpeechStream):
         self._server_request_id = None
         try:
             # update_options() and keyterm updates end a connection to reopen it with the
-            # new options; the input channel carries on into the next connection
+            # new options, and Sarvam ends one at its 2-hour session limit; the input channel
+            # carries on into the next connection
             while await self._run_connection():
                 # Sarvam times each connection from zero, so re-anchor on its first audio
                 self._input_ch.restart_provider_clock()
                 self._carry_audio_into_next_connection()
+                self._server_request_id = None
                 self.start_time = time.time()
         except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as e:
             async with self._connection_lock:
@@ -1346,7 +1353,8 @@ class SpeechStream(stt.SpeechStream):
         """Run a single WebSocket connection attempt.
 
         Returns:
-            ``True`` when the connection closed for a requested reconnect.
+            ``True`` when a new connection should follow: a reconnect was requested, or
+            Sarvam closed this one at its session limit.
         """
         # Check if session is still valid
         if self._session.closed:
@@ -1382,6 +1390,8 @@ class SpeechStream(stt.SpeechStream):
 
         # Store WebSocket reference for cleanup - ensure it's always cleaned up
         self._ws = ws
+        self._connected_at = asyncio.get_running_loop().time()
+        self._session_limit_error = None
 
         async with self._connection_lock:
             self._connection_state = ConnectionState.CONNECTED
@@ -1395,7 +1405,19 @@ class SpeechStream(stt.SpeechStream):
         # Create tasks for audio processing and message handling
         self._drain_started.clear()
         reconnect_ready = asyncio.Event()
-        sender = asyncio.create_task(self._send_until_reconnect(ws, reconnect_ready))
+
+        @utils.log_exceptions(logger=logger)
+        async def send_audio() -> None:
+            try:
+                await self._send_until_reconnect(ws, reconnect_ready)
+            except (aiohttp.ClientError, ConnectionError):
+                # a write can fail before the receiver has read why Sarvam closed
+                if self._old_enough_for_session_limit():
+                    await asyncio.wait([receiver], timeout=_utils.CLOSE_FRAME_TIMEOUT_S)
+                if self._session_limit_error is None:
+                    raise
+
+        sender = asyncio.create_task(send_audio())
         receiver = asyncio.create_task(self._receive_until_settled(ws))
 
         tasks = [sender, receiver]
@@ -1423,6 +1445,8 @@ class SpeechStream(stt.SpeechStream):
                 # fallback timer that the cleanup below cancels
                 self._try_commit_utterance()
                 self._emit_end_of_speech()
+            if self._session_limit_error is not None:
+                return self._reconnect_after_session_limit(self._session_limit_error)
             if error is not None:
                 raise error
         finally:
@@ -1442,6 +1466,40 @@ class SpeechStream(stt.SpeechStream):
                     "failed to close WebSocket", extra=self._build_log_context(), exc_info=e
                 )
         return False
+
+    def _old_enough_for_session_limit(self) -> bool:
+        age = asyncio.get_running_loop().time() - self._connected_at
+        return age >= _utils.MIN_SESSION_LIMIT_AGE_S
+
+    def _reconnect_after_session_limit(self, error: WebSocketCloseError) -> bool:
+        """Decide what follows a connection Sarvam closed at its session limit.
+
+        Returns:
+            ``True`` to open a new connection, or ``False`` when input has ended and there
+            is nothing left to send on one.
+
+        Raises:
+            WebSocketCloseError: If the connection was too young to have reached the limit.
+        """
+        if self._input_ch.closed and self._input_ch.empty():
+            return False
+        if not self._old_enough_for_session_limit():
+            raise error
+        self._logger.info(
+            "Sarvam closed the connection at its session limit, reconnecting",
+            extra=self._build_log_context(),
+        )
+        self._mark_utterance_settled()
+        # the new connection picks up any options that were waiting for a reconnect
+        self._reconnect_event.clear()
+        return True
+
+    def _mark_utterance_settled(self) -> None:
+        """Forget the old connection's utterance, so the next connection doesn't wait for it."""
+        self._utterance_resolved.set()
+        self._utterance_settled.set()
+        self._utterance_open.clear()
+        self._speaking = False
 
     async def _send_until_reconnect(
         self, ws: aiohttp.ClientWebSocketResponse, reconnect_ready: asyncio.Event
@@ -1475,7 +1533,7 @@ class SpeechStream(stt.SpeechStream):
 
     async def _receive_until_settled(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         """Receive until the socket closes, or input has ended and its utterance settled."""
-        self._message_task = asyncio.create_task(self._process_messages(ws))
+        self._message_task = asyncio.create_task(self._receive_messages(ws))
         settled_task = asyncio.create_task(self._wait_for_input_settled())
         try:
             await asyncio.wait(
@@ -1485,6 +1543,19 @@ class SpeechStream(stt.SpeechStream):
                 self._message_task.result()
         finally:
             await utils.aio.cancel_and_wait(self._message_task, settled_task)
+
+    async def _receive_messages(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        try:
+            await self._process_messages(ws)
+        except APIStatusError:
+            # Sarvam may report an error just before it closes; only the close frame tells
+            # whether that was the session limit
+            if self._old_enough_for_session_limit():
+                self._session_limit_error = await _utils.read_session_limit_close(
+                    ws, liveness_timeout=self._conn_options.liveness_timeout
+                )
+            if self._session_limit_error is None:
+                raise
 
     async def _wait_for_input_settled(self) -> None:
         await self._drain_started.wait()
@@ -1515,10 +1586,7 @@ class SpeechStream(stt.SpeechStream):
 
         # settled either way, so neither a later reconnect nor end of input on the next
         # connection waits for this utterance again
-        self._utterance_resolved.set()
-        self._utterance_settled.set()
-        self._utterance_open.clear()
-        self._speaking = False
+        self._mark_utterance_settled()
         # the flush closed the utterance on the old connection, so nothing needs replaying
         self._recent_audio.clear()
         self._try_commit_utterance()
@@ -1595,7 +1663,6 @@ class SpeechStream(stt.SpeechStream):
         if excess > 0:
             del self._recent_audio[:excess]
 
-    @utils.log_exceptions(logger=logger)
     async def _process_audio(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         """Process audio frames and send them in chunks."""
         import numpy as np
@@ -1691,7 +1758,13 @@ class SpeechStream(stt.SpeechStream):
                 ws, liveness_timeout=self._conn_options.liveness_timeout
             )
             while True:
-                msg = await monitor.receive()
+                try:
+                    msg = await monitor.receive()
+                except WebSocketCloseError as e:
+                    if not _utils.is_session_limit_close(e):
+                        raise
+                    self._session_limit_error = e
+                    break
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     try:
                         data = json.loads(msg.data)

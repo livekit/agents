@@ -20,6 +20,7 @@ import os
 import platform
 import time
 import weakref
+from collections import deque
 from dataclasses import dataclass, replace
 from typing import Any, Literal, cast, get_args
 from urllib.parse import urlencode
@@ -32,6 +33,7 @@ from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
     APIConnectionError,
     APIConnectOptions,
+    APIError,
     APIStatusError,
     APITimeoutError,
     LanguageCode,
@@ -45,6 +47,7 @@ from livekit.agents.utils import AudioBuffer
 from livekit.agents.utils.aio.websocket import WebSocketCloseError
 from livekit.agents.utils.misc import is_given
 
+from . import _utils
 from ._utils import KEYTERMS_MODELS, PeriodicCollector, merge_keyterms, validate_keyterms
 from .log import logger
 from .stt import _looks_like_error_text
@@ -72,8 +75,9 @@ SUPPORTED_MODES = {"transcribe", "translate", "verbatim", "translit", "codemix"}
 # non-realtime Sarvam websocket plugin so audio reaches server VAD promptly.
 AUDIO_CHUNK_MS = 50
 # Sarvam closes a stream that receives no audio for 60 s (`inactivity_timeout`), and this
-# stream never reconnects. When the caller stops pushing audio (muted or gated input), a
-# short chunk of silence is sent after this many idle seconds to keep the session open.
+# stream reconnects only at Sarvam's 2-hour session limit. When the caller stops pushing
+# audio (muted or gated input), a short chunk of silence is sent after this many idle
+# seconds to keep the session open.
 # In manual endpointing it goes out between utterances, outside a speech_start/speech_end
 # pair: Sarvam accepts that, opens no utterance for it, and counts it on its audio clock.
 KEEPALIVE_INTERVAL_S = 30.0
@@ -237,9 +241,10 @@ class STTRealtime(stt.STT):
 
     The endpoint serves ``saaras:v3-realtime`` (the default) and ``saaras:v4``.
 
-    This endpoint streams interim and final transcripts over a single
+    This endpoint streams interim and final transcripts over a
     WebSocket connection and supports either server-side VAD or
-    client-driven (manual) turn boundaries.
+    client-driven (manual) turn boundaries. Sarvam closes each connection
+    after 2 hours; the stream then opens a new one and carries on.
     """
 
     def __init__(
@@ -480,7 +485,8 @@ class STTRealtime(stt.STT):
             conn_options: Connection options. ``max_retry`` is forced to ``0``: a retry
                 would open a new Sarvam session and lose the open utterance and the audio
                 already sent, so a failure is raised to the caller (for example a
-                ``FallbackAdapter``) instead.
+                ``FallbackAdapter``) instead. The one exception is Sarvam closing the
+                connection at its 2-hour session limit: the stream then opens a new one.
 
         Returns:
             A stream that accepts audio frames and yields speech events.
@@ -535,12 +541,16 @@ class STTRealtime(stt.STT):
 
 
 class RealtimeSpeechStream(stt.SpeechStream):
-    """A single WebSocket session against Sarvam's realtime STT endpoint.
+    """A stream of audio to Sarvam's realtime STT endpoint.
 
     Audio pushed into the stream is forwarded in the configured wire encoding, and
     the events Sarvam returns are translated into LiveKit speech events. Audio
     duration is reported incrementally while the session runs and reconciled
     against the server's authoritative total when the session ends.
+
+    The stream uses one WebSocket session, and opens another only when Sarvam closes it at
+    the 2-hour session limit. A turn open at that point ends with END_OF_SPEECH, and what
+    Sarvam had not transcribed of it is lost; audio not sent yet goes to the new session.
     """
 
     def __init__(
@@ -594,6 +604,17 @@ class RealtimeSpeechStream(stt.SpeechStream):
             duration=5.0,
         )
         self._last_audio_sent_at = time.monotonic()
+        # audio and flushes read from the input but not sent yet; they outlive a connection
+        self._unsent: deque[rtc.AudioFrame | RealtimeSpeechStream._FlushSentinel] = deque()
+        # audio a new connection starts with, captured before the first frame it reads
+        self._carried_duration = 0.0
+        # stream-timeline position of that audio until the first frame is read; None leaves
+        # it to the base class's anchor
+        self._connection_offset: float | None = None
+        # loop time at which the current connection opened
+        self._connected_at = 0.0
+        # set when Sarvam closed the current connection at its session limit
+        self._session_limit_error: WebSocketCloseError | None = None
         self._logger = logger
 
     @property
@@ -863,24 +884,47 @@ class RealtimeSpeechStream(stt.SpeechStream):
             self._ws = None
 
     async def _run(self) -> None:
-        # A single connection attempt: a new connection is a new Sarvam session, which
-        # would lose the open utterance and the audio already sent, so the stream never
-        # reconnects on its own (`stream()` also forces max_retry=0).
+        # A new connection is a new Sarvam session, which would lose the open utterance and
+        # the audio already sent, so a failure is not retried (`stream()` also forces
+        # max_retry=0). Only Sarvam's session limit, which every long call reaches, opens one.
+        while await self._run_connection():
+            self._start_next_session()
+            self.start_time = time.time()
+
+    async def _run_connection(self) -> bool:
+        """Run one Sarvam session; return True when it hit the session limit mid-stream."""
         ws: aiohttp.ClientWebSocketResponse | None = None
         self._drain_started = asyncio.Event()
+        self._session_limit_error = None
 
-        async def receive(socket: aiohttp.ClientWebSocketResponse) -> None:
-            await self._process_messages(socket)
+        @utils.log_exceptions(logger=logger)
+        async def send_audio(socket: aiohttp.ClientWebSocketResponse) -> None:
+            try:
+                await self._process_audio(socket)
+            except APIConnectionError:
+                # a write can fail before the receiver has read why Sarvam closed
+                if self._old_enough_for_session_limit():
+                    await asyncio.wait([receiver], timeout=_utils.CLOSE_FRAME_TIMEOUT_S)
+                if self._session_limit_error is None:
+                    raise
 
         try:
             ws = await self._connect_ws()
             self._ws = ws
             self._last_audio_sent_at = time.monotonic()
-            await self._run_connection_tasks(
-                asyncio.create_task(self._process_audio(ws)),
-                asyncio.create_task(receive(ws)),
-                drain_started=self._drain_started,
-            )
+            self._connected_at = asyncio.get_running_loop().time()
+            sender = asyncio.create_task(send_audio(ws))
+            receiver = asyncio.create_task(self._receive_messages(ws))
+            try:
+                await self._run_connection_tasks(
+                    sender, receiver, drain_started=self._drain_started
+                )
+            except APIError:
+                if self._session_limit_error is None:
+                    raise
+            if self._session_limit_error is None:
+                return False
+            return self._reconnect_after_session_limit(self._session_limit_error)
         except asyncio.TimeoutError as e:
             raise APITimeoutError("Timed out connecting to Sarvam realtime STT") from e
         except aiohttp.ClientResponseError as e:
@@ -896,6 +940,98 @@ class RealtimeSpeechStream(stt.SpeechStream):
             if ws is not None:
                 await ws.close()
             self._ws = None
+
+    def _input_exhausted(self) -> bool:
+        return self._input_ch.closed and self._input_ch.empty()
+
+    def _old_enough_for_session_limit(self) -> bool:
+        age = asyncio.get_running_loop().time() - self._connected_at
+        return age >= _utils.MIN_SESSION_LIMIT_AGE_S
+
+    async def _receive_messages(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        """Receive until the session ends, noting whether that was the session limit.
+
+        Sarvam may send ``session.end`` or a fatal ``error`` before it closes the socket, and
+        only the close frame names the session limit, so an unrequested end reads on for it.
+        """
+        try:
+            await self._process_messages(ws)
+        except APIStatusError:
+            await self._read_session_limit_close(ws)
+            if self._session_limit_error is None:
+                raise
+            return
+        if not self._session_ended or self._drain_started.is_set():
+            return
+        await self._read_session_limit_close(ws)
+        if self._session_limit_error is None and not self._input_exhausted():
+            # the sender stops quietly once the session has ended, so fail here
+            raise APIConnectionError("STT connection ended before audio sending finished")
+
+    async def _read_session_limit_close(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        if self._old_enough_for_session_limit():
+            self._session_limit_error = await _utils.read_session_limit_close(
+                ws, liveness_timeout=self._conn_options.liveness_timeout
+            )
+
+    def _reconnect_after_session_limit(self, error: WebSocketCloseError) -> bool:
+        """Finish a session Sarvam closed at its limit; return whether to open another.
+
+        Returns ``False`` when input has ended, as there is nothing left to send. Raises
+        ``error`` if the connection was too young to have reached the limit.
+        """
+        input_exhausted = self._input_exhausted()
+        if not input_exhausted and not self._old_enough_for_session_limit():
+            raise error
+        self._flush_terminal_utterance()
+        if self._utterance_in_progress or self._manual_speech_started:
+            self._emit_end_of_speech()
+        self._emit_local_usage_fallback()
+        if input_exhausted:
+            return False
+        self._logger.info(
+            "Sarvam closed the realtime STT session at its time limit, reconnecting",
+            extra=self._build_log_context(),
+        )
+        return True
+
+    def _start_next_session(self) -> None:
+        """Reset what belongs to one Sarvam session, keeping the unsent audio."""
+        carry_start = self._timeline_offset() + self._input_audio_time(self._audio_position)
+        self._carried_duration = sum(
+            item.duration for item in self._unsent if isinstance(item, rtc.AudioFrame)
+        )
+        self._connection_offset = carry_start if self._carried_duration else None
+        # Sarvam times each session from zero, so re-anchor on its first audio
+        self._input_ch.restart_provider_clock()
+        self._audio_position = 0.0
+        self._keepalive_silence.clear()
+
+        self._request_id = ""
+        self._session_id = ""
+        self._resolved_config = None
+        self._session_ended = False
+
+        self._local_audio_duration = 0.0
+        self._total_reported_audio_duration = 0.0
+        self._server_audio_duration_reported = False
+
+        self._reset_utterance_state()
+        self._utterance_in_progress = False
+        self._manual_speech_started = False
+
+        # the connection URL carries the current options, so no update is pending
+        self._active_endpointing = self._opts.endpointing
+        self._pending_endpointing = None
+        self._endpointing_update_acknowledged = False
+        self._endpointing_update_sent = False
+        self._pending_config_update = None
+
+    def _timeline_offset(self) -> float:
+        """Position of the current session's first audio on the caller's timeline."""
+        if self._connection_offset is not None:
+            return self._connection_offset
+        return self.start_time_offset - self._carried_duration
 
     def _reset_utterance_state(self) -> None:
         self._utterance_idx = None
@@ -1026,7 +1162,6 @@ class RealtimeSpeechStream(stt.SpeechStream):
             removed += min(audio_time - start, duration)
         return audio_time - removed
 
-    @utils.log_exceptions(logger=logger)
     async def _process_audio(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         samples_per_channel = max(int(self._opts.sample_rate * AUDIO_CHUNK_MS / 1000), 1)
         audio_bstream = utils.audio.AudioByteStream(
@@ -1035,18 +1170,28 @@ class RealtimeSpeechStream(stt.SpeechStream):
             samples_per_channel=samples_per_channel,
         )
 
-        async def send_frames(frames: list[rtc.AudioFrame]) -> None:
-            for frame in frames:
-                if self._active_endpointing == "manual" and not self._manual_speech_started:
-                    await self._safe_send_str(ws, {"event": "speech_start"})
-                    self._manual_speech_started = True
-                    self._begin_manual_utterance()
+        try:
+            await self._pump_audio(ws, audio_bstream, samples_per_channel)
+        finally:
+            # short of a full chunk; a new connection sends it
+            self._unsent.extend(audio_bstream.flush())
 
-                self._audio_duration_collector.push(frame.duration)
-                self._audio_position += frame.duration
-                await self._safe_send_bytes(
-                    ws, _encode_pcm_for_wire(self._opts.encoding, frame.data.tobytes())
-                )
+        self._emit_local_usage_fallback()
+        if not self._session_ended:
+            self._drain_started.set()
+            await self._safe_send_str(ws, {"event": "end"})
+
+    async def _pump_audio(
+        self,
+        ws: aiohttp.ClientWebSocketResponse,
+        audio_bstream: utils.audio.AudioByteStream,
+        samples_per_channel: int,
+    ) -> None:
+        """Send input audio until the input or the session ends."""
+        if self._unsent:
+            # carried over from the previous connection
+            await self._send_pending_config_update(ws)
+            await self._send_unsent(ws)
 
         input_frames = aiter(self._input_ch)
         while True:
@@ -1063,9 +1208,19 @@ class RealtimeSpeechStream(stt.SpeechStream):
                     break
                 # what's pending goes out first, so the silence follows the last audio
                 await self._send_pending_config_update(ws)
-                await send_frames(audio_bstream.flush())
+                self._unsent.extend(audio_bstream.flush())
+                await self._send_unsent(ws)
                 await self._send_keepalive_silence(ws, samples_per_channel)
                 continue
+
+            if isinstance(data, rtc.AudioFrame):
+                # reading it anchored start_time_offset for this connection
+                self._connection_offset = None
+                self._unsent.extend(audio_bstream.write(data.data.tobytes()))
+            if isinstance(data, self._FlushSentinel):
+                self._flush_observed = True
+                self._unsent.extend(audio_bstream.flush())
+                self._unsent.append(data)
 
             # The server is done reading, so stop the pump instead of writing into a
             # socket whose reset would fail the whole stream (max_retry is forced to 0).
@@ -1073,27 +1228,45 @@ class RealtimeSpeechStream(stt.SpeechStream):
                 break
 
             await self._send_pending_config_update(ws)
-            frames: list[rtc.AudioFrame] = []
-            if isinstance(data, rtc.AudioFrame):
-                frames.extend(audio_bstream.write(data.data.tobytes()))
-            if isinstance(data, self._FlushSentinel):
-                self._flush_observed = True
-                frames.extend(audio_bstream.flush())
+            await self._send_unsent(ws)
 
-            await send_frames(frames)
+    async def _send_unsent(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        """Send queued audio and flushes, each leaving the queue only once it is sent."""
+        while self._unsent and not self._session_ended:
+            item = self._unsent[0]
+            if isinstance(item, rtc.AudioFrame):
+                await self._send_audio_frame(ws, item)
+            else:
+                await self._send_flush(ws)
+            self._unsent.popleft()
 
-            if isinstance(data, self._FlushSentinel):
-                self._audio_duration_collector.flush()
-                if self._active_endpointing == "manual" and self._manual_speech_started:
-                    self._manual_speech_started = False
-                    # Emit EOS before the send can yield to a final transcript response.
-                    self._end_manual_utterance()
-                    await self._safe_send_str(ws, {"event": "speech_end"})
+    async def _send_audio_frame(
+        self, ws: aiohttp.ClientWebSocketResponse, frame: rtc.AudioFrame
+    ) -> None:
+        if self._active_endpointing == "manual" and not self._manual_speech_started:
+            await self._safe_send_str(ws, {"event": "speech_start"})
+            self._manual_speech_started = True
+            self._begin_manual_utterance()
 
-        self._emit_local_usage_fallback()
-        if not self._session_ended:
-            self._drain_started.set()
-            await self._safe_send_str(ws, {"event": "end"})
+        self._audio_position += frame.duration
+        try:
+            await self._safe_send_bytes(
+                ws, _encode_pcm_for_wire(self._opts.encoding, frame.data.tobytes())
+            )
+        except BaseException:
+            # not sent, so it doesn't count on this connection
+            self._audio_position -= frame.duration
+            raise
+        if not self._server_audio_duration_reported:
+            self._audio_duration_collector.push(frame.duration)
+
+    async def _send_flush(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        self._audio_duration_collector.flush()
+        if self._active_endpointing == "manual" and self._manual_speech_started:
+            self._manual_speech_started = False
+            # Emit EOS before the send can yield to a final transcript response.
+            self._end_manual_utterance()
+            await self._safe_send_str(ws, {"event": "speech_end"})
 
     @utils.log_exceptions(logger=logger)
     async def _process_messages(self, ws: aiohttp.ClientWebSocketResponse) -> None:
@@ -1105,7 +1278,11 @@ class RealtimeSpeechStream(stt.SpeechStream):
                 msg = await monitor.receive()
             except WebSocketCloseError as e:
                 # the monitor raises for standard close codes; keep Sarvam's meaning for them
-                raise self._error_from_close(e.close_code, e.body) from None
+                error = self._error_from_close(e.close_code, e.body)
+                if _utils.is_session_limit_close(error):
+                    self._session_limit_error = error
+                    break
+                raise error from None
             if msg.type == aiohttp.WSMsgType.TEXT:
                 try:
                     await self._handle_message(json.loads(msg.data))
@@ -1414,8 +1591,8 @@ class RealtimeSpeechStream(stt.SpeechStream):
         speech_data = stt.SpeechData(
             language=LanguageCode(language),
             text=text,
-            start_time=start_time + self.start_time_offset if end_time > 0 else 0.0,
-            end_time=end_time + self.start_time_offset if end_time > 0 else 0.0,
+            start_time=start_time + self._timeline_offset() if end_time > 0 else 0.0,
+            end_time=end_time + self._timeline_offset() if end_time > 0 else 0.0,
             confidence=float(confidence),
             metadata=metadata or None,
         )
