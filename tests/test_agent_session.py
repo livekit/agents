@@ -2404,6 +2404,36 @@ async def test_deprecated_preemptive_generation_kwarg(
     assert isinstance(opts["enabled"], bool)
 
 
+@pytest.mark.parametrize("allow_interruptions", [True, False])
+async def test_deprecated_allow_interruptions_kwarg(allow_interruptions: bool) -> None:
+    # the workflow tasks forward their allow_interruptions through this kwarg
+    agent = Agent(instructions="test", allow_interruptions=allow_interruptions)
+    task = AgentTask(instructions="test", allow_interruptions=allow_interruptions)
+    assert agent.allow_interruptions is allow_interruptions
+    assert task.allow_interruptions is allow_interruptions
+
+
+async def test_agent_allow_interruptions_overrides_session() -> None:
+    class InterruptibleAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="You are a helpful assistant.", allow_interruptions=True)
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 2.5, "Tell me a story.")
+    actions.add_llm("Here is a long story for you ... the end.")
+    actions.add_tts(5.0)  # playout starts at 3.5s
+    actions.add_user_speech(5.0, 6.0, "Stop!")
+
+    session = create_session(actions, turn_handling={"interruption": {"enabled": False}})
+    playback_finished_events: list[PlaybackFinishedEvent] = []
+    session.output.audio.on("playback_finished", playback_finished_events.append)
+
+    await asyncio.wait_for(run_session(session, InterruptibleAgent()), timeout=SESSION_TIMEOUT)
+
+    assert len(playback_finished_events) == 1
+    assert playback_finished_events[0].interrupted is True
+
+
 @pytest.mark.parametrize(
     "preemptive_generation, on_user_turn_completed_delay",
     [
