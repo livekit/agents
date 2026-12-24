@@ -1,0 +1,27 @@
+tests/test_amd.py
+  s_9db8e0db3b2c27::t_d54ed30224f895 4667-4693,4697-4703
+  s_9db8e0db3b2c27::t_905a22505c38e1 4694-4696
+  s_9db8e0db3b2c27::t_7ddc7a4c2fe105 4666
+livekit-agents/livekit/agents/voice/amd/detector.py
+  s_9db8e0db3b2c27::t_905a22505c38e1 275,1415-1416,1419-1424
+livekit-agents/livekit/agents/voice/audio_recognition.py
+  s_9db8e0db3b2c27::t_257d0c1b778a04 2142-2144
+spec/amd.md
+  s_9db8e0db3b2c27::t_ff7c02040277a4 706
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4aa712b758fde955dfc824804fa5e3bd24fbc580",
+  "prompts": {},
+  "sessions": {
+    "s_9db8e0db3b2c27": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a796-d52c-7b01-a738-2c9c96f86c44",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
