@@ -20,9 +20,10 @@ from livekit.agents import (
     function_tool,
 )
 from livekit.agents.beta.workflows.dtmf_inputs import GetDtmfResult
-from livekit.agents.llm import FunctionToolCall, ToolResult
+from livekit.agents.llm import FunctionCall, FunctionToolCall, ToolResult
 from livekit.agents.voice.agent_session import SessionConnectOptions
 from livekit.agents.voice.remote_session import RemoteSession, SessionHost
+from livekit.agents.voice.run_result import FunctionCallEvent, RunResult
 from livekit.protocol.agent_pb import agent_session as agent_pb
 
 from .fake_llm import FakeLLM, FakeLLMResponse
@@ -881,3 +882,73 @@ async def test_remote_run_reports_errors_but_not_silence(failing: bool) -> None:
         await client.aclose()
         await host.aclose()
         await session.aclose()
+
+
+async def test_function_call_arguments_match_a_call_sent_without_arguments() -> None:
+    """A tool without parameters can be called with an empty arguments string (Anthropic
+    streams no input JSON for it, and the tool still runs with no arguments). Matching on
+    arguments must read that call as having none, so a search moves past it to the call
+    that matches instead of failing to parse it."""
+
+    class Desk(Agent):
+        def __init__(self) -> None:
+            super().__init__(instructions="Book synthetic slots.")
+
+        @function_tool
+        async def get_current_time(self) -> str:
+            """Return the current time."""
+            return "10:00"
+
+        @function_tool
+        async def book_slot(self, slot_id: str) -> str:
+            """Book a slot.
+
+            Args:
+                slot_id: The slot to book.
+            """
+            return f"booked {slot_id}"
+
+    llm = FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(
+                input="book the first slot",
+                content="",
+                ttft=0,
+                duration=0,
+                tool_calls=[
+                    FunctionToolCall(name="get_current_time", arguments="", call_id="time"),
+                    FunctionToolCall(
+                        name="book_slot", arguments='{"slot_id": "a1"}', call_id="book"
+                    ),
+                ],
+            ),
+        ]
+    )
+    async with AgentSession(llm=llm) as session:
+        await session.start(Desk())
+        result = await session.run(user_input="book the first slot")
+
+    booked = result.expect.contains_function_call(arguments={"slot_id": "a1"})
+    assert booked.event().item.name == "book_slot"
+
+    assert (
+        result.expect.skip_next_event_if(type="function_call", arguments={"slot_id": "a1"}) is None
+    )
+    result.expect.next_event().is_function_call(name="get_current_time", arguments={})
+    result.expect.next_event().is_function_call(name="book_slot", arguments={"slot_id": "a1"})
+
+
+async def test_unreadable_function_call_arguments_are_a_mismatch() -> None:
+    """The executor never records a call whose arguments don't parse, but a hand-built or
+    restored event can hold one. It must count as a mismatch, so a search moves past it."""
+    result: RunResult[None] = RunResult(output_type=None)
+    result._recorded_items = [
+        FunctionCallEvent(item=FunctionCall(name="book_slot", arguments=args, call_id=call_id))
+        for call_id, args in (("bad", "[]"), ("good", '{"slot_id": "a1"}'))
+    ]
+
+    with pytest.raises(AssertionError, match="unreadable arguments"):
+        result.expect[0].is_function_call(name="book_slot", arguments={"slot_id": "a1"})
+
+    booked = result.expect.contains_function_call(arguments={"slot_id": "a1"})
+    assert booked.event().item.call_id == "good"
