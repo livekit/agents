@@ -13,11 +13,14 @@ from unittest.mock import MagicMock
 
 import aiohttp
 import pytest
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 
 from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
     APIStatusError,
+    APITimeoutError,
     tts,
 )
 from livekit.agents.tts import AudioEmitter
@@ -980,3 +983,79 @@ async def test_connect_ws_passes_heartbeat(monkeypatch: pytest.MonkeyPatch) -> N
     await t._stop_keepalive(ws)  # type: ignore[arg-type]
 
     assert captured["heartbeat"] == 5.0
+
+
+class _FailingSession:
+    """Fails every websocket handshake with the same exception."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+        self.handshakes = 0
+
+    async def ws_connect(self, url: str, **kwargs: Any) -> _FakeWS:
+        self.handshakes += 1
+        raise self.error
+
+
+def _rejected_handshake(status: int) -> aiohttp.WSServerHandshakeError:
+    request_info = aiohttp.RequestInfo(
+        url=URL("wss://api.sarvam.ai/text-to-speech/ws"),
+        method="GET",
+        headers=CIMultiDictProxy(CIMultiDict({"api-subscription-key": "sk_test"})),
+    )
+    return aiohttp.WSServerHandshakeError(
+        request_info, (), status=status, message="Invalid response status"
+    )
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize(
+    ("status", "retryable", "handshakes"),
+    [(401, False, 1), (403, False, 1), (429, True, 3), (503, True, 3)],
+)
+async def test_rejected_handshake_keeps_its_status(
+    status: int, retryable: bool, handshakes: int
+) -> None:
+    """A rejected key fails at once; a rate limit or an outage is still retried."""
+    session = _FailingSession(_rejected_handshake(status))
+    t = sarvam_tts.TTS(api_key="sk_test", http_session=session)  # type: ignore[arg-type]
+    stream = t.stream(conn_options=APIConnectOptions(max_retry=2, retry_interval=0.1, timeout=5.0))
+    stream.push_text("Namaste.")
+    stream.end_input()
+
+    with pytest.raises(APIStatusError) as exc_info:
+        async for _ in stream:
+            pass
+    await t.aclose()
+
+    error = exc_info.value
+    assert (error.status_code, error.retryable) == (status, retryable)
+    assert session.handshakes == handshakes
+    # the handshake error's repr holds the request headers, so it must not stay in the chain
+    assert error.__cause__ is None
+    assert error.__suppress_context__
+
+
+@pytest.mark.virtual_time
+async def test_handshake_rejected_with_499_is_not_taken_for_a_cancellation() -> None:
+    """The base class ends a stream silently on 499, so a remote one is a connection error."""
+    session = _FailingSession(_rejected_handshake(499))
+    t = sarvam_tts.TTS(api_key="sk_test", http_session=session)  # type: ignore[arg-type]
+    stream = t.stream(conn_options=APIConnectOptions(max_retry=2, retry_interval=0.1, timeout=5.0))
+    stream.push_text("Namaste.")
+    stream.end_input()
+
+    with pytest.raises(APIConnectionError) as exc_info:
+        async for _ in stream:
+            pass
+    await t.aclose()
+
+    assert session.handshakes == 3
+    assert exc_info.value.__cause__ is None
+
+
+async def test_connect_timeout_raises_timeout_error() -> None:
+    t = _make_tts()
+    t._session = _FailingSession(asyncio.TimeoutError())  # type: ignore[assignment]
+    with pytest.raises(APITimeoutError, match="Timed out connecting to Sarvam TTS"):
+        await t._connect_ws(timeout=5.0)
