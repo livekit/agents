@@ -195,18 +195,6 @@ llm = mistralai.LLM(
     frequency_penalty=0.1,
     random_seed=42,
     tool_choice="auto",
-    store=False,
-    reasoning_effort="none",
-)
-
-# With provider tools
-agent = Agent(
-    llm=llm,
-    tools=[
-        mistralai.tools.WebSearch(),
-        mistralai.tools.CodeInterpreter(),
-        mistralai.tools.DocumentLibrary(library_ids=["<your-library-id>"]),
-        mistralai.tools.Connector(connector_id="<your_connector_id>")
-    ]
+    reasoning_effort="low",
 )
 ```
