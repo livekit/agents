@@ -51,6 +51,8 @@ STREAM_CHUNK_DURATION_MS = 10
 TRAILING_SILENCE_DURATION_MS = 2000
 # The last spoken word in tests/long.mp3 ends at approximately 44.4 seconds.
 SPEECH_END_TIME = 44.4
+# Words from tests/long_transcript.txt, to check that a session with keyterms is accepted.
+KEYTERMS = ["Winston", "callouses"]
 
 UNTIMED_EOS_REASONS = {
     "livekit.plugins.aws": "AWS EOS timing is deferred until live validation",
@@ -157,6 +159,11 @@ STREAM_ONLY_STTs: list[Callable[[], stt.STT]] = [
         id="livekit.agents.inference.assemblyai",
     ),
     pytest.param(lambda: inference.STT(model="xai/stt-1"), id="livekit.agents.inference.xai"),
+    pytest.param(lambda: xai.STT(keyterm=KEYTERMS), id="livekit.plugins.xai.keyterm"),
+    pytest.param(
+        lambda: inference.STT(model="xai/stt-2", extra_kwargs={"keyterm": KEYTERMS}),
+        id="livekit.agents.inference.xai.keyterm",
+    ),
     pytest.param(
         lambda: assemblyai.STT(
             model="universal-3-5-pro",
