@@ -7,12 +7,14 @@ If port 7880 is already in use, assumes a server is already running and yields i
 
 from __future__ import annotations
 
+import contextlib
 import platform
 import socket
 import subprocess
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 import pytest
 
@@ -21,6 +23,40 @@ LK_API_KEY = "devkey"
 LK_API_SECRET = "secret"
 
 _PORT = 7880
+
+# Bounded cleanup: an unresponsive server must not fail or hang test teardown.
+_STOP_TIMEOUT = 5.0
+_DOCKER_REMOVE_TIMEOUT = 5.0
+
+
+def _stop_process(proc: subprocess.Popen[bytes], timeout: float = _STOP_TIMEOUT) -> None:
+    """Stop a child process, escalating to kill instead of raising on timeout."""
+    if proc.poll() is not None:
+        return
+
+    with contextlib.suppress(ProcessLookupError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=timeout)
+
+
+def _force_remove_container(name: str) -> None:
+    """Force-remove the test container, bypassing Docker's 10s stop grace period."""
+    try:
+        subprocess.run(
+            ["docker", "rm", "--force", name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=_DOCKER_REMOVE_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def _port_in_use(port: int) -> bool:
@@ -64,6 +100,7 @@ def livekit_server():
         return
 
     system = platform.system()
+    container_name: str | None = None
     if system == "Darwin":
         proc = subprocess.Popen(
             ["livekit-server", "--dev"],
@@ -71,11 +108,16 @@ def livekit_server():
             stderr=subprocess.DEVNULL,
         )
     else:
+        # Naming the container lets teardown force-remove it rather than waiting
+        # out Docker's 10s SIGTERM grace period.
+        container_name = f"livekit-server-test-{uuid.uuid4().hex}"
         proc = subprocess.Popen(
             [
                 "docker",
                 "run",
                 "--rm",
+                "--name",
+                container_name,
                 "--network",
                 "host",
                 "livekit/livekit-server",
@@ -89,5 +131,10 @@ def livekit_server():
         _wait_for_ready(_PORT)
         yield
     finally:
-        proc.terminate()
-        proc.wait(timeout=10)
+        if container_name is not None:
+            _force_remove_container(container_name)
+        _stop_process(proc)
+        if container_name is not None:
+            # The container may have been created while the run was being aborted
+            # (e.g. during an image pull); remove it again if it still exists.
+            _force_remove_container(container_name)
