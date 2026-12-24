@@ -369,9 +369,15 @@ class LLMStream(llm.LLMStream):
         self._fnc_name: str | None = None
         self._fnc_raw_arguments: str | None = None
         self._text: str = ""
+        # a finished toolUse block is held until messageStop shows max_tokens did not cut it
+        self._pending_tool_call: FunctionToolCall | None = None
+        self._truncated_error: str | None = None
 
     async def _run(self) -> None:
         retryable = True
+        # a retry must not inherit tool call state from the failed attempt
+        self._tool_call_id = self._fnc_name = self._fnc_raw_arguments = None
+        self._pending_tool_call = self._truncated_error = None
         try:
             client = await self._llm._get_client(self._conn_options.timeout)
             try:
@@ -399,12 +405,29 @@ class LLMStream(llm.LLMStream):
                     )
 
                 async for chunk in response["stream"]:
+                    # any event but messageStop means the held call ran to its end
+                    if "messageStop" not in chunk and (
+                        held_chunk := self._flush_pending_tool_call(request_id)
+                    ):
+                        retryable = False
+                        self._event_ch.send_nowait(held_chunk)
                     chat_chunk = self._parse_chunk(request_id, chunk)
                     if chat_chunk is not None:
                         retryable = False
                         self._event_ch.send_nowait(chat_chunk)
+
+                if self._truncated_error is not None:
+                    raise APIStatusError(
+                        self._truncated_error, request_id=request_id, retryable=False
+                    )
             finally:
                 response["stream"].close()
+                # without a messageStop nothing says the held call was cut, so it is sent
+                if self._pending_tool_call is not None and (
+                    held_chunk := self._flush_pending_tool_call(request_id)
+                ):
+                    retryable = False
+                    self._event_ch.send_nowait(held_chunk)
 
         except APIStatusError:
             raise
@@ -469,19 +492,28 @@ class LLMStream(llm.LLMStream):
                 if self._fnc_raw_arguments is None:
                     logger.warning("aws bedrock llm: no function arguments in the response")
                     return None
-                chat_chunk = llm.ChatChunk(
-                    id=request_id,
-                    delta=llm.ChoiceDelta(
-                        role="assistant",
-                        tool_calls=[
-                            FunctionToolCall(
-                                arguments=self._fnc_raw_arguments,
-                                name=self._fnc_name,
-                                call_id=self._tool_call_id,
-                            ),
-                        ],
-                    ),
+                self._pending_tool_call = FunctionToolCall(
+                    arguments=self._fnc_raw_arguments,
+                    name=self._fnc_name,
+                    call_id=self._tool_call_id,
                 )
                 self._tool_call_id = self._fnc_name = self._fnc_raw_arguments = None
-                return chat_chunk
+        elif "messageStop" in chunk:
+            if chunk["messageStop"].get("stopReason") == "max_tokens" and self._pending_tool_call:
+                self._truncated_error = (
+                    f"aws bedrock llm: the tool call {self._pending_tool_call.name!r} "
+                    "was cut off by max_tokens"
+                )
+                self._pending_tool_call = None
+                return None
+            return self._flush_pending_tool_call(request_id)
         return None
+
+    def _flush_pending_tool_call(self, request_id: str) -> llm.ChatChunk | None:
+        if self._pending_tool_call is None:
+            return None
+
+        tool_call, self._pending_tool_call = self._pending_tool_call, None
+        return llm.ChatChunk(
+            id=request_id, delta=llm.ChoiceDelta(role="assistant", tool_calls=[tool_call])
+        )
