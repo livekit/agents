@@ -74,25 +74,18 @@ class SpeakingRateStream:
         inference_f32_data = np.empty(0, dtype=np.float32)
 
         pub_timestamp = self._opts.window_duration / 2
-        inference_frames: list[rtc.AudioFrame] = []
+        buffered = 0
+        skip = 0
         resampler: rtc.AudioResampler | None = None
 
         async for input_frame in self._input_ch:
             if not isinstance(input_frame, rtc.AudioFrame):
                 # estimate the speech rate for the last frame
-                available_samples = sum(frame.samples_per_channel for frame in inference_frames)
-                if available_samples > self._window_size_samples * 0.5:
-                    frame = rtc.combine_audio_frames(inference_frames)
-                    frame_f32_data = np.empty(frame.samples_per_channel, dtype=np.float32)
-                    np.divide(
-                        frame.data,
-                        np.iinfo(np.int16).max,
-                        out=frame_f32_data,
-                        dtype=np.float32,
+                if buffered > self._window_size_samples * 0.5:
+                    sr = self._compute_speaking_rate(
+                        inference_f32_data[:buffered], _inference_sample_rate
                     )
-
-                    sr = self._compute_speaking_rate(frame_f32_data, _inference_sample_rate)
-                    pub_timestamp += frame.duration
+                    pub_timestamp += buffered / _inference_sample_rate
                     self._event_ch.send_nowait(
                         SpeakingRateEvent(
                             timestamp=pub_timestamp,
@@ -100,7 +93,8 @@ class SpeakingRateStream:
                             speaking_rate=sr,
                         )
                     )
-                inference_frames = []
+                buffered = 0
+                skip = 0
                 continue
 
             # resample the input frame if necessary
@@ -108,8 +102,10 @@ class SpeakingRateStream:
                 self._input_sample_rate = input_frame.sample_rate
                 _inference_sample_rate = self._opts.sample_rate or self._input_sample_rate
 
-                self._window_size_samples = int(self._opts.window_duration * _inference_sample_rate)
-                self._step_size_samples = int(self._opts.step_size * _inference_sample_rate)
+                self._window_size_samples = max(
+                    1, int(self._opts.window_duration * _inference_sample_rate)
+                )
+                self._step_size_samples = max(1, int(self._opts.step_size * _inference_sample_rate))
                 inference_f32_data = np.empty(self._window_size_samples, dtype=np.float32)
 
                 if self._input_sample_rate != _inference_sample_rate:
@@ -139,50 +135,44 @@ class SpeakingRateStream:
                     samples_per_channel=input_frame.samples_per_channel,
                 )
 
-            if resampler is not None:
-                inference_frames.extend(resampler.push(input_frame))
-            else:
-                inference_frames.append(input_frame)
-
-            while True:
-                available_samples = sum(frame.samples_per_channel for frame in inference_frames)
-                if available_samples < self._window_size_samples:
-                    break
-
-                inference_frame = rtc.combine_audio_frames(inference_frames)
-                np.divide(
-                    inference_frame.data[: self._window_size_samples],
-                    np.iinfo(np.int16).max,
-                    out=inference_f32_data,
-                    dtype=np.float32,
-                )
-
-                # run the inference
-                sr = self._compute_speaking_rate(inference_f32_data, _inference_sample_rate)
-                self._event_ch.send_nowait(
-                    SpeakingRateEvent(
-                        timestamp=pub_timestamp,
-                        speaking=sr > 0,
-                        speaking_rate=sr,
+            frames = resampler.push(input_frame) if resampler is not None else [input_frame]
+            for frame in frames:
+                samples = frame.data
+                offset = skip
+                while offset < len(samples):
+                    # Normalize each sample once and keep only the active window.
+                    count = min(len(samples) - offset, self._window_size_samples - buffered)
+                    np.divide(
+                        samples[offset : offset + count],
+                        np.iinfo(np.int16).max,
+                        out=inference_f32_data[buffered : buffered + count],
+                        dtype=np.float32,
                     )
-                )
+                    buffered += count
+                    offset += count
+                    if buffered < self._window_size_samples:
+                        break
 
-                # move the window forward by the hop size
-                pub_timestamp += self._opts.step_size
-                if len(inference_frame.data) - self._step_size_samples > 0:
-                    remaining = bytes(inference_frame.data[self._step_size_samples :])
-                    remaining_samples = len(remaining) // 2  # int16 = 2 bytes
-                    inference_frames = [
-                        rtc.AudioFrame(
-                            data=remaining,
-                            sample_rate=inference_frame.sample_rate,
-                            num_channels=1,
-                            samples_per_channel=remaining_samples,
+                    sr = self._compute_speaking_rate(inference_f32_data, _inference_sample_rate)
+                    self._event_ch.send_nowait(
+                        SpeakingRateEvent(
+                            timestamp=pub_timestamp, speaking=sr > 0, speaking_rate=sr
                         )
-                    ]
+                    )
+                    pub_timestamp += self._opts.step_size
+                    buffered = max(0, self._window_size_samples - self._step_size_samples)
+                    if buffered:
+                        inference_f32_data[:buffered] = inference_f32_data[
+                            self._step_size_samples :
+                        ]
+                    else:
+                        offset += self._step_size_samples - self._window_size_samples
 
-                # TTS audio arrives faster than real time, so yield between queued windows
-                await asyncio.sleep(0)
+                    # TTS audio arrives faster than real time, so yield between queued windows.
+                    await asyncio.sleep(0)
+
+                # A hop wider than the window can extend into the next input frame.
+                skip = offset - len(samples)
 
     def _compute_speaking_rate(
         self, audio: np.ndarray[tuple[int], np.dtype[np.float32]], sample_rate: int
