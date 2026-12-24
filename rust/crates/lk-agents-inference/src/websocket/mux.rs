@@ -666,18 +666,38 @@ struct Reader {
     opened_at: Ts,
 }
 
+impl Drop for Reader {
+    fn drop(&mut self) {
+        // Pool shutdown can cancel the reader while the peer is silent. Each context
+        // holds the socket, so dropping the reader alone cannot close its channel.
+        if !self.state.with(|state| matches!(state, State::Ended(_))) {
+            self.finish(Err(ApiError::connection(Some("the shared socket closed".into())).into()));
+        }
+    }
+}
+
 impl Reader {
+    fn finish(&self, end: Routed) {
+        self.state.set(State::Ended(match &end {
+            Err(error) => error.clone(),
+            Ok(_) => ApiError::connection(Some("the shared socket closed".into())).into(),
+        }));
+        for route in std::mem::take(&mut *self.socket.routes.lock()).into_values() {
+            let _ = route.send(end.clone());
+        }
+    }
+
     async fn run(self, mut receiver: Box<dyn WsReceiver>) {
         let Reader {
-            mux,
-            host,
-            socket,
-            state,
+            ref mux,
+            ref host,
+            ref socket,
+            ref state,
             ready_by,
-            keepalive,
+            ref keepalive,
             keepalive_only_while_unused,
             ping,
-            clock,
+            ref clock,
             opened_at,
         } = self;
         let clock = clock.as_ref();
@@ -721,7 +741,7 @@ impl Reader {
                                 if let Some(ended) = &route.ended_context
                                     && let Some(mux) = mux.upgrade()
                                 {
-                                    mux.context_ended(&socket, ended);
+                                    mux.context_ended(socket, ended);
                                 }
                                 let target = route.context.and_then(|context| {
                                     socket.routes.lock().get(&context).cloned()
@@ -742,7 +762,7 @@ impl Reader {
                     break Err(ApiError::timed_out(Timeout::Connect).into());
                 }
                 () = crate::wait_for_deadline(clock, keepalive_at) => {
-                    if let Some((_, frame)) = &keepalive
+                    if let Some((_, frame)) = keepalive
                         && let Err(error) = socket.send(frame.clone(), clock).await
                     {
                         break Err(lost(error).into());
@@ -773,7 +793,7 @@ impl Reader {
                 }
                 () = crate::wait_for_deadline(clock, cancel_until) => {
                     if let Some(mux) = mux.upgrade() {
-                        mux.cancel_unanswered(&socket);
+                        mux.cancel_unanswered(socket);
                     }
                 }
                 () = socket.used.wait_until(|n| (*n != used).then_some(())) => {}
@@ -789,13 +809,7 @@ impl Reader {
                 Shared::prewarm(&mux);
             }
         }
-        state.set(State::Ended(match &end {
-            Err(error) => error.clone(),
-            Ok(_) => ApiError::connection(Some("the shared socket closed".into())).into(),
-        }));
-        for route in std::mem::take(&mut *socket.routes.lock()).into_values() {
-            let _ = route.send(end.clone());
-        }
+        self.finish(end);
         let deadline = clock.now().saturating_add(lk_agents_abi::HOST_TEARDOWN_TIMEOUT);
         socket.close(deadline, closed_by_pool).await;
     }
