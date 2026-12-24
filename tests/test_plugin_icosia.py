@@ -97,9 +97,10 @@ class _FakeRoom:
 
     def __init__(self) -> None:
         self.local_participant = _FakeParticipant()
+        self.connected = True
 
     def isconnected(self) -> bool:
-        return True
+        return self.connected
 
     def on(self, _event: str, _callback: Any) -> None:
         pass
@@ -117,6 +118,7 @@ class _MockIcosiaServer:
     fail_first_command_busy: bool = False
     fail_session_start: bool = False
     hold_speech_done: bool = False
+    delete_delay_s: float = 0.0
 
     requests: list[tuple[str, str, dict[str, str]]] = field(default_factory=list)
     ws_json_events: list[dict[str, Any]] = field(default_factory=list)
@@ -225,6 +227,8 @@ class _MockIcosiaServer:
         self.requests.append((request.method, request.path, dict(request.headers)))
         if err := self._check_auth(request):
             return err
+        if self.delete_delay_s > 0:
+            await asyncio.sleep(self.delete_delay_s)
         sid = request.match_info["session_id"]
         self.active_sessions.pop(sid, None)
         return web.json_response({"id": sid, "state": "ended"})
@@ -673,7 +677,7 @@ async def test_startup_failure_rolls_back_queued_and_ws_sessions(
 
 @pytest.mark.unit
 async def test_agent_session_close_during_provisioning_cancels_and_deletes_session() -> None:
-    server = _MockIcosiaServer(stay_queued=True)
+    server = _MockIcosiaServer(stay_queued=True, delete_delay_s=0.05)
     base_url = await server.start()
     lk_key = "devkey_123456"
     lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
@@ -685,16 +689,30 @@ async def test_agent_session_close_during_provisioning_cancels_and_deletes_sessi
         base_url=base_url,
         keepalive_interval_s=20.0,
     )
-    try:
-        start_task = asyncio.create_task(
-            avatar.start(
-                fake_session,  # type: ignore[arg-type]
-                fake_room,  # type: ignore[arg-type]
-                livekit_url="wss://example.livekit.cloud",
-                livekit_api_key=lk_key,
-                livekit_api_secret=lk_secret,
-            )
+    shutdown_callbacks_ran = False
+    caught_error: Exception | None = None
+
+    async def _entrypoint() -> None:
+        await avatar.start(
+            fake_session,  # type: ignore[arg-type]
+            fake_room,  # type: ignore[arg-type]
+            livekit_url="wss://example.livekit.cloud",
+            livekit_api_key=lk_key,
+            livekit_api_secret=lk_secret,
         )
+
+    async def _job_runner() -> None:
+        nonlocal shutdown_callbacks_ran, caught_error
+        try:
+            await _entrypoint()
+        except Exception as exc:
+            caught_error = exc
+        # Simulates _shutdown_job running shutdown callbacks after except Exception
+        shutdown_callbacks_ran = True
+
+    try:
+        # 1. Session-driven close during inline entrypoint startup raises IcosiaError, not CancelledError
+        job_task = asyncio.create_task(_job_runner())
         for _ in range(200):
             if server.active_sessions:
                 break
@@ -702,13 +720,45 @@ async def test_agent_session_close_during_provisioning_cancels_and_deletes_sessi
         assert "sess_1" in server.active_sessions
 
         fake_session.emit("close", None)
-        with pytest.raises((asyncio.CancelledError, IcosiaError)):
-            await asyncio.wait_for(start_task, timeout=3.0)
+        await asyncio.sleep(0.01)
+        fake_room.connected = False  # room disconnects while DELETE is still pending
+        await asyncio.wait_for(job_task, timeout=3.0)
 
+        assert isinstance(caught_error, IcosiaError)
+        assert shutdown_callbacks_ran is True
         assert server.active_sessions == {}
         assert any(m == "DELETE" and p == "/v1/sessions/sess_1" for m, p, _ in server.requests)
         assert fake_session.output.audio is None
         assert avatar._keepalive_task is None
+
+        # 2. External caller cancellation still propagates CancelledError while deleting session
+        fake_room.connected = True
+        avatar2 = AvatarSession(
+            api_key=server.expected_api_key,
+            base_url=base_url,
+            keepalive_interval_s=20.0,
+        )
+        ext_task = asyncio.create_task(
+            avatar2.start(
+                _FakeAgentSession(),  # type: ignore[arg-type]
+                fake_room,  # type: ignore[arg-type]
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+        )
+        for _ in range(200):
+            if "sess_2" in server.active_sessions:
+                break
+            await asyncio.sleep(0.005)
+        assert "sess_2" in server.active_sessions
+
+        ext_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(ext_task, timeout=3.0)
+        assert server.active_sessions == {}
+        assert any(m == "DELETE" and p == "/v1/sessions/sess_2" for m, p, _ in server.requests)
+        await avatar2.aclose()
     finally:
         await avatar.aclose()
         await server.stop()
