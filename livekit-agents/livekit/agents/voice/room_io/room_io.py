@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from typing import TYPE_CHECKING, Any
 
 from opentelemetry import context as otel_context
@@ -19,6 +20,7 @@ from ...types import (
     TOPIC_CHAT,
     NotGivenOr,
 )
+from ...vad import VAD, VADEvent
 from ..events import AgentStateChangedEvent, CloseEvent, CloseReason, UserInputTranscribedEvent
 from ..io import AudioInput, AudioOutput, TextOutput, VideoInput
 from ..transcription import TranscriptSynchronizer
@@ -292,6 +294,33 @@ class RoomIO:
     @property
     def audio_input(self) -> AudioInput | None:
         return self._audio_input
+
+    async def capture_user_utterance(self, *, vad: VAD, timeout: float = 10.0) -> VADEvent | None:
+        """Collect the next speech segment from the linked participant's live audio.
+
+        Call after a prompt, with the participant's consent. A fresh detector receives
+        the live frames forwarded to the session from this point on, after input
+        processing. VAD cannot identify a speaker or separate overlapping voices on
+        the same microphone.
+
+        Args:
+            vad: Voice activity detector to run for this capture.
+            timeout: Maximum seconds to wait, including silence and speech.
+
+        Returns:
+            The first end-of-speech event with its audio frames, or None if the input
+            is unavailable, detached or replaced, the detector returns no audio, or
+            the timeout expires. Check ``speech_duration`` before using the sample.
+
+        Raises:
+            ValueError: The timeout is not positive and finite.
+            RuntimeError: Another capture is in progress on the same input.
+        """
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be positive and finite")
+        if self._audio_input is None:
+            return None
+        return await self._audio_input.capture_user_utterance(vad=vad, timeout=timeout)
 
     @property
     def video_input(self) -> VideoInput | None:
