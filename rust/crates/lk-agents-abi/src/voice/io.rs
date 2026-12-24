@@ -424,6 +424,13 @@ pub trait AudioOutput: Send + Sync {
     #[host(notify)]
     fn clear_buffer(&self);
 
+    /// Cut the current segment: `flush()` then `clear_buffer()`, as the reference's cancelled
+    /// forwarding does. The only way to cut: a bare `clear_buffer()` leaves the segment open.
+    fn cut(&self) {
+        self.flush();
+        self.clear_buffer();
+    }
+
     #[host(notify)]
     fn on_attached(&self) {
         if let Some(next) = self.next_in_chain() {
@@ -465,13 +472,6 @@ pub trait AudioOutputExt: AudioOutput {
     fn flush(&self) {
         self.tracker().note_flush();
         self.flush_segment();
-    }
-
-    /// Cut the current segment: `flush()` then `clear_buffer()`, as the reference's cancelled
-    /// forwarding does. The only way to cut: a bare `clear_buffer()` leaves the segment open.
-    fn cut(&self) {
-        self.flush();
-        self.clear_buffer();
     }
 
     fn wait_for_playout(&self) -> crate::BoxFuture<'_, PlaybackFinished> {
