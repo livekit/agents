@@ -68,10 +68,14 @@ class _WhisperSocket(FakeWebSocket):
 
 
 async def _run_stream(
-    sockets: list[_WhisperSocket], language: NotGivenOr[str] = NOT_GIVEN
+    sockets: list[_WhisperSocket],
+    language: NotGivenOr[str] = NOT_GIVEN,
+    messages: tuple[dict[str, Any], ...] = (),
 ) -> list[stt.SpeechEvent]:
     def ws_connect(*args: Any, **kwargs: Any) -> _WhisperSocket:
         sockets.append(_WhisperSocket())
+        for message in messages:
+            sockets[-1].respond(message)
         return sockets[-1]
 
     session = SimpleNamespace(closed=False, ws_connect=ws_connect)
@@ -92,6 +96,55 @@ async def test_stream_language_overrides_the_configured_language() -> None:
 
     metadata = json.loads(sockets[0].sent[0])
     assert metadata["whisper_params"]["audio_language"] == "de"
+
+
+def _transcription(text: str, *, is_final: bool) -> dict[str, Any]:
+    segments = [{"text": text, "start_time": 0.0, "end_time": 0.5}] if text else []
+    return {"type": "transcription", "is_final": is_final, "segments": segments}
+
+
+@pytest.mark.parametrize(
+    ("messages", "expected"),
+    [
+        (
+            (
+                _transcription("hello", is_final=False),
+                _transcription("Hello there.", is_final=True),
+            ),
+            [
+                stt.SpeechEventType.START_OF_SPEECH,
+                stt.SpeechEventType.INTERIM_TRANSCRIPT,
+                stt.SpeechEventType.FINAL_TRANSCRIPT,
+                stt.SpeechEventType.END_OF_SPEECH,
+            ],
+        ),
+        (
+            (_transcription("One.", is_final=True), _transcription("Two.", is_final=True)),
+            [
+                stt.SpeechEventType.START_OF_SPEECH,
+                stt.SpeechEventType.FINAL_TRANSCRIPT,
+                stt.SpeechEventType.END_OF_SPEECH,
+                stt.SpeechEventType.START_OF_SPEECH,
+                stt.SpeechEventType.FINAL_TRANSCRIPT,
+                stt.SpeechEventType.END_OF_SPEECH,
+            ],
+        ),
+        (
+            (_transcription("hm", is_final=False), _transcription("", is_final=True)),
+            [
+                stt.SpeechEventType.START_OF_SPEECH,
+                stt.SpeechEventType.INTERIM_TRANSCRIPT,
+                stt.SpeechEventType.END_OF_SPEECH,
+            ],
+        ),
+    ],
+)
+async def test_whisper_stream_brackets_speech_with_start_and_end_events(
+    messages: tuple[dict[str, Any], ...], expected: list[stt.SpeechEventType]
+) -> None:
+    events = await _run_stream([], messages=messages)
+
+    assert _types(events) == expected
 
 
 @pytest.mark.real_time
