@@ -167,6 +167,66 @@ def test_azure_canceled_without_error_is_ignored():
     assert stream._cancellation_error is None
 
 
+@pytest.mark.parametrize(
+    ("code", "status_code", "attempts"),
+    [
+        ("BadRequest", 400, 1),
+        ("AuthenticationFailure", 401, 1),
+        ("Forbidden", 403, 1),
+        ("TooManyRequests", 429, 2),
+        ("ServiceError", 500, 2),
+        ("ServiceUnavailable", 503, 2),
+        ("ConnectionFailure", None, 2),
+        ("ServiceTimeout", None, 2),
+    ],
+)
+async def test_azure_cancellation_is_retried_only_when_transient(
+    monkeypatch, code, status_code, attempts
+):
+    from unittest.mock import MagicMock
+
+    from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError
+
+    recognizers = []
+
+    def create_recognizer(*, config, stream):
+        recognizer = MagicMock()
+
+        def reject():
+            recognizer.session_started.connect.call_args.args[0](None)
+            recognizer.canceled.connect.call_args.args[0](
+                _canceled_event(
+                    azure_stt.speechsdk.CancellationReason.Error,
+                    code=getattr(azure_stt.speechsdk.CancellationErrorCode, code),
+                    error_details="rejected",
+                )
+            )
+
+        recognizer.start_continuous_recognition.side_effect = reject
+        recognizers.append(recognizer)
+        return recognizer
+
+    monkeypatch.setattr(
+        azure_stt.speechsdk.audio, "PushAudioInputStream", lambda **kwargs: MagicMock()
+    )
+    monkeypatch.setattr(azure_stt, "_create_speech_recognizer", create_recognizer)
+    provider = azure_stt.STT(speech_key="test-key", speech_region="test")
+    stream = provider.stream(conn_options=APIConnectOptions(max_retry=1, retry_interval=0))
+    try:
+        with pytest.raises((APIConnectionError, APIStatusError)) as exc_info:
+            async for _ in stream:
+                pass
+    finally:
+        await stream.aclose()
+        await provider.aclose()
+
+    # once the retries run out, the base class wraps the last provider error
+    error = exc_info.value if attempts == 1 else exc_info.value.__cause__
+    assert getattr(error, "status_code", None) == status_code
+    assert "rejected" in str(error)
+    assert len(recognizers) == attempts
+
+
 @pytest.mark.no_concurrent
 async def test_internal_reconnect_reanchors_audio_clock(monkeypatch):
     from unittest.mock import MagicMock
