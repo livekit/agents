@@ -261,6 +261,66 @@ async def test_messages_mode_no_custom_output():
     assert chunks == []
 
 
+def build_tool_graph():
+    """ReAct-style graph: the model calls a tool, a ToolNode runs it, the model answers."""
+    from langchain_core.tools import tool
+    from langgraph.prebuilt import ToolNode, tools_condition
+
+    @tool
+    def get_weather(city: str) -> str:
+        """Get the weather for a city."""
+        return '{"city": "Paris", "temp_c": 21}'
+
+    fake_llm = GenericFakeChatModel(messages=iter([AIMessage(content="It is 21 degrees")]))
+
+    def chat_node(state: MessagesState):
+        if not any(m.type == "tool" for m in state["messages"]):
+            call = {"name": "get_weather", "args": {"city": "Paris"}, "id": "call_1"}
+            return {"messages": [AIMessage(content="", tool_calls=[call])]}
+        return {"messages": [fake_llm.invoke(state["messages"])]}
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("chat", chat_node)
+    graph.add_node("tools", ToolNode([get_weather]))
+    graph.add_edge(START, "chat")
+    graph.add_conditional_edges("chat", tools_condition)
+    graph.add_edge("tools", "chat")
+    return graph.compile()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_mode", ["messages", ["messages", "custom"]])
+async def test_messages_mode_does_not_stream_tool_results(stream_mode):
+    """A ToolNode's ToolMessage holds the raw tool result; it is not part of the reply."""
+    adapter = LLMAdapter(build_tool_graph(), stream_mode=stream_mode)
+
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="user", content="Weather in Paris?")
+    chunks = await collect_chunks(adapter.chat(chat_ctx=chat_ctx))
+
+    assert "".join(chunks) == "It is 21 degrees"
+
+
+@pytest.mark.asyncio
+async def test_messages_mode_streams_ai_message_returned_by_node():
+    """A node may return a complete AIMessage instead of streaming one; it is still spoken."""
+
+    def canned_node(state: MessagesState):
+        return {"messages": [AIMessage(content="Canned reply")]}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("canned", canned_node)
+    builder.add_edge(START, "canned")
+    builder.add_edge("canned", END)
+    adapter = LLMAdapter(builder.compile())
+
+    chat_ctx = ChatContext()
+    chat_ctx.add_message(role="user", content="Hi")
+    chunks = await collect_chunks(adapter.chat(chat_ctx=chat_ctx))
+
+    assert chunks == ["Canned reply"]
+
+
 # --- Tests: checkpointed graphs ---
 
 
