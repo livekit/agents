@@ -349,6 +349,9 @@ class ChunkedStream(ABC):
         # created inside a FallbackAdapter recovery check: never retried, whatever the
         # options a TTS built this stream with
         self._in_recovery_check = _in_recovery_probe.get()
+        # Direct consumers can discard stale frames by request_id; adapters that forward
+        # frames under a single outer request_id opt out of retrying once audio is emitted.
+        self._retry_after_audio = True
         # the full text is submitted to the provider at creation time
         self._started_time: float = time.perf_counter()
         self._event_ch = aio.Chan[SynthesizedAudio]()
@@ -484,9 +487,29 @@ class ChunkedStream(ABC):
                 # request_id, signaling downstream that any partial audio is stale
                 await output_emitter.aclose()
 
-                should_retry = e.retryable and max_retry > 0 and i < max_retry
+                pushed_duration = output_emitter._total_pushed_duration()
+                should_retry = (
+                    e.retryable
+                    and (self._retry_after_audio or pushed_duration == 0.0)
+                    and max_retry > 0
+                    and i < max_retry
+                )
 
                 if not should_retry:
+                    if (
+                        not self._retry_after_audio
+                        and pushed_duration > 0.0
+                        and e.retryable
+                        and i < max_retry
+                    ):
+                        logger.error(
+                            "TTS failed after partial audio was already sent to the user, skip retrying",
+                            extra={
+                                "tts": self._tts._label,
+                                "streamed": False,
+                                "pushed_duration": pushed_duration,
+                            },
+                        )
                     self._emit_error(e, recoverable=False)
                     raise
 
@@ -961,6 +984,9 @@ class AudioEmitter:
             if -len(self._audio_durations) <= idx < len(self._audio_durations)
             else 0.0
         )
+
+    def _total_pushed_duration(self) -> float:
+        return sum(self._audio_durations)
 
     @property
     def num_segments(self) -> int:
