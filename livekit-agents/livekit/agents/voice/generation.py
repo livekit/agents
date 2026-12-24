@@ -1315,6 +1315,7 @@ async def _release_running_tools(
         task = running.get(fnc_call.call_id)
         if task is None or task.ctx._first_update_fut is None or task.ctx._first_update_fut.done():
             continue
+        task.ctx._released_on_interrupt = True
         await task.ctx.update(_RUNNING_TOOL_PLACEHOLDER, template=_RELEASED_TOOL_TEMPLATE)
         released.append(fnc_call.name)
 
