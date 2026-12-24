@@ -20,6 +20,7 @@ import json
 import os
 import weakref
 from dataclasses import dataclass, replace
+from urllib.parse import urlencode
 
 import aiohttp
 from livekit.agents import (
@@ -49,6 +50,21 @@ def _encoding_to_mime_type(encoding: str) -> str:
     elif encoding.startswith("mp3"):
         return "audio/mp3"
     return "audio/pcm"
+
+
+def _ws_query_params(opts: _TTSOptions) -> str:
+    # `speed=None` is a valid setting (the server default applies), so leave it out of
+    # the query instead of sending the literal string "None".
+    params: dict[str, str | float | int] = {}
+    if opts.speed is not None:
+        params["speed"] = opts.speed
+    params["lang_code"] = opts.lang_code.language
+    params["encoding"] = opts.encoding
+    params["sampling_rate"] = opts.sample_rate
+    params["voice_id"] = opts.voice_id
+    if opts.jwt_token:
+        params["jwt_token"] = opts.jwt_token
+    return urlencode(params)
 
 
 @dataclass
@@ -146,10 +162,8 @@ class TTS(tts.TTS):
     async def _connect_ws(self, timeout: float) -> aiohttp.ClientWebSocketResponse:
         session = self._ensure_session()
         url = self._opts.get_ws_url(
-            f"/speak/{self._opts.lang_code.language}?speed={self._opts.speed}&lang_code={self._opts.lang_code.language}&encoding={self._opts.encoding}&sampling_rate={self._opts.sample_rate}&voice_id={self._opts.voice_id}"
+            f"/speak/{self._opts.lang_code.language}?{_ws_query_params(self._opts)}"
         )
-        if self._opts.jwt_token:
-            url += f"&jwt_token={self._opts.jwt_token}"
 
         if self._opts.api_key:
             headers = {API_AUTH_HEADER: self._opts.api_key}
@@ -274,7 +288,7 @@ class ChunkedStream(tts.ChunkedStream):
                     "lang_code": self._opts.lang_code.language,
                     "encoding": self._opts.encoding,
                     "sampling_rate": self._opts.sample_rate,
-                    "speed": self._opts.speed,
+                    **({"speed": self._opts.speed} if self._opts.speed is not None else {}),
                 },
                 timeout=aiohttp.ClientTimeout(
                     total=30,
