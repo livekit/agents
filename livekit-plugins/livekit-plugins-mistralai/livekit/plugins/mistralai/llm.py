@@ -23,7 +23,7 @@ from livekit.agents.types import (
 from livekit.agents.utils import is_given
 from mistralai.client import Mistral
 from mistralai.client.errors import HTTPValidationError, SDKError
-from mistralai.client.models import ReasoningEffort, TextChunk
+from mistralai.client.models import PromptTokensDetails, ReasoningEffort, TextChunk
 
 from .models import ChatModels, warn_if_deprecated_model
 
@@ -252,12 +252,19 @@ class LLMStream(llm.LLMStream):
                         self._event_ch.send_nowait(chat_chunk)
 
                 if chunk.usage is not None:
+                    details = chunk.usage.prompt_tokens_details
+                    cached_tokens = (
+                        (details.cached_tokens or 0)
+                        if isinstance(details, PromptTokensDetails)
+                        else 0
+                    )
                     self._event_ch.send_nowait(
                         ChatChunk(
                             id=chunk.id,
                             usage=llm.CompletionUsage(
                                 completion_tokens=chunk.usage.completion_tokens or 0,
                                 prompt_tokens=chunk.usage.prompt_tokens or 0,
+                                prompt_cached_tokens=cached_tokens,
                                 total_tokens=chunk.usage.total_tokens or 0,
                             ),
                         )
