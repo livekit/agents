@@ -23,7 +23,12 @@ from openai.types.shared_params import Metadata, Reasoning as ReasoningParam
 from typing_extensions import TypedDict
 
 from .. import llm
-from .._exceptions import APIConnectionError, APIStatusError, APITimeoutError
+from .._exceptions import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    retry_after_from_headers,
+)
 from ..llm import ToolChoice, utils as llm_utils
 from ..llm.chat_context import ChatContext
 from ..llm.tool_context import Tool
@@ -804,6 +809,7 @@ class LLMStream(llm.LLMStream):
                 request_id=e.request_id,
                 body=e.body,
                 retryable=retryable,
+                retry_after=retry_after_from_headers(e.response.headers, status_code=e.status_code),
             ) from None
         except Exception as e:
             raise APIConnectionError(retryable=retryable) from e

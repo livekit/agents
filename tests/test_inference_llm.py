@@ -19,7 +19,14 @@ from openai.types.chat.chat_completion_chunk import (
 )
 
 import livekit.agents.inference.llm as inference_llm
-from livekit.agents import APIConnectionError, APIConnectOptions, APITimeoutError, inference, llm
+from livekit.agents import (
+    APIConnectionError,
+    APIConnectOptions,
+    APIStatusError,
+    APITimeoutError,
+    inference,
+    llm,
+)
 from livekit.agents.inference._utils import HEADER_SESSION_ID
 from livekit.agents.inference.llm import LLMStream
 from livekit.agents.llm.utils import ThinkingTokenFilter
@@ -577,3 +584,67 @@ async def test_token_counts_survive_a_response_that_generates_nothing() -> None:
     assert metrics[0].ttft == -1
     assert metrics[0].completion_tokens == 7
     assert metrics[0].total_tokens == 18
+
+
+@pytest.mark.parametrize(
+    ("status_code", "headers", "expected_min", "expected_max"),
+    [
+        (429, {"Retry-After": "12"}, 12.0, 12.0),
+        (503, {"Retry-After": "7.5"}, 7.5, 7.5),
+        (429, {"retry-after-ms": "1500"}, 1.5, 1.5),
+        (500, {"Retry-After": "10"}, None, None),
+    ],
+    ids=["429-delta", "503-delta", "429-ms", "500-ignored"],
+)
+async def test_inference_llm_populates_retry_after(
+    status_code: int,
+    headers: dict[str, str],
+    expected_min: float | None,
+    expected_max: float | None,
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code,
+            headers={"content-type": "application/json", **headers},
+            json={"error": {"message": "busy"}},
+        )
+
+    model = inference.LLM(model="google/gemma-4-31b-it", api_key=_SECRET, api_secret=_SECRET)
+    model._client = _client(handler)
+    try:
+        with pytest.raises(APIStatusError) as exc_info:
+            await _drain(model, max_retry=0)
+        assert exc_info.value.status_code == status_code
+        if expected_min is None:
+            assert exc_info.value.retry_after is None
+        else:
+            assert exc_info.value.retry_after is not None
+            assert expected_min <= exc_info.value.retry_after <= expected_max  # type: ignore[operator]
+    finally:
+        await model.aclose()
+
+
+async def test_inference_llm_populates_retry_after_http_date() -> None:
+    import time
+    from email.utils import formatdate
+
+    target_ts = time.time() + 30.0
+    http_date = formatdate(target_ts, usegmt=True)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            503,
+            headers={"content-type": "application/json", "Retry-After": http_date},
+            json={"error": {"message": "service unavailable"}},
+        )
+
+    model = inference.LLM(model="google/gemma-4-31b-it", api_key=_SECRET, api_secret=_SECRET)
+    model._client = _client(handler)
+    try:
+        with pytest.raises(APIStatusError) as exc_info:
+            await _drain(model, max_retry=0)
+        assert exc_info.value.status_code == 503
+        assert exc_info.value.retry_after is not None
+        assert 25.0 <= exc_info.value.retry_after <= 35.0
+    finally:
+        await model.aclose()
