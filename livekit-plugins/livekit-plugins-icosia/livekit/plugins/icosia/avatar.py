@@ -1,0 +1,580 @@
+# Copyright 2026 LiveKit, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import time
+from typing import Any
+
+from livekit import api as lk_api, rtc
+from livekit.agents import (
+    NOT_GIVEN,
+    AgentSession,
+    NotGivenOr,
+    get_job_context,
+    utils,
+)
+from livekit.agents.utils import is_given
+from livekit.agents.voice import io as voice_io
+from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession
+from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
+
+from .audio import ICOSIA_SAMPLE_RATE, ICOSIA_SAMPLE_WIDTH_BYTES, Pcm24kMonoResampler
+from .client import IcosiaAPIClient
+from .errors import IcosiaError
+from .log import logger
+from .realtime import IcosiaRealtimeController
+from .types import (
+    AspectRatio,
+    CameraMode,
+    CommandReceipt,
+    ConversationalState,
+    IdleMode,
+    Intensity,
+    InterruptMode,
+    SessionProfile,
+    SessionQuality,
+    SessionReadyInfo,
+)
+
+DEFAULT_AVATAR_IDENTITY = "icosia-avatar-agent"
+DEFAULT_AVATAR_NAME = "icosia-avatar-agent"
+
+
+class IcosiaAudioOutput(voice_io.AudioOutput):
+    """LiveKit ``AudioOutput`` sink that streams TTS audio to ICOSIA ICO-1."""
+
+    def __init__(
+        self,
+        controller: IcosiaRealtimeController,
+        *,
+        interrupt_fade_ms: int = 120,
+        chunk_bytes: int = 4_800,
+    ) -> None:
+        super().__init__(
+            label="icosia_avatar",
+            capabilities=voice_io.AudioOutputCapabilities(pause=False),
+            sample_rate=ICOSIA_SAMPLE_RATE,
+        )
+        self._controller = controller
+        self._interrupt_fade_ms = interrupt_fade_ms
+        self._chunk_bytes = max(2, chunk_bytes - (chunk_bytes % 2))
+        self._resampler = Pcm24kMonoResampler(target_rate=ICOSIA_SAMPLE_RATE)
+
+        self._capturing = False
+        self._clip_id: str | None = None
+        self._clip_done_future: asyncio.Future[CommandReceipt] | None = None
+        self._clip_bytes_sent = 0
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def _spawn(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    def _clip_duration_s(self, byte_count: int) -> float:
+        return byte_count / float(ICOSIA_SAMPLE_RATE * ICOSIA_SAMPLE_WIDTH_BYTES)
+
+    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+        """Capture an audio frame, resample to 24 kHz mono PCM16, and stream to ICO-1."""
+        await super().capture_frame(frame)
+        if not self._capturing:
+            self._capturing = True
+            self._clip_bytes_sent = 0
+            self._resampler.reset()
+            clip_id, done_fut = await self._controller.open_audio_clip(
+                when="now", wait_for_done=True
+            )
+            self._clip_id = clip_id
+            self._clip_done_future = done_fut
+            self.on_playback_started(created_at=time.time())
+
+        pcm = self._resampler.push(frame)
+        if pcm:
+            await self._send_chunked(pcm)
+
+    async def _send_chunked(self, pcm: bytes) -> None:
+        for offset in range(0, len(pcm), self._chunk_bytes):
+            chunk = pcm[offset : offset + self._chunk_bytes]
+            await self._controller.send_audio_bytes(chunk)
+            self._clip_bytes_sent += len(chunk)
+
+    def flush(self) -> None:
+        """Flush buffered audio and finish the current speech clip."""
+        if not self._capturing:
+            return
+        super().flush()
+        self._capturing = False
+
+        clip_id = self._clip_id
+        done_fut = self._clip_done_future
+        tail = self._resampler.flush()
+        bytes_before_tail = self._clip_bytes_sent
+        self._clip_id = None
+        self._clip_done_future = None
+        self._clip_bytes_sent = 0
+
+        if clip_id is not None:
+            self._spawn(self._finish_clip(clip_id, done_fut, tail, bytes_before_tail))
+
+    async def _finish_clip(
+        self,
+        clip_id: str,
+        done_fut: asyncio.Future[CommandReceipt] | None,
+        tail: bytes,
+        bytes_before_tail: int,
+    ) -> None:
+        total_bytes = bytes_before_tail
+        try:
+            if tail:
+                await self._controller.send_audio_bytes(tail)
+                total_bytes += len(tail)
+            await self._controller.close_audio_clip(clip_id)
+            if done_fut is not None and not done_fut.done():
+                await asyncio.wait_for(asyncio.shield(done_fut), timeout=30.0)
+        except Exception as exc:
+            logger.debug("ICOSIA audio clip %s completion notice: %s", clip_id, exc)
+        finally:
+            self.on_playback_finished(
+                playback_position=self._clip_duration_s(total_bytes),
+                interrupted=False,
+            )
+
+    def clear_buffer(self) -> None:
+        """Interrupt active speech immediately and discard buffered audio."""
+        was_capturing = self._capturing
+        bytes_sent = self._clip_bytes_sent
+
+        if was_capturing:
+            super().flush()
+            self._capturing = False
+
+        if self._clip_done_future is not None and not self._clip_done_future.done():
+            self._clip_done_future.cancel()
+        self._clip_id = None
+        self._clip_done_future = None
+        self._clip_bytes_sent = 0
+        self._resampler.reset()
+
+        self._spawn(self._send_interrupt())
+
+        if was_capturing:
+            self.on_playback_finished(
+                playback_position=self._clip_duration_s(bytes_sent),
+                interrupted=True,
+            )
+
+    async def _send_interrupt(self) -> None:
+        try:
+            await self._controller.send_command(
+                {
+                    "event": "intervene.interrupt",
+                    "mode": "hard",
+                    "fade_ms": self._interrupt_fade_ms,
+                },
+                wait_for="accepted",
+            )
+        except Exception as exc:
+            logger.debug("ICOSIA interrupt command error: %s", exc)
+
+    async def aclose(self) -> None:
+        """Cancel any pending background tasks."""
+        for task in list(self._bg_tasks):
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        self._bg_tasks.clear()
+
+
+class AvatarSession(BaseAvatarSession[Any]):
+    """LiveKit Agents avatar session backed by ICOSIA ICO-1 native BYO LiveKit output."""
+
+    def __init__(
+        self,
+        *,
+        avatar_id: NotGivenOr[str] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        quality: SessionQuality = "720p",
+        profile: SessionProfile = "interactive_stream",
+        idle_mode: IdleMode = "silent_listen",
+        aspect_ratio: NotGivenOr[AspectRatio] = NOT_GIVEN,
+        scene_prompt: NotGivenOr[str] = NOT_GIVEN,
+        avatar_participant_identity: NotGivenOr[str] = NOT_GIVEN,
+        avatar_participant_name: NotGivenOr[str] = NOT_GIVEN,
+        data_channel: bool = True,
+        keepalive_interval_s: float = 20.0,
+        idle_timeout_s: int | None = None,
+        max_duration_s: int | None = None,
+    ) -> None:
+        super().__init__()
+        self._avatar_id = avatar_id if is_given(avatar_id) else os.getenv("ICOSIA_AVATAR_ID")
+        self._quality: SessionQuality = quality
+        self._profile: SessionProfile = profile
+        self._idle_mode: IdleMode = idle_mode
+        self._aspect_ratio: AspectRatio | None = aspect_ratio if is_given(aspect_ratio) else None
+        self._scene_prompt: str | None = scene_prompt if is_given(scene_prompt) else None
+        self._avatar_participant_identity = (
+            avatar_participant_identity
+            if is_given(avatar_participant_identity)
+            else DEFAULT_AVATAR_IDENTITY
+        )
+        self._avatar_participant_name = (
+            avatar_participant_name if is_given(avatar_participant_name) else DEFAULT_AVATAR_NAME
+        )
+        self._data_channel = data_channel
+        self._keepalive_interval_s = keepalive_interval_s
+        self._idle_timeout_s = idle_timeout_s
+        self._max_duration_s = max_duration_s
+
+        resolved_key = api_key if is_given(api_key) else None
+        resolved_base = base_url if is_given(base_url) else None
+        self._client = IcosiaAPIClient(api_key=resolved_key, base_url=resolved_base)
+        self._session_id: str | None = None
+        self._controller: IcosiaRealtimeController | None = None
+        self._audio_output: IcosiaAudioOutput | None = None
+        self._previous_audio_output: voice_io.AudioOutput | None = None
+        self._used_replace_tail = False
+        self._keepalive_task: asyncio.Task[None] | None = None
+        self._close_task: asyncio.Task[None] | None = None
+        self._ready_info: SessionReadyInfo | None = None
+        self._session_ref: AgentSession[Any] | None = None
+        self._close_handler: Any = None
+        self._closed = False
+
+    @property
+    def avatar_identity(self) -> str:
+        """Return the LiveKit participant identity of the ICOSIA avatar."""
+        return self._avatar_participant_identity
+
+    @property
+    def provider(self) -> str:
+        """Return the avatar provider identifier."""
+        return "icosia"
+
+    @property
+    def session_id(self) -> str | None:
+        """Return the active ICOSIA session UUID, if started."""
+        return self._session_id
+
+    @property
+    def ready_info(self) -> SessionReadyInfo | None:
+        """Return the ``session.ready`` metadata received from ICOSIA."""
+        return self._ready_info
+
+    @property
+    def audio_output(self) -> IcosiaAudioOutput | None:
+        """Return the active ``IcosiaAudioOutput`` sink, if started."""
+        return self._audio_output
+
+    def _attach_audio_output(
+        self, agent_session: AgentSession[Any], sink: IcosiaAudioOutput
+    ) -> None:
+        output = agent_session.output
+        cur = output.audio
+        while cur is not None and cur.next_in_chain is not None:
+            cur = cur.next_in_chain
+        self._previous_audio_output = cur
+
+        if hasattr(output, "replace_audio_tail"):
+            output.replace_audio_tail(sink)
+            self._used_replace_tail = True
+        else:
+            self._previous_audio_output = output.audio
+            output.audio = sink
+            self._used_replace_tail = False
+
+    def _restore_audio_output(self) -> None:
+        if self._session_ref is None or self._audio_output is None:
+            return
+        output = self._session_ref.output
+        prev = self._previous_audio_output
+        self._previous_audio_output = None
+        if prev is None:
+            if output.audio is self._audio_output:
+                output.audio = None
+            return
+        if self._used_replace_tail and hasattr(output, "replace_audio_tail"):
+            output.replace_audio_tail(prev)
+        else:
+            output.audio = prev
+
+    async def start(
+        self,
+        agent_session: AgentSession[Any],
+        room: rtc.Room,
+        *,
+        livekit_url: NotGivenOr[str] = NOT_GIVEN,
+        livekit_api_key: NotGivenOr[str] = NOT_GIVEN,
+        livekit_api_secret: NotGivenOr[str] = NOT_GIVEN,
+    ) -> None:
+        """Start the ICOSIA avatar, publish it into the LiveKit room, and bind audio output."""
+        await super().start(agent_session, room)
+        self._closed = False
+        self._session_ref = agent_session
+
+        lk_url = (
+            (livekit_url if is_given(livekit_url) else os.getenv("LIVEKIT_URL")) or ""
+        ).strip()
+        lk_key = (
+            (livekit_api_key if is_given(livekit_api_key) else os.getenv("LIVEKIT_API_KEY")) or ""
+        ).strip()
+        lk_secret = (
+            (
+                livekit_api_secret
+                if is_given(livekit_api_secret)
+                else os.getenv("LIVEKIT_API_SECRET")
+            )
+            or ""
+        ).strip()
+        if not lk_url:
+            raise IcosiaError("LIVEKIT_URL must be set")
+
+        job_ctx = get_job_context(required=False)
+        if job_ctx is not None:
+            local_identity = job_ctx.token_claims().identity
+        elif room.isconnected():
+            local_identity = room.local_participant.identity
+        else:
+            raise IcosiaError("failed to get local participant identity")
+
+        grants = lk_api.VideoGrants(
+            room_join=True,
+            room=str(room.name),
+            can_publish=True,
+            can_publish_data=True,
+            can_subscribe=False,
+        )
+        attributes = {ATTRIBUTE_PUBLISH_ON_BEHALF: local_identity}
+        if job_ctx is not None:
+            lk_token = await job_ctx.create_participant_token(
+                kind="agent",
+                identity=self._avatar_participant_identity,
+                name=self._avatar_participant_name,
+                grants=grants,
+                attributes=attributes,
+                api_key=lk_key or None,
+                api_secret=lk_secret or None,
+            )
+        else:
+            if not lk_key or not lk_secret:
+                raise IcosiaError("LIVEKIT_API_KEY and LIVEKIT_API_SECRET must be set")
+            lk_token = (
+                lk_api.AccessToken(lk_key, lk_secret)
+                .with_kind("agent")
+                .with_identity(self._avatar_participant_identity)
+                .with_name(self._avatar_participant_name)
+                .with_grants(grants)
+                .with_attributes(attributes)
+                .to_jwt()
+            )
+
+        avatar_id = self._avatar_id
+        if not avatar_id:
+            avatars = await self._client.list_avatars()
+            ready_avatar = next((a for a in avatars if a.get("status") == "ready"), None)
+            if not ready_avatar:
+                raise IcosiaError("No ready avatars found on this ICOSIA account.")
+            avatar_id = str(ready_avatar["id"])
+
+        session = await self._client.create_session(
+            quality=self._quality,
+            wait_s=2,
+            idle_timeout_s=self._idle_timeout_s,
+            max_duration_s=self._max_duration_s,
+        )
+        if session.state == "queued":
+            session = await self._client.wait_for_session_slot(session.id)
+        self._session_id = session.id
+
+        controller = IcosiaRealtimeController(self._client, session.id)
+        ready = await controller.start_avatar(
+            avatar_id=avatar_id,
+            profile=self._profile,
+            idle_mode=self._idle_mode,
+            aspect_ratio=self._aspect_ratio,
+            scene_prompt=self._scene_prompt,
+            outputs=[
+                {
+                    "type": "livekit",
+                    "id": "lk-room",
+                    "url": lk_url,
+                    "token": lk_token,
+                    "identity": self._avatar_participant_identity,
+                    "data_channel": self._data_channel,
+                }
+            ],
+        )
+
+        self._controller = controller
+        self._ready_info = ready
+        self._audio_output = IcosiaAudioOutput(controller)
+        self._attach_audio_output(agent_session, self._audio_output)
+
+        if hasattr(agent_session, "on"):
+
+            def _on_close(_ev: Any) -> None:
+                if not self._closed and self._close_task is None:
+                    self._close_task = asyncio.create_task(self.aclose())
+
+            self._close_handler = _on_close
+            agent_session.on("close", _on_close)
+
+        if self._keepalive_interval_s > 0:
+            self._keepalive_task = asyncio.create_task(self._keepalive_loop())
+
+    async def _keepalive_loop(self) -> None:
+        while self._session_id is not None:
+            await asyncio.sleep(self._keepalive_interval_s)
+            try:
+                await self._client.keepalive_session(self._session_id)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning("ICOSIA keepalive failed: %s", exc)
+
+    def _require_controller(self) -> IcosiaRealtimeController:
+        if self._controller is None:
+            raise IcosiaError("AvatarSession is not started. Call await avatar.start(...) first.")
+        return self._controller
+
+    async def perform(
+        self,
+        *,
+        presets: list[str] | None = None,
+        text: str | None = None,
+        item: str | None = None,
+        hold_windows: int | None = None,
+        end_keyframe: str | None = None,
+        when: str | None = None,
+        camera: CameraMode | None = None,
+    ) -> CommandReceipt:
+        """Trigger a gesture preset, natural-language action, or product showcase."""
+        ctrl = self._require_controller()
+        ev: dict[str, Any] = {"event": "intervene.perform"}
+        if presets:
+            ev["presets"] = presets
+        if text:
+            ev["text"] = text
+        if item:
+            ev["item"] = item
+        if hold_windows is not None:
+            ev["hold_windows"] = hold_windows
+        if end_keyframe:
+            ev["pin"] = {"end": {"keyframe": end_keyframe}}
+        if when:
+            ev["when"] = when
+        if camera:
+            ev["camera"] = camera
+        return await ctrl.send_command(ev, wait_for="accepted")
+
+    async def showcase_product(
+        self,
+        item: str,
+        *,
+        text: str | None = None,
+        hold_windows: int = 2,
+    ) -> CommandReceipt:
+        """Have the avatar hold up and showcase a registered product (``pr_...``)."""
+        return await self.perform(item=item, text=text, hold_windows=hold_windows)
+
+    async def set_state(
+        self,
+        state: ConversationalState,
+        *,
+        intensity: Intensity | None = None,
+        camera: CameraMode | None = None,
+    ) -> CommandReceipt:
+        """Update the avatar's conversational listening or reaction state."""
+        ctrl = self._require_controller()
+        ev: dict[str, Any] = {"event": "intervene.state", "state": state}
+        if intensity:
+            ev["intensity"] = intensity
+        if camera:
+            ev["camera"] = camera
+        return await ctrl.send_command(ev, wait_for="accepted")
+
+    async def set_pose(
+        self,
+        *,
+        keyframe: str | None = None,
+        item: str | None = None,
+        camera: CameraMode | None = None,
+    ) -> CommandReceipt:
+        """Change the idle anchor pose (``kf_...``) or held item (``pr_...``)."""
+        ctrl = self._require_controller()
+        state: dict[str, Any] = {}
+        if keyframe:
+            state["keyframe"] = keyframe
+        if item:
+            state["item"] = item
+        ev: dict[str, Any] = {"event": "anchor.set", "state": state}
+        if camera:
+            ev["camera"] = camera
+        return await ctrl.send_command(ev, wait_for="accepted")
+
+    async def reset_anchor(self) -> CommandReceipt:
+        """Reset the avatar back to its default idle anchor."""
+        ctrl = self._require_controller()
+        return await ctrl.send_command({"event": "anchor.reset"}, wait_for="accepted")
+
+    async def interrupt(
+        self, *, mode: InterruptMode = "hard", fade_ms: int = 120
+    ) -> CommandReceipt:
+        """Interrupt active avatar speech immediately."""
+        ctrl = self._require_controller()
+        return await ctrl.send_command(
+            {"event": "intervene.interrupt", "mode": mode, "fade_ms": fade_ms},
+            wait_for="accepted",
+        )
+
+    async def aclose(self) -> None:
+        """Close the control WebSocket, restore previous audio output, and end the session."""
+        if self._closed:
+            return
+        self._closed = True
+
+        if self._close_handler is not None and self._session_ref is not None:
+            if hasattr(self._session_ref, "off"):
+                with contextlib.suppress(Exception):
+                    self._session_ref.off("close", self._close_handler)
+            self._close_handler = None
+
+        if self._keepalive_task is not None:
+            await utils.aio.cancel_and_wait(self._keepalive_task)
+            self._keepalive_task = None
+
+        self._restore_audio_output()
+        self._session_ref = None
+
+        if self._audio_output is not None:
+            await self._audio_output.aclose()
+            self._audio_output = None
+
+        if self._controller is not None:
+            await self._controller.aclose()
+            self._controller = None
+
+        if self._session_id is not None:
+            sid = self._session_id
+            self._session_id = None
+            with contextlib.suppress(Exception):
+                await self._client.end_session(sid)
+
+        await self._client.aclose()
+        await super().aclose()
