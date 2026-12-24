@@ -522,7 +522,7 @@ mod playout_finish_lost {
             Input::Advance { ms: Millis(100) },
             Input::PlayoutStarted { segment: Ref::new(0) },
             Input::PlayoutProgressed { segment: Ref::new(0), ms: Millis(10_000) },
-            Input::Advance { ms: Millis(5_000) },
+            Input::Advance { ms: Millis(8_000) },
             Input::PlayoutFinished { segment: Ref::new(0) },
             // The output replaced: no clear at the close settles what it still holds.
             Input::SetAudioOutput { attach: true },
@@ -532,6 +532,8 @@ mod playout_finish_lost {
         ];
         let setup = Setup { sync_transcription: true, ..Setup::default() };
         let outcome = run(Case { setup, inputs, ..Case::default() });
+        let lost = outcome.reached.iter().any(|step| step == "Playout::FinishLost");
+        assert!(lost, "the scenario: the finish came after the limit");
         let failed: Vec<_> = outcome.failures.iter().map(|f| f.contract.as_str()).collect();
         assert!(!failed.contains(&"nothing_left_live"), "{failed:?}");
     }
@@ -911,8 +913,8 @@ mod paused_output_stops_the_finish_deadline {
         ]
     }
 
-    /// The person's sound with no words, long enough to pause the agent: the pause is lifted
-    /// `false_interruption_timeout` (2 s) after it ends.
+    /// The person's sound with no words. It pauses the agent until `false_interruption_timeout`
+    /// (2 s) after it ends: 6.5 s in all, longer than the lost-finish margin.
     fn noise() -> [Input; 5] {
         [
             Input::VadStart { vad: Ref::new(0), speech_ms: Millis(100) },
@@ -923,7 +925,7 @@ mod paused_output_stops_the_finish_deadline {
                 speaking: true,
                 duration: Millis(800),
             },
-            Input::Advance { ms: Millis(500) },
+            Input::Advance { ms: Millis(4_500) },
             Input::VadEnd { vad: Ref::new(0), silence_ms: Millis(250) },
         ]
     }
@@ -942,16 +944,18 @@ mod paused_output_stops_the_finish_deadline {
         inputs
     }
 
-    /// Whether each line the agent's history took was flagged cut off.
-    fn lines_cut(inputs: Vec<Vec<Input>>) -> Vec<bool> {
+    /// A session whose output can pause, after `inputs`.
+    async fn after(inputs: Vec<Vec<Input>>) -> Run {
         let setup = Setup { stt: true, vad: true, pausable_output: true, ..Setup::default() };
-        let run = simulate(async {
-            let mut run = Run::start(&setup, 0, Default::default()).await;
-            for input in inputs.iter().flatten() {
-                run.apply(input).await;
-            }
-            run
-        });
+        let mut run = Run::start(&setup, 0, Default::default()).await;
+        for input in inputs.iter().flatten() {
+            run.apply(input).await;
+        }
+        run
+    }
+
+    /// Whether each line the agent's history took was flagged cut off.
+    fn lines_cut(run: &Run) -> Vec<bool> {
         run.record
             .host_view()
             .events()
@@ -970,8 +974,9 @@ mod paused_output_stops_the_finish_deadline {
     // margin failed with "playback report timed out", never played.
     #[test]
     fn a_reply_handed_to_a_paused_output_plays_when_the_pause_is_lifted() {
-        let cut = lines_cut(vec![
+        let run = simulate(after(vec![
             said(1_000),
+            // handed over as this sound ends; the next one keeps the output paused
             noise().into(),
             vec![Input::Advance { ms: Millis(1_500) }],
             noise().into(),
@@ -980,49 +985,36 @@ mod paused_output_stops_the_finish_deadline {
                 Input::PlayoutStarted { segment: Ref::new(0) },
             ],
             plays(1_000, true),
-        ]);
-        assert_eq!(cut, [false]);
+        ]));
+        assert_eq!(lines_cut(&run), [false]);
     }
 
     // Catches: the pause before a reply's first audio used up part of the lost-finish deadline, so
     // the reply was cut part way and its whole text kept with the cut-off flag.
     #[test]
     fn a_reply_that_waited_out_a_pause_plays_to_its_end() {
-        let cut = lines_cut(vec![
-            said(3_000),
+        let run = simulate(after(vec![
+            said(5_000),
+            // handed over as this sound ends; the next one keeps the output paused
+            noise().into(),
+            vec![Input::Advance { ms: Millis(1_000) }],
             noise().into(),
             vec![
                 Input::Advance { ms: Millis(2_100) },
                 Input::PlayoutStarted { segment: Ref::new(0) },
             ],
             plays(1_500, false),
-            plays(1_500, true),
-        ]);
-        assert_eq!(cut, [false]);
+            plays(3_500, true),
+        ]));
+        assert_eq!(lines_cut(&run), [false]);
     }
 
-    // Catches: a line resumed after a false interruption lost its tail to the same deadline.
+    // Catches: a line resumed after a false interruption lost its tail to the same deadline, or
+    // only one of its two pauses was left out of it.
     #[test]
     fn a_line_resumed_after_a_false_interruption_plays_to_its_end() {
-        let cut = lines_cut(vec![
-            said(4_000),
-            vec![
-                Input::Advance { ms: Millis(100) },
-                Input::PlayoutStarted { segment: Ref::new(0) },
-            ],
-            plays(3_100, false),
-            noise().into(),
-            vec![Input::Advance { ms: Millis(2_100) }],
-            plays(900, true),
-        ]);
-        assert_eq!(cut, [false]);
-    }
-
-    // Pins: the deadline runs on after the resume, so a finish never reported is still lost.
-    #[test]
-    fn a_finish_lost_after_the_resume_is_still_caught() {
-        let cut = lines_cut(vec![
-            said(4_000),
+        let run = simulate(after(vec![
+            said(5_000),
             vec![
                 Input::Advance { ms: Millis(100) },
                 Input::PlayoutStarted { segment: Ref::new(0) },
@@ -1031,34 +1023,79 @@ mod paused_output_stops_the_finish_deadline {
             noise().into(),
             vec![Input::Advance { ms: Millis(2_100) }],
             plays(900, false),
+            noise().into(),
+            vec![Input::Advance { ms: Millis(2_100) }],
+            plays(1_000, true),
+        ]));
+        assert_eq!(lines_cut(&run), [false]);
+    }
+
+    // Catches: the lost-finish deadline fired while the output was still paused.
+    #[test]
+    fn a_line_paused_past_its_deadline_is_still_pending() {
+        let run = simulate(after(vec![
+            said(4_000),
             vec![
-                Input::PlayoutFinishLost { segment: Ref::new(0) },
-                Input::Advance { ms: Millis(5_000) },
+                Input::Advance { ms: Millis(100) },
+                Input::PlayoutStarted { segment: Ref::new(0) },
             ],
-        ]);
-        assert_eq!(cut, [true]);
+            plays(3_100, false),
+            noise().into(),
+            // to 9.4 s: due at 9.1 s without the pause, which lasts until 9.9 s
+            vec![Input::Advance { ms: Millis(1_500) }],
+        ]));
+        assert!(!run.record.host_view().speeches()[0].is_done(), "ended while paused");
+    }
+
+    // Pins: the deadline runs on after the resume, later by the pause, so a finish never reported
+    // is still lost.
+    #[test]
+    fn a_finish_lost_after_the_resume_is_still_caught() {
+        simulate(async {
+            let mut run = after(vec![
+                said(4_000),
+                vec![
+                    Input::Advance { ms: Millis(100) },
+                    Input::PlayoutStarted { segment: Ref::new(0) },
+                ],
+                plays(3_100, false),
+                noise().into(),
+                vec![Input::Advance { ms: Millis(2_100) }],
+                plays(900, false),
+                // to 15.5 s: due at 9.1 s and the 6.5 s pause
+                vec![
+                    Input::PlayoutFinishLost { segment: Ref::new(0) },
+                    Input::Advance { ms: Millis(4_600) },
+                ],
+            ])
+            .await;
+            assert!(!run.record.host_view().speeches()[0].is_done(), "ended before its limit");
+            run.apply(&Input::Advance { ms: Millis(200) }).await;
+            assert!(run.record.host_view().speeches()[0].is_done(), "outlived its limit");
+            assert_eq!(lines_cut(&run), [true]);
+        });
     }
 
     // Catches: an output that started later than the lost-finish margin had its reply failed as
     // never played.
     #[test]
     fn a_line_that_starts_late_plays_whole() {
-        let cut = lines_cut(vec![
+        let run = simulate(after(vec![
             said(1_000),
             vec![
                 Input::Advance { ms: Millis(3_500) },
                 Input::PlayoutStarted { segment: Ref::new(0) },
             ],
             plays(1_000, true),
-        ]);
-        assert_eq!(cut, [false]);
+        ]));
+        assert_eq!(lines_cut(&run), [false]);
     }
 
     // Catches: an output that reports no progress had its reply failed when its finish came later
     // than the audio plus the margin.
     #[test]
     fn a_finish_later_than_the_audio_is_not_cut_without_progress() {
-        let cut = lines_cut(vec![
+        let run = simulate(after(vec![
             said(1_000),
             vec![
                 Input::Advance { ms: Millis(100) },
@@ -1067,21 +1104,18 @@ mod paused_output_stops_the_finish_deadline {
                 Input::PlayoutFinished { segment: Ref::new(0) },
                 Input::Advance { ms: Millis(100) },
             ],
-        ]);
-        assert_eq!(cut, [false]);
+        ]));
+        assert_eq!(lines_cut(&run), [false]);
     }
 
     // Pins: an output that reports nothing after the hand-over ends the speech at its audio plus
     // 5 s, and not before.
     #[test]
     fn an_output_that_reports_nothing_ends_the_speech_at_its_audio_and_the_margin() {
-        let setup = Setup { stt: true, vad: true, pausable_output: true, ..Setup::default() };
         simulate(async {
-            let mut run = Run::start(&setup, 0, Default::default()).await;
             // handed over at 0.1 s, so due at 6.1 s
-            for input in said(1_000).iter().chain(&[Input::Advance { ms: Millis(5_900) }]) {
-                run.apply(input).await;
-            }
+            let mut run =
+                after(vec![said(1_000), vec![Input::Advance { ms: Millis(5_900) }]]).await;
             assert!(!run.record.host_view().speeches()[0].is_done(), "ended before its limit");
             run.apply(&Input::Advance { ms: Millis(200) }).await;
             assert!(run.record.host_view().speeches()[0].is_done(), "outlived its limit");
