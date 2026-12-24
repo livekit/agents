@@ -970,7 +970,8 @@ class AgentActivity(RecognitionHooks):
                     else False,
                     reset_context=True,
                 )
-            self._session._keyterm_detector.swap_stt(resolved_stt)
+            if not self._scheduling_paused:
+                self._session._keyterm_detector.swap_stt(resolved_stt, session=self._session)
 
             if isinstance(resolved_stt, stt.STT):
                 resolved_stt.prewarm()
@@ -2529,7 +2530,10 @@ class AgentActivity(RecognitionHooks):
         if (speech_handle := _SpeechHandleContextVar.get(None)) and (
             isinstance(ev, LLMMetrics) or isinstance(ev, TTSMetrics)
         ):
-            ev.speech_id = speech_handle.id
+            # a TTS fallback recovery check runs in the context of the speech whose request
+            # started it, but did not produce that speech's audio
+            if not (isinstance(ev, TTSMetrics) and ev.recovery):
+                ev.speech_id = speech_handle.id
         if (
             isinstance(ev, RealtimeModelMetrics)
             and self._realtime_spans is not None

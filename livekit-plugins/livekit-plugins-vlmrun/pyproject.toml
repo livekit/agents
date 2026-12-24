@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "livekit-plugins-vlmrun"
 dynamic = ["version"]
-description = "Agent Framework plugin for VLM Run vision models (chat completions and System One decisions)."
+description = "Agent Framework plugin for VLM Run realtime vision models and System One decisions."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10.0"
@@ -20,10 +20,8 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
 ]
 dependencies = [
-    "livekit-agents[images,openai]>=1.9.6",
-    # llm.py builds requests with the openai SDK directly; SDK 3.x uses httpx2.
-    "openai>=3.28,<4",
-    "httpx2>=2.12,<3",
+    # models.py takes ChatModels from livekit-plugins-openai
+    "livekit-agents[images,openai]>=1.9.7",
 ]
 
 [project.urls]

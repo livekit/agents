@@ -18,6 +18,7 @@ from livekit import rtc
 from livekit.agents import APIConnectOptions, inference, llm
 from livekit.agents._exceptions import APIStatusError
 from livekit.agents.inference.realtime import gemini_live_duplex as inference_gemini
+from livekit.agents.llm._realtime import gemini_live_duplex as engine
 from livekit.agents.utils import images
 from livekit.plugins.google import tools as google_tools
 
@@ -113,6 +114,16 @@ async def _start(
     return session
 
 
+async def test_region_restriction_is_sent_on_the_dial() -> None:
+    http = _FakeHTTPSession()
+    session = await _start(
+        _model(http, api_key="k", api_secret="s", region_restrictions="eu"), http
+    )
+
+    assert http.connections[0][1]["X-LiveKit-Deployment-Tags"] == "eu"
+    await session.aclose()
+
+
 async def test_connects_to_the_interactions_endpoint_with_livekit_auth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -122,7 +133,9 @@ async def test_connects_to_the_interactions_endpoint_with_livekit_auth(
         "create_access_token",
         lambda key, secret: f"{next(tokens)}:{key}:{secret}",
     )
-    monkeypatch.setattr(inference_gemini, "get_inference_headers", lambda: {"X-Test": "custom"})
+    monkeypatch.setattr(
+        inference_gemini, "get_inference_headers", lambda **_kwargs: {"X-Test": "custom"}
+    )
     http = _FakeHTTPSession()
     session = await _start(_model(http, api_key="k", api_secret="s"), http)
     await session._create_ws_conn()
@@ -235,6 +248,62 @@ async def test_hosted_tools_are_refused() -> None:
     session = _model(http).session()
     with pytest.raises(llm.RealtimeError, match="hosted tools"):
         await session._update_tools([google_tools.GoogleSearch()])
+    await session.aclose()
+
+
+@llm.function_tool
+async def get_weather(location: str) -> str:
+    """Get the current weather for a city."""
+    return "sunny"
+
+
+@llm.function_tool
+async def get_time(city: str) -> str:
+    """Get the local time in a city."""
+    return "noon"
+
+
+async def _start_engine(
+    http: _FakeHTTPSession, tools: list[llm.Tool]
+) -> engine.GeminiLiveDuplexSession:
+    """A session of the shared engine, which keeps the hosted tools that Inference refuses."""
+    model = engine.GeminiLiveDuplexModel(
+        model="gemini-live-duplex-1",
+        base_url="wss://gw.example",
+        api_key="key",
+        http_session=http,  # type: ignore[arg-type]
+    )
+    session = model.session()
+    http.ws.session = session  # type: ignore[assignment]
+    await session._update_session(instructions="Be brief.", tools=tools)
+    await asyncio.sleep(0.001)
+    return session
+
+
+async def test_instructions_and_hosted_tools_are_immutable_after_create() -> None:
+    http = _FakeHTTPSession()
+    session = await _start_engine(http, [get_weather])
+    with pytest.raises(llm.RealtimeError):
+        await session._update_instructions("new instructions")
+    with pytest.raises(llm.RealtimeError):
+        await session._update_tools([get_weather, google_tools.GoogleSearch()])
+    await session._update_instructions("Be brief.")
+    await session._update_tools([get_weather])
+    assert http.ws.of_type("interaction.update") == []
+    await session.aclose()
+
+
+async def test_function_tools_change_with_a_tools_only_update() -> None:
+    http = _FakeHTTPSession()
+    session = await _start_engine(http, [get_weather, google_tools.GoogleSearch()])
+    # a new GoogleSearch is the same hosted tool
+    await session._update_tools([get_weather, get_time, google_tools.GoogleSearch()])
+    await asyncio.sleep(0.001)
+    (update,) = http.ws.of_type("interaction.update")
+    assert set(update) == {"event_type", "tools"}
+    # the shared engine gives Google Search no wire form; the plugin does
+    assert [t["name"] for t in update["tools"]] == ["get_weather", "get_time"]
+    assert "get_time" in session.tools.function_tools
     await session.aclose()
 
 
