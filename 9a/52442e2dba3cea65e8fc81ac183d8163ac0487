@@ -1,0 +1,21 @@
+python/livekit-plugins/livekit-plugins-elevenlabs/livekit/plugins/elevenlabs/tts.py
+  s_2e506674bae0a7::t_556c7a963673ca 87-88
+tests/plugins/test_elevenlabs_tts.py
+  s_2e506674bae0a7::t_556c7a963673ca 314
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9a52442e2dba3cea65e8fc81ac183d8163ac0487",
+  "prompts": {},
+  "sessions": {
+    "s_2e506674bae0a7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a747-cdfd-79d0-8574-46fbf20eb576",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
