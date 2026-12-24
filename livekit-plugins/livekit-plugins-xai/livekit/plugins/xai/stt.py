@@ -416,6 +416,7 @@ class SpeechStream(stt.RecognizeStream):
                     break
                 self._reconnect_event.clear()
             finally:
+                self._audio_duration_collector.flush()
                 if ws is not None:
                     await ws.close()
 
