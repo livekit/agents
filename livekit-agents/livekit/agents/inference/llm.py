@@ -828,6 +828,11 @@ class LLMStream(llm.LLMStream):
         if delta is None:
             return None
 
+        # a structured-output refusal streams as delta.refusal with no content; it is the
+        # model's reply, so it goes out as text like any other
+        if not delta.content and getattr(delta, "refusal", None):
+            delta.content = delta.refusal
+
         delta.content = llm_utils.strip_thinking_tokens(
             delta.content, thinking_filter, final=choice.finish_reason is not None
         )
