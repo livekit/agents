@@ -175,7 +175,8 @@ class GetEmailTask(AgentTask[GetEmailResult]):
 
 
 EMAIL_REGEX = (
-    r"^[A-Za-z0-9][A-Za-z0-9._%+\-]*@(?:[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$"
+    r"^[A-Za-z0-9_'][A-Za-z0-9_%+'\-]*(?:\.[A-Za-z0-9_%+'\-]+)*"
+    r"@(?:[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$"
 )
 
 # A lone symbol between spaced-out letters reads to TTS as punctuation (a "." is a
@@ -187,6 +188,7 @@ _SPOKEN_SYMBOLS = {
     "-": "dash",
     "+": "plus",
     "%": "percent",
+    "'": "apostrophe",
 }
 
 
