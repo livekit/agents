@@ -293,6 +293,14 @@ async def test_custom_audio_output_keeps_audio_in_the_agent(
     assert not session._can_use_room_media(agent, RoomOptions())
 
 
+async def test_custom_video_input_keeps_media_in_the_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session, agent = await _session(monkeypatch)
+    monkeypatch.setattr(session._input, "_video_stream", SimpleNamespace())
+    assert not session._can_use_room_media(agent, RoomOptions())
+
+
 # the session's own switches and handoffs
 
 

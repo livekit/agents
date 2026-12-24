@@ -2595,21 +2595,22 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
     def _can_use_room_media(self, agent: Agent, options: RoomOptions) -> bool:
         """Whether the model can take the caller's media from the room itself.
 
-        Anything that needs the audio in this process keeps it on the usual path.
+        Anything that needs the media in this process keeps it on the usual path.
         """
         if self._room_media_model(agent) is None:
             return False
         audio_in = options.get_audio_input_options()
         reason = None
-        if self._input.audio is not None or self._output.audio is not None:
-            reason = "a custom audio input or output is set"
+        custom = (self._input.audio, self._input.video, self._output.audio)
+        if any(io is not None for io in custom):
+            reason = "a custom audio or video input, or audio output, is set"
         elif audio_in is None or options.get_audio_output_options() is None:
             reason = "room audio is turned off"
         elif audio_in.noise_cancellation is not None:
             reason = "noise cancellation runs in the agent"
         if reason is not None:
             logger.info(
-                "the model's audio goes through the agent, without video",
+                "room_media is not used; the model's media goes through the agent",
                 extra={"reason": reason},
             )
             return False
