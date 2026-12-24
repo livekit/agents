@@ -243,10 +243,10 @@ impl crate::server::host::JobPool for ProcessPool {
     }
 
     async fn launch(&self, info: RunningJobInfo) -> Result<(), HostError> {
-        let pool = self.pool.clone();
-        let launched =
-            self.spawner.run(async move { pool.launch_job(info, telemetry::Cx::NONE).await }).await;
-        launched.map_err(|error| match error {
+        // The server already runs on the pool runtime. Keep the reservation in the
+        // worker's future so dropping it retires the process before termination looks
+        // it up. A separately spawned launch could commit after that lookup.
+        self.pool.launch_job(info, telemetry::Cx::NONE).await.map_err(|error| match error {
             LaunchError::Launch(error) => error,
             error => HostError::new(error.to_string()),
         })

@@ -94,9 +94,13 @@ impl std::fmt::Debug for PendingLaunch {
 }
 
 impl PendingLaunch {
+    // Completion is final even when child status races the launch receipt.
+    fn finished(&self) -> bool {
+        matches!(self.early_status, Some(JobStatus::JsSuccess | JobStatus::JsFailed))
+    }
+
     fn record_status(&mut self, status: JobStatus) {
-        // Completion is final even when child status races the launch receipt.
-        if !matches!(self.early_status, Some(JobStatus::JsSuccess | JobStatus::JsFailed)) {
+        if !self.finished() {
             self.early_status = Some(status);
         }
     }
@@ -330,6 +334,14 @@ impl Worker {
             Some(M::Termination(t)) => {
                 // "safe to ignore" when we do not hold the job.
                 if self.active.iter().any(|j| j.job.id == t.job_id) {
+                    self.terminate_job(t.job_id);
+                } else if let Some(pending) = self.pending.iter().find(|p| {
+                    p.job.id == t.job_id
+                        && matches!(&p.state, PendingState::Launching(launch) if !launch.finished())
+                }) {
+                    // Dropping the launch cancels its pool reservation. A process may already
+                    // have taken the job before the worker received its launch result.
+                    self.drop_pending(pending.slot);
                     self.terminate_job(t.job_id);
                 } else if let Some(terminated) = self.migrating.get_mut(&t.job_id) {
                     // A kept job of a reload that has not launched yet.
