@@ -69,6 +69,11 @@ def get_content_type_from_output_format(output_format: OutputFormat) -> str:
         raise ValueError(f"Unsupported output format: {output_format}")
 
 
+def get_sample_rate_from_output_format(output_format: OutputFormat) -> int:
+    """Get the sample rate UpliftAI sends for the format. Only mu-law is not 22.05kHz"""
+    return 8000 if output_format == "ULAW_8000_8" else DEFAULT_SAMPLE_RATE
+
+
 @dataclass
 class VoiceSettings:
     """Voice configuration settings"""
@@ -130,7 +135,7 @@ class TTS(tts.TTS):
                 streaming=True,
                 aligned_transcript=False,
             ),
-            sample_rate=DEFAULT_SAMPLE_RATE,
+            sample_rate=get_sample_rate_from_output_format(output_format),
             num_channels=num_channels,
         )
 
@@ -161,7 +166,7 @@ class TTS(tts.TTS):
             api_key=resolved_api_key,
             voice_settings=VoiceSettings(voice_id=voice_id, output_format=output_format),
             word_tokenizer=resolved_word_tokenizer,
-            sample_rate=DEFAULT_SAMPLE_RATE,
+            sample_rate=get_sample_rate_from_output_format(output_format),
             num_channels=num_channels,
             phrase_replacement_config_id=phrase_replacement_config_id
             if is_given(phrase_replacement_config_id)
@@ -192,6 +197,9 @@ class TTS(tts.TTS):
             self._opts.voice_settings.voice_id = voice_id
         if is_given(output_format):
             self._opts.voice_settings.output_format = output_format
+            self._opts.sample_rate = get_sample_rate_from_output_format(output_format)
+            # keep the base class property in sync; the framework reads tts.sample_rate
+            self._sample_rate = self._opts.sample_rate
 
     def synthesize(
         self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
