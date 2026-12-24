@@ -924,3 +924,24 @@ async def test_stream_conflicts_obey_retry_limit(processing):
         assert len(attempts) == (3 if processing else 1)
     finally:
         await stream.aclose()
+
+
+async def test_min_confidence_threshold_update_options(mock_google_adc):
+    """min_confidence_threshold can be updated on the STT and is forwarded to its streams."""
+    from livekit.plugins.google import STT
+
+    class _Stream:
+        def __init__(self) -> None:
+            self.kwargs: dict = {}
+
+        def update_options(self, **kwargs) -> None:
+            self.kwargs = kwargs
+
+    stt = STT(min_confidence_threshold=0.5)
+    stream = _Stream()
+    stt._streams.add(stream)  # type: ignore[arg-type]
+
+    stt.update_options(min_confidence_threshold=0.9)
+
+    assert stt._config.min_confidence_threshold == 0.9
+    assert stream.kwargs["min_confidence_threshold"] == 0.9
