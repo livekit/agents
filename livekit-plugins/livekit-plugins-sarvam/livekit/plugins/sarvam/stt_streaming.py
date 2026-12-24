@@ -999,7 +999,7 @@ class RealtimeSpeechStream(stt.SpeechStream):
 
         That timeout counts audio only, so pings alone don't keep the stream open. The
         silence is real audio on Sarvam's clock: it advances the audio position and is
-        metered like any other audio.
+        metered like any other audio. It is recorded too, so transcript times leave it out.
         """
         self._logger.debug(
             "no audio for a while, sending silence to keep the Sarvam stream open",
@@ -1414,8 +1414,8 @@ class RealtimeSpeechStream(stt.SpeechStream):
         speech_data = stt.SpeechData(
             language=LanguageCode(language),
             text=text,
-            start_time=start_time + self.start_time_offset if end_time > 0 else 0.0,
-            end_time=end_time + self.start_time_offset if end_time > 0 else 0.0,
+            start_time=start_time if end_time > 0 else 0.0,
+            end_time=end_time,
             confidence=float(confidence),
             metadata=metadata or None,
         )

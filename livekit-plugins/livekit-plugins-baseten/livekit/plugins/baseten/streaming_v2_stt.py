@@ -39,7 +39,6 @@ import asyncio
 import base64
 import json
 import os
-from collections import deque
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -50,7 +49,6 @@ from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
     APIConnectionError,
     APIConnectOptions,
-    APIError,
     APIStatusError,
     APITimeoutError,
     stt as stt_module,
@@ -67,9 +65,6 @@ from .log import logger
 SAMPLE_RATE = 16000
 NUM_CHANNELS = 1
 _SAMPLES_PER_CHUNK = SAMPLE_RATE // 10  # 100 ms; the server re-frames any size
-# Audio kept for replay after a dropped socket, at most. Above the server's
-# default 29 s turn cap, so a turn cut short by a reconnect is replayed whole.
-_MAX_REPLAY_S = 60.0
 
 SegmentationMode = Literal["server_vad", "client_flush"]
 
@@ -307,120 +302,10 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
         self._backend = backend
         self._opts = opts
         self._failed_turns = 0
-        # Audio sent but not yet finalized (None marks a flush), so a reconnect
-        # can replay it: the input channel has already handed it over, and a new
-        # session knows nothing of the old one's open turn.
-        self._pending: deque[bytes | None] = deque()
-        self._pending_samples = 0
-        # Where `_pending` starts on the stream's audio timeline, in samples.
-        self._pending_start = 0
-        # The server's turn length cap, from `session.created`; None is no cap.
-        self._max_turn_samples: int | None = None
-        # Per stream rather than per socket: audio the chunker holds has left
-        # the input channel but not been sent, so a reconnect must not drop it.
-        self._chunker = utils.audio.AudioByteStream(
-            sample_rate=SAMPLE_RATE,
-            num_channels=NUM_CHANNELS,
-            samples_per_channel=_SAMPLES_PER_CHUNK,
-        )
-        # Whether a turn is open on the event channel, which a reconnect does
-        # not close: the replay continues that turn.
+        # Whether a turn is open on the event channel.
         self._speaking = False
-        # Whether any audio has been read from the input channel yet.
-        self._audio_read = False
-        # Where the stream's first audio sits in the session, kept from the first
-        # connection that read audio. The framework re-anchors `start_time_offset`
-        # on the first frame each connection reads, but a reconnected socket's
-        # clock starts at the replayed audio, which came before that frame.
-        self._session_offset_s: float | None = None
-
-    def _buffer(self, item: bytes | None) -> None:
-        self._pending.append(item)
-        if item is not None:
-            self._pending_samples += len(item) // 2
-        while self._pending_samples > _MAX_REPLAY_S * SAMPLE_RATE:
-            self._drop_head()
-
-    def _drop_head(self) -> bytes | None:
-        item = self._pending.popleft()
-        if item is not None:
-            self._pending_samples -= len(item) // 2
-            self._pending_start += len(item) // 2
-        return item
-
-    def _finalized_to(self, position: int) -> None:
-        """Forget audio (and flushes) before sample `position`, which a final has covered."""
-        while self._pending and self._pending_start < position:
-            head = self._pending[0]
-            if head is None:
-                self._drop_head()
-                continue
-            if self._pending_start + len(head) // 2 <= position:
-                self._drop_head()
-                continue
-            cut = position - self._pending_start
-            self._pending[0] = head[cut * 2 :]
-            self._pending_samples -= cut
-            self._pending_start += cut
-            break
-
-    def _turn_ends_at_flush(self) -> bool:
-        """Whether the oldest unanswered turn must be the one the oldest flush ends.
-
-        A turn the cap cut is longer than the cap, and `_pending` starts no later
-        than that turn did, so less audio than the cap before the flush rules it out.
-        """
-        samples = 0
-        for item in self._pending:
-            if item is None:
-                return self._max_turn_samples is None or samples < self._max_turn_samples
-            samples += len(item) // 2
-        return False
-
-    def _finalized_through_flush(self) -> None:
-        """Forget everything up to and including the oldest flush, whose turn has ended."""
-        if None not in self._pending:
-            return
-        while self._drop_head() is not None:
-            pass
 
     async def _run(self) -> None:
-        while True:
-            try:
-                await self._run_connection()
-                return
-            except APIError as e:
-                # The framework stops retrying once the closed input is drained, because
-                # most streams have nothing left to send. This one keeps all audio no final
-                # has covered (`_pending`, `_chunker`), so it retries that case itself, on
-                # the same budget. While input remains, the framework retries as usual.
-                max_retry = self._conn_options.max_retry
-                if (
-                    not (self._input_ch.closed and self._input_ch.empty())
-                    or not e.retryable
-                    or max_retry == 0
-                ):
-                    raise
-                if self._num_retries >= max_retry:
-                    raise APIConnectionError(
-                        f"failed to recognize speech after {self._num_retries} attempts"
-                    ) from e
-                self._emit_error(e, recoverable=True)
-                retry_interval = self._conn_options._interval_for_retry(self._num_retries)
-                logger.warning(
-                    "failed to recognize speech; retrying with buffered audio",
-                    extra={
-                        "attempt": self._num_retries,
-                        "streamed": True,
-                        "retry_interval_s": retry_interval,
-                    },
-                    exc_info=e,
-                )
-                await asyncio.sleep(retry_interval)
-                self._num_retries += 1
-                self._input_ch.restart_provider_clock()
-
-    async def _run_connection(self) -> None:
         try:
             ws = await asyncio.wait_for(
                 self._backend._ensure_session().ws_connect(
@@ -439,18 +324,22 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
         except Exception as e:
             raise APIConnectionError() from e
 
-        if self._audio_read and self._session_offset_s is None:
-            self._session_offset_s = self.start_time_offset
-
         drain_started = asyncio.Event()
         close_sent = asyncio.Event()
-        # This socket's clock starts at the replayed audio, so its times are
-        # placed on the stream's timeline from here.
-        base = self._pending_start
+        recv_ended = False
+        # Under client_flush the server answers each flush with one final. A flush
+        # this socket took but did not answer is answered locally when it ends.
+        unanswered_flushes = 0
 
         async def _send() -> None:
             # LiveKit resamples to SAMPLE_RATE for us; the chunker only re-chunks.
-            chunker = self._chunker
+            # It belongs to this socket: a partial chunk it holds when the socket
+            # drops was read on this socket's clock and is not sent on the next.
+            chunker = utils.audio.AudioByteStream(
+                sample_rate=SAMPLE_RATE,
+                num_channels=NUM_CHANNELS,
+                samples_per_channel=_SAMPLES_PER_CHUNK,
+            )
 
             async def send_item(item: bytes | None) -> None:
                 if item is None:
@@ -467,15 +356,17 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
 
             async def append(frames: list[rtc.AudioFrame]) -> None:
                 for frame in frames:
-                    data = frame.data.tobytes()
-                    self._buffer(data)
-                    await send_item(data)
+                    await send_item(frame.data.tobytes())
 
             async def flush() -> None:
+                nonlocal unanswered_flushes
+                # Counted once this socket takes the flush: the socket can drop while the
+                # buffered audio is sent, and the final can arrive during the flush send.
+                if self._opts.segmentation_mode == "client_flush":
+                    unanswered_flushes += 1
                 await append(chunker.flush())
                 if self._input_ch.closed and self._input_ch.empty():
                     drain_started.set()
-                self._buffer(None)
                 await send_item(None)
 
             # `end_input()` pushes a flush sentinel *and then* closes the channel,
@@ -483,18 +374,18 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
             # otherwise the trailing flush below doubles it and the server
             # answers an extra, empty turn.
             flushed = False
-            # After a reconnect, first what the last socket never finalized.
-            for item in list(self._pending):
-                await send_item(item)
-                flushed = item is None
-            async for data in self._input_ch:
-                if isinstance(data, self._FlushSentinel):
-                    await flush()
-                    flushed = True
-                else:
-                    self._audio_read = True
-                    await append(chunker.write(data.data.tobytes()))
-                    flushed = False
+            try:
+                async for data in self._input_ch:
+                    if isinstance(data, self._FlushSentinel):
+                        await flush()
+                        flushed = True
+                    else:
+                        await append(chunker.write(data.data.tobytes()))
+                        flushed = False
+            except asyncio.CancelledError:
+                if not recv_ended:
+                    raise
+                return  # the connection ended; the input left unread stays queued
             if not flushed:
                 await flush()
             drain_started.set()
@@ -504,159 +395,145 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
             close_sent.set()
 
         async def _recv() -> None:
-            monitor = utils.aio.WebSocketMonitor(
-                ws, liveness_timeout=self._conn_options.liveness_timeout
-            )
-            while True:
-                msg = await monitor.receive()
-                if msg.type in (
-                    aiohttp.WSMsgType.CLOSE,
-                    aiohttp.WSMsgType.CLOSED,
-                    aiohttp.WSMsgType.CLOSING,
-                ):
-                    # The server closes with 1000 only in answer to `close`, after
-                    # draining the work it owed. Any other close, even once the
-                    # input has ended, may have taken a final with it. The monitor
-                    # raises for transport errors and failure close codes.
-                    code = msg.data if isinstance(msg.data, int) else ws.close_code
-                    if close_sent.is_set() and code == aiohttp.WSCloseCode.OK:
-                        return
-                    raise APIConnectionError(f"Baseten closed the STT websocket (code {code})")
-                if msg.type is not aiohttp.WSMsgType.TEXT:
-                    continue
+            nonlocal recv_ended, unanswered_flushes
+            try:
+                monitor = utils.aio.WebSocketMonitor(
+                    ws, liveness_timeout=self._conn_options.liveness_timeout
+                )
+                while True:
+                    msg = await monitor.receive()
+                    if msg.type in (
+                        aiohttp.WSMsgType.CLOSE,
+                        aiohttp.WSMsgType.CLOSED,
+                        aiohttp.WSMsgType.CLOSING,
+                    ):
+                        # The server closes with 1000 only in answer to `close`, after
+                        # draining the work it owed. Any other close, even once the
+                        # input has ended, may have taken a final with it. The monitor
+                        # raises for transport errors and failure close codes.
+                        code = msg.data if isinstance(msg.data, int) else ws.close_code
+                        if close_sent.is_set() and code == aiohttp.WSCloseCode.OK:
+                            return
+                        raise APIConnectionError(f"Baseten closed the STT websocket (code {code})")
+                    if msg.type is not aiohttp.WSMsgType.TEXT:
+                        continue
 
-                event = json.loads(msg.data)
-                kind = event.get("type")
+                    event = json.loads(msg.data)
+                    kind = event.get("type")
 
-                if kind == "error":
-                    # Always followed by the server's close. at_capacity is the
-                    # one a caller should retry elsewhere, so it keeps a 5xx.
-                    code = event.get("code", "")
-                    raise APIStatusError(
-                        message=f"{code}: {event.get('message', 'unknown STT error')}",
-                        status_code=_ERROR_STATUS.get(code, 500),
-                        request_id=None,
-                        body=None,
-                    )
+                    if kind == "error":
+                        # Always followed by the server's close. at_capacity is the
+                        # one a caller should retry elsewhere, so it keeps a 5xx.
+                        code = event.get("code", "")
+                        raise APIStatusError(
+                            message=f"{code}: {event.get('message', 'unknown STT error')}",
+                            status_code=_ERROR_STATUS.get(code, 500),
+                            request_id=None,
+                            body=None,
+                        )
 
-                if kind == "session.created":
-                    max_turn_s = (event.get("capabilities") or {}).get("max_turn_s")
-                    self._max_turn_samples = round(max_turn_s * SAMPLE_RATE) if max_turn_s else None
-                    continue
+                    if kind == "session.updated":
+                        # `granted` is authoritative; each refusal says what was
+                        # changed from the request and why. The session goes on.
+                        for refusal in event.get("refusals") or []:
+                            logger.warning(
+                                "Baseten STT did not grant a requested setting",
+                                extra={
+                                    "option": refusal.get("parameter"),
+                                    "lk.pii.requested": refusal.get("requested"),
+                                    "lk.pii.granted": refusal.get("granted"),
+                                    "lk.pii.reason": refusal.get("reason"),
+                                },
+                            )
+                        continue
 
-                if kind == "session.updated":
-                    # `granted` is authoritative; each refusal says what was
-                    # changed from the request and why. The session goes on.
-                    for refusal in event.get("refusals") or []:
+                    if kind == "transcription.failed":
+                        # One turn could not be decoded; the session goes on, so
+                        # answer its flush, close the turn its partials opened and
+                        # keep reading.
+                        self._failed_turns += 1
+                        unanswered_flushes = max(unanswered_flushes - 1, 0)
                         logger.warning(
-                            "Baseten STT did not grant a requested setting",
+                            "Baseten could not transcribe the turn",
                             extra={
-                                "option": refusal.get("parameter"),
-                                "lk.pii.requested": refusal.get("requested"),
-                                "lk.pii.granted": refusal.get("granted"),
-                                "lk.pii.reason": refusal.get("reason"),
+                                "turn_id": event.get("turn_id"),
+                                ATTR_LK_ERROR: event.get("message"),
                             },
                         )
-                    continue
-
-                if kind == "transcription.failed":
-                    # One turn could not be decoded; the session goes on, so
-                    # answer its flush, close the turn its partials opened and
-                    # keep reading.
-                    self._failed_turns += 1
-                    # A failure says neither where its turn ended nor whether the
-                    # cap ended it. Unless the cap is ruled out, its audio is kept:
-                    # the next final trims it, while forgetting through the flush
-                    # could take later, unanswered turns with it.
-                    if (
-                        self._opts.segmentation_mode == "client_flush"
-                        and self._turn_ends_at_flush()
-                    ):
-                        self._finalized_through_flush()
-                    logger.warning(
-                        "Baseten could not transcribe the turn",
-                        extra={
-                            "turn_id": event.get("turn_id"),
-                            ATTR_LK_ERROR: event.get("message"),
-                        },
-                    )
-                    self._event_ch.send_nowait(
-                        stt_module.SpeechEvent(
-                            type=stt_module.SpeechEventType.FINAL_TRANSCRIPT,
-                            alternatives=[self._speech_data({}, [], "", base)],
+                        self._event_ch.send_nowait(
+                            stt_module.SpeechEvent(
+                                type=stt_module.SpeechEventType.FINAL_TRANSCRIPT,
+                                alternatives=[self._speech_data({}, [], "")],
+                            )
                         )
-                    )
-                    if self._speaking:
+                        if self._speaking:
+                            self._event_ch.send_nowait(
+                                stt_module.SpeechEvent(
+                                    type=stt_module.SpeechEventType.END_OF_SPEECH
+                                )
+                            )
+                            self._speaking = False
+                        continue
+
+                    if kind not in ("transcription.delta", "transcription.done"):
+                        continue
+
+                    transcript = event.get("transcript") or {}
+                    segments = transcript.get("segments") or []
+                    # Each segment carries its own leading separator, so joining
+                    # with "" is right for every script, spaced or not.
+                    text = "".join(s.get("text", "") for s in segments).strip()
+                    is_final = kind == "transcription.done"
+                    self._mark_provider_progress()
+                    if is_final and event.get("ended_by") != "max_turn_length":
+                        unanswered_flushes = max(unanswered_flushes - 1, 0)
+                    # Leaving out partial_interval_s is how partials are turned off,
+                    # but a deployment may send them anyway; interim_results=False
+                    # is a promise to the caller, so it is kept here too.
+                    if not is_final and not self._opts.enable_partial_transcripts:
+                        continue
+
+                    # Only real words open a turn. An empty final (a flush with no
+                    # speech behind it) would otherwise emit START/END_OF_SPEECH and,
+                    # under turn_detection="stt", commit the user's turn so the agent
+                    # answers silence.
+                    if not self._speaking and text:
+                        self._speaking = True
+                        self._event_ch.send_nowait(
+                            stt_module.SpeechEvent(type=stt_module.SpeechEventType.START_OF_SPEECH)
+                        )
+
+                    # A final is sent even when empty: under client_flush it is how
+                    # the framework learns its flush was answered.
+                    if text or is_final:
+                        self._event_ch.send_nowait(
+                            stt_module.SpeechEvent(
+                                type=stt_module.SpeechEventType.FINAL_TRANSCRIPT
+                                if is_final
+                                else stt_module.SpeechEventType.INTERIM_TRANSCRIPT,
+                                alternatives=[self._speech_data(transcript, segments, text)],
+                            )
+                        )
+
+                    # A turn cut at the server's length limit is not the end of
+                    # speech: the speaker carries straight on into the next turn.
+                    if is_final and self._speaking and event.get("ended_by") != "max_turn_length":
                         self._event_ch.send_nowait(
                             stt_module.SpeechEvent(type=stt_module.SpeechEventType.END_OF_SPEECH)
                         )
                         self._speaking = False
-                    continue
-
-                if kind not in ("transcription.delta", "transcription.done"):
-                    continue
-
-                transcript = event.get("transcript") or {}
-                segments = transcript.get("segments") or []
-                # Each segment carries its own leading separator, so joining
-                # with "" is right for every script, spaced or not.
-                text = "".join(s.get("text", "") for s in segments).strip()
-                is_final = kind == "transcription.done"
-                self._mark_provider_progress()
-                if is_final:
-                    # Under client_flush each flush ends exactly one turn, unless
-                    # the length cap ended it first. Otherwise the last word's
-                    # end is as far as this final is known to reach.
-                    if (
-                        self._opts.segmentation_mode == "client_flush"
-                        and event.get("ended_by") != "max_turn_length"
-                    ):
-                        self._finalized_through_flush()
-                    elif segments:
-                        end_s = float(segments[-1].get("end", 0.0))
-                        self._finalized_to(base + round(end_s * SAMPLE_RATE))
-                # Leaving out partial_interval_s is how partials are turned off,
-                # but a deployment may send them anyway; interim_results=False
-                # is a promise to the caller, so it is kept here too.
-                if not is_final and not self._opts.enable_partial_transcripts:
-                    continue
-
-                # Only real words open a turn. An empty final (a flush with no
-                # speech behind it) would otherwise emit START/END_OF_SPEECH and,
-                # under turn_detection="stt", commit the user's turn so the agent
-                # answers silence.
-                if not self._speaking and text:
-                    self._speaking = True
-                    self._event_ch.send_nowait(
-                        stt_module.SpeechEvent(type=stt_module.SpeechEventType.START_OF_SPEECH)
-                    )
-
-                # A final is sent even when empty: under client_flush it is how
-                # the framework learns its flush was answered.
-                if text or is_final:
-                    self._event_ch.send_nowait(
-                        stt_module.SpeechEvent(
-                            type=stt_module.SpeechEventType.FINAL_TRANSCRIPT
-                            if is_final
-                            else stt_module.SpeechEventType.INTERIM_TRANSCRIPT,
-                            alternatives=[self._speech_data(transcript, segments, text, base)],
-                        )
-                    )
-
-                # A turn cut at the server's length limit is not the end of
-                # speech: the speaker carries straight on into the next turn.
-                if is_final and self._speaking and event.get("ended_by") != "max_turn_length":
-                    self._event_ch.send_nowait(
-                        stt_module.SpeechEvent(type=stt_module.SpeechEventType.END_OF_SPEECH)
-                    )
-                    self._speaking = False
+            finally:
+                # Stop the blocked sender before queued input can wake it.
+                recv_ended = True
+                send_task.cancel()
 
         try:
             await ws.send_str(json.dumps(self._opts.session_update()))
+            send_task = asyncio.create_task(_send(), name="streaming-v2-stt-send")
             # Every flush is answered and `close` drains the rest before its 1000
             # close, so that close is required.
             await self._run_connection_tasks(
-                asyncio.create_task(_send(), name="streaming-v2-stt-send"),
+                send_task,
                 asyncio.create_task(_recv(), name="streaming-v2-stt-recv"),
                 drain_started=drain_started,
             )
@@ -666,25 +543,33 @@ class StreamingV2SpeechStream(stt_module.SpeechStream):
             raise APIConnectionError() from e
         finally:
             await ws.close()
+            # Audio is not replayed, so the next socket cannot answer this socket's
+            # flushes or continue its turn.
+            for _ in range(unanswered_flushes):
+                self._event_ch.send_nowait(
+                    stt_module.SpeechEvent(
+                        type=stt_module.SpeechEventType.FINAL_TRANSCRIPT,
+                        alternatives=[self._speech_data({}, [], "")],
+                    )
+                )
+            if self._speaking:
+                self._speaking = False
+                self._event_ch.send_nowait(
+                    stt_module.SpeechEvent(type=stt_module.SpeechEventType.END_OF_SPEECH)
+                )
 
     def _speech_data(
         self,
         transcript: dict[str, Any],
         segments: list[dict[str, Any]],
         text: str,
-        base: int,
     ) -> stt_module.SpeechData:
-        # Server times count the audio this socket was sent, from sample `base`
-        # of the stream; the stream's first audio sits at the offset in the session.
-        offset = (
-            self.start_time_offset if self._session_offset_s is None else self._session_offset_s
-        )
-        base_s = offset + base / SAMPLE_RATE
+        # Server times count the audio this socket was sent, from its first frame.
         return stt_module.SpeechData(
             # The language this turn was decoded in; absent when the server
             # cannot say (detection that does not report what it found).
             language=LanguageCode(transcript.get("language") or ""),
             text=text,
-            start_time=(float(segments[0].get("start", 0.0)) if segments else 0.0) + base_s,
-            end_time=(float(segments[-1].get("end", 0.0)) if segments else 0.0) + base_s,
+            start_time=float(segments[0].get("start", 0.0)) if segments else 0.0,
+            end_time=float(segments[-1].get("end", 0.0)) if segments else 0.0,
         )

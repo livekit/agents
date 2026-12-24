@@ -10,6 +10,7 @@ import asyncio
 import base64
 import io
 import json
+import time
 import wave
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -795,25 +796,37 @@ async def _stream_with_retry(
     app = web.Application()
     app.router.add_get("/ws/stt", ws_stt)
     runner, base = await _serve(app)
+    # The input clock takes each push as the end of that frame's capture. Push as live audio
+    # would arrive, or each burst would be squeezed into the moment it was pushed.
+    captured = 0.0
+    capture_start = time.perf_counter()
+
+    def push(stream: stt.RecognizeStream) -> None:
+        nonlocal captured
+        frame = _frame()
+        captured += frame.duration
+        stream.push_frame(frame)
+
     try:
         async with aiohttp.ClientSession() as session:
             s = STT(api_key="sk-test", base_url=base, http_session=session)
             stream = s.stream(
                 conn_options=APIConnectOptions(max_retry=1, retry_interval=0.01, timeout=5.0)
             )
-            for _ in range(frames):
-                stream.push_frame(_frame())
-            collect = asyncio.create_task(_collect(stream))
-            try:
-                if reconnected is not None:
-                    await asyncio.wait_for(reconnected.wait(), 5)
-                    for _ in range(frames):
-                        stream.push_frame(_frame())
-                stream.end_input()
-                return await collect
-            finally:
-                await stream.aclose()
-                await asyncio.gather(collect, return_exceptions=True)
+            with patch("time.perf_counter", lambda: capture_start + captured):
+                for _ in range(frames):
+                    push(stream)
+                collect = asyncio.create_task(_collect(stream))
+                try:
+                    if reconnected is not None:
+                        await asyncio.wait_for(reconnected.wait(), 5)
+                        for _ in range(frames):
+                            push(stream)
+                    stream.end_input()
+                    return await collect
+                finally:
+                    await stream.aclose()
+                    await asyncio.gather(collect, return_exceptions=True)
     finally:
         await runner.cleanup()
 

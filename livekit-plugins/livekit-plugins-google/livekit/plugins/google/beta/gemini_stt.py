@@ -789,19 +789,12 @@ class RecognizeStream(stt.RecognizeStream):
             return
         self._speaking = True
         self._speech_has_final = False
-        speech_start_time: float | None = None
-        input_ch = getattr(self, "_input_ch", None)
-        if (
-            is_given(audio_offset)
-            and audio_offset >= 0
-            and input_ch is not None
-            and input_ch.input_started_at is not None
-        ):
-            speech_start_time = input_ch.input_started_at + self.start_time_offset + audio_offset
         self._event_ch.send_nowait(
             stt.SpeechEvent(
                 type=stt.SpeechEventType.START_OF_SPEECH,
-                speech_start_time=speech_start_time,
+                speech_start_time=audio_offset
+                if is_given(audio_offset) and audio_offset >= 0
+                else None,
             )
         )
 
@@ -819,7 +812,7 @@ class RecognizeStream(stt.RecognizeStream):
                     stt.SpeechData(
                         language=LanguageCode(""),
                         text="",
-                        end_time=end_time + self.start_time_offset,
+                        end_time=end_time,
                     )
                 ]
                 if end_time > 0
@@ -923,7 +916,7 @@ class RecognizeStream(stt.RecognizeStream):
                     self._pending_vocabulary = NOT_GIVEN
                 if not await self._run_session(self._live_config()):
                     break
-                self._input_ch.restart_provider_clock()
+                self._restart_connection_clock()
 
         # Provider errors can quote the audio payload or transcript, so the text is logged
         # as a redactable attribute and kept out of the raised message, whose body the
