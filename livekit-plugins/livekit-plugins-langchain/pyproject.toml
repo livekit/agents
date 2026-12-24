@@ -24,7 +24,7 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
 ]
 dependencies = [
-    "livekit-agents>=1.9.5",
+    "livekit-agents>=1.9.7",
     "langchain-core>=0.3.0",
     "langgraph>=1.3.2; python_version >= '3.11'",
     "langsmith>=0.16.12; python_version >= '3.11'",
