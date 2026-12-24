@@ -308,6 +308,11 @@ CODE_SPAN_CASES = [
     ("Write **`__init__`** and _`*args`_ now.", "Write __init__ and *args now."),
     ("See [`__init__`](https://example.com) first.", "See __init__ first."),
     ("Removed ~~`__init__`~~ entirely.", "Removed  entirely."),
+    ('[docs](https://example.com "A ` tutorial") then try `help`.', "docs then try help."),
+    (
+        r"Use \` for **inline code** and `printf` to print it.",
+        r"Use \` for inline code and printf to print it.",
+    ),
 ]
 
 

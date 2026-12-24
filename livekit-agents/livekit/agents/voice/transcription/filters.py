@@ -86,8 +86,9 @@ INLINE_SPLIT_TOKENS = " ,.?!;，。？！；"
 INLINE_MARKERS = re.compile(r"[*_`~\[]")
 
 # the content of a `code span` is literal, so it is set aside while the inline
-# patterns run. A ``` fence is left to its own pattern above
-_CODE_SPAN = re.compile(r"(?<!`)`(?!`)([^`]+?)(?<!`)`(?!`)")
+# patterns run. A ``` fence is left to its own pattern above. An escaped backtick
+# opens no span, and one in a link destination or title is matched with it first
+_CODE_SPAN = re.compile(r"\]\([^)]*\)|(?<![`\\])`(?!`)([^`]+?)(?<!`)`(?!`)")
 _CODE_PLACEHOLDER = re.compile(r"\x00(\d+)\x00")
 
 # a run that could still open emphasis; ``5 * 3`` or ``a_b@x.com`` never can
@@ -143,6 +144,8 @@ async def filter_markdown(text: AsyncIterable[str]) -> AsyncIterable[str]:
         code_spans: list[str] = []
 
         def set_aside(match: re.Match[str]) -> str:
+            if match[1] is None:  # a link destination
+                return match[0]
             code_spans.append(match[1])
             return f"\x00{len(code_spans) - 1}\x00"
 
