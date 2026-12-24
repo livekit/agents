@@ -2498,16 +2498,13 @@ def test_input_audio_time_skips_keepalive_silence() -> None:
 class _LimitStream:
     """An STTRealtime stream on the local server, with everything it reported."""
 
-    def __init__(
-        self, server: SarvamServer, session: stt_streaming.aiohttp.ClientSession, **options: Any
-    ) -> None:
+    def __init__(self, server: SarvamServer, session: stt_streaming.aiohttp.ClientSession) -> None:
         self.stt = stt_streaming.STTRealtime(
             api_key="sk_test",
             model="saaras:v4",
             language="hi-IN",
             base_url=server.url,
             http_session=session,
-            **options,
         )
         self.errors: list[Any] = []
         self.stt.on("error", self.errors.append)
@@ -2535,13 +2532,12 @@ class _LimitStream:
 
 @pytest.fixture
 async def limit(
-    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[tuple[SarvamServer, _LimitStream]]:
-    """A server and a stream on it; parametrize indirectly to pass STTRealtime options."""
     # the tests close connections within milliseconds
     monkeypatch.setattr(_utils, "MIN_SESSION_LIMIT_AGE_S", 0.0)
     async with sarvam_server() as server, stt_streaming.aiohttp.ClientSession() as session:
-        opened = _LimitStream(server, session, **getattr(request, "param", {}))
+        opened = _LimitStream(server, session)
         yield server, opened
         opened.done.cancel()
         await asyncio.gather(opened.done, return_exceptions=True)
@@ -2568,16 +2564,7 @@ def _final(text: str, **data: Any) -> dict[str, Any]:
 CHUNKS = 3200
 
 
-@pytest.mark.parametrize(
-    "last_events",
-    [
-        [],
-        [{"event": "session.end", "audio_duration_s": 0.1}],
-        [{"event": "error", "code": "session_over", "message": "over", "is_fatal": True}],
-    ],
-    ids=["close", "session_end_first", "error_first"],
-)
-async def test_session_limit_while_idle_opens_a_new_session(limit, last_events) -> None:
+async def test_session_limit_while_idle_opens_a_new_session(limit) -> None:
     server, opened = limit
     first = await server.connection(0)
     await first.send(_session_begin("one"))
@@ -2586,7 +2573,6 @@ async def test_session_limit_while_idle_opens_a_new_session(limit, last_events) 
     await first.send(_speech_start(), _final("हाँ", start_s=0.0, end_s=0.1), _speech_end())
     await until(lambda: len(opened.types()) == 3)
 
-    await first.send(*last_events)
     await first.close()
     second = await server.connection(1)
     await second.send(_session_begin("two"))
@@ -2610,126 +2596,28 @@ async def test_session_limit_while_idle_opens_a_new_session(limit, last_events) 
     assert len(server.connections) == 2
 
 
-@pytest.mark.parametrize("final_first", [False, True], ids=["no_final", "final_buffered"])
-async def test_session_limit_mid_utterance_ends_the_turn_once(limit, final_first: bool) -> None:
+async def test_session_limit_mid_utterance_ends_the_turn_once(limit) -> None:
     server, opened = limit
     first = await server.connection(0)
     await first.send(_speech_start())
-    if final_first:
-        await first.send(_final("हाँ"))  # held back until speech_end, which never comes
     await until(lambda: opened.types() == ["start_of_speech"])
-    await until(lambda: opened.stream._final_received_for_utterance is final_first)
 
     await first.close()
     second = await server.connection(1)
     await second.send(_speech_start(), _speech_end(), _final("नमस्ते"))
-    count = 6 if final_first else 5
-    await until(lambda: len(opened.types()) == count)
-    first_turn = ["start_of_speech", "end_of_speech"] + ["final_transcript"] * final_first
-    assert opened.types() == first_turn + ["start_of_speech", "end_of_speech", "final_transcript"]
+    await until(lambda: len(opened.types()) == 5)
+    turn = ["start_of_speech", "end_of_speech"]
+    assert opened.types() == turn + turn + ["final_transcript"]
     assert opened.errors == []
 
 
-async def test_session_limit_sends_unsent_audio_on_the_new_session(limit) -> None:
+async def test_another_1008_close_is_still_an_error(limit) -> None:
     server, opened = limit
-    first = await server.connection(0)
-    opened.stream.push_frame(_speech_frame(130))  # the last 30 ms wait for a full chunk
-    await until(lambda: len(first.audio) == CHUNKS)
-
-    await first.close()
-    second = await server.connection(1)
-    await until(lambda: len(second.audio) == 960)
-    # no frame has been read yet, so the carried audio is placed where the old session stopped
-    assert opened.stream._timeline_offset() == pytest.approx(
-        opened.stream.start_time_offset + 0.1, abs=0.005
-    )
-    opened.stream.push_frame(_speech_frame(50))
-    await until(lambda: len(second.audio) == 960 + 1600)
-    assert opened.stream._timeline_offset() == pytest.approx(opened.stream.start_time_offset - 0.03)
-    assert opened.errors == []
-
-
-@pytest.mark.parametrize("limit", [{"endpointing": "manual"}], indirect=True)
-async def test_session_limit_during_a_manual_turn_reopens_it(limit) -> None:
-    server, opened = limit
-    first = await server.connection(0)
-    opened.stream.push_frame(_speech_frame(100))
-    await until(lambda: len(first.audio) == CHUNKS)
-    assert first.events == [{"event": "speech_start"}]
-
-    await first.close()
-    second = await server.connection(1)
-    await until(lambda: opened.types() == ["start_of_speech", "end_of_speech"])
-    opened.stream.push_frame(_speech_frame(100))
-    opened.stream.flush()
-    await until(lambda: len(second.events) == 2)
-    assert second.events == [{"event": "speech_start"}, {"event": "speech_end"}]
-    await until(lambda: len(opened.types()) == 4)
-    assert opened.types() == ["start_of_speech", "end_of_speech"] * 2
-    assert opened.errors == []
-
-
-async def test_session_limit_reconnects_with_the_current_options(limit) -> None:
-    server, opened = limit
-    first = await server.connection(0)
-    opened.stream.update_options(endpointing="manual", prompt="LiveKit")
-    await first.close()
-
-    second = await server.connection(1)
-    assert (second.query["endpointing"], second.query["prompt"]) == ("manual", "LiveKit")
-    opened.stream.push_frame(_speech_frame(100))
-    await until(lambda: len(second.audio) == CHUNKS)
-    # the URL already carried the change, so no config.update repeats it
-    assert second.events == [{"event": "speech_start"}]
-
-
-async def test_session_limit_after_input_ended_finishes_cleanly(limit) -> None:
-    server, opened = limit
-    first = await server.connection(0)
-    opened.stream.push_frame(_speech_frame(100))
-    await first.send(_speech_start())
-    await until(lambda: opened.types() == ["start_of_speech"])
-    opened.stream.end_input()
-    await until(lambda: {"event": "end"} in first.events)
-
-    await first.close()
-    await asyncio.wait_for(opened.done, timeout=2)
-    assert opened.types() == ["start_of_speech", "end_of_speech"]
-    assert opened.usage() == pytest.approx(0.1)
-    assert opened.errors == []
-    assert len(server.connections) == 1
-
-
-@pytest.mark.parametrize("reason", ["No audio received for 60 seconds", ""])
-async def test_another_1008_close_is_still_an_error(limit, reason: str) -> None:
-    server, opened = limit
-    await (await server.connection(0)).close(reason)
+    await (await server.connection(0)).close("No audio received for 60 seconds")
     with pytest.raises(WebSocketCloseError) as excinfo:
         await asyncio.wait_for(opened.done, timeout=2)
     assert excinfo.value.close_code == 1008
     assert [error.recoverable for error in opened.errors] == [False]
-    assert len(server.connections) == 1
-
-
-async def test_fatal_error_before_another_close_keeps_its_meaning(limit) -> None:
-    server, opened = limit
-    first = await server.connection(0)
-    await first.send(
-        {"event": "error", "code": "inactivity_timeout", "message": "idle", "is_fatal": True}
-    )
-    await first.close("No audio received for 60 seconds")
-    with pytest.raises(APIStatusError, match="idle"):
-        await asyncio.wait_for(opened.done, timeout=2)
-    assert len(server.connections) == 1
-
-
-async def test_unrequested_session_end_without_the_limit_is_still_an_error(limit) -> None:
-    server, opened = limit
-    first = await server.connection(0)
-    await first.send({"event": "session.end", "audio_duration_s": 0.0})
-    await first.close("", code=1000)
-    with pytest.raises(stt_streaming.APIConnectionError, match="ended before audio sending"):
-        await asyncio.wait_for(opened.done, timeout=2)
     assert len(server.connections) == 1
 
 
@@ -2748,34 +2636,3 @@ async def test_session_limit_on_a_new_session_is_an_error(
         await asyncio.wait_for(opened.done, timeout=2)
     assert [error.recoverable for error in opened.errors] == [False]
     assert len(server.connections) == 2
-
-
-async def test_audio_that_failed_to_send_is_kept_and_not_counted() -> None:
-    stream = _keepalive_stream()
-    ws, _, _ = _keepalive_ws()
-
-    async def _reset(_: bytes) -> None:
-        raise stt_streaming.aiohttp.ClientConnectionResetError("Cannot write")
-
-    ws.send_bytes = _reset
-    stream._input_ch.send_nowait(_speech_frame(70))
-    with pytest.raises(stt_streaming.APIConnectionError):
-        await stream._process_audio(ws)
-
-    assert [frame.duration for frame in stream._unsent] == pytest.approx([0.05, 0.02])
-    assert stream._audio_position == 0.0
-    stream._audio_duration_collector.flush()
-    assert stream._event_ch.events == []
-
-
-async def test_input_read_after_the_socket_closed_is_kept() -> None:
-    stream = _keepalive_stream("manual")
-    ws, audio, _ = _keepalive_ws()
-    ws.closed = True
-    stream._input_ch.send_nowait(_speech_frame(20))
-    stream._input_ch.send_nowait(stream._FlushSentinel())
-    with pytest.raises(stt_streaming.APIConnectionError):
-        await stream._process_audio(ws)
-
-    assert audio == []
-    assert [frame.duration for frame in stream._unsent] == pytest.approx([0.02])

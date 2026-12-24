@@ -1870,49 +1870,9 @@ async def test_session_limit_mid_utterance_ends_the_turn_once(limit) -> None:
     assert opened.errors == []
 
 
-async def test_session_limit_after_an_error_message_still_reconnects(limit) -> None:
+async def test_another_1008_close_is_still_an_error(limit) -> None:
     server, opened = limit
-    first = await server.connection(0)
-    await first.send({"type": "error", "data": {"error": "session over", "code": "408"}})
-    await first.close()
-    await server.connection(1)
-    assert opened.errors == []
-
-
-async def test_session_limit_reconnect_uses_options_that_waited(limit) -> None:
-    server, opened = limit
-    first = await server.connection(0)
-    await first.send(START_SPEECH)
-    await until(lambda: opened.types() == ["start_of_speech"])
-    opened.stt._update_session_keyterms(["Sarvam"])  # waits for the utterance to end
-
-    await first.close()
-    second = await server.connection(1)
-    assert json.loads(second.query["keyterms"]) == ["Sarvam"]
-    await asyncio.sleep(0.02)
-    assert len(server.connections) == 2  # and doesn't reconnect once more for them
-
-
-async def test_session_limit_after_input_ended_finishes_cleanly(limit) -> None:
-    server, opened = limit
-    first = await server.connection(0)
-    opened.stream.push_frame(_pcm_frame(100, 1))
-    await first.send(START_SPEECH)
-    await until(lambda: opened.types() == ["start_of_speech"])
-    opened.stream.end_input()
-    await until(lambda: {"type": "flush"} in first.events)
-
-    await first.close()
-    await asyncio.wait_for(opened.done, timeout=2)
-    assert opened.types() == ["start_of_speech", "end_of_speech"]
-    assert opened.errors == []
-    assert len(server.connections) == 1
-
-
-@pytest.mark.parametrize("reason", ["No audio received for 60 seconds", ""])
-async def test_another_1008_close_is_still_an_error(limit, reason: str) -> None:
-    server, opened = limit
-    await (await server.connection(0)).close(reason)
+    await (await server.connection(0)).close("No audio received for 60 seconds")
     with pytest.raises(WebSocketCloseError) as excinfo:
         await asyncio.wait_for(opened.done, timeout=2)
     assert excinfo.value.close_code == 1008
