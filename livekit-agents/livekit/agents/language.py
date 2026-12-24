@@ -110,18 +110,20 @@ class LanguageCode(str):
     @property
     def iso(self) -> str:
         """ISO 639-1 tag with region, e.g., ``'zh-CN'`` from ``'cmn-Hans-CN'``."""
-        parts = self.split("-")
-        base = self.language
-        region_parts = [p for p in parts[1:] if len(p) == 2]
-        return f"{base}-{region_parts[0]}" if region_parts else base
+        region = self.region
+        return f"{self.language}-{region}" if region else self.language
 
     @property
     def region(self) -> str | None:
-        """Region code, e.g., ``'US'`` from ``'en-US'``, or ``None``."""
-        parts = self.split("-")
-        for p in parts[1:]:
-            if len(p) == 2:
-                return p
+        """Region subtag, e.g., ``'US'`` or ``'419'``, or ``None``."""
+        for index, subtag in enumerate(self.split("-")):
+            # A singleton introduces an extension or private-use sequence.
+            if len(subtag) == 1:
+                break
+            if index == 0 or not subtag.isascii():
+                continue
+            if (len(subtag) == 2 and subtag.isalpha()) or (len(subtag) == 3 and subtag.isdigit()):
+                return subtag
         return None
 
     def to_language_name(self) -> str | None:
