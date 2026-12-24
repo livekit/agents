@@ -9,6 +9,10 @@ from ..log import logger
 from ..tokenize import SentenceStream, TokenData
 from .tts import AudioEmitter
 
+# how long a batch may go without producing any audio, once playback has run dry, before
+# the next batch is sent anyway
+_NO_AUDIO_TIMEOUT = 2.0
+
 
 @dataclass
 class StreamPacerOptions:
@@ -101,6 +105,7 @@ class StreamPacerWrapper(SentenceStream):
         # check if audio generation stopped based on audio duration change
         prev_audio_duration = 0.0
         prev_check_time = 0.0
+        last_sent_time = 0.0
         generation_started = False
         generation_stopped = False
 
@@ -131,8 +136,18 @@ class StreamPacerWrapper(SentenceStream):
             remaining_audio = (
                 audio_start_time + audio_duration - curr_time if audio_start_time > 0.0 else 0.0
             )
-            if first_sentence or (
-                generation_stopped and remaining_audio <= self._options.min_remaining_audio
+            # some text never becomes audio (e.g. "..." or a lone emoji), so generation never
+            # starts and never stops. don't hold back the rest of the reply because of it
+            no_audio = (
+                not first_sentence
+                and not generation_started
+                and remaining_audio <= 0.0
+                and curr_time - last_sent_time >= _NO_AUDIO_TIMEOUT
+            )
+            if (
+                first_sentence
+                or no_audio
+                or (generation_stopped and remaining_audio <= self._options.min_remaining_audio)
             ):
                 batch: list[str] = []
                 while self._sentences:
@@ -153,6 +168,7 @@ class StreamPacerWrapper(SentenceStream):
                     generation_started = False
                     generation_stopped = False
                     first_sentence = False
+                    last_sent_time = curr_time
 
             # reset wakeup timer
             if generation_started and not generation_stopped:
