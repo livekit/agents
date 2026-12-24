@@ -98,13 +98,24 @@ class KeyframeAPI:
                                 status_code=response.status,
                                 body=text,
                             )
-                        return await response.json()  # type: ignore
+                        try:
+                            data: dict[str, Any] = await response.json()
+                        except (ValueError, aiohttp.ContentTypeError) as e:
+                            # Keyframe accepted the POST, so asking again can reserve a second
+                            # avatar participant.
+                            raise APIConnectionError(
+                                "Keyframe returned an invalid response", retryable=False
+                            ) from e
+                        return data
                 except Exception as e:
                     if isinstance(e, APIStatusError) and not e.retryable:
                         raise APIConnectionError(
                             f"Failed to call Keyframe API at {url} with non-retryable error",
                             retryable=False,
                         ) from e
+
+                    if isinstance(e, APIConnectionError) and not e.retryable:
+                        raise
 
                     if isinstance(e, APIConnectionError):
                         logger.warning(

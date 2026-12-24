@@ -270,7 +270,15 @@ class LemonSliceAPI:
                                 status_code=response.status,
                                 body=text,
                             )
-                        return await response.json()  # type: ignore
+                        try:
+                            data: dict[str, Any] = await response.json()
+                        except (ValueError, aiohttp.ContentTypeError) as e:
+                            # LemonSlice accepted the POST, so asking again can start a second
+                            # avatar session.
+                            raise APIConnectionError(
+                                "LemonSlice returned an invalid response", retryable=False
+                            ) from e
+                        return data
                 except Exception as e:
                     if isinstance(e, APIStatusError):
                         logger.error(
@@ -289,6 +297,8 @@ class LemonSliceAPI:
                             "failed to call LemonSlice api",
                             extra={ATTR_LK_ERROR: str(e), ATTR_ERROR_TYPE: type(e).__name__},
                         )
+                        if not e.retryable:
+                            raise
                     else:
                         logger.exception("failed to call lemonslice api")
 

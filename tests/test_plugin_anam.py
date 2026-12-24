@@ -1,17 +1,20 @@
-"""Anam AvatarSession.start hands the agent its audio output and the avatar its LiveKit token."""
+"""Anam AvatarSession.start hands the agent its audio output and the avatar its LiveKit token,
+and AnamAPI stops asking the session endpoint once the request has been accepted."""
 
 from __future__ import annotations
 
 import functools
+import json
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import jwt
 import pytest
 
 from livekit import api, rtc
-from livekit.agents import JobContext
+from livekit.agents import APIConnectionError, APIConnectOptions, JobContext
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
 from livekit.plugins.anam import AnamException, PersonaConfig, SessionOptions, avatar
@@ -176,3 +179,83 @@ async def test_start_requires_livekit_credentials(
     with pytest.raises(AnamException):
         await session.start(MagicMock(), MagicMock())
     output_cls.assert_not_called()
+
+
+class _Response:
+    """A 200 whose body is either undecodable or usable."""
+
+    status = 200
+    ok = True
+
+    def __init__(self, *, error: Exception | None = None, payload: dict[str, Any] | None = None):
+        self._error = error
+        self._payload = payload
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return None
+
+    async def text(self) -> str:
+        return "<html>502 from the upstream proxy</html>"
+
+    async def json(self) -> dict[str, Any]:
+        if self._error is not None:
+            raise self._error
+        return self._payload or {}
+
+
+class _CountingSession:
+    def __init__(self, response: _Response) -> None:
+        self.response = response
+        self.calls = 0
+
+    def post(self, url: str, **kwargs: Any) -> _Response:
+        self.calls += 1
+        return self.response
+
+
+class _RequestInfo:
+    real_url = "https://api.anam.ai/v1/engine/session"
+
+
+def _anam_api(session: _CountingSession) -> AnamAPI:
+    return AnamAPI(
+        api_key="test-key",
+        api_url="https://api.anam.ai",
+        conn_options=APIConnectOptions(max_retry=3, retry_interval=0),
+        session=session,  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        json.JSONDecodeError("Expecting value", "<html>", 0),
+        aiohttp.ContentTypeError(_RequestInfo(), ()),
+    ],
+    ids=["undecodable-body", "non-json-content-type"],
+)
+async def test_accepted_but_undecodable_response_is_not_posted_again(
+    error: Exception,
+) -> None:
+    """POST /v1/engine/session creates a billable session. Before this change the decode error
+    fell into the aiohttp.ClientError handler, so an unreadable 200 meant three more sessions."""
+    session = _CountingSession(_Response(error=error))
+
+    with pytest.raises(APIConnectionError) as exc:
+        await _anam_api(session)._post("/v1/engine/session", {}, {})
+
+    assert session.calls == 1
+    assert exc.value.retryable is False
+    assert "invalid response" in str(exc.value)
+
+
+async def test_usable_response_is_returned_from_a_single_post() -> None:
+    session = _CountingSession(_Response(payload={"data": {"id": "session-1"}}))
+
+    assert await _anam_api(session)._post("/v1/engine/session", {}, {}) == {
+        "data": {"id": "session-1"}
+    }
+    assert session.calls == 1
