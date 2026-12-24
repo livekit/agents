@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 
+import httpx2 as httpx
 import openai
 import pytest
 
@@ -17,6 +19,7 @@ from livekit.agents.llm import (
 )
 from livekit.agents.types import NOT_GIVEN
 from livekit.agents.utils import is_given
+from livekit.plugins.sarvam.llm import client as sarvam_llm_client
 from livekit.plugins.sarvam.llm.client import (
     LLM as SarvamLLM,
     SARVAM_LLM_BASE_URL_V1,
@@ -79,6 +82,104 @@ def test_sarvam_headers_override_caller_headers() -> None:
     assert headers["api-subscription-key"] == "sk_test"
     assert headers["User-Agent"] == USER_AGENT
     assert headers["X-Custom"] == "kept"
+
+
+def _set_job(monkeypatch: pytest.MonkeyPatch, job_id: str | None) -> None:
+    ctx = SimpleNamespace(job=SimpleNamespace(id=job_id)) if job_id else None
+    monkeypatch.setattr(sarvam_llm_client, "get_job_context", lambda *, required=True: ctx)
+
+
+async def _sent_session_affinity(llm: SarvamLLM) -> list[str]:
+    """Every ``x-session-affinity`` value on the request a turn puts on the wire."""
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        chunk = (
+            '{"id": "1", "object": "chat.completion.chunk", "created": 0, "model": "m", "choices":'
+            ' [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason":'
+            ' "stop"}]}'
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {chunk}\n\ndata: [DONE]\n\n".encode(),
+        )
+
+    original = llm._client
+    llm._client = original.with_options(
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    await original.close()
+    async with llm.chat(chat_ctx=_chat_ctx()) as stream:
+        async for _ in stream:
+            pass
+    await llm._client.close()
+
+    (request,) = requests
+    return request.headers.get_list("x-session-affinity")
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "job_id", "expected"),
+    [
+        ({}, "AJ_job", ["AJ_job"]),
+        ({}, None, []),
+        ({"extra_headers": {"X-Session-Affinity": "header"}}, "AJ_job", ["header"]),
+        ({"session_affinity": "arg"}, "AJ_job", ["arg"]),
+        ({"session_affinity": "arg"}, None, ["arg"]),
+        (
+            {"session_affinity": "arg", "extra_headers": {"X-Session-Affinity": "header"}},
+            "AJ_job",
+            ["arg"],
+        ),
+    ],
+)
+async def test_session_affinity_precedence(
+    monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, Any], job_id: str | None, expected: list[str]
+) -> None:
+    _set_job(monkeypatch, job_id)
+    assert await _sent_session_affinity(SarvamLLM(api_key="sk_test", **kwargs)) == expected
+
+
+@pytest.mark.parametrize("header", ["x-session-affinity", "X-Session-Affinity"])
+@pytest.mark.parametrize(
+    ("kwargs", "new_model", "expected"),
+    [
+        ({}, None, ["client"]),
+        ({}, _CONVERSATIONS, ["client"]),
+        ({"extra_headers": {"x-session-affinity": "header"}}, None, ["header"]),
+        ({"session_affinity": "arg"}, None, ["arg"]),
+    ],
+)
+async def test_session_affinity_from_the_callers_client(
+    monkeypatch: pytest.MonkeyPatch,
+    header: str,
+    kwargs: dict[str, Any],
+    new_model: str | None,
+    expected: list[str],
+) -> None:
+    _set_job(monkeypatch, "AJ_job")
+    client = openai.AsyncClient(
+        api_key="sk_test", base_url=SARVAM_LLM_BASE_URL_V2, default_headers={header: "client"}
+    )
+    llm = SarvamLLM(api_key="sk_test", model="gemma4", client=client, **kwargs)
+    if new_model:
+        llm.update_options(model=new_model)
+    assert await _sent_session_affinity(llm) == expected
+
+
+@pytest.mark.parametrize(
+    ("model", "new_model"),
+    [("gemma4", "sarvam-105b"), (_CONVERSATIONS, "gemma4"), ("gemma4", _CONVERSATIONS)],
+)
+async def test_session_affinity_survives_model_switches(
+    monkeypatch: pytest.MonkeyPatch, model: str, new_model: str
+) -> None:
+    _set_job(monkeypatch, "AJ_job")
+    llm = SarvamLLM(api_key="sk_test", model=model)
+    llm.update_options(model=new_model)
+    assert await _sent_session_affinity(llm) == ["AJ_job"]
 
 
 @pytest.mark.parametrize(

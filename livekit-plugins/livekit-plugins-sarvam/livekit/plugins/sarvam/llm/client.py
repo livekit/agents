@@ -23,7 +23,7 @@ import httpx2 as httpx
 import openai
 from openai.types import ReasoningEffort
 
-from livekit.agents import __version__ as livekit_version, llm
+from livekit.agents import __version__ as livekit_version, get_job_context, llm
 from livekit.agents.llm import ChatContext, ToolChoice
 from livekit.agents.llm.chat_context import ImageContent
 from livekit.agents.types import (
@@ -41,6 +41,10 @@ SARVAM_API_BASE = "https://api.sarvam.ai"
 SARVAM_LLM_BASE_URL_V1 = f"{SARVAM_API_BASE}/v1"
 SARVAM_LLM_BASE_URL_V2 = f"{SARVAM_API_BASE}/v2"
 USER_AGENT = f"Livekit/{livekit_version} Python/{platform.python_version()}"
+
+# Requests with the same value are routed together, so a conversation's turns reuse the
+# prompt cache the earlier ones filled
+_SESSION_AFFINITY_HEADER = "x-session-affinity"
 
 # ---------------------------------------------------------------------------
 # Model capability / endpoint tables
@@ -192,6 +196,7 @@ class LLM(OpenAILLM):
         seed: NotGivenOr[int] = NOT_GIVEN,
         frequency_penalty: NotGivenOr[float] = NOT_GIVEN,
         presence_penalty: NotGivenOr[float] = NOT_GIVEN,
+        session_affinity: NotGivenOr[str] = NOT_GIVEN,
         extra_headers: NotGivenOr[dict[str, str]] = NOT_GIVEN,
         extra_body: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
         timeout: httpx.Timeout | None = None,
@@ -201,6 +206,14 @@ class LLM(OpenAILLM):
 
         ``api_key`` must be set to your Sarvam API key, either using the
         argument or by setting the ``SARVAM_API_KEY`` environment variable.
+
+        ``session_affinity`` is sent as the ``x-session-affinity`` header. Sarvam routes
+        requests with the same value together, so each turn of a conversation can reuse the
+        prompt cache the earlier turns filled. Use an opaque value with no personal data,
+        and a new one for each conversation. Defaults to an ``x-session-affinity`` entry in
+        ``extra_headers``, then to one in the default headers of ``client``, then to the ID
+        of the LiveKit job this LLM is created in, which all agents in the call share.
+        Outside a job (for example in a prewarm function), no header is sent.
         """
         validated_model = _validate_model(model)
         sarvam_api_key = _get_api_key(api_key)
@@ -217,6 +230,29 @@ class LLM(OpenAILLM):
         merged_headers: dict[str, str] = {}
         if is_given(extra_headers):
             merged_headers.update(extra_headers)
+        if is_given(session_affinity):
+            # header names are case-insensitive: drop the caller's own entry, however it is
+            # spelled, or both values would be sent
+            merged_headers = {
+                k: v for k, v in merged_headers.items() if k.lower() != _SESSION_AFFINITY_HEADER
+            }
+            merged_headers[_SESSION_AFFINITY_HEADER] = session_affinity
+        elif not any(k.lower() == _SESSION_AFFINITY_HEADER for k in merged_headers):
+            # carry over a value set on the caller's own client: request headers override
+            # the client's, and a model switch can replace the client
+            client_headers = client.default_headers if client is not None else {}
+            affinity = next(
+                (
+                    v
+                    for k, v in client_headers.items()
+                    if k.lower() == _SESSION_AFFINITY_HEADER and isinstance(v, str)
+                ),
+                None,
+            )
+            if affinity is None and (job_ctx := get_job_context(required=False)):
+                affinity = job_ctx.job.id
+            if affinity is not None:
+                merged_headers[_SESSION_AFFINITY_HEADER] = affinity
         merged_headers["api-subscription-key"] = sarvam_api_key
         merged_headers["User-Agent"] = USER_AGENT
 
