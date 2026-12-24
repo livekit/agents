@@ -79,6 +79,7 @@ async def test_local_vad_endpoint_uses_captured_audio_time(monkeypatch, blocked)
             yield SimpleNamespace(
                 send_audio=send_audio,
                 flush_audio=AsyncMock(),
+                flush_now=AsyncMock(),
                 request_id="test",
                 _websocket=ws,
             )

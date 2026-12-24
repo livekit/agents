@@ -154,37 +154,29 @@ tts = mistralai.TTS(ref_audio=ref_audio_b64)
 
 #### Voxtral 3
 
-The Voxtral 3 model (`voxtral-mini-tts-3`) is the default. By default the text is synthesized over http, sentence
-by sentence. The speech starts as soon as the first sentence of the LLM reply is complete.
+The Voxtral 3 model (`voxtral-mini-tts-3`) is the default. By default, speech is streamed over the realtime
+websocket API (`use_realtime=True`) as text is generated, using a pool of reused connections.
 
 ```python
 from livekit.plugins import mistralai
 
 tts = mistralai.TTS(model="voxtral-mini-tts-3", voice="en_paul_neutral")
 
-# Voxtral 3 adds multilingual voices (`voice_<n>`, see `TTSVoxtral3Voices`) and still accepts the older ones.
-# The older models only accept the older voices, anything else raises a ValueError.
+# Voxtral 3 adds multilingual voices (`voice_<n>`, see `TTSVoices`) and still accepts the older ones.
 tts = mistralai.TTS(model="voxtral-mini-tts-3", voice="voice_447")  # Margaret, en-US
 
 # How expressive the speech is, between 1 and 5 (Voxtral 3 only)
 tts = mistralai.TTS(model="voxtral-mini-tts-3", expressiveness=3)
 
-# Pronunciation hints, as IPA phones per word (Voxtral 3 only, http only)
+# Pronunciation hints, as IPA phones per word (Voxtral 3 only)
 tts = mistralai.TTS(phoneme_hints={"tomato": ["t", "ə", "m", "ɑ", "t", "oʊ"]})
 ```
 
-##### Realtime websocket
+##### Realtime websocket vs. HTTP
 
-With `use_realtime=True` the speech is streamed over the realtime websocket api while the LLM generates the text,
-using a pool of connections reused between the requests. `phoneme_hints` isn't supported in this mode.
-
-```python
-tts = mistralai.TTS(use_realtime=True)
-```
-
-The streamed speech is always PCM, `response_format` only applies to the http mode. The realtime engine can't
-handle a single request of more than about 3,500 characters, so a longer reply is automatically split in several
-requests.
+Pass `use_realtime=False` to synthesize sentence by sentence over HTTP instead (`response_format` defaults to
+`"pcm"` and only applies to HTTP mode; realtime always streams PCM). The realtime engine can't handle a single
+request of more than about 3,500 characters, so a longer reply is automatically split in several requests.
 
 ### LLM
 
@@ -203,18 +195,6 @@ llm = mistralai.LLM(
     frequency_penalty=0.1,
     random_seed=42,
     tool_choice="auto",
-    store=False,
-    reasoning_effort="none",
-)
-
-# With provider tools
-agent = Agent(
-    llm=llm,
-    tools=[
-        mistralai.tools.WebSearch(),
-        mistralai.tools.CodeInterpreter(),
-        mistralai.tools.DocumentLibrary(library_ids=["<your-library-id>"]),
-        mistralai.tools.Connector(connector_id="<your_connector_id>")
-    ]
+    reasoning_effort="low",
 )
 ```
