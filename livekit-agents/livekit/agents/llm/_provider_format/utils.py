@@ -155,25 +155,48 @@ def group_tool_calls(chat_ctx: llm.ChatContext) -> list[_ChatItemGroup]:
     Returns:
         A list of _ChatItemGroup objects representing the grouped conversation
     """
-    item_groups: dict[str, _ChatItemGroup] = OrderedDict()  # item_id to group of items
+    remaining_assistant_ids = {
+        item.id for item in chat_ctx.items if item.type == "message" and item.role == "assistant"
+    }
+    preceding_assistant_ids: set[str] = set()
+    item_groups: dict[tuple[str, str], _ChatItemGroup] = OrderedDict()
     tool_outputs: list[llm.FunctionCallOutput] = []
     for item in chat_ctx.items:
         if (item.type == "message" and item.role == "assistant") or item.type == "function_call":
-            # only assistant messages and function calls can be grouped
-            # For function calls, use group_id if available (for parallel function calls),
-            # otherwise fall back to id-based grouping for backwards compatibility
-            if item.type == "function_call" and item.group_id:
-                group_id = item.group_id
+            group_id = item.id
+            group_type = "assistant"
+            if item.type == "message":
+                preceding_assistant_ids.add(item.id)
+                remaining_assistant_ids.discard(item.id)
             else:
-                group_id = item.id.split("/")[0]
-            if group_id not in item_groups:
-                item_groups[group_id] = _ChatItemGroup().add(item)
+                if item.group_id:
+                    group_id = item.group_id
+                else:
+                    parent_id, separator, call_index = item.id.rpartition("/fnc_")
+                    if separator and call_index.isdecimal():
+                        group_id = parent_id
+                    else:
+                        # Legacy calls infer a parent only from preceding assistant messages.
+                        parent_id, separator, _ = item.id.rpartition("/")
+                        while separator and parent_id not in preceding_assistant_ids:
+                            parent_id, separator, _ = parent_id.rpartition("/")
+                        if separator:
+                            group_id = parent_id
+                        else:
+                            group_id = item.id.partition("/")[0]
+                            if group_id in remaining_assistant_ids:
+                                # This fallback must not claim a later assistant message.
+                                group_type = "legacy_call"
+
+            key = (group_type, group_id)
+            if key not in item_groups:
+                item_groups[key] = _ChatItemGroup().add(item)
             else:
-                item_groups[group_id].add(item)
+                item_groups[key].add(item)
         elif item.type == "function_call_output":
             tool_outputs.append(item)
         else:
-            item_groups[item.id] = _ChatItemGroup().add(item)
+            item_groups["message", item.id] = _ChatItemGroup().add(item)
 
     # add tool outputs to their corresponding groups
     call_id_to_group: dict[str, _ChatItemGroup] = {
