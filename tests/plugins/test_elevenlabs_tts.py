@@ -311,7 +311,7 @@ async def test_pcm_request_rate_matches_emitted_duration(rate: int, model: str) 
     assert path == (
         "/text-to-dialogue/stream"
         if model == "eleven_v3"
-        else "/text-to-speech/hpp4J3VqNfWAUOO0d1Us/stream"
+        else "/text-to-speech/7QN34D2r3hCNwbOYIeK0/stream"
     )
     assert (output_format, body["model_id"]) == (f"pcm_{rate}", model)
     assert_pcm(frames, pcm)
