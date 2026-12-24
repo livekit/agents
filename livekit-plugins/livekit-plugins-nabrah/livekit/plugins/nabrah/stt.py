@@ -43,6 +43,7 @@ import json
 import math
 import os
 import time
+import warnings
 from typing import Any, Literal
 
 import aiohttp
@@ -149,10 +150,21 @@ class STT(stt.STT):
         disable_number_normalization: bool = False,
         priority_words: list[str] | None = None,
         priority_words_strength: float = 0.5,
-        max_transcript_inactivity_seconds: float | None = None,
+        end_of_turn_idle_timeout_seconds: float | None = 3.0,
         end_of_turn_confirm_delay_seconds: float | None = 0.4,
         http_session: aiohttp.ClientSession | None = None,
+        max_transcript_inactivity_seconds: NotGivenOr[float | None] = NOT_GIVEN,
     ) -> None:
+        """max_transcript_inactivity_seconds is a deprecated alias of
+        end_of_turn_idle_timeout_seconds; when given, it takes precedence."""
+        if is_given(max_transcript_inactivity_seconds):
+            warnings.warn(
+                "max_transcript_inactivity_seconds is deprecated, "
+                "use end_of_turn_idle_timeout_seconds",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            end_of_turn_idle_timeout_seconds = max_transcript_inactivity_seconds
         super().__init__(
             capabilities=stt.STTCapabilities(
                 streaming=True,
@@ -183,7 +195,7 @@ class STT(stt.STT):
         self._disable_number_normalization = disable_number_normalization
         self._priority_words = priority_words or []
         self._priority_words_strength = priority_words_strength
-        self._max_transcript_inactivity_seconds = max_transcript_inactivity_seconds
+        self._end_of_turn_idle_timeout_seconds = end_of_turn_idle_timeout_seconds
         self._end_of_turn_confirm_delay_seconds = end_of_turn_confirm_delay_seconds
         self._session = http_session
         self._label = "nabrah.STT (nabrah-stt-v1)"
@@ -370,7 +382,7 @@ class SpeechStream(stt.SpeechStream):
             await ws.close()
 
     async def _eot_watchdog(self) -> None:
-        inactivity_timeout = self._stt._max_transcript_inactivity_seconds
+        inactivity_timeout = self._stt._end_of_turn_idle_timeout_seconds
         confirm_delay = self._stt._end_of_turn_confirm_delay_seconds
         while True:
             await asyncio.sleep(_WATCHDOG_POLL_SECONDS)
