@@ -81,5 +81,4 @@ only. `"none"`, which LiveKit also asks for at the tool-call limit, hides the to
 choice changes, and `"required"` or a named tool is treated as `"auto"`, with a warning. Calling
 `generate_reply()` on the realtime session itself drops `tools` and `tool_choice` with a warning.
 A tool takes `tool_speech` or a spoken argument, not both. Turn timing isn't tunable: only
-`create_response` in `turn_detection` is read, and `interrupt_response=False` is rejected when the
-model is created.
+`create_response` in `turn_detection` is read, and `interrupt_response=False` is rejected.
