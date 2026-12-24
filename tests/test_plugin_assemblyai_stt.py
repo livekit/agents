@@ -2262,3 +2262,79 @@ async def test_standard_close_code_keeps_retry_policy(monkeypatch):
     assert exc_info.value.close_code == 1011
     assert exc_info.value.body == "internal error"
     assert exc_info.value.retryable
+
+
+@pytest.mark.parametrize("bad_buffer", [0, -0.05, float("nan"), float("inf")])
+async def test_buffer_size_seconds_rejects_non_positive_or_non_finite(bad_buffer):
+    from livekit.plugins.assemblyai import STT
+
+    with pytest.raises(ValueError, match="buffer_size_seconds"):
+        STT(api_key="test-key", buffer_size_seconds=bad_buffer)
+
+    stt = STT(api_key="test-key", buffer_size_seconds=0.05)
+    with pytest.raises(ValueError, match="buffer_size_seconds"):
+        stt.update_options(buffer_size_seconds=bad_buffer)
+    assert stt._opts.buffer_size_seconds == 0.05
+
+    stream = _make_stream_for_unit_test(stt)
+    with pytest.raises(ValueError, match="buffer_size_seconds"):
+        stream.update_options(buffer_size_seconds=bad_buffer)
+    assert stream._opts.buffer_size_seconds == 0.05
+
+
+async def test_buffer_size_seconds_handles_large_and_non_unit_fraction_durations():
+    ws_60ms = _FakeWS()
+    stream_60ms = _live_stream(ws_60ms, mode="manual", buffer_size_seconds=0.06)
+    try:
+        stream_60ms.push_frame(_frame(120))
+        stream_60ms.end_input()
+        await _wait_until(lambda: {"type": "Terminate"} in ws_60ms.sent)
+
+        assert [_ms(msg) for msg in ws_60ms.sent if isinstance(msg, bytes)] == [60, 60]
+    finally:
+        await stream_60ms.aclose()
+
+    ws_2s = _FakeWS()
+    stream_2s = _live_stream(ws_2s, mode="manual", buffer_size_seconds=2.0)
+    try:
+        stream_2s.push_frame(_frame(100))
+        stream_2s.end_input()
+        await _wait_until(lambda: {"type": "Terminate"} in ws_2s.sent)
+
+        assert [_ms(msg) for msg in ws_2s.sent if isinstance(msg, bytes)] == [100]
+    finally:
+        await stream_2s.aclose()
+
+
+async def test_emit_final_resets_preflight_start_time_without_speech_duration():
+    stream = _make_stream_for_unit_test()
+
+    # Turn 1 produces a preflight utterance then a final before any _speech_duration is recorded.
+    stream._process_stream_event(
+        _turn_message(
+            utterance="hello",
+            words=[{"text": "hello", "start": 0, "end": 480, "confidence": 0.9}],
+        )
+    )
+    stream._process_stream_event(
+        _turn_message(
+            end_of_turn=True,
+            transcript="hello",
+            words=[{"text": "hello", "start": 0, "end": 480, "confidence": 0.9}],
+        )
+    )
+    _drain_events(stream)
+
+    assert stream._last_preflight_start_time == 0.0
+
+    # Turn 2 emits a preflight utterance with an earlier timestamp than turn 1's end;
+    # its words must not be filtered out by a stale _last_preflight_start_time.
+    stream._process_stream_event(
+        _turn_message(
+            utterance="hi",
+            words=[{"text": "hi", "start": 100, "end": 300, "confidence": 0.95}],
+        )
+    )
+    preflight = [e for e in _drain_events(stream) if e.type == SpeechEventType.PREFLIGHT_TRANSCRIPT]
+    assert len(preflight) == 1
+    assert list(preflight[0].alternatives[0].words) == ["hi"]
