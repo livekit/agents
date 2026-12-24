@@ -22,15 +22,17 @@ from tests.fakes import FakeAudioInput, FakeSTT, audio_frame, until
 
 
 class CountingSTT(FakeSTT):
-    """Counts the streams the session opened."""
+    """Counts the streams the session opened, and keeps the last one."""
 
     opened = 0
+    last: stt.RecognizeStream
 
     def stream(
         self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS, **_: object
     ) -> stt.RecognizeStream:
         self.opened += 1
-        return super().stream(conn_options=conn_options)
+        self.last = super().stream(conn_options=conn_options)
+        return self.last
 
 
 async def test_a_handoff_keeps_the_open_recognition() -> None:
@@ -66,6 +68,8 @@ async def test_a_recognition_that_gave_up_is_opened_again() -> None:
         for _ in range(3):
             microphone.speak()
         await until(lambda: "still here" in heard, "words after the failure", timeout=5)
+        # its timestamps count from the call's first audio, not from its own
+        assert recognizer.last.start_time_offset >= 0.5
 
 
 async def test_an_stt_node_moves_to_the_next_agent() -> None:

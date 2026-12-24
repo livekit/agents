@@ -58,6 +58,8 @@ pub enum VoiceEffect {
         stt: ResourceId,
         /// The activity the stream runs under; an `stt_node`'s own spans open there.
         span: Option<lk_agents_abi::telemetry::record::SpanContext>,
+        /// Since the call's first audio: the stream's timestamps continue that timeline.
+        start_offset: std::time::Duration,
     },
     OpenVadStream {
         open: u64,

@@ -78,6 +78,7 @@ impl AgentInput {
     #[must_use = "the open request identity must be sent to the runtime"]
     fn request_open(
         &mut self,
+        now: Ts,
         leg: StreamKind,
         resource: lk_agents_abi::resources::ResourceId,
         span: Option<lk_agents_abi::telemetry::record::SpanContext>,
@@ -85,7 +86,15 @@ impl AgentInput {
         self.next_open += 1;
         let open = self.next_open;
         let effect = match leg {
-            StreamKind::Stt => VoiceEffect::OpenSttStream { open, stt: resource, span },
+            StreamKind::Stt => VoiceEffect::OpenSttStream {
+                open,
+                stt: resource,
+                span,
+                start_offset: self
+                    .first_input_at
+                    .map(|at| now.saturating_duration_since(at))
+                    .unwrap_or_default(),
+            },
             StreamKind::Vad => VoiceEffect::OpenVadStream { open, vad: resource },
         };
         (open, effect)
@@ -141,7 +150,8 @@ impl VoiceDriver {
                     let same_stt =
                         self.session.stt.as_ref().is_some_and(|old| old.instance == stt.instance);
                     let activity = self.activity_span();
-                    let (open, effect) = self.input.request_open(StreamKind::Stt, stt.id, activity);
+                    let (open, effect) =
+                        self.input.request_open(self.step.now, StreamKind::Stt, stt.id, activity);
                     self.record_effect(effect);
                     self.session.stt = Some(stt);
                     self.input.stt_open_same = same_stt;
@@ -159,7 +169,8 @@ impl VoiceDriver {
         if let Maybe::Given(vad) = vad {
             match vad {
                 Some(vad) => {
-                    let (open, effect) = self.input.request_open(StreamKind::Vad, vad.id, None);
+                    let (open, effect) =
+                        self.input.request_open(self.step.now, StreamKind::Vad, vad.id, None);
                     self.record_effect(effect);
                     self.session.vad = Some(vad);
                     self.input.vad_metrics = VadMetricsFold::default();
