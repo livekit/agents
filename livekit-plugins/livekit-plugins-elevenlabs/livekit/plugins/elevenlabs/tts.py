@@ -515,6 +515,8 @@ class ChunkedStream(tts.ChunkedStream):
                 request_id=trace_id_from_headers(e.headers),
                 body=None,
             ) from e
+        except APIError:
+            raise
         except Exception as e:
             raise APIConnectionError() from e
 
