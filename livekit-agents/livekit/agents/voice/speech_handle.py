@@ -43,6 +43,8 @@ class SpeechHandle:
     ) -> None:
         self._id = speech_id
         self._allow_interruptions = allow_interruptions
+        self._playout_replacement: SpeechHandle | None = None
+        self._excluded_transcript_ids: tuple[str, ...] = ()
         self._interruption_holds = 0
         self._interruption_holds_restore = allow_interruptions
         self._input_details = input_details
@@ -133,6 +135,8 @@ class SpeechHandle:
 
     @property
     def allow_interruptions(self) -> bool:
+        if self._playout_replacement is not None:
+            return self._playout_replacement.allow_interruptions
         return self._allow_interruptions
 
     @allow_interruptions.setter
@@ -154,6 +158,8 @@ class SpeechHandle:
                 "Cannot set allow_interruptions to False, the SpeechHandle is already interrupted"
             )
 
+        if self._playout_replacement is not None:
+            self._playout_replacement.allow_interruptions = value
         self._allow_interruptions = value
 
     def _hold_interruptions(self) -> None:
@@ -225,7 +231,7 @@ class SpeechHandle:
             # already cancelled or finished: nothing to interrupt, and protection is moot
             return self
 
-        if not force and not self._allow_interruptions:
+        if not force and not self.allow_interruptions:
             raise RuntimeError("This generation handle does not allow interruptions")
 
         self._interrupt_source = source  # first interrupt only: later calls return above

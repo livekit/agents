@@ -2128,10 +2128,27 @@ class AgentActivity(RecognitionHooks):
             await self._authorization_allowed.wait()
 
     def _interrupt_background_speeches(
-        self, force: bool = False, source: InterruptionSource = "programmatic"
+        self,
+        force: bool = False,
+        source: InterruptionSource = "programmatic",
+        *,
+        transcript_only_id: str | None = None,
     ) -> list[SpeechHandle]:
         interrupted_speeches: list[SpeechHandle] = []
         for speech in self._background_speeches:
+            # A queued replacement may be behind protected speech. Let the queue
+            # determine whether it can be interrupted.
+            replacement = speech._playout_replacement
+            if transcript_only_id is not None and replacement is not None:
+                # Keep playing, but don't let a later tool step answer this new turn.
+                speech._excluded_transcript_ids += (transcript_only_id,)
+                continue
+            if (
+                replacement is not None
+                and replacement is not self._current_speech
+                and not replacement.done()
+            ):
+                continue
             if force or speech.allow_interruptions:
                 interrupted_speeches.append(speech.interrupt(force=force, source=source))
 
@@ -2183,6 +2200,15 @@ class AgentActivity(RecognitionHooks):
 
             interrupted_speeches.append(speech)
 
+        # Wait for the original reply to commit tool results even if its replacement
+        # was interrupted before it reached the front of the queue.
+        interrupted_speeches.extend(
+            reply
+            for reply in self._background_speeches
+            if reply._playout_replacement is not None
+            and reply._playout_replacement in interrupted_speeches
+            and reply not in interrupted_speeches
+        )
         if not interrupted_speeches:
             future.set_result(None)
         else:
@@ -3415,16 +3441,43 @@ class AgentActivity(RecognitionHooks):
                 eager.task.cancel()
             _end_user_turn_span(info)
 
-    def _say_guardrail_replacement(self, text: str) -> None:
+    def _say_guardrail_replacement(
+        self, text: str, *, allow_interruptions: NotGivenOr[bool] = NOT_GIVEN
+    ) -> SpeechHandle | None:
         """Say a guardrail's replacement for a blocked reply, if the session can speak it."""
         try:
-            self._session.say(text)
+            return self._session.say(text, allow_interruptions=allow_interruptions)
         except RuntimeError:
             # e.g. a realtime model without a TTS or a native say(): the block still holds
             logger.warning(
                 "can't say the guardrail's replacement, the session has no way to speak text",
                 exc_info=True,
             )
+            return None
+
+    async def _wait_for_replacement(self, reply: SpeechHandle, replacement: SpeechHandle) -> None:
+        """Keep the reply interruptible while the scheduler plays its replacement.
+
+        On interruption, let the caller commit tool results before joining audio cleanup.
+        """
+        reply._playout_replacement = replacement
+        self._background_speeches.add(reply)
+        try:
+            await asyncio.wait(
+                [
+                    replacement._done_fut,
+                    replacement._interrupt_fut,
+                    reply._interrupt_fut,
+                ],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if reply.interrupted:
+                replacement.interrupt(force=True, source=reply._interrupt_source or "programmatic")
+            elif replacement.interrupted:
+                reply.interrupt(force=True, source=replacement._interrupt_source or "programmatic")
+        finally:
+            self._background_speeches.discard(reply)
+            reply._playout_replacement = None
 
     async def _user_turn_completed_impl(
         self,
@@ -3450,10 +3503,17 @@ class AgentActivity(RecognitionHooks):
         #  but keep the user message)
         #  - generate a reply to the user input
 
-        # interrupt all background speeches and wait for them to finish to update the chat context
-        await asyncio.gather(*self._interrupt_background_speeches(force=False))
+        # A transcript-only commit leaves current speech playing, including a
+        # replacement whose original reply is tracked in the background.
+        user_message_id = utils.shortuuid("item_")
+        await asyncio.gather(
+            *self._interrupt_background_speeches(
+                transcript_only_id=user_message_id if info.skip_reply else None
+            )
+        )
 
         user_message = llm.ChatMessage(
+            id=user_message_id,
             role="user",
             content=[info.new_transcript],
             transcript_confidence=info.transcript_confidence,
@@ -4894,6 +4954,7 @@ class AgentActivity(RecognitionHooks):
             speech_handle._item_added([msg])
             current_span.set_attribute(trace_types.ATTR_RESPONSE_TEXT, forwarded_text)
 
+        replacement = None
         if (
             sentence_block is not None
             and sentence_block.say
@@ -4902,7 +4963,12 @@ class AgentActivity(RecognitionHooks):
         ):
             # before the handle is done, so a session.run() still waiting on it collects
             # the replacement. Skipped if the user cut in: the agent answers them instead
-            self._say_guardrail_replacement(sentence_block.say)
+            if sentence_block.wait_for_playout:
+                replacement = self._say_guardrail_replacement(
+                    sentence_block.say, allow_interruptions=speech_handle.allow_interruptions
+                )
+            else:
+                self._say_guardrail_replacement(sentence_block.say)
 
         if not speech_handle.interrupted and len(tool_output.output) > 0:
             self._session._update_agent_state("thinking")
@@ -4924,6 +4990,10 @@ class AgentActivity(RecognitionHooks):
                 out.audio_out.first_frame_fut.cancel()
 
         speech_handle._mark_generation_done()  # mark the playout done before waiting for the tool execution  # noqa: E501
+
+        if replacement is not None:
+            # The scheduler must be free to play the replacement before we wait for it.
+            await self._wait_for_replacement(speech_handle, replacement)
 
         if speech_handle.interrupted:
             timeout_cancel: asyncio.CancelledError | None = None
@@ -4956,6 +5026,9 @@ class AgentActivity(RecognitionHooks):
                 self._session._tool_items_added(interrupted_tool_messages)
             if timeout_cancel is not None:
                 raise timeout_cancel
+            # Commit completed tools before waiting for a slow audio sink to acknowledge stop.
+            if replacement is not None:
+                await replacement
             return
 
         # wait for the tool execution to complete
@@ -5066,6 +5139,9 @@ class AgentActivity(RecognitionHooks):
                 # tool_messages must be added first so merge() dedups them by id.
                 chat_ctx.items.extend(tool_messages)
                 chat_ctx.merge(self._agent._chat_ctx, exclude_instructions=True)
+                # Filter only this reply's snapshot. Later turns still need the transcript.
+                for item_id in speech_handle._excluded_transcript_ids:
+                    _remove_by_id(chat_ctx, item_id)
 
                 # refresh instructions in chat_ctx so that any update_instructions()
                 # calls made inside tool functions are reflected in the tool response
@@ -6142,6 +6218,7 @@ class AgentActivity(RecognitionHooks):
 
     def _disallow_interruptions(self, speech_handle: SpeechHandle) -> None:
         speech_handle.allow_interruptions = False
+        speech_handle = speech_handle._playout_replacement or speech_handle
         paused_speech = self._paused_speech
         if paused_speech is None or paused_speech.handle is not speech_handle:
             return
