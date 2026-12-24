@@ -190,6 +190,11 @@ class AvatarSession(_BaseAvatarSession[Any]):
             room.off("connection_state_changed", self._on_connection_state_changed)
         await super().aclose()
 
+    def _restore_audio_output(self) -> None:
+        # Audio restoration is handled by _hand_back_audio() (including deferred hand-back
+        # from _end_reply() when closing mid-reply from a tool call).
+        pass
+
     def _hand_back_audio(self, agent_session: AgentSession, playout: _AvatarPlayoutOutput) -> None:
         """Route the session's audio back to where it went before the avatar started."""
         output = agent_session.output
