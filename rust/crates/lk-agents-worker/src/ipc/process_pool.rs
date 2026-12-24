@@ -276,3 +276,7 @@ impl crate::server::host::JobPool for ProcessPool {
         self.spawner.run(async move { pool.aclose().await }).await;
     }
 }
+
+#[cfg(test)]
+#[path = "process_pool_tests.rs"]
+mod tests;
