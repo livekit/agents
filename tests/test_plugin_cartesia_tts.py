@@ -381,9 +381,40 @@ def test_sonic_3_accepts_numeric_speed(speed):
     assert _to_cartesia_options(tts._opts, streaming=True)["generation_config"]["speed"] == 1
 
 
-@pytest.mark.parametrize("speed", ["fast", True])
+@pytest.mark.parametrize("speed", ["fast", True, False, ""])
 def test_sonic_3_rejects_non_numeric_speed(speed):
     from livekit.plugins.cartesia import TTS
+    from livekit.plugins.cartesia.tts import _to_cartesia_options
 
     with pytest.raises(ValueError, match="speed must be a number for sonic-3"):
         TTS(api_key=SECRET_API_KEY, model="sonic-3", speed=speed)
+
+    tts = TTS(api_key=SECRET_API_KEY, model="sonic-3", speed=1.25)
+    with pytest.raises(ValueError, match="speed must be a number for sonic-3"):
+        tts.update_options(speed=speed)
+    assert _to_cartesia_options(tts._opts, streaming=True)["generation_config"]["speed"] == 1.25
+
+
+def test_sonic_3_model_change_checks_the_resulting_speed():
+    from livekit.plugins.cartesia import TTS
+
+    tts = TTS(api_key=SECRET_API_KEY, model="sonic-2", speed="fast")
+    with pytest.raises(ValueError, match="speed must be a number for sonic-3"):
+        tts.update_options(model="sonic-3")
+    assert tts.model == "sonic-2"
+
+    tts.update_options(model="sonic-3", speed=1)
+    assert tts.model == "sonic-3"
+
+
+@pytest.mark.parametrize("option", ["speed", "volume"])
+def test_sonic_3_warns_on_zero_generation_option(option, caplog):
+    from livekit.plugins.cartesia import TTS
+
+    TTS(api_key=SECRET_API_KEY, model="sonic-3", **{option: 0})
+    assert f"{option} must be between" in caplog.text
+
+    caplog.clear()
+    tts = TTS(api_key=SECRET_API_KEY, model="sonic-3")
+    tts.update_options(**{option: 0})
+    assert f"{option} must be between" in caplog.text
