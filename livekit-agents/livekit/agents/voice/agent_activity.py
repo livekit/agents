@@ -1904,6 +1904,7 @@ class AgentActivity(RecognitionHooks):
         audio: NotGivenOr[AsyncIterable[rtc.AudioFrame]] = NOT_GIVEN,
         allow_interruptions: NotGivenOr[bool] = NOT_GIVEN,
         add_to_chat_ctx: bool = True,
+        extra: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
     ) -> SpeechHandle:
         if (
             not is_given(audio)
@@ -1952,6 +1953,7 @@ class AgentActivity(RecognitionHooks):
                     speech_handle=handle,
                     text=text,
                     model_settings=ModelSettings(),
+                    assistant_extra=dict(extra) if extra else None,
                 ),
                 speech_handle=handle,
                 name="AgentActivity.realtime_say",
@@ -1965,6 +1967,7 @@ class AgentActivity(RecognitionHooks):
                     add_to_chat_ctx=add_to_chat_ctx,
                     model_settings=ModelSettings(),
                     _previous_user_metrics=user_metrics,
+                    extra=dict(extra) if extra else None,
                 ),
                 speech_handle=handle,
                 name="AgentActivity.tts_say",
@@ -3961,6 +3964,7 @@ class AgentActivity(RecognitionHooks):
         add_to_chat_ctx: bool,
         model_settings: ModelSettings,
         _previous_user_metrics: llm.MetricsReport | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         with _agent_turn(
             speech_handle,
@@ -3974,6 +3978,7 @@ class AgentActivity(RecognitionHooks):
                 add_to_chat_ctx=add_to_chat_ctx,
                 model_settings=model_settings,
                 _previous_user_metrics=_previous_user_metrics,
+                extra=extra,
             )
 
     async def _tts_task_impl(
@@ -3984,6 +3989,7 @@ class AgentActivity(RecognitionHooks):
         add_to_chat_ctx: bool,
         model_settings: ModelSettings,
         _previous_user_metrics: llm.MetricsReport | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         current_span = trace.get_current_span(context=speech_handle._agent_turn_context)
         current_span.set_attribute(trace_types.ATTR_SPEECH_ID, speech_handle.id)
@@ -4200,6 +4206,7 @@ class AgentActivity(RecognitionHooks):
                 interrupted=speech_handle.interrupted,
                 created_at=started_speaking_at if started_speaking_at is not None else time.time(),
                 metrics=assistant_metrics,
+                extra=dict(extra or {}),
             )
             speech_handle._item_added([spoken_msg])
             self._session._conversation_item_added(spoken_msg)
@@ -5136,6 +5143,7 @@ class AgentActivity(RecognitionHooks):
         tool_reply: bool = False,
         text: str | AsyncIterable[str] | None = None,
         check_user_turn: bool = False,
+        assistant_extra: dict[str, Any] | None = None,
     ) -> None:
         assert self._rt_session is not None, "rt_session is not available"
         # realtime_reply_task is called only when there's text input, native audio input is handled by _realtime_generation_task
@@ -5163,6 +5171,7 @@ class AgentActivity(RecognitionHooks):
                 speech_handle=speech_handle,
                 generation_ev=generation_ev,
                 model_settings=model_settings,
+                assistant_extra=assistant_extra,
             )
             return
 
@@ -5362,6 +5371,7 @@ class AgentActivity(RecognitionHooks):
         instructions: str | None = None,
         tools: list[llm.Tool | llm.Toolset] | None = None,
         user_input: str | None = None,
+        assistant_extra: dict[str, Any] | None = None,
     ) -> None:
         with _agent_turn(
             speech_handle,
@@ -5378,6 +5388,7 @@ class AgentActivity(RecognitionHooks):
                     tools=tools,
                     user_input=user_input,
                     inference_span=inference_span,
+                    assistant_extra=assistant_extra,
                 )
             finally:
                 self._background_speeches.discard(speech_handle)
@@ -5393,6 +5404,7 @@ class AgentActivity(RecognitionHooks):
         tools: list[llm.Tool | llm.Toolset] | None = None,
         user_input: str | None = None,
         inference_span: trace.Span,
+        assistant_extra: dict[str, Any] | None = None,
     ) -> None:
         current_span = trace.get_current_span(context=speech_handle._agent_turn_context)
         current_span.set_attribute(trace_types.ATTR_SPEECH_ID, speech_handle.id)
@@ -5819,6 +5831,7 @@ class AgentActivity(RecognitionHooks):
                 content=[forwarded_text],
                 id=message_id,
                 interrupted=interrupted,
+                extra=dict(assistant_extra or {}),
             )
             if started_speaking_at is not None:
                 msg.created_at = started_speaking_at
