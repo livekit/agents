@@ -24,8 +24,13 @@ continues with the previous voice/model/language.
 
 from __future__ import annotations
 
-import pytest
+import asyncio
 
+import aiohttp
+import pytest
+from aiohttp import web
+
+from livekit.agents import APIConnectOptions, APIError
 from livekit.plugins.asyncai import TTS
 
 pytestmark = pytest.mark.plugin("asyncai")
@@ -75,3 +80,43 @@ def test_update_options_invalidates_once_for_several_changes() -> None:
     assert tts._opts.model == "async_flash_v1.0"
     assert tts._opts.language == "fr"
     assert tts._opts.voice == "another-voice"
+
+
+async def test_error_message_on_an_open_socket_ends_the_stream() -> None:
+    """The documented error has no audio or final, so waiting for either only times out."""
+
+    async def handler(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.receive()  # init payload
+        await ws.receive()  # first sentence
+        await ws.send_json({"error_code": "invalid_voice", "message": "voice not found"})
+        async for _ in ws:  # the socket stays open
+            pass
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/text_to_speech/websocket/ws", handler)
+    runner = web.AppRunner(app, shutdown_timeout=0.1)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    port = runner.addresses[0][1]
+
+    async def consume() -> None:
+        async for _ in stream:
+            pass
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            tts = TTS(api_key="test-key", http_session=session, base_url=f"http://127.0.0.1:{port}")
+            stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5))
+            try:
+                stream.push_text("Hello there.")
+                stream.end_input()
+                with pytest.raises(APIError, match="invalid_voice: voice not found"):
+                    await asyncio.wait_for(consume(), timeout=10)
+            finally:
+                await stream.aclose()
+                await tts.aclose()
+    finally:
+        await runner.cleanup()

@@ -30,6 +30,7 @@ import aiohttp
 from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
+    APIError,
     APIStatusError,
     APITimeoutError,
     tokenize,
@@ -314,6 +315,13 @@ class SynthesizeStream(tts.SynthesizeStream):
                     continue
 
                 data = json.loads(msg.data)
+                if error_code := data.get("error_code"):
+                    # carries no audio or final, so waiting on would only time out
+                    raise APIError(
+                        f"Async returned an error: {error_code}: {data.get('message')}",
+                        body=data,
+                    )
+
                 segment_id = data.get("context_id")
                 if current_segment_id is None:
                     current_segment_id = segment_id
@@ -358,5 +366,7 @@ class SynthesizeStream(tts.SynthesizeStream):
             raise APIStatusError(
                 message=e.message, status_code=e.status, request_id=None, body=None
             ) from None
+        except APIError:
+            raise
         except Exception as e:
             raise APIConnectionError() from e
