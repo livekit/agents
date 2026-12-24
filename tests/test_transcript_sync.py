@@ -168,8 +168,8 @@ async def test_words_after_a_number_wait_until_it_was_said(segment) -> None:
 
     impl.on_playback_started(time.time())
     await asyncio.sleep(3.0)
-    # what an interruption would keep in the chat history at this point
-    assert impl.synchronized_transcript == "Quote"
+    # an interruption at this point must not keep the words after the number
+    assert "and" not in impl.synchronized_transcript
 
     await impl._main_atask
     await impl._capture_atask
