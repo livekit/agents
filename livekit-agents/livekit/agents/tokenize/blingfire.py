@@ -38,6 +38,15 @@ def _split_sentences(
     start = 0
 
     for end in ends:
+        if end <= start:
+            continue
+        # BlingFire can split before a corner quote. Keep nested closers and
+        # any outer sentence punctuation with the quoted text.
+        if end < len(text) and text[end] in "」』":
+            while end < len(text) and text[end] in "」』”.!?。！？؟۔।॥":
+                if tokenizer._LEADING_DOT.match(text, end):
+                    break
+                end += 1
         raw_sentence = text[start:end]
         sentence = re.sub(r"\s*\n+\s*", " ", raw_sentence).strip()
         if not sentence or len(sentence) < min_sentence_len:

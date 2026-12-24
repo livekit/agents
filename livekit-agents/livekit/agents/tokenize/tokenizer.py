@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import re
 import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
 from ..utils import aio
+
+# After a quoted sentence is emitted, the stream tokenizes the remaining
+# buffer again, so the dot in ？」.NET can also be at the start of the input.
+_LEADING_DOT = re.compile(r"(?:^|(?<=[」』”\s]))\.(?=\w)")
 
 # fmt: off
 PUNCTUATIONS = ['!', '"', '#', '$', '%', '&', "'", '(', ')', '*', '+', ',', '-', '.', '/', ':', ';', '<', '=', '>',  # noqa: E501
