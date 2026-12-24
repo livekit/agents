@@ -1,0 +1,21 @@
+rust/crates/lk-agents-worker/src/ipc/process_pool.rs
+  s_317cb676bd8a72::t_973966edb47d3c 279-282
+rust/crates/lk-agents-worker/src/ipc/process_pool_tests.rs
+  s_317cb676bd8a72::t_c61f4a0d3ca7b3 1-59
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "07baae7a07550b2839df8a7f9be397dc10c86369",
+  "prompts": {},
+  "sessions": {
+    "s_317cb676bd8a72": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a7a1-dcdf-7dd2-a365-f97958b756c9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
