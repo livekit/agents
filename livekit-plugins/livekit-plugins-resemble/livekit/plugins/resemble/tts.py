@@ -302,6 +302,8 @@ class SynthesizeStream(tts.SynthesizeStream):
             raise APIStatusError(
                 message=e.message, status_code=e.status, request_id=request_id, body=None
             ) from None
+        except APIError:
+            raise
         except Exception as e:
             raise APIConnectionError() from e
         finally:
@@ -366,6 +368,15 @@ class SynthesizeStream(tts.SynthesizeStream):
                     if index == last_index and input_ended:
                         output_emitter.end_segment()
                         break
+                elif data.get("type") == "error":
+                    # Resemble keeps the socket open after a request error, and no audio_end
+                    # follows, so nothing else would end this loop.
+                    raise APIStatusError(
+                        f"Resemble returned an error: {data.get('error_name')}:"
+                        f" {data.get('message')}",
+                        status_code=data.get("status_code") or -1,
+                        body=data,
+                    )
                 else:
                     logger.error("unexpected Resemble message", extra={"lk.pii.data": data})
 
