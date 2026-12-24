@@ -632,7 +632,9 @@ async def test_interrupted_say_uses_speech_start_timestamp() -> None:
 async def test_say_extra_reaches_only_its_own_message() -> None:
     class SayOnEnterAgent(MyAgent):
         async def on_enter(self) -> None:
-            self.session.say("Please confirm your address.", extra={"prompt_id": "addr-1"})
+            tag = {"prompt_id": "addr-1"}
+            self.session.say("Please confirm your address.", extra=tag)
+            tag["prompt_id"] = "changed"
 
     actions = FakeActions()
     actions.add_tts(1.0, input="Please confirm your address.")
