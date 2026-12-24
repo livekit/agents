@@ -88,7 +88,9 @@ class _FakeHTTPSession:
     def __init__(self) -> None:
         self.connections: list[tuple[str, dict[str, str], _FakeWebSocket]] = []
 
-    async def ws_connect(self, *, url: str, headers: dict[str, str]) -> _FakeWebSocket:
+    async def ws_connect(
+        self, *, url: str, headers: dict[str, str], **_kwargs: object
+    ) -> _FakeWebSocket:
         ws = _FakeWebSocket()
         self.connections.append((url, headers, ws))
         return ws
@@ -930,7 +932,9 @@ class _Gateway:
         self.sockets: list[_GatewaySocket] = []
         self.headers: list[dict[str, str]] = []
 
-    async def ws_connect(self, *, url: str, headers: dict[str, str]) -> _GatewaySocket:
+    async def ws_connect(
+        self, *, url: str, headers: dict[str, str], **_kwargs: object
+    ) -> _GatewaySocket:
         socket = _GatewaySocket()
         self.sockets.append(socket)
         self.headers.append(headers)
