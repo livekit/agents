@@ -83,6 +83,10 @@ class _FakeAgentSession:
         if event in self.handlers and callback in self.handlers[event]:
             self.handlers[event].remove(callback)
 
+    def emit(self, event: str, payload: Any = None) -> None:
+        for cb in list(self.handlers.get(event, [])):
+            cb(payload)
+
 
 class _FakeParticipant:
     identity = "voice-agent-1"
@@ -665,3 +669,93 @@ async def test_startup_failure_rolls_back_queued_and_ws_sessions(
     finally:
         await avatar_ws.aclose()
         await server_ws.stop()
+
+
+@pytest.mark.unit
+async def test_agent_session_close_during_provisioning_cancels_and_deletes_session() -> None:
+    server = _MockIcosiaServer(stay_queued=True)
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    fake_session = _FakeAgentSession()
+    fake_room = _FakeRoom()
+
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=20.0,
+    )
+    try:
+        start_task = asyncio.create_task(
+            avatar.start(
+                fake_session,  # type: ignore[arg-type]
+                fake_room,  # type: ignore[arg-type]
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+        )
+        for _ in range(200):
+            if server.active_sessions:
+                break
+            await asyncio.sleep(0.005)
+        assert "sess_1" in server.active_sessions
+
+        fake_session.emit("close", None)
+        with pytest.raises((asyncio.CancelledError, IcosiaError)):
+            await asyncio.wait_for(start_task, timeout=3.0)
+
+        assert server.active_sessions == {}
+        assert any(m == "DELETE" and p == "/v1/sessions/sess_1" for m, p, _ in server.requests)
+        assert fake_session.output.audio is None
+        assert avatar._keepalive_task is None
+    finally:
+        await avatar.aclose()
+        await server.stop()
+
+
+@pytest.mark.unit
+async def test_closed_avatar_settles_in_flight_wrapped_reply_playout() -> None:
+    server = _MockIcosiaServer()
+    base_url = await server.start()
+    lk_key = "devkey_123456"
+    lk_secret = "secret_abcdefghijklmnopqrstuvwxyz_0123456789"
+    fake_room = _FakeRoom()
+    session = AgentSession[Any]()
+    avatar = AvatarSession(
+        api_key=server.expected_api_key,
+        base_url=base_url,
+        keepalive_interval_s=0,
+    )
+    sync: TranscriptSynchronizer | None = None
+    try:
+        await avatar.start(
+            session,
+            fake_room,  # type: ignore[arg-type]
+            livekit_url="wss://example.livekit.cloud",
+            livekit_api_key=lk_key,
+            livekit_api_secret=lk_secret,
+        )
+        assert session.output.audio is not None
+        sync = TranscriptSynchronizer(
+            next_in_chain_audio=session.output.audio,
+            next_in_chain_text=None,
+        )
+        session.output.audio = sync.audio_output
+        retained_output = session.output.audio
+
+        await avatar.aclose()
+        assert session.output.audio is None
+
+        await retained_output.capture_frame(_pcm_frame())
+        await retained_output.capture_frame(_pcm_frame())
+        retained_output.flush()
+        ev = await asyncio.wait_for(retained_output.wait_for_playout(), timeout=2.0)
+        assert ev.interrupted is True
+        assert ev.playback_position == 0.0
+    finally:
+        await avatar.aclose()
+        if sync is not None:
+            await sync.aclose()
+        await session.aclose()
+        await server.stop()
