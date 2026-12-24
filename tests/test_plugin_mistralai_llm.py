@@ -11,7 +11,8 @@ from mistralai.client.errors import (
     HTTPValidationErrorData,
     SDKError,
 )
-from mistralai.client.models import CompletionArgs, MessageOutputEvent, TextChunk, ThinkChunk
+from mistralai.client.models import TextChunk, ThinkChunk
+from mistralai.client.types import UNSET
 
 from livekit.agents import APIStatusError, llm
 from livekit.agents.types import APIConnectOptions
@@ -20,17 +21,28 @@ from livekit.plugins.mistralai.llm import LLM
 pytestmark = pytest.mark.plugin("mistralai")
 
 
-def _event(data: object) -> object:
-    return types.SimpleNamespace(data=data)
+def _chunk_event(
+    *,
+    chunk_id: str = "chunk_1",
+    content: Any = UNSET,
+    tool_calls: Any = UNSET,
+    finish_reason: str | None = None,
+    usage: Any = None,
+) -> object:
+    delta = types.SimpleNamespace(content=content, tool_calls=tool_calls)
+    choice = types.SimpleNamespace(delta=delta, finish_reason=finish_reason)
+    return types.SimpleNamespace(
+        data=types.SimpleNamespace(id=chunk_id, choices=[choice], usage=usage)
+    )
 
 
-class _FakeConversations:
+class _FakeChat:
     def __init__(self, handler: Callable[[int], object]) -> None:
         self._handler = handler
         self.calls = 0
         self.requests: list[dict[str, object]] = []
 
-    async def start_stream_async(self, **kwargs: object) -> object:
+    async def stream_async(self, **kwargs: object) -> object:
         self.calls += 1
         self.requests.append(kwargs)
         result = self._handler(self.calls)
@@ -39,11 +51,9 @@ class _FakeConversations:
         return result
 
 
-def _model(conversations: _FakeConversations | None = None, **kwargs: Any) -> LLM:
+def _model(chat: _FakeChat | None = None, **kwargs: Any) -> LLM:
     client = types.SimpleNamespace(
-        beta=types.SimpleNamespace(
-            conversations=conversations or _FakeConversations(lambda _: (_ for _ in ())),
-        ),
+        chat=chat or _FakeChat(lambda _: (_ for _ in ())),
     )
     return LLM(client=client, model="test-model", **kwargs)  # type: ignore[arg-type]
 
@@ -65,7 +75,7 @@ def _sdk_error(status_code: int) -> SDKError:
         status_code,
         headers={"content-type": "application/json", "x-request-id": "req_test"},
         content=body,
-        request=httpx.Request("POST", "https://api.mistral.ai/v1/conversations"),
+        request=httpx.Request("POST", "https://api.mistral.ai/v1/chat/completions"),
     )
     return SDKError("provider error", response, body)
 
@@ -76,7 +86,7 @@ def _validation_error() -> HTTPValidationError:
         422,
         headers={"content-type": "application/json", "x-request-id": "req_validation"},
         content=body,
-        request=httpx.Request("POST", "https://api.mistral.ai/v1/conversations"),
+        request=httpx.Request("POST", "https://api.mistral.ai/v1/chat/completions"),
     )
     return HTTPValidationError(HTTPValidationErrorData(), response, body)
 
@@ -84,8 +94,8 @@ def _validation_error() -> HTTPValidationError:
 class TestLLMErrorHandling:
     @pytest.mark.asyncio
     async def test_client_error_is_not_retried(self) -> None:
-        conversations = _FakeConversations(lambda _: _sdk_error(400))
-        model = _model(conversations=conversations)
+        chat = _FakeChat(lambda _: _sdk_error(400))
+        model = _model(chat=chat)
         errors: list[llm.LLMError] = []
         model.on("error", errors.append)
 
@@ -99,7 +109,7 @@ class TestLLMErrorHandling:
                         pass
 
             error = excinfo.value
-            assert conversations.calls == 1
+            assert chat.calls == 1
             assert error.status_code == 400
             assert error.request_id == "req_test"
             assert error.body == '{"message":"provider error"}'
@@ -112,8 +122,8 @@ class TestLLMErrorHandling:
 
     @pytest.mark.asyncio
     async def test_validation_error_is_not_retried(self) -> None:
-        conversations = _FakeConversations(lambda _: _validation_error())
-        model = _model(conversations=conversations)
+        chat = _FakeChat(lambda _: _validation_error())
+        model = _model(chat=chat)
 
         try:
             with pytest.raises(APIStatusError) as excinfo:
@@ -125,7 +135,7 @@ class TestLLMErrorHandling:
                         pass
 
             error = excinfo.value
-            assert conversations.calls == 1
+            assert chat.calls == 1
             assert error.status_code == 422
             assert error.request_id == "req_validation"
             assert error.body == '{"detail":[{"msg":"invalid request"}]}'
@@ -136,11 +146,11 @@ class TestLLMErrorHandling:
     @pytest.mark.asyncio
     async def test_status_error_after_output_is_not_retried(self) -> None:
         async def _events():
-            yield _event(MessageOutputEvent(id="msg_1", content="partial"))
+            yield _chunk_event(chunk_id="msg_1", content="partial")
             raise _sdk_error(500)
 
-        conversations = _FakeConversations(lambda _: _events())
-        model = _model(conversations=conversations)
+        chat = _FakeChat(lambda _: _events())
+        model = _model(chat=chat)
         errors: list[llm.LLMError] = []
         model.on("error", errors.append)
         chunks: list[llm.ChatChunk] = []
@@ -155,7 +165,7 @@ class TestLLMErrorHandling:
                         chunks.append(chunk)
 
             assert [chunk.delta.content for chunk in chunks if chunk.delta] == ["partial"]
-            assert conversations.calls == 1
+            assert chat.calls == 1
             assert excinfo.value.status_code == 500
             assert excinfo.value.retryable is False
             assert len(errors) == 1
@@ -164,119 +174,66 @@ class TestLLMErrorHandling:
             await model.aclose()
 
 
-class TestStore:
-    @pytest.mark.asyncio
-    async def test_store_is_not_sent_by_default(self) -> None:
-        conversations = _FakeConversations(lambda _: _no_events())
-        model = _model(conversations=conversations)
-
-        try:
-            await _run(model)
-            assert "store" not in conversations.requests[0]
-        finally:
-            await model.aclose()
-
-    @pytest.mark.asyncio
-    async def test_store_is_sent_with_each_request(self) -> None:
-        conversations = _FakeConversations(lambda _: _no_events())
-        model = _model(conversations=conversations, store=False)
-
-        try:
-            await _run(model)
-            assert conversations.requests[0]["store"] is False
-        finally:
-            await model.aclose()
-
-    @pytest.mark.asyncio
-    async def test_update_options_changes_store(self) -> None:
-        conversations = _FakeConversations(lambda _: _no_events())
-        model = _model(conversations=conversations)
-
-        try:
-            model.update_options(store=False)
-            await _run(model)
-            model.update_options(store=True)
-            await _run(model)
-            assert [request["store"] for request in conversations.requests] == [False, True]
-        finally:
-            await model.aclose()
-
-    @pytest.mark.asyncio
-    async def test_extra_kwargs_override_store(self) -> None:
-        conversations = _FakeConversations(lambda _: _no_events())
-        model = _model(conversations=conversations, store=False)
-
-        try:
-            await _run(model, extra_kwargs={"store": True})
-            assert conversations.requests[0]["store"] is True
-        finally:
-            await model.aclose()
-
-
 class TestReasoningEffort:
     @pytest.mark.asyncio
     async def test_reasoning_effort_is_not_sent_by_default(self) -> None:
-        conversations = _FakeConversations(lambda _: _no_events())
-        model = _model(conversations=conversations)
+        chat = _FakeChat(lambda _: _no_events())
+        model = _model(chat=chat)
 
         try:
             await _run(model)
-            assert "completion_args" not in conversations.requests[0]
+            assert "reasoning_effort" not in chat.requests[0]
         finally:
             await model.aclose()
 
     @pytest.mark.asyncio
-    async def test_reasoning_effort_is_sent_in_completion_args(self) -> None:
-        conversations = _FakeConversations(lambda _: _no_events())
-        model = _model(conversations=conversations, reasoning_effort="none")
+    async def test_reasoning_effort_is_sent(self) -> None:
+        chat = _FakeChat(lambda _: _no_events())
+        model = _model(chat=chat, reasoning_effort="none")
 
         try:
             await _run(model)
-            assert conversations.requests[0]["completion_args"].reasoning_effort == "none"
+            assert chat.requests[0]["reasoning_effort"] == "none"
         finally:
             await model.aclose()
 
     @pytest.mark.asyncio
     async def test_update_options_changes_reasoning_effort(self) -> None:
-        conversations = _FakeConversations(lambda _: _no_events())
-        model = _model(conversations=conversations)
+        chat = _FakeChat(lambda _: _no_events())
+        model = _model(chat=chat)
 
         try:
             model.update_options(reasoning_effort="none")
             await _run(model)
             model.update_options(reasoning_effort="high")
             await _run(model)
-            assert [
-                request["completion_args"].reasoning_effort for request in conversations.requests
-            ] == ["none", "high"]
+            assert [request["reasoning_effort"] for request in chat.requests] == ["none", "high"]
         finally:
             await model.aclose()
 
     @pytest.mark.asyncio
-    async def test_reasoning_effort_is_sent_with_other_completion_args(self) -> None:
-        conversations = _FakeConversations(lambda _: _no_events())
-        model = _model(conversations=conversations, temperature=0.2, reasoning_effort="high")
+    async def test_reasoning_effort_is_sent_with_other_options(self) -> None:
+        chat = _FakeChat(lambda _: _no_events())
+        model = _model(chat=chat, temperature=0.2, reasoning_effort="high")
 
         try:
             await _run(model)
-            completion_args = conversations.requests[0]["completion_args"]
-            assert completion_args.temperature == 0.2
-            assert completion_args.reasoning_effort == "high"
+            assert chat.requests[0]["temperature"] == 0.2
+            assert chat.requests[0]["reasoning_effort"] == "high"
         finally:
             await model.aclose()
 
     @pytest.mark.asyncio
     async def test_thinking_chunks_are_not_emitted(self) -> None:
         async def _events():
-            yield _event(
-                MessageOutputEvent(
-                    id="msg_1", content=ThinkChunk(thinking=[TextChunk(text="let me think")])
-                )
+            yield _chunk_event(
+                chunk_id="msg_1",
+                content=[ThinkChunk(thinking=[TextChunk(text="let me think")])],
             )
-            yield _event(MessageOutputEvent(id="msg_1", content="Hello"))
+            yield _chunk_event(chunk_id="msg_1", content="Hello")
 
-        conversations = _FakeConversations(lambda _: _events())
-        model = _model(conversations=conversations, reasoning_effort="high")
+        chat = _FakeChat(lambda _: _events())
+        model = _model(chat=chat, reasoning_effort="high")
         chunks: list[llm.ChatChunk] = []
 
         try:
@@ -289,27 +246,14 @@ class TestReasoningEffort:
             await model.aclose()
 
     @pytest.mark.asyncio
-    async def test_extra_kwargs_completion_args_are_merged(self) -> None:
-        conversations = _FakeConversations(lambda _: _no_events())
-        model = _model(conversations=conversations, reasoning_effort="high")
+    async def test_extra_kwargs_take_precedence(self) -> None:
+        chat = _FakeChat(lambda _: _no_events())
+        model = _model(chat=chat, temperature=0.2, reasoning_effort="high")
 
         try:
-            await _run(model, extra_kwargs={"completion_args": CompletionArgs(max_tokens=50)})
-            completion_args = conversations.requests[0]["completion_args"]
-            assert completion_args.max_tokens == 50
-            assert completion_args.reasoning_effort == "high"
-        finally:
-            await model.aclose()
-
-    @pytest.mark.asyncio
-    async def test_extra_kwargs_completion_args_take_precedence(self) -> None:
-        conversations = _FakeConversations(lambda _: _no_events())
-        model = _model(conversations=conversations, temperature=0.2, reasoning_effort="high")
-
-        try:
-            await _run(model, extra_kwargs={"completion_args": {"reasoning_effort": "none"}})
-            completion_args = conversations.requests[0]["completion_args"]
-            assert completion_args.reasoning_effort == "none"
-            assert completion_args.temperature == 0.2
+            await _run(model, extra_kwargs={"reasoning_effort": "none", "max_tokens": 50})
+            assert chat.requests[0]["reasoning_effort"] == "none"
+            assert chat.requests[0]["max_tokens"] == 50
+            assert chat.requests[0]["temperature"] == 0.2
         finally:
             await model.aclose()

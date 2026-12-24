@@ -2,14 +2,13 @@
 
 from livekit.agents import Plugin
 
-from . import tools
-from .llm import LLM, ApiMode
+from .llm import LLM
 from .log import logger
 from .stt import STT, TurnDetection
 from .tts import TTS
 from .version import __version__
 
-__all__ = ["ApiMode", "LLM", "STT", "TTS", "TurnDetection", "tools", "__version__"]
+__all__ = ["LLM", "STT", "TTS", "TurnDetection", "__version__"]
 
 
 class MistralAIPlugin(Plugin):
