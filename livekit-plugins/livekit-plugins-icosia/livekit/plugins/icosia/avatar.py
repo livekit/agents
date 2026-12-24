@@ -62,6 +62,12 @@ def _audio_tail(output: voice_io.AudioOutput | None) -> voice_io.AudioOutput | N
     return output
 
 
+def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        with contextlib.suppress(BaseException):
+            task.exception()
+
+
 @dataclass
 class _ActiveClip:
     clip_id: str
@@ -490,6 +496,7 @@ class AvatarSession(BaseAvatarSession[Any]):
                     max_duration_s=self._max_duration_s,
                 )
             )
+            create_task.add_done_callback(_consume_task_exception)
             try:
                 session = await asyncio.shield(create_task)
             except BaseException:
@@ -529,6 +536,7 @@ class AvatarSession(BaseAvatarSession[Any]):
             )
 
         prov_task = asyncio.create_task(_provision())
+        prov_task.add_done_callback(_consume_task_exception)
         self._provisioning_task = prov_task
         if self._close_requested or self._closed:
             prov_task.cancel()

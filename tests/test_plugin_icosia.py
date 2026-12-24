@@ -117,6 +117,7 @@ class _MockIcosiaServer:
     stay_queued: bool = False
     fail_first_command_busy: bool = False
     fail_session_start: bool = False
+    reject_ws_handshake: bool = False
     hold_speech_done: bool = False
     delete_delay_s: float = 0.0
 
@@ -240,6 +241,8 @@ class _MockIcosiaServer:
         return web.json_response({"id": request.match_info["session_id"], "keepalive": True})
 
     async def _handle_ws(self, request: web.Request) -> web.StreamResponse:
+        if self.reject_ws_handshake:
+            return web.Response(status=401, text="Unauthorized")
         if request.headers.get("Authorization") != f"Bearer {self.expected_api_key}":
             return web.Response(status=401, text="Unauthorized")
         if "icosia.v1" not in request.headers.get("Sec-WebSocket-Protocol", ""):
@@ -673,6 +676,31 @@ async def test_startup_failure_rolls_back_queued_and_ws_sessions(
     finally:
         await avatar_ws.aclose()
         await server_ws.stop()
+
+    # 3. Rejected WS handshake strips auth headers from error and cleans up allocated session
+    server_hs = _MockIcosiaServer(reject_ws_handshake=True)
+    base_url_hs = await server_hs.start()
+    avatar_hs = AvatarSession(
+        api_key=server_hs.expected_api_key,
+        base_url=base_url_hs,
+        keepalive_interval_s=0,
+    )
+    try:
+        with pytest.raises(IcosiaError, match="HTTP 401") as hs_err:
+            await avatar_hs.start(
+                _FakeAgentSession(),  # type: ignore[arg-type]
+                fake_room,  # type: ignore[arg-type]
+                livekit_url="wss://example.livekit.cloud",
+                livekit_api_key=lk_key,
+                livekit_api_secret=lk_secret,
+            )
+        assert server_hs.expected_api_key not in repr(hs_err.value)
+        assert hs_err.value.__cause__ is None
+        assert server_hs.active_sessions == {}
+        assert any(m == "DELETE" and p == "/v1/sessions/sess_1" for m, p, _ in server_hs.requests)
+    finally:
+        await avatar_hs.aclose()
+        await server_hs.stop()
 
 
 @pytest.mark.unit

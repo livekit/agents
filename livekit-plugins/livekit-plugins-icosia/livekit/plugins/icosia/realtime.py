@@ -84,12 +84,17 @@ class IcosiaRealtimeController:
         self._closed = False
         http_session = await self._client._get_session()
         url = self._client.ws_url_for_session(self.session_id)
-        self._ws = await http_session.ws_connect(
-            url,
-            protocols=("icosia.v1",),
-            headers={"Authorization": f"Bearer {self._client.api_key}"},
-            heartbeat=20.0,
-        )
+        try:
+            self._ws = await http_session.ws_connect(
+                url,
+                protocols=("icosia.v1",),
+                headers={"Authorization": f"Bearer {self._client.api_key}"},
+                heartbeat=20.0,
+            )
+        except aiohttp.ClientResponseError as exc:
+            raise IcosiaError(
+                f"ICOSIA control WebSocket handshake failed (HTTP {exc.status})"
+            ) from None
         self._reader_task = asyncio.create_task(self._read_loop())
 
     async def _read_loop(self) -> None:
