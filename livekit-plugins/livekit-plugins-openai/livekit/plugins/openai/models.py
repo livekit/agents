@@ -2,10 +2,19 @@ from dataclasses import dataclass
 from typing import Literal, TypedDict
 
 from livekit.agents.llm._realtime.openai_types import RealtimeModels as RealtimeModels
-from openai.types import AudioModel
 
-# AudioModel covers the transcriptions endpoint; these two are served only over realtime
-STTModels = AudioModel | Literal["gpt-live-transcribe", "gpt-realtime-whisper"]
+# gpt-live-transcribe and gpt-realtime-whisper are served only over realtime
+STTModels = Literal[
+    "gpt-transcribe",
+    "gpt-live-transcribe",
+    "gpt-realtime-whisper",
+    # Deprecated: OpenAI shuts these down on 2027-02-26.
+    "gpt-4o-transcribe",
+    "gpt-4o-mini-transcribe",
+    "gpt-4o-mini-transcribe-2025-12-15",
+    "gpt-4o-transcribe-diarize",
+    "whisper-1",
+]
 TTSModels = Literal["tts-1", "tts-1-hd", "gpt-4o-mini-tts"]
 TTSVoices = Literal[
     "alloy",
