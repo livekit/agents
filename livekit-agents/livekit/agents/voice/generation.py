@@ -4,7 +4,14 @@ import asyncio
 import functools
 import json
 import time
-from collections.abc import AsyncIterable, Callable, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    Callable,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
@@ -56,6 +63,8 @@ class _LLMGenerationData:
     function_ch: aio.Chan[llm.FunctionCall]
     generated_text: str = ""
     generated_functions: list[llm.FunctionCall] = field(default_factory=list)
+    text_len_before_call: dict[str, int] = field(default_factory=dict)
+    """``FunctionCall.id`` -> length of the text generated up to that call"""
     generated_extra: dict[str, Any] = field(default_factory=dict)
     id: str = field(default_factory=lambda: utils.shortuuid("item_"))
     started_fut: asyncio.Future[None] = field(default_factory=asyncio.Future)
@@ -335,6 +344,10 @@ async def _llm_inference_task(
                             extra=tool.extra or {},
                         )
                         data.generated_functions.append(fnc_call)
+                        # text in the call's own chunk counts as before it; the space after the
+                        # last sentence doesn't, since it can be released with the next one
+                        text_before = data.generated_text + (chunk.delta.content or "")
+                        data.text_len_before_call[fnc_call.id] = len(text_before.rstrip())
                         function_ch.send_nowait(fnc_call)
 
                 if chunk.delta.extra:
@@ -844,6 +857,56 @@ async def forward_generation(
         return out
     finally:
         await utils.aio.cancel_and_wait(*forward_tasks)
+
+
+class _ToolCallHold:
+    """Holds a reply's tool calls until the text generated before them is released.
+
+    Used when the text is checked sentence by sentence: a call runs once every sentence
+    before it was let through, and is dropped if the reply ends before that.
+    """
+
+    def __init__(self) -> None:
+        self._released_len = 0
+        self._unchecked = False
+        self._closed = False
+        self._changed = asyncio.Event()
+
+    def release(self, text: str) -> None:
+        """``text``, the next part of the reply, was let through."""
+        self._released_len += len(text)
+        self._changed.set()
+
+    def release_all(self) -> None:
+        """The text isn't checked, so no call has to wait."""
+        self._unchecked = True
+        self._changed.set()
+
+    def close(self) -> None:
+        """No more text will be released."""
+        self._closed = True
+        self._changed.set()
+
+    async def _wait_released(self, text_len: int) -> bool:
+        while not self._unchecked and self._released_len < text_len:
+            if self._closed:
+                return False
+            self._changed.clear()
+            await self._changed.wait()
+        return True
+
+    async def filter(
+        self, data: _LLMGenerationData, *, speech_id: str
+    ) -> AsyncGenerator[llm.FunctionCall, None]:
+        async for fnc_call in data.function_ch:
+            # calls the LLM didn't make have no text before them
+            if await self._wait_released(data.text_len_before_call.get(fnc_call.id, 0)):
+                yield fnc_call
+                continue
+            logger.debug(
+                "dropped a tool call, the text before it was not released",
+                extra={"function": fnc_call.name, "speech_id": speech_id},
+            )
 
 
 @dataclass
