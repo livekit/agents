@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -86,3 +87,49 @@ async def test_cancelled_aclose_keeps_thinking_sounds() -> None:
     release.set()
     player._play_tasks.remove(slow)
     await player.aclose()
+
+
+@pytest.mark.asyncio
+async def test_aclose_unpublishes_only_its_own_track() -> None:
+    player, _session = await _started_player()
+    room = player._room
+    unpublish = AsyncMock()
+    room.local_participant.unpublish_track = unpublish
+
+    own = SimpleNamespace(name="background_audio", sid="TR_own")
+    unrelated = SimpleNamespace(name="background_audio", sid="TR_other")
+    player.publication = own  # type: ignore[assignment]
+    room.local_participant.track_publications = {"TR_own": own, "TR_other": unrelated}
+
+    await player.aclose()
+
+    unpublish.assert_awaited_once_with("TR_own")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "publication,track_publications",
+    [
+        # own SID no longer published (already unpublished): nothing to do
+        (
+            SimpleNamespace(name="background_audio", sid="TR_gone"),
+            {"TR_other": SimpleNamespace(name="background_audio", sid="TR_other")},
+        ),
+        # never published
+        (None, {"TR_other": SimpleNamespace(name="background_audio", sid="TR_other")}),
+    ],
+)
+async def test_aclose_without_own_publication_unpublishes_nothing(
+    publication: object, track_publications: dict[str, object]
+) -> None:
+    player, _session = await _started_player()
+    room = player._room
+    unpublish = AsyncMock()
+    room.local_participant.unpublish_track = unpublish
+
+    player.publication = publication  # type: ignore[assignment]
+    room.local_participant.track_publications = track_publications
+
+    await player.aclose()
+
+    unpublish.assert_not_awaited()

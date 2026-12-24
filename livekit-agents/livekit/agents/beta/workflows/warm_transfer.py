@@ -210,7 +210,9 @@ class WarmTransferTask(AgentTask[WarmTransferResult]):
         if self._hold_audio is not None:
             await self._background_audio.start(room=self._caller_room)
             if self.done():
-                # cancelled while the hold player was starting
+                # cancelled while the hold player was starting: on_exit may have run
+                # before start() returned, so close it here as well
+                await self._background_audio.aclose()
                 return
             self._hold_audio_handle = self._background_audio.play(self._hold_audio, loop=True)
 
@@ -244,6 +246,13 @@ class WarmTransferTask(AgentTask[WarmTransferResult]):
 
         finally:
             await utils.aio.cancel_and_wait(dial_human_agent_task)
+
+    async def on_exit(self) -> None:
+        if self._hold_audio_handle:
+            self._hold_audio_handle.stop()
+            self._hold_audio_handle = None
+        # stop the mixer and release the native audio source/mixer, and unpublish the track
+        await self._background_audio.aclose()
 
     @function_tool(flags=ToolFlag.IGNORE_ON_ENTER)
     async def connect_to_caller(self) -> None:

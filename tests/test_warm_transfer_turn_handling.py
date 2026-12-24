@@ -308,3 +308,79 @@ async def test_cancel_before_the_transfer_starts_completes_it() -> None:
     task.cancel()
 
     assert task.done()
+
+
+# -- the hold player is released when the transfer exits
+
+
+class _FakeBackgroundAudio:
+    def __init__(self) -> None:
+        self.started = False
+        self.played = 0
+        self.closed = 0
+        self.handle = Mock(name="hold-audio-handle")
+        self.start_gate: asyncio.Event | None = None
+        self.starting = asyncio.Event()
+
+    async def start(self, *, room: Any) -> None:
+        self.started = True
+        self.starting.set()
+        if self.start_gate is not None:
+            await self.start_gate.wait()
+
+    def play(self, audio: Any, *, loop: bool = False) -> Mock:
+        self.played += 1
+        return self.handle
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+
+def _use_fake_background_audio(
+    monkeypatch: pytest.MonkeyPatch, player: _FakeBackgroundAudio
+) -> None:
+    monkeypatch.setattr(warm_transfer, "BackgroundAudioPlayer", lambda *a, **k: player)
+    monkeypatch.setattr(
+        warm_transfer, "get_job_context", lambda: SimpleNamespace(room=Mock(name="caller-room"))
+    )
+
+
+@pytest.mark.asyncio
+async def test_background_audio_is_closed_when_the_transfer_exits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    player = _FakeBackgroundAudio()
+    _use_fake_background_audio(monkeypatch, player)
+
+    async def fail_dial(self: WarmTransferTask) -> None:
+        raise RuntimeError("sip unavailable")
+
+    monkeypatch.setattr(WarmTransferTask, "_dial_human_agent", fail_dial)
+    task = create_task("sip")
+
+    await task.on_enter()
+    assert player.started
+    assert player.played == 1
+    assert player.handle.stop.call_count == 1  # _set_result stops the hold audio
+
+    await task.on_exit()
+    assert player.closed == 1
+
+
+@pytest.mark.asyncio
+async def test_background_audio_is_closed_when_cancelled_while_starting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    player = _FakeBackgroundAudio()
+    player.start_gate = asyncio.Event()
+    _use_fake_background_audio(monkeypatch, player)
+    task = create_task("sip")
+
+    enter = asyncio.create_task(task.on_enter())
+    await player.starting.wait()
+    task.cancel()  # exits while start() is still in flight
+    player.start_gate.set()
+    await asyncio.wait_for(enter, timeout=5)
+
+    assert player.played == 0
+    assert player.closed == 1
