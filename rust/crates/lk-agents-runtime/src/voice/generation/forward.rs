@@ -283,10 +283,9 @@ impl Pump<'_> {
             }
             (SegmentRoute::CallerFrames, Voice::Frames(frames), Some(out)) => {
                 let words = drain_segment_text(&mut self.rx, first, text_out).await;
-                let mut segment = Frames { shared, acc: self.acc, rx: frames };
+                let mut segment = Frames { shared, acc: self.acc, rx: frames, text: words.text };
                 perform_audio_forwarding(shared, self.handle, Some(out), &mut segment)
                     .await
-                    .map(|heard| Heard { text: words.text, ..heard })
                     .map_err(|failed| failed.error)
             }
             (SegmentRoute::Text, _, _) => {
@@ -382,6 +381,7 @@ struct Frames<'a> {
     shared: &'a Arc<SessionShared>,
     acc: &'a mut TurnAccumulator,
     rx: &'a mut mpsc::Receiver<AudioFrame>,
+    text: String,
 }
 
 impl Segment for Frames<'_> {
@@ -394,7 +394,7 @@ impl Segment for Frames<'_> {
     }
 
     fn text(&self) -> String {
-        String::new()
+        self.text.clone()
     }
 }
 
