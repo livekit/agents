@@ -352,17 +352,19 @@ def _keyterms_extra_for_model(
 
     if key == "additional_vocab":
         # keep existing entries as-is (they may carry sounds_like etc.); append new session terms
-        existing = list(extra_kwargs.get(key, []))
-        seen = {v["content"] for v in existing}
+        existing_vocab = list(extra_kwargs.get(key) or [])
+        seen = {v["content"] for v in existing_vocab}
         additions = set(session_keyterms) - seen
-        return {key: existing + [{"content": term} for term in additions]}
+        return {key: existing_vocab + [{"content": term} for term in additions]}
 
     # deepgram's keyterm may be a bare string; wrap it so it isn't splat char-by-char
-    existing = extra_kwargs.get(key, [])
-    if isinstance(existing, str):
-        existing = [existing]
-    if key == "custom_vocabulary" and existing is None:
-        existing = []
+    raw_existing = extra_kwargs.get(key)
+    if raw_existing is None:
+        existing: list[Any] = []
+    elif isinstance(raw_existing, str):
+        existing = [raw_existing]
+    else:
+        existing = list(raw_existing)
     limits = _BOUNDED_KEYTERM_LIMITS.get(_provider_for_model(model) or "")
     if limits is not None:
         # configured terms take precedence; session terms fill what room is left
