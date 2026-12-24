@@ -91,6 +91,7 @@ from .keyterm_detection import (
 from .recorder_io import RecorderIO
 from .recorder_io.recorder_io import _validate_bit_rate
 from .remote_session import RoomSessionTransport, SessionHost, SessionTransport
+from .room_io import RoomOptions
 from .run_result import RunOutputOptions, RunResult, _RunSuspension
 from .speech_handle import InputDetails, SpeechHandle
 from .tool_executor import ToolHandlingOptions, _resolve_async_tool_options
@@ -1143,6 +1144,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     room_options.text_output = False
 
                 self._room_io = room_io.RoomIO(room=room, agent_session=self, options=room_options)
+                if self._can_use_room_media(agent, room_options):
+                    self._room_io._use_room_media()
                 # passed, not made current: RoomIO's tasks live for the whole session
                 await self._room_io.start(trace_context=self._session_start_context)
 
@@ -2013,6 +2016,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         # reject before touching state: a failed handoff would leave turns blocked
         if agent._activity is not None and agent._activity is not self._activity:
             raise RuntimeError("cannot update agent: the agent is already running")
+        if refusal := self._handoff_refusal(agent):
+            raise RuntimeError(refusal)
 
         self._agent = agent
 
@@ -2115,6 +2120,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     "session is closing; skipping agent start", extra={"agent_id": agent.id}
                 )
                 return
+            if new_activity == "start" and (refusal := self._handoff_refusal(agent)):
+                raise RuntimeError(refusal)
 
             # _update_activity is called directly sometimes, update for redundancy
             self._agent = agent
@@ -2556,6 +2563,58 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 speech_timestamp=last_speaking_time,
             ),
         )
+
+    def _room_media_model(self, agent: Agent) -> llm.DuplexModel | None:
+        """The agent's model, if it can take the caller's media from the room itself."""
+        model = agent.llm if is_given(agent.llm) else self.llm
+        if (
+            isinstance(model, llm.DuplexRealtimeAdapter)
+            and model.duplex_model._supports_room_media()
+        ):
+            return model.duplex_model
+        return None
+
+    def _handoff_refusal(self, agent: Agent) -> str | None:
+        """Why ``agent`` can't take the call over, if it can't.
+
+        Where the media goes is settled when the session starts, so once it goes from the room to
+        the model, an agent that needs it in this process would neither hear nor speak.
+        """
+        if (
+            self._room_io is None
+            or self._room_io.media is None
+            or self._room_media_model(agent) is not None
+        ):
+            return None
+        return (
+            f"cannot hand off to {agent.label}: its model needs the caller's audio in the agent, "
+            "but the session started with a model that takes it from the room; pass "
+            "room_media=False to that first model"
+        )
+
+    def _can_use_room_media(self, agent: Agent, options: RoomOptions) -> bool:
+        """Whether the model can take the caller's media from the room itself.
+
+        Anything that needs the media in this process keeps it on the usual path.
+        """
+        if self._room_media_model(agent) is None:
+            return False
+        audio_in = options.get_audio_input_options()
+        reason = None
+        custom = (self._input.audio, self._input.video, self._output.audio)
+        if any(io is not None for io in custom):
+            reason = "a custom audio or video input, or audio output, is set"
+        elif audio_in is None or options.get_audio_output_options() is None:
+            reason = "room audio is turned off"
+        elif audio_in.noise_cancellation is not None:
+            reason = "noise cancellation runs in the agent"
+        if reason is not None:
+            logger.info(
+                "room_media is not used; the model's media goes through the agent",
+                extra={"reason": reason},
+            )
+            return False
+        return True
 
     def _on_audio_enabled_changed(self, enabled: bool) -> None:
         """End user speaking state when audio is disabled by default."""

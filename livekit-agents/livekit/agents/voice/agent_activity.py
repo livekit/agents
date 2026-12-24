@@ -1346,6 +1346,9 @@ class AgentActivity(RecognitionHooks):
                     not self._rt_turn_detection_enabled
                     and self.llm.capabilities.can_disable_turn_detection
                 )
+                if (duplex_model := self._session._room_media_model(self._agent)) is not None:
+                    room_io = self._session._room_io
+                    duplex_model._room_media = room_io.media if room_io is not None else None
                 self._rt_session = self.llm.session(turn_detection_disabled=turn_detection_disabled)
                 logger.debug("created realtime session")
 
