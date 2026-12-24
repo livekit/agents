@@ -19,7 +19,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from livekit import rtc
-from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError
+from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, APITimeoutError
 from livekit.agents.stt import SpeechEvent, SpeechEventType
 from livekit.plugins import zoom_ai
 from livekit.plugins.zoom_ai import stt as zoom_stt
@@ -708,13 +708,19 @@ def test_rejects_an_unknown_mode_or_url() -> None:
 def test_plaintext_urls_warn_except_for_localhost(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING):
         zoom_ai.STT(api_key=API_KEY, base_url="http://scribe.example.com/x")
-    warned = [r.getMessage() for r in caplog.records if "not encrypted" in r.getMessage()]
+    warned = [
+        r.getMessage()
+        for r in caplog.records
+        if "endpoint uses an unencrypted transport" in r.getMessage()
+    ]
     assert len(warned) == 3  # base_url, and the live_url and fast_url derived from it
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         zoom_ai.STT(api_key=API_KEY, base_url="http://localhost:8080/x")
         zoom_ai.STT(api_key=API_KEY)
-    assert not [r for r in caplog.records if "not encrypted" in r.getMessage()]
+    assert not [
+        r for r in caplog.records if "endpoint uses an unencrypted transport" in r.getMessage()
+    ]
 
 
 async def test_live_empty_final_closes_the_turn_without_a_transcript(scribe, http) -> None:
@@ -920,6 +926,39 @@ async def test_live_reconnects_when_the_session_ends(
     assert fake.sessions[1].controls == [{"type": "session.close"}]
 
 
+async def test_live_missing_session_closed_fails_within_the_final_response_budget(
+    http,
+) -> None:
+    """Scribe ends a session.close with session.closed; without it the drain times out."""
+
+    async def ignore_close(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(protocols=("live-asr",))
+        await ws.prepare(request)
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.TEXT and json.loads(msg.data)["type"] == (
+                "session.update"
+            ):
+                await ws.send_json({"type": "session.updated"})
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/live", ignore_close)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        url = str(server.make_url("/live")).replace("http://", "ws://")
+        stt = make_stt(http, (url, "http://localhost/transcribe"))
+        stream = stt.stream(
+            conn_options=APIConnectOptions(max_retry=0, timeout=5, final_response_timeout=0.2)
+        )
+        started = time.monotonic()
+        with pytest.raises(APITimeoutError):
+            await run_stream(stream, frames(0.1))
+        assert time.monotonic() - started < 2
+    finally:
+        await server.close()
+
+
 async def test_live_rejected_settings_are_not_retried(
     scribe, http, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -939,7 +978,7 @@ async def test_live_rejected_settings_are_not_retried(
     assert exc.value.retryable is False
     assert exc.value.request_id == fake.sessions[0].headers["x-zm-trackingid"]
     assert len(fake.sessions) == 1  # a new session would be rejected the same way
-    assert "Zoom Scribe Live error invalid_config (non-fatal" in caplog.text
+    assert any(getattr(r, "error_code", None) == "invalid_config" for r in caplog.records)
 
 
 async def test_live_non_fatal_error_keeps_the_session(
@@ -959,8 +998,8 @@ async def test_live_non_fatal_error_keeps_the_session(
     assert any(e.type == SpeechEventType.FINAL_TRANSCRIPT for e in events)
     assert len(fake.sessions) == 1
     # Scribe's message stays out of the log text, under the lk.pii key telemetry filters.
-    [record] = [r for r in caplog.records if "error audio_gap (non-fatal" in r.getMessage()]
-    assert fake.sessions[0].headers["x-zm-trackingid"] in record.getMessage()
+    [record] = [r for r in caplog.records if getattr(r, "error_code", None) == "audio_gap"]
+    assert record.tracking_id == fake.sessions[0].headers["x-zm-trackingid"]
     assert "late audio" not in record.getMessage()
     assert record.__dict__["lk.pii.message"] == "late audio"
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from importlib import import_module
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -44,6 +45,64 @@ def llm_stream():
         stream._llm = mock_llm
         stream._model = "gemini-2.0-flash"
     return stream
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("backend", "selection"),
+    [
+        ("httpx2", "default"),
+        ("httpx", "environment"),
+        ("httpx", "sync_client"),
+        ("httpx2", "async_client"),
+        ("httpx2", "transport"),
+    ],
+)
+async def test_stream_uses_transport_from_selected_http_backend(
+    monkeypatch: pytest.MonkeyPatch, backend: str, selection: str
+) -> None:
+    monkeypatch.delenv("GOOGLE_GENAI_HTTP_CLIENT", raising=False)
+    if selection == "environment":
+        monkeypatch.setenv("GOOGLE_GENAI_HTTP_CLIENT", backend)
+
+    http = pytest.importorskip(backend)
+    core = import_module("httpcore2" if backend == "httpx2" else "httpcore")
+    requests = []
+
+    async def handle_request(self, request):
+        requests.append(request)
+        return core.Response(
+            200,
+            headers=[(b"content-type", b"text/event-stream")],
+            content=(
+                b'data: {"candidates":[{"content":{"role":"model",'
+                b'"parts":[{"text":"hello"}]}}]}\n\n'
+            ),
+        )
+
+    monkeypatch.setattr(core.AsyncConnectionPool, "handle_async_request", handle_request)
+    http_options = types.HttpOptions()
+    if selection == "async_client":
+        http_options.httpx_async_client = http.AsyncClient(transport=http.AsyncHTTPTransport())
+    elif selection == "transport":
+        http_options.async_client_args = {"transport": http.AsyncHTTPTransport()}
+    if selection == "sync_client":
+        http_options.httpx_client = http.Client()
+
+    original_async_args = dict(http_options.async_client_args or {})
+    model = LLM(api_key="test", http_options=http_options)
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content="hi")
+    stream = model.chat(
+        chat_ctx=chat_ctx,
+        conn_options=APIConnectOptions(max_retry=0),
+    )
+    async with stream:
+        chunks = [chunk async for chunk in stream]
+
+    assert len(requests) == 1
+    assert any(chunk.delta and chunk.delta.content == "hello" for chunk in chunks)
+    assert (http_options.async_client_args or {}) == original_async_args
 
 
 class TestParsePartFunctionCall:

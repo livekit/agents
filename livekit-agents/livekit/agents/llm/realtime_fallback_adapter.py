@@ -49,6 +49,7 @@ _SOFT_CAPABILITIES = (
     "user_transcription",
     "manual_function_calls",
     "auto_tool_reply_generation",
+    "eager_tool_outputs",
     "mutable_chat_context",
     "mutable_instructions",
     "mutable_tools",
@@ -66,6 +67,11 @@ _FORWARDED_EVENTS: tuple[EventTypes, ...] = (
     "session_reconnected",
     "metrics_collected",
     "remote_item_added",
+)
+
+_EVENTS_REPORTED_WHILE_CLOSING: tuple[EventTypes, ...] = (
+    "metrics_collected",
+    "input_audio_transcription_completed",
 )
 
 
@@ -225,6 +231,16 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
             child.off(extra_event, forwarder)
         child.off("error", self._on_child_error)
 
+    async def _close_child(self, child: RealtimeSession) -> None:
+        self._unbind(child)
+        for event in _EVENTS_REPORTED_WHILE_CLOSING:
+            child.on(event, self._forwarders[event])
+        try:
+            await child.aclose()
+        finally:
+            for event in _EVENTS_REPORTED_WHILE_CLOSING:
+                child.off(event, self._forwarders[event])
+
     def on(
         self,
         event: EventTypes | str,
@@ -324,12 +340,6 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
                 except Exception:
                     logger.debug("failed to interrupt the agent before swap", exc_info=True)
 
-            # replay the agent chat context (what the user heard); fall back to the child's when unbound
-            if self._agent_session is not None:
-                chat_ctx = self._agent_session.current_agent.chat_ctx
-            else:
-                chat_ctx = self._active.chat_ctx
-
             # bring up a fresh child on ``index``; on failure clean it up, cool it down, and
             # return the error so the caller can try the next model
             async def _bring_up(index: int) -> Exception | None:
@@ -348,18 +358,22 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
                     return None
                 except Exception as e:
                     logger.exception("failed to start realtime model on swap, trying next")
-                    self._unbind(self._active)
                     with contextlib.suppress(Exception):
-                        await self._active.aclose()
+                        await self._close_child(self._active)
                     self._set_available(index, False)
                     return e
 
             self._swapping = True
             try:
                 # close the old child; best-effort since the provider may already be dead
-                self._unbind(self._active)
                 with contextlib.suppress(Exception):
-                    await self._active.aclose()
+                    await self._close_child(self._active)
+
+                # replay the agent chat context (what the user heard); fall back to the child's when unbound
+                if self._agent_session is not None:
+                    chat_ctx = self._agent_session.current_agent.chat_ctx
+                else:
+                    chat_ctx = self._active.chat_ctx
 
                 # cascade to further models if one fails to start
                 error = await _bring_up(target_index)
@@ -388,11 +402,15 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
             # a swap is a reconnect from the caller's perspective
             self.emit("session_reconnected", RealtimeSessionReconnectedEvent())
 
-            # re-issue the interrupted reply on the new session
+            # re-issue the interrupted reply on the new session; AMD rejects direct replies,
+            # so its next turn decides the reply instead
             if (
                 was_speaking
                 and self._adapter._regenerate_on_swap
                 and self._agent_session is not None
+                and not (
+                    (turn_hooks := self._agent_session._turn_hooks) and turn_hooks.gates_replies
+                )
             ):
                 self._agent_session.generate_reply()
 
@@ -426,6 +444,9 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
     async def update_tools(self, tools: list[Tool]) -> None:
         self._tools = tools
         await self._active.update_tools(tools)
+
+    async def _send_unheard_results_note(self, chat_ctx: ChatContext, note: str) -> None:
+        await self._active._send_unheard_results_note(chat_ctx, note)
 
     def update_options(self, *, tool_choice: NotGivenOr[ToolChoice | None] = NOT_GIVEN) -> None:
         self._tool_choice = tool_choice
@@ -494,5 +515,4 @@ class _FallbackRealtimeSession(RealtimeSession[str]):
         # cancel an in-flight swap first, else its fresh child would leak past aclose
         if self._swap_task is not None:
             await aio.cancel_and_wait(self._swap_task)
-        self._unbind(self._active)
-        await self._active.aclose()
+        await self._close_child(self._active)

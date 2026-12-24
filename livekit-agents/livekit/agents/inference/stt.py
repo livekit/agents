@@ -7,7 +7,7 @@ import json
 import os
 import weakref
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar, cast, overload
 from urllib.parse import urlencode
@@ -24,6 +24,7 @@ from .._exceptions import (
     APIStatusError,
     APITimeoutError,
 )
+from .._token_mode import token_mode_token
 from ..language import LanguageCode
 from ..log import logger
 from ..types import (
@@ -34,8 +35,11 @@ from ..types import (
     TimedString,
 )
 from ..utils import is_given
+from ..utils.aio.websocket import WebSocketCloseError
 from ._utils import (
     HEADER_SESSION_ID,
+    RegionRestriction,
+    _resolve_region_restrictions,
     create_access_token,
     create_api_error_from_response,
     get_default_inference_url,
@@ -45,10 +49,11 @@ from ._utils import (
 if TYPE_CHECKING:
     from ..voice.events import ConversationItemAddedEvent
 
-FINALIZATION_TIMEOUT = 30.0
 FINAL_TRANSCRIPT_INACTIVITY_TIMEOUT = 3.0
 HANDOFF_TIMEOUT = 10.0
 _STT_CLOSE_TIMEOUT = 0.1
+# how long a failed finalize write waits for the gateway's own close
+_STOP_WRITE_GRACE = 0.1
 _T = TypeVar("_T")
 
 DeepgramModels = Literal[
@@ -86,8 +91,14 @@ SpeechmaticsModels = Literal[
     "speechmatics/linden-1",
 ]
 InworldModels = Literal["inworld/inworld-stt-1",]
-GoogleModels = Literal["google/gemini-3.5-transcribe-live",]
+GoogleModels = Literal[
+    "google/gemini-transcribe-live-1",
+    "google/gemini-3.5-transcribe-live",
+]
 OpenAIModels = Literal["openai/gpt-live-transcribe",]
+MetaModels = Literal["meta/muse-voice-transcribe-1.0",]
+MicrosoftModels = Literal["microsoft/mai-transcribe-2-streaming",]
+FishAudioModels = Literal["fishaudio/transcribe-stream-2",]
 
 
 class CartesiaOptions(TypedDict, total=False):
@@ -153,6 +164,7 @@ class AssemblyaiOptions(TypedDict, total=False):
     format_turns: bool  # default: False
     end_of_turn_confidence_threshold: float  # default: 0.01
     min_end_of_turn_silence_when_confident: int  # default: 0
+    min_turn_silence: int  # current name of min_end_of_turn_silence_when_confident
     max_turn_silence: int  # default: not specified
     keyterms_prompt: list[str]  # default: not specified
     language_detection: bool
@@ -163,7 +175,7 @@ class AssemblyaiOptions(TypedDict, total=False):
     previous_context_n_turns: int  # prior turns carried as context; 0 disables (u3-rt-pro only)
     voice_focus: Literal["near-field", "far-field"]  # isolate primary voice (u3-rt-pro only)
     voice_focus_threshold: float  # background suppression strength (u3-rt-pro only)
-    mode: Literal["min_latency", "balanced", "max_accuracy"]  # accuracy/latency preset (u3-rt-pro)
+    mode: Literal["min_latency", "balanced", "max_accuracy", "manual"]  # manual requires U3.7
 
 
 class SpeechmaticsOptions(TypedDict, total=False):
@@ -208,7 +220,7 @@ class GoogleOptions(TypedDict, total=False):
     # empty list, to let the model detect the language itself.
     # https://ai.google.dev/gemini-api/docs/live-api/live-transcribe
     language_codes: list[str]  # BCP-47 codes, e.g. ["en-US", "es-ES"]
-    custom_vocabulary: list[str]  # up to 1000 terms that bias recognition
+    custom_vocabulary: list[str]  # up to 1000 terms, each 1 to 200 characters
 
 
 class OpenAIOptions(TypedDict, total=False):
@@ -221,12 +233,54 @@ class OpenAIOptions(TypedDict, total=False):
     noise_reduction: Literal["near_field", "far_field"]
 
 
+class MetaOptions(TypedDict, total=False):
+    """Options for ``meta/muse-voice-transcribe-1.0``, passed as ``extra_kwargs``.
+
+    The service rejects any key not listed here.
+
+    Attributes:
+        keywords: Terms that bias recognition. Up to 1000 terms, each up to 200 characters.
+        language_bias: Languages the audio is expected to contain, as codes (``"es"``) or
+            names. Up to 25 languages.
+        diarize: Label each final transcript with a speaker (``"A"``, ``"B"``, ...).
+            A speaker change ends the turn.
+    """
+
+    keywords: list[str]
+    language_bias: list[str]
+    diarize: bool
+
+
+class FishAudioOptions(TypedDict, total=False):
+    """Options for ``fishaudio/transcribe-stream-2``, passed as ``extra_kwargs``.
+
+    The gateway rejects any key not listed here.
+
+    Attributes:
+        turn_detection_mode: How Fish ends a turn. ``"auto"`` (default) uses Fish's
+            end-of-turn model; ``"vad"`` ends on silence.
+        eager_eot: Send a preflight transcript when the turn has probably ended. ``"auto"``
+            mode only. Defaults to True.
+        silence_timeout_ms: Silence that ends a turn: 3000-60000 in ``"auto"`` mode,
+            300-60000 in ``"vad"`` mode.
+        tag_audio_events: Keep sound tags such as ``[laughter]`` in transcripts.
+            Defaults to False.
+        keyterms: Terms that bias recognition. Up to 100 terms, each 1 to 32 characters.
+    """
+
+    turn_detection_mode: Literal["auto", "vad"]
+    eager_eot: bool
+    silence_timeout_ms: int
+    tag_audio_events: bool
+    keyterms: list[str]
+
+
 # Diarization is requested via different extra_kwargs keys across
 # providers. Keep this list in one place so adding a new provider is a
 # single-line change and there's no divergence between __init__ and
 # update_options capability inference.
 _DIARIZATION_EXTRA_KEYS: tuple[str, ...] = (
-    "diarize",  # Deepgram, xAI
+    "diarize",  # Deepgram, xAI, Meta
     "speaker_labels",  # AssemblyAI
     "diarization",  # Speechmatics
 )
@@ -258,9 +312,22 @@ def _keyterms_key_for_model(model: NotGivenOr[str]) -> str | None:
         return "keyterm"
     if model.startswith("assemblyai/"):
         return "keyterms_prompt"
-    if _is_openai_model(model):
+    if model.startswith("google/"):
+        return "custom_vocabulary"
+    if _is_openai_model(model) or model.startswith("meta/"):
         return "keywords"
+    if model.startswith("fishaudio/"):
+        return "keyterms"
     return None
+
+
+# (max terms, min chars, max chars) the gateway enforces per provider; a session whose
+# keyterms break them is refused.
+_BOUNDED_KEYTERM_LIMITS: dict[str, tuple[int, int, int]] = {
+    "google": (1000, 1, 200),
+    "meta": (1000, 0, 200),
+    "fishaudio": (100, 1, 32),
+}
 
 
 def _keyterms_extra_for_model(
@@ -268,12 +335,13 @@ def _keyterms_extra_for_model(
     *,
     extra_kwargs: dict[str, Any] | None = None,
     session_keyterms: list[str] | None = None,
+    warn: bool = False,
 ) -> dict[str, Any] | None:
     """Return the provider's keyterm ``extra`` entry: user keyterms (from ``extra_kwargs``)
     merged with the framework ``session_keyterms``.
 
     None if the model has no keyterm prompting, so ``_keyterms_extra_for_model(model) is not
-    None`` is also the capability check.
+    None`` is also the capability check. ``warn`` logs session keyterms that do not fit.
     """
     key = _keyterms_key_for_model(model)
     if key is None:
@@ -293,6 +361,30 @@ def _keyterms_extra_for_model(
     existing = extra_kwargs.get(key, [])
     if isinstance(existing, str):
         existing = [existing]
+    if key == "custom_vocabulary" and existing is None:
+        existing = []
+    limits = _BOUNDED_KEYTERM_LIMITS.get(_provider_for_model(model) or "")
+    if limits is not None:
+        # configured terms take precedence; session terms fill what room is left
+        max_terms, min_chars, max_chars = limits
+        keywords = list(dict.fromkeys(existing))
+        for term in session_keyterms:
+            if len(keywords) >= max_terms:
+                break
+            if term not in keywords and min_chars <= len(term) <= max_chars:
+                keywords.append(term)
+        if warn and (dropped := [t for t in dict.fromkeys(session_keyterms) if t not in keywords]):
+            # counts only: session keyterms come from transcripts
+            logger.warning(
+                "dropped excess or oversized session keyterms; configured keywords take precedence",
+                extra={
+                    "dropped_count": len(dropped),
+                    "session_keyterm_count": len(session_keyterms),
+                    "max_keywords": max_terms,
+                    "max_keyword_chars": max_chars,
+                },
+            )
+        return {key: keywords}
     return {key: list(dict.fromkeys([*existing, *session_keyterms]))}
 
 
@@ -326,10 +418,12 @@ def _drop_ineffective_language_hint(
     del extra_kwargs["language_hint"]
     if warn:
         logger.warning(
-            "removed `language_hint` for model '%s': the gateway applies a hint only in "
-            "'multi' language mode, and this session's language is '%s'",
-            model,
-            language if is_given(language) else "unset",
+            "removed language_hint because the session language is not multi",
+            extra={
+                "model": model,
+                "language": language if is_given(language) else "unset",
+                "expected_language": "multi",
+            },
         )
     return True
 
@@ -372,6 +466,7 @@ _WORD_ALIGNED_MODELS = frozenset(
         "xai/stt-2",
         "speechmatics/enhanced",
         "speechmatics/standard",
+        "fishaudio/transcribe-stream-2",
     }
 )
 
@@ -426,6 +521,11 @@ def _is_openai_model(model: str) -> bool:
     return model == "openai" or model.startswith("openai/")
 
 
+def _is_microsoft_model(model: str) -> bool:
+    # a bare "microsoft" resolves to the provider's default model on the gateway
+    return model == "microsoft" or model.startswith("microsoft/")
+
+
 def _provider_for_model(model: NotGivenOr[STTModels | str]) -> str | None:
     """The provider a model name belongs to (the part before "/"), or None if unknown."""
     if not (is_given(model) and isinstance(model, str)):
@@ -436,14 +536,14 @@ def _provider_for_model(model: NotGivenOr[STTModels | str]) -> str | None:
 def _needs_client_endpointing(model: NotGivenOr[STTModels | str]) -> bool:
     """True for models that finalize a turn only when the client sends session.finalize.
 
-    Speechmatics RT and OpenAI gpt-live-transcribe detect no turns themselves, so without a
-    VAD-driven finalize they return interim transcripts and no finals.
+    Speechmatics RT, OpenAI gpt-live-transcribe and Microsoft MAI-Transcribe detect no turns
+    themselves, so without a VAD-driven finalize they return interim transcripts and no finals.
     """
     if not (is_given(model) and isinstance(model, str)):
         return False
     if model.startswith("speechmatics/"):
         return model != "speechmatics/linden-1"
-    return _is_openai_model(model)
+    return _is_openai_model(model) or _is_microsoft_model(model)
 
 
 def _required_sample_rate(model: NotGivenOr[STTModels | str]) -> int | None:
@@ -453,27 +553,58 @@ def _required_sample_rate(model: NotGivenOr[STTModels | str]) -> int | None:
     return None
 
 
+# AssemblyAI retires these on 2027-02-01 and routes universal-streaming to a model it
+# advises against for voice agents.
+# UPDATE_ALL_INSTANCES(ASSEMBLYAI_RETIRING_STT): livekit-plugins-assemblyai stt.py
+_ASSEMBLYAI_RETIREMENT_DATE = "2027-02-01"
+_DEPRECATED_MODELS: dict[str, str] = {
+    "assemblyai/universal-streaming": "assemblyai/assemblyai-stt-3-7-realtime-agent",
+    "assemblyai/universal-streaming-multilingual": "assemblyai/assemblyai-stt-3-7-realtime-agent",
+    "assemblyai/universal-3-5-pro": "assemblyai/assemblyai-stt-3-7-realtime-agent",
+}
+
+
+def _warn_if_deprecated(model: NotGivenOr[STTModels | str]) -> None:
+    if not (is_given(model) and isinstance(model, str)):
+        return
+    replacement = _DEPRECATED_MODELS.get(model)
+    if replacement is not None:
+        logger.warning(
+            "STT model is deprecated; after its retirement date LiveKit Inference serves it "
+            "with the replacement model, billed at the replacement's price",
+            extra={
+                "model": model,
+                "replacement_model": replacement,
+                "retirement_date": _ASSEMBLYAI_RETIREMENT_DATE,
+                "hint": f"use model='{replacement}'",
+            },
+        )
+
+
 def _warn_if_sample_rate_refused(model: NotGivenOr[STTModels | str], sample_rate: int) -> None:
     required = _required_sample_rate(model)
     if required is not None and sample_rate != required:
         logger.warning(
-            "model %r takes audio only at %d Hz; the gateway will refuse %d Hz",
-            model,
-            required,
-            sample_rate,
+            "model requires a different sample rate; the gateway will reject this audio",
+            extra={
+                "model": model,
+                "expected_sample_rate_hz": required,
+                "actual_sample_rate_hz": sample_rate,
+            },
         )
 
 
 def _resolve_vad_for_model(
     model: NotGivenOr[STTModels | str],
     vad_instance: vad.VAD | None,
+    *,
+    external_endpointing: bool = False,
 ) -> vad.VAD | None:
+    if external_endpointing and _provider_for_model(model) == "assemblyai":
+        return vad_instance
     needs_vad = _needs_client_endpointing(model)
     if vad_instance is not None and not needs_vad:
-        logger.warning(
-            "`vad` will be ignored: model %r handles endpointing server-side.",
-            model,
-        )
+        logger.warning("ignoring vad because the model handles endpointing", extra={"model": model})
         return None
     if needs_vad and vad_instance is None:
         from .vad import VAD
@@ -507,6 +638,9 @@ STTModels = (
     | InworldModels
     | GoogleModels
     | OpenAIModels
+    | MetaModels
+    | MicrosoftModels
+    | FishAudioModels
     | Literal["auto"]  # automatically select a provider based on the language
 )
 STTEncoding = Literal["pcm_s16le"]
@@ -528,6 +662,8 @@ class STTOptions:
     extra_kwargs: dict[str, Any]
     fallback: NotGivenOr[list[FallbackModel]]
     conn_options: NotGivenOr[APIConnectOptions]
+    external_endpointing: bool = False
+    region_restriction: RegionRestriction | None = None
 
 
 class STT(stt.STT):
@@ -545,6 +681,7 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[CartesiaOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None: ...
 
@@ -562,6 +699,7 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[DeepgramOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None: ...
 
@@ -579,6 +717,7 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[DeepgramFluxOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None: ...
 
@@ -596,7 +735,10 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[AssemblyaiOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+        vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
+        external_endpointing: bool = False,
     ) -> None: ...
 
     @overload
@@ -613,6 +755,7 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[XaiOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None: ...
 
@@ -630,6 +773,7 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[SpeechmaticsOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
     ) -> None: ...
@@ -648,6 +792,7 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[InworldOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None: ...
 
@@ -665,6 +810,7 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[GoogleOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
     ) -> None: ...
 
@@ -682,6 +828,64 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[OpenAIOptions] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+        vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        model: MicrosoftModels,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        encoding: NotGivenOr[STTEncoding] = NOT_GIVEN,
+        sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        api_secret: NotGivenOr[str] = NOT_GIVEN,
+        http_session: aiohttp.ClientSession | None = None,
+        extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
+        fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+        vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        model: MetaModels,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        encoding: NotGivenOr[STTEncoding] = NOT_GIVEN,
+        sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        api_secret: NotGivenOr[str] = NOT_GIVEN,
+        http_session: aiohttp.ClientSession | None = None,
+        extra_kwargs: NotGivenOr[MetaOptions] = NOT_GIVEN,
+        fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
+        conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+        vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        model: FishAudioModels,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        base_url: NotGivenOr[str] = NOT_GIVEN,
+        encoding: NotGivenOr[STTEncoding] = NOT_GIVEN,
+        sample_rate: NotGivenOr[int] = NOT_GIVEN,
+        api_key: NotGivenOr[str] = NOT_GIVEN,
+        api_secret: NotGivenOr[str] = NOT_GIVEN,
+        http_session: aiohttp.ClientSession | None = None,
+        extra_kwargs: NotGivenOr[FishAudioOptions] = NOT_GIVEN,
+        fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
     ) -> None: ...
@@ -700,7 +904,10 @@ class STT(stt.STT):
         http_session: aiohttp.ClientSession | None = None,
         extra_kwargs: NotGivenOr[dict[str, Any]] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
+        vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
+        external_endpointing: bool = False,
     ) -> None: ...
 
     def __init__(
@@ -725,10 +932,14 @@ class STT(stt.STT):
             | InworldOptions
             | GoogleOptions
             | OpenAIOptions
+            | MetaOptions
+            | FishAudioOptions
         ] = NOT_GIVEN,
         fallback: NotGivenOr[list[FallbackModelType] | FallbackModelType] = NOT_GIVEN,
+        region_restrictions: RegionRestriction | Sequence[RegionRestriction] | None = None,
         conn_options: NotGivenOr[APIConnectOptions] = NOT_GIVEN,
         vad: NotGivenOr[vad.VAD | None] = NOT_GIVEN,
+        external_endpointing: bool = False,
     ) -> None:
         """Livekit Cloud Inference STT
 
@@ -745,12 +956,19 @@ class STT(stt.STT):
             extra_kwargs (dict, optional): Extra kwargs to pass to the STT model.
             fallback (FallbackModelType, optional): Fallback models - either a list of model names,
                 a list of FallbackModel instances.
+            region_restrictions: Region whose provider endpoints may serve this model, such as
+                ``"eu"``. It also covers fallback models. A request that no endpoint there
+                can serve fails. See :data:`RegionRestriction`.
             conn_options (APIConnectOptions, optional): Connection options for request attempts.
             vad (VAD, optional): External Voice Activity Detector. When provided, each audio
                 frame is forwarded to the VAD and `session.finalize` is sent to the inference
-                gateway on end of speech. Only applicable to models that detect no turns
-                themselves: the Speechmatics RT models (enhanced/standard) and OpenAI
-                gpt-live-transcribe. They get a default VAD when none is passed.
+                gateway on end of speech. Used for Speechmatics RT (enhanced/standard), OpenAI
+                gpt-live-transcribe, Microsoft MAI-Transcribe, and AssemblyAI with `external_endpointing=True`.
+                Speechmatics RT and OpenAI use a default VAD when none is passed.
+            external_endpointing (bool): Let AgentSession's turn handling or a direct call to
+                the stream's `flush()` finalize a turn on AssemblyAI. A supplied `vad` drives
+                finalization instead. Defaults to False. Configure AssemblyAI's own turn
+                detection via `extra_kwargs`, such as `{"mode": "manual"}` for U3.7 Realtime Agent.
         """
         # Infer diarization capability from provider-specific extra_kwargs
         # keys (see _DIARIZATION_EXTRA_KEYS). xAI uses "diarize" (same as
@@ -766,7 +984,10 @@ class STT(stt.STT):
             if is_given(parsed_language) and not is_given(language):
                 language = parsed_language
 
-        vad = _resolve_vad_for_model(model, vad if is_given(vad) else None)
+        configured_vad = vad if is_given(vad) else None
+        vad = _resolve_vad_for_model(
+            model, configured_vad, external_endpointing=external_endpointing
+        )
         resolved_sample_rate = (
             sample_rate
             if is_given(sample_rate)
@@ -780,6 +1001,8 @@ class STT(stt.STT):
         models = [model]
         if is_given(fallback_models):
             models.extend(item["model"] for item in fallback_models)
+        for item in models:
+            _warn_if_deprecated(item)
         aligned_transcript: Literal["word", False] = (
             "word" if all(_aligned_transcript_for_model(item) for item in models) else False
         )
@@ -794,17 +1017,23 @@ class STT(stt.STT):
                 offline_recognize=False,
                 keyterms=_keyterms_extra_for_model(model) is not None,
                 chat_context=_supports_agent_context_carryover(model),
+                manual_flush=external_endpointing
+                and _provider_for_model(model) == "assemblyai"
+                and vad is None,
             ),
         )
 
-        lk_base_url = base_url if is_given(base_url) else get_default_inference_url()
+        region_restriction = _resolve_region_restrictions(region_restrictions)
+        lk_base_url = (
+            base_url if is_given(base_url) else get_default_inference_url(region_restriction)
+        )
 
         lk_api_key = (
             api_key
             if is_given(api_key)
             else os.getenv("LIVEKIT_INFERENCE_API_KEY", os.getenv("LIVEKIT_API_KEY", ""))
         )
-        if not lk_api_key:
+        if not lk_api_key and token_mode_token() is None:
             raise ValueError(
                 "api_key is required, either as argument or set LIVEKIT_API_KEY environmental variable"
             )
@@ -814,7 +1043,7 @@ class STT(stt.STT):
             if is_given(api_secret)
             else os.getenv("LIVEKIT_INFERENCE_API_SECRET", os.getenv("LIVEKIT_API_SECRET", ""))
         )
-        if not lk_api_secret:
+        if not lk_api_secret and token_mode_token() is None:
             raise ValueError(
                 "api_secret is required, either as argument or set LIVEKIT_API_SECRET environmental variable"
             )
@@ -829,11 +1058,14 @@ class STT(stt.STT):
             api_secret=lk_api_secret,
             extra_kwargs=dict(extra_kwargs) if is_given(extra_kwargs) else {},
             fallback=fallback_models,
+            region_restriction=region_restriction,
             conn_options=conn_options if is_given(conn_options) else DEFAULT_API_CONNECT_OPTIONS,
+            external_endpointing=external_endpointing,
         )
 
         self._session = http_session
         self._vad = vad
+        self._configured_vad = configured_vad
         # a default sample rate follows the model; an explicit one is the caller's choice
         self._explicit_sample_rate = is_given(sample_rate)
         self._session_keyterms: list[str] = []  # framework-managed; merged into extra_kwargs
@@ -881,14 +1113,21 @@ class STT(stt.STT):
         *,
         language: NotGivenOr[STTLanguages | str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        extra_headers: NotGivenOr[Mapping[str, str]] = NOT_GIVEN,
     ) -> SpeechStream:
-        """Create a streaming transcription session."""
+        """Create a streaming transcription session.
+
+        Args:
+            extra_headers: Headers sent on every connection, reconnects included.
+                SDK headers win on a shared key.
+        """
         options = self._sanitize_options(language=language)
         stream = SpeechStream(
             stt=self,
             opts=options,
             conn_options=conn_options,
             vad_instance=self._vad,
+            extra_headers=extra_headers if is_given(extra_headers) else None,
         )
         self._streams.add(stream)
         return stream
@@ -912,8 +1151,13 @@ class STT(stt.STT):
                 if is_given(parsed_language) and not is_given(language):
                     language = parsed_language
 
+            _warn_if_deprecated(model)
             self._opts.model = model
-            self._vad = _resolve_vad_for_model(model, self._vad)
+            self._vad = _resolve_vad_for_model(
+                model,
+                self._configured_vad if self._opts.external_endpointing else self._vad,
+                external_endpointing=self._opts.external_endpointing,
+            )
             if not self._explicit_sample_rate:
                 # the default rate follows the model; a live stream's own rate stays
                 # fixed at its creation, but streams created from now on must work
@@ -926,6 +1170,9 @@ class STT(stt.STT):
                 self._capabilities,
                 keyterms=_keyterms_extra_for_model(self._opts.model) is not None,
                 chat_context=_supports_agent_context_carryover(self._opts.model),
+                manual_flush=self._opts.external_endpointing
+                and _provider_for_model(model) == "assemblyai"
+                and self._vad is None,
                 aligned_transcript=(
                     "word" if all(_aligned_transcript_for_model(item) for item in models) else False
                 ),
@@ -948,7 +1195,10 @@ class STT(stt.STT):
         if keyterms == self._session_keyterms:
             return
         keyterm_extra = _keyterms_extra_for_model(
-            self._opts.model, extra_kwargs=self._opts.extra_kwargs, session_keyterms=keyterms
+            self._opts.model,
+            extra_kwargs=self._opts.extra_kwargs,
+            session_keyterms=keyterms,
+            warn=True,
         )
         if keyterm_extra is None:
             super()._update_session_keyterms(keyterms)  # warn-and-skip for unsupported models
@@ -975,9 +1225,11 @@ class STT(stt.STT):
         ):
             if len(text) > _ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS:
                 logger.debug(
-                    "truncating agent_context carryover from %d to %d chars",
-                    len(text),
-                    _ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS,
+                    "truncated agent context before sending it to the STT provider",
+                    extra={
+                        "original_chars": len(text),
+                        "limit_chars": _ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS,
+                    },
                 )
                 text = text[-_ASSEMBLYAI_MAX_AGENT_CONTEXT_CHARS:]
             self.update_options(extra={"agent_context": text})
@@ -1024,6 +1276,19 @@ class _STTConnection:
     update_uncertain: bool = False
     updates_changed: asyncio.Event = field(default_factory=asyncio.Event)
     handoff: _STTHandoffRequest | None = None
+    # provider timeline seconds written on this socket, silence padding included
+    sent_duration: float = 0.0
+    # (provider time where padding starts, padded seconds); padding is absent from the input
+    padding: list[tuple[float, float]] = field(default_factory=list)
+
+    def input_time(self, provider_time: float) -> float:
+        """Map a provider timestamp on this socket back onto the input's timeline."""
+        shift = 0.0
+        for start, duration in self.padding:
+            if provider_time <= start:
+                break
+            shift += min(duration, provider_time - start)
+        return provider_time - shift
 
     def apply_update(self, settings: dict[str, Any]) -> None:
         """Record an acknowledged session.update's settings on this connection's options."""
@@ -1055,10 +1320,12 @@ class SpeechStream(stt.SpeechStream):
         opts: STTOptions,
         conn_options: APIConnectOptions,
         vad_instance: vad.VAD | None = None,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(stt=stt, conn_options=conn_options, sample_rate=opts.sample_rate)
         self._stt: STT = stt
         self._opts = opts
+        self._extra_headers: dict[str, str] = dict(extra_headers or {})
         self._request_id = str(utils.shortuuid("stt_request_"))
 
         self._speaking = False
@@ -1072,6 +1339,13 @@ class SpeechStream(stt.SpeechStream):
             opts, extra_kwargs={**opts.extra_kwargs, **self._keyterm_payload()}
         )
         self._connection: _STTConnection | None = None
+        # fixed at creation: this stream keeps its model when the parent STT switches. The
+        # capability matches these options unless the caller opted out of framework flushes.
+        self._manual_flush = stt.capabilities.manual_flush
+
+    @property
+    def manual_flush(self) -> bool:
+        return self._manual_flush
 
     async def _close_connection(self, connection: _STTConnection) -> None:
         """Stop the sole reader and bound socket cleanup, including failed candidates."""
@@ -1252,12 +1526,13 @@ class SpeechStream(stt.SpeechStream):
         required = _required_sample_rate(model)
         if required is not None and required != self._opts.sample_rate:
             logger.warning(
-                "live stream stays on %r: %r takes audio only at %d Hz, this stream was "
-                "created at %d Hz",
-                self._opts.model,
-                model,
-                required,
-                self._opts.sample_rate,
+                "keeping the current STT model because the new model requires a different sample rate",
+                extra={
+                    "current_model": self._opts.model,
+                    "requested_model": model,
+                    "expected_sample_rate_hz": required,
+                    "actual_sample_rate_hz": self._opts.sample_rate,
+                },
             )
             return True
         return False
@@ -1354,20 +1629,30 @@ class SpeechStream(stt.SpeechStream):
     async def _run(self) -> None:
         """Keep input and connection ownership in the sender; readers only report events."""
         input_ended = asyncio.Event()
-        transcript_timeout = utils.aio.sleep(FINALIZATION_TIMEOUT)
+        # finals after the last write are bounded by the stream's final_response_timeout
+        transcript_timeout = utils.aio.sleep(self._conn_options.final_response_timeout)
         session_closed: set[int] = set()
+        # a final after session.finalize means the gateway answered the end of input
+        finalize_answered = False
+        stop_write_error: BaseException | None = None
+        peer_closed = asyncio.Event()
         http_session = self._stt._ensure_session()
         vad_stream = self._vad.stream() if self._vad is not None else None
+        assemblyai_external = (
+            self._opts.external_endpointing
+            and _provider_for_model(self._opts.model) == "assemblyai"
+        )
 
         async def wait_for_inactivity() -> None:
             await input_ended.wait()
             await transcript_timeout
 
         async def send_task(connection: _STTConnection) -> None:
+            samples_per_chunk = connection.options.sample_rate // 20
             audio_bstream = utils.audio.AudioByteStream(
                 sample_rate=connection.options.sample_rate,
                 num_channels=1,
-                samples_per_channel=connection.options.sample_rate // 20,
+                samples_per_channel=samples_per_chunk,
             )
 
             async def send(message: dict[str, Any]) -> None:
@@ -1377,18 +1662,32 @@ class SpeechStream(stt.SpeechStream):
 
             async def send_audio(frames: list[rtc.AudioFrame]) -> None:
                 for frame in frames:
+                    audio_bytes = frame.data.tobytes()
+                    padded = 0.0
+                    if assemblyai_external and len(audio_bytes) < samples_per_chunk * 2:
+                        # AssemblyAI requires at least 50 ms even for a flushed tail.
+                        padded = (samples_per_chunk * 2 - len(audio_bytes)) / (
+                            2 * connection.options.sample_rate
+                        )
+                        audio_bytes = audio_bytes.ljust(samples_per_chunk * 2, b"\0")
                     await send(
                         {
                             "type": "input_audio",
-                            "audio": base64.b64encode(frame.data.tobytes()).decode("utf-8"),
+                            "audio": base64.b64encode(audio_bytes).decode("utf-8"),
                         }
                     )
+                    connection.sent_duration += frame.duration
+                    if padded:
+                        connection.padding.append((connection.sent_duration, padded))
+                        connection.sent_duration += padded
                     self._speech_duration += frame.duration
+                    if assemblyai_external and vad_stream is not None:
+                        vad_stream.push_frame(frame)
 
             try:
                 async for ev in self._input_ch:
                     if isinstance(ev, rtc.AudioFrame):
-                        if vad_stream is not None:
+                        if vad_stream is not None and not assemblyai_external:
                             vad_stream.push_frame(ev)
                         await send_audio(audio_bstream.push(ev.data))
                     elif isinstance(ev, _STTHandoffRequest):
@@ -1402,12 +1701,21 @@ class SpeechStream(stt.SpeechStream):
                             connection, ev, http_session, start_reader, flush_audio
                         )
                     elif isinstance(ev, _STTControl):
-                        await send_audio(audio_bstream.flush())
+                        # AssemblyAI's VAD only sees audio that has already been written.
+                        if not (assemblyai_external and ev.message["type"] == "session.finalize"):
+                            await send_audio(audio_bstream.flush())
                         if ev.message["type"] == "session.update":
                             connection.pending_updates.append(ev.message["settings"])
                         await send(ev.message)
                     elif isinstance(ev, self._FlushSentinel):
+                        flush_turn = (
+                            assemblyai_external
+                            and vad_stream is None
+                            and not (self._input_ch.closed and self._input_ch.empty())
+                        )
                         await send_audio(audio_bstream.flush())
+                        if flush_turn:
+                            await send({"type": "session.finalize"})
                 if vad_stream is not None:
                     with contextlib.suppress(RuntimeError):
                         vad_stream.end_input()
@@ -1416,24 +1724,51 @@ class SpeechStream(stt.SpeechStream):
                 input_ended.set()
                 await send({"type": "session.finalize"})
             except (aiohttp.ClientError, ConnectionError, asyncio.TimeoutError) as exc:
-                if input_ended.is_set() or http_session.closed:
+                if http_session.closed:
                     return
+                if input_ended.is_set():
+                    # the gateway may answer the finalize and close while the write still
+                    # drains: if its close follows promptly the reader decides; a silent
+                    # peer means the finalize was lost
+                    nonlocal stop_write_error
+                    stop_write_error = exc
+                    try:
+                        await asyncio.wait_for(peer_closed.wait(), _STOP_WRITE_GRACE)
+                        return
+                    except asyncio.TimeoutError:
+                        pass
                 raise APIConnectionError(
                     "LiveKit Inference STT connection closed unexpectedly"
                 ) from exc
 
         async def recv_task(connection: _STTConnection) -> None:
+            nonlocal finalize_answered
             ws = connection.ws
             monitor = utils.aio.WebSocketMonitor(
                 ws, liveness_timeout=self._conn_options.liveness_timeout
             )
             while True:
-                msg = await monitor.receive()
+                try:
+                    msg = await monitor.receive()
+                except WebSocketCloseError:
+                    peer_closed.set()
+                    # once the gateway has answered session.finalize it may hang up with any
+                    # code; a failure close before that answer still loses transcripts
+                    if input_ended.is_set() and finalize_answered:
+                        return
+                    raise
                 if msg.type in (
                     aiohttp.WSMsgType.CLOSED,
                     aiohttp.WSMsgType.CLOSE,
                     aiohttp.WSMsgType.CLOSING,
                 ):
+                    peer_closed.set()
+                    if input_ended.is_set() and stop_write_error is not None:
+                        if not finalize_answered:
+                            raise APIConnectionError(
+                                "LiveKit Inference STT finalize write failed"
+                            ) from stop_write_error
+                        return
                     if input_ended.is_set() or http_session.closed:
                         return
                     raise APIStatusError(
@@ -1441,14 +1776,11 @@ class SpeechStream(stt.SpeechStream):
                         status_code=ws.close_code or -1,
                         retryable=True,
                     )
-                if msg.type == aiohttp.WSMsgType.ERROR:
-                    if input_ended.is_set() or http_session.closed:
-                        return
-                    raise APIConnectionError(
-                        "LiveKit Inference STT connection lost"
-                    ) from ws.exception()
                 if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.warning("unexpected LiveKit Inference STT message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected LiveKit STT message",
+                        extra={"message_type": msg.type},
+                    )
                     continue
                 data = json.loads(msg.data)
                 kind = data.get("type")
@@ -1502,6 +1834,8 @@ class SpeechStream(stt.SpeechStream):
                 elif kind == "preflight_transcript":
                     self._process_preflight_transcript(data)
                 elif kind == "final_transcript":
+                    if input_ended.is_set():
+                        finalize_answered = True
                     self._process_transcript(data, is_final=True)
                 elif kind == "session.closed":
                     session_closed.add(id(ws))
@@ -1533,7 +1867,30 @@ class SpeechStream(stt.SpeechStream):
         def start_reader(connection: _STTConnection) -> None:
             connection.reader = asyncio.create_task(recv_task(connection))
 
-        tasks: list[asyncio.Task[None]] = []
+        async def receive_until_complete() -> None:
+            # A handoff swaps self._connection and starts a new reader; a replaced reader's
+            # outcome belongs to the connection it read, so only the current one counts.
+            inactivity = asyncio.create_task(wait_for_inactivity())
+            try:
+                while True:
+                    connection = self._connection
+                    assert connection is not None and connection.reader is not None
+                    done, _ = await asyncio.wait(
+                        (connection.reader, inactivity), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    # An active reader failure takes precedence over a simultaneous timeout.
+                    if (
+                        connection is self._connection
+                        and connection.reader in done
+                        and (inactivity not in done or not connection.reader.cancelled())
+                    ):
+                        connection.reader.result()
+                        return
+                    if inactivity in done:
+                        return
+            finally:
+                await utils.aio.gracefully_cancel(inactivity)
+
         try:
             options = replace(
                 self._initial_options, extra_kwargs=dict(self._initial_options.extra_kwargs)
@@ -1545,30 +1902,20 @@ class SpeechStream(stt.SpeechStream):
             self._connection = connection = _STTConnection(ws, options)
             self._ws = ws
             start_reader(connection)
-            sender = asyncio.create_task(send_task(connection))
-            inactivity = asyncio.create_task(wait_for_inactivity())
-            tasks = [sender, inactivity]
+            background = []
             if vad_stream is not None:
-                tasks.append(asyncio.create_task(self._vad_finalize_task(vad_stream)))
-            pending = set(tasks)
-            while True:
-                connection = self._connection
-                assert connection is not None and connection.reader is not None
-                done, _ = await asyncio.wait(
-                    [*pending, connection.reader], return_when=asyncio.FIRST_COMPLETED
-                )
-                for task in done:
-                    if task is connection.reader and connection is not self._connection:
-                        continue
-                    task.result()
-                if inactivity in done or (
-                    connection.reader in done and connection is self._connection
-                ):
-                    break
-                pending.difference_update(done)
+                background.append(asyncio.create_task(self._vad_finalize_task(vad_stream)))
+            # the gateway gives no completion guarantee after session.finalize, so the drain
+            # is best effort: it ends on transcript inactivity or final_response_timeout
+            await self._run_connection_tasks(
+                asyncio.create_task(send_task(connection)),
+                asyncio.create_task(receive_until_complete()),
+                background=background,
+                drain_started=input_ended,
+                require_completion=False,
+            )
         finally:
             transcript_timeout.cancel()
-            await utils.aio.gracefully_cancel(*tasks)
             closing_connection = self._connection
             self._connection = None
             self._ws = None
@@ -1653,7 +2000,8 @@ class SpeechStream(stt.SpeechStream):
         if base_url.startswith(("http://", "https://")):
             base_url = base_url.replace("http", "ws", 1)
         headers = {
-            **get_inference_headers(),
+            **self._extra_headers,
+            **get_inference_headers(region_restriction=opts.region_restriction),
             "Authorization": f"Bearer {create_access_token(opts.api_key, opts.api_secret)}",
         }
         session_id = headers.get(HEADER_SESSION_ID)
@@ -1686,6 +2034,12 @@ class SpeechStream(stt.SpeechStream):
         assert ws is not None
         return ws
 
+    def _session_time(self, provider_time: float) -> float:
+        connection = self._connection
+        if connection is not None:
+            provider_time = connection.input_time(provider_time)
+        return self.start_time_offset + provider_time
+
     def _build_speech_data(self, data: dict) -> stt.SpeechData:
         language = LanguageCode(data.get("language", self._opts.language or "en"))
         words = data.get("words", []) or []
@@ -1695,16 +2049,16 @@ class SpeechStream(stt.SpeechStream):
         metadata = extra if isinstance(extra, dict) and extra else None
         return stt.SpeechData(
             language=language,
-            start_time=self.start_time_offset + data.get("start", 0),
-            end_time=self.start_time_offset + data.get("start", 0) + data.get("duration", 0),
+            start_time=self._session_time(data.get("start", 0)),
+            end_time=self._session_time(data.get("start", 0) + data.get("duration", 0)),
             confidence=data.get("confidence", 1.0),
             text=data.get("transcript", ""),
             speaker_id=data.get("speaker_id"),
             words=[
                 TimedString(
                     text=word.get("word", ""),
-                    start_time=word.get("start", 0) + self.start_time_offset,
-                    end_time=word.get("end", 0) + self.start_time_offset,
+                    start_time=self._session_time(word.get("start", 0)),
+                    end_time=self._session_time(word.get("end", 0)),
                     start_time_offset=self.start_time_offset,
                     confidence=word.get("confidence", 0.0),
                     speaker_id=word.get("speaker_id"),
@@ -1782,7 +2136,7 @@ class SpeechStream(stt.SpeechStream):
                 # billed audio duration (e.g. Ink-2), so use word timing for EOS.
                 if (words := data.get("words")) and (last_word_end := words[-1].get("end", 0)) > 0:
                     end_alternatives = [
-                        replace(speech_data, end_time=self.start_time_offset + last_word_end)
+                        replace(speech_data, end_time=self._session_time(last_word_end))
                     ]
                 end_event = stt.SpeechEvent(
                     type=stt.SpeechEventType.END_OF_SPEECH,

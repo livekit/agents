@@ -203,41 +203,43 @@ class DynamicEndpointing(BaseEndpointing):
                 (0 < interruption_delay <= self.min_delay)
                 and (0 < turn_delay <= self.max_delay)
                 and (pause := self.between_utterance_delay) > 0
+                and pause <= self.max_delay
             ):
                 prev_val = self.min_delay
                 self._utterance_pause.apply(1.0, pause)
                 logger.debug(
-                    "min endpointing delay updated: %s -> %s",
-                    prev_val,
-                    self.min_delay,
+                    "updated minimum endpointing delay",
                     extra={
                         "reason": "immediate interruption",
-                        "pause": pause,
-                        "interruption_delay": interruption_delay,
-                        "turn_delay": turn_delay,
-                        "max_delay": self.max_delay,
-                        "min_delay": self.min_delay,
+                        "previous_min_delay_s": prev_val,
+                        "min_delay_s": self.min_delay,
+                        "max_delay_s": self.max_delay,
+                        "pause_s": pause,
+                        "interruption_delay_s": interruption_delay,
+                        "turn_delay_s": turn_delay,
                     },
                 )
 
         else:
-            # Only learn an intra-user pause when no agent turn occurred between utterances.
+            # Only learn an intra-user pause when no agent turn occurred between utterances
+            # and the pause does not exceed max_delay (longer pauses are separate turns,
+            # not mid-turn hesitations, and learning them would artificially inflate min_delay).
             if (
                 (pause := self.between_utterance_delay) > 0
+                and pause <= self.max_delay
                 and self._agent_speech_ended_at is None
                 and self._agent_speech_started_at is None
             ):
                 prev_val = self.min_delay
                 self._utterance_pause.apply(1.0, pause)
                 logger.debug(
-                    "min endpointing delay updated: %s -> %s",
-                    prev_val,
-                    self.min_delay,
+                    "updated minimum endpointing delay",
                     extra={
                         "reason": "pause between utterances",
-                        "pause": pause,
-                        "max_delay": self.max_delay,
-                        "min_delay": self.min_delay,
+                        "previous_min_delay_s": prev_val,
+                        "min_delay_s": self.min_delay,
+                        "max_delay_s": self.max_delay,
+                        "pause_s": pause,
                     },
                 )
 

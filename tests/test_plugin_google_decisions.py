@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 import pytest
 from google import genai
+from google.auth.credentials import Credentials
 from google.genai import types
 
 from livekit.agents import APIError, APIStatusError
@@ -77,6 +78,11 @@ def model_for(body: Any, status: int = 200) -> tuple[DecisionModel, list[Any]]:
     return DecisionModel(client=_client), requests
 
 
+def test_explicit_v1_model_is_preserved() -> None:
+    model = DecisionModel(client=_client, model="gemini-decision-1")
+    assert model.model == "gemini-decision-1"
+
+
 async def test_batch_is_sent_as_questions_keyed_by_name() -> None:
     model, requests = model_for(response_body())
     context = ChatContext.empty()
@@ -86,7 +92,7 @@ async def test_batch_is_sent_as_questions_keyed_by_name() -> None:
 
     assert requests == [
         {
-            "model": "gemini-decision-1",
+            "model": "gemini-decision-2",
             "input": "user: Please book a table.",
             "questions": {
                 "human": {"type": "noul", "instructions": "The caller wants a human."},
@@ -103,6 +109,20 @@ async def test_batch_is_sent_as_questions_keyed_by_name() -> None:
             },
         }
     ]
+
+
+async def test_extra_headers_are_sent() -> None:
+    model, _ = model_for(response_body())
+    replay = _handlers[-1]
+    headers: list[httpx.Headers] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        headers.append(request.headers)
+        return replay(request)  # type: ignore[no-any-return]
+
+    _handlers.append(handler)
+    await model.evaluate(input="", decisions=QUESTIONS, extra_headers={"X-Feature": "test"})
+    assert headers[0]["X-Feature"] == "test"
 
 
 async def test_every_kind_is_decoded_with_distributions_and_usage() -> None:
@@ -124,7 +144,7 @@ async def test_every_kind_is_decoded_with_distributions_and_usage() -> None:
     assert (score.value, score.probabilities) == (1.4, {0: 0.1, 1: 0.4, 2: 0.5})
     assert score.levels == ["Calm", "Annoyed", "Angry"]
     assert response.errors == {}
-    assert (response.model, response.provider) == ("gemini-decision-1", "google")
+    assert (response.model, response.provider) == ("gemini-decision-2", "google")
     assert response.request_id == "request-1"
     assert (response.input_tokens, response.output_tokens) == (50, 5)
     assert metrics[0].input_tokens == 50
@@ -235,3 +255,47 @@ def test_a_missing_api_key_fails_at_construction(monkeypatch: pytest.MonkeyPatch
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     with pytest.raises(ValueError, match="GOOGLE_API_KEY"):
         DecisionModel()
+
+
+class _StaticToken(Credentials):  # type: ignore[misc]
+    def __init__(self) -> None:
+        super().__init__()
+        self.token = "test-token"
+
+    def refresh(self, request: Any) -> None:
+        pass
+
+
+async def test_a_vertex_ai_client_sends_to_its_project_and_location() -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(200, json=response_body())
+
+    vertex = genai.Client(
+        vertexai=True,
+        project="example-project",
+        location="us-central1",
+        credentials=_StaticToken(),
+        http_options=types.HttpOptions(
+            httpx_async_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
+    context = ChatContext.empty()
+    context.add_message(role="user", content="Please book a table.")
+
+    response = await DecisionModel(client=vertex).evaluate(input=context, decisions=QUESTIONS)
+
+    assert paths == ["/v1beta1/projects/example-project/locations/us-central1/decisions"]
+    assert set(response.results) == set(QUESTIONS)
+
+
+@pytest.mark.parametrize("variable", ["GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE"])
+def test_an_owned_client_uses_the_gemini_developer_api(
+    monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    monkeypatch.setenv(variable, "true")
+    model = DecisionModel(api_key="test-key")
+    assert not model._client.vertexai

@@ -51,6 +51,8 @@ class SpeechHandle:
         self._done_fut = asyncio.Future[None]()
         self._scheduled_fut = asyncio.Future[None]()
         self._authorize_event = asyncio.Event()
+        # set for a speech that AMD starts itself, which plays while AMD holds other replies
+        self._bypass_authorization_pause = False
 
         self._generations: list[asyncio.Future[None]] = []
 
@@ -78,7 +80,11 @@ class SpeechHandle:
                 try:
                     cb(self)
                 except Exception as e:
-                    logger.warning(f"error in done_callback: {cb}", exc_info=e)
+                    logger.warning(
+                        "speech done callback failed",
+                        exc_info=e,
+                        extra={"callback_name": getattr(cb, "__name__", type(cb).__name__)},
+                    )
 
         self._done_fut.add_done_callback(_on_done)
         self._maybe_run_final_output: Any = None  # kept private
@@ -290,7 +296,7 @@ class SpeechHandle:
 
             def _on_timeout() -> None:
                 logger.error(
-                    "speech not done in time after interruption, cancelling the speech arbitrarily.",
+                    "speech not done in time after interruption, cancelling the speech arbitrarily",
                     extra={"speech_id": self._id, "timeout": INTERRUPTION_TIMEOUT},
                 )
                 for task in self._tasks:
@@ -316,7 +322,11 @@ class SpeechHandle:
                 try:
                     cb(item)
                 except Exception as e:
-                    logger.warning(f"error in item_added_callback: {cb}", exc_info=e)
+                    logger.warning(
+                        "speech item added callback failed",
+                        exc_info=e,
+                        extra={"callback_name": getattr(cb, "__name__", type(cb).__name__)},
+                    )
 
             self._chat_items.append(item)
 

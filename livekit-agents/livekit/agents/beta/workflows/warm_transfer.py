@@ -209,6 +209,9 @@ class WarmTransferTask(AgentTask[WarmTransferResult]):
         # start the background audio
         if self._hold_audio is not None:
             await self._background_audio.start(room=self._caller_room)
+            if self.done():
+                # cancelled while the hold player was starting
+                return
             self._hold_audio_handle = self._background_audio.play(self._hold_audio, loop=True)
 
         self._set_io_enabled(False)
@@ -220,9 +223,18 @@ class WarmTransferTask(AgentTask[WarmTransferResult]):
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if dial_human_agent_task not in done:
+                if self.done():
+                    # cancelled while ringing; the finally below cancels the dial
+                    return
                 raise RuntimeError()
 
-            self._human_agent_sess = dial_human_agent_task.result()
+            human_agent_sess = dial_human_agent_task.result()
+            if self.done():
+                # cancelled as the human agent answered
+                human_agent_sess.shutdown(drain=False)
+                return
+
+            self._human_agent_sess = human_agent_sess
             # let the human speak first
 
         except Exception:
@@ -273,12 +285,23 @@ class WarmTransferTask(AgentTask[WarmTransferResult]):
         if participant.kind not in DEFAULT_PARTICIPANT_KINDS:
             return
 
-        logger.info(f"participant disconnected from caller room: {participant.identity}, closing")
+        logger.info(
+            "participant disconnected from the caller room; closing",
+            extra={"participant_identity": participant.identity},
+        )
 
         assert self._caller_room is not None
         self._caller_room.off("participant_disconnected", self._on_caller_participant_disconnected)
         job_ctx = get_job_context()
         job_ctx.delete_room(room_name=self._caller_room.name)
+
+    def cancel(self) -> None:
+        """Stop dialing, end the human agent's session if it's up, and complete with a ToolError."""
+        # a closing session waits for on_enter, so wake it here
+        with contextlib.suppress(asyncio.InvalidStateError):
+            self._human_agent_failed_fut.set_result(None)
+        self._set_result(ToolError(f"AgentTask {self.id} is cancelled"))
+        super().cancel()
 
     def _set_result(self, result: WarmTransferResult | Exception) -> None:
         if self.done():
@@ -304,20 +327,17 @@ class WarmTransferTask(AgentTask[WarmTransferResult]):
         # create a new room for the human agent
         human_agent_room_name = self._caller_room.name + "-human-agent"
         room = rtc.Room()
-        token = (
-            api.AccessToken()
-            .with_identity(self._caller_room.local_participant.identity)
-            .with_grants(
-                api.VideoGrants(
-                    room_join=True,
-                    room=human_agent_room_name,
-                    can_update_own_metadata=True,
-                    can_publish=True,
-                    can_subscribe=True,
-                )
-            )
-            .with_kind("agent")
-        ).to_jwt()
+        token = await job_ctx.create_participant_token(
+            identity=self._caller_room.local_participant.identity,
+            kind="agent",
+            grants=api.VideoGrants(
+                room_join=True,
+                room=human_agent_room_name,
+                can_update_own_metadata=True,
+                can_publish=True,
+                can_subscribe=True,
+            ),
+        )
 
         logger.debug(
             "connecting to human agent room",
@@ -408,7 +428,13 @@ class WarmTransferTask(AgentTask[WarmTransferResult]):
         # we no longer care about the human agent session. it's supposed to be over
         human_agent_room.off("disconnected", self._on_human_agent_room_close)
 
-        logger.debug(f"moving {self._human_agent_identity} to caller room {self._caller_room.name}")
+        logger.debug(
+            "moving human agent to caller room",
+            extra={
+                "participant_identity": self._human_agent_identity,
+                "room_name": self._caller_room.name,
+            },
+        )
         await job_ctx.api.room.move_participant(
             api.MoveParticipantRequest(
                 room=human_agent_room.name,
@@ -418,6 +444,9 @@ class WarmTransferTask(AgentTask[WarmTransferResult]):
         )
 
     def _set_io_enabled(self, enabled: bool) -> None:
+        if self._activity is None:
+            return
+
         input = self.session.input
         output = self.session.output
 
@@ -626,7 +655,7 @@ class TwilioConnectorWarmTransferTask(WarmTransferTask):
                     # The call was answered before cancellation reached Twilio.
                     await self._twilio_request(session, path, {"Status": "completed"})
             except Exception:
-                logger.warning("Failed to cancel Twilio call")
+                logger.warning("failed to cancel Twilio call")
 
         pending = tasks.create_task(create_call(dial_from, **call_options))
         try:

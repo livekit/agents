@@ -54,8 +54,6 @@ def resolve_endpoint(
         # an Authorization header and the audio is unencrypted, so plaintext to
         # anything off-host is worth shouting about.
         logger.warning(
-            "endpoint %r is plaintext ws://: the Baseten API key and all audio will be "
-            "sent unencrypted. Use wss:// for any non-local host.",
-            endpoint,
+            "Baseten endpoint uses an unencrypted connection. Use wss:// to encrypt credentials and audio"
         )
     return endpoint

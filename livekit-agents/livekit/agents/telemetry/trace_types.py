@@ -159,6 +159,7 @@ ATTR_STT_EVENTS = "lk.stt.events"
 received_at (SpeechEvent.created_at, Unix seconds), type, and transcript_length
 (characters in the first alternative)."""
 ATTR_TRANSCRIPT_CONFIDENCE = "lk.transcript_confidence"
+ATTR_USER_TURN_START_ESTIMATED = "lk.user_turn.start_estimated"
 ATTR_TRANSCRIPTION_DELAY = "lk.transcription_delay"
 ATTR_END_OF_TURN_DELAY = "lk.end_of_turn_delay"
 ATTR_EOU_SOURCE = "lk.eou.source"
@@ -186,6 +187,8 @@ ATTR_SPEECH_QUEUE_WAIT = "lk.speech.queue_wait"
 ATTR_LLM_METRICS = "lk.llm_metrics"
 ATTR_TTS_METRICS = "lk.tts_metrics"
 ATTR_REALTIME_MODEL_METRICS = "lk.realtime_model_metrics"
+ATTR_SESSION_USAGE = "lk.session_usage"
+ATTR_DELEGATION_ID = "lk.delegation_id"
 
 # latency span attributes
 ATTR_E2E_LATENCY = "lk.e2e_latency"
@@ -250,6 +253,8 @@ ATTR_GEN_AI_PROMPT_VARIABLE = "gen_ai.prompt.variable"  # template: gen_ai.promp
 ATTR_GEN_AI_WORKFLOW_NAME = "gen_ai.workflow.name"
 
 ATTR_ERROR_TYPE = "error.type"
+ATTR_LK_ERROR = "lk.pii.error"
+ATTR_LK_ERRORS = "lk.pii.errors"
 
 
 class GenAIOperationName:

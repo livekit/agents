@@ -11,6 +11,8 @@ from collections.abc import AsyncIterable
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict
 
+import numpy as np
+
 from livekit import rtc
 from livekit.agents import llm, utils
 from livekit.agents.types import (
@@ -26,11 +28,16 @@ from phonic.conversations.socket_client import (
     AsyncConversationsSocketClient,
 )
 from phonic.core import RequestOptions
-from phonic.requests import ResponsesToolDefinitionParams
+from phonic.requests import (
+    ConfigOptionsDataRetentionPolicyParams,
+    ResponsesToolDefinitionParams,
+)
 from phonic.types import (
     AddSystemMessagePayload,
     AudioChunkPayload,
     AudioChunkResponsePayload,
+    ConfigOptionsInputFormat,
+    ConfigOptionsOutputFormat,
     ConfigPayload,
     GenerateReplyPayload,
     InputTextPayload,
@@ -43,8 +50,13 @@ from phonic.types import (
 
 from ..log import logger
 
-PHONIC_INPUT_SAMPLE_RATE = 24000
-PHONIC_OUTPUT_SAMPLE_RATE = 24000
+PHONIC_SAMPLE_RATES = {
+    "pcm_44100": 44100,
+    "pcm_24000": 24000,
+    "pcm_16000": 16000,
+    "pcm_8000": 8000,
+    "mulaw_8000": 8000,
+}
 PHONIC_NUM_CHANNELS = 1
 
 CONVERSATION_HISTORY_PREFIX = (
@@ -123,6 +135,23 @@ def _check_tool_configs(configs: NotGivenOr[list[PhonicToolConfig]]) -> None:
             raise ValueError(f"{name}: uninterruptible requires execution_mode='sync'")
 
 
+def _encode_mulaw(pcm: bytes) -> bytes:
+    """Encode 16-bit PCM as 8-bit G.711 mu-law."""
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.int32)
+    magnitude = np.minimum(np.abs(samples) - (samples < 0), 32635) + 0x84
+    exponent = np.floor(np.log2(magnitude)).astype(np.int32) - 7
+    mantissa = (magnitude >> (exponent + 3)) & 0x0F
+    sign = np.where(samples < 0, 0x80, 0)
+    return bytes((~(sign | (exponent << 4) | mantissa) & 0xFF).astype(np.uint8).tobytes())
+
+
+def _decode_mulaw(data: bytes) -> bytes:
+    """Decode 8-bit G.711 mu-law to 16-bit PCM."""
+    encoded = ~np.frombuffer(data, dtype=np.uint8).astype(np.int32)
+    magnitude = ((((encoded & 0x0F) << 3) + 0x84) << ((encoded >> 4) & 0x07)) - 0x84
+    return bytes(np.where(encoded & 0x80, -magnitude, magnitude).astype("<i2").tobytes())
+
+
 def _to_phonic_tool_definition(
     tool_schema: dict[str, typing.Any],
 ) -> ResponsesToolDefinitionParams:
@@ -187,6 +216,10 @@ class _RealtimeOptions:
     configuration_endpoint: NotGivenOr[ConfigurationEndpoint | None]
     additional_params: NotGivenOr[dict[str, typing.Any]]
     external_id: NotGivenOr[str]
+    data_retention_policy: NotGivenOr[ConfigOptionsDataRetentionPolicyParams]
+    external_storage_policy: NotGivenOr[str | None]
+    input_format: ConfigOptionsInputFormat
+    output_format: ConfigOptionsOutputFormat
     configs_for_tools: NotGivenOr[list[PhonicToolConfig]]
     forbid_speech_after_tool_call: NotGivenOr[list[str]]
     conn_options: APIConnectOptions
@@ -263,9 +296,13 @@ class RealtimeModel(llm.RealtimeModel):
         configuration_endpoint: NotGivenOr[ConfigurationEndpoint | None] = NOT_GIVEN,
         additional_params: NotGivenOr[dict[str, typing.Any]] = NOT_GIVEN,
         external_id: NotGivenOr[str] = NOT_GIVEN,
+        data_retention_policy: NotGivenOr[ConfigOptionsDataRetentionPolicyParams] = NOT_GIVEN,
+        external_storage_policy: NotGivenOr[str | None] = NOT_GIVEN,
         configs_for_tools: NotGivenOr[list[PhonicToolConfig]] = NOT_GIVEN,
         forbid_speech_after_tool_call: NotGivenOr[list[str]] = NOT_GIVEN,
         modalities: NotGivenOr[list[Literal["text", "audio"]]] = NOT_GIVEN,
+        input_format: ConfigOptionsInputFormat = "pcm_24000",
+        output_format: ConfigOptionsOutputFormat = "pcm_24000",
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
         """
@@ -327,6 +364,14 @@ class RealtimeModel(llm.RealtimeModel):
             additional_params: Additional runtime parameters forwarded to Phonic.
             external_id: Your own identifier for the conversation (e.g. a call or session ID),
                 stored on the Phonic conversation so you can look it up later.
+            data_retention_policy: When Phonic deletes the conversation's transcripts and audio:
+                ``{"zero_data_retention": True}`` to retain nothing, or
+                ``{"zero_data_retention": False, "transcripts": {"delete_after_hours": ...},
+                "audio_recordings": {"delete_after_hours": ...}}`` (``None`` hours = never delete).
+                Defaults to the Phonic agent's policy.
+            external_storage_policy: Name of an external storage policy in the project that the
+                conversation's transcripts and audio are delivered to (your own bucket). Requires
+                zero data retention. Pass None to disable. Defaults to the Phonic agent's policy.
             configs_for_tools: Per-tool behavior overrides, one ``PhonicToolConfig`` per tool
                 (keyed by ``name``); omitted fields fall back to the plugin defaults. See the
                 README for the available fields.
@@ -337,6 +382,9 @@ class RealtimeModel(llm.RealtimeModel):
             modalities: ``["text", "audio"]`` (the default) for a voice conversation, or
                 ``["text"]`` for a text conversation: user turns arrive as typed text and the
                 agent replies in text only, with no audio in either direction.
+            input_format: Format of the audio sent to Phonic: ``"pcm_44100"``, ``"pcm_24000"``
+                (the default), ``"pcm_16000"``, ``"pcm_8000"`` or ``"mulaw_8000"``.
+            output_format: Format of the audio received from Phonic, one of the same values.
             conn_options: Retry/backoff and connection settings.
         """
         modalities = modalities if is_given(modalities) else ["text", "audio"]
@@ -369,8 +417,8 @@ class RealtimeModel(llm.RealtimeModel):
             and not is_given(additional_languages)
         ):
             logger.warning(
-                "The `languages` parameter is deprecated; use `default_language` and `additional_languages` instead. When both are omitted, "
-                "`languages[0]` is the default language and `languages[1:]` are additional languages."
+                "the `languages` parameter is deprecated; use `default_language` and `additional_languages` instead. When both are omitted, "
+                "`languages[0]` is the default language and `languages[1:]` are additional languages"
             )
             if languages:
                 default_language = languages[0]
@@ -414,18 +462,38 @@ class RealtimeModel(llm.RealtimeModel):
             configuration_endpoint=configuration_endpoint,
             additional_params=additional_params,
             external_id=external_id,
+            data_retention_policy=data_retention_policy,
+            external_storage_policy=external_storage_policy,
+            input_format=input_format,
+            output_format=output_format,
             configs_for_tools=configs_for_tools,
             forbid_speech_after_tool_call=forbid_speech_after_tool_call,
             conn_options=conn_options,
         )
 
         _check_tool_configs(configs_for_tools)
+        for fmt in (input_format, output_format):
+            if fmt not in PHONIC_SAMPLE_RATES:
+                raise ValueError(
+                    f"unsupported audio format {fmt!r}, use one of {list(PHONIC_SAMPLE_RATES)}"
+                )
+        # Phonic rejects this combination at conversation start. A policy inherited from the Phonic
+        # agent is only known server-side, so this catches the case where both are passed here.
+        if (
+            is_given(external_storage_policy)
+            and external_storage_policy is not None
+            and is_given(data_retention_policy)
+            and not data_retention_policy["zero_data_retention"]
+        ):
+            raise ValueError(
+                "external_storage_policy requires data_retention_policy with zero_data_retention=True"
+            )
 
         if is_given(forbid_speech_after_tool_call):
             logger.warning(
                 "`forbid_speech_after_tool_call` is deprecated and will be removed in a future "
                 "release; set `forbid_speech_after_tool_call` per tool via `configs_for_tools` "
-                "instead."
+                "instead"
             )
 
         self._sessions = weakref.WeakSet[RealtimeSession]()
@@ -491,6 +559,7 @@ class RealtimeModel(llm.RealtimeModel):
         When ``default_language`` changes and ``additional_languages`` isn't passed, the previous
         default is rotated into ``additional_languages`` (and the new default removed) so the
         language set stays intact — the API rejects a default that also appears there."""
+        _check_tool_configs(configs_for_tools)
         for sess in self._sessions:
             sess.update_options(
                 phonic_agent=phonic_agent,
@@ -542,10 +611,12 @@ class RealtimeSession(llm.RealtimeSession):
         self._tools = llm.ToolContext.empty()
         self._chat_ctx = llm.ChatContext.empty()
 
+        self._input_sample_rate = PHONIC_SAMPLE_RATES[self._opts.input_format]
+        self._output_sample_rate = PHONIC_SAMPLE_RATES[self._opts.output_format]
         self._bstream = audio_utils.AudioByteStream(
-            sample_rate=PHONIC_INPUT_SAMPLE_RATE,
+            sample_rate=self._input_sample_rate,
             num_channels=PHONIC_NUM_CHANNELS,
-            samples_per_channel=PHONIC_INPUT_SAMPLE_RATE * PHONIC_INPUT_FRAME_MS // 1000,
+            samples_per_channel=self._input_sample_rate * PHONIC_INPUT_FRAME_MS // 1000,
         )
         self._input_resampler: rtc.AudioResampler | None = None
         self._input_resampler_rate: int | None = None
@@ -586,7 +657,7 @@ class RealtimeSession(llm.RealtimeSession):
                 try:
                     await self._socket_ctx.__aexit__(None, None, None)
                 except Exception as e:
-                    logger.warning(f"Error closing Phonic socket: {e}")
+                    logger.warning("failed to close Phonic socket", exc_info=e)
                 finally:
                     self._socket = None
                     self._socket_ctx = None
@@ -603,7 +674,7 @@ class RealtimeSession(llm.RealtimeSession):
         if self._config_sent:
             logger.warning(
                 "update_instructions called after config was already sent. "
-                "Phonic does not support updating instructions mid-session."
+                "Phonic does not support updating instructions mid-session"
             )
             return
         self._opts.instructions = instructions
@@ -623,7 +694,7 @@ class RealtimeSession(llm.RealtimeSession):
                 if turn_history:
                     logger.debug(
                         "update_chat_ctx called with messages prior to config being sent to "
-                        "Phonic. Including conversation state in system instructions."
+                        "Phonic. Including conversation state in system instructions"
                     )
                     self._system_prompt_postfix = CONVERSATION_HISTORY_PREFIX + turn_history
                 self._chat_ctx = chat_ctx.copy()
@@ -647,7 +718,10 @@ class RealtimeSession(llm.RealtimeSession):
                 and item.call_id in self._pending_tool_call_ids
             ):
                 self._pending_tool_call_ids.remove(item.call_id)
-                logger.info(f"Sending tool call output for {item.name} (call_id: {item.call_id})")
+                logger.info(
+                    "sending tool call output",
+                    extra={"tool_name": item.name, "call_id": item.call_id},
+                )
                 if self._socket:
                     await self._socket.send_tool_call_output(
                         ToolCallOutputPayload(
@@ -670,7 +744,7 @@ class RealtimeSession(llm.RealtimeSession):
                 text = item.raw_text_content
                 if text:
                     logger.debug(
-                        "Sending add system message", extra={"lk.pii.system_message": text}
+                        "sending add system message", extra={"lk.pii.system_message": text}
                     )
                     if self._socket:
                         await self._socket.send_add_system_message(
@@ -686,7 +760,7 @@ class RealtimeSession(llm.RealtimeSession):
             ):
                 text = item.raw_text_content
                 if text:
-                    logger.info("Received user text input", extra={"lk.pii.text": text})
+                    logger.info("received user text input", extra={"lk.pii.text": text})
                     self._pending_user_text = text
                     buffered_user_text = True
 
@@ -695,7 +769,7 @@ class RealtimeSession(llm.RealtimeSession):
         if not sent_tool_call_output and not sent_system_message and not buffered_user_text:
             logger.warning(
                 "update_chat_ctx called but no new tool call outputs to send. "
-                "Phonic does not support general chat context updates."
+                "Phonic does not support general chat context updates"
             )
         # Skip opening a new assistant turn when the tool forbids speech after its call:
         # Phonic will not speak, so the generation would otherwise dangle open (never
@@ -765,7 +839,7 @@ class RealtimeSession(llm.RealtimeSession):
         if self._config_sent:
             logger.warning(
                 "update_tools called after config was already sent. "
-                "Phonic does not support updating tools mid-session."
+                "Phonic does not support updating tools mid-session"
             )
             return
 
@@ -819,7 +893,7 @@ class RealtimeSession(llm.RealtimeSession):
             system_prompt += CONVERSATION_HISTORY_PREFIX + turn_history
 
         if self._socket:
-            logger.info("Sending mid-session reset to Phonic")
+            logger.info("sending mid-session reset to Phonic")
             config_options = self._build_config_options(
                 system_prompt=system_prompt,
                 tools_payload=self._build_tools_payload(),
@@ -872,8 +946,8 @@ class RealtimeSession(llm.RealtimeSession):
             "generate_welcome_message": self._opts.generate_welcome_message,
             "system_prompt": system_prompt,
             "voice_id": self._opts.voice,
-            "input_format": "pcm_24000",
-            "output_format": "pcm_24000",
+            "input_format": self._opts.input_format,
+            "output_format": self._opts.output_format,
             "stream_ahead_of_real_time": True,
             "default_language": self._opts.default_language,
             "additional_languages": self._opts.additional_languages,
@@ -905,6 +979,8 @@ class RealtimeSession(llm.RealtimeSession):
             "configuration_endpoint": self._opts.configuration_endpoint,
             "additional_params": self._opts.additional_params,
             "external_id": self._opts.external_id,
+            "data_retention_policy": self._opts.data_retention_policy,
+            "external_storage_policy": self._opts.external_storage_policy,
         }
         modality = "speech" if self._realtime_model.capabilities.audio_output else "text"
         options["input_modality"] = modality
@@ -1058,21 +1134,26 @@ class RealtimeSession(llm.RealtimeSession):
         await self._send_mid_session_reset()
 
     def push_audio(self, frame: rtc.AudioFrame) -> None:
+        # Audio pushed before the config is sent waits in _send_ch, which _send_task drains right
+        # after the config. Phonic queues audio that arrives after the config until the conversation
+        # is ready, so nothing the caller says at startup is lost.
         if (
             not self._realtime_model.capabilities.audio_output
             or self._session_should_close.is_set()
-            or not self._ready_to_start.is_set()
-            or not self._socket
+            or self._main_atask.done()
         ):
             return
 
         for f in self._resample_audio(frame):
             for nf in self._bstream.write(f.data.tobytes()):
-                b64_audio = base64.b64encode(nf.data.tobytes()).decode("utf-8")
+                audio_bytes = nf.data.tobytes()
+                if self._opts.input_format == "mulaw_8000":
+                    audio_bytes = _encode_mulaw(audio_bytes)
+                b64_audio = base64.b64encode(audio_bytes).decode("utf-8")
                 self._send_ch.send_nowait(AudioChunkPayload(audio=b64_audio))
 
     def push_video(self, frame: rtc.VideoFrame) -> None:
-        logger.warning("push_video is not supported by the Phonic realtime model.")
+        logger.warning("push_video is not supported by the Phonic realtime model")
 
     def say(
         self,
@@ -1205,16 +1286,16 @@ class RealtimeSession(llm.RealtimeSession):
             )
 
     def commit_audio(self) -> None:
-        logger.warning("commit_audio is not supported by the Phonic realtime model.")
+        logger.warning("commit_audio is not supported by the Phonic realtime model")
 
     def clear_audio(self) -> None:
-        logger.warning("clear_audio is not supported by the Phonic realtime model.")
+        logger.warning("clear_audio is not supported by the Phonic realtime model")
 
     def interrupt(self) -> None:
         if self._current_generation:
             logger.warning(
                 "interrupt() is not supported by Phonic realtime model. "
-                "User interruptions are automatically handled by Phonic."
+                "User interruptions are automatically handled by Phonic"
             )
 
     def truncate(
@@ -1227,7 +1308,7 @@ class RealtimeSession(llm.RealtimeSession):
     ) -> None:
         logger.warning(
             "truncate is not supported by the Phonic realtime model. "
-            "User interruptions are automatically handled by Phonic."
+            "User interruptions are automatically handled by Phonic"
         )
 
     async def aclose(self) -> None:
@@ -1257,7 +1338,7 @@ class RealtimeSession(llm.RealtimeSession):
     @utils.log_exceptions(logger=logger)
     async def _main_task(self) -> None:
         try:
-            logger.debug("Connecting to Phonic Realtime API...")
+            logger.debug("connecting to Phonic Realtime API")
             # The Phonic Python SDK uses an async context manager for connect()
             t0 = time.perf_counter()
             self._socket_ctx = self._client.conversations.connect(
@@ -1278,7 +1359,7 @@ class RealtimeSession(llm.RealtimeSession):
             self._config_sent = True
 
             if not is_given(self._opts.instructions):
-                logger.warning("Instructions are not set. Phonic will not start a conversation.")
+                logger.warning("instructions are not set. Phonic will not start a conversation")
                 return
 
             config_options = self._build_config_options(
@@ -1301,7 +1382,7 @@ class RealtimeSession(llm.RealtimeSession):
             for task in done:
                 exception = task.exception()
                 if task is not shutdown_wait_task and exception:
-                    logger.error(f"Error in Phonic task: {exception}")
+                    logger.error("Phonic realtime task failed", exc_info=exception)
                     raise exception
 
             for task in pending:
@@ -1310,7 +1391,7 @@ class RealtimeSession(llm.RealtimeSession):
         except asyncio.CancelledError:
             pass
         except Exception as e:
-            logger.error(f"Phonic Realtime API error: {e}", exc_info=e)
+            logger.error("Phonic Realtime API error", exc_info=e)
             self._emit_error(e, recoverable=False)
         finally:
             await self._close_active_session()
@@ -1345,7 +1426,9 @@ class RealtimeSession(llm.RealtimeSession):
                 elif msg_type == "tool_call":
                     self._handle_tool_call(message)
                 elif msg_type == "warning":
-                    logger.warning(f"Phonic warning: {message.warning.message}")
+                    logger.warning(
+                        "Phonic warning", extra={"lk.pii.warning": message.warning.message}
+                    )
                 elif msg_type == "error":
                     self._emit_error(Exception(message.error.message), recoverable=False)
                 elif msg_type == "assistant_ended_conversation":
@@ -1358,14 +1441,17 @@ class RealtimeSession(llm.RealtimeSession):
                     )
                 elif msg_type == "conversation_created":
                     self._conversation_id = message.conversation_id
-                    logger.info(f"Phonic Conversation began with ID: {self._conversation_id}")
+                    logger.info(
+                        "started a Phonic conversation",
+                        extra={"conversation_id": self._conversation_id},
+                    )
                 elif msg_type == "tool_call_interrupted":
                     self._handle_tool_call_interrupted(message)
                 elif msg_type == "ready_to_start_conversation":
                     self._ready_to_start.set()
         except Exception as e:
             if not self._session_should_close.is_set():
-                logger.error(f"Error in Phonic receive loop: {e}", exc_info=e)
+                logger.error("failed to receive Phonic messages", exc_info=e)
                 self._emit_error(e, recoverable=True)
                 raise e
 
@@ -1445,7 +1531,7 @@ class RealtimeSession(llm.RealtimeSession):
         # In Phonic, audio chunks can come in when assistant isn't explicitly active.
         # We start a generation if text is present to align with the framework pattern.
         if self._current_generation is None and message.text:
-            logger.debug("Starting new generation due to text in audio chunk")
+            logger.debug("starting new generation due to text in audio chunk")
             self._start_new_assistant_turn()
 
         gen = self._current_generation
@@ -1459,17 +1545,19 @@ class RealtimeSession(llm.RealtimeSession):
         if message.audio:
             try:
                 audio_bytes = base64.b64decode(message.audio)
+                if self._opts.output_format == "mulaw_8000":
+                    audio_bytes = _decode_mulaw(audio_bytes)
                 sample_count = len(audio_bytes) // 2  # 16-bit PCM = 2 bytes per sample
                 if sample_count > 0:
                     frame = rtc.AudioFrame(
                         data=audio_bytes,
-                        sample_rate=PHONIC_OUTPUT_SAMPLE_RATE,
+                        sample_rate=self._output_sample_rate,
                         num_channels=PHONIC_NUM_CHANNELS,
                         samples_per_channel=sample_count // PHONIC_NUM_CHANNELS,
                     )
-                    audio_duration_sec = frame.samples_per_channel / PHONIC_OUTPUT_SAMPLE_RATE
+                    audio_duration_sec = frame.samples_per_channel / self._output_sample_rate
             except Exception as e:
-                logger.error(f"Failed to decode Phonic audio chunk: {e}")
+                logger.error("failed to decode Phonic audio chunk", exc_info=e)
 
         if message.text:
             gen.push_text(
@@ -1514,7 +1602,7 @@ class RealtimeSession(llm.RealtimeSession):
         self._pending_tool_call_ids.add(tool_call_id)
 
         if self._current_generation is None:
-            logger.warning("Encountered tool call but no active generation. Starting new turn.")
+            logger.warning("encountered tool call but no active generation. Starting new turn")
             self._start_new_assistant_turn()
 
         assert self._current_generation is not None, (
@@ -1541,8 +1629,8 @@ class RealtimeSession(llm.RealtimeSession):
             self._pending_tool_call_ids.remove(tool_call_id)
 
         logger.warning(
-            f"Tool call for {tool_name} (call_id: {tool_call_id}) "
-            "was cancelled due to user interruption."
+            "cancelled tool call after user interruption",
+            extra={"tool_name": tool_name, "call_id": tool_call_id},
         )
 
     def _handle_input_speech_started(self) -> None:
@@ -1562,12 +1650,12 @@ class RealtimeSession(llm.RealtimeSession):
                 self._input_resampler_rate = None
 
         if self._input_resampler is None and (
-            frame.sample_rate != PHONIC_INPUT_SAMPLE_RATE
+            frame.sample_rate != self._input_sample_rate
             or frame.num_channels != PHONIC_NUM_CHANNELS
         ):
             self._input_resampler = rtc.AudioResampler(
                 input_rate=frame.sample_rate,
-                output_rate=PHONIC_INPUT_SAMPLE_RATE,
+                output_rate=self._input_sample_rate,
                 num_channels=PHONIC_NUM_CHANNELS,
             )
             self._input_resampler_rate = frame.sample_rate

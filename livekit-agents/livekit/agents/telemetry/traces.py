@@ -65,9 +65,11 @@ from opentelemetry.util.types import AttributeValue
 from livekit import api
 from livekit.protocol import metrics as proto_metrics
 
+from .._exceptions import APIError
 from .._hosted_logs import logs_handed_off
 from .._proto import encode_chat_item
-from ..log import TRACE_LEVEL, logger
+from .._token_mode import token_mode_token
+from ..log import TRACE_LEVEL, _api_error_log_fields, logger
 from ..types import (
     ATTRIBUTE_REDACTION_ENABLED,
     ATTRIBUTE_SIMULATION_ENABLED,
@@ -127,7 +129,7 @@ def _describe_option_object(obj: object) -> str:
     try:
         options = describe()
     except Exception:
-        logger.debug("describe_options() failed on %s", name, exc_info=True)
+        logger.debug("failed to describe model options", exc_info=True, extra={"model": name})
         return name
     parts: list[str] = []
     for key, value in options.items():
@@ -587,6 +589,18 @@ class _TraceLevelLoggingHandler(LoggingHandler):
 
     def _translate(self, record: logging.LogRecord) -> OTelLogRecord:
         log_record = super()._translate(record)
+        # Preserve independently useful API metadata. Rendering the entire exception can
+        # also include response bodies and chained provider errors.
+        if record.exc_info and (exception := record.exc_info[1]) is not None:
+            attributes = dict(log_record.attributes or {})
+            if isinstance(exception, APIError):
+                for key, value in _api_error_log_fields(exception).items():
+                    attributes.setdefault(key, value)
+            elif isinstance(exception, aiohttp.ClientResponseError):
+                attributes.setdefault("status_code", exception.status)
+            elif isinstance(exception, OSError) and exception.errno is not None:
+                attributes.setdefault("errno", exception.errno)
+            log_record.attributes = attributes
         if telemetry_utils.redaction_enabled() and log_record.attributes:
             attributes = dict(log_record.attributes)
             if trace_types.ATTR_EXCEPTION_MESSAGE in attributes:
@@ -704,6 +718,42 @@ def set_tracer_provider(
 _TOKEN_TTL = timedelta(hours=6)
 _TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
 
+# token mode: job id -> its observability token, None when it has none (not fetched yet,
+# or expired). The pipeline is one per process, and so is the job, but for jobs that run
+# in threads: those share it.
+_job_token_sources: dict[str, Callable[[], str | None]] = {}
+_ended_token_jobs: set[str] = set()
+
+
+def _set_job_token_source(job_id: str, source: Callable[[], str | None]) -> None:
+    # a job that ended is not removed at once: its token serves the last exports. Drop it
+    # here, once the token has expired. A job that still runs is kept: it can be without
+    # a token for a moment, while it waits to ask again
+    # jobs in threads call this at the same time: iterate a copy
+    for ended in list(_ended_token_jobs):
+        ended_source = _job_token_sources.get(ended)
+        if ended_source is None or ended_source() is None:
+            _job_token_sources.pop(ended, None)
+            _ended_token_jobs.discard(ended)
+    _job_token_sources[job_id] = source
+
+
+def _end_job_token_source(job_id: str) -> None:
+    """The job ``job_id`` ended: its token is used until it expires, and no longer renewed."""
+    if job_id in _job_token_sources:
+        _ended_token_jobs.add(job_id)
+
+
+def _job_observability_token(job_id: str | None = None) -> str:
+    """The token of the job ``job_id`` if it has one, else of the newest job that does."""
+    sources = list(_job_token_sources.values())
+    if job_id in _job_token_sources:
+        sources.append(_job_token_sources[job_id])
+    for source in reversed(sources):
+        if (token := source()) is not None:
+            return token
+    raise RuntimeError("no observability token: in token mode the job gets it from the server")
+
 
 class _AuthHeaderProvider:
     def __init__(self) -> None:
@@ -713,6 +763,9 @@ class _AuthHeaderProvider:
         self._refresh()
 
     def _refresh(self) -> None:
+        if token_mode_token() is not None:
+            return  # no secret to sign with: __call__ sends the job's token
+
         access_token = (
             api.AccessToken()
             .with_observability_grants(api.ObservabilityGrants(write=True))
@@ -722,6 +775,10 @@ class _AuthHeaderProvider:
         self._expires_at = datetime.now(timezone.utc) + _TOKEN_TTL
 
     def __call__(self) -> dict[str, str]:
+        if token_mode_token() is not None:
+            # the job renews its token in the background: send the current one
+            return {"Authorization": f"Bearer {_job_observability_token()}"}
+
         now = datetime.now(timezone.utc)
         if now >= self._expires_at - _TOKEN_REFRESH_MARGIN:
             with self._lock:
@@ -767,7 +824,9 @@ def _run_bounded(action: str, targets: list[tuple[str, Callable[[], Any]]], time
         try:
             fn()
         except Exception:
-            logger.exception("telemetry %s failed (%s)", action, name)
+            logger.exception(
+                "telemetry operation failed", extra={"operation": action, "operation_name": name}
+            )
 
     threads = [
         threading.Thread(
@@ -786,7 +845,10 @@ def _run_bounded(action: str, targets: list[tuple[str, Callable[[], Any]]], time
         t.join(max(0.0, deadline - time.monotonic()))
 
     if any(t.is_alive() for t in threads):
-        logger.warning("telemetry %s exceeded %.1fs; continuing", action, timeout)
+        logger.warning(
+            "telemetry operation timed out; continuing",
+            extra={"operation": action, "timeout_s": timeout},
+        )
 
 
 # (pid, detected resource): service.instance.id is per process, so a fork detects again
@@ -955,8 +1017,7 @@ class _CloudTelemetry:
                 self._observability_url = observability_url
             elif observability_url != self._observability_url:
                 logger.warning(
-                    "observability endpoint changed across jobs; keeping %s",
-                    self._observability_url,
+                    "observability endpoint changed across jobs; keeping the first endpoint"
                 )
             url = self._observability_url
 
@@ -1417,12 +1478,16 @@ async def _upload_session_report(
         return
 
     # emit recording
-    access_token = (
-        api.AccessToken()
-        .with_observability_grants(api.ObservabilityGrants(write=True))
-        .with_ttl(timedelta(hours=6))
-    )
-    jwt = access_token.to_jwt()
+    if token_mode_token() is not None:
+        # token mode: no secret to sign with, the job keeps a token from the server current
+        jwt = _job_observability_token(report.job_id)
+    else:
+        jwt = (
+            api.AccessToken()
+            .with_observability_grants(api.ObservabilityGrants(write=True))
+            .with_ttl(timedelta(hours=6))
+            .to_jwt()
+        )
 
     header_msg = proto_metrics.MetricsRecordingHeader(
         room_id=report.room_id,
@@ -1452,9 +1517,11 @@ async def _upload_session_report(
         except Exception as e:
             audio_bytes = b""
             logger.warning(
-                "failed to read audio recording for session report upload, "
-                "uploading without the audio part (path=%s)",
-                report.audio_recording_path,
+                "failed to read audio recording; uploading the session report without audio"
+            )
+            logger.debug(
+                "failed to read audio recording",
+                extra={"path": report.audio_recording_path},
                 exc_info=e,
             )
 
@@ -1524,11 +1591,13 @@ async def _upload_session_report(
             break
         retry_delay, failure = retry
         logger.warning(
-            "recording upload failed (%s, attempt %d/%d), retrying in %.1fs",
-            failure,
-            attempt + 1,
-            _RECORDING_UPLOAD_MAX_RETRIES + 1,
-            retry_delay,
+            "recording upload failed; retrying",
+            extra={
+                "failure": failure,
+                "attempt": attempt + 1,
+                "max_attempts": _RECORDING_UPLOAD_MAX_RETRIES + 1,
+                "retry_delay_s": retry_delay,
+            },
         )
         await asyncio.sleep(retry_delay)
 

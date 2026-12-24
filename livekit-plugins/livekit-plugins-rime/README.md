@@ -6,8 +6,8 @@ See [https://docs.livekit.io/agents/integrations/tts/rime/](https://docs.livekit
 
 ## Installation
 
-TTS supports Python 3.10 or newer. STT requires Python 3.11 or newer, LiveKit Agents
-1.8.10 or newer, and the optional `stt` extra.
+TTS supports Python 3.10 or newer. STT requires Python 3.11 or newer and the
+optional `stt` extra.
 
 ```bash
 pip install livekit-plugins-rime
@@ -25,10 +25,9 @@ STT uses the Rime Python SDK and requires Python 3.11 or newer. Install the `stt
 pip install 'livekit-plugins-rime[stt]'
 ```
 
-The extra installs `livekit-agents>=1.8.10` and `rimelabs-sdk>=0.1.0a29`, which provides
-unary transcription, revised-hypothesis streaming, and append-fragment streaming.
-STT requires core fixes for non-retryable recognition errors. This minimum does not
-apply to the `realtime` extra, which supports LiveKit Agents 1.7.1 or newer.
+The extra installs `rimelabs-sdk>=0.1.0a30`, which provides unary transcription,
+revised-hypothesis streaming, and append-fragment streaming. It also requires a
+`livekit-agents` release with core fixes for non-retryable recognition errors.
 On Python 3.10, the SDK dependency is skipped even when the extra is requested;
 upgrade Python to use STT. TTS does not require the SDK.
 
@@ -72,23 +71,19 @@ stream handles each VAD utterance. Select `revised_hypotheses` (the default) for
 replacement partials or `append_fragments` for permanent fragments:
 
 ```python
-from livekit.agents import APIConnectOptions, AgentSession
-from livekit.agents.voice.agent_session import SessionConnectOptions
+from livekit.agents import AgentSession
 from livekit.plugins import rime, silero
 
 detector = silero.VAD.load()
 session = AgentSession(
     vad=detector,
     stt=rime.STT(vad=detector, output_contract="append_fragments"),
-    conn_options=SessionConnectOptions(
-        stt_conn_options=APIConnectOptions(timeout=120, max_retry=0),
-    ),
     # Configure your LLM and TTS as usual.
 )
 ```
 
-Append-fragment support is available in the published `rimelabs-sdk>=0.1.0a29`
-installed by the `stt` extra; no SDK source checkout is required.
+Append-fragment support is included in the published SDK that the `stt` extra
+installs (`rimelabs-sdk>=0.1.0a30`); no SDK source checkout is required.
 
 The plugin concatenates deltas exactly, preserving spaces and newlines, and sends
 cumulative `INTERIM_TRANSCRIPT` snapshots to LiveKit. Revised hypotheses replace
@@ -104,8 +99,9 @@ again. `flush()` drains the segment and resets the detector; `end_input()` also
 finishes an active utterance. `aclose()` cancels it without creating a final.
 
 Options and merged session keyterms are captured at each utterance start.
-Streaming timeouts include speaking and upload time: use a sufficiently long
-`stt_conn_options.timeout` (the example uses 120 seconds). Live audio is never
+Speech in progress has no overall deadline. After the audio of an utterance ends,
+`stt_conn_options.final_response_timeout` (10 seconds by default) limits the wait
+for its final transcript. Live audio is never
 replayed automatically, regardless of `max_retry`. SDK errors retain the request
 ID without including provider messages. Later utterances upload while earlier
 requests finish. Speech boundaries and transcripts are published together in
@@ -237,7 +233,8 @@ Python Rime SDK. Use Python 3.11 or later. TTS still supports Python 3.10.
 uv pip install 'livekit-plugins-rime[realtime]'
 ```
 
-The realtime extra requires `rimelabs-sdk>=0.1.0a29`. For source development:
+The realtime extra requires `rimelabs-sdk>=0.1.0a30`. The plugin package declares its
+minimum `livekit-agents` version in `pyproject.toml`. For source development:
 
 ```sh
 uv sync --package livekit-plugins-rime --extra realtime --inexact
@@ -276,39 +273,24 @@ model = RealtimeModelFallbackAdapter([
 session = AgentSession(llm=model)
 ```
 
-### LiveKit compatibility
-
-The plugin package requires `livekit-agents>=1.7.1`. Prism requires Python 3.11
-or later and the `realtime` extra. Earlier installation checks covered LiveKit
-1.7.1 and 1.8.0 through 1.8.10 with `rimelabs-sdk==0.1.0a28`.
-These checks apply to the PR build. Future package releases can raise the minimum
-LiveKit version; check their declared requirements before upgrading.
-
-Keep the application's LiveKit version pinned when adding the plugin.
-Install the plugin from the PR commit into a Python 3.11+ virtual
-environment. Replace `<commit>` with its full commit ID:
-
-```sh
-uv pip install --no-sources 'livekit-agents==1.7.1' \
-  'livekit-plugins-rime[realtime] @ git+https://github.com/naszzz/agents.git@<commit>#subdirectory=livekit-plugins/livekit-plugins-rime'
-```
-
-For Git installs, [`--no-sources`](https://docs.astral.sh/uv/concepts/dependencies/#disabling-sources)
-ignores the monorepo's development source overrides. Dependency resolution still
-checks the package requirements and uses the published core version you select.
-Without this flag, uv selects the core from the same Git workspace instead.
-
-LiveKit 1.7.1 fixes active-response cancellation through `SpeechHandle.interrupt()`.
-Versions 1.7.1 through 1.8.5 still ignore realtime `max_tool_steps`, including for
-OpenAI. Use [1.8.6 or later](https://github.com/livekit/agents/pull/7555) if you need
-that limit. Explicit `tool_choice="none"` works on 1.7.1.
-
 ### Turns and interruption
 
 Microphone input uses Prism's server turn detection. The adapter forwards
 speech events and uses LiveKit's standard cancellation and message truncation.
 It requests interruption on caller speech. Early speech hints do not change
 playback volume. There is no custom per-response interruption policy.
+
+LiveKit's echo-cancellation warmup replaces caller audio with silence during
+the first three seconds of agent speech, except for outbound SIP calls and
+simulations. During that window Prism cannot hear the caller, so an early stop
+phrase does not interrupt the opening greeting. Keep the default when the
+caller may be on a speakerphone or a SIP trunk without reliable echo
+cancellation: the greeting's echo would otherwise reach Prism as caller speech.
+Set `aec_warmup_duration=None` on `AgentSession` only when the client cancels
+echo reliably, such as a headset or browser client, and early interruption
+matters. Because outbound SIP calls skip the warmup by default, set
+`aec_warmup_duration=3.0` explicitly for outbound calls with echo risk. The same
+setting applies when using `RealtimeModelFallbackAdapter`.
 
 Choose playback behavior when you create the model:
 
@@ -394,7 +376,8 @@ filler. Replace the map with `model.update_options(tool_fillers=...)`, or pass
 ### History and recovery
 
 `agent.update_chat_ctx()` supports user, assistant, and system text messages and
-completed tool calls/results. Each imported message has at most 4000 characters.
+completed tool calls/results. Prism enforces its context limit; the plugin does
+not impose a 4,000-character cap on imported messages or typed input.
 An imported result must immediately follow its call. Images, video, developer
 messages are unsupported. LiveKit configuration and handoff
 records stay local. Importing history does not execute tools or start a reply.
@@ -473,8 +456,7 @@ uncertain writes still stop dependent replies. The application can submit missin
 results or request a later independent continuation for an accepted result.
 Provider-initiated speech remains under Prism's control.
 
-The realtime extra requires SDK alpha29 or later. The plugin uses `hold_response`
-for long tasks and delayed playback beyond 128 responses.
+The plugin uses `hold_response` for long tasks and delayed playback beyond 128 responses.
 The SDK retains up to 128 ordinary and 128 protected responses. Active generation,
 unresolved calls, and holds count toward the protected bound. Limit exhaustion
 raises an error instead of evicting a pending owner. No audio is retained by holds.
@@ -578,7 +560,13 @@ Manual audio commits, per-reply tools, and video inputs log a warning and are
 ignored. Disabling server turn detection, opening a second concurrent session,
 and invalid tool choices raise `llm.RealtimeError` without closing an active
 session. Use a separate TTS model for `session.say()`.
-Audio and output queues are bounded; overflow fails the session. The adapter
+Reply text and audio queue until playback reads them, since Prism sends reply
+audio faster than real time. When a reply ends, the session drops its references
+to the reply's queues, so unread audio of a reply that LiveKit skips is freed with
+LiveKit's own reference. A requested reply whose request was cancelled before Prism
+acknowledged it stays queued until it is evicted or the session closes. Without an
+audio output, `playback="discard"` avoids buffering reply
+audio at all. Other queues are bounded; overflow fails the session. The adapter
 retains up to 128 generations, evicting completed generations as new ones arrive.
 Truncation is available only for retained output references.
 
@@ -596,3 +584,24 @@ The tests include response settings revisions, completed tool history rebuilds,
 history snapshot isolation, and cancellation during acknowledged updates.
 Validate typed replies and audio playback against the target Prism deployment
 separately. Caller-interruption checks require a speech fixture with nonzero audio.
+
+### Prism speech and interruption settings
+
+Set `speed` through `RealtimeModel` or `update_options`. Values range from
+0.85 through 1.3; out-of-range values raise `RimeInputError` immediately and leave
+the current speed unchanged. The model also accepts SDK
+`TurnDetection` settings at connect time and `TurnDetectionUpdate` for live
+changes to interruption word counts and phrase lists. The silence floor is
+connect-only. An empty phrase list clears it; omitted settings stay unchanged.
+Live updates change stored options after the server confirms them.
+
+Pass an SDK `Review` to the model's `review` option to check proposed speech.
+The SDK runs and cancels callbacks. They can run before a LiveKit generation
+exists and must support async cancellation. The adapter forwards SDK faults
+and server timestamps through `rime_server_event_received`. Partial captions
+use the cumulative transcript when present, including an empty correction;
+older events still append their delta.
+
+These options require `rimelabs-sdk>=0.1.0a30` and a Prism deployment that supports
+them, such as build `20261111`. Default requests omit the new settings and retain
+support for older images. Full end-to-end validation remains pending.

@@ -57,5 +57,13 @@ def resolve_env_int(name: str, default: int = 0) -> int:
     try:
         return int(raw)
     except ValueError:
-        logger.warning("invalid %s=%r, expected an integer; using %s", name, raw, default)
+        logger.warning(
+            "invalid environment setting; using the default",
+            extra={
+                "option": name,
+                "actual_value": raw,
+                "default": default,
+                "hint": "set the option to an integer",
+            },
+        )
         return default

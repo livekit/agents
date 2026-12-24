@@ -22,6 +22,7 @@ from livekit.agents import (
     get_job_context,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.utils import is_given
 from livekit.agents.voice.avatar import (
     AudioSegmentEnd,
@@ -112,31 +113,44 @@ class AvatarSession(BaseAvatarSession):
         livekit_url = livekit_url or (os.getenv("LIVEKIT_URL") or NOT_GIVEN)
         livekit_api_key = livekit_api_key or (os.getenv("LIVEKIT_API_KEY") or NOT_GIVEN)
         livekit_api_secret = livekit_api_secret or (os.getenv("LIVEKIT_API_SECRET") or NOT_GIVEN)
-        if not livekit_url or not livekit_api_key or not livekit_api_secret:
-            raise LiveAvatarException(
-                "livekit_url, livekit_api_key, and livekit_api_secret must be set"
-            )
+        if not livekit_url:
+            raise LiveAvatarException("livekit_url must be set")
 
-        try:
-            job_ctx = get_job_context()
+        job_ctx = get_job_context(required=False)
+        if job_ctx is not None:
             self._local_participant_identity = job_ctx.token_claims().identity
-        except RuntimeError as e:
-            if not room.isconnected():
-                raise LiveAvatarException("failed to get local participant identity") from e
+        elif not room.isconnected():
+            raise LiveAvatarException("failed to get local participant identity")
+        else:
             self._local_participant_identity = room.local_participant.identity
 
-        livekit_token = (
-            api.AccessToken(
-                api_key=livekit_api_key,
-                api_secret=livekit_api_secret,
+        grants = api.VideoGrants(room_join=True, room=self._room.name)
+        attributes = {ATTRIBUTE_PUBLISH_ON_BEHALF: self._local_participant_identity}
+        if job_ctx is not None:
+            livekit_token = await job_ctx.create_participant_token(
+                kind="agent",
+                identity=self._avatar_participant_identity,
+                name=self._avatar_participant_name,
+                grants=grants,
+                attributes=attributes,
+                api_key=livekit_api_key or None,
+                api_secret=livekit_api_secret or None,
             )
-            .with_kind("agent")
-            .with_identity(self._avatar_participant_identity)
-            .with_name(self._avatar_participant_name)
-            .with_grants(api.VideoGrants(room_join=True, room=self._room.name))
-            .with_attributes({ATTRIBUTE_PUBLISH_ON_BEHALF: self._local_participant_identity})
-            .to_jwt()
-        )
+        else:
+            if not livekit_api_key or not livekit_api_secret:
+                raise LiveAvatarException("livekit_api_key and livekit_api_secret must be set")
+            livekit_token = (
+                api.AccessToken(
+                    api_key=livekit_api_key,
+                    api_secret=livekit_api_secret,
+                )
+                .with_kind("agent")
+                .with_identity(self._avatar_participant_identity)
+                .with_name(self._avatar_participant_name)
+                .with_grants(grants)
+                .with_attributes(attributes)
+                .to_jwt()
+            )
 
         logger.debug("starting avatar session")
 
@@ -153,7 +167,7 @@ class AvatarSession(BaseAvatarSession):
         )
         self._session_id = session_config_data["data"]["session_id"]
         self._session_token = session_config_data["data"]["session_token"]
-        logger.info(f"LiveAvatar session created: {self._session_id}")
+        logger.info("created a LiveAvatar session", extra={"session_id": self._session_id})
 
         assert self._session_id is not None
         assert self._session_token is not None
@@ -321,7 +335,7 @@ class AvatarSession(BaseAvatarSession):
                         return
                     if self._is_sandbox:
                         logger.warning(
-                            "The LiveAvatar Sandbox connection surpassed the 1 minute limit"
+                            "the LiveAvatar Sandbox connection surpassed the 1 minute limit"
                         )
                         return
                     else:
@@ -350,9 +364,11 @@ class AvatarSession(BaseAvatarSession):
                         self._session_id, self._session_token
                     )
                     if data["code"] <= 200:
-                        logger.info(f"LiveAvatar session stopped: {self._session_id}")
-            except Exception as e:
-                logger.warning(f"Failed to stop LiveAvatar session: {e}", exc_info=True)
+                        logger.info(
+                            "stopped a LiveAvatar session", extra={"session_id": self._session_id}
+                        )
+            except Exception:
+                logger.warning("failed to stop LiveAvatar session", exc_info=True)
 
             await self._audio_buffer.aclose()
             await ws_conn.close()
@@ -361,7 +377,7 @@ class AvatarSession(BaseAvatarSession):
         event_type = event.get("type")
         if event_type == "session.state_updated":
             state = event.get("state")
-            logger.debug(f"LiveAvatar session state: {state}")
+            logger.debug("received a LiveAvatar session state", extra={"state": state})
             if state == "connected":
                 self._session_connected.set()
         elif event_type == "agent.speak_interrupted":
@@ -378,17 +394,25 @@ class AvatarSession(BaseAvatarSession):
             pass  # one ack per speak chunk, too frequent to log
         elif event_type == "agent.audio_buffer_committed":
             # command ack; playback follows speak_* / agent.state_updated
-            logger.debug(f"LiveAvatar {event_type}")
+            logger.debug("received a LiveAvatar lifecycle event", extra={"event_type": event_type})
         elif event_type == "error":
-            logger.error(f"LiveAvatar error: {event.get('error', event)}")
+            logger.error(
+                "received a LiveAvatar error", extra={ATTR_LK_ERROR: event.get("error", event)}
+            )
         elif event_type == "warning":
-            logger.warning(f"LiveAvatar warning: {event.get('warning', event)}")
+            logger.warning(
+                "received a LiveAvatar warning",
+                extra={"lk.pii.warning": event.get("warning", event)},
+            )
         else:
-            logger.debug(f"Unhandled LiveAvatar event: {event_type}")
+            logger.debug("ignored an unhandled LiveAvatar event", extra={"event_type": event_type})
 
     def _handle_agent_state_updated(self, event: dict) -> None:
         new_state = event.get("new_state", event.get("state"))
-        logger.debug(f"LiveAvatar agent state: {event.get('previous_state')} -> {new_state}")
+        logger.debug(
+            "LiveAvatar agent state changed",
+            extra={"previous_state": event.get("previous_state"), "state": new_state},
+        )
         if new_state == "talking":
             self._handle_agent_speak_started(event)
         elif new_state in ("idle", "listening") and self._avatar_speaking:
