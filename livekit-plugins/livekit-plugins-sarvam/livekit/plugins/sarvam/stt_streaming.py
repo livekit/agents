@@ -942,7 +942,12 @@ class RealtimeSpeechStream(stt.SpeechStream):
             self._ws = None
 
     def _input_exhausted(self) -> bool:
-        return self._input_ch.closed and self._input_ch.empty()
+        # the last flush leaves the input before the audio it closes is sent, so check both
+        return (
+            self._input_ch.closed
+            and self._input_ch.empty()
+            and not any(isinstance(item, rtc.AudioFrame) for item in self._unsent)
+        )
 
     def _old_enough_for_session_limit(self) -> bool:
         age = asyncio.get_running_loop().time() - self._connected_at
@@ -1214,7 +1219,9 @@ class RealtimeSpeechStream(stt.SpeechStream):
                 continue
 
             if isinstance(data, rtc.AudioFrame):
-                # reading it anchored start_time_offset for this connection
+                # Reading it anchored start_time_offset for this connection. Carried audio
+                # (at most one input frame and a partial chunk) counts as just before it,
+                # even after a pause, so that everything from here on is timed right.
                 self._connection_offset = None
                 self._unsent.extend(audio_bstream.write(data.data.tobytes()))
             if isinstance(data, self._FlushSentinel):

@@ -1481,7 +1481,8 @@ class SpeechStream(stt.SpeechStream):
         Raises:
             WebSocketCloseError: If the connection was too young to have reached the limit.
         """
-        if self._input_ch.closed and self._input_ch.empty():
+        # the last flush leaves the input before the audio it closes is sent, so check both
+        if self._input_ch.closed and self._input_ch.empty() and not self._audio_buffer:
             return False
         if not self._old_enough_for_session_limit():
             raise error

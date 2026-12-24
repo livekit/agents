@@ -2611,6 +2611,30 @@ async def test_session_limit_mid_utterance_ends_the_turn_once(limit) -> None:
     assert opened.errors == []
 
 
+async def test_session_limit_during_the_last_write_sends_it_on_a_new_session(limit) -> None:
+    server, opened = limit
+    first = await server.connection(0)
+    send = opened.stream._safe_send_bytes
+    stalled = asyncio.Event()
+
+    async def stall_on_first_session(ws: Any, payload: bytes) -> None:
+        if len(server.connections) == 1:
+            stalled.set()
+            await asyncio.Event().wait()
+        await send(ws, payload)
+
+    opened.stream._safe_send_bytes = stall_on_first_session
+    opened.stream.push_frame(_speech_frame(30))
+    opened.stream.end_input()
+    await asyncio.wait_for(stalled.wait(), timeout=2)
+
+    await first.close()
+    second = await server.connection(1)
+    await until(lambda: {"event": "end"} in second.events)
+    assert len(second.audio) == 960
+    assert opened.errors == []
+
+
 async def test_another_1008_close_is_still_an_error(limit) -> None:
     server, opened = limit
     await (await server.connection(0)).close("No audio received for 60 seconds")
