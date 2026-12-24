@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -157,6 +157,8 @@ def group_tool_calls(chat_ctx: llm.ChatContext) -> list[_ChatItemGroup]:
     """
     item_groups: dict[str, _ChatItemGroup] = OrderedDict()  # item_id to group of items
     tool_outputs: list[llm.FunctionCallOutput] = []
+    # providers may reuse a call_id across turns
+    call_id_to_groups: dict[str, deque[_ChatItemGroup]] = {}
     for item in chat_ctx.items:
         if (item.type == "message" and item.role == "assistant") or item.type == "function_call":
             # only assistant messages and function calls can be grouped
@@ -170,24 +172,28 @@ def group_tool_calls(chat_ctx: llm.ChatContext) -> list[_ChatItemGroup]:
                 item_groups[group_id] = _ChatItemGroup().add(item)
             else:
                 item_groups[group_id].add(item)
+            if item.type == "function_call":
+                call_id_to_groups.setdefault(item.call_id, deque()).append(item_groups[group_id])
         elif item.type == "function_call_output":
-            tool_outputs.append(item)
+            # latest unmatched call: a nested call may reuse its parent's call_id
+            if groups := call_id_to_groups.get(item.call_id):
+                groups.pop().add(item)
+            else:
+                tool_outputs.append(item)
         else:
             item_groups[item.id] = _ChatItemGroup().add(item)
 
-    # add tool outputs to their corresponding groups
-    call_id_to_group: dict[str, _ChatItemGroup] = {
-        tool_call.call_id: group for group in item_groups.values() for tool_call in group.tool_calls
-    }
+    # outputs logged before their call
     for tool_output in tool_outputs:
-        if tool_output.call_id not in call_id_to_group:
+        groups = call_id_to_groups.get(tool_output.call_id)
+        if not groups:
             logger.warning(
                 "function output missing the corresponding function call, ignoring",
                 extra={"call_id": tool_output.call_id, "tool_name": tool_output.name},
             )
             continue
 
-        call_id_to_group[tool_output.call_id].add(tool_output)
+        groups.popleft().add(tool_output)
 
     # validate that each group and remove invalid tool calls and tool outputs
     for group in item_groups.values():

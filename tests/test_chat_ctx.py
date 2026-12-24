@@ -952,3 +952,83 @@ def test_developer_preamble_becomes_the_system_prompt(fmt: str):
     assert len(messages) == 1
     assert messages[0]["role"] == "user"
     assert "You are a helpful assistant." not in str(messages[0])
+
+
+def test_group_tool_calls_pairs_reused_call_id_with_each_turn():
+    from livekit.agents.llm._provider_format.utils import group_tool_calls
+
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content=["Weather in Paris?"])
+    chat_ctx.insert(FunctionCall(id="turn1", call_id="call_1", name="get_weather", arguments="{}"))
+    chat_ctx.insert(
+        FunctionCallOutput(call_id="call_1", name="get_weather", output="sunny", is_error=False)
+    )
+    chat_ctx.add_message(role="user", content=["And in Rome?"])
+    chat_ctx.insert(FunctionCall(id="turn2", call_id="call_1", name="get_weather", arguments="{}"))
+    chat_ctx.insert(
+        FunctionCallOutput(call_id="call_1", name="get_weather", output="rainy", is_error=False)
+    )
+
+    groups = [g for g in group_tool_calls(chat_ctx) if g.tool_calls]
+
+    assert [[c.id for c in g.tool_calls] for g in groups] == [["turn1"], ["turn2"]]
+    assert [[o.output for o in g.tool_outputs] for g in groups] == [["sunny"], ["rainy"]]
+
+    messages, _ = chat_ctx.to_provider_format(format="openai")
+    assert [m["content"] for m in messages if m["role"] == "tool"] == ["sunny", "rainy"]
+
+
+def _tool_call_pairs(chat_ctx: ChatContext) -> list[tuple[list[str], list[str]]]:
+    from livekit.agents.llm._provider_format.utils import group_tool_calls
+
+    return [
+        ([c.id for c in g.tool_calls], [o.output for o in g.tool_outputs])
+        for g in group_tool_calls(chat_ctx)
+        if g.tool_calls
+    ]
+
+
+def _call(item_id: str, call_id: str = "call_1") -> FunctionCall:
+    return FunctionCall(id=item_id, call_id=call_id, name="get_weather", arguments="{}")
+
+
+def _output(output: str, call_id: str = "call_1") -> FunctionCallOutput:
+    return FunctionCallOutput(call_id=call_id, name="get_weather", output=output, is_error=False)
+
+
+def test_group_tool_calls_duplicate_output_does_not_take_a_later_reused_call():
+    chat_ctx = ChatContext.empty()
+    for item in (
+        _call("turn1"),
+        _output("sunny"),
+        _output("duplicate"),
+        _call("turn2"),
+        _output("rainy"),
+    ):
+        chat_ctx.insert(item)
+
+    assert _tool_call_pairs(chat_ctx) == [(["turn1"], ["sunny"]), (["turn2"], ["rainy"])]
+
+
+def test_group_tool_calls_stale_output_does_not_take_a_later_reused_call():
+    chat_ctx = ChatContext.empty()
+    for item in (_output("stale"), _call("turn2"), _output("rainy")):
+        chat_ctx.insert(item)
+
+    assert _tool_call_pairs(chat_ctx) == [(["turn2"], ["rainy"])]
+
+
+def test_group_tool_calls_pairs_output_that_arrives_before_its_call():
+    chat_ctx = ChatContext.empty()
+    for item in (_output("sunny"), _call("turn1")):
+        chat_ctx.insert(item)
+
+    assert _tool_call_pairs(chat_ctx) == [(["turn1"], ["sunny"])]
+
+
+def test_group_tool_calls_pairs_nested_call_sharing_its_parents_call_id():
+    chat_ctx = ChatContext.empty()
+    for item in (_call("parent"), _call("child"), _output("address"), _output("saved")):
+        chat_ctx.insert(item)
+
+    assert _tool_call_pairs(chat_ctx) == [(["parent"], ["saved"]), (["child"], ["address"])]
