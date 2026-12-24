@@ -92,7 +92,7 @@ async def test_a_live_backends_result_is_read_alone_after_its_model_said_an_upda
         assert await chat.read() == SEARCHING
 
         await flight.finish(FLIGHT_BOOKED)
-        # the answer finalizes the streamed text, not added to it (`docs/agents.md`, `run_stream`)
+        # the answer finalizes the streamed text, not added to it
         assert await chat.read() == FLIGHT_BOOKED
 
 
