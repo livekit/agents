@@ -724,3 +724,76 @@ async def test_with_vlmrun_sends_tools_without_strict_schemas(
     assert tool["function"]["name"] == "look_up"
     assert not tool["function"].get("strict"), "the gateway's models take plain JSON schemas"
     assert tool["function"]["parameters"]["required"] == ["city"], "days keeps its default"
+
+
+@pytest.fixture
+def gmi_requests(monkeypatch: pytest.MonkeyPatch) -> list[httpx2.Request]:
+    from livekit.plugins.openai import llm as openai_llm
+
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=_SSE)
+
+    class _Client(httpx2.AsyncClient):
+        def __init__(self, **kwargs: Any) -> None:
+            kwargs.pop("limits", None)
+            super().__init__(transport=httpx2.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(openai_llm.httpx, "AsyncClient", _Client)
+    return requests
+
+
+async def _send_one_turn(llm: LLM) -> None:
+    try:
+        async with llm.chat(chat_ctx=_user_ctx()) as stream:
+            async for _ in stream:
+                pass
+    finally:
+        await llm.aclose()
+
+
+async def test_with_gmi_defaults_to_the_gmi_endpoint_and_env_key(
+    gmi_requests: list[httpx2.Request], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GMI_API_KEY", "gmi-env")
+    llm = LLM.with_gmi()
+    assert llm.provider == "api.gmi-serving.com"
+    await _send_one_turn(llm)
+
+    (req,) = gmi_requests
+    assert str(req.url) == "https://api.gmi-serving.com/v1/chat/completions"
+    assert req.headers["authorization"] == "Bearer gmi-env"
+    assert json.loads(req.content)["model"] == "deepseek-ai/DeepSeek-V4-Flash"
+
+
+async def test_with_gmi_arguments_override_the_defaults(
+    gmi_requests: list[httpx2.Request], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GMI_API_KEY", "gmi-env")
+    await _send_one_turn(
+        LLM.with_gmi(
+            model="moonshotai/kimi-k3",
+            api_key="gmi-arg",
+            base_url="https://gmi.example.com/v1",
+            temperature=0.3,
+        )
+    )
+
+    (req,) = gmi_requests
+    assert str(req.url) == "https://gmi.example.com/v1/chat/completions"
+    assert req.headers["authorization"] == "Bearer gmi-arg"
+    body = json.loads(req.content)
+    assert body["model"] == "moonshotai/kimi-k3"
+    assert body["temperature"] == 0.3
+
+
+@pytest.mark.parametrize("env_key", [None, ""], ids=["unset", "empty"])
+def test_with_gmi_requires_a_key(monkeypatch: pytest.MonkeyPatch, env_key: str | None) -> None:
+    if env_key is None:
+        monkeypatch.delenv("GMI_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("GMI_API_KEY", env_key)
+    with pytest.raises(ValueError, match="GMI_API_KEY"):
+        LLM.with_gmi()

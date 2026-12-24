@@ -297,6 +297,22 @@ SambaNovaChatModels = Literal[
     "E5-Mistral-7B-Instruct",
 ]
 
+GMIChatModels = Literal[
+    "deepseek-ai/DeepSeek-V4-Flash",
+    "deepseek-ai/DeepSeek-V4.1-Flash",
+    "deepseek-ai/DeepSeek-V4-Pro",
+    "Qwen/Qwen3.8-Flash",
+    "Qwen/Qwen3.8-Max",
+    "Qwen/Qwen3.7-Max",
+    "moonshotai/kimi-k3",
+    "zai-org/GLM-5.2-FP8",
+    "zai-org/GLM-5.1-FP8",
+    "zai-org/GLM-5-FP8",
+    "MiniMaxAI/MiniMax-M3",
+    "MiniMaxAI/MiniMax-M2.7",
+    "openai/gpt-5.5",
+]
+
 
 def _supports_reasoning_effort(model: ChatModels | str) -> bool:
     return model in [
