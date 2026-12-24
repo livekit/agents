@@ -1,0 +1,21 @@
+rust/crates/lk-agents-inference/src/websocket/mux.rs
+  s_317cb676bd8a72::t_23c3bc4417a200 669-678,680-689,692-695,697,700,744,765,796,812
+rust/crates/lk-agents-inference/src/websocket/mux_tests.rs
+  s_317cb676bd8a72::t_74e828999d466a 51-88
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "339307078add0b5f4994e91aae0986a426dca889",
+  "prompts": {},
+  "sessions": {
+    "s_317cb676bd8a72": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a7a1-dcdf-7dd2-a365-f97958b756c9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
