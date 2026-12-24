@@ -85,6 +85,12 @@ INLINE_SPLIT_TOKENS = " ,.?!;，。？！；"
 # text without one of these cannot match any inline pattern
 INLINE_MARKERS = re.compile(r"[*_`~\[]")
 
+# the content of a `code span` is literal, so it is set aside while the inline
+# patterns run. A ``` fence is left to its own pattern above. An escaped backtick
+# opens no span, and one in a link destination or title is matched with it first
+_CODE_SPAN = re.compile(r"\]\([^)]*\)|(?<![`\\])`(?!`)([^`]+?)(?<!`)`(?!`)")
+_CODE_PLACEHOLDER = re.compile(r"\x00(\d+)\x00")
+
 # a run that could still open emphasis; ``5 * 3`` or ``a_b@x.com`` never can
 _ASTERISK_OPENER = re.compile(rf"(?<!{_INTRAWORD})(?<!\*)\*{{1,3}}(?![\s*])")
 _UNDERSCORE_OPENER = re.compile(r"(?<!\w)_{1,3}(?![\s_])")
@@ -135,10 +141,19 @@ async def filter_markdown(text: AsyncIterable[str]) -> AsyncIterable[str]:
         if not INLINE_MARKERS.search(text):
             return text
 
+        code_spans: list[str] = []
+
+        def set_aside(match: re.Match[str]) -> str:
+            if match[1] is None:  # a link destination
+                return match[0]
+            code_spans.append(match[1])
+            return f"\x00{len(code_spans) - 1}\x00"
+
+        text = _CODE_SPAN.sub(set_aside, text)
         for pattern, replacement in INLINE_PATTERNS:
             text = pattern.sub(replacement, text)
 
-        return text
+        return _CODE_PLACEHOLDER.sub(lambda m: code_spans[int(m[1])], text)
 
     buffer = ""
     buffer_is_newline = True  # track if buffer is at start of line
