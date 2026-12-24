@@ -1877,10 +1877,9 @@ async def test_voicemail_idle_does_not_extend_the_hard_timeout() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wait_timeout", [0, -1])
-async def test_nonpositive_wait_timeout_is_rejected(wait_timeout: float) -> None:
-    with pytest.raises(ValueError, match="timeouts"):
-        AMD(AgentSession(), wait_timeout=wait_timeout)
+async def test_negative_wait_timeout_is_rejected() -> None:
+    with pytest.raises(ValueError, match="wait_timeout"):
+        AMD(AgentSession(), wait_timeout=-1)
 
 
 @pytest.mark.asyncio
@@ -4662,6 +4661,55 @@ async def test_wait_does_not_block_completion_or_allow_a_reply_afterward(reason:
             await detector.aclose()
         assert (await asyncio.wait_for(detector.execute(), 0.2)).reason is reason
         assert not await hooks.should_reply(llm.ChatContext())
+
+
+@pytest.mark.asyncio
+async def test_zero_wait_timeout_finishes_immediately_without_a_pending_final() -> None:
+    async with running(wait_timeout=0) as (detector, session, classifier, _):
+        await commit(detector, session, classifier)
+        classifier.prediction(1, AMDCategory.WAIT)
+        assert (await asyncio.wait_for(detector.execute(), 0.01)).reason is AMDReason.WAIT_TIMEOUT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("final_arrives", [True, False])
+async def test_wait_timeout_allows_the_current_turn_to_collect_its_final(
+    final_arrives: bool,
+) -> None:
+    stt = DrainingSTT()
+    model = FakeRealtimeModel(capabilities=fake_capabilities(can_disable_turn_detection=True))
+    async with AgentSession(llm=model, turn_handling={"turn_detection": "manual"}) as session:
+        await session.start(Agent(instructions="Call about an appointment."))
+        classifier = ClassifierLLM()
+        async with AMD(
+            session, llm=classifier, stt=stt, gate_replies=False, wait_timeout=0.1
+        ) as detector:
+            await eventually(lambda: detector.lifecycle is AMDLifecycle.ACTIVE)
+            stream = push_audio(detector, stt)
+            await amd_heard(detector._resources.stt, stream, "Please hold.")
+            await session.commit_user_turn(skip_reply=True)
+            await classifier.request()
+            classifier.prediction(1, AMDCategory.WAIT)
+            await eventually(lambda: detector._should_wait)
+
+            speech_started(detector)
+            push_audio(detector, stt)
+            speech_ended(detector, 0)
+            await session.commit_user_turn(skip_reply=True)
+            await asyncio.sleep(0.2)
+            assert detector.lifecycle is AMDLifecycle.ACTIVE
+            if final_arrives:
+                stream.send_fake_transcript("Hello, who is this?")
+                request = await classifier.request()
+                assert request.current_turn.text_content == "Hello, who is this?"
+                classifier.prediction(2, AMDCategory.HUMAN)
+                assert (await detector.execute()).category is AMDCategory.HUMAN
+            else:
+                await asyncio.sleep(0.15)
+                assert detector.lifecycle is AMDLifecycle.ACTIVE
+                result = await asyncio.wait_for(detector.execute(), 0.1)
+                assert result.reason is AMDReason.WAIT_TIMEOUT
+    await stt.aclose()
 
 
 @pytest.mark.asyncio

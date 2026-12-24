@@ -106,14 +106,14 @@ async with detector:
 | `opening_instructions` | `None` | Instructions for a reply that the agent generates and says first (section 10.6). |
 | `idle_timeout` | 10 s | Silent, inactive time before completion outside `machine-vm`. |
 | `voicemail_idle_timeout` | 10 s | Silent, inactive time in `machine-vm`. |
-| `wait_timeout` | `None` | Silent, inactive time after a `wait` prediction. Overrides the stage's idle interval. By default, AMD has no idle limit while waiting. |
+| `wait_timeout` | `None` | Silent, inactive time after a `wait` prediction. Overrides the stage's idle interval. Zero ends AMD as soon as it is idle. By default, AMD has no idle limit while waiting. |
 | `timeout` | 60 s | Overall limit from the start of listening (section 5.2). Lower it when the agent need not answer machines; raise it to get through screeners, IVR menus, or hold queues. |
 | `inference_timeout` | 2 s | Deadline for each request (section 6.2). |
 | `machine_silence_threshold` | 1.5 s | Participant silence before a machine-stage reply plays. `0` disables the silence hold. |
 | `max_uncertain_turns` | 3 | Consecutive `uncertain` predictions before completion. |
 | `max_inference_timeouts` | 3 | Request timeouts before completion. |
 
-The constructor raises `ValueError` when a timeout is not positive,
+The constructor raises `ValueError` when `wait_timeout` is negative, another timeout is not positive,
 `max_uncertain_turns` or `max_inference_timeouts` is below 1,
 `machine_silence_threshold` is negative, a supplied STT does not stream, both
 `opening_text` and `opening_instructions` are set, or either one is empty or only
@@ -703,7 +703,7 @@ build a menu tree or act on the menu.
 | `max_uncertain_turns` | `max_uncertain_turns` consecutive `uncertain` predictions, including likely-human predictions (section 9.4). Any other valid prediction resets the count. Errors and timeouts do not count. |
 | `inference_timeout` | `max_inference_timeouts` request timeouts, once no request is pending and no reply is held. A valid prediction resets the count. |
 | `idle_timeout` | No participant speech, pending request, held reply, or agent activity for the idle interval. Each of these resets the idle timer. This interval applies only when the latest prediction is not `wait`. |
-| `wait_timeout` | The latest prediction is `wait` and the call stays inactive for the configured `wait_timeout`. The same activity resets this timer. An empty turn that reuses `wait` keeps this interval in effect. The overall `timeout` still applies. |
+| `wait_timeout` | The latest prediction is `wait` and the call stays inactive for the configured `wait_timeout`. The same activity resets this timer. If the current turn has no text and awaits an AMD final, the timer stays reset for up to 300 ms (section 6.2). If no final arrives and the turn reuses `wait`, the full interval starts then. The overall `timeout` still applies. |
 | `timeout` | The overall limit since listening started. Stage changes do not extend it. It can complete AMD during the silence hold. |
 | `participant_missing` | No participant or audio track during setup. |
 | `participant_disconnected` | The participant or room disconnected. |
