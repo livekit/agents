@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "livekit-plugins-cambai"
 dynamic = ["version"]
-description = "LiveKit Agents plugin for Camb.ai TTS"
+description = "LiveKit Agents plugin for Camb.ai TTS and STT"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.9.0"
 authors = [{ name = "LiveKit", email = "hello@livekit.io" }]
-keywords = ["voice", "ai", "tts", "text-to-speech", "livekit", "camb", "cambai", "mars"]
+keywords = ["voice", "ai", "tts", "text-to-speech", "stt", "speech-to-text", "livekit", "camb", "cambai", "mars"]
 classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",

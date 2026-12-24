@@ -1,6 +1,6 @@
 # Camb.ai Plugin for LiveKit Agents
 
-Text-to-Speech plugin for [Camb.ai](https://camb.ai) TTS API, powered by MARS technology.
+Text-to-speech and streaming speech-to-text plugin for [Camb.ai](https://camb.ai). TTS is powered by MARS technology.
 
 ## Features
 
@@ -10,6 +10,7 @@ Text-to-Speech plugin for [Camb.ai](https://camb.ai) TTS API, powered by MARS te
 - Support for 140+ languages
 - Real-time HTTP streaming
 - Pre-built voice library
+- Streaming speech-to-text with interim and final transcripts
 
 ## Installation
 
@@ -117,6 +118,46 @@ async def entrypoint(ctx: agents.JobContext):
     await ctx.room.local_participant.publish_track(track)
     await source.capture_frame(audio_frame)
 ```
+
+## Speech-to-Text
+
+`STT` streams audio to CAMB.AI live transcription over a WebSocket and emits interim
+transcripts while the user speaks and a final transcript for each utterance.
+
+```python
+from livekit.agents import AgentSession
+from livekit.plugins import cambai, silero
+
+session = AgentSession(
+    stt=cambai.STT(language="en-us"),
+    vad=silero.VAD.load(),
+    # llm=..., tts=cambai.TTS(),
+)
+```
+
+When the session decides the user has finished speaking, the plugin asks the server to
+finalize the utterance right away instead of waiting for the server to detect the
+silence itself.
+
+### STT Constructor Parameters
+
+- **api_key** (str | None): Camb.ai API key (default: `CAMB_API_KEY` env var)
+- **language** (str): BCP-47 locale of the speech, for example `"en-us"`, `"ms-my"` or `"th-th"` (default: `"en-us"`)
+- **mode** (`"fast"` | `"slow"`): `"fast"` has the lowest latency, `"slow"` is more accurate (default: server default)
+- **model** (str): Transcription model (default: server default)
+- **sample_rate** (int): Sample rate of the audio sent to Camb.ai; input is resampled to it (default: 16000)
+- **base_url** (str): WebSocket origin of the realtime service (default: `"wss://realtime.camb.ai"`)
+- **http_session** (aiohttp.ClientSession | None): Reusable HTTP session
+
+`stt.update_options(language=..., mode=..., model=...)` changes the options and reconnects
+open streams with them. Pass `mode=None` or `model=None` to go back to the server default.
+A language passed to `stt.stream(language=...)` applies to that stream only.
+
+The STT is streaming only; `recognize()` on a single audio buffer is not supported.
+
+When Camb.ai rejects a session, for example for an invalid API key or an unsupported language,
+the stream fails with an `APIError` carrying the server's reason and is not retried. A dropped
+connection is retried as usual.
 
 ## Configuration Options
 
