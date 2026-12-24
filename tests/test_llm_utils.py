@@ -9,7 +9,12 @@ from openai.types.chat.chat_completion_chunk import (
 )
 
 from livekit.agents.inference.llm import LLMStream
-from livekit.agents.llm.utils import ThinkingTokenFilter, strip_thinking_tokens
+from livekit.agents.llm.utils import (
+    ThinkingTokenFilter,
+    _inject_schema_defaults,
+    _json_schema_matches,
+    strip_thinking_tokens,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -207,3 +212,42 @@ def test_strips_reasoning_from_text_alongside_tool_call() -> None:
     assert chunk is not None
     assert chunk.delta is not None
     assert chunk.delta.content == "Let me check that.\n\n"
+
+
+def test_json_schema_matches_list_type_validates_object_constraints() -> None:
+    variant = {
+        "type": ["object", "null"],
+        "properties": {"a": {"type": "string", "default": "x"}},
+        "required": ["a"],
+        "additionalProperties": False,
+    }
+
+    assert _json_schema_matches({"a": "ok"}, variant, root=variant)
+    assert _json_schema_matches({"a": None}, variant, root=variant)
+    assert _json_schema_matches(None, variant, root=variant)
+    assert not _json_schema_matches("ok", variant, root=variant)
+    assert not _json_schema_matches({}, variant, root=variant)
+    assert not _json_schema_matches({"b": "other"}, variant, root=variant)
+    assert not _json_schema_matches({"a": "ok", "extra": 1}, variant, root=variant)
+    assert not _json_schema_matches({"a": 123}, variant, root=variant)
+
+
+def test_inject_schema_defaults_selects_matching_nullable_object_variant() -> None:
+    schema = {
+        "anyOf": [
+            {
+                "type": ["object", "null"],
+                "properties": {"a": {"type": "string", "default": "x"}},
+                "required": ["a"],
+                "additionalProperties": False,
+            },
+            {
+                "type": ["object", "null"],
+                "properties": {"b": {"type": "string", "default": "y"}},
+                "required": ["b"],
+                "additionalProperties": False,
+            },
+        ]
+    }
+
+    assert _inject_schema_defaults({"b": None}, schema=schema, root=schema) == {"b": "y"}
