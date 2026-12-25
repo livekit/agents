@@ -396,3 +396,30 @@ async def test_late_answer_after_timeout_is_ended(monkeypatch) -> None:
     await asyncio.sleep(0.05)
     await avatar.aclose()
     assert http.calls[-1]["url"].endswith("/v1/sessions/end") and avatar.session is None
+
+
+async def test_refusal_keeps_details_with_a_raising_client() -> None:
+    """A client made with raise_for_status=True still gets Klyvo's refusal code and status."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def sessions(_request: web.Request) -> web.Response:
+        return web.json_response(
+            {"error": "minutes_exhausted", "message": "No minutes left"}, status=402
+        )
+
+    app = web.Application()
+    app.router.add_post("/v1/sessions", sessions)
+    async with TestServer(app, host="127.0.0.1") as server:
+        async with aiohttp.ClientSession(raise_for_status=True) as http:
+            avatar = AvatarSession(
+                avatar_id="av1",
+                api_key="kv_test",
+                base_url=str(server.make_url("")).rstrip("/"),
+                http_session=http,
+            )
+            with pytest.raises(KlyvoException) as caught:
+                await avatar._request()
+    assert caught.value.code == "minutes_exhausted"
+    assert caught.value.status == 402
+    assert not caught.value.retryable

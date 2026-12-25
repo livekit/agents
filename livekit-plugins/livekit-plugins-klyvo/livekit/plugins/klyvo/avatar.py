@@ -205,6 +205,7 @@ class AvatarSession:
                 headers=self._headers(),
                 timeout=aiohttp.ClientTimeout(total=_LATE_TIMEOUT_S),
                 allow_redirects=False,
+                raise_for_status=False,  # keep Klyvo's refusal details with any client
             ) as resp:
                 try:
                     data = await resp.json(content_type=None)
@@ -239,6 +240,7 @@ class AvatarSession:
                 headers={**self._headers(), "Content-Type": "text/plain"},
                 timeout=aiohttp.ClientTimeout(total=_END_TIMEOUT_S),
                 allow_redirects=False,
+                raise_for_status=False,
             ) as resp:
                 if resp.status >= 300 and resp.status not in (404, 410):
                     logger.debug(
