@@ -189,7 +189,8 @@ def _build_tool_spec(tool: llm.FunctionTool | llm.RawFunctionTool) -> dict:
             "toolSpec": _strip_nones(
                 {
                     "name": info.name,
-                    "description": info.raw_schema.get("description", ""),
+                    # Bedrock requires a non-empty description when one is sent
+                    "description": info.raw_schema.get("description") or None,
                     "inputSchema": {"json": info.raw_schema.get("parameters", {})},
                 }
             )

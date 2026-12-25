@@ -194,6 +194,32 @@ class TestToolContext:
         }
         assert "type" not in chat_tools[0]["function"]
 
+    @pytest.mark.parametrize(
+        "description",
+        [{}, {"description": ""}, {"description": None}],
+        ids=["missing", "empty", "none"],
+    )
+    def test_aws_raw_schema_without_description_omits_it(self, description: dict):
+        # Bedrock's ToolSpecification.description has a minimum length of 1, so an
+        # empty one fails botocore's parameter validation before the request is sent
+        @function_tool(
+            raw_schema={
+                "name": "lookup_order",
+                **description,
+                "parameters": {"type": "object", "properties": {}},
+            }
+        )
+        async def lookup_order(raw_arguments: dict[str, object]) -> str:
+            return "shipped"
+
+        (spec,) = ToolContext([lookup_order]).parse_function_tools("aws")
+        assert spec == {
+            "toolSpec": {
+                "name": "lookup_order",
+                "inputSchema": {"json": {"type": "object", "properties": {}}},
+            }
+        }
+
     def test_update_tools_changes_equality(self):
         ctx1 = ToolContext([mock_tool_1])
         ctx2 = ToolContext([mock_tool_1])
