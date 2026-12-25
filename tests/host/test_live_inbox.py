@@ -10,6 +10,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 
 import httpx
+import pytest
 
 from livekit.agents import Agent, APIStatusError, InputRequired, RunContext
 from livekit.agents._generated.a2a_metadata import KIND, MERGED_INTO
@@ -212,6 +213,47 @@ async def test_a_held_tool_keeps_its_task_while_a_side_question_and_another_task
     assert service.effects == [booking_task], "one business effect, on the booking's task"
     for task in (side_task, taxi_task):
         assert MERGED_INTO not in json.dumps(task)
+
+
+@pytest.mark.parametrize("inbox", ["queue", "live"])
+async def test_an_admitted_correction_keeps_the_original_task_open(
+    a2a_door: Door, inbox: str
+) -> None:
+    release = asyncio.Event()
+    started = asyncio.Event()
+    calls: list[str] = []
+
+    async def book(ctx: A2ASessionContext) -> str:
+        calls.append(ctx.task_id)
+        if len(calls) == 1:
+            started.set()
+            await release.wait()
+            return "Friday"
+        return "Saturday"
+
+    async with (
+        a2a_door(book, inbox=inbox) as door,
+        streaming(door, send("Book Friday", "start")) as first,
+    ):
+        await until(lambda: started.is_set() and first.events, "the booking did not start")
+        task, thread = first.task["id"], first.task["contextId"]
+        correction = send("Actually Saturday", "change", context_id=thread, task_id=task)
+        async with streaming(door, correction) as second:
+            # Wait for durable acceptance before the first handler can finish.
+            await until(lambda: second.events, "the correction was not admitted")
+            release.set()
+            await asyncio.wait_for(asyncio.gather(first.reader, second.reader), timeout=5)
+            for stream in (first, second):
+                assert stream.task["id"] == stream.final()["taskId"] == task
+                assert stream.answer() == ["Saturday"]
+                assert stream.final()["status"]["state"] == "TASK_STATE_COMPLETED"
+
+        saved = await get_task(door, task, thread)
+        assert [m["messageId"] for m in saved["history"]] == ["start", "change"]
+        assert saved["artifacts"][0]["parts"][0]["text"] == "Saturday"
+        late = send("Actually Sunday", "late", context_id=thread, task_id=task)
+        assert "error" in (await door.post("/v1", json=late)).json()
+        assert calls == [task, task]
 
 
 async def test_only_an_explicit_task_id_continues_a_task_on_a_live_endpoint(

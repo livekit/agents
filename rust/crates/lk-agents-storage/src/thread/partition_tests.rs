@@ -224,6 +224,33 @@ async fn another_holders_dropped_acquire_leaves_the_owners_lease() {
     held.commit(CommitOptions::default()).await.expect("the owner kept its lease");
 }
 
+/// The initial target lookup can race the previous turn's commit. Neither admission
+/// path may leave a receipt for a handler that can no longer continue the task.
+#[tokio::test(start_paused = true)]
+async fn a_target_that_ended_before_admission_leaves_no_receipt() {
+    let db = database();
+    let thread = handle(&db).await;
+    let partition = thread.partition(PARTITION_KEY);
+    let owner = Holder::new("request");
+    let mut run = partition.open(RunOptions::new("first", "book"), &owner).await.unwrap();
+    run.tasks().write("book", TaskState::Completed, Default::default()).await.unwrap();
+    run.commit(CommitOptions::default()).await.unwrap();
+
+    let message: a2a::Message = serde_json::from_value(serde_json::json!({
+        "messageId": "m_change", "role": "ROLE_USER", "taskId": "book",
+        "parts": [{"text": "Actually Saturday"}]
+    }))
+    .unwrap();
+    let mut receipt = crate::thread::tests::submitted("change");
+    receipt.data.history.push(message.clone());
+    assert!(!partition.submit(&receipt).await.unwrap());
+    let input =
+        ReceiveInput { task_id: "change", message: &message, data: &receipt.data, internal: None };
+    assert!(matches!(partition.receive(&owner, input).await, Err(StorageError::Invalid(_))));
+    assert!(partition.task("change").await.unwrap().is_none());
+    assert!(partition.inbox(false).await.unwrap().is_empty());
+}
+
 /// Catches: an inbox receive whose acknowledgment was lost sent again. Applied or not, it is
 /// `Uncertain`; its dropped take releases by its token, so the next holder takes the partition.
 #[tokio::test(start_paused = true)]

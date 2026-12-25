@@ -706,8 +706,8 @@ impl Tasks {
         }
     }
 
-    /// The requested pending question, or the newest one when no task was named.
-    pub async fn pending_ask(
+    /// An addressed working task or pending question. Only a question can be implicit.
+    pub async fn continuation(
         &self,
         task_id: Option<&str>,
     ) -> Result<Option<TaskRow>, StorageError> {
@@ -716,8 +716,9 @@ impl Tasks {
                 .find(|row| row.task_id == task_id, self.partition_key.task(task_id))
                 .await?
                 .filter(|row| {
-                    row.status == TaskState::InputRequired
-                        && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some())
+                    row.status == TaskState::Working
+                        || (row.status == TaskState::InputRequired
+                            && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some()))
                 }));
         }
 
