@@ -119,7 +119,7 @@ pub trait DecisionGuardrail: Send + Sync + Sized + 'static {
         history: Vec<ChatItem>,
         message: ChatMessage,
         tools: crate::llm::fallback::HostTools,
-        direct: bool,
+        realtime: Option<crate::llm::realtime::RealtimeCapabilities>,
     ) -> Option<GuardrailAction>;
 
     #[host(await)]

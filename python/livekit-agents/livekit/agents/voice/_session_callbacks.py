@@ -188,7 +188,7 @@ class _AgentHooks:
                     turn_ctx.items,
                     message,
                     session._adapter._pool(agent),
-                    not isinstance(model, llm.RealtimeModel),
+                    model.capabilities if isinstance(model, llm.RealtimeModel) else None,
                 )
         finally:
             if guardrail is not None and turn is not None:

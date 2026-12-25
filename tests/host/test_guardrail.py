@@ -20,7 +20,7 @@ from livekit.agents.llm import ChatContext, ChatMessage, DecisionModelFallbackAd
 from livekit.agents.llm.decisions import DecisionResponse, ProbabilityResult
 from livekit.agents.types import APIConnectOptions
 from livekit.agents.voice.events import ConversationItemAddedEvent, UserInputTranscribedEvent
-from tests.fakes import FakeLLM, Hang, until
+from tests.fakes import FakeLLM, FakeRealtime, Hang, until
 
 ABUSIVE = {"abusive": decisions.Probability("The user is abusive.")}
 OFF_POLICY = {"off_policy": decisions.Probability("The last sentence promises a refund.")}
@@ -175,7 +175,8 @@ async def _check_turn(
     assert guardrail is not None
     native = guardrail._native
     native.end_turn(1)
-    action = await native.check(1, chat_ctx.items, user_message, TOOLS, direct_tool_calls)
+    realtime = None if direct_tool_calls else FakeRealtime().capabilities
+    action = await native.check(1, chat_ctx.items, user_message, TOOLS, realtime)
     if action is None:
         return None
     if action.block:
@@ -567,7 +568,7 @@ async def test_turn_hook_cannot_consume_the_next_turn_evaluation() -> None:
         "user_input_transcribed", UserInputTranscribedEvent(transcript="second", is_final=True)
     )
     await until(lambda: len(model.inputs) == 2, "second check")
-    action = await native.check(first, [], _user_message("first"), TOOLS, True)
+    action = await native.check(first, [], _user_message("first"), TOOLS, None)
     assert action is not None and action.block
     assert await _run_user_turn(session, "second") is None
     assert model.inputs == ["first", "second"]
@@ -1055,6 +1056,15 @@ async def test_failed_eager_evaluation_is_evaluated_again() -> None:
     assert await _run_user_turn(session, "hello") is None
     assert model.inputs == ["hello", "hello"]
     await guardrail.aclose()
+
+
+def test_guardrail_checks_require_text_input() -> None:
+    model = ScriptedModel(lambda _: 1.0)
+    model.capabilities.input_modalities[:] = ["audio"]
+    guard = DecisionGuardrail(StubSession(), model=model)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="text input"):
+        guard.on_user_turn(decisions=ABUSIVE)(lambda _: None)
+    assert not guard._native.enabled("user_turn")
 
 
 def test_decisions_are_validated_against_the_model_capabilities() -> None:

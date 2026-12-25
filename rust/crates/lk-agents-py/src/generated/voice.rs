@@ -1358,7 +1358,7 @@ impl DecisionGuardrail {
         Ok(())
     }
 
-    #[pyo3(signature = (turn, history, message, tools, direct))]
+    #[pyo3(signature = (turn, history, message, tools, realtime))]
     fn check<'py>(
         &self,
         py: Python<'py>,
@@ -1367,7 +1367,7 @@ impl DecisionGuardrail {
         history: Bound<'_, PyAny>,
         message: Bound<'_, PyAny>,
         tools: Bound<'_, PyAny>,
-        direct: bool,
+        realtime: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let cx = crate::py_calls::entry_cx()?;
@@ -1382,9 +1382,12 @@ impl DecisionGuardrail {
         let message =
             crate::generated::records::chat_items::chat_message_from_py(message.as_any())?;
         let tools = crate::generated::records::llm_fallback::host_tools_from_py(tools.as_any())?;
+        let realtime = realtime
+            .map(|v| crate::generated::records::realtime::realtime_capabilities_from_py(v.as_any()))
+            .transpose()?;
         let this = ::std::sync::Arc::clone(&self.0);
         crate::py_calls::future_into_py(py, async move {
-            let out = <DecisionGuardrailImpl as ::lk_agents_abi::voice::guardrail::DecisionGuardrail>::check(&this, cx, turn, history, message, tools, direct)
+            let out = <DecisionGuardrailImpl as ::lk_agents_abi::voice::guardrail::DecisionGuardrail>::check(&this, cx, turn, history, message, tools, realtime)
                 .await;
             Python::attach(|py| {
                 ::pyo3::IntoPyObjectExt::into_py_any(

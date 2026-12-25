@@ -2,8 +2,11 @@
 use crate::telemetry::log_keys;
 use futures_util::future::join_all;
 use lk_agents_abi::errors::{HostError, Invalid, ProviderError};
-use lk_agents_abi::llm::decisions::{DecisionBatch, DecisionKind, DecisionModel, DecisionResponse};
+use lk_agents_abi::llm::decisions::{
+    DecisionBatch, DecisionCapabilities, DecisionModel, DecisionResponse,
+};
 use lk_agents_abi::llm::fallback::HostTools;
+use lk_agents_abi::llm::realtime::RealtimeCapabilities;
 use lk_agents_abi::telemetry::Cx;
 use lk_agents_abi::voice::guardrail::{
     self as abi, GuardrailCheck, GuardrailHandler, GuardrailHook as Hook, GuardrailResult,
@@ -66,7 +69,7 @@ impl State {
 pub struct DecisionGuardrail {
     env: ProcessEnv,
     model: Arc<dyn DecisionModel>,
-    kinds: Vec<DecisionKind>,
+    capabilities: DecisionCapabilities,
     state: Mutex<State>,
 }
 
@@ -78,7 +81,7 @@ struct Evaluation {
     speech_id: Option<String>,
     item_id: Option<String>,
     request: ChatRequest,
-    direct: bool,
+    realtime: Option<RealtimeCapabilities>,
 }
 
 impl Evaluation {
@@ -132,8 +135,18 @@ impl Evaluation {
             speech_id: self.speech_id.clone(),
             item_id: self.item_id.clone(),
         };
-        match registration.handler.decide(&self.cx, event, &self.request, self.direct).await {
+        let direct = self.realtime.is_none() && config.hook == Hook::UserTurn;
+        match registration.handler.decide(&self.cx, event, &self.request, direct).await {
             Ok(None) => None,
+            Ok(Some(action))
+                if config.hook == Hook::UserTurn
+                    && action.tool_choice.is_some()
+                    && self.realtime.is_some_and(|caps| !caps.per_response_tool_choice) =>
+            {
+                log::warn!(target: lk_agents_abi::LOG_TARGET, hook, handler;
+                    "realtime model cannot enforce guardrail tool_choice for this reply");
+                check.failed()
+            }
             Ok(Some(action))
                 if config.hook == Hook::UserTurn
                     || (config.hook == Hook::AgentSentence && action.block) =>
@@ -210,7 +223,7 @@ impl DecisionGuardrail {
             speech_id: None,
             item_id: None,
             request: ChatRequest::default(),
-            direct: false,
+            realtime: None,
         }
     }
 
@@ -250,8 +263,8 @@ impl abi::DecisionGuardrail for DecisionGuardrail {
     type Env = ProcessEnv;
 
     fn new(env: &Self::Env, model: Arc<dyn DecisionModel>) -> Self {
-        let kinds = model.capabilities().decision_kinds;
-        Self { env: env.clone(), model, kinds, state: Mutex::default() }
+        let capabilities = model.capabilities();
+        Self { env: env.clone(), model, capabilities, state: Mutex::default() }
     }
 
     fn register(
@@ -259,7 +272,12 @@ impl abi::DecisionGuardrail for DecisionGuardrail {
         handler: Arc<dyn GuardrailHandler>,
         check: GuardrailCheck,
     ) -> Result<(), Invalid> {
-        let check = Check::new(check, &self.kinds)?;
+        if !self.capabilities.input_modalities.iter().any(|mode| mode == "text") {
+            return Err(Invalid(
+                "guardrail checks require a decision model with text input".into(),
+            ));
+        }
+        let check = Check::new(check, &self.capabilities.decision_kinds)?;
         self.state.lock().checks.push(Registration { check, handler });
         Ok(())
     }
@@ -271,7 +289,7 @@ impl abi::DecisionGuardrail for DecisionGuardrail {
                 return Err(Invalid("unknown guardrail handler".into()));
             };
             let previous = entry.check.revision;
-            entry.check = entry.check.update(&update, &self.kinds)?;
+            entry.check = entry.check.update(&update, &self.capabilities.decision_kinds)?;
             if entry.check.revision != previous {
                 state.eager.remove(&index);
                 for pending in state.completed.values_mut() {
@@ -345,13 +363,13 @@ impl abi::DecisionGuardrail for DecisionGuardrail {
         history: Vec<ChatItem>,
         message: ChatMessage,
         tools: HostTools,
-        direct: bool,
+        realtime: Option<RealtimeCapabilities>,
     ) -> Verdict {
         let eager = turn.and_then(|id| self.state.lock().completed.remove(&id)).unwrap_or_default();
         let mut run = self.evaluation(&cx, message.text_content().unwrap_or_default());
         run.request.tools = tools.specs;
         run.request.tools_host = Some(tools.host);
-        run.direct = direct;
+        run.realtime = realtime;
         self.run(Hook::UserTurn, &history, run, eager).await
     }
 
@@ -398,7 +416,6 @@ impl Guardrail for DecisionGuardrail {
         message: ChatMessage,
     ) -> BoxFuture<'a, Result<Verdict, HostError>> {
         let mut run = self.evaluation(cx, message.text_content().unwrap_or_default());
-        run.direct = true;
         run.request = request.clone();
         let mut history = std::mem::take(&mut run.request.chat_ctx.items);
         history.retain(|item| item.id() != message.id);
@@ -569,7 +586,7 @@ mod tests {
             assert_eq!(next.batch.input, "three");
             current.answer(0.9);
             let message = ChatMessage::text("id", Role::User, "one two", SystemTime::UNIX_EPOCH);
-            assert!(guard.check(Cx::NONE, turn, vec![], message, tools(), true).await.is_none());
+            assert!(guard.check(Cx::NONE, turn, vec![], message, tools(), None).await.is_none());
             assert_eq!(handler.0.lock().len(), 1);
             assert_eq!(handler.0.lock()[0].input_text, "one two");
             assert!(!next.cancel.is_cancelled());

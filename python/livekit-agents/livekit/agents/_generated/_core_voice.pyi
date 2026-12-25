@@ -43,6 +43,7 @@ from .llm import ChatChunk
 from .llm_fallback import HostTools
 from .metrics import AvatarMetrics
 from .playback_events import PlaybackFinishedEvent
+from .realtime import RealtimeCapabilities
 from .room_options import RoomIoConfig
 from .room_runtime import TrackPublished
 from .rtc_frames import AudioFrame
@@ -311,7 +312,7 @@ class DecisionGuardrail:
         history: Sequence[ChatItem],
         message: ChatMessage,
         tools: HostTools,
-        direct: bool,
+        realtime: RealtimeCapabilities | None,
     ) -> GuardrailAction | None: ...
     async def aclose(self) -> None: ...
 

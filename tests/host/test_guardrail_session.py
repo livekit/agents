@@ -376,6 +376,48 @@ async def test_interrupted_input_check_cannot_speak_a_replacement() -> None:
     assert messages(session) == ["blocked"]
 
 
+@pytest.mark.parametrize(
+    "supported, on_error", [(False, "block"), (False, "allow"), (True, "block")]
+)
+async def test_unsupported_realtime_tool_choice_follows_check_policy(
+    supported: bool, on_error: Literal["block", "allow"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @function_tool
+    async def lookup() -> str:
+        """Read the booking."""
+        return "Booked."
+
+    model = FakeRealtime("Answer.")
+    model.capabilities.per_response_tool_choice = supported
+    session = VoiceSession(llm=model, vad=None)
+    session.output.audio = FakeAudioOutput()
+    guard = DecisionGuardrail(session, model=ScriptedModel(lambda _: 1.0))
+
+    @guard.on_user_turn(decisions=CHECK, on_error=on_error)
+    def check(ev: GuardrailDecisionEvent) -> SteerResponse:
+        return SteerResponse("Use the booking.", tool_choice="lookup")
+
+    choices: list[object] = []
+    async with session:
+        await session.start(Agent(instructions="Help.", tools=[lookup]))
+        original = model.sessions[0].generate_reply
+
+        def capture(**kwargs: object) -> asyncio.Future[llm.GenerationCreatedEvent]:
+            choices.append(kwargs.get("tool_choice"))
+            return original(**kwargs)
+
+        monkeypatch.setattr(model.sessions[0], "generate_reply", capture)
+        await session.generate_reply(user_input="book")
+        if supported:
+            assert choices == [{"type": "function", "function": {"name": "lookup"}}]
+            assert model.requests[0][1] == "Use the booking."
+        elif on_error == "block":
+            assert not model.requests
+            assert not list(model.sessions[0].chat_ctx.messages())
+        else:
+            assert [instructions for _, instructions in model.requests] == [None]
+
+
 async def test_realtime_checks_typed_text_before_sending_it_to_the_provider(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
