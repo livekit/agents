@@ -183,6 +183,8 @@ class STTv2(stt.STT):
         self._session_keyterms: list[str] = []
         self._session = http_session
         self._streams = weakref.WeakSet[SpeechStreamv2]()
+        # warn at most once per instance: a fallback chain re-streams on every retry
+        self._language_warned = False
 
     def _ensure_session(self) -> aiohttp.ClientSession:
         if not self._session:
@@ -215,6 +217,14 @@ class STTv2(stt.STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> SpeechStreamv2:
+        if is_given(language) and not self._language_warned:
+            self._language_warned = True
+            logger.warning(
+                "Flux has no `language` parameter, so '%s' is ignored. Flux selects its "
+                "language set by model name; to bias it toward expected languages, pass "
+                "`language_hint` to STTv2 (accepted on `flux-general-multi` models only)",
+                language,
+            )
         stream = SpeechStreamv2(
             stt=self,
             conn_options=conn_options,

@@ -236,6 +236,49 @@ def test_flux_turn_resumed_reaches_the_pipeline_as_an_interim():
     ]
 
 
+def _flux_stt_without_network():
+    from typing import Any, cast
+
+    from livekit.plugins.deepgram import STTv2
+
+    return STTv2(
+        api_key="test-key",
+        model="flux-general-en",
+        http_session=cast(Any, SimpleNamespace(closed=False)),
+    )
+
+
+async def test_flux_stream_language_warns_and_points_at_language_hint(caplog):
+    stt = _flux_stt_without_network()
+    with caplog.at_level(logging.WARNING):
+        stream = stt.stream(language="es")
+    await stream.aclose()
+
+    # Flux selects its language set by model name; `language` has nowhere to go
+    assert "`language_hint`" in caplog.text
+    assert "'es'" in caplog.text
+
+
+async def test_flux_stream_language_warns_only_once(caplog):
+    stt = _flux_stt_without_network()
+    with caplog.at_level(logging.WARNING):
+        streams = [stt.stream(language="es"), stt.stream(language="es")]
+    for stream in streams:
+        await stream.aclose()
+
+    # a fallback chain re-streams on every retry; one warning is enough
+    assert caplog.text.count("`language_hint`") == 1
+
+
+async def test_flux_stream_without_language_is_quiet(caplog):
+    stt = _flux_stt_without_network()
+    with caplog.at_level(logging.WARNING):
+        stream = stt.stream()
+    await stream.aclose()
+
+    assert caplog.text == ""
+
+
 class _LiveWS:
     """Records what the send loop writes. receive() parks so recv_task stays alive."""
 
