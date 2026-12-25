@@ -702,12 +702,12 @@ fn response_handoff(reused_call_ids: bool) {
             "a result presentation must not start new remote work"
         );
         assert!(
-            presentation.chat_ctx.items.iter().filter_map(|item| item.as_message()).any(
-                |message| message.role == Role::System
-                    && message
-                        .raw_text_content()
-                        .is_some_and(|text| text.contains("Booked for Friday."))
-            ),
+            presentation.chat_ctx.items.iter().any(|item| matches!(
+                item,
+                lk_agents_abi::ChatItem::FunctionCallOutput(output)
+                    if output.id == original_output_id
+                        && output.output == "[To present] Booked for Friday."
+            )),
             "the presentation lost the result behind a newer handoff acknowledgement"
         );
         let accepted = binding.restore().unwrap().unwrap();

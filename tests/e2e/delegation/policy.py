@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from .director import Director
 
 # The framework's turn instructions the frontend answers.
+ASK = "Ask the person this, in your own words"
 PROGRESS = "Tell the person how their request is going"
 PROGRESS_TOGETHER = "Tell the person how their requests are going"
 # Notes that leave the model to handle the person's latest message.
@@ -70,6 +71,9 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
         if isinstance(last, ChatMessage) and last.role in ("system", "developer")
         else ""
     )
+    # Text sessions still ask through a turn instruction.
+    if instruction.startswith(ASK):
+        return [instruction.split(": ", 1)[1]]
     pending = [
         item.output.removeprefix("[To present] ")
         .removeprefix(WAITING)
@@ -77,6 +81,15 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
         for item in chat_ctx.items
         if item.type == "function_call_output" and item.output.startswith("[To present] ")
     ]
+    # Resume a cut-off result after a sentence the person already heard.
+    if pending:
+        previous = next((m for m in reversed(chat_ctx.messages()) if m.role == "assistant"), None)
+        if previous and previous.interrupted:
+            heard = previous.text_content or ""
+            for index, result in enumerate(pending):
+                first, separator, rest = result.partition(". ")
+                if separator and heard.startswith(first + "."):
+                    pending[index] = rest
     if pending and _answered(chat_ctx):
         return [" ".join(pending)]
     if instruction.startswith(PROGRESS):

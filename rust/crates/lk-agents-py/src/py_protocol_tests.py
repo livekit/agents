@@ -85,9 +85,9 @@ async def test_a_voice_question_is_presented_only_after_its_audio_reaches_the_pe
     def frontend(history: ChatContext) -> Reply:
         nonlocal questions
         if any(
-            item.type == "message"
-            and item.role == "system"
-            and "Which date?" in (item.text_content or "")
+            item.type == "function_call_output"
+            and item.output.startswith("[To present] ")
+            and "Which date?" in item.output
             for item in history.items
         ):
             questions += 1

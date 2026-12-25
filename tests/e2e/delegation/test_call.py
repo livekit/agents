@@ -167,8 +167,7 @@ async def test_q1_two_tasks_questions_are_asked_together(delegation: Delegation)
             saturday = await restaurant.task()
             await saturday.ask(SATURDAY)
 
-        assert await call.hear() == "Yes, there is parking."
-        assert await call.hear() == f"{FRIDAY} {SATURDAY}"
+        assert await call.hear() == f"Yes, there is parking. {FRIDAY} {SATURDAY}"
         await call.say("Six Friday, four Saturday", answers=(friday, saturday))
         # the two answers reach the backend in either order, each once the other's turn ended
         await asyncio.gather(friday.finish(FRIDAY_BOOKED), saturday.finish(SATURDAY_BOOKED))
@@ -190,8 +189,7 @@ async def test_q1_an_answer_for_one_of_two_questions_leaves_the_other_pending(
             await friday.ask(FRIDAY)
             saturday = await restaurant.task()
             await saturday.ask(SATURDAY)
-        assert await call.hear() == "Yes, there is parking."
-        assert await call.hear() == f"{FRIDAY} {SATURDAY}"
+        assert await call.hear() == f"Yes, there is parking. {FRIDAY} {SATURDAY}"
 
         await call.say("Six for Friday", answers=friday)
         assert await friday.received() == ["Book dinner on Friday", "Six for Friday"]
@@ -217,8 +215,7 @@ async def test_q1_at_most_two_questions_are_asked_before_the_person_speaks(
             sunday = await restaurant.task()
             await sunday.ask("How many people for Sunday?")
 
-        assert await call.hear() == "Yes, there is parking."
-        assert await call.hear() == f"{FRIDAY} {SATURDAY}"
+        assert await call.hear() == f"Yes, there is parking. {FRIDAY} {SATURDAY}"
         await call.say("Six Friday, four Saturday", answers=(friday, saturday))
         assert await call.hear() == "How many people for Sunday?"
 
@@ -232,8 +229,7 @@ async def test_six_for_both_answers_both_questions(delegation: Delegation) -> No
             await friday.ask(FRIDAY)
             saturday = await restaurant.task()
             await saturday.ask(SATURDAY)
-        assert await call.hear() == "Yes, there is parking."
-        assert await call.hear() == f"{FRIDAY} {SATURDAY}"
+        assert await call.hear() == f"Yes, there is parking. {FRIDAY} {SATURDAY}"
 
         await call.say("Six for both", answers=(friday, saturday))
         # the two answers reach the backend in either order, each once the other's turn ended
@@ -266,8 +262,7 @@ async def test_q3_a_bare_six_with_two_open_questions_is_clarified(delegation: De
             await friday.ask(FRIDAY)
             saturday = await restaurant.task()
             await saturday.ask(SATURDAY)
-        assert await call.hear() == "Yes, there is parking."
-        assert await call.hear() == f"{FRIDAY} {SATURDAY}"
+        assert await call.hear() == f"Yes, there is parking. {FRIDAY} {SATURDAY}"
 
         await call.say("Six", unclear=True, reply="For Friday or Saturday?")
         assert await call.hear() == "For Friday or Saturday?"
@@ -356,8 +351,9 @@ async def test_q7_a_cut_off_question_is_asked_again(delegation: Delegation) -> N
         speech = await call.hearing()
         await speech.heard("Which day")
         await call.say("Is breakfast included?", reply="Breakfast is included.")
-        assert await call.hear() == "Breakfast is included."
-        assert await call.hear() == "Which day would you like to fly out to Lisbon?"
+        assert await call.hear() == (
+            "Breakfast is included. Which day would you like to fly out to Lisbon?"
+        )
 
         await call.say("Tuesday", answers=flight)
         assert await flight.received() == ["Book a flight to Lisbon", "Tuesday"]
@@ -373,10 +369,9 @@ async def test_q7_a_cut_off_pair_asks_again_only_the_unheard_question(
             await friday.ask(FRIDAY)
             saturday = await restaurant.task()
             await saturday.ask(SATURDAY)
-        assert await call.hear() == "Yes, there is parking."
 
         speech = await call.hearing()
-        await speech.heard(FRIDAY)
+        await speech.heard(f"Yes, there is parking. {FRIDAY}")
         await call.say("Six for Friday", answers=friday)
         assert await friday.received() == ["Book dinner on Friday", "Six for Friday"]
         assert await call.hear() == SATURDAY
@@ -559,8 +554,7 @@ async def test_r1_a_result_waits_for_the_person_to_finish_speaking(delegation: D
 
         async with call.speaking("Is breakfast included?", reply="Breakfast is included."):
             await flight.finish("Your flight to Lisbon is booked.")
-        heard = {await call.hear(), await call.hear()}
-        assert heard == {"Breakfast is included.", "Your flight to Lisbon is booked."}
+        assert await call.hear() == "Breakfast is included. Your flight to Lisbon is booked."
         assert call.talked_over() == []
 
 
@@ -573,8 +567,9 @@ async def test_r2_two_results_ready_together_are_presented_together(delegation: 
             saturday = await restaurant.task()
             await saturday.finish("Saturday's table is booked.")
 
-        assert await call.hear() == "Yes, there is parking."
-        assert await call.hear() == "Friday's table is booked. Saturday's table is booked."
+        assert await call.hear() == (
+            "Yes, there is parking. Friday's table is booked. Saturday's table is booked."
+        )
 
 
 async def test_r2_a_result_arriving_while_another_plays_is_presented_next(
@@ -597,12 +592,12 @@ async def test_r3_a_cut_off_result_is_not_replayed_whole(delegation: Delegation)
     async with delegation.call() as call:
         await call.say("Book a flight to Lisbon", starts=flights)
         flight = await flights.task()
-        await flight.finish("Your flight to Lisbon is booked, reference ABC123.")
+        await flight.finish("Your flight to Lisbon is booked. Your booking reference is ABC123.")
 
         speech = await call.hearing()
-        await speech.heard("Your flight")
+        await speech.heard("Your flight to Lisbon is booked. Your booking")
         await call.say("What time does it leave?", reply="It leaves at nine.")
-        assert await call.hear() == "It leaves at nine."
+        assert await call.hear() == "It leaves at nine. Your booking reference is ABC123."
         await call.hears_nothing(3.0)
 
 
