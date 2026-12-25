@@ -35,6 +35,38 @@ async def _close_llms(monkeypatch: pytest.MonkeyPatch):
 pytestmark = pytest.mark.plugin("google")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [({}, 512), ({"max_output_tokens": 64}, 64)],
+    ids=["model-default", "turn-override"],
+)
+async def test_output_budget_reaches_the_gemini_request(
+    options: dict[str, int], expected: int
+) -> None:
+    model = LLM(model="gemini-3-flash-preview", api_key="test", max_output_tokens=512)
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="user", content="Summarize this in a sentence.")
+
+    async def response():
+        yield types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(role="model", parts=[types.Part(text="ok")]),
+                    finish_reason=types.FinishReason.STOP,
+                )
+            ],
+        )
+
+    generate = AsyncMock(side_effect=lambda **_: response())
+    with patch.object(model._client.aio.models, "generate_content_stream", generate):
+        async with model.chat(chat_ctx=chat_ctx, extra_kwargs=options) as stream:
+            async for _ in stream:
+                pass
+
+    assert generate.call_args.kwargs["config"].max_output_tokens == expected
+
+
 @pytest.fixture
 def llm_stream():
     mock_llm = MagicMock()
