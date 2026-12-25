@@ -1,9 +1,10 @@
 //! Real leased A2A + bound TextSession execution, with only model/tool/transport ports faked.
 
 use super::*;
+use lk_agents_abi::HOST_TEARDOWN_TIMEOUT;
 use lk_agents_abi::a2a::door::{DoorError, DoorFrame};
 use lk_agents_abi::a2a::turn::{HandlerOutput, TurnContext, TurnHost};
-use lk_agents_abi::agent::run::{RunOutcome, StreamEvent};
+use lk_agents_abi::agent::run::{AgentRunner as _, RunOutcome, RunRequest, StreamEvent};
 use lk_agents_abi::agent::{
     AgentCallbacks, FunctionToolInfo, OutputCandidate, PreparedArguments, ReadBackAnswer,
     ToolArgumentError, ToolCompletion, ValidatedOutput,
@@ -36,6 +37,7 @@ struct Started {
 }
 
 struct Service {
+    ignores_cancel: bool,
     release: signal::Cell<Option<()>>,
     entered: Mutex<Option<signal::Producer<Option<Started>>>>,
     closed: Mutex<Option<signal::Producer<Option<()>>>>,
@@ -43,6 +45,33 @@ struct Service {
     effects: Mutex<Vec<Started>>,
     cancellations: Mutex<Vec<String>>,
     owners: Mutex<Vec<Weak<dyn lk_agents_abi::session::SessionCommands>>>,
+}
+
+/// The service, holding its first body until `release`.
+struct Held {
+    service: Arc<Service>,
+    release: signal::Producer<Option<()>>,
+    started: signal::Cell<Option<Started>>,
+    body_closed: signal::Cell<Option<()>>,
+}
+
+impl Held {
+    fn new(ignores_cancel: bool) -> Self {
+        let (release, released) = signal::once();
+        let (entered, started) = signal::once();
+        let (closed, body_closed) = signal::once();
+        let service = Arc::new(Service {
+            ignores_cancel,
+            release: released,
+            entered: Mutex::new(Some(entered)),
+            closed: Mutex::new(Some(closed)),
+            starts: Mutex::default(),
+            effects: Mutex::default(),
+            cancellations: Mutex::default(),
+            owners: Mutex::default(),
+        });
+        Self { service, release, started, body_closed }
+    }
 }
 
 struct BodyClosed(Option<signal::Producer<Option<()>>>);
@@ -182,28 +211,26 @@ impl AgentCallbacks for Host {
                 output_id: call.output_id(),
             };
             self.service.starts.lock().push(started.clone());
-            let runner = self
-                .runner
-                .lock()
-                .as_ref()
-                .and_then(Weak::upgrade)
-                .expect("the live handler still owns its runner");
-            runner
-                .progress(
-                    &invocation.invocation_id,
-                    invocation.operation,
-                    "Checking the booking service.".into(),
-                    false,
-                )
-                .await
-                .map_err(|error| HostError::new(error.to_string()))?;
+            let runner = self.runner.lock().clone();
+            if let Some(runner) = runner {
+                let runner = runner.upgrade().expect("the live handler still owns its runner");
+                runner
+                    .progress(
+                        &invocation.invocation_id,
+                        invocation.operation,
+                        "Checking the booking service.".into(),
+                        false,
+                    )
+                    .await
+                    .map_err(|error| HostError::new(error.to_string()))?;
+            }
             if let Some(entered) = self.service.entered.lock().take() {
                 entered.resolve(started.clone());
             }
             let released = tokio::select! {
                 biased;
                 released = self.service.release.wait() => released,
-                _ = self.cancellation.wait_for(|canceled| *canceled) => {
+                _ = self.cancellation.wait_for(|canceled| *canceled), if !self.service.ignores_cancel => {
                     return Err(HostError { kind: HostErrorKind::Cancelled, ..HostError::new("the body was canceled") });
                 }
             };
@@ -244,6 +271,8 @@ impl AgentCallbacks for Host {
 
 struct ManagedHandler {
     opaque_side: bool,
+    /// Runs its agent alone, without a session.
+    direct: bool,
     env: Arc<Env>,
     database: Arc<Store>,
     service: Arc<Service>,
@@ -327,6 +356,44 @@ impl TurnHost for ManagedHandler {
                 base: FakeLlm(fakes),
                 observations: self.models.clone(),
             });
+            if self.direct {
+                let runner =
+                    agent_run::Runner::new(&self.env.process, Env::agent(), model, host).unwrap();
+                let mut updates = runner
+                    .run(RunRequest {
+                        output: Some(port.clone()),
+                        invocation_id: ctx.task_id.clone(),
+                        execution_id: Some(ctx.task_id.clone()),
+                        message: ctx.message.clone(),
+                        history: Vec::new(),
+                        delegated: ctx.delegated,
+                        conn_options: Default::default(),
+                        host_context: HostRef::new(id.into(), &self.env.refs),
+                        tools_host: None,
+                        parent: None,
+                    })
+                    .unwrap();
+                loop {
+                    let update = tokio::select! {
+                        biased;
+                        update = updates.next() => update?,
+                        () = cancel.cancelled() => {
+                            let limit = self.env.clock.now().saturating_add(HOST_TEARDOWN_TIMEOUT);
+                            Box::new(updates).close(limit).await;
+                            return Err(HostError {
+                                kind: HostErrorKind::Cancelled,
+                                ..HostError::new("the handler was canceled")
+                            }
+                            .into());
+                        }
+                    };
+                    match update {
+                        Some(RunUpdate::Finished(_)) => return Ok(HandlerOutput::default()),
+                        Some(_) => {}
+                        None => panic!("a direct run ended without its result"),
+                    }
+                }
+            }
             let runner = Arc::new(
                 Runner::new(
                     &self.env.process,
@@ -346,9 +413,11 @@ impl TurnHost for ManagedHandler {
                 .unwrap(),
             );
             *host.runner.lock() = Some(Arc::downgrade(&runner));
+            // a live session reports through its sink, any other through its handler's turn
+            let live = port.inbox_policy() == Policy::Live;
             let mut updates = runner
                 .run(TextSessionRequest {
-                    output: None,
+                    output: (!live).then(|| port.clone()),
                     session_sink: Some(binding.clone()),
                     session_id: format!("session_{}", ctx.thread_id),
                     id_seed: Some(id.into()),
@@ -359,10 +428,11 @@ impl TurnHost for ManagedHandler {
                     conn_options: Default::default(),
                 })
                 .unwrap();
-            let owner =
-                binding.commands().unwrap().expect("the real binding lends its active owner");
-            self.service.owners.lock().push(Arc::downgrade(&owner));
-            drop(owner);
+            if live {
+                let owner =
+                    binding.commands().unwrap().expect("the real binding lends its active owner");
+                self.service.owners.lock().push(Arc::downgrade(&owner));
+            }
             let mut delivered = BTreeMap::<String, String>::new();
             let finished = loop {
                 let update = tokio::select! {
@@ -379,7 +449,7 @@ impl TurnHost for ManagedHandler {
                                 .saturating_add(lk_agents_abi::HOST_TEARDOWN_TIMEOUT),
                         )
                         .await;
-                    assert_eq!(closed, Closed::Clean);
+                    assert_eq!(closed == Closed::Clean, !self.service.ignores_cancel);
                     return Err(ProviderError::Host {
                         error: HostError {
                             kind: HostErrorKind::Cancelled,
@@ -540,21 +610,11 @@ async fn live_story(opaque_side: bool, cancel_original: bool, sides: usize) {
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new());
     let env = environment(clock.clone(), Vec::new());
     let database = Arc::new(Store::open(91, false, clock.clone()).await);
-    let (release, released) = signal::once();
-    let (entered, started) = signal::once();
-    let (closed, body_closed) = signal::once();
-    let service = Arc::new(Service {
-        release: released,
-        entered: Mutex::new(Some(entered)),
-        closed: Mutex::new(Some(closed)),
-        starts: Mutex::default(),
-        effects: Mutex::default(),
-        cancellations: Mutex::default(),
-        owners: Mutex::default(),
-    });
+    let Held { service, release, started, body_closed } = Held::new(false);
     let models = Arc::<Models>::default();
     let host: Arc<dyn TurnHost> = Arc::new(ManagedHandler {
         opaque_side,
+        direct: false,
         env: env.clone(),
         database: database.clone(),
         service: service.clone(),
@@ -726,6 +786,78 @@ async fn live_story(opaque_side: bool, cancel_original: bool, sides: usize) {
     database.close().await;
 }
 
+/// A queue turn whose tool ignores the client's cancel holds the partition past its run's
+/// cleanup limit, and the next message runs once the tool returned.
+#[test]
+fn a_tool_that_ignores_its_cancel_holds_the_queue_until_it_returns() {
+    held_queue(false);
+}
+
+/// The same for a handler that runs an agent without a session.
+#[test]
+fn an_agent_runs_tool_that_ignores_its_cancel_holds_the_queue_until_it_returns() {
+    held_queue(true);
+}
+
+fn held_queue(direct: bool) {
+    // a driver that never sleeps blocks its thread, and with it every deadline on the clock
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(held_queue_story(direct));
+        done.send(()).unwrap();
+    });
+    ended.recv_timeout(Duration::from_secs(30)).expect("the story ends");
+}
+
+async fn held_queue_story(direct: bool) {
+    let clock: Arc<dyn Clock> = Arc::new(SimClock::new());
+    let env = environment(clock.clone(), Vec::new());
+    let database = Arc::new(Store::open(93, false, clock.clone()).await);
+    let Held { service, release, started, .. } = Held::new(true);
+    let models = Arc::<Models>::default();
+    let host: Arc<dyn TurnHost> = Arc::new(ManagedHandler {
+        opaque_side: false,
+        direct,
+        env: env.clone(),
+        database: database.clone(),
+        service,
+        models: models.clone(),
+    });
+    let send = |id: &'static str, words: &'static str| {
+        let (database, host, clock) = (database.clone(), host.clone(), clock.clone());
+        let options = TurnOptions { policy: PolicySpec::All(Policy::Queue), ..Default::default() };
+        let spawner = env.process.spawner;
+        tokio::spawn(async move {
+            let thread = database.thread().await.unwrap();
+            let turn = Turn::new(thread.clone(), id, PARTITION_KEY, host, clock, spawner, options);
+            let message = json!({"messageId": id, "role": "ROLE_USER", "parts": [{"text": words}]});
+            let answer = turn.run(message, None).await.unwrap();
+            thread.close().await;
+            answer.task.status
+        })
+    };
+    let booking = send("booking", "Reserve a room.");
+    let started = boundary(&*clock, "held service start", started.wait()).await.unwrap();
+    let observed = database.clean_thread().await;
+    let partition = observed.partition(PARTITION_KEY);
+    partition.cancel_task(&started.task_id, Default::default()).await.unwrap();
+
+    let next = send("next", "When is check-in?");
+    clock.wait_until(clock.now().saturating_add(4 * HOST_TEARDOWN_TIMEOUT)).await;
+    let asked = |words: &str| models.requests.lock().iter().any(|(source, _)| source == words);
+    assert!(!asked("When is check-in?"), "the next turn started beside the canceled tool");
+    release.resolve(());
+    assert_eq!(boundary(&*clock, "canceled turn", booking).await.unwrap(), TaskState::Canceled);
+    assert_eq!(boundary(&*clock, "next turn", next).await.unwrap(), TaskState::Completed);
+    observed.close().await;
+    database.close().await;
+}
+
 /// The owner loses its partition while a body is held at the business service: the outage
 /// outlasts the lease. Every resource the owner acquired is joined, its waiter settles, and the
 /// next owner fails the orphaned task without running its tool again.
@@ -736,21 +868,11 @@ async fn a_lost_lease_joins_the_held_body_and_the_next_owner_never_reruns_it() {
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new());
     let env = environment(clock.clone(), Vec::new());
     let database = Arc::new(Store::open(92, false, clock.clone()).await);
-    let (release, released) = signal::once();
-    let (entered, started) = signal::once();
-    let (closed, body_closed) = signal::once();
-    let service = Arc::new(Service {
-        release: released,
-        entered: Mutex::new(Some(entered)),
-        closed: Mutex::new(Some(closed)),
-        starts: Mutex::default(),
-        effects: Mutex::default(),
-        cancellations: Mutex::default(),
-        owners: Mutex::default(),
-    });
+    let Held { service, release, started, body_closed } = Held::new(false);
     let models = Arc::<Models>::default();
     let host: Arc<dyn TurnHost> = Arc::new(ManagedHandler {
         opaque_side: false,
+        direct: false,
         env: env.clone(),
         database: database.clone(),
         service: service.clone(),

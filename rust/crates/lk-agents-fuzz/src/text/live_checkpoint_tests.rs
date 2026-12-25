@@ -47,18 +47,7 @@ async fn the_endpoint_checkpoints_a_later_turn_after_its_initial_handler_binding
     let clock: Arc<dyn Clock> = Arc::new(SimClock::new());
     let env = environment(clock.clone(), Vec::new());
     let database = Arc::new(Store::open(97, false, clock.clone()).await);
-    let (release, released) = signal::once();
-    let (entered, started) = signal::once();
-    let (closed, body_closed) = signal::once();
-    let service = Arc::new(Service {
-        release: released,
-        entered: Mutex::new(Some(entered)),
-        closed: Mutex::new(Some(closed)),
-        starts: Mutex::default(),
-        effects: Mutex::default(),
-        cancellations: Mutex::default(),
-        owners: Mutex::default(),
-    });
+    let Held { service, release, started, body_closed } = Held::new(false);
     let (opaque_started, opaque_entered) = signal::signal(false);
     let (resume, resumed) = signal::signal(false);
     let (initial_closed, binding_closed) = signal::signal(false);
@@ -66,6 +55,7 @@ async fn the_endpoint_checkpoints_a_later_turn_after_its_initial_handler_binding
     let host: Arc<dyn TurnHost> = Arc::new(HoldingOpaque {
         inner: ManagedHandler {
             opaque_side: false,
+            direct: false,
             env: env.clone(),
             database: database.clone(),
             service: service.clone(),

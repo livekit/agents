@@ -1,7 +1,7 @@
 use super::*;
 use lk_agents_abi::a2a::turn::HandlerPort;
 use lk_agents_abi::agent::run::SayOutcome;
-use lk_agents_abi::{BoxFuture, ChatMessage};
+use lk_agents_abi::{BoxFuture, ChatMessage, SpawnerExt as _};
 use lk_agents_net::task::ScopedTask;
 
 #[derive(Clone)]
@@ -34,6 +34,25 @@ impl Target {
                     }
                 })
             }
+        }
+    }
+    /// Keeps a run's work with the endpoint turn whose handler started it: a tool that ignores
+    /// its cancel outlives the handler's call. A live endpoint retains only its session.
+    pub(crate) fn retain(
+        &self,
+        driving: Arc<TaskSet>,
+        spawner: &Arc<dyn Spawner>,
+        clock: Arc<dyn Clock>,
+    ) {
+        let Self::Handler(port) = self else { return };
+        if port.inbox_policy() == lk_agents_abi::a2a::options::Policy::Live {
+            return;
+        }
+        let task = spawner.spawn(async move {
+            driving.wait_empty(&*clock, None).await;
+        });
+        if let Err(error) = port.retain_session(task) {
+            log::warn!(target: lk_agents_abi::LOG_TARGET, "the handler's turn cannot wait for its run: {error}");
         }
     }
     pub(crate) async fn progress(&self, text: String, silent: bool) {

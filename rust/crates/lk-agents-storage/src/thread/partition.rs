@@ -233,8 +233,8 @@ impl Partition {
     }
 
     /// `tasks/cancel`: a row not yet terminal goes `canceled` with `metadata` merged in; a
-    /// running turn yields at its next checkpoint. The row after, unchanged when it was already
-    /// terminal; `None` when the task is not the partition's.
+    /// running turn reads it at its next checkpoint or poll and stops. The row after, unchanged
+    /// when it was already terminal; `None` when the task is not the partition's.
     pub async fn cancel_task(
         &self,
         task_id: &str,

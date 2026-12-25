@@ -25,7 +25,12 @@ pub(super) enum Step {
     Prepare,
     Handle,
     Next,
-    Checkpoint,
+    /// Reading whether the client canceled; `asked` while the handler waits for the verdict.
+    Checkpoint {
+        asked: bool,
+    },
+    /// Cancelling the handler of a task the client canceled.
+    Cancel,
     /// Reading the answer row after the turn stopped.
     AnswerRow,
     Settle,
@@ -123,7 +128,7 @@ impl TaskMachine {
                 if self.policy == Policy::Live {
                     Operation::NextAll { should_yield: None, pause: PARTITION_POLL_PAUSE }
                 } else {
-                    Operation::Next(None)
+                    Operation::Next { should_yield: None, pause: Some(PARTITION_POLL_PAUSE) }
                 }
             }
             (Step::Next, Completion::Inbox(rows)) if self.policy == Policy::Live => {
@@ -135,32 +140,43 @@ impl TaskMachine {
             (Step::Next, Completion::Event(HandlerEvent::LiveOutput { request_id, output })) => {
                 return self.live_output(request_id, output, now);
             }
-            (Step::Next, Completion::Event(HandlerEvent::Checkpoint)) => {
+            (
+                Step::Next,
+                Completion::Event(event @ (HandlerEvent::Checkpoint | HandlerEvent::Running)),
+            ) => {
                 if self.turning().stop.is_some() {
-                    Operation::Next(Some(true))
+                    Operation::Next { should_yield: Some(true), pause: None }
                 } else {
                     let turn = self.turning();
                     let answer = turn.answer_task.clone();
                     let receipt = turn.task_ids.last().filter(|t| **t != answer).cloned();
                     let tasks = std::iter::once(answer).chain(receipt).collect();
-                    self.phase = Phase::Turn(Step::Checkpoint);
-                    Operation::Checkpoint(tasks)
+                    let asked = event == HandlerEvent::Checkpoint;
+                    self.phase = Phase::Turn(Step::Checkpoint { asked });
+                    if asked { Operation::Checkpoint(tasks) } else { Operation::Poll(tasks) }
                 }
             }
-            (Step::Checkpoint, Completion::Checkpoint { statuses }) => {
+            (Step::Checkpoint { asked }, Completion::Checkpoint { statuses }) => {
                 let canceled = statuses.contains(&Some(TaskState::Canceled));
                 let turn = self.turning();
                 turn.stop = canceled.then_some(Stop::ClientCanceled);
-                let should_yield = turn.stop.is_some();
-                self.phase = Phase::Turn(Step::Next);
-                if self.policy == Policy::Live {
-                    Operation::NextAll {
-                        should_yield: Some(should_yield),
-                        pause: PARTITION_POLL_PAUSE,
-                    }
+                if canceled && !asked {
+                    let message = turn.user_message.as_ref().expect("the handler was opened");
+                    let source = message.id.clone();
+                    self.phase = Phase::Turn(Step::Cancel);
+                    Operation::CancelSource(source)
                 } else {
-                    Operation::Next(Some(should_yield))
+                    self.phase = Phase::Turn(Step::Next);
+                    Operation::Next {
+                        should_yield: asked.then_some(canceled),
+                        pause: (!canceled).then_some(PARTITION_POLL_PAUSE),
+                    }
                 }
+            }
+            // the turn keeps its lease until the cancelled handler returned
+            (Step::Cancel, Completion::Done) => {
+                self.phase = Phase::Turn(Step::Next);
+                Operation::Next { should_yield: None, pause: None }
             }
             (Step::Next, Completion::Event(HandlerEvent::Output(mut output))) => {
                 if self.policy == Policy::Live && self.live.managed {

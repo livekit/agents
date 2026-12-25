@@ -145,8 +145,12 @@ pub(crate) fn start_with_output(
         published: 0,
         finished: false,
     };
-    driver.work.output = output;
+    let clock = driver.work.setup.clock.clone();
+    driver.work.output = output.clone();
     driving.spawn(&**spawner, "agent run", driver.drive(events, cancel.clone()));
+    if let Some(target) = &output {
+        target.retain(driving.clone(), spawner, clock);
+    }
     let handle = ActiveRun { cancel, progress, usage, accepted, _driver: driving };
     Ok((handle, update_rx))
 }
