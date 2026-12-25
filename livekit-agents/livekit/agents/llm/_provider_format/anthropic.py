@@ -77,18 +77,11 @@ def to_chat_ctx(
                 }
             )
         elif msg.type == "function_call_output":
-            result_content: list[Any] | str = msg.output
-            try:
-                parsed = json.loads(msg.output)
-                if isinstance(parsed, list):
-                    result_content = parsed
-            except (json.JSONDecodeError, TypeError):
-                pass
             content.append(
                 {
                     "tool_use_id": msg.call_id,
                     "type": "tool_result",
-                    "content": result_content,
+                    "content": _to_tool_result_content(msg.output),
                     "is_error": msg.is_error,
                 }
             )
@@ -112,6 +105,59 @@ def to_chat_ctx(
         messages.append({"role": "user", "content": [{"text": ".", "type": "text"}]})
 
     return messages, AnthropicFormatData(system_messages=system_messages)
+
+
+# the block types a tool_result may hold, each with the fields it cannot go without and the
+# type each must have (Anthropic's ToolResultBlockParam content)
+_TOOL_RESULT_BLOCK_TYPES: dict[str, dict[str, type | tuple[type, ...]]] = {
+    "text": {"text": str},
+    "image": {"source": dict},
+    "document": {"source": dict},
+    "search_result": {"source": str, "title": str, "content": list},
+    "tool_reference": {"tool_name": str},
+    "browser_state": {"tabs": list},
+}
+
+
+# fields the MCP resolver serializes on each content item, which no Anthropic block takes
+_MCP_ONLY_FIELDS = ("annotations", "_meta")
+
+
+def _to_tool_result_content(output: str) -> list[dict[str, Any]] | str:
+    """The ``content`` of a tool_result: content blocks when the output is a JSON list of them.
+
+    A tool can answer with content blocks (a screenshot, say) serialized as a JSON list. Any
+    other output, including a JSON list of plain data such as ``[{"name": "Pizza"}]`` or
+    ``[1, 2]``, is sent as the string it is: Anthropic takes a list here only when it holds
+    content blocks, and rejects the request otherwise. The ``annotations`` and ``_meta`` an MCP
+    result carries, and fields left null, are left out; every other field is kept as is.
+    """
+    try:
+        parsed = json.loads(output)
+    except (json.JSONDecodeError, TypeError):
+        return output
+
+    if not isinstance(parsed, list) or not parsed:
+        return output
+
+    blocks: list[dict[str, Any]] = []
+    for item in parsed:
+        block_type = item.get("type") if isinstance(item, dict) else None
+        required = _TOOL_RESULT_BLOCK_TYPES.get(block_type) if isinstance(block_type, str) else None
+        if required is None or not _has_required_fields(item, required):
+            return output
+        blocks.append(
+            {k: v for k, v in item.items() if v is not None and k not in _MCP_ONLY_FIELDS}
+        )
+
+    return blocks
+
+
+def _has_required_fields(
+    block: dict[str, Any], required: dict[str, type | tuple[type, ...]]
+) -> bool:
+    # Anthropic rejects an empty text block, and a block missing what its type requires
+    return all(isinstance(v := block.get(k), t) and v != "" for k, t in required.items())
 
 
 def _to_image_content(image: llm.ImageContent) -> dict[str, Any]:
