@@ -49,10 +49,12 @@ class _FakeSession:
     def __init__(self, make_socket) -> None:
         self.closed = False
         self.kwargs: list[dict[str, Any]] = []
+        self.urls: list[str] = []
         self.sockets: list[Any] = []
         self._make_socket = make_socket
 
     async def ws_connect(self, url: str, **kwargs: Any) -> Any:
+        self.urls.append(url)
         self.kwargs.append(kwargs)
         ws = self._make_socket()
         self.sockets.append(ws)
@@ -101,3 +103,27 @@ async def test_interim_results_default_emits_interim_transcripts():
         ]
     finally:
         await stream.aclose()
+
+
+async def _connect_url(**stt_kwargs: Any) -> str:
+    session = _FakeSession(_ParkedSocket)
+    stream = _stream(session, **stt_kwargs)
+    try:
+        for _ in range(100):
+            if session.urls:
+                break
+            await asyncio.sleep(0.01)
+        assert session.urls, "the stream never connected"
+        return session.urls[0]
+    finally:
+        await stream.aclose()
+
+
+async def test_interim_results_requested_from_server_by_default():
+    url = await _connect_url(transcription_engine="deepgram")
+    assert "interim_results=true" in url
+
+
+async def test_interim_results_false_not_requested_from_server():
+    url = await _connect_url(interim_results=False)
+    assert "interim_results" not in url
