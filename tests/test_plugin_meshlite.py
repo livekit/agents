@@ -631,6 +631,8 @@ async def test_lips_follow_the_language_the_agent_speaks() -> None:
         ("zh", "zh-CN"),
         ("zh-CN", "zh-CN"),
         ("cmn-Hans-CN", "zh-CN"),
+        ("zh-cmn-Hans-CN", "zh-CN"),
+        ("zh-Hant-TW", "zh-CN"),
     ],
 )
 async def test_common_language_formats_are_accepted(
@@ -645,6 +647,12 @@ async def test_common_language_formats_are_accepted(
     assert await avatar.set_language(language) is True
     assert languages_sent(room) == [lip_model]
     await avatar.aclose()
+
+
+@pytest.mark.parametrize("language", ["yue", "yue-HK", "zh-yue", "zh-yue-HK", "zh_nan", "es"])
+def test_languages_without_a_lip_model_are_refused(language: str) -> None:
+    with pytest.raises(ValueError, match="language must be one of"):
+        make(language=language)
 
 
 async def test_start_language_is_not_sent_again() -> None:

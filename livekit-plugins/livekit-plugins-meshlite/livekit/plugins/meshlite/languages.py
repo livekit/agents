@@ -52,10 +52,16 @@ def lip_language_of(language: str) -> str:
     Raises:
         ValueError: If MeshLite has no lip model for this language.
     """
-    base = LanguageCode(language).language
-    for code in MESHLITE_LANGUAGES:
-        if LanguageCode(code).language == base:
-            return code
+    tag = LanguageCode(language)
+    # "zh-yue" names Cantonese, like "yue": the Chinese lip model is Mandarin.
+    variety = tag.split("-")[1:2]
+    other_chinese = (
+        tag.language == "zh" and variety and len(variety[0]) == 3 and variety[0] != "CMN"
+    )
+    if not other_chinese:
+        for code in MESHLITE_LANGUAGES:
+            if LanguageCode(code).language == tag.language:
+                return code
     raise ValueError(f"language must be one of {', '.join(MESHLITE_LANGUAGES)}, got {language!r}")
 
 
