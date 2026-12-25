@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -323,6 +323,8 @@ pub struct Registry {
     /// Every synthesis fails at the open while set.
     voice_down: std::sync::atomic::AtomicBool,
     refuse_cancel: std::sync::atomic::AtomicBool,
+    /// Tools whose body sent its first `ctx.update()`: their later ones can follow.
+    detached: std::sync::Mutex<BTreeSet<u32>>,
     /// What a tool body calls, as `RunContext` does.
     session: std::sync::OnceLock<Arc<VoiceSession>>,
     /// First audio each synthesis still owes on its own clock, which no case answer releases.
@@ -357,6 +359,7 @@ impl Registry {
             custom_audio_outputs: AtomicU32::new(0),
             voice_down: std::sync::atomic::AtomicBool::new(false),
             refuse_cancel: std::sync::atomic::AtomicBool::new(false),
+            detached: std::sync::Mutex::default(),
             session: std::sync::OnceLock::new(),
             voice_due: std::sync::Mutex::default(),
             storage_due: std::sync::Mutex::new(lk_agents_abi::Ts::ZERO),
@@ -435,6 +438,14 @@ impl Registry {
 
     pub fn set_refuse_cancel(&self, refuse: bool) {
         self.refuse_cancel.store(refuse, Ordering::SeqCst);
+    }
+
+    pub(super) fn record_detached(&self, tool: u32) {
+        self.detached.lock().unwrap().insert(tool);
+    }
+
+    pub fn has_detached(&self, tool: u32) -> bool {
+        self.detached.lock().unwrap().contains(&tool)
     }
 
     pub(super) fn refuses_cancel(&self) -> bool {

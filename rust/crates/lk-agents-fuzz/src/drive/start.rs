@@ -138,8 +138,14 @@ impl Run {
                 },
             ) as Arc<Tts>
         });
-        let providers =
-            Legs { llm: llm.clone(), tts: tts.clone(), stt: stt.clone(), clock: time.clock() };
+        let stt_node = stt.is_some() && setup.nodes.is_some_and(|on| on.stt);
+        let providers = Legs {
+            llm: llm.clone(),
+            tts: tts.clone(),
+            stt: stt.clone(),
+            stt_node,
+            clock: time.clock(),
+        };
         let nodes = agent_nodes(setup, &registry, OPENING_AGENT, &providers);
         // The avatar worker is in the room before its stream is opened to it. Its reports cross
         // as they are sent, so the sink gives up on one after a clear as in production.
@@ -746,6 +752,8 @@ pub(super) struct Legs {
     pub(super) llm: Option<Arc<Llm>>,
     pub(super) tts: Option<Arc<Tts>>,
     pub(super) stt: Option<Arc<Stt>>,
+    /// Whether an agent of the session so far has an `stt_node`.
+    pub(super) stt_node: bool,
     /// The run's clock, which a node's own synthesis paces by.
     pub(super) clock: Arc<dyn lk_agents_abi::Clock>,
 }
@@ -809,10 +817,10 @@ pub(super) fn agent_nodes(
 }
 
 /// A handoff's frame: the agent's tools and, when its agents override nodes, every leg a node
-/// wraps given again with the node over it (`_frame` gives the session's providers each time).
+/// wraps given again with the node over it, as `_frame` does.
 pub(super) fn frame(
     setup: &Setup,
-    legs: &Legs,
+    legs: &mut Legs,
     registry: &Arc<Registry>,
     agent: &str,
     instructions: &str,
@@ -825,7 +833,11 @@ pub(super) fn frame(
         args.tts_node = nodes.tts;
         args.stt_node = nodes.stt;
         args.transcription_node = nodes.transcription;
-        args.stt = Maybe::Given(legs.stt.clone());
+        // an STT given reopens its stream, which only a session with a node needs
+        legs.stt_node |= args.stt_node.is_some();
+        if legs.stt_node {
+            args.stt = Maybe::Given(legs.stt.clone());
+        }
         args.llm =
             if setup.realtime.is_none() { Maybe::Given(legs.llm.clone()) } else { Maybe::NotGiven };
         args.tts = Maybe::Given(legs.tts.clone());

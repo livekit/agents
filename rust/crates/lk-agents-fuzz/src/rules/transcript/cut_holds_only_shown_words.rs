@@ -3,6 +3,7 @@ use lk_agents_voice::{
     trace::{
         GenerationStep, InterruptCause, InterruptStep, PlayoutStep, SpeechStep, Step, ToolStep,
     },
+    transcription::plain,
 };
 
 use crate::{
@@ -27,6 +28,7 @@ impl Rule for CutHoldsOnlyShownWords {
             remembered_as_shown_unreported,
             remembered_as_heard_unreported,
             remembered_across_a_segment_cut_short,
+            cut_inside_a_link,
         ],
         counterexamples: &[remembered_whole_unreported, remembered_past_the_shown_words],
         probe: None,
@@ -88,13 +90,14 @@ impl Rule for CutHoldsOnlyShownWords {
             // Cut before the transcript showed a word: the speech's own text stands, as when its
             // audio carried no words.
             let Some(remembered) = remembered.filter(|_| !shown.is_empty()) else { continue };
-            // history keeps the transcript plain
-            let shown = lk_agents_voice::transcription::plain(&shown);
-            let (remembered, shown) = (words(&remembered), words(&shown));
+            // history keeps the words before the cut plain: a link cut open keeps its bracket
+            let (remembered, whole) = (words(&remembered), plain(&shown));
+            let cut_open = |at: usize| words(&plain(&shown[..at])) == remembered;
             check.expect(
                 speech,
-                shown.starts_with(&remembered),
-                format!("remembered {remembered:?}, shown {shown:?}"),
+                words(&whole).starts_with(&remembered)
+                    || shown.match_indices(char::is_whitespace).any(|(at, _)| cut_open(at)),
+                format!("remembered {remembered:?}, shown {:?}", words(&whole)),
             );
         }
     }
@@ -149,6 +152,27 @@ fn remembered_whole_unreported() -> Recording {
 
 fn remembered_past_the_shown_words() -> Recording {
     cut_unreported("two three")
+}
+
+/// Cut on the first word of a link: the message keeps the bracket that opened it.
+fn cut_inside_a_link() -> Recording {
+    Authored::new()
+        .transcript(TranscriptSetup { synchronized: true, ..TranscriptSetup::default() })
+        .journal(Step::Generation(GenerationStep::TtsRequested {
+            speech: SpeechId(1),
+            segment: 0,
+            text: "see the plan".into(),
+        }))
+        .journal(shown("see", 0.0))
+        .journal(shown(" [the", 0.1))
+        .journal(shown(" plan](https://example.com)", 0.2))
+        .journal(Step::Speech(SpeechStep::ReplyFinished {
+            speech: SpeechId(1),
+            text: "see [the".into(),
+            interrupted: true,
+        }))
+        .speech(1, Handle::finished().interrupted())
+        .done()
 }
 
 /// "one at" shown, the segment cut short there, then the next segment's "st?": two words heard.

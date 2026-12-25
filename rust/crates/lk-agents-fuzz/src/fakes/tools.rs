@@ -450,6 +450,7 @@ impl FakeTools {
                         return ToolOutcome::Cancelled;
                     }
                     self.detached.lock().unwrap().insert(call.id.clone(), slot);
+                    self.registry.record_detached(slot.nth);
                 }
                 answer
             }
