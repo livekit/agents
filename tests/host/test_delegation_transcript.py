@@ -9,7 +9,15 @@ from datetime import timedelta
 import httpx
 import pytest
 
-from livekit.agents import Agent, InputRequired, RunResult, TextSession, ToolResult, VoiceSession
+from livekit.agents import (
+    Agent,
+    DelegationOptions,
+    InputRequired,
+    RunResult,
+    TextSession,
+    ToolResult,
+    VoiceSession,
+)
 from livekit.agents._generated.a2a_metadata import KIND
 from livekit.agents.a2a import A2ASessionContext, RemoteAgent
 from livekit.agents.llm import ChatContext, FunctionToolCall
@@ -17,6 +25,7 @@ from livekit.agents.storage import ContextStore
 from tests.fakes import FakeLLM, tool_call, until
 
 from .a2a_peer import Peer
+from .test_delegation_tasks import call_route, clarification_route, routing_input, waiting_task
 from .test_live_inbox import get_task, handler_for, send, streaming
 
 
@@ -301,3 +310,124 @@ async def test_silent_text_turns_still_count_toward_the_sharing_limit(peer: Peer
         await TextSession(agent=agent).run(text, context=store.bind())
     lines = peer.messages[0]["parts"][1]["data"]["items"]
     assert [m["content"] for m in lines] == [["From Newark"], ["West Coast"]]
+
+
+@pytest.mark.parametrize("live", [False, True])
+async def test_router_selected_follow_up_restarts_once_on_terminal_refusal(
+    peer: Peer, live: bool
+) -> None:
+    peer.events = waiting_task
+    peer.follow_up_error = "a follow-up to a terminal task must start a new task"
+    peer.task_snapshot = {
+        "id": "booking-42",
+        "contextId": "trip",
+        "status": {"state": "TASK_STATE_COMPLETED"},
+    }
+
+    def desk(history: ChatContext) -> str | FunctionToolCall:
+        calls = [item for item in history.items if item.type == "function_call"]
+        if not calls:
+            return tool_call("travel", request="Find flights")
+        if any(m.text_content == "Any news?" for m in history.messages()):
+            if len(calls) == 1:
+                return tool_call("travel", request="Check the flight status")
+            return "Checking."
+        return "Which date?"
+
+    agent = Agent(
+        name="desk",
+        instructions="Help.",
+        tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+        llm=FakeLLM(desk),
+    )
+    delegation = DelegationOptions(routing_model=FakeLLM(clarification_route))
+    store = ContextStore()
+    if live:
+        async with VoiceSession(context=store.bind(), vad=None, delegation=delegation) as voice:
+            await voice.start(agent)
+            await voice.generate_reply(user_input="Find flights")
+            await voice.wait_for_idle()
+            peer.events = None
+            await voice.generate_reply(user_input="Any news?")
+            await until(lambda: len(peer.messages) >= 3, "no fresh request after refusal")
+            await voice.wait_for_idle()
+    else:
+        session = TextSession(agent=agent, delegation=delegation)
+        await session.run("Find flights", context=store.bind())
+        peer.events = None
+        await session.run("Any news?", context=store.bind())
+
+    first, refused, fresh = peer.messages
+    assert "taskId" not in first and refused["taskId"] == "booking-42"
+    assert "taskId" not in fresh and fresh["contextId"] == "trip"
+    assert fresh["messageId"] != refused["messageId"]
+    assert fresh["parts"][0] == refused["parts"][0] == {"text": "Check the flight status"}
+    assert [m["content"] for m in fresh["parts"][1]["data"]["items"]] == [
+        ["Find flights"],
+        ["Any news?"],
+    ]
+
+
+async def test_a_refused_answer_cannot_start_a_new_task(peer: Peer) -> None:
+    peer.events = waiting_task
+    peer.follow_up_error = "a follow-up to a terminal task must start a new task"
+
+    def route(history: ChatContext) -> FunctionToolCall:
+        proposal = routing_input(history)
+        if "proposed_call" in proposal:
+            return call_route(proposal, "respond", "booking-42")
+        return tool_call("route_input_response", candidates=[0], unclear=False)
+
+    agent = Agent(
+        name="desk",
+        instructions="Help.",
+        tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+        llm=FakeLLM(
+            [
+                tool_call("travel", request="Find flights"),
+                "Which date?",
+                tool_call("travel", request="Friday, please."),
+                "I couldn't pass that on.",
+            ]
+        ),
+    )
+    session = TextSession(agent=agent, delegation=DelegationOptions(routing_model=FakeLLM(route)))
+    store = ContextStore()
+    await session.run("Find flights", context=store.bind())
+    await session.run("Friday", context=store.bind())
+    _, answer = peer.messages
+    assert answer["taskId"] == "booking-42"
+    assert answer["parts"][0] == {"text": "Friday"}
+
+
+async def test_follow_ups_drain_unsent_caller_lines_in_order(peer: Peer) -> None:
+    peer.events = waiting_task
+    lines = ["May 20 to May 25", "Use the smaller gift card first"] + [
+        f"Detail {n}" for n in range(7)
+    ]
+    agent = Agent(
+        name="desk",
+        instructions="Help.",
+        tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+        llm=FakeLLM(
+            [
+                "How can I help?",
+                "Where to?",
+                tool_call("travel", request="Find flights"),
+                "Which date?",
+                *(["Okay."] * len(lines)),
+                tool_call("travel", request="Continue", task_id="booking-42"),
+                "Working.",
+                tool_call("travel", request="Update", task_id="booking-42"),
+                "Checking.",
+            ]
+        ),
+    )
+    session = TextSession(agent=agent, delegation=DelegationOptions(routing_model=None))
+    store = ContextStore()
+    for text in ["Unrelated", "Flights", "West Coast", *lines, "Continue", "Update"]:
+        await session.run(text, context=store.bind())
+    batches = [
+        [m["content"][0] for m in request["parts"][1]["data"]["items"]] for request in peer.messages
+    ]
+    assert batches == [["Flights", "West Coast"], lines[:8], [*lines[8:], "Continue", "Update"]]

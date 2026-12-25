@@ -471,7 +471,7 @@ impl Delegation {
                 )
                 .await;
             return match sent {
-                Err(AgentClientError::TerminalFollowUp) if task_id.is_some() => {
+                Err(AgentClientError::TerminalFollowUp) => {
                     Ok(Some(Prepared::Message { arguments: routing.proposed, structured }))
                 }
                 result => result.map(|()| Some(Prepared::Forwarded)),
@@ -638,14 +638,12 @@ impl Delegation {
                 };
                 let mut sent = self.send_prepared(arguments, structured).await;
                 if matches!(sent, Err(AgentClientError::TerminalFollowUp)) && !stop.is_cancelled() {
-                    // Only an explicit follow-up refused before admission can start new work.
-                    // A lost acknowledgement or a reserved answer cannot reach this branch.
+                    // The refused task may have come from the router or the tool arguments.
                     let mut request = self.request.arguments.clone();
-                    if lk_agents_core::a2a::client::take_task_id(&mut request)?.is_some() {
-                        let id = self.interaction.0.lock().policy.snapshot().id;
-                        self.interaction.0.lock().policy = Policy::new(id).map_err(protocol)?;
-                        sent = self.send_prepared(request, structured).await;
-                    }
+                    lk_agents_core::a2a::client::take_task_id(&mut request)?;
+                    let id = self.interaction.0.lock().policy.snapshot().id;
+                    self.interaction.0.lock().policy = Policy::new(id).map_err(protocol)?;
+                    sent = self.send_prepared(request, structured).await;
                 }
                 drop(self.response_claim.take());
                 match sent {

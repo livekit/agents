@@ -44,9 +44,6 @@ fn delivered(remote: &RemoteAgentState, task: &str) -> BTreeMap<String, String> 
                         }
                     }
                 }
-                if versions.len() >= MAX_MESSAGES {
-                    break;
-                }
             }
             _ => {}
         }
@@ -85,7 +82,44 @@ pub fn context(
             );
         }
     }
-    result.transcript = recent(history.iter().rev(), &previous, &elsewhere);
+    // The first shared line bounds the task's history. A later acknowledgement
+    // (including an exact answer) can leave earlier lines unsent.
+    result.transcript = match history.iter().position(|m| previous.contains_key(&m.id)) {
+        Some(start) => follow_up(&history[start..], &previous, &elsewhere),
+        None => recent(history.iter().rev(), &elsewhere),
+    };
+    result
+}
+
+/// Deliver unsent lines oldest first. Only lines in an acknowledged payload
+/// leave the backlog, so a full window or a failed send cannot skip a detail.
+fn follow_up(
+    history: &[ChatMessage],
+    previous: &BTreeMap<String, String>,
+    elsewhere: &BTreeSet<&str>,
+) -> Vec<ChatItem> {
+    let mut result = Vec::new();
+    let mut remaining = MAX_CHARS;
+    for message in history {
+        if message.role != Role::User || elsewhere.contains(message.id.as_str()) {
+            continue;
+        }
+        let Some(text) = message.raw_text_content() else { continue };
+        if text.trim().is_empty() || previous.get(&message.id) == Some(&text) {
+            continue;
+        }
+        let len = text.chars().count();
+        if len > MAX_CHARS {
+            // A single oversized line can never fit. Do not block the rest of the task.
+            continue;
+        }
+        let Some(left) = remaining.checked_sub(len) else { break };
+        remaining = left;
+        result.push(ChatItem::Message(message.clone()));
+        if result.len() == MAX_MESSAGES {
+            break;
+        }
+    }
     result
 }
 
@@ -93,11 +127,9 @@ pub fn context(
 /// truncating a qualification, amount or negation.
 fn recent<'a>(
     messages: impl Iterator<Item = &'a ChatMessage>,
-    previous: &BTreeMap<String, String>,
     elsewhere: &BTreeSet<&str>,
 ) -> Vec<ChatItem> {
-    let mut turns = if previous.is_empty() { INITIAL_TURNS } else { MAX_MESSAGES };
-    let mut before_last_send = false;
+    let mut turns = INITIAL_TURNS;
     let mut remaining = MAX_MESSAGES;
     let mut chars = MAX_CHARS;
     let mut in_speech = false;
@@ -127,16 +159,6 @@ fn recent<'a>(
             turns -= 1;
         }
         in_speech = speech;
-        // Still inspect older delivered lines for revisions. Never backfill older,
-        // unrelated turns that were omitted when the task started.
-        if let Some(sent) = previous.get(&message.id) {
-            before_last_send = true;
-            if *sent == text {
-                continue;
-            }
-        } else if before_last_send {
-            continue;
-        }
         if !elsewhere.contains(message.id.as_str()) {
             let Some(left) = chars.checked_sub(text.chars().count()) else { break };
             chars = left;
@@ -149,16 +171,52 @@ fn recent<'a>(
 
 /// Unbound runs have no saved task state and can only start new work.
 pub fn initial(history: &[ChatItem]) -> Vec<ChatItem> {
-    recent(
-        history.iter().rev().filter_map(ChatItem::as_message),
-        &BTreeMap::new(),
-        &BTreeSet::new(),
-    )
+    recent(history.iter().rev().filter_map(ChatItem::as_message), &BTreeSet::new())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_acknowledged_answer_does_not_skip_earlier_text_or_a_correction() {
+        let line =
+            |id: &str, text: &str| ChatMessage::text(id, Role::User, text, std::time::UNIX_EPOCH);
+        let lines = [
+            line("city", "New York"),
+            line("other", "Private answer"),
+            line("dates", "May 20"),
+            line("answer", "Yes"),
+        ];
+        let previous =
+            BTreeMap::from([("city".into(), "New".into()), ("answer".into(), "Yes".into())]);
+        assert_eq!(
+            follow_up(&lines, &previous, &BTreeSet::from(["other"])),
+            [ChatItem::Message(lines[0].clone()), ChatItem::Message(lines[2].clone())]
+        );
+    }
+
+    #[test]
+    fn a_full_window_defers_the_next_line_but_an_oversized_line_cannot_block_it() {
+        let line =
+            |id: &str, text: &str| ChatMessage::text(id, Role::User, text, std::time::UNIX_EPOCH);
+        let full = "é".repeat(MAX_CHARS);
+        let lines = [
+            line("first", &full),
+            line("too-big", &"x".repeat(MAX_CHARS + 1)),
+            line("next", "Next"),
+        ];
+        let mut previous = BTreeMap::new();
+        assert_eq!(
+            follow_up(&lines, &previous, &BTreeSet::new()),
+            [ChatItem::Message(lines[0].clone())]
+        );
+        previous.insert("first".into(), full);
+        assert_eq!(
+            follow_up(&lines, &previous, &BTreeSet::new()),
+            [ChatItem::Message(lines[2].clone())]
+        );
+    }
 
     #[test]
     fn keep_recent_whole_lines_even_when_recognition_splits_a_turn() {
