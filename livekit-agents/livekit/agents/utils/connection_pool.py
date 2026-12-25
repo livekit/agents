@@ -54,12 +54,33 @@ class ConnectionPool(Generic[T]):
         # bumped by invalidate() so a connection whose handshake was already in
         # flight can be recognised as stale once it completes.
         self._invalidations: int = 0
+        self._handshake_attempts = 0
+        self._handshake_successes = 0
+        self._reuse_count = 0
 
         self._prewarm_task: weakref.ref[asyncio.Task[None]] | None = None
 
         # Timing info from the last get() call
         self.last_acquire_time: float = 0.0
         self.last_connection_reused: bool = False
+
+    def diagnostics(self) -> dict[str, int]:
+        """Return a numeric snapshot on the owning event loop.
+
+        Counters are cumulative for the lifetime of this pool. Successful
+        handshakes include connections retired before delivery to a caller.
+        Pending close excludes a close callback currently executing.
+        """
+        return {
+            "available": len(self._available),
+            "checked_out": len(self._connections) - len(self._available),
+            "retired": len(self._retired),
+            "pending_close": len(self._to_close),
+            "handshake_attempts": self._handshake_attempts,
+            "handshake_successes": self._handshake_successes,
+            "reuse_count": self._reuse_count,
+            "invalidations": self._invalidations,
+        }
 
     async def _connect(self, timeout: float) -> T:
         """Create a new connection.
@@ -74,7 +95,9 @@ class ConnectionPool(Generic[T]):
             raise NotImplementedError("Must provide connect_cb or implement connect()")
         while True:
             invalidations = self._invalidations
+            self._handshake_attempts += 1
             connection = await self._connect_cb(timeout)
+            self._handshake_successes += 1
             if invalidations == self._invalidations:
                 break
             # options changed during the handshake, so this socket carries the old ones.
@@ -141,6 +164,7 @@ class ConnectionPool(Generic[T]):
                         self._connections[conn] = now
                     self.last_acquire_time = 0.0
                     self.last_connection_reused = True
+                    self._reuse_count += 1
                     return conn
                 # connection expired; mark it for resetting.
                 self.remove(conn)
