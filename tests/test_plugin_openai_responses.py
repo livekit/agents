@@ -13,7 +13,13 @@ from openai import AsyncOpenAI
 from openai.types import Reasoning
 from openai.types.responses import ResponseCreatedEvent, ResponseIncompleteEvent
 
-from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError, llm as agents_llm
+from livekit.agents import (
+    APIConnectionError,
+    APIConnectOptions,
+    APIStatusError,
+    APITimeoutError,
+    llm as agents_llm,
+)
 from livekit.plugins.openai.responses.llm import (
     _WS_HEARTBEAT,
     LLM as ResponsesLLM,
@@ -1180,3 +1186,46 @@ async def test_completed_function_call_is_emitted(transport_kind: str, status: s
     assert [(c.name, c.arguments) for c in tool_calls] == [
         ("set_temperature", '{"temperature": 21}')
     ]
+
+
+class _GoesQuietWS(_RecordingWS):
+    """Sends the given frames, then never sends another."""
+
+    def __init__(self, frames: list[dict]) -> None:
+        super().__init__({})
+        self._frames = list(frames)
+
+    async def receive(self, timeout: float | None = None) -> _FakeWSMsg:
+        if self._frames:
+            await asyncio.sleep(1.0)
+            return _FakeWSMsg(json.dumps(self._frames.pop(0)))
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize(
+    ("frames", "where", "elapsed"),
+    [
+        ([], "before the first event (model=gpt-4.1, events=0", 2.0),
+        ([_RESPONSE_CREATED], "after 'response.created' (model=gpt-4.1, events=1", 3.0),
+    ],
+    ids=["silent", "after-created"],
+)
+async def test_ws_idle_timeout_says_where_the_stream_stalled(
+    frames: list[dict], where: str, elapsed: float
+) -> None:
+    """Report the last event received and distinguish idle time from total time."""
+    transport = _make_transport()
+    _use_connections(transport, _GoesQuietWS(frames))
+
+    with pytest.raises(APITimeoutError) as exc_info:
+        async for _ in transport.generate_response(
+            {"type": "response.create", "model": "gpt-4.1"}, receive_timeout=2.0
+        ):
+            pass
+
+    message = str(exc_info.value)
+    assert message.startswith("timed out waiting for a Responses WebSocket event: none for 2.0s ")
+    assert f"{where}, {elapsed:.1f}s since the request was sent)" in message
+    assert "caused by" not in message
