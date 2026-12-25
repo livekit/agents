@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Iterator
 from unittest.mock import MagicMock, patch
 
 import aiohttp
@@ -7,14 +9,28 @@ import msgpack
 import pytest
 
 from livekit import rtc
-from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    APIConnectionError,
+    APIConnectOptions,
+    APIStatusError,
+    JobContext,
+    TurnHandlingOptions,
+)
 from livekit.agents.llm import ChatMessage
-from livekit.agents.stt import SpeechEvent, SpeechEventType
+from livekit.agents.stt import FallbackAdapter, SpeechEvent, SpeechEventType
+from livekit.agents.testing import fake_job_context
 from livekit.agents.utils.aio.channel import ChanEmpty
 from livekit.agents.voice.events import ConversationItemAddedEvent
 from livekit.plugins.fishaudio import STT
 from livekit.plugins.fishaudio.stt import SpeechStream, _close_code_to_status
 
+from .fake_io import FakeAudioInput, FakeAudioOutput
+from .fake_llm import FakeLLM, FakeLLMResponse
+from .fake_stt import FakeSTT, FakeUserSpeech
+from .fake_tts import FakeTTS
+from .fake_vad import FakeVAD
 from .stt_reconnect import FakeWebSocket, wait_until
 
 pytestmark = pytest.mark.unit
@@ -711,3 +727,374 @@ async def test_dropped_connection_ends_the_open_turn():
         SpeechEventType.END_OF_SPEECH,
     ]
     assert events[2].alternatives[0].text == "Book a table for"
+
+
+# ---------------------------------------------------------------------------
+# agent speech
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def job() -> Iterator[JobContext]:
+    room = MagicMock()
+    room.name = "fake-room"
+    with fake_job_context(room=room) as job_ctx:
+        yield job_ctx
+
+
+def _agent_session(job: JobContext, stt, *, agent: Agent | None = None) -> AgentSession:
+    """The job's session, with an agent that can be heard, but not started."""
+    session = AgentSession(stt=stt, turn_handling=TurnHandlingOptions(turn_detection="stt"))
+    session._agent = agent or Agent(instructions="")
+    session.output.audio = FakeAudioOutput()
+    job._primary_agent_session = session
+    return session
+
+
+def _sent(stream: SpeechStream) -> list[dict]:
+    messages = []
+    while not stream._control_queue.empty():
+        messages.append(stream._control_queue.get_nowait())
+    return messages
+
+
+_SPEAKING = {"type": "agent_speaking", "speaking": True}
+_SILENT = {"type": "agent_speaking", "speaking": False}
+
+
+@pytest.mark.virtual_time
+async def test_a_session_reports_the_playback_of_a_reply(job: JobContext):
+    server = FishServer()
+    session = AgentSession(
+        stt=STT(api_key="test-key", http_session=server),
+        tts=FakeTTS(fake_audio_duration=1.0),
+        vad=None,
+        turn_handling=TurnHandlingOptions(turn_detection="stt"),
+    )
+    session.input.audio = FakeAudioInput()
+    session.output.audio = FakeAudioOutput()
+    await session.start(Agent(instructions=""), record=False)
+    await wait_until(lambda: len(server.sockets) == 1 and server.sockets[0].sent)
+    ws = server.sockets[0]
+
+    speech = session.say("Once upon a time.")
+    await wait_until(lambda: session.agent_state == "speaking")
+    await wait_until(lambda: "agent_speaking" in ws.types())
+    assert ws.messages()[-1] == _SPEAKING
+
+    await speech
+    await wait_until(lambda: ws.messages()[-1] == _SILENT)
+    assert ws.types().count("agent_speaking") == 2
+    await session.aclose()
+
+
+def _flags(ws: FishSocket) -> list[bool]:
+    return [msg["speaking"] for msg in ws.messages() if msg["type"] == "agent_speaking"]
+
+
+async def _user_says(ws: FishSocket, text: str, *, turn_index: int, acknowledges: bool) -> None:
+    """Respond as Fish Audio does: an acknowledgement takes the turn unless the agent speaks."""
+    told = _flags(ws)
+    backchannel = acknowledges and bool(told) and told[-1]
+    ws.respond({"type": "speech_start", "turn_index": turn_index, "audio_ms": 1000})
+    ws.respond(
+        {
+            "type": "user_backchannel" if backchannel else "user_turn_taken",
+            "turn_index": turn_index,
+            "audio_ms": 1500,
+        }
+    )
+    await asyncio.sleep(0.4)
+    ws.respond(
+        {
+            "type": "committed",
+            "turn_index": turn_index,
+            "text": text,
+            "user_turn": not backchannel,
+            "turn_kind": "backchannel" if backchannel else "user",
+            "audio_start_ms": 1000,
+            "audio_end_ms": 1600,
+            "words": [],
+        }
+    )
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("acknowledges", [True, False])
+async def test_a_reply_paused_by_the_vad_is_still_in_progress(job: JobContext, acknowledges: bool):
+    # the VAD hears 0.6 s of speech, more than the 0.5 s after which the session pauses the reply
+    user_speech = FakeUserSpeech(start_time=1.0, end_time=1.6, transcript="", stt_delay=0.0)
+    server = FishServer()
+    session = AgentSession(
+        stt=STT(api_key="test-key", http_session=server),
+        tts=FakeTTS(fake_audio_duration=3.0),
+        vad=FakeVAD(fake_user_speeches=[user_speech]),
+        turn_handling=TurnHandlingOptions(turn_detection="stt"),
+        aec_warmup_duration=None,
+    )
+    states: list[str] = []
+    session.on("agent_state_changed", lambda ev: states.append(ev.new_state))
+    session.input.audio = FakeAudioInput()
+    session.output.audio = FakeAudioOutput(can_pause=True)
+    await session.start(Agent(instructions=""), record=False)
+    await wait_until(lambda: len(server.sockets) == 1 and server.sockets[0].sent)
+    ws = server.sockets[0]
+
+    speech = session.say("Once upon a time.")
+    session.input.audio.push(0.1)
+    await asyncio.sleep(1.7)
+    assert states[-2:] == ["speaking", "listening"]
+    assert _flags(ws) == [True]
+
+    text = "Mm-hm." if acknowledges else "Wait, stop."
+    await _user_says(ws, text, turn_index=0, acknowledges=acknowledges)
+    await speech
+    assert speech.interrupted is not acknowledges
+    await wait_until(lambda: _flags(ws)[-1] is False)
+    assert _flags(ws) == [True, False]
+    await session.aclose()
+
+
+async def _start_llm_session(
+    server: FishServer, *, ttft: float, reply: str = "Sure.", **stt_options
+) -> tuple[AgentSession, FishSocket]:
+    llm = FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(input="Book a table.", content=reply, ttft=ttft, duration=ttft)
+        ]
+    )
+    session = AgentSession(
+        stt=STT(api_key="test-key", http_session=server, **stt_options),
+        llm=llm,
+        tts=FakeTTS(fake_audio_duration=1.0),
+        vad=None,
+        turn_handling=TurnHandlingOptions(turn_detection="stt"),
+        aec_warmup_duration=None,
+    )
+    session.input.audio = FakeAudioInput()
+    session.output.audio = FakeAudioOutput()
+    await session.start(Agent(instructions=""), record=False)
+    await wait_until(lambda: len(server.sockets) == 1 and server.sockets[0].sent)
+    return session, server.sockets[0]
+
+
+@pytest.mark.virtual_time
+async def test_an_acknowledgement_before_the_first_audio_keeps_the_reply(job: JobContext):
+    session, ws = await _start_llm_session(FishServer(), ttft=1.5)
+    replies = []
+    session.on("speech_created", lambda ev: replies.append(ev.speech_handle))
+
+    await _user_says(ws, "Book a table.", turn_index=0, acknowledges=False)
+    await wait_until(lambda: session.agent_state == "thinking")
+    await asyncio.sleep(0.5)
+    assert _flags(ws) == [True]
+
+    await _user_says(ws, "Mm-hm.", turn_index=1, acknowledges=True)
+    await wait_until(lambda: session.agent_state == "speaking")
+    await replies[0]
+    assert len(replies) == 1 and not replies[0].interrupted
+    await wait_until(lambda: _flags(ws) == [True, False])
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_a_slow_reply_stops_counting_as_speech_until_it_plays(job: JobContext):
+    session, ws = await _start_llm_session(FishServer(), ttft=3.5)
+
+    await _user_says(ws, "Book a table.", turn_index=0, acknowledges=False)
+    await wait_until(lambda: session.agent_state == "thinking")
+    await asyncio.sleep(1.9)
+    assert _flags(ws) == [True]
+    await asyncio.sleep(0.2)
+    assert _flags(ws) == [True, False]
+
+    await wait_until(lambda: session.agent_state == "speaking")
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == [True, False, True]
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_an_empty_reply_ends_the_wait_for_its_audio(job: JobContext):
+    session, ws = await _start_llm_session(FishServer(), ttft=0.5, reply="")
+
+    await _user_says(ws, "Book a table.", turn_index=0, acknowledges=False)
+    await wait_until(lambda: session.agent_state == "thinking")
+    await asyncio.sleep(0.6)
+    assert session.agent_state == "listening"
+    assert _flags(ws) == [True, False]
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_a_reply_prepared_on_a_prediction_is_not_speech(job: JobContext):
+    session, ws = await _start_llm_session(FishServer(), ttft=0.2, eager_eot=True)
+    replies = []
+    session.on("speech_created", lambda ev: replies.append(ev.speech_handle))
+
+    ws.respond({"type": "speech_start", "turn_index": 0, "audio_ms": 0})
+    ws.respond({"type": "user_turn_taken", "turn_index": 0, "audio_ms": 300})
+    ws.respond({"type": "eager_end_of_turn", "turn_index": 0, "text": "Book a table."})
+    await wait_until(lambda: len(replies) == 1)
+    # the user goes on, so the prepared reply is dropped
+    await asyncio.sleep(0.5)
+    ws.respond({"type": "turn_resumed", "turn_index": 0})
+    ws.respond({"type": "draft", "turn_index": 0, "text": "Book a table for two."})
+    await asyncio.sleep(0.5)
+    assert _flags(ws) == []
+    await session.aclose()
+
+
+async def test_speech_ends_when_the_agent_is_interrupted(job: JobContext):
+    stt = STT(api_key="test-key", http_session=MagicMock())
+    session = _agent_session(job, stt)
+    stream = _make_stream(stt)
+    stream._ws = MagicMock()
+
+    session._update_agent_state("listening")
+    assert _sent(stream) == []
+
+    session._update_agent_state("thinking")
+    session._update_agent_state("speaking")
+    assert _sent(stream) == [_SPEAKING]
+
+    session._update_agent_state("listening")
+    assert _sent(stream) == [_SILENT]
+
+
+@pytest.mark.parametrize(
+    ("session_mode", "agent_mode", "told"),
+    [
+        (None, None, False),  # the default, LiveKit's turn detector
+        ("vad", None, False),
+        ("manual", None, False),
+        ("stt", "vad", False),
+        ("vad", "stt", True),
+    ],
+)
+async def test_agent_speech_is_reported_only_if_the_stt_ends_turns(
+    job: JobContext, session_mode: str | None, agent_mode: str | None, told: bool
+):
+    def turn_handling(mode: str | None) -> TurnHandlingOptions:
+        return TurnHandlingOptions(turn_detection=mode) if mode else TurnHandlingOptions()
+
+    stt = STT(api_key="test-key", http_session=MagicMock())
+    session = AgentSession(stt=stt, turn_handling=turn_handling(session_mode))
+    session._agent = Agent(instructions="", turn_handling=turn_handling(agent_mode))
+    session.output.audio = FakeAudioOutput()
+    job._primary_agent_session = session
+    stream = _make_stream(stt)
+    stream._ws = MagicMock()
+
+    session._update_agent_state("thinking")
+    session._update_agent_state("speaking")
+    session._update_agent_state("listening")
+    assert _sent(stream) == ([_SPEAKING, _SILENT] if told else [])
+
+
+async def test_a_text_reply_does_not_count_as_speaking(job: JobContext):
+    stt = STT(api_key="test-key", http_session=MagicMock())
+    session = _agent_session(job, stt)
+    stream = _make_stream(stt)
+    stream._ws = MagicMock()
+
+    session.output.set_audio_enabled(False)
+    session._update_agent_state("thinking")
+    session._update_agent_state("speaking")
+    session._update_agent_state("listening")
+    assert _sent(stream) == []
+
+
+async def test_a_new_connection_is_told_that_the_agent_is_speaking(job: JobContext):
+    server = FishServer()
+    stt = STT(api_key="test-key", http_session=server)
+    session = _agent_session(job, stt)
+    stream = stt.stream()
+    await wait_until(lambda: len(server.sockets) == 1)
+
+    session._update_agent_state("speaking")
+    await wait_until(lambda: server.sockets[0].messages()[-1] == _SPEAKING)
+    server.sockets[0].server_close(4413)
+
+    await wait_until(lambda: len(server.sockets) == 2)
+    await wait_until(lambda: len(server.sockets[1].sent) >= 2)
+    assert server.sockets[1].types()[0] == "config"
+    assert server.sockets[1].messages()[1] == _SPEAKING
+    await stream.aclose()
+
+
+@pytest.mark.parametrize("setup", ["session", "agent", "fallback"])
+async def test_the_stt_is_found_where_the_session_uses_it(job: JobContext, setup: str):
+    stt = STT(api_key="test-key", http_session=MagicMock())
+    if setup == "session":
+        session = _agent_session(job, stt)
+    elif setup == "agent":
+        session = _agent_session(job, FakeSTT(), agent=Agent(instructions="", stt=stt))
+    else:
+        session = _agent_session(job, FallbackAdapter([FakeSTT(), stt]))
+    stream = _make_stream(stt)
+    stream._ws = MagicMock()
+
+    session._update_agent_state("speaking")
+    assert _sent(stream) == [_SPEAKING]
+
+
+async def test_a_session_with_another_stt_is_not_followed(job: JobContext):
+    stt = STT(api_key="test-key", http_session=MagicMock())
+    session = _agent_session(job, FakeSTT())
+    stream = _make_stream(stt)
+    stream._ws = MagicMock()
+
+    session._update_agent_state("speaking")
+    assert _sent(stream) == []
+
+
+@pytest.mark.virtual_time
+async def test_sessions_sharing_an_stt_are_not_told_of_each_others_agents(job: JobContext):
+    server = FishServer()
+    stt = STT(api_key="test-key", http_session=server)
+    sessions = []
+    for _ in range(2):
+        session = AgentSession(
+            stt=stt,
+            tts=FakeTTS(fake_audio_duration=1.0),
+            vad=None,
+            turn_handling=TurnHandlingOptions(turn_detection="stt"),
+        )
+        session.input.audio = FakeAudioInput()
+        session.output.audio = FakeAudioOutput()
+        await session.start(Agent(instructions=""), record=False)
+        sessions.append(session)
+    await wait_until(lambda: len(server.sockets) == 2 and bool(server.sockets[1].sent))
+    primary, other = sessions
+    assert job.primary_session is primary
+
+    await other.say("Hello.")
+    await primary.say("Hello.")
+    assert [_flags(ws) for ws in server.sockets] == [[], []]
+
+    # alone again, the primary session is told
+    await other.aclose()
+    await primary.say("Hello.")
+    await wait_until(lambda: _flags(server.sockets[0]) == [True, False])
+    assert _flags(server.sockets[1]) == []
+    await primary.aclose()
+
+
+async def test_the_stt_works_without_a_session(job: JobContext):
+    stt = STT(api_key="test-key", http_session=MagicMock())
+    _make_stream(stt)
+    # a session that is still starting has no agent yet
+    job._primary_agent_session = AgentSession(stt=stt)
+    _make_stream(stt)
+    assert stt._agent_session is None
+
+
+async def test_a_closed_stt_stops_following_the_agent(job: JobContext):
+    stt = STT(api_key="test-key", http_session=FishServer())
+    session = _agent_session(job, stt)
+    stt.stream()
+    await stt.aclose()
+
+    session._update_agent_state("speaking")
+    assert not stt._agent_speaking
