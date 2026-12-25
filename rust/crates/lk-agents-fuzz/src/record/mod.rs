@@ -20,7 +20,7 @@ use lk_agents_voice::{
 use crate::input::Input;
 
 mod person;
-pub use person::{Line, LineEnd, PersonView, REPORT_ALLOWANCE_MS};
+pub use person::{Line, LineEnd, PersonView, REPORT_ALLOWANCE_MS, VoicedStretch};
 mod probes;
 pub use probes::{Fault, Probe, Site, Wait};
 mod recognition;

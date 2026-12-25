@@ -1,11 +1,15 @@
 use lk_agents_abi::{Ts, voice::io::PlaybackSegment};
 use lk_agents_voice::{
-    agent_session::effects::{GateCause, GateOp},
+    agent_session::{
+        effects::{GateCause, GateOp},
+        machine::activity::scheduling::SpeechId,
+    },
     background_audio::TRACK_NAME,
-    trace::{InterruptStep, Step},
+    trace::{InterruptStep, PlayoutStep, Step},
 };
 
-use super::{Detail, Observed, Recording, Sink, Window};
+use super::{AvatarStep, Detail, Observed, Recording, Sink, Window};
+use crate::input::Input;
 
 // built from what the case did and what the fakes received, never from what the session believes
 
@@ -40,6 +44,14 @@ pub enum LineEnd {
     Played,
     /// The session cleared it, or its output reset and cut it.
     Cleared,
+}
+
+/// Sound the detector took for the person's voice.
+#[derive(Clone, Copy, Debug)]
+pub struct VoicedStretch {
+    /// When the sound began, before the detector told it.
+    pub from_ms: u64,
+    pub told: Window,
 }
 
 impl PersonView<'_> {
@@ -155,6 +167,65 @@ impl PersonView<'_> {
             Ok(())
         })
     }
+
+    /// Each speech whose audio the person heard begin, and when, in ms. The journal names the
+    /// speech.
+    pub fn heard_speeches(&self) -> Vec<(SpeechId, u64)> {
+        let r = self.0;
+        let mut begun: Vec<SpeechId> = Vec::new();
+        let mut heard = Vec::new();
+        for (at, step) in &r.journal {
+            let Step::Playout(PlayoutStep::PlaybackStarted { speech }) = step else { continue };
+            if begun.contains(speech) {
+                continue;
+            }
+            begun.push(*speech);
+            // a speaker may report only the finish, which the start came before
+            let reported = r.sink.iter().any(|(told, sink)| {
+                told.at_ms == at.at_ms
+                    && matches!(
+                        sink,
+                        Sink::Started { accepted: true, .. } | Sink::Played { accepted: true, .. }
+                    )
+            });
+            let voices = r.room_speakers.iter().filter(|s| s.track != TRACK_NAME);
+            let in_room = voices.flat_map(|s| &s.heard).map(|h| ms(h.from));
+            let by_avatar = r.avatar().iter().filter_map(|(_, step)| match step {
+                AvatarStep::Pushed { frame, plays_ms } if !frame.video => Some(*plays_ms),
+                _ => None,
+            });
+            // the console tells only that a line has played
+            let on_console = r.sink.iter().filter_map(|(told, sink)| {
+                matches!(sink, Sink::ConsoleReceipt).then_some(told.at_ms)
+            });
+            let elsewhere = in_room.chain(by_avatar).chain(on_console).filter(|t| *t >= at.at_ms);
+            let first = if reported { Some(at.at_ms) } else { elsewhere.min() };
+            heard.extend(first.map(|first| (*speech, first)));
+        }
+        heard
+    }
+
+    /// Each stretch the detector told as the person's voice, whether or not it held any words.
+    pub fn voiced(&self) -> Vec<VoicedStretch> {
+        let mut stretches: Vec<(u32, VoicedStretch)> = Vec::new();
+        for a in self.0.inputs_view().accepted() {
+            match &a.input {
+                Input::VadStart { vad, speech_ms } => {
+                    let from_ms = a.at.at_ms.saturating_sub(speech_ms.0);
+                    let told = Window { from: a.at, to: None };
+                    stretches.push((vad.nth, VoicedStretch { from_ms, told }));
+                }
+                Input::VadEnd { vad, .. } => {
+                    let open = stretches.iter_mut().rev().find(|(nth, _)| *nth == vad.nth);
+                    if let Some((_, stretch)) = open {
+                        stretch.told.to.get_or_insert(a.at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        stretches.into_iter().map(|(_, stretch)| stretch).collect()
+    }
 }
 
 fn ms(ts: Ts) -> u64 {
@@ -184,7 +255,10 @@ fn windows(changes: impl Iterator<Item = (Observed, bool)>) -> Vec<Window> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authored::Authored;
+    use crate::{
+        authored::Authored,
+        input::{Millis, Ref},
+    };
 
     #[test]
     fn a_paused_line_has_only_the_unpaused_time_to_play() {
@@ -201,5 +275,17 @@ mod tests {
         assert_eq!((line.length_ms, line.end), (2_000, None));
         // the stamps themselves take a millisecond each
         assert_eq!(person.playing_time_ms(0, line.handed_at, r.now()), 1_502);
+    }
+
+    #[test]
+    fn a_voiced_stretch_begins_before_the_detector_told_it() {
+        let r = Authored::new()
+            .later(1_000)
+            .sent(Input::VadStart { vad: Ref::new(0), speech_ms: Millis(100) })
+            .later(600)
+            .sent(Input::VadEnd { vad: Ref::new(0), silence_ms: Millis(250) })
+            .done();
+        let [stretch] = r.person_view().voiced()[..] else { panic!("one stretch") };
+        assert_eq!((stretch.from_ms, stretch.told.to.map(|to| to.at_ms)), (901, Some(1_602)));
     }
 }
