@@ -1,6 +1,7 @@
 use super::*;
 use lk_agents_abi::a2a_protocol as a2a;
 use lk_agents_abi::delegation::remote::{A2AResponse, RemoteCommand, RemoteInput};
+use lk_agents_abi::errors::Invalid;
 use lk_agents_abi::session::SessionInputCommand;
 use lk_agents_abi::{ChatMessage, FunctionCall, Role};
 use serde_json::json;
@@ -81,6 +82,17 @@ fn reserved() -> (SessionSnapshot, InputRequestRef) {
     )
     .unwrap();
     (state, reference)
+}
+
+/// The flight search while it still runs.
+fn running() -> (SessionSnapshot, CallRoutingRequest) {
+    let (mut state, _) = reserved();
+    observe(
+        &mut state,
+        json!({"task":{"id":"flight", "contextId":"trip", "status":{"state":"TASK_STATE_WORKING"}}}),
+    );
+    let request = routing(&state, "Leave on Saturday");
+    (state, request)
 }
 
 fn routing(state: &SessionSnapshot, text: &str) -> CallRoutingRequest {
@@ -349,4 +361,51 @@ fn owner_authored_captures_overwrite_model_metadata_and_survive_function_call_ro
     assert_eq!(captured_offers(&restored).unwrap(), offered);
     call.extra.insert(INPUT_OFFERS_KEY.into(), json!({"request_id":"invented"}));
     assert!(captured_offers(&call).is_err());
+}
+
+/// The model's verdict naming the first offered task.
+fn verdict(action: &str, request: &CallRoutingRequest) -> Result<CallRoute, Invalid> {
+    parse(&json!({"action":action, "candidate":0, "response":null}).to_string(), request)
+}
+
+#[test]
+fn each_verdict_about_running_work_is_admitted_as_itself() {
+    let (state, request) = running();
+    let candidate = Box::new(request.candidates[0].clone());
+    for (action, admission) in [
+        ("replace", CallAdmission::Replace(candidate.clone())),
+        ("continue", CallAdmission::Continue(candidate.task.clone())),
+        ("nothing", CallAdmission::Nothing(candidate)),
+    ] {
+        let route = verdict(action, &request).unwrap();
+        assert_eq!(admit(&state, &request, Some(Ok(route))).unwrap(), admission, "{action}");
+    }
+    for action in ["replace", "nothing"] {
+        let unnamed = json!({"action":action, "candidate":null, "response":null}).to_string();
+        assert!(parse(&unnamed, &request).is_err());
+    }
+}
+
+#[test]
+fn a_task_that_ended_while_the_model_decided_is_still_replaced() {
+    let (mut state, request) = running();
+    let route = verdict("replace", &request).unwrap();
+    observe(
+        &mut state,
+        json!({"task":{"id":"flight", "contextId":"trip", "status":{"state":"TASK_STATE_COMPLETED"}}}),
+    );
+    let admission = admit(&state, &request, Some(Ok(route))).unwrap();
+    assert_eq!(admission, CallAdmission::Replace(Box::new(request.candidates[0].clone())));
+}
+
+#[test]
+fn a_task_waiting_for_input_is_never_replaced_or_covered() {
+    let (state, reference) = reserved();
+    let request = routing(&state, "Saturday");
+    let route = verdict("replace", &request).unwrap();
+    assert_eq!(
+        admit(&state, &request, Some(Ok(route))).unwrap(),
+        CallAdmission::Continue(reference.remote().unwrap().1.clone())
+    );
+    assert!(verdict("nothing", &request).is_err());
 }

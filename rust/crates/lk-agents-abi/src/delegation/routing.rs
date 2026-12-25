@@ -8,6 +8,8 @@ use crate::session::{InputCandidate, InputRequestRef};
 #[serde(rename_all = "snake_case")]
 pub enum CallAction {
     New,
+    Replace,
+    Nothing,
     Continue,
     Respond,
     Unclear,
@@ -38,6 +40,10 @@ pub struct CallRoutingRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CallRoute {
     New,
+    /// The call changes the request of running work.
+    Replace(RemoteTaskRef),
+    /// The task already covers the call.
+    Nothing(RemoteTaskRef),
     Continue(RemoteTaskRef),
     Respond(InputRequestRef),
     Unclear,
@@ -47,6 +53,10 @@ pub enum CallRoute {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CallAdmission {
     New,
+    /// Cancel this task, then send the call as new work.
+    Replace(Box<CallCandidate>),
+    /// Send nothing: this task already covers the call.
+    Nothing(Box<CallCandidate>),
     Continue(RemoteTaskRef),
     Respond {
         request: InputRequestRef,

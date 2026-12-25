@@ -193,7 +193,10 @@ impl Drivers {
                 .ok_or_else(|| StorageError::Invalid("a remote response needs its task".into()))?
                 .1
                 .clone(),
-            CallAdmission::New | CallAdmission::AlreadyForwarded { .. } => {
+            CallAdmission::New
+            | CallAdmission::Replace(_)
+            | CallAdmission::Nothing(_)
+            | CallAdmission::AlreadyForwarded { .. } => {
                 return Ok(RemoteCallAdmission { admission, driver: None, response_claim: None });
             }
         };

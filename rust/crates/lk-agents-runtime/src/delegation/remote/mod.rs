@@ -443,7 +443,7 @@ impl Delegation {
             .await
             .map_err(input_error)?;
         let (task, selected, structured) = match admitted.admission {
-            CallAdmission::New => (None, None, self.request.structured),
+            CallAdmission::New | CallAdmission::Replace(_) => (None, None, self.request.structured),
             CallAdmission::Continue(task) => (Some(task), None, self.request.structured),
             CallAdmission::Respond { request, message } => {
                 let (_, target, _) = request
@@ -455,7 +455,9 @@ impl Delegation {
                     serde_json::json!({"request": message.raw_text_content().unwrap_or_default()});
                 (Some(target), Some(request), false)
             }
-            CallAdmission::AlreadyForwarded { .. } => return Ok(Some(Prepared::Forwarded)),
+            CallAdmission::AlreadyForwarded { .. } | CallAdmission::Nothing(_) => {
+                return Ok(Some(Prepared::Forwarded));
+            }
         };
         if let Some(driver) = admitted.driver
             && !Arc::ptr_eq(&driver, &candidate)

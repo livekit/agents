@@ -3,6 +3,7 @@
 
 mod prompt;
 
+use lk_agents_abi::a2a_protocol::TaskState;
 use lk_agents_abi::delegation::remote::{
     A2AJournalPayload, A2ARequest, RemoteAgentState, RemoteTaskRef,
 };
@@ -210,6 +211,23 @@ pub fn admit(
             validate_task(remote, request, &task)?;
             Ok(CallAdmission::Continue(task))
         }
+        Some(Ok(CallRoute::Replace(task))) => {
+            // an ended task is replaced too, so it only has to be offered
+            let candidate = offered_task(request, &task)?;
+            // the saved state decides: the task may have asked its question while the model judged
+            let waiting = remote
+                .and_then(|remote| remote.tasks.get(&task.task_id))
+                .is_some_and(|saved| waits(&saved.task.status.state));
+            if waiting {
+                validate_task(remote, request, &task)?;
+                return Ok(CallAdmission::Continue(task));
+            }
+            Ok(CallAdmission::Replace(Box::new(candidate.clone())))
+        }
+        Some(Ok(CallRoute::Nothing(task))) => {
+            let candidate = validate_task(remote, request, &task)?;
+            Ok(CallAdmission::Nothing(Box::new(candidate.clone())))
+        }
         Some(Ok(CallRoute::Respond(reference))) => {
             let Some((owner, task, _)) = reference.remote() else {
                 return Err(invalid("a remote call cannot answer a local agent input request"));
@@ -270,21 +288,34 @@ pub fn admit(
     }
 }
 
-fn validate_task(
+fn validate_task<'a>(
     remote: Option<&RemoteAgentState>,
-    request: &CallRoutingRequest,
+    request: &'a CallRoutingRequest,
     task: &RemoteTaskRef,
-) -> Result<(), StorageError> {
-    if request.selected_task.as_ref().is_some_and(|selected| selected != task)
-        || !request.candidates.iter().any(|candidate| &candidate.task == task)
-    {
-        return Err(invalid("the task was not offered for this remote call"));
-    }
+) -> Result<&'a CallCandidate, StorageError> {
+    let candidate = offered_task(request, task)?;
     let remote = remote.ok_or_else(|| invalid("this remote has no known tasks"))?;
     if crate::session::remote::task(remote, &task.task_id)? != *task {
         return Err(invalid("the selected task's context changed"));
     }
-    Ok(())
+    Ok(candidate)
+}
+
+/// Whether a task waits for a message, and so continues where running work is replaced.
+fn waits(state: &TaskState) -> bool {
+    matches!(state, TaskState::InputRequired | TaskState::AuthRequired)
+}
+
+fn offered_task<'a>(
+    request: &'a CallRoutingRequest,
+    task: &RemoteTaskRef,
+) -> Result<&'a CallCandidate, StorageError> {
+    request
+        .candidates
+        .iter()
+        .find(|candidate| &candidate.task == task)
+        .filter(|_| request.selected_task.as_ref().is_none_or(|selected| selected == task))
+        .ok_or_else(|| invalid("the task was not offered for this remote call"))
 }
 
 fn task_messages(
