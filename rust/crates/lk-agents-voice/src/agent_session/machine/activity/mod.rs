@@ -929,6 +929,11 @@ impl AgentActivity {
             })
             .collect()
     }
+
+    /// The speech whose output the session holds paused.
+    pub(crate) fn paused_speech(&self) -> Option<SpeechId> {
+        self.paused_speech.paused_handle()
+    }
 }
 
 /// Facts and exit admission shared by the activity's handoff and drain protocols.
