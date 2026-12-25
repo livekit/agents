@@ -47,11 +47,8 @@ class Sleep:
         self._fut.cancel()
 
     async def _sleep(self) -> None:
-        if self._delay <= 0:
-            self._fut = asyncio.Future[None]()
-            self._fut.set_result(None)
-            return
-
+        # Use the timer path even for nonpositive delays: an already-completed
+        # future would not yield control to other runnable tasks.
         loop = asyncio.get_event_loop()
         self._fut = loop.create_future()
         self._handler = loop.call_later(self._delay, _finish_fut, self._fut)
