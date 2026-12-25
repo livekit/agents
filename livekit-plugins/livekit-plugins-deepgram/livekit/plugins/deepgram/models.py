@@ -38,7 +38,19 @@ DeepgramModels = Literal[
     "flux-general-en",
 ]
 
-V2Models = Literal["flux-general-en", "flux-general-multi"]
+# Flux STT models, served on the /v2/listen endpoint.
+# https://developers.deepgram.com/docs/flux/model-versions
+# Bare names are floating aliases that resolve to the current default version.
+# Versioned names pin an exact model; only the exact published versions are
+# accepted (e.g. `-v1` is rejected with a 400).
+V2Models = Literal[
+    "flux-general-en",
+    "flux-general-en-v1.0",
+    "flux-general-en-v1.5",
+    "flux-general-multi",
+    "flux-general-multi-v1.0",
+    "flux-general-multi-v1.5",
+]
 
 # https://developers.deepgram.com/docs/models-languages-overview
 DeepgramLanguages = Literal[
