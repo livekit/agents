@@ -7,6 +7,7 @@ import io
 import json
 import time
 import wave
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -20,6 +21,7 @@ import pytest
 from livekit.agents import APIConnectOptions, APIStatusError
 from livekit.agents.llm import CacheBreakpoint, ChatContext
 from livekit.agents.llm.chat_context import Instructions
+from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.voice.generation import mark_instructions_cache_boundary, update_instructions
 from livekit.plugins.openai import LLM, STT, TTS, responses
 
@@ -92,7 +94,9 @@ async def test_chat_cache_breakpoints_resolve_per_model_and_host(make_llm, enabl
         await llm.aclose()
 
 
-async def _chat_wire_body(model: str, **kwargs: Any) -> dict[str, Any]:
+async def _chat_wire_body(
+    model: str, *, make_llm: Callable[..., LLM] = LLM, **kwargs: Any
+) -> dict[str, Any]:
     captured: dict[str, Any] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -102,7 +106,7 @@ async def _chat_wire_body(model: str, **kwargs: Any) -> dict[str, Any]:
     client = openai.AsyncClient(
         api_key="k", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
-    llm = LLM(model=model, client=client, **kwargs)
+    llm = make_llm(model=model, client=client, **kwargs)
     stream = llm.chat(chat_ctx=_chat_ctx())
     try:
         async for _ in stream:
@@ -129,6 +133,72 @@ async def test_chat_wire_omits_breakpoint_for_gpt_4_1() -> None:
 
     assert body["messages"][0]["content"] == f"{STATIC}\n{DYNAMIC}"
     assert "prompt_cache_breakpoint" not in json.dumps(body)
+
+
+@pytest.mark.parametrize(
+    "model", ["nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia/nemotron-3.5-super-vl-120b-a12b"]
+)
+async def test_nvidia_chat_wire_disables_thinking_by_default(model: str) -> None:
+    body = await _chat_wire_body(model, make_llm=LLM.with_nvidia, api_key="k")
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+@pytest.mark.parametrize(
+    ("mode", "raw_mode", "expected"),
+    [(True, False, True), (False, True, False), (NOT_GIVEN, True, True)],
+)
+async def test_nvidia_chat_wire_conversational_mode(
+    mode: NotGivenOr[bool], raw_mode: bool, expected: bool
+) -> None:
+    template_kwargs = {"enable_thinking": True, "conversational_mode": raw_mode}
+    body = await _chat_wire_body(
+        "nvidia/nemotron-3.5-bolt-e4b",
+        make_llm=LLM.with_nvidia,
+        api_key="k",
+        conversational_mode=mode,
+        extra_body={"chat_template_kwargs": template_kwargs},
+    )
+    assert body["chat_template_kwargs"] == {
+        "enable_thinking": True,
+        "conversational_mode": expected,
+    }
+    assert template_kwargs["conversational_mode"] is raw_mode
+
+
+async def test_nvidia_uses_supplied_client_without_separate_key(monkeypatch) -> None:
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    body = await _chat_wire_body("nvidia/nemotron-3.5-bolt-e4b", make_llm=LLM.with_nvidia)
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+@pytest.mark.parametrize(
+    ("env_key", "api_key", "expected"),
+    [
+        ("", None, "not-needed"),
+        ("cloud-key", None, "not-needed"),
+        ("cloud-key", "nim-key", "nim-key"),
+    ],
+)
+async def test_nvidia_self_hosted_credentials(monkeypatch, env_key, api_key, expected) -> None:
+    monkeypatch.setenv("NVIDIA_API_KEY", env_key)
+    llm = LLM.with_nvidia(base_url="http://localhost:8000/v1", api_key=api_key)
+    try:
+        assert llm._client.api_key == expected
+    finally:
+        await llm.aclose()
+
+
+async def test_nvidia_hosted_credentials(monkeypatch) -> None:
+    monkeypatch.setenv("NVIDIA_API_KEY", "")
+    with pytest.raises(ValueError, match="NVIDIA API key is required"):
+        LLM.with_nvidia()
+
+    monkeypatch.setenv("NVIDIA_API_KEY", "cloud-key")
+    llm = LLM.with_nvidia()
+    try:
+        assert llm._client.api_key == "cloud-key"
+    finally:
+        await llm.aclose()
 
 
 @pytest.mark.parametrize(
