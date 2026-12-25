@@ -1256,6 +1256,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 if self._room_io is not None:
                     await self._room_io.aclose()
                     self._room_io = None
+                if self._ivr_activity is not None:
+                    await self._ivr_activity.aclose()
+                    self._ivr_activity = None
                 raise
             finally:
                 session_start_span.end()
@@ -1595,6 +1598,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
 
         if self._ivr_activity is not None:
             await self._ivr_activity.aclose()
+            # a restarted session starts a fresh activity: the closed one has no listeners
+            self._ivr_activity = None
 
         toolsets = [tool for tool in self._tools if isinstance(tool, llm.Toolset)]
         if toolsets:
@@ -1691,7 +1696,13 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             return
 
         self._ivr_activity = IVRActivity(self)
-        self._tools.extend(self._ivr_activity.tools)
+        # skip a DTMF function the session already provides: the tool list outlives a restart,
+        # so the built-in one would pile up on each start, and a caller's own function with the
+        # same name would fail tool resolution as a duplicate
+        provided = _function_tool_names(self._tools)
+        self._tools.extend(
+            [tool for tool in self._ivr_activity.tools if tool.info.name not in provided]
+        )
         await self._ivr_activity.start()
         if transcript is not None:
             logger.debug(
@@ -2721,3 +2732,24 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         exc_tb: TracebackType | None,
     ) -> None:
         await self.aclose()
+
+
+def _function_tool_names(tools: Sequence[Any]) -> set[str]:
+    """Names of the functions ``tools`` provides, looking inside toolsets.
+
+    A toolset's id only labels the group, and provider tools aren't functions, so neither
+    counts. A wrapped legacy tool carries its info on the wrapper.
+    """
+    names: set[str] = set()
+    for tool in tools:
+        if isinstance(tool, llm.Toolset):
+            names |= _function_tool_names(tool.tools)
+        elif isinstance(tool, (llm.FunctionTool, llm.RawFunctionTool)):
+            names.add(tool.info.name)
+        else:
+            info = getattr(tool, "__livekit_tool_info", None) or getattr(
+                tool, "__livekit_raw_tool_info", None
+            )
+            if isinstance(name := getattr(info, "name", None), str):
+                names.add(name)
+    return names
