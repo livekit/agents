@@ -349,7 +349,8 @@ impl Run {
                 let now = tokio::time::Instant::now();
                 instant = if now == instant.0 { (now, instant.1 + 1) } else { (now, 0) };
                 let at = step_stamps.next();
-                if instant.1 >= NO_PROGRESS_STEPS {
+                // the unwinding drops the session, which journals too
+                if instant.1 >= NO_PROGRESS_STEPS && !std::thread::panicking() {
                     let detail = format!(
                         "{NO_PROGRESS_STEPS} journal steps at {} ms without virtual time moving, \
                          the last {step:?}",
