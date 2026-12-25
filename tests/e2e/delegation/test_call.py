@@ -7,7 +7,7 @@ import asyncio
 
 import pytest
 
-from . import Call, Delegation
+from . import FRONTEND, Call, Delegation
 from .director import Backend, Task
 
 FRIDAY = "How many people for Friday?"
@@ -479,6 +479,34 @@ async def test_c1_a_change_refused_by_a_queue_backend_leaves_the_running_task_he
         await table.finish("Your table for six on Friday is booked.")
         assert await call.hear() == "Your table for six on Friday is booked."
         assert list(restaurant.tasks.values()) == [table]
+
+
+async def test_c1_a_change_that_replaces_a_queue_backends_task_is_answered_once(
+    delegation: Delegation,
+) -> None:
+    restaurant = delegation.backend("restaurant")
+    async with delegation.call() as call:
+        await call.say("Find a table on Friday for six", starts=restaurant)
+        friday = await restaurant.task()
+        await friday.update("Looking for a table on Friday.")
+        assert await call.hear() == "Looking for a table on Friday."
+
+        verdict = {"action": "replace", "candidate": 0, "response": None}
+        delegation.override(
+            FRONTEND, {"call": "route_remote_call", "arguments": verdict}, router=True
+        )
+        await call.say("Make it Saturday", changes=friday)
+        await friday.reached("canceled")
+        await friday.finish("No table on Friday.")
+        saturday = await restaurant.task()
+        [request] = await saturday.received()
+        assert (
+            request.startswith("Make it Saturday") and "Find a table on Friday for six" in request
+        )
+        await saturday.finish("Your table for six on Saturday is booked.")
+        assert await call.hear() == "Your table for six on Saturday is booked."
+        await call.hears_nothing(3.0)
+        assert list(restaurant.tasks.values()) == [friday, saturday]
 
 
 async def test_c2_a_change_that_answers_an_open_question_continues_its_task(

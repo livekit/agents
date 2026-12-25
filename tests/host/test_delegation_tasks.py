@@ -901,6 +901,138 @@ async def test_a_working_task_correction_keeps_the_original_call_as_the_only_res
     assert peer.cancelled == []
 
 
+@contextlib.asynccontextmanager
+async def changed_request(
+    peer: Peer, action: str | None, *, answer: str | None = None
+) -> AsyncIterator[VoiceSession]:
+    """A call whose Friday search still runs when the person says Saturday; the routing model,
+    if there is one, answers `action` for that call. With an `answer`, the search asked first."""
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        if message["parts"][0]["text"].startswith("Actually Saturday"):
+            return [*travel_task(message, "saturday", "Confirmed", completed=True)]
+        if answer is not None and "taskId" not in message:
+            return [*travel_task(message, "friday", "For how many?")]
+        [ended] = travel_task(message, "friday", "Friday booked", completed=True)
+        working = {"task": {**ended["task"], "status": {"state": "TASK_STATE_WORKING"}}}
+        peer.task_snapshot = ended["task"]
+        return [working, asyncio.Event()]
+
+    peer.events = events
+
+    def frontend(history: ChatContext) -> str | FunctionToolCall:
+        latest = latest_human(history)
+        if not any(
+            item.type == "function_call" and json.loads(item.arguments)["request"] == latest
+            for item in history.items
+        ):
+            return tool_call("travel", request=latest)
+        news = last_input(history) or ""
+        return next(
+            (told for told in ("For how many?", "Friday booked", "Confirmed") if told in news),
+            "I'm on it.",
+        )
+
+    def route(history: ChatContext) -> FunctionToolCall:
+        proposal = routing_input(history)
+        if "proposed_call" not in proposal:
+            answered = [0] if proposal["latest_message"] == answer else []
+            return tool_call("route_input_response", candidates=answered, unclear=False)
+        if proposal["proposed_call"]["request"] == answer:
+            return call_route(proposal, "respond", "friday")
+        assert action is not None
+        return call_route(proposal, action, "friday")
+
+    routing = None if action is None else FakeLLM(route)
+    async with VoiceSession(
+        vad=None, delegation=DelegationOptions(routing_model=routing)
+    ) as session:
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help with travel.",
+                tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+                llm=FakeLLM(frontend),
+            )
+        )
+        await session.generate_reply(user_input="Book a flight for Friday")
+        await until(lambda: len(peer.messages) == 1, "the Friday request never started")
+        if answer is not None:
+            await until(lambda: said(session, "For how many?"), "the question was not asked")
+            await session.wait_for_idle()
+            await session.generate_reply(user_input=answer)
+            await until(lambda: len(peer.messages) == 2, "the answer was never sent")
+        await session.generate_reply(user_input="Actually Saturday")
+        yield session
+
+
+async def call_output(session: VoiceSession, text: str) -> None:
+    await until(
+        lambda: any(
+            item.type == "function_call_output" and text in item.output
+            for item in session.history.items
+        ),
+        f"no call ended with {text!r}",
+    )
+
+
+async def test_a_change_to_a_running_task_cancels_it_and_sends_the_whole_request(
+    peer: Peer,
+) -> None:
+    async with changed_request(peer, "replace") as session:
+        await until(lambda: said(session, "Confirmed"), "the new result was not told")
+        await session.wait_for_idle()
+        assert peer.methods == ["SendStreamingMessage", "CancelTask", "SendStreamingMessage"]
+        assert peer.cancelled == ["friday"]
+        change = peer.messages[1]
+        assert "taskId" not in change and change["referenceTaskIds"] == ["friday"]
+        text = change["parts"][0]["text"]
+        assert text.startswith("Actually Saturday\n\n") and '"Book a flight for Friday"' in text
+        # one reply for each request and one for the result: none for the canceled task
+        assert assistant_replies(session) == ["I'm on it.", "I'm on it.", "Confirmed"]
+
+
+async def test_a_change_to_a_task_that_ended_first_carries_all_the_person_told_it(
+    peer: Peer,
+) -> None:
+    peer.cancel_reply = "completed"
+    async with changed_request(peer, "replace", answer="For six") as session:
+        for result in ("Friday booked", "Confirmed"):
+            await until(lambda result=result: said(session, result), f"{result!r} was not told")
+        change = peer.messages[-1]
+        assert "taskId" not in change and change["referenceTaskIds"] == ["friday"]
+        text = change["parts"][0]["text"]
+        assert "Book a flight for Friday" in text and "For six" in text
+
+
+@pytest.mark.parametrize("reply", ["refused", "lost_unconfirmed"])
+async def test_a_change_is_not_sent_while_its_running_task_is_not_canceled(
+    peer: Peer, reply: str
+) -> None:
+    peer.cancel_reply = reply
+    async with changed_request(peer, "replace") as session:
+        await call_output(session, "so this change was not sent")
+        assert len(peer.messages) == 1
+
+
+async def test_a_change_that_fails_after_its_cancel_says_what_was_canceled(peer: Peer) -> None:
+    peer.refuses = lambda message: message["parts"][0]["text"].startswith("Actually Saturday")
+    async with changed_request(peer, "replace") as session:
+        await call_output(session, "The earlier task was cancelled")
+
+
+async def test_a_call_that_running_work_covers_sends_nothing(peer: Peer) -> None:
+    async with changed_request(peer, "nothing") as session:
+        await call_output(session, "Nothing was sent")
+        assert peer.methods == ["SendStreamingMessage"]
+
+
+async def test_without_a_routing_model_a_change_starts_a_second_task(peer: Peer) -> None:
+    async with changed_request(peer, None) as session:
+        await until(lambda: said(session, "Confirmed"), "the second task's result was not told")
+        assert peer.methods == ["SendStreamingMessage", "SendStreamingMessage"]
+
+
 async def test_a_forwarded_voice_answer_is_not_reasked_when_the_agent_returns(peer: Peer) -> None:
     """Native answer forwarding clears presentation even while the remote task keeps working."""
     peer.question = "Which date?"

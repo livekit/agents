@@ -1,10 +1,16 @@
-//! A call finds its destination before anything is sent.
+//! A call finds its destination, and frees running work it replaces, before anything is sent.
 
 use super::*;
 
 pub(super) enum Prepared {
-    Forwarded,
-    Message { arguments: Value, structured: bool },
+    /// The call ends with this event; nothing more is sent for it.
+    Settled(RemoteEvent),
+    Message {
+        arguments: Value,
+        structured: bool,
+        /// The task whose request this one changes.
+        changes: Option<String>,
+    },
 }
 
 impl Delegation {
@@ -20,7 +26,11 @@ impl Delegation {
                     "task_id needs an active conversation with saved remote tasks".into(),
                 ));
             }
-            return Ok(Some(Prepared::Message { arguments, structured: self.request.structured }));
+            return Ok(Some(Prepared::Message {
+                arguments,
+                structured: self.request.structured,
+                changes: None,
+            }));
         };
         let identity = self.interaction.0.lock().policy.snapshot().id;
         let offered = {
@@ -61,8 +71,54 @@ impl Delegation {
             .admit_call(&routing, verdict, usage, Arc::downgrade(&candidate))
             .await
             .map_err(input_error)?;
+        let mut changes = None;
         let (task, selected, structured) = match admitted.admission {
-            CallAdmission::New | CallAdmission::Replace(_) => (None, None, self.request.structured),
+            CallAdmission::New => (None, None, self.request.structured),
+            CallAdmission::Replace(old) => {
+                // a malformed call must not cost the running task
+                let request =
+                    (!self.request.structured).then(|| request_text(&arguments)).transpose()?;
+                let (project, thread) = (
+                    self.interaction.0.lock().project.clone(),
+                    self.request.shared.as_ref().map(|(thread, _)| thread.clone()),
+                );
+                let replaced = old.task.task_id.clone();
+                let outcome = match control::cancel_for_model(
+                    &self.env,
+                    owner.clone(),
+                    &identity.remote_id,
+                    &identity.endpoint,
+                    &replaced,
+                    &project,
+                    thread,
+                )
+                .await
+                {
+                    // the cancel was not admitted: the saved state says whether the task ended
+                    Err(AgentClientError::InvalidInput(_)) => owner
+                        .cancel_outcome(&lk_agents_abi::session::control::RemoteControlRef {
+                            remote_id: identity.remote_id.clone(),
+                            endpoint: identity.endpoint.clone(),
+                            task: old.task,
+                        })
+                        .await
+                        .map_err(input_error)?,
+                    outcome => outcome?,
+                };
+                match outcome {
+                    RemoteCancelOutcome::Cancelled => self.canceled = Some(replaced.clone()),
+                    RemoteCancelOutcome::Ended => {}
+                    RemoteCancelOutcome::Refused | RemoteCancelOutcome::Unconfirmed => {
+                        return Err(AgentClientError::InvalidInput(facts::NOT_REPLACED.into()));
+                    }
+                }
+                if let Some(request) = request {
+                    let earlier = facts::changes(&old.messages);
+                    arguments = serde_json::json!({"request": format!("{request}\n\n{earlier}")});
+                }
+                changes = Some(replaced);
+                (None, None, self.request.structured)
+            }
             CallAdmission::Continue(task) => (Some(task), None, self.request.structured),
             CallAdmission::Respond { request, message } => {
                 let (_, target, _) = request
@@ -74,8 +130,12 @@ impl Delegation {
                     serde_json::json!({"request": message.raw_text_content().unwrap_or_default()});
                 (Some(target), Some(request), false)
             }
-            CallAdmission::AlreadyForwarded { .. } | CallAdmission::Nothing(_) => {
-                return Ok(Some(Prepared::Forwarded));
+            CallAdmission::AlreadyForwarded { .. } => {
+                return Ok(Some(Prepared::Settled(forwarded())));
+            }
+            CallAdmission::Nothing(task) => {
+                let text = facts::covered(&task.messages);
+                return Ok(Some(Prepared::Settled(settled_with(text))));
             }
         };
         if let Some(driver) = admitted.driver
@@ -88,7 +148,7 @@ impl Delegation {
                     self.request.origin.clone(),
                 )
                 .await?;
-            return Ok(Some(Prepared::Forwarded));
+            return Ok(Some(Prepared::Settled(forwarded())));
         }
         self.response_claim = admitted.response_claim;
         let mut state = self.interaction.0.lock();
@@ -97,6 +157,6 @@ impl Delegation {
         } else if let Some(task) = task {
             state.policy.target_task(task).map_err(protocol)?;
         }
-        Ok(Some(Prepared::Message { arguments, structured }))
+        Ok(Some(Prepared::Message { arguments, structured, changes }))
     }
 }

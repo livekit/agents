@@ -797,3 +797,26 @@ fn conflicting_terminal_observations_keep_the_first_terminal_state_and_fail_prot
         validate(&state).unwrap();
     }
 }
+
+#[test]
+fn a_task_read_accepts_an_echo_without_task_references_but_not_with_others() {
+    for (references, accepted) in [(json!(null), true), (json!(["other"]), false)] {
+        let mut state = RemoteAgentState::new("https://booking.test".into());
+        let mut input = send("start", "Book a seat", None);
+        let RemoteInput::Prepare { request: A2ARequest::Send(send), .. } = &mut input else {
+            unreachable!()
+        };
+        send.message.reference_task_ids = Some(vec!["replaced".into()]);
+        dispatched(&mut state, "start", input);
+        let task = json!({"task":{
+            "id":"booking", "contextId":"trip", "status":{"state":"TASK_STATE_WORKING"},
+            "history":[{"messageId":"message_start", "role":"ROLE_USER",
+                "parts":[{"text":"Book a seat"}], "referenceTaskIds":references}]
+        }});
+        let echo = RemoteInput::Response {
+            request_id: "start".into(),
+            response: Box::new(A2AResponse::Stream(serde_json::from_value(task).unwrap())),
+        };
+        assert_eq!(apply(&mut state, echo).is_ok(), accepted);
+    }
+}

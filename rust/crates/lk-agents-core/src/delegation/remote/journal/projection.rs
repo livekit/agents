@@ -377,10 +377,12 @@ pub(super) fn message(
         messages.insert(observed.message_id.clone(), observed);
         return Ok(());
     };
+    // a peer may echo a delegation without its task references
     if existing.role != observed.role
         || existing.parts != observed.parts
         || existing.extensions != observed.extensions
-        || existing.reference_task_ids != observed.reference_task_ids
+        || observed.reference_task_ids.is_some()
+            && existing.reference_task_ids != observed.reference_task_ids
     {
         return Err(conflict(&observed.message_id));
     }

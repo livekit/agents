@@ -43,8 +43,11 @@ class Peer:
         self.methods: list[str] = []
         self.cancelled: list[str] = []
         """The id of each task a ``CancelTask`` named."""
+        self.refuses: Callable[[Json], bool] = lambda message: False
+        """Whether a sent message gets an error instead of a task."""
         self.cancel_reply = "canceled"
-        """How a ``CancelTask`` ends: ``canceled``; ``refused`` (not cancelable); ``lost``, which
+        """How a ``CancelTask`` ends: ``canceled``; ``refused`` (not cancelable); ``completed``
+        (not cancelable: the task ended first, as ``task_snapshot``); ``lost``, which
         cancels the task but drops the reply; or ``lost_unconfirmed``, which drops the reply and
         leaves the task working. A later ``GetTask`` reads the task's state."""
         self._task_states: dict[str, Json] = {}
@@ -100,7 +103,10 @@ class Peer:
         if rpc["method"] == "CancelTask":
             self.cancelled.append(params["id"])
             result = {"id": params["id"], "contextId": params["contextId"]}
-            if self.cancel_reply == "refused":
+            if self.cancel_reply in ("refused", "completed"):
+                working = {**result, "status": {"state": "TASK_STATE_WORKING"}}
+                ended = self.cancel_reply == "completed"
+                self._task_states[params["id"]] = self.task_snapshot if ended else working
                 error = {"code": -32002, "message": "This task can no longer be canceled"}
                 body = json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "error": error})
                 await self._respond(writer, "application/json", body.encode())
@@ -134,6 +140,11 @@ class Peer:
         message = params["message"]
         self.messages.append(message)
         self.received.set()
+        if self.refuses(message):
+            error = {"code": -32602, "message": "This message is refused"}
+            body = json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "error": error})
+            await self._respond(writer, "application/json", body.encode())
+            return
         if self.events is not None:
             scripted = list(self.events(message))
             if self.response_gate is not None:

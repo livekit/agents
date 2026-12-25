@@ -9,14 +9,14 @@ use lk_agents_abi::a2a::remote::{
     DelegationHost, DelegationInput, RemoteEvent, RemoteInteraction as Port, RemoteResponseClaim,
     RemoteTaskDriver,
 };
-use lk_agents_abi::delegation::remote::{A2ARequest, RemoteRecovery};
+use lk_agents_abi::delegation::remote::{A2ARequest, RemoteCancelOutcome, RemoteRecovery};
 use lk_agents_abi::errors::{HostError, ProviderError};
 use lk_agents_abi::invoke::{CallContext, Cancellation as _};
 use lk_agents_abi::llm::tool_executor::ToolOutcome;
 use lk_agents_abi::{ApiConnectOptions, ChatItem, FunctionCall, HOST_TEARDOWN_TIMEOUT};
 use lk_agents_core::a2a::caller_history::{CallerHistory, HistorySharing};
 use lk_agents_core::delegation::remote::{
-    DelegationUpdate, InteractionId, RemoteInteraction as Policy, retained,
+    DelegationUpdate, InteractionId, RemoteInteraction as Policy, facts, retained,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -329,6 +329,7 @@ impl RemoteInteraction {
         };
         let (driver, commands) = driver::Driver::channel(&background, configuration);
         let delegation = Delegation {
+            env: env.clone(),
             interaction: self.inner.clone(),
             client,
             request,
@@ -337,6 +338,7 @@ impl RemoteInteraction {
             driver,
             commands,
             response_claim: None,
+            canceled: None,
         };
         // The process's task: a dropped `run` leaves it to the host, which stops it in the same
         // turn (`cancelled()`), and `settled()` waits for its cleanup.
@@ -353,6 +355,7 @@ impl RemoteInteraction {
 
 /// One running delegation over its own endpoint client.
 struct Delegation {
+    env: ProcessEnv,
     interaction: Interaction,
     client: Owned<Arc<AgentClient>>,
     request: RemoteInvocation,
@@ -362,6 +365,8 @@ struct Delegation {
     driver: Arc<driver::Driver>,
     commands: tokio::sync::mpsc::Receiver<driver::Command>,
     response_claim: Option<Arc<RemoteResponseClaim>>,
+    /// The task canceled for this request, until the request is sent.
+    canceled: Option<String>,
 }
 
 enum Next {
@@ -374,15 +379,20 @@ fn cancelled() -> RemoteEvent {
     RemoteEvent::Outcome { outcome: ToolOutcome::Cancelled }
 }
 
-fn forwarded() -> RemoteEvent {
+fn settled_with(text: String) -> RemoteEvent {
     RemoteEvent::Outcome {
-        outcome: ToolOutcome::Value {
-            text: "This request is already tracked by the existing remote task; progress, questions and result arrive through its original call.".into(),
-            reply_required: true,
-            verbatim: false,
-            more: None,
-        },
+        outcome: ToolOutcome::Value { text, reply_required: true, verbatim: false, more: None },
     }
+}
+
+fn forwarded() -> RemoteEvent {
+    settled_with("This request is already tracked by the existing remote task; progress, questions and result arrive through its original call.".into())
+}
+
+fn request_text(arguments: &Value) -> Result<String, AgentClientError> {
+    serde_json::from_value::<TextRequest>(arguments.clone())
+        .map(|arguments| arguments.request)
+        .map_err(|error| AgentClientError::InvalidInput(error.to_string()))
 }
 
 impl Delegation {
@@ -419,7 +429,13 @@ impl Delegation {
         if self.client.close().await != lk_agents_abi::Closed::Clean {
             log::warn!(target: lk_agents_abi::LOG_TARGET, "delegation client cleanup incomplete");
         }
-        result
+        match (result, self.canceled) {
+            (Err(error), Some(task_id)) => {
+                log::warn!(target: lk_agents_abi::LOG_TARGET, "the request that replaces {task_id} failed: {error}");
+                Err(AgentClientError::InvalidInput(facts::UNCONFIRMED_AFTER_CANCEL.into()))
+            }
+            (result, _) => result,
+        }
     }
 
     async fn drive(
@@ -466,9 +482,10 @@ impl Delegation {
         } else {
             None
         };
-        if let Some(Prepared::Forwarded) = prepared {
-            return Ok(forwarded());
-        }
+        let prepared = match prepared {
+            Some(Prepared::Settled(event)) => return Ok(event),
+            prepared => prepared,
+        };
         if stop.is_cancelled() {
             return Ok(cancelled());
         }
@@ -492,6 +509,7 @@ impl Delegation {
         port::AgentClient::connect(self.client.as_ref()).await?;
         self.interaction.0.lock().livekit = self.client.offers_extension();
         let mut accepted = true;
+        let mut canceled = None;
         let mut initial = match recovery {
             Some(RemoteRecovery::Dispatch { request_id, request, streaming, input_request }) => {
                 let A2ARequest::Send(request) = *request else {
@@ -532,7 +550,7 @@ impl Delegation {
                 ));
             }
             None => {
-                let Some(Prepared::Message { arguments, structured }) = prepared else {
+                let Some(Prepared::Message { arguments, structured, changes }) = prepared else {
                     return Err(protocol("a new delegation needs prepared business input"));
                 };
                 let default_context = match &self.request.owner {
@@ -554,10 +572,14 @@ impl Delegation {
                     default_context,
                 )?;
                 let input = self.interaction.0.lock().policy.snapshot().input_request;
-                let sent = self.send(message, None, input).await;
+                let references = changes.map(|task_id| vec![task_id]);
+                let sent = self.send(message, None, input, references).await;
                 drop(self.response_claim.take());
                 match sent {
-                    Ok(observed) => *reply = observed,
+                    Ok(observed) => {
+                        *reply = observed;
+                        canceled = self.canceled.take();
+                    }
                     Err(error) => {
                         if self.commands.is_empty() {
                             return Err(error);
@@ -581,10 +603,8 @@ impl Delegation {
                 .map(|reply| reply.task_id.clone())
                 .filter(|id| !id.is_empty())
                 .or_else(|| self.interaction.0.lock().policy.snapshot().pending_task_id);
-            let request =
-                lk_agents_core::delegation::remote::facts::request_summary(&self.request.arguments);
-            let fact =
-                lk_agents_core::delegation::remote::facts::running(task_id.as_deref(), &request);
+            let request = facts::request_summary(&self.request.arguments);
+            let fact = facts::running(task_id.as_deref(), &request, canceled.as_deref());
             self.request
                 .host
                 .delegated(&self.request.cx, &self.request.context, fact)
@@ -801,13 +821,7 @@ impl Interaction {
                 "remote tool arguments must be an object".into(),
             ));
         }
-        let text = if structured {
-            String::new()
-        } else {
-            serde_json::from_value::<TextRequest>(arguments.clone())
-                .map_err(|error| AgentClientError::InvalidInput(error.to_string()))?
-                .request
-        };
+        let text = if structured { String::new() } else { request_text(&arguments)? };
         let original_call = state.policy.snapshot().id.parent_call_id;
         let caller_history = offers_extension
             .then(|| {

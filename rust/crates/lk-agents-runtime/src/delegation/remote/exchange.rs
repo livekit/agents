@@ -17,9 +17,13 @@ impl Delegation {
         message: Message,
         origin: Option<lk_agents_abi::session::ToolCallRef>,
         input_request: Option<lk_agents_abi::session::InputRequestRef>,
+        reference_task_ids: Option<Vec<String>>,
     ) -> Result<Option<Owned<Reply>>, AgentClientError> {
         let message = MessageInput::Message(Box::new(message));
-        let message = lk_agents_net::a2a_client::host::message_to_wire(message)?;
+        let message = a2a::Message {
+            reference_task_ids,
+            ..lk_agents_net::a2a_client::host::message_to_wire(message)?
+        };
         let observer = self.observer_for_input(
             lk_agents_net::strings::shortuuid("request_"),
             origin,
@@ -112,6 +116,7 @@ impl Delegation {
                         .expect("an ordinary task message was built before closing the old reply"),
                     command.origin,
                     input.input_request,
+                    None,
                 )
                 .await
             }
