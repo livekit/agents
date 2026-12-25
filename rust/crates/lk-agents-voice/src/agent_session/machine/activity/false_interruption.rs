@@ -830,7 +830,7 @@ impl VoiceDriver {
             .speech_ids()
             .filter(|id| {
                 let status = self.activity.speech_scheduler.status(*id);
-                matches!(status, Some(Status::Working | Status::WaitingForTools))
+                matches!(status, Some(Status::Working | Status::WaitingForTools(_)))
                     && !self.activity.voice_tasks.awaits(*id)
                     && !kept.contains(id)
             })

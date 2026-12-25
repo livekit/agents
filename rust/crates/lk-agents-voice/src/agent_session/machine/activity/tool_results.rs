@@ -253,7 +253,7 @@ mod tests {
             true,
             true,
             crate::agent_session::machine::activity::scheduling::VoiceRunParticipation::Joins,
-            false,
+            None,
         ));
         let call = FunctionCall {
             id: "flight-item".into(),

@@ -585,7 +585,7 @@ impl VoiceDriver {
             spec.add_to_chat_ctx,
             spec.host_asked,
             spec.voice_run,
-            pending_tools.is_some(),
+            pending_tools,
         );
         if admitted
             && kind.scheduled()

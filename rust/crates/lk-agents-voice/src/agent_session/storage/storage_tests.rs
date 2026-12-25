@@ -60,7 +60,7 @@ fn speaking(speech: SpeechId) -> VoiceDriver {
         true,
         true,
         VoiceRunParticipation::Joins,
-        false,
+        None,
     ));
     driver.storage_started(speech);
     driver.storage_answered(Ts::ZERO, speech, StorageRequest::Acquire, Ok(()));

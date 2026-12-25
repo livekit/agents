@@ -356,7 +356,13 @@ async def test_corrected_turn_waits_for_direct_tools(case: str) -> None:
             provider.reports.put_nowait(stt.Transcript("mark it", EN, final=True))
             await until(lambda: len(speeches) == 2, "no replacement speech")
             corrected = speeches[1]
-            if case == "cancel":
+            if case == "foreground":
+                # Ask for idle before the tool requests the floor. The tool must pass first.
+                asyncio.get_running_loop().call_soon(release.set)
+                async with asyncio.timeout(3):
+                    await session.wait_for_idle()
+                assert corrected.done()
+            elif case == "cancel":
                 corrected.interrupt()
             elif case == "interrupt":
                 await session.interrupt()

@@ -619,11 +619,18 @@ impl IdleHolds {
 
     /// The asks the holds let through, in ask order, their holds granted as they pass: a hold
     /// granted holds off the asks after it. While a hold is held only an ask inside it passes
-    /// (`_idle_holds > 0 and not _IdleHoldContextVar.get()`).
-    pub(crate) fn admit(&mut self) -> Vec<IdleWaiter> {
+    /// (`_idle_holds > 0 and not _IdleHoldContextVar.get()`). A pending correction reserves
+    /// the next idle instant for the tools it depends on, even if a host asked first.
+    pub(crate) fn admit(&mut self, predecessors: &[SpeechId]) -> Vec<IdleWaiter> {
         let mut admitted = Vec::new();
         for waiter in std::mem::take(&mut self.waiters) {
-            if !self.holds.is_empty() && !waiter.hold.is_some_and(|h| self.holds.contains_key(&h)) {
+            let allowed = if self.holds.is_empty() {
+                predecessors.is_empty()
+                    || waiter.speech.is_some_and(|id| predecessors.contains(&id))
+            } else {
+                waiter.hold.is_some_and(|h| self.holds.contains_key(&h))
+            };
+            if !allowed {
                 self.waiters.push(waiter);
                 continue;
             }
@@ -667,6 +674,27 @@ mod idle_tests {
         gate.ask(IdleWaiter { hold, speech: None, grant, call: None, run: None });
     }
 
+    #[test]
+    fn a_correction_only_lets_its_predecessor_take_the_floor() {
+        let mut gate = IdleHolds::default();
+        let previous = SpeechId(1);
+        let other = SpeechId(2);
+        ask(&mut gate, None, None);
+        for speech in [other, previous] {
+            let grant = Some(gate.mint_hold());
+            gate.ask(IdleWaiter { speech: Some(speech), grant, hold: None, call: None, run: None });
+        }
+
+        let admitted = gate.admit(&[previous]);
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].speech, Some(previous));
+        assert!(gate.release(admitted[0].grant.unwrap()));
+        assert!(gate.admit(&[previous]).is_empty());
+
+        let remaining: Vec<_> = gate.admit(&[]).iter().map(|w| w.speech).collect();
+        assert_eq!(remaining, [None, Some(other)]);
+    }
+
     // Catches: holds checked against the state before the pass, so a wait asked after a
     // `wait_for_idle_and_hold()` slips past the hold granted in the same idle instant.
     #[test]
@@ -676,11 +704,11 @@ mod idle_tests {
         ask(&mut gate, None, Some(floor));
         ask(&mut gate, None, None);
         ask(&mut gate, Some(floor), None);
-        let admitted: Vec<_> = gate.admit().iter().map(|w| (w.hold, w.grant)).collect();
+        let admitted: Vec<_> = gate.admit(&[]).iter().map(|w| (w.hold, w.grant)).collect();
         assert_eq!(admitted, [(None, Some(floor)), (Some(floor), None)]);
         assert!(gate.held() && gate.has_waiters());
         assert!(gate.release(floor));
-        assert_eq!(gate.admit().len(), 1, "released, the outside ask passes");
+        assert_eq!(gate.admit(&[]).len(), 1, "released, the outside ask passes");
     }
 }
 

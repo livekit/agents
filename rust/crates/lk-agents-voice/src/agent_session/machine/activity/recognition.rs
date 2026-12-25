@@ -834,11 +834,8 @@ impl VoiceDriver {
     pub(crate) fn interrupt_for_user_turn(&mut self, now: Ts) {
         let scheduler = &self.activity.speech_scheduler;
         let waiting: Vec<_> = scheduler
-            .speeches()
-            .filter_map(|(id, handle)| {
-                (scheduler.status(id) == Some(Status::WaitingForTools) && handle.interruptible())
-                    .then_some(id)
-            })
+            .waiting_for_tools()
+            .filter_map(|(id, _)| scheduler.speech(id)?.interruptible().then_some(id))
             .collect();
         for id in waiting {
             let _ = self.interrupt_speech(now, id, InterruptCause::UserTurn);
@@ -871,7 +868,7 @@ impl VoiceDriver {
                 SpeechKind::Say | SpeechKind::GenerateReply | SpeechKind::Realtime => false,
             };
             let unheard = match scheduling.status(id)? {
-                Status::Queued | Status::WaitingForTools => true,
+                Status::Queued | Status::WaitingForTools(_) => true,
                 Status::Current => !speaking && paused != Some(id),
                 Status::Preemptive | Status::Working | Status::Discarded => false,
             };

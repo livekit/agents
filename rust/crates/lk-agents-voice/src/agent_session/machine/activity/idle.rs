@@ -35,7 +35,14 @@ impl VoiceDriver {
             self.refuse_idle_waiters();
             return;
         }
-        for waiter in self.session.idle.admit() {
+        // A correction keeps the host waiting, but its own tools may need the floor to finish.
+        let predecessors: Vec<_> = self
+            .activity
+            .speech_scheduler
+            .waiting_for_tools()
+            .map(|(_, previous)| previous)
+            .collect();
+        for waiter in self.session.idle.admit(&predecessors) {
             self.record_trace(SpeechStep::IdleAnswered { hold: waiter.grant, closing: false });
             self.answer(waiter.call, waiter.answer(Ok(())));
         }
@@ -97,7 +104,7 @@ impl AgentActivity {
         let winding_down = scheduling.speech_ids().any(|id| match scheduling.status(id) {
             None => true,
             Some(Status::Working) => !activity.tools_in_flight.contains(&id),
-            Some(Status::Preemptive | Status::WaitingForTools) => false,
+            Some(Status::Preemptive | Status::WaitingForTools(_)) => false,
             Some(Status::Current | Status::Queued | Status::Discarded) => true,
         });
         scheduling.no_current_speech()
