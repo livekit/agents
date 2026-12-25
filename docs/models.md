@@ -131,7 +131,9 @@ if "intent" in response.results:
 
 A probability is a number from zero to one. A choice gives an option name.
 A score gives the expected zero-based level index, which can be fractional.
-The caller decides what threshold to apply.
+Use `Choice` to branch on a named result. If you use a probability or score
+to trigger an action, calibrate the threshold on representative inputs for
+each model.
 
 Pass text directly or give a `ChatContext` to send the user and assistant
 transcript. Check `model.capabilities` for supported decision kinds and input
@@ -179,10 +181,12 @@ constructor arguments.
   evaluate your questions. In this mode, `create_decision()` can also request
   an evaluation. The command ID it returns is independent of upstream event IDs.
 
+Inference rejects `region_restrictions` with either option.
+
 Subscribe to `decision_event` on `agent.duplex_session` in `@agent.on_enter`.
-Each `DecisionEventEnvelope` exposes the upstream `event` and its optional
-`event_id`. Inference rejects `region_restrictions` with either option.
-See the [GPT-Live example](../examples/voice_agents/gpt_live_decisions.py).
+A transcript trigger can fire several times during one turn. Each
+`DecisionEventEnvelope` exposes the upstream `event` and its optional `event_id`.
+For `decision.completed`, read `envelope.event["decision"]["answers"]`.
 
 ## Connection options
 

@@ -119,7 +119,39 @@ class OpenAIDuplexOptions(TypedDict, total=False):
 
 
 class DuplexModel(gpt_live.GPTLiveModel):
-    """GPT-Live over LiveKit Inference. Configure in-session Decisions in extra_kwargs."""
+    """GPT-Live over LiveKit Inference.
+
+    Pass ``triggers`` in ``extra_kwargs`` to evaluate questions as the transcript
+    changes. Each trigger uses the provider's question format. This one runs on
+    each input transcript delta::
+
+        from livekit.agents import inference
+        from livekit.agents.inference.realtime import DecisionsTrigger
+
+        trigger: DecisionsTrigger = {
+            "type": "decisions",
+            "event_type": "session.input_transcript.delta",
+            "decisions": {
+                "model": "openai/gpt-6-luna-decisions",
+                "questions": [{
+                    "name": "intent",
+                    "type": "choice",
+                    "instructions": "What does the caller need?",
+                    "choices": [{"value": "booking"}, {"value": "other"}],
+                }],
+            },
+        }
+        model = inference.DuplexModel("openai/gpt-live-1", extra_kwargs={"triggers": [trigger]})
+
+    In ``@agent.on_enter``, subscribe to ``decision_event`` on ``agent.duplex_session``.
+    The handler receives a ``DecisionEventEnvelope`` for each event. When
+    ``envelope.event["type"] == "decision.completed"``, read the answers from
+    ``envelope.event["decision"]["answers"]``.
+
+    For manual evaluation, set ``delegation="decisions"`` and ``decisions_options``
+    in ``extra_kwargs``, then call ``create_decision()`` on the duplex session.
+    Both modes deliver results through the same event.
+    """
 
     def __init__(
         self,

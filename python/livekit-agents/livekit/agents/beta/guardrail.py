@@ -197,8 +197,8 @@ class _Handler:
 class DecisionGuardrail:
     """Runs decision-model checks on a session and lets them block or steer replies.
 
-    A session has at most one guardrail. Register all its checks on it with the
-    decorators; each check can evaluate any mix of decisions:
+    A session supports one guardrail. Attach it before startup to cover the first
+    turn. Each check can ask several questions. The model must accept text.
 
     - :meth:`on_user_turn` runs before the agent replies to a user turn. Its handlers can
       return :class:`BlockResponse` (no reply for this turn) or :class:`SteerResponse`
@@ -208,19 +208,25 @@ class DecisionGuardrail:
       spoken. Its handlers can return :class:`BlockResponse` to stop the reply at that sentence.
     - :meth:`on_agent_turn` runs on each complete agent message. It can't change anything.
 
-    Handlers are synchronous functions, so they add no latency to the reply. For async work
-    before a reply, use :meth:`VoiceSession.on_user_turn_completed`.
+    Keep handlers short and synchronous. Use :meth:`VoiceSession.on_user_turn_completed`
+    for async work. A corrected transcript can trigger another check for the same turn.
 
-    Example::
+    Use :class:`~livekit.agents.llm.Choice` to steer a reply by intent.
+    This handler changes the reply only for requests to modify a booking::
+
+        from livekit.agents import llm
+        from livekit.agents.beta import DecisionGuardrail, GuardrailDecisionEvent, SteerResponse
 
         guardrail = DecisionGuardrail(session, model="openai/gpt-6-luna-decisions")
+        intent = llm.Choice(
+            "What does the caller want to do?",
+            options={"change": "Change an existing booking", "other": "Anything else"},
+        )
 
-        @guardrail.on_user_turn(decisions={
-            "abusive": Probability("The user is abusive or threatening."),
-        })
-        def before_reply(ev: GuardrailDecisionEvent) -> BlockResponse | None:
-            if ev.get("abusive", 0.0) > 0.8:
-                return BlockResponse(say="I'm going to end the call here.")
+        @guardrail.on_user_turn(decisions={"intent": intent})
+        def before_reply(ev: GuardrailDecisionEvent) -> SteerResponse | None:
+            if ev.get("intent") == "change":
+                return SteerResponse("Ask for the booking reference if it is missing.")
             return None
 
     Args:

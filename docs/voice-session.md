@@ -563,8 +563,9 @@ the change.
 ## Decision guardrails
 
 Attach one `beta.DecisionGuardrail(session, model=...)` to a `VoiceSession`.
-Attach it before startup to cover the first turn. You can also attach or close
-it during a session. Each handler registers a batch of [decisions](models.md#decision-models).
+Choose a model that accepts text. Attach the guardrail before startup to cover
+the first turn. You can also attach or close it during a session. Each handler
+registers a batch of [decisions](models.md#decision-models).
 Handlers are synchronous. The model can check the current turn or the conversation history.
 
 | Hook | When it runs | What the handler can do |
@@ -575,7 +576,12 @@ Handlers are synchronous. The model can check the current turn or the conversati
 
 A block can supply replacement speech with `say=`. By default a failed check
 allows the turn. Set `on_error="block"` to withhold it on failure or timeout.
+
 Eager checks start on final transcripts and reuse a result only for matching input.
+A late transcript correction can run the handler again for the same turn.
+Return direct tool calls in `SteerResponse(tool_calls=...)` so the session can
+reuse the result when the tool name and arguments match.
+
 The session drains observers on close. It closes models constructed from strings.
 The caller owns any model passed as an object.
 
@@ -583,7 +589,6 @@ For realtime voice, use local turn detection and an STT to check spoken input.
 Server-side turn detection can start an answer before a transcript is available.
 A manual turn without a transcript follows `on_error`. Realtime replies cannot
 run direct guardrail tool calls or check sentences before audio arrives.
-See the [airline support example](../examples/voice_agents/decision_guardrail.py).
 
 ## Answering machine detection
 
