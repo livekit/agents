@@ -3,6 +3,7 @@ from .credit_card import GetCreditCardResult, GetCreditCardTask
 from .dob import GetDOBResult, GetDOBTask
 from .dtmf_inputs import GetDtmfResult, GetDtmfTask
 from .email_address import GetEmailResult, GetEmailTask
+from .lookups import choose_from_lookup, choose_from_records
 from .name import GetNameResult, GetNameTask
 from .phone_number import GetPhoneNumberResult, GetPhoneNumberTask
 from .task_group import TaskCompletedEvent, TaskGroup, TaskGroupResult
@@ -31,4 +32,6 @@ __all__ = [
     "WarmTransferTask",
     "TwilioConnectorWarmTransferTask",
     "WarmTransferResult",
+    "choose_from_lookup",
+    "choose_from_records",
 ]
