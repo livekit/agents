@@ -335,3 +335,22 @@ fn a_late_final_after_the_turn_was_saved_reaches_the_thread_with_the_next_turn()
     let (failures, _) = check_all(&run.record);
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// The host commits once more before the final, with nothing new said: the sentence is still one
+/// message.
+#[test]
+#[ignore = "reproduces: an empty commit forgets which turn took the words, so their final is said twice"]
+fn a_late_final_corrects_its_words_after_an_empty_commit() {
+    let setup = Setup { stt: true, turn: TurnMode::Manual, tts: false, ..Setup::default() };
+    let mut inputs = committed_as_interim().to_vec();
+    inputs.extend([
+        Input::CommitTurn { skip_reply: true },
+        Input::Advance { ms: Millis(1_000) },
+        final_(0, "book a table for two"),
+        Input::Advance { ms: Millis(100) },
+        Input::CommitTurn { skip_reply: true },
+        Input::Advance { ms: Millis(1_000) },
+    ]);
+    let run = run_all(&setup, closed(inputs));
+    assert_eq!(user_messages(&run), ["book a table for two"]);
+}
