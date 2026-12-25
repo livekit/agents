@@ -76,6 +76,38 @@ async def test_recognize_preserves_native_status_error() -> None:
     assert (excinfo.value.status_code, excinfo.value.body) == (422, '{"error":"bad request"}')
 
 
+@pytest.mark.parametrize(
+    "buffer",
+    [
+        rtc.AudioFrame(np.zeros(16000, dtype=np.int16).tobytes(), 16000, 1, 16000),
+        [rtc.AudioFrame(np.zeros(8000, dtype=np.int16).tobytes(), 16000, 1, 8000)] * 2,
+    ],
+    ids=["single_frame", "frame_list"],
+)
+async def test_recognize_end_time_falls_back_to_audio_duration_in_seconds(
+    buffer: rtc.AudioFrame | list[rtc.AudioFrame],
+) -> None:
+    class _Response:
+        status = 200
+
+        async def __aenter__(self) -> _Response:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def json(self) -> dict[str, Any]:
+            return {"transcript": "hello", "request_id": "req-1", "language_code": "en-IN"}
+
+    stt = sarvam_stt.STT(api_key="sk_test")
+    stt._session = SimpleNamespace(post=lambda *a, **k: _Response())  # type: ignore[assignment]
+
+    event = await stt._recognize_impl(buffer, conn_options=APIConnectOptions(max_retry=0))
+
+    assert event.alternatives[0].start_time == 0.0
+    assert event.alternatives[0].end_time == pytest.approx(1.0)
+
+
 _NATIVE = APIStatusError("native", status_code=429, body={"error": "rate_limit"}, retryable=False)
 
 
