@@ -567,6 +567,28 @@ def test_basic_sent_still_splits_after_a_number() -> None:
         assert text[start:end].strip() == sent
 
 
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        (
+            "Call Acme Inc. They open at nine. Then ask for the manager please.",
+            ["Call Acme Inc. They open at nine.", "Then ask for the manager please."],
+        ),
+        (
+            "Ask Bob Smith Jr. He knows the way. Then turn left at the light.",
+            ["Ask Bob Smith Jr. He knows the way.", "Then turn left at the light."],
+        ),
+    ],
+)
+def test_basic_sent_suffix_before_starter_keeps_period_and_offsets(
+    text: str, expected: list[str]
+) -> None:
+    sentences = split_sentences(text, min_sentence_len=20)
+    assert [sent for sent, _, _ in sentences] == expected
+    for sent, start, end in sentences:
+        assert text[start:end].strip() == sent
+
+
 def test_basic_sent_xml_wrapper_keeps_last_char() -> None:
     wrapped = token_stream._xml_wrap_tokenizer(
         functools.partial(split_sentences, min_sentence_len=20)
