@@ -28,6 +28,30 @@ async def test_update_options_stores_region_for_new_streams():
     assert stt._opts.region == "us-west"
 
 
+@pytest.mark.parametrize(
+    ("base_url", "region", "expected"),
+    [
+        (gladia_stt.BASE_URL, None, f"{gladia_stt.BASE_URL}?region=eu-west"),
+        (f"{gladia_stt.BASE_URL}/", None, f"{gladia_stt.BASE_URL}/?region=eu-west"),
+        (gladia_stt.BASE_URL, "us-west", f"{gladia_stt.BASE_URL}?region=us-west"),
+        ("https://us.api.gladia.io/v2/live", None, "https://us.api.gladia.io/v2/live"),
+        (
+            "https://us.api.gladia.io/v2/live",
+            "us-west",
+            "https://us.api.gladia.io/v2/live?region=us-west",
+        ),
+    ],
+)
+def test_live_session_url_sends_region_only_when_set_or_on_default_url(base_url, region, expected):
+    assert gladia_stt._live_session_url(base_url, region) == expected
+
+
+def test_region_is_unset_by_default():
+    stt = gladia_stt.STT(api_key="test-key", base_url="https://us.api.gladia.io/v2/live")
+
+    assert stt._opts.region is None
+
+
 @pytest.mark.parametrize("translate", [False, True])
 @pytest.mark.parametrize("end_time", [0.4, 0.0])
 def test_endpoint_preserves_source_timing(translate, end_time):
@@ -92,7 +116,7 @@ async def test_update_options_rejects_translation_without_target_languages():
     with pytest.raises(ValueError, match="translation_target_languages is required"):
         stt.update_options(translation_enabled=True, region="us-west")
     assert stt._opts.translation_config.enabled is False
-    assert stt._opts.region == "eu-west"
+    assert stt._opts.region is None
 
     stt = STT(api_key="test-key", translation_enabled=True, translation_target_languages=["fr"])
     with pytest.raises(ValueError, match="translation_target_languages is required"):
