@@ -69,7 +69,7 @@ pub(super) fn invocation(
     RemoteInvocation {
         arguments: json!({"request":"Book a seat"}),
         structured: false,
-        history: Vec::new(),
+        history: Some(Vec::new()),
         shared: None,
         configured_token: None,
         live: true,

@@ -100,6 +100,11 @@ pub enum TurnEvent {
 /// what it reports, in the order it awaited each report.
 #[crate::host(native(refused = "expected a native handler turn"))]
 pub trait HandlerPort: std::any::Any + Send + Sync {
+    /// Model-only context paired with this handler's exact incoming turn.
+    fn caller_transcript(&self) -> Option<(&str, &str)> {
+        None
+    }
+
     fn inbox_policy(&self) -> crate::a2a::options::Policy {
         crate::a2a::options::Policy::Queue
     }
