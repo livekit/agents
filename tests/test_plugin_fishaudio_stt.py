@@ -1198,3 +1198,34 @@ async def test_the_reply_after_a_slow_tool_counts_as_speech(job: JobContext):
     assert len(replies) == 1 and not replies[0].interrupted
     await wait_until(lambda: _flags(ws) == [True, False, True, False])
     await session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_agent_speech_is_not_reported_after_a_switch_to_the_vad(job: JobContext):
+    server = FishServer()
+    session = AgentSession(
+        stt=STT(api_key="test-key", http_session=server),
+        tts=FakeTTS(fake_audio_duration=1.0),
+        vad=FakeVAD(fake_user_speeches=[]),
+    )
+    session.input.audio = FakeAudioInput()
+    session.output.audio = FakeAudioOutput()
+    agent = Agent(instructions="", turn_handling=TurnHandlingOptions(turn_detection="stt"))
+    await session.start(agent, record=False)
+    await wait_until(lambda: len(server.sockets) == 1 and server.sockets[0].sent)
+    ws = server.sockets[0]
+
+    await session.say("Hello.")
+    await wait_until(lambda: _flags(ws) == [True, False])
+
+    # the agent keeps the setting it was created with
+    session.update_options(turn_detection="vad")
+    assert agent.turn_detection == "stt"
+    await session.say("Hello.")
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == [True, False]
+
+    session.update_options(turn_detection="stt")
+    await session.say("Hello.")
+    await wait_until(lambda: _flags(ws) == [True, False, True, False])
+    await session.aclose()

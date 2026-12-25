@@ -1016,10 +1016,10 @@ def _stt_ends_turns(session: AgentSession) -> bool:
     Otherwise the session ends every turn itself, also one that only acknowledges the agent.
     Fish Audio would then hold back the interim transcripts of that turn for nothing.
     """
-    turn_detection = session.current_agent.turn_detection
-    if not is_given(turn_detection):
-        turn_detection = session.turn_detection
-    return turn_detection == "stt"
+    # The settings of the agent and the session can differ from the mode in use: update_options()
+    # overrides the agent's, and a realtime model ignores "stt".
+    activity = session._activity
+    return activity is not None and activity._turn_detection == "stt"
 
 
 def _agent_speaking_message(speaking: bool) -> dict[str, Any]:
