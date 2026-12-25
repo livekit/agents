@@ -353,30 +353,64 @@ impl CallerHistory {
     }
 }
 
-/// Keep the latest wording of each line in speech order. Drop whole old lines so
-/// a retained fragment cannot change the meaning of a confirmation.
-fn merge_lines(saved: &mut Vec<CallerLine>, incoming: impl IntoIterator<Item = CallerLine>) {
-    for line in incoming {
-        if let Some(old) = saved.iter_mut().find(|old| old.id == line.id) {
-            *old = line;
+/// Caller histories have unique IDs. Keep the incoming order, inserting older
+/// context between the lines that were revised. A revision can also arrive
+/// after its original has already fallen out of the retained window.
+fn in_order<'a>(prior: &'a [CallerLine], current: &'a [CallerLine]) -> Vec<&'a CallerLine> {
+    let mut lines: Vec<_> = current.iter().collect();
+    let mut at = 0;
+    for old in prior {
+        if let Some(i) = lines.iter().position(|line| line.id == old.id) {
+            at = i + 1;
         } else {
-            saved.push(line);
-        }
-        if saved.len() > MAX_MESSAGES {
-            saved.remove(0);
+            lines.insert(at, old);
+            at += 1;
         }
     }
+    lines
+}
+
+/// Drop whole old lines so a retained fragment cannot reverse a confirmation.
+fn keep_recent(lines: &mut Vec<CallerLine>) {
     let mut remaining = MAX_CHARS;
-    let count = saved
+    let count = lines
         .iter()
         .rev()
+        .take(MAX_MESSAGES)
         .take_while(|line| {
             let Some(left) = remaining.checked_sub(line.text.chars().count()) else { return false };
             remaining = left;
             true
         })
         .count();
-    saved.drain(..saved.len() - count);
+    lines.drain(..lines.len() - count);
+}
+
+fn merge_lines(saved: &mut Vec<CallerLine>, incoming: impl IntoIterator<Item = CallerLine>) {
+    let current: Vec<_> = incoming.into_iter().collect();
+    *saved = in_order(saved, &current).into_iter().cloned().collect();
+    keep_recent(saved);
+}
+
+/// Reserve the current send first. Only earlier context competes for space.
+fn prompt_words<'a>(prior: &'a [CallerLine], current: &'a [CallerLine]) -> Vec<&'a str> {
+    let mut slots = MAX_MESSAGES - current.len();
+    let mut chars = MAX_CHARS - current.iter().map(|line| line.text.chars().count()).sum::<usize>();
+    let mut words = Vec::new();
+    for line in in_order(prior, current).into_iter().rev() {
+        if !current.iter().any(|new| new.id == line.id) {
+            let len = line.text.chars().count();
+            if slots == 0 || len > chars {
+                slots = 0;
+                continue;
+            }
+            slots -= 1;
+            chars -= len;
+        }
+        words.push(line.text.as_str());
+    }
+    words.reverse();
+    words
 }
 
 /// The model sees each transcript immediately before its own business parts. The
@@ -399,27 +433,35 @@ pub(crate) fn model_context(
         // The last envelope owns the resulting task. Keep other destinations' context
         // local to their envelope, and show a resumed task's prior lines only once.
         let same_task = message.task_id.as_deref() == target;
-        let mut lines = if same_task { std::mem::take(&mut previous) } else { Vec::new() };
+        let mut prior = if same_task { std::mem::take(&mut previous) } else { Vec::new() };
+        let mut current = Vec::new();
         if let Ok(Some(history)) = CallerHistory::from_message(&message.raw) {
-            merge_lines(
-                &mut lines,
-                history.items.into_iter().filter_map(|item| {
-                    let Item::Message { role: Role::User, id, content, .. } = item else {
-                        return None;
-                    };
-                    let text = content.join("\n");
-                    (!text.trim().is_empty()).then_some(CallerLine { id, text })
-                }),
-            );
+            current.extend(history.items.into_iter().filter_map(|item| {
+                let Item::Message { role: Role::User, id, content, .. } = item else {
+                    return None;
+                };
+                let text = content.join("\n");
+                (!text.trim().is_empty()).then_some(CallerLine { id, text })
+            }));
+            // A custom peer can exceed the sender's limits. Do not bring back
+            // obsolete versions of lines trimmed from that payload.
+            let count = current.len();
+            keep_recent(&mut current);
+            if current.len() < count {
+                prior.clear();
+            }
         }
-        if !lines.is_empty() && !message.parts.is_empty() {
-            let words: Vec<_> = lines.iter().map(|line| &line.text).collect();
+        if (!prior.is_empty() || !current.is_empty()) && !message.parts.is_empty() {
+            let words = prompt_words(&prior, &current);
             notes.push((start, format!(
                 "Recent caller transcript (context only). Use the current message for requests and confirmations. {}\nCurrent message follows.\n",
                 serde_json::json!(words)
             )));
             if same_task {
-                merge_lines(saved, lines);
+                if !prior.is_empty() {
+                    *saved = prior;
+                }
+                merge_lines(saved, current);
             }
         }
     }

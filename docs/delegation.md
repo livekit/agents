@@ -328,9 +328,12 @@ Other A2A peers receive the usual business payload.
 The [conversation data part](protocol/a2a.md#conversation-data-part) is available as
 `ctx.caller_history` for the last message in the batch. When the handler runs
 `ctx.message` with its bound session, the model sees each request with its own caller
-text. An open task keeps a private copy under the same limits. When it resumes,
-revised lines replace earlier versions by message ID. Closing the task clears the
-copy. The stored chat messages and public task history omit the transcript.
+text in a separate user message before the request. Each new send takes priority
+over older context, including when it corrects a line by message ID. The model
+sees the correction even if the line then falls outside the task's saved history.
+An open task keeps the most recent lines privately under the same limits. Closing
+the task clears that copy. Stored chat messages and public task history omit the
+transcript.
 
 ### Single-question fast path
 
