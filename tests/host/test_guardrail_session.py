@@ -12,6 +12,7 @@ from livekit.agents import (
     Agent,
     ModelSettings,
     RunContext,
+    ToolResult,
     VoiceSession,
     function_tool,
     llm,
@@ -300,7 +301,9 @@ async def test_corrected_reply_keeps_hook_history_and_direct_calls(case: str) ->
         assert any("Booked order 42." in output for output in outputs)
 
 
-@pytest.mark.parametrize("case", ["foreground", "cancel", "interrupt"])
+@pytest.mark.parametrize(
+    "case", ["foreground", "cancel", "interrupt", "silent", "no_reply", "forced"]
+)
 async def test_corrected_turn_waits_for_direct_tools(case: str) -> None:
     provider = _Provider()
     model = FakeLLM(["Answer."])
@@ -321,18 +324,26 @@ async def test_corrected_turn_waits_for_direct_tools(case: str) -> None:
     guard = DecisionGuardrail(session, model=checker)
 
     @function_tool
-    async def mark(ctx: RunContext) -> str:
+    async def mark(ctx: RunContext) -> str | ToolResult | None:
         """Mark the request received."""
         calls.append("mark")
         await release.wait()
         if case == "foreground":
             async with ctx.foreground() as live:
                 await live.say("Received.")
-        return "Marked."
+            return "Marked."
+        if case in ("cancel", "interrupt"):
+            return "Marked."
+        if case == "no_reply":
+            return ToolResult("Marked.", reply_required=False)
+        return None
 
     @guard.on_user_turn(decisions=CHECK, eager=False)
     def check(ev: GuardrailDecisionEvent) -> SteerResponse:
-        return SteerResponse(tool_calls=["mark"])
+        force = (case == "forced" and ev.input_text == "mark it") or (
+            case == "no_reply" and ev.input_text == "mark"
+        )
+        return SteerResponse(tool_calls=["mark"], tool_choice="mark" if force else None)
 
     async with session:
         await session.start(Agent(instructions="Help.", tools=[mark]))
@@ -357,7 +368,7 @@ async def test_corrected_turn_waits_for_direct_tools(case: str) -> None:
 
     assert calls == ["mark"]
     assert checker.inputs == (["mark"] if case in ("cancel", "interrupt") else ["mark", "mark it"])
-    expected = ["Received.", "Answer."] if case == "foreground" else []
+    expected = {"foreground": ["Received.", "Answer."], "forced": ["Answer."]}.get(case, [])
     assert messages(session) == ["mark it", *expected]
     assert len(model.requests) == int(bool(expected))
 

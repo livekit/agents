@@ -32,9 +32,9 @@ pub(super) async fn produce_segments(
     match &ctx.plan.source {
         ReplySource::Llm | ReplySource::Realtime => {
             if let Some(action) = ctx.plan.guardrail.as_ref().filter(|a| !a.tool_calls.is_empty()) {
-                if action.tool_choice.is_some() {
-                    tools.reply = lk_agents_voice::tool_executor::ToolFollowUp::Required;
-                }
+                tools.reply = lk_agents_voice::tool_executor::ToolFollowUp::Direct {
+                    required: action.tool_choice.is_some(),
+                };
                 for (index, raw) in action.tool_calls.iter().enumerate() {
                     let call = mint_call(shared, &ctx.plan.message_id, index, raw);
                     tools.dispatch(shared, handle, ctx, call);

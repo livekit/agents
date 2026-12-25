@@ -81,22 +81,18 @@ async fn run(
     mut player: Option<RealtimePlayer>,
     speeches: &SpeechTasks,
 ) -> Result<Finished, DriverError> {
-    let unchecked = ctx.resources.guardrail.as_ref().and_then(|_| {
-        let spec = &ctx.plan.replan.as_ref()?.spec;
-        Some((spec.new_message.clone()?, spec.input_check.clone()?))
-    });
     let mut startup =
         ctx.plan.startup(ReplyStartupEvent::Begin { speech: handle.id() }, shared.time.read());
-    loop {
+    let unchecked = loop {
         match startup {
             ReplyStartupEffect::RequestPlan(plan) => {
                 let planned = request_plan(shared, plan).await;
                 startup = ctx.plan.startup(ReplyStartupEvent::Planned(planned), shared.time.read());
             }
-            ReplyStartupEffect::Run => break,
+            ReplyStartupEffect::Run(check) => break check,
             ReplyStartupEffect::Finished(finished) => return Ok(finished),
         }
-    }
+    };
     if let (Some(guardrail), Some((message, prior))) = (&ctx.resources.guardrail, unchecked) {
         let request = super::llm::base_request(shared, &ctx, ctx.plan.request.chat_ctx.clone());
         let check = guardrail.check_input(&ctx.turn_cx(shared), &request, message);
@@ -105,8 +101,10 @@ async fn run(
         };
         ctx.plan.guardrail =
             result.map_err(lk_agents_abi::errors::ProviderError::from)?.map(Box::new);
-        if let Some(action) = ctx.plan.guardrail.as_deref_mut() {
-            prior.reconcile(action, &ctx.plan.request.chat_ctx.items);
+        if let Some(action) = ctx.plan.guardrail.as_deref_mut()
+            && prior.reconcile(action, &ctx.plan.request.chat_ctx.items)
+        {
+            ctx.plan.source = ReplySource::Text(String::new());
         }
     }
     if let Some(action) = &ctx.plan.guardrail {
@@ -378,10 +376,10 @@ fn follow_up(prev: &ReplyExecution, next: NextReply) -> ReplyExecution {
 async fn request_plan(
     shared: &SessionShared,
     plan: lk_agents_voice::generation::ReplyPlan,
-) -> Option<lk_agents_voice::generation::PlannedReply> {
+) -> Option<Box<lk_agents_voice::generation::PlannedReply>> {
     let (call, result) = shared.open_call(lk_agents_voice::agent_session::Answer::reply_plan);
     shared.report_awaited(GenEvent::Plan { call: call.id, plan: Box::new(plan) }, call);
-    result.await.ok().flatten().map(|planned| *planned)
+    result.await.ok().flatten()
 }
 
 pub(super) fn empty_outcome(

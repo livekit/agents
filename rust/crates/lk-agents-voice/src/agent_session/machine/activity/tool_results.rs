@@ -104,6 +104,18 @@ impl VoiceDriver {
                 .speech_scheduler
                 .speech(speech)
                 .is_none_or(|state| state.interrupted() || state.done());
+        // Keep the tools' own decisions, including host edits. A correction can reuse any
+        // subset of these calls and supplies its own tool choice.
+        if matches!(end.reply, ToolFollowUp::Direct { .. })
+            && let Some(record) = self.activity.speech_history.records.get_mut(&speech)
+        {
+            record.silent_calls = event
+                .function_call_outputs
+                .iter()
+                .filter(|output| !output.reply_required)
+                .map(|output| output.call_id.clone())
+                .collect();
+        }
         // A host may edit only reply_required. Apply the identical patch to both histories.
         let reply_required: BTreeMap<String, bool> = event
             .function_call_outputs
@@ -119,7 +131,7 @@ impl VoiceDriver {
                             Some(Delivery::Complete(_) | Delivery::Fail(_))
                         )
                 });
-                if end.reply == ToolFollowUp::Required {
+                if matches!(end.reply, ToolFollowUp::Direct { required: true }) {
                     output.reply_required = true;
                 }
                 if interrupted || completes_task || end.reply == ToolFollowUp::Blocked {

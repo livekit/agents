@@ -49,6 +49,8 @@ struct SpeechRecord {
     origin: Option<(String, SpeechKind)>,
     finished: bool,
     tools_committed: bool,
+    /// Direct tools that declined a reply before any interruption or forced choice.
+    silent_calls: Vec<String>,
 }
 
 impl SpeechHistory {

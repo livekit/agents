@@ -669,28 +669,39 @@ pub struct InputCheck {
     /// Wait for the superseded reply to publish the results of its direct calls.
     pub(crate) previous: Option<SpeechId>,
     pub(crate) direct_call_ids: Vec<String>,
+    pub(crate) silent_calls: Vec<String>,
 }
 
 impl InputCheck {
-    /// A fresh verdict mints new call IDs. Reuse only matching calls that this turn dispatched.
+    /// Reuse only calls dispatched for this turn. Return true if all requested calls were
+    /// reused and none wanted a model step. A new forced choice still gets its step.
     pub fn reconcile(
         &self,
         action: &mut lk_agents_abi::voice::session_effects::GuardrailAction,
         history: &[ChatItem],
-    ) {
+    ) -> bool {
+        if action.tool_calls.is_empty() || self.direct_call_ids.is_empty() {
+            return false;
+        }
+        let mut silent = action.tool_choice.is_none();
         action.tool_calls.retain(|next| {
-            !history.iter().any(|item| {
-                let ChatItem::FunctionCall(call) = item else { return false };
-                self.direct_call_ids.contains(&call.call_id)
+            let previous = history.iter().find_map(|item| {
+                let ChatItem::FunctionCall(call) = item else { return None };
+                (self.direct_call_ids.contains(&call.call_id)
                     && call.name == next.name
                     && (call.arguments == next.arguments
                         || matches!(
                             (serde_json::from_str::<serde_json::Value>(&call.arguments),
                              serde_json::from_str::<serde_json::Value>(&next.arguments)),
                             (Ok(a), Ok(b)) if a == b
-                        ))
-            })
+                        )))
+                .then_some(&call.call_id)
+            });
+            let Some(id) = previous else { return true };
+            silent &= self.silent_calls.contains(id);
+            false
         });
+        silent && action.tool_calls.is_empty()
     }
 }
 
@@ -723,6 +734,7 @@ pub struct ReplyPlan {
 /// A planned model step: the core's answer to a [`ReplyPlan`], or a reply's next step.
 #[derive(Debug)]
 pub struct PlannedReply {
+    pub(crate) input_check: Option<(ChatMessage, InputCheck)>,
     pub request: Request,
     pub tool_choice: Option<lk_agents_abi::ToolChoice>,
 }
@@ -762,11 +774,11 @@ mod input_check_tests {
             ..Default::default()
         };
         let mut check = InputCheck { direct_call_ids: vec!["other".into()], ..Default::default() };
-        check.reconcile(&mut action, &history);
+        assert!(!check.reconcile(&mut action, &history));
         assert_eq!(action.tool_calls.len(), 1);
 
         check.direct_call_ids = vec!["original".into()];
-        check.reconcile(&mut action, &history);
+        assert!(!check.reconcile(&mut action, &history));
         assert!(action.tool_calls.is_empty());
     }
 }

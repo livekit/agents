@@ -378,7 +378,9 @@ pub(crate) struct Handling {
 pub enum ToolFollowUp {
     #[default]
     Auto,
-    Required,
+    Direct {
+        required: bool,
+    },
     Blocked,
 }
 

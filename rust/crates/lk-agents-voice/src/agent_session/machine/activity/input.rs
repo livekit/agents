@@ -329,6 +329,19 @@ impl VoiceDriver {
         let instructions = self.activity.instructions.render(Some(Modality::Audio));
         let record = self.session.chat_ctx.agent_chat_ctx();
         let request = plan.spec.plan(&record, &instructions, self.step.wall());
-        Box::new(crate::generation::PlannedReply { request, tool_choice: plan.tool_choice })
+        let input_check =
+            plan.spec.new_message.zip(plan.spec.input_check).map(|(message, mut check)| {
+                if let Some(id) = check.previous
+                    && let Some(record) = self.activity.speech_history.records.get(&id)
+                {
+                    check.silent_calls.clone_from(&record.silent_calls);
+                }
+                (message, check)
+            });
+        Box::new(crate::generation::PlannedReply {
+            input_check,
+            request,
+            tool_choice: plan.tool_choice,
+        })
     }
 }

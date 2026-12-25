@@ -796,6 +796,7 @@ impl VoiceDriver {
         let wall = self.step.wall();
         let next = NextReply {
             planned: PlannedReply {
+                input_check: None,
                 request: plan.plan_pending(&record, &instructions, &pending, wall),
                 tool_choice: Some(tool_choice),
             },

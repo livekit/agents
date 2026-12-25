@@ -362,6 +362,7 @@ impl VoiceDriver {
                 input_check: Some(InputCheck {
                     previous: (!promoted.direct_call_ids.is_empty()).then_some(reply),
                     direct_call_ids: promoted.direct_call_ids,
+                    ..Default::default()
                 }),
                 turn: Some(turn),
                 ..SpeechSpec::new(SpeechKind::TurnReply, ReplySource::Llm, interruptible)
