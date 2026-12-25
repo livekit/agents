@@ -298,10 +298,11 @@ inheriting a task ID. A response or clarification keeps the selected task's own 
 Configure distinct stable remote IDs when the application needs independent remote
 conversations; each ID retains its own default context.
 
-When an explicit follow-up names a finished task, the framework starts new work with
-the original request and no task ID. This also applies when the peer explicitly rejects
-the follow-up because the task ended. A reserved answer, cancellation, busy peer or
-uncertain delivery cannot trigger this fallback.
+When a follow-up names a task already known to have finished, the framework starts
+new work with the original request and no task ID. If the peer rejects a continuation
+because the task ended, the framework makes one fresh request. This applies whether
+the tool supplied the ID or the router selected the task. A reserved answer,
+cancellation, busy peer or uncertain delivery cannot trigger this fallback.
 
 ### Caller transcript
 
@@ -312,14 +313,17 @@ Other A2A peers receive the usual business payload.
 - New work gets the last two caller turns. Each text input counts as a turn, even
   if the frontend stays silent. Consecutive speech recognition fragments count as
   one voice turn.
-- A follow-up gets caller text since that task's last acknowledged send. A revised
-  line goes again with its updated text. A failed send leaves its lines eligible.
+- Follow-ups send the task's unsent caller lines in order, oldest first. Each
+  acknowledged message ID and text marks that version as delivered. Revised lines
+  go again. If a send fails or the window fills, the remaining lines stay eligible
+  for the next follow-up while they remain in session history.
 - A matched answer stays the exact message text. The transcript stops before that
   answer and excludes answers reserved for other tasks.
-- The window covers at most eight recent caller messages and 4,096 characters. It
-  preserves whole lines and excludes assistant replies, instructions, tools and media.
-  Recent caller text can still include unrelated details. Disable sharing for peers
-  that should receive only the request or answer.
+- Each send includes at most eight caller messages and 4,096 characters. The
+  framework skips individual lines longer than this limit and never truncates a
+  line. It excludes assistant replies, instructions, tools and media. Caller text
+  can still include unrelated details. Disable sharing for peers that should
+  receive only the request or answer.
 
 The [conversation data part](protocol/a2a.md#conversation-data-part) is available as
 `ctx.caller_history` for the last message in the batch. When the handler runs

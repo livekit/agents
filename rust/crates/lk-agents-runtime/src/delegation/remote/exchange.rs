@@ -69,6 +69,7 @@ impl Delegation {
                     .map_err(protocol)?;
             message.parts.push(history.to_part().map_err(protocol)?);
         }
+        // Only a refused continuation may restart. A matched answer belongs to its task.
         let follow_up = message.task_id.is_some() && input_request.is_none();
         let observer = self.observer_for_input(
             lk_agents_net::strings::shortuuid("request_"),
