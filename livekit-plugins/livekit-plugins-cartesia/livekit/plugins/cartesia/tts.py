@@ -171,7 +171,7 @@ class TTS(tts.TTS):
         )
 
         if speed or emotion or volume or pronunciation_dict_id:
-            self._check_generation_config()
+            self._check_generation_config(self._opts)
 
         self._session = http_session
         self._pool = utils.ConnectionPool[aiohttp.ClientWebSocketResponse](
@@ -277,34 +277,50 @@ class TTS(tts.TTS):
             add_phoneme_timestamps (bool, optional): Whether to add phoneme-level timestamps to the output.
             use_normalized_timestamps (bool, optional): Whether to use normalized timestamps.
         """
+        opts = replace(self._opts)
         if is_given(model):
-            self._opts.model = model
+            opts.model = model
         if is_given(language):
-            self._opts.language = LanguageCode(language) if language else None
+            opts.language = LanguageCode(language) if language else None
         if is_given(voice):
-            self._opts.voice = voice
+            opts.voice = voice
         if is_given(speed):
-            self._opts.speed = cast(TTSVoiceSpeed | float, speed)
+            opts.speed = cast(TTSVoiceSpeed | float, speed)
         if is_given(emotion):
             emotion = [emotion] if isinstance(emotion, str) else emotion
-            self._opts.emotion = emotion
+            opts.emotion = emotion
         if is_given(volume):
-            self._opts.volume = volume
+            opts.volume = volume
         if is_given(pronunciation_dict_id):
-            self._opts.pronunciation_dict_id = pronunciation_dict_id
+            opts.pronunciation_dict_id = pronunciation_dict_id
         if is_given(add_phoneme_timestamps):
-            self._opts.add_phoneme_timestamps = add_phoneme_timestamps
+            opts.add_phoneme_timestamps = add_phoneme_timestamps
         if is_given(use_normalized_timestamps):
-            self._opts.use_normalized_timestamps = use_normalized_timestamps
-        if is_given(api_version) and api_version != self._opts.api_version:
-            self._opts.api_version = api_version
+            opts.use_normalized_timestamps = use_normalized_timestamps
+        if is_given(api_version):
+            opts.api_version = api_version
+
+        # Validate whenever a field the checks look at actually changed, not only
+        # when speed/emotion/volume were passed: switching model to sonic-3 alone
+        # can leave a speed that sonic-3 rejects, which then goes out in the payload.
+        checked_fields = (
+            "model",
+            "api_version",
+            "speed",
+            "emotion",
+            "volume",
+            "pronunciation_dict_id",
+        )
+        if any(getattr(opts, name) != getattr(self._opts, name) for name in checked_fields):
+            self._check_generation_config(opts)
+
+        api_version_changed = opts.api_version != self._opts.api_version
+        self._opts = opts
+        if api_version_changed:
             # cartesia_version is a query parameter on the websocket URL, so a pooled
             # socket keeps speaking the version it was opened with while
             # _to_cartesia_options starts shaping the body for the new one.
             self._pool.invalidate()
-
-        if speed or emotion or volume or pronunciation_dict_id:
-            self._check_generation_config()
 
     def synthesize(
         self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
@@ -325,39 +341,38 @@ class TTS(tts.TTS):
         self._streams.clear()
         await self._pool.aclose()
 
-    def _check_generation_config(self) -> None:
-        if _is_sonic_3(self._opts.model):
-            if self._opts.speed:
+    @staticmethod
+    def _check_generation_config(opts: _TTSOptions) -> None:
+        if _is_sonic_3(opts.model):
+            if opts.speed:
                 # an int such as 1 is a valid speed too; bool is an int subclass, so exclude it
-                if isinstance(self._opts.speed, bool) or not isinstance(
-                    self._opts.speed, (int, float)
-                ):
+                if isinstance(opts.speed, bool) or not isinstance(opts.speed, (int, float)):
                     raise ValueError("speed must be a number for sonic-3")
-                if not 0.6 <= self._opts.speed <= 2.0:
+                if not 0.6 <= opts.speed <= 2.0:
                     logger.warning("speed must be between 0.6 and 2.0 for sonic-3")
-            if self._opts.volume is not None and not 0.5 <= self._opts.volume <= 2.0:
+            if opts.volume is not None and not 0.5 <= opts.volume <= 2.0:
                 logger.warning("volume must be between 0.5 and 2.0 for sonic-3")
         elif (
-            self._opts.api_version != API_VERSION_WITH_EMBEDDINGS_AND_EXPERIMENTAL_CONTROLS
-            or self._opts.model != MODEL_ID_WITH_EMBEDDINGS_AND_EXPERIMENTAL_CONTROLS
+            opts.api_version != API_VERSION_WITH_EMBEDDINGS_AND_EXPERIMENTAL_CONTROLS
+            or opts.model != MODEL_ID_WITH_EMBEDDINGS_AND_EXPERIMENTAL_CONTROLS
         ):
             logger.warning(
                 "Cartesia model or API version does not support speed and emotion controls",
                 extra={
-                    "model": self._opts.model,
-                    "speed": self._opts.speed,
-                    "emotion": self._opts.emotion,
+                    "model": opts.model,
+                    "speed": opts.speed,
+                    "emotion": opts.emotion,
                     "supported_model": MODEL_ID_WITH_EMBEDDINGS_AND_EXPERIMENTAL_CONTROLS,
                     "supported_api_version": API_VERSION_WITH_EMBEDDINGS_AND_EXPERIMENTAL_CONTROLS,
                 },
             )
 
-        if self._opts.pronunciation_dict_id and not _is_sonic_3(self._opts.model):
+        if opts.pronunciation_dict_id and not _is_sonic_3(opts.model):
             logger.warning(
                 "pronunciation_dict_id is only supported for sonic-3 models",
                 extra={
-                    "model": self._opts.model,
-                    "pronunciation_dict_id": self._opts.pronunciation_dict_id,
+                    "model": opts.model,
+                    "pronunciation_dict_id": opts.pronunciation_dict_id,
                 },
             )
 
