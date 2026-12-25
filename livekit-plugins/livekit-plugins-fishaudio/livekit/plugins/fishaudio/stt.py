@@ -34,6 +34,7 @@ from livekit.agents.voice.events import (
     AgentState,
     AgentStateChangedEvent,
     ConversationItemAddedEvent,
+    FunctionToolsExecutedEvent,
 )
 from livekit.agents.voice.io import TimedString
 
@@ -293,6 +294,7 @@ class STT(stt.STT):
     async def aclose(self) -> None:
         if self._agent_session is not None:
             self._agent_session.off("agent_state_changed", self._on_agent_state_changed)
+            self._agent_session.off("function_tools_executed", self._on_function_tools_executed)
             self._agent_session = None
             self._agent_replying = False
             self._agent_speaking = False
@@ -331,11 +333,19 @@ class STT(stt.STT):
             return
         self._agent_session = session
         session.on("agent_state_changed", self._on_agent_state_changed)
+        session.on("function_tools_executed", self._on_function_tools_executed)
         self._update_agent_state(session, session.agent_state)
 
     def _on_agent_state_changed(self, ev: AgentStateChangedEvent) -> None:
         if self._agent_session is not None:
             self._update_agent_state(self._agent_session, ev.new_state)
+
+    def _on_function_tools_executed(self, ev: FunctionToolsExecutedEvent) -> None:
+        # The agent stays "thinking" from the tool call to the reply that uses its result, so
+        # that reply has no state change of its own.
+        session = self._agent_session
+        if session is not None and session.agent_state == "thinking" and ev.has_tool_reply:
+            self._update_agent_state(session, "thinking")
 
     def _update_agent_state(self, session: AgentSession, state: AgentState) -> None:
         self._held_speech = None

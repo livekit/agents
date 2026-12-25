@@ -17,8 +17,9 @@ from livekit.agents import (
     APIStatusError,
     JobContext,
     TurnHandlingOptions,
+    function_tool,
 )
-from livekit.agents.llm import ChatMessage
+from livekit.agents.llm import ChatMessage, FunctionToolCall
 from livekit.agents.stt import FallbackAdapter, SpeechEvent, SpeechEventType
 from livekit.agents.testing import fake_job_context
 from livekit.agents.utils.aio.channel import ChanEmpty
@@ -858,9 +859,15 @@ async def test_a_reply_paused_by_the_vad_is_still_in_progress(job: JobContext, a
 
 
 async def _start_llm_session(
-    server: FishServer, *, ttft: float, reply: str = "Sure.", **stt_options
+    server: FishServer,
+    *,
+    ttft: float = 0.5,
+    reply: str = "Sure.",
+    llm: FakeLLM | None = None,
+    agent: Agent | None = None,
+    **stt_options,
 ) -> tuple[AgentSession, FishSocket]:
-    llm = FakeLLM(
+    llm = llm or FakeLLM(
         fake_responses=[
             FakeLLMResponse(input="Book a table.", content=reply, ttft=ttft, duration=ttft)
         ]
@@ -875,7 +882,7 @@ async def _start_llm_session(
     )
     session.input.audio = FakeAudioInput()
     session.output.audio = FakeAudioOutput()
-    await session.start(Agent(instructions=""), record=False)
+    await session.start(agent or Agent(instructions=""), record=False)
     await wait_until(lambda: len(server.sockets) == 1 and server.sockets[0].sent)
     return session, server.sockets[0]
 
@@ -1143,4 +1150,51 @@ async def test_the_last_words_before_a_handoff_to_another_stt_are_speech(job: Jo
     await asyncio.sleep(0.1)
     assert _flags(ws) == [True]
     await goodbye
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_the_reply_after_a_slow_tool_counts_as_speech(job: JobContext):
+    @function_tool
+    async def look_up() -> str:
+        await asyncio.sleep(4.0)
+        flags_during_tool.extend(_flags(ws))
+        return "A table is free."
+
+    flags_during_tool: list[bool] = []
+
+    call = FunctionToolCall(name="look_up", arguments="{}", call_id="1")
+    llm = FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(
+                input="Book a table.",
+                content="Let me look.",
+                ttft=0.1,
+                duration=0.1,
+                tool_calls=[call],
+            ),
+            FakeLLMResponse(input="A table is free.", content="Done.", ttft=1.0, duration=1.0),
+        ]
+    )
+    session, ws = await _start_llm_session(
+        FishServer(), llm=llm, agent=Agent(instructions="", tools=[look_up])
+    )
+    tools_done = asyncio.Event()
+    session.on("function_tools_executed", lambda _: tools_done.set())
+    replies = []
+    session.on("speech_created", lambda ev: replies.append(ev.speech_handle))
+
+    await _user_says(ws, "Book a table.", turn_index=0, acknowledges=False)
+    await tools_done.wait()
+    assert flags_during_tool == [True, False]
+
+    # the agent has the result and prepares the second part of its reply
+    await asyncio.sleep(0.3)
+    assert session.agent_state == "thinking"
+    assert _flags(ws) == [True, False, True]
+
+    await _user_says(ws, "Mm-hm.", turn_index=1, acknowledges=True)
+    await replies[0]
+    assert len(replies) == 1 and not replies[0].interrupted
+    await wait_until(lambda: _flags(ws) == [True, False, True, False])
     await session.aclose()
