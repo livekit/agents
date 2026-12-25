@@ -194,7 +194,7 @@ async def test_flushed_is_a_noop_before_speech_metadata():
 # --- warning logging (DG-4c, DG-5) ---------------------------------------------------
 
 
-async def test_warning_logs_description_and_code(caplog):
+async def test_warning_logs_redactable_description_and_code(caplog):
     ws = _FakeWS(
         [
             _FakeMsg.text(
@@ -210,11 +210,12 @@ async def test_warning_logs_description_and_code(caplog):
     stream = _make_stream(ws)
     emitter = _FakeEmitter()
 
-    with caplog.at_level(logging.WARNING, logger="livekit.plugins.deepgram"):
+    with caplog.at_level(logging.DEBUG, logger="livekit.plugins.deepgram"):
         await asyncio.wait_for(stream._run_ws(_FakeWordStream(["hi"]), emitter), timeout=5.0)
 
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert any("No active speech detected" in m and "NO_ACTIVE_SPEECH" in m for m in warnings)
+    warning = next(r for r in caplog.records if r.getMessage() == "Deepgram TTS returned a warning")
+    assert warning.warning_code == "NO_ACTIVE_SPEECH"
+    assert getattr(warning, "lk.pii.error") == "No active speech detected"
 
 
 # --- encoding / mime type (DG-2, DG-3) -----------------------------------------------

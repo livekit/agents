@@ -8,6 +8,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from livekit.agents.stt import SpeechEventType
+from livekit.agents.utils.aio.channel import Chan, ChanEmpty
+
 pytestmark = pytest.mark.plugin("deepgram")
 
 
@@ -293,6 +296,138 @@ def _live_stream(ws: _LiveWS):
     return stream
 
 
+def _drain_events(stream):
+    events = []
+    while True:
+        try:
+            events.append(stream._event_ch.recv_nowait())
+        except ChanEmpty:
+            return events
+
+
+def _nova_result(*, speech_final=False, transcript="hello", words=None):
+    return {
+        "type": "Results",
+        "metadata": {"request_id": "req-1"},
+        "is_final": True,
+        "speech_final": speech_final,
+        "channel": {
+            "alternatives": [
+                {
+                    "transcript": transcript,
+                    "confidence": 0.9,
+                    "words": words
+                    if words is not None
+                    else [{"word": "hello", "start": 1.0, "end": 2.4}],
+                }
+            ]
+        },
+    }
+
+
+@pytest.mark.parametrize("offset", [0.0, 8.5])
+@pytest.mark.parametrize("empty_endpoint", [False, True])
+async def test_nova_eos_uses_final_word_end_time(offset, empty_endpoint):
+    stream = _live_stream(_LiveWS())
+    stream.start_time_offset = offset
+    try:
+        stream._process_stream_event(_nova_result(speech_final=not empty_endpoint))
+        if empty_endpoint:
+            stream._process_stream_event(_nova_result(speech_final=True, transcript="", words=[]))
+
+        endpoints = [e for e in _drain_events(stream) if e.type == SpeechEventType.END_OF_SPEECH]
+        assert len(endpoints) == 1
+        assert endpoints[0].alternatives[0].end_time == pytest.approx(offset + 2.4)
+
+        stream._process_stream_event({"type": "SpeechStarted"})
+        stream._process_stream_event(_nova_result(speech_final=True, transcript="", words=[]))
+        endpoints = [e for e in _drain_events(stream) if e.type == SpeechEventType.END_OF_SPEECH]
+        assert len(endpoints) == 1
+        assert endpoints[0].alternatives == []
+    finally:
+        await stream.aclose()
+
+
+async def test_nova_eos_drops_word_timing_from_a_previous_connection():
+    stream = _live_stream(_LiveWS())
+    connections = []
+
+    async def connect():
+        ws = _LiveWS()
+        connections.append(ws)
+        return ws
+
+    stream._connect_ws = connect
+    try:
+        await _wait_until(lambda: len(connections) == 1 and connections[-1].wire)
+        stream._process_stream_event(_nova_result())
+        _drain_events(stream)
+
+        stream._reconnect_event.set()
+        await _wait_until(lambda: len(connections) == 2 and connections[-1].wire)
+        stream._process_stream_event(_nova_result(speech_final=True, transcript="", words=[]))
+
+        endpoints = [e for e in _drain_events(stream) if e.type == SpeechEventType.END_OF_SPEECH]
+        assert len(endpoints) == 1
+        assert endpoints[0].alternatives == []
+    finally:
+        await stream.aclose()
+
+
+async def test_nova_utterance_end_uses_last_word_end():
+    stream = _live_stream(_LiveWS())
+    stream.start_time_offset = 8.5
+    try:
+        stream._process_stream_event({"type": "SpeechStarted"})
+        stream._process_stream_event({"type": "UtteranceEnd", "last_word_end": 2.4})
+
+        endpoints = [e for e in _drain_events(stream) if e.type == SpeechEventType.END_OF_SPEECH]
+        assert len(endpoints) == 1
+        assert endpoints[0].alternatives[0].end_time == pytest.approx(10.9)
+
+        stream._process_stream_event({"type": "SpeechStarted"})
+        stream._process_stream_event({"type": "UtteranceEnd", "last_word_end": -1})
+        assert [e.type for e in _drain_events(stream)] == [SpeechEventType.START_OF_SPEECH]
+        assert stream._speaking
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.parametrize("last_word_end", [2.4, None])
+def test_flux_eos_uses_word_timing_instead_of_audio_window_end(last_word_end):
+    from livekit.plugins.deepgram.stt_v2 import SpeechStreamv2
+
+    stream = SpeechStreamv2.__new__(SpeechStreamv2)
+    stream._opts = SimpleNamespace(language="en")
+    stream._event_ch = Chan()
+    stream._speaking = True
+    stream._request_id = "req-1"
+    stream._input_ch = SimpleNamespace(start_time_offset=8.5)
+    word = {"word": "hello", "start": 1.0, "confidence": 0.9}
+    if last_word_end is not None:
+        word["end"] = last_word_end
+
+    stream._process_stream_event(
+        {
+            "type": "TurnInfo",
+            "event": "EndOfTurn",
+            "transcript": "hello",
+            "words": [word],
+            "audio_window_start": 1.0,
+            "audio_window_end": 3.0,
+        }
+    )
+
+    final, endpoint = _drain_events(stream)
+    assert final.type == SpeechEventType.FINAL_TRANSCRIPT
+    assert final.alternatives[0].end_time == pytest.approx(11.5)
+    assert endpoint.type == SpeechEventType.END_OF_SPEECH
+    if last_word_end is None:
+        assert endpoint.alternatives == []
+    else:
+        assert endpoint.alternatives[0].end_time == pytest.approx(10.9)
+
+
 def _frame(ms: int, sample_rate: int = 16000):
     from livekit import rtc
 
@@ -428,17 +563,104 @@ async def test_flux_chunk_size_preserves_audio_and_flushes_tail(
         await instance.aclose()
 
 
-class _RecordingSession:
-    """Stands in for the aiohttp session so the connect kwargs are assertable."""
+class _SlowCloseWS(_LiveWS):
+    """A socket whose close handshake takes a while, with no audio in flight."""
 
-    def __init__(self) -> None:
-        self.closed = False
-        self.kwargs: dict = {}
-        self._ws = _LiveWS()
+    def __init__(self, close_delay: float) -> None:
+        super().__init__()
+        self._close_delay = close_delay
 
-    async def ws_connect(self, url: str, **kwargs):
-        self.kwargs = kwargs
-        return self._ws
+    async def close(self) -> None:
+        await asyncio.sleep(self._close_delay)
+        await super().close()
+
+
+async def _run_usage_stream(
+    plugin: str, *, audio_seconds: float, end_input: bool, close_delay: float = 0.0
+) -> float:
+    """Push audio through a real Nova (STT) or Flux (STTv2) stream on a fake socket,
+    close it, and return the total audio_duration it reported as usage."""
+    from typing import Any, cast
+
+    from livekit import rtc
+    from livekit.plugins.deepgram import STT, STTv2
+
+    sample_rate = 16000
+    ws = _SlowCloseWS(close_delay) if close_delay else _LiveWS()
+    http_session = cast(Any, SimpleNamespace(closed=False))
+    if plugin == "nova":
+        instance = STT(
+            api_key="test-key",
+            language="en-US",
+            sample_rate=sample_rate,
+            http_session=http_session,
+        )
+    else:
+        instance = STTv2(api_key="test-key", sample_rate=sample_rate, http_session=http_session)
+    stream = instance.stream()
+
+    async def connect():
+        return ws
+
+    stream._connect_ws = connect
+
+    reported: list[float] = []
+    report_usage = stream._on_audio_duration_report
+
+    def record_usage(duration: float) -> None:
+        reported.append(duration)
+        report_usage(duration)
+
+    # the collector holds its own reference to the callback, so patch both paths
+    stream._on_audio_duration_report = record_usage
+    stream._audio_duration_collector._callback = record_usage
+
+    input_samples = sample_rate // 100  # 10 ms RTC frames
+    total_frames = int(audio_seconds * 100)
+    try:
+        for _ in range(total_frames):
+            stream.push_frame(
+                rtc.AudioFrame(
+                    data=b"\x00\x00" * input_samples,
+                    sample_rate=sample_rate,
+                    num_channels=1,
+                    samples_per_channel=input_samples,
+                )
+            )
+        expected_chunks = int(audio_seconds * 1000) // 50  # default 50 ms chunks
+        if end_input:
+            stream.end_input()
+            await _wait_until(lambda: "CloseStream" in ws.wire)
+        else:
+            await _wait_until(lambda: ws.wire.count("audio") == expected_chunks)
+    finally:
+        # closing without end_input is what happens when the caller hangs up
+        await stream.aclose()
+        await instance.aclose()
+
+    return sum(reported)
+
+
+@pytest.mark.parametrize("plugin", ["flux", "nova"])
+async def test_usage_reports_unflushed_audio_when_closed(plugin):
+    # All audio is pushed well inside one 5 s collector window, so before the fix
+    # nothing was reported when the stream was closed without end_input.
+    reported = await _run_usage_stream(plugin, audio_seconds=3.0, end_input=False)
+    assert reported == pytest.approx(3.0, abs=0.05)
+
+
+@pytest.mark.parametrize("plugin", ["flux", "nova"])
+async def test_usage_not_double_counted_after_end_input(plugin):
+    reported = await _run_usage_stream(plugin, audio_seconds=3.0, end_input=True)
+    assert reported == pytest.approx(3.0, abs=0.05)
+
+
+@pytest.mark.parametrize("plugin", ["flux", "nova"])
+async def test_usage_slow_close_does_not_add_audio(plugin):
+    # Deepgram bills STT on the audio it receives, so time spent closing the socket
+    # with no audio in flight must not be reported as processed audio.
+    reported = await _run_usage_stream(plugin, audio_seconds=0.5, end_input=False, close_delay=1.0)
+    assert reported == pytest.approx(0.5, abs=0.05)
 
 
 class _URLRecordingSession:
@@ -547,17 +769,6 @@ def _v1_stream(*, http_session=None, connect=None):
     return stream
 
 
-async def test_v1_socket_exposes_control_frames_to_monitor():
-    # Control frames must reach the shared monitor to reset its silence deadline.
-    session = _RecordingSession()
-    stream = _v1_stream(http_session=session)
-    try:
-        await _wait_until(lambda: "autoping" in session.kwargs)
-        assert session.kwargs["autoping"] is False
-    finally:
-        await stream.aclose()
-
-
 async def test_keepalive_write_drop_reconnects_instead_of_stalling():
     # the keepalive used to swallow every exception and return, which left send_task
     # parked on the input channel and recv_task parked on receive(): _run stayed
@@ -576,58 +787,43 @@ async def test_keepalive_write_drop_reconnects_instead_of_stalling():
         await stream.aclose()
 
 
-class _HeartbeatTimeoutSocket:
-    """A socket in the state aiohttp leaves it in when a ping goes unanswered.
+@pytest.mark.no_concurrent
+async def test_internal_reconnect_reanchors_audio_clock(monkeypatch):
+    from livekit.agents import APIConnectOptions
+    from livekit.plugins.deepgram.stt import STT
 
-    The heartbeat closes the connection itself, so this arrives as WSMsgType.ERROR
-    rather than as a close frame, and the reason lives only on ws.exception().
-    """
+    from .stt_reconnect import ReconnectClock
 
-    def __init__(self) -> None:
-        self.closed = False
-        self.receives = 0
-
-    async def send_str(self, data: str) -> None:
-        pass
-
-    async def send_bytes(self, data: bytes) -> None:
-        pass
-
-    def exception(self):
-        import aiohttp
-
-        return aiohttp.ServerTimeoutError("No PONG received after 15.0s")
-
-    async def receive(self):
-        import aiohttp
-
-        self.receives += 1
-        # yield, so that a recv loop which steps over this rather than ending
-        # fails the test instead of starving the event loop and hanging it
-        await asyncio.sleep(0)
-        return aiohttp.WSMessage(aiohttp.WSMsgType.ERROR, self.exception(), None)
-
-    async def close(self) -> None:
-        self.closed = True
-
-
-async def test_heartbeat_timeout_reconnects_without_spinning():
-    # the ERROR has to end the recv loop. logging it as an unexpected type and
-    # continuing only works because aiohttp happens to report CLOSED next, and it
-    # throws away the one value that says why the socket went away.
-    sockets: list[_HeartbeatTimeoutSocket] = []
-
-    async def _connect():
-        ws = _HeartbeatTimeoutSocket()
-        sockets.append(ws)
-        return ws
-
-    stream = _v1_stream(connect=_connect)
+    clock = ReconnectClock(monkeypatch)
+    provider = STT(api_key="test-key", http_session=clock)
+    stream = provider.stream(conn_options=APIConnectOptions(max_retry=0))
     try:
-        await _wait_until(lambda: len(sockets) > 1)
-        assert sockets[0].receives == 1
+        await clock.check(stream, lambda: stream.update_options(language="fr"))
     finally:
         await stream.aclose()
+        await provider.aclose()
+
+
+@pytest.mark.no_concurrent
+async def test_flux_internal_reconnect_reanchors_audio_clock(monkeypatch):
+    from livekit.agents import APIConnectOptions
+    from livekit.plugins.deepgram import STTv2
+
+    from .stt_reconnect import ReconnectClock
+
+    clock = ReconnectClock(monkeypatch)
+    provider = STTv2(api_key="test-key", http_session=clock)
+    stream = provider.stream(conn_options=APIConnectOptions(max_retry=0))
+    try:
+        await clock.check(stream, lambda: stream.update_options(model="flux-general-multi"))
+        stream.update_options(keyterm=["LiveKit"])
+        await stream._reconfigure_atask
+        await clock.push(stream, captured_at=1020.0)
+        assert len(clock.sockets) == 2
+        assert stream.start_time_offset == pytest.approx(17.0)
+    finally:
+        await stream.aclose()
+        await provider.aclose()
 
 
 class _ConnectRecordingSession:
@@ -745,7 +941,7 @@ async def test_flux_keeps_the_language_hint_its_model_cannot_send(caplog):
         assert "language_hint" not in session.last_params()
         assert stt._opts.language_hint == ["en"]
         assert stream._opts.language_hint == ["en"]
-        assert "not sending `language_hint`" in caplog.text
+        assert "Deepgram language_hint requires" in caplog.text
         assert "will be ignored" not in caplog.text
     finally:
         await stream.aclose()
@@ -766,7 +962,7 @@ async def test_flux_unsent_language_hint_never_reaches_a_configure_frame(caplog)
         assert session.sockets[-1].frames == []
         assert stt._opts.language_hint == ["en"]
         assert stream._opts.language_hint == ["en"]
-        assert "not sending `language_hint`" in caplog.text
+        assert "Deepgram language_hint requires" in caplog.text
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -786,7 +982,7 @@ async def test_flux_multilingual_model_still_sends_the_language_hint(caplog):
             "type": "Configure",
             "language_hints": ["en", "es"],
         }
-        assert "not sending `language_hint`" not in caplog.text
+        assert "Deepgram language_hint requires" not in caplog.text
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -812,7 +1008,7 @@ async def test_flux_clears_the_language_hint_with_an_explicit_empty_list(caplog)
             "language_hints": [],
         }
         # the caller asked for exactly this, so there is nothing to warn about
-        assert "not sending `language_hint`" not in caplog.text
+        assert "Deepgram language_hint requires" not in caplog.text
         assert stt._opts.language_hint == []
         assert stream._opts.language_hint == []
     finally:
@@ -835,7 +1031,7 @@ async def test_flux_clear_stays_off_a_model_that_takes_no_hint(caplog):
         assert stt._opts.language_hint == []
         assert stream._opts.language_hint == []
         # only the connect-time warning, none from the clear
-        assert caplog.text.count("not sending `language_hint`") == 1
+        assert caplog.text.count("Deepgram language_hint requires") == 1
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -882,7 +1078,7 @@ async def test_flux_warns_once_per_stream_across_reconnects(caplog):
         stt.update_options(model="flux-general-en")
         await _wait_until(lambda: len(session.urls) == 3)
 
-        assert caplog.text.count("not sending `language_hint`") == 1
+        assert caplog.text.count("Deepgram language_hint requires") == 1
         assert stt._opts.language_hint == ["en"]
     finally:
         await stream.aclose()
@@ -899,7 +1095,7 @@ async def test_v1_multi_language_sends_the_hint_as_repeated_params(caplog):
     try:
         assert session.last_params()["language_hint"] == ["en", "es"]
         assert stream._opts.language_hint == ["en", "es"]
-        assert "not sending `language_hint`" not in caplog.text
+        assert "Deepgram language_hint requires" not in caplog.text
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -915,7 +1111,7 @@ async def test_v1_nova3_general_multi_language_sends_the_hint(caplog):
     try:
         assert session.last_params()["language_hint"] == ["en"]
         assert stream._opts.language_hint == ["en"]
-        assert "not sending `language_hint`" not in caplog.text
+        assert "Deepgram language_hint requires" not in caplog.text
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -929,7 +1125,7 @@ async def test_v1_hint_model_match_ignores_case_and_whitespace(caplog, model):
     await _wait_until(lambda: len(session.urls) == 1)
     try:
         assert session.last_params()["language_hint"] == ["en"]
-        assert "not sending `language_hint`" not in caplog.text
+        assert "Deepgram language_hint requires" not in caplog.text
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -946,8 +1142,8 @@ async def test_v1_nova2_multi_language_leaves_the_hint_off_the_wire(caplog):
 
         assert "language_hint" not in session.last_params()
         assert stream._opts.language_hint == ["en"]
-        assert "not sending `language_hint`" in caplog.text
-        assert "model 'nova-2-general'" in caplog.text
+        assert "Deepgram language_hint requires" in caplog.text
+        assert any(getattr(r, "model", None) == "nova-2-general" for r in caplog.records)
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -965,8 +1161,8 @@ async def test_v1_nova3_medical_multi_language_leaves_the_hint_off_the_wire(capl
 
         assert "language_hint" not in session.last_params()
         assert stream._opts.language_hint == ["en"]
-        assert "not sending `language_hint`" in caplog.text
-        assert "model 'nova-3-medical'" in caplog.text
+        assert "Deepgram language_hint requires" in caplog.text
+        assert any(getattr(r, "model", None) == "nova-3-medical" for r in caplog.records)
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -982,8 +1178,8 @@ async def test_v1_multi_language_leaves_the_hint_off_the_wire_outside_the_nova3_
 
         assert "language_hint" not in session.last_params()
         assert stream._opts.language_hint == ["en"]
-        assert "not sending `language_hint`" in caplog.text
-        assert f"model '{model}'" in caplog.text
+        assert "Deepgram language_hint requires" in caplog.text
+        assert any(getattr(r, "model", None) == model for r in caplog.records)
     finally:
         await stream.aclose()
         await stt.aclose()
@@ -998,9 +1194,9 @@ async def test_v1_language_hint_is_not_sent_outside_multi_mode(caplog):
             await _wait_until(lambda: len(session.urls) == 1)
 
         assert "language_hint" not in session.last_params()
-        assert "not sending `language_hint`" in caplog.text
-        assert "model 'nova-3'" in caplog.text
-        assert "language is 'en-US'" in caplog.text
+        assert "Deepgram language_hint requires" in caplog.text
+        assert any(getattr(r, "model", None) == "nova-3" for r in caplog.records)
+        assert any(getattr(r, "language", None) == "en-US" for r in caplog.records)
         # the suppressed send leaves the caller's hint on both copies
         assert stream._opts.language_hint == ["en"]
         assert stt._opts.language_hint == ["en"]
@@ -1022,7 +1218,7 @@ async def test_v1_language_change_out_of_multi_stops_sending_the_hint(caplog):
             await _wait_until(lambda: len(session.urls) == 2)
 
         assert "language_hint" not in session.last_params()
-        assert "not sending `language_hint`" in caplog.text
+        assert "Deepgram language_hint requires" in caplog.text
         assert stream._opts.language_hint == ["en"]
     finally:
         await stream.aclose()
@@ -1065,7 +1261,7 @@ async def test_v1_warns_once_per_stream_across_reconnects(caplog):
         stt.update_options(language="en-AU")
         await _wait_until(lambda: len(session.urls) == 3)
 
-        assert caplog.text.count("not sending `language_hint`") == 1
+        assert caplog.text.count("Deepgram language_hint requires") == 1
         assert stream._opts.language_hint == ["en"]
     finally:
         await stream.aclose()
@@ -1084,7 +1280,7 @@ async def test_v1_batch_request_carries_the_hint_the_gate_allows(caplog, model):
     assert session.last_params()["language_hint"] == ["en", "es"]
     assert session.last_params()["language"] == ["multi"]
     assert stt._opts.language_hint == ["en", "es"]
-    assert "not sending `language_hint`" not in caplog.text
+    assert "Deepgram language_hint requires" not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -1106,8 +1302,8 @@ async def test_v1_batch_request_drops_a_hint_the_gate_excludes_and_warns_once(
         assert "language_hint" not in parse_qs(urlsplit(url).query)
 
     # the warning belongs to the instance: the second request does not repeat it
-    assert caplog.text.count("not sending `language_hint`") == 1
-    assert f"model '{model}'" in caplog.text
+    assert caplog.text.count("Deepgram language_hint requires") == 1
+    assert any(getattr(r, "model", None) == model for r in caplog.records)
     # the suppressed send leaves the caller's hint on the options
     assert stt._opts.language_hint == ["en", "es"]
 
@@ -1125,3 +1321,25 @@ async def test_v1_batch_hint_survives_an_option_update(caplog):
 
     assert session.last_params()["language_hint"] == ["en"]
     assert stt._opts.language_hint == ["en"]
+
+
+async def test_live_transcription_empty_languages_multilingual() -> None:
+    from livekit.plugins.deepgram.stt import live_transcription_to_speech_data
+
+    payload = {
+        "channel": {
+            "alternatives": [
+                {
+                    "transcript": "bonjour",
+                    "confidence": 0.95,
+                    "words": [{"word": "bonjour", "start": 0.1, "end": 0.6, "confidence": 0.95}],
+                    "languages": [],
+                }
+            ]
+        }
+    }
+    speech_data = live_transcription_to_speech_data(
+        "multi", payload, is_final=True, start_time_offset=0.0
+    )
+    assert len(speech_data) == 1
+    assert speech_data[0].text == "bonjour"

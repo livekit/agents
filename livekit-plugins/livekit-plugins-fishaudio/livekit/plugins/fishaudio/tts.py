@@ -14,6 +14,7 @@ from livekit.agents import (
     APIConnectOptions,
     APIStatusError,
     APITimeoutError,
+    LanguageCode,
     tokenize,
     tts,
     utils,
@@ -25,7 +26,7 @@ from .log import logger
 from .models import LatencyMode, MP3Bitrate, OpusBitrate, OutputFormat, TTSModels
 from .version import __version__
 
-DEFAULT_MODEL: TTSModels = "s2.1-pro"
+DEFAULT_MODEL: TTSModels = "s3-pro"
 DEFAULT_VOICE_ID = "933563129e564b19a115bedd57b7406a"
 DEFAULT_BASE_URL = "https://api.fish.audio"
 NUM_CHANNELS = 1
@@ -40,6 +41,11 @@ _DEFAULT_SAMPLE_RATE: dict[OutputFormat, int] = {
     "mp3": 32000,
 }
 
+# How the texts of the `error` events that refuse a request start, as captured from the service:
+# "Invalid sample rate ...", "Reference not found", "reference_id must be ...". Fish refuses the
+# same request again, so these are not retried.
+_REFUSED_REQUEST_PREFIXES = ("Invalid ", "Reference ", "reference_id ")
+
 
 @dataclass
 class _TTSOptions:
@@ -47,6 +53,7 @@ class _TTSOptions:
     output_format: OutputFormat
     sample_rate: int
     voice_id: NotGivenOr[str]
+    language: NotGivenOr[LanguageCode]
     base_url: str
     api_key: str
     latency_mode: LatencyMode
@@ -78,6 +85,7 @@ class TTS(tts.TTS):
         api_key: NotGivenOr[str] = NOT_GIVEN,
         model: TTSModels | str = DEFAULT_MODEL,
         voice_id: NotGivenOr[str] = DEFAULT_VOICE_ID,
+        language: NotGivenOr[str] = NOT_GIVEN,
         output_format: OutputFormat = "wav",
         sample_rate: NotGivenOr[int] = NOT_GIVEN,
         base_url: NotGivenOr[str] = NOT_GIVEN,
@@ -107,9 +115,13 @@ class TTS(tts.TTS):
         Args:
             api_key (NotGivenOr[str]): Fish Audio API key. Reads ``FISH_API_KEY`` if unset.
             model (TTSModels | str): TTS model to use: ``"s1"``, ``"s2-pro"``, ``"s2.1-pro"``,
-                or ``"drama-3"``. Defaults to ``"s2.1-pro"``.
+                ``"s3-pro"``, or ``"drama-3"``. Defaults to ``"s3-pro"``.
             voice_id (NotGivenOr[str]): Voice model ID. Fish Audio's API refers to this
                 as ``reference_id``; it's the same value either way.
+            language (NotGivenOr[str]): Language of the input text, as a BCP-47 tag such as
+                ``"en"`` or ``"es-MX"``. Fish uses it when normalizing numbers, dates and
+                abbreviations; it doesn't change the voice or accent. Unset detects the
+                language from the text.
             output_format (OutputFormat): Audio output format. Defaults to ``"wav"``.
             sample_rate (int): Audio sample rate in Hz.
             base_url (NotGivenOr[str]): Custom base URL. Defaults to ``https://api.fish.audio``.
@@ -196,6 +208,7 @@ class TTS(tts.TTS):
             output_format=output_format,
             sample_rate=resolved_sample_rate,
             voice_id=voice_id,
+            language=LanguageCode(language) if is_given(language) else NOT_GIVEN,
             base_url=base_url if is_given(base_url) else DEFAULT_BASE_URL,
             api_key=fish_api_key,
             latency_mode=latency_mode,
@@ -282,6 +295,7 @@ class TTS(tts.TTS):
         *,
         model: NotGivenOr[TTSModels | str] = NOT_GIVEN,
         voice_id: NotGivenOr[str] = NOT_GIVEN,
+        language: NotGivenOr[str] = NOT_GIVEN,
         latency_mode: NotGivenOr[LatencyMode] = NOT_GIVEN,
         chunk_length: NotGivenOr[int] = NOT_GIVEN,
         speed: NotGivenOr[float] = NOT_GIVEN,
@@ -309,6 +323,8 @@ class TTS(tts.TTS):
                 self._opts.normalize_loudness = NOT_GIVEN
         if is_given(voice_id):
             self._opts.voice_id = voice_id
+        if is_given(language):
+            self._opts.language = LanguageCode(language)
         if is_given(latency_mode):
             self._opts.latency_mode = latency_mode
         if is_given(chunk_length):
@@ -413,6 +429,8 @@ def _build_tts_request(opts: _TTSOptions, *, text: str = "") -> dict[str, Any]:
         # every synthesis request runs with the quality guard enabled.
         "features": ["quality-guard"],
     }
+    if is_given(opts.language):
+        request["language"] = opts.language
     # Generation-tuning fields have no plugin default: they are omitted unless
     # set so Fish's server-side defaults stay in effect.
     if is_given(opts.max_new_tokens):
@@ -570,7 +588,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                     )
 
                 if msg.type != aiohttp.WSMsgType.BINARY:
-                    logger.debug("unexpected Fish Audio message type %s", msg.type)
+                    logger.debug(
+                        "ignored an unexpected Fish Audio message", extra={"message_type": msg.type}
+                    )
                     continue
 
                 data = msgpack.unpackb(msg.data, raw=False)
@@ -589,6 +609,23 @@ class SynthesizeStream(tts.SynthesizeStream):
                             body=str(data),
                         )
                     break
+                elif event == "error":
+                    # Fish ends a session it cannot start or continue with an `error` event, for
+                    # example for a voice that does not exist. No `finish` follows it.
+                    detail = data.get("error")
+                    if not isinstance(detail, str):
+                        detail = ""
+                    raise APIStatusError(
+                        f"Fish Audio TTS reported an error: {detail}"
+                        if detail
+                        else "Fish Audio TTS reported an error",
+                        status_code=-1,
+                        request_id=None,
+                        body=str(data),
+                        # A refused request is not retried. Anything else is, like a dropped
+                        # connection: a concurrency refusal or a failure on Fish's side can pass.
+                        retryable=not detail.startswith(_REFUSED_REQUEST_PREFIXES),
+                    )
                 else:
                     logger.debug("unknown Fish Audio event", extra={"lk.pii.data": data})
 

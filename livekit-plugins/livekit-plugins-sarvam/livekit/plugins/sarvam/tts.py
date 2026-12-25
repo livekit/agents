@@ -29,6 +29,7 @@ import platform
 import re
 import weakref
 from dataclasses import dataclass, replace
+from typing import Any
 
 import aiohttp
 import numpy as np
@@ -45,6 +46,7 @@ from livekit.agents import (
     tts,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE, ATTR_LK_ERROR
 
 from .log import logger
 from .models import (
@@ -74,10 +76,6 @@ SARVAM_TTS_WS_URL = "wss://api.sarvam.ai/text-to-speech/ws"
 #    pooled connections.
 _WS_HEARTBEAT_INTERVAL: float = 20.0
 _KEEPALIVE_INTERVAL: float = 30.0
-
-# bulbul:v4-flash rides the same pipeline as v3/v3-beta: temperature and the websocket
-# buffering knobs apply to all three.
-_V3_PIPELINE_MODELS = ("bulbul:v3", "bulbul:v3-beta", "bulbul:v4-flash")
 
 ALLOWED_OUTPUT_AUDIO_BITRATES: set[str] = {"32k", "64k", "96k", "128k", "192k"}
 ALLOWED_OUTPUT_AUDIO_CODECS: set[str] = {
@@ -176,24 +174,29 @@ class ConnectionState(enum.Enum):
 def validate_model_speaker_compatibility(model: str, speaker: str) -> bool:
     """Validate that the speaker is compatible with the model version."""
     if model not in MODEL_SPEAKER_COMPATIBILITY:
-        logger.warning(f"Unknown model '{model}', skipping compatibility check")
+        logger.warning(
+            "skipped compatibility check for an unknown Sarvam model", extra={"model": model}
+        )
         return True
 
     compatible_speakers = MODEL_SPEAKER_COMPATIBILITY[model]["all"]
     if speaker.lower() not in compatible_speakers:
         logger.error(
-            f"Speaker '{speaker}' is not compatible with model '{model}'. "
-            f"Compatible speakers for {model}: {', '.join(compatible_speakers)}"
+            "Sarvam model may reject this speaker; select a supported speaker",
+            extra={
+                "speaker": speaker,
+                "model": model,
+                "supported_speakers": ", ".join(compatible_speakers),
+            },
         )
         return False
     return True
 
 
-# Accepted [min, max] per synthesis parameter. bulbul:v4-flash is stricter than v2/v3.
+# Accepted [min, max] per synthesis parameter. bulbul:v4-flash is stricter than v3, and it is
+# the only model that applies pitch and loudness, so other models place no bound on them.
 _PARAM_BOUNDS: dict[str, tuple[float, float]] = {
-    "pitch": (-0.75, 0.75),
     "pace": (0.3, 3.0),
-    "loudness": (0.5, 2.0),
     "temperature": (0.01, 2.0),
 }
 _V4_PARAM_BOUNDS: dict[str, tuple[float, float]] = {
@@ -204,31 +207,80 @@ _V4_PARAM_BOUNDS: dict[str, tuple[float, float]] = {
 }
 
 
-def _param_bounds(model: str, param: str) -> tuple[float, float]:
-    """Accepted range for a synthesis parameter on the given model."""
-    return (_V4_PARAM_BOUNDS if model == "bulbul:v4-flash" else _PARAM_BOUNDS)[param]
+def _param_bounds(model: str, param: str) -> tuple[float, float] | None:
+    """Accepted range for a synthesis parameter on the given model, or None if it ignores it."""
+    return (_V4_PARAM_BOUNDS if model == "bulbul:v4-flash" else _PARAM_BOUNDS).get(param)
 
 
 def _validate_param(model: str, param: str, value: float) -> None:
     """Raise if a synthesis parameter is outside the range the model accepts."""
-    low, high = _param_bounds(model, param)
+    bounds = _param_bounds(model, param)
+    if bounds is None:
+        return
+    low, high = bounds
     if not low <= value <= high:
         raise ValueError(f"{param} must be between {low} and {high} for model '{model}'")
 
 
 def _clamp_pitch(model: str, pitch: float) -> float:
-    low, high = _param_bounds(model, "pitch")
+    bounds = _param_bounds(model, "pitch")
+    if bounds is None:
+        return pitch
+    low, high = bounds
     if not low <= pitch <= high:
         logger.warning(
-            "pitch value %.2f is outside the Sarvam API accepted range [%s, %s] for %s; "
-            "clamping to nearest bound. Please update your code.",
-            pitch,
-            low,
-            high,
-            model,
+            "clamped pitch to the range accepted by the Sarvam API",
+            extra={"pitch": pitch, "min_pitch": low, "max_pitch": high, "model": model},
         )
         return max(low, min(high, pitch))
     return pitch
+
+
+# Models removed from this plugin, mapped to the one to move to. They are still sent as
+# given rather than swapped, so the Sarvam API decides (it answers bulbul:v2 with a 400).
+_REMOVED_MODELS: dict[str, str] = {
+    "bulbul:v2": "bulbul:v4-flash",
+    "bulbul:v3-beta": "bulbul:v3",
+}
+
+# Arguments earlier versions accepted that no remaining model reads.
+_DEPRECATED_ARGS: dict[str, str] = {
+    "enable_cached_responses": "response caching was a bulbul:v2 feature",
+}
+
+
+def _check_deprecated_args(kwargs: dict[str, Any], *, caller: str) -> None:
+    """Warn about arguments no remaining model reads, and raise on unknown ones."""
+    for name, reason in _DEPRECATED_ARGS.items():
+        if name in kwargs:
+            logger.warning("ignoring a deprecated option", extra={"option": name, "reason": reason})
+
+    unknown = set(kwargs) - _DEPRECATED_ARGS.keys()
+    if unknown:
+        raise TypeError(
+            f"{caller}() got unexpected keyword argument(s): {', '.join(sorted(unknown))}"
+        )
+
+
+def _warn_if_removed(model: str) -> None:
+    replacement = _REMOVED_MODELS.get(model)
+    if replacement is not None:
+        logger.warning(
+            "Sarvam model is deprecated; use the replacement model",
+            extra={"model": model, "replacement_model": replacement},
+        )
+
+
+def _warn_ignored_v4_flash_args(model: str, **args: object) -> None:
+    """Warn about bulbul:v4-flash-only arguments the caller set for another model."""
+    if model == "bulbul:v4-flash":
+        return
+    for name, value in args.items():
+        if value is not None:
+            logger.warning(
+                "ignoring an option that requires the bulbul:v4-flash model",
+                extra={"option": name, "model": model},
+            )
 
 
 @dataclass
@@ -240,21 +292,20 @@ class SarvamTTSOptions:
         api_key: Sarvam.ai API key
         text: The text to synthesize (will be provided by stream adapter)
         speaker: Voice to use for synthesis
-        pitch: Voice pitch adjustment (-0.75 to 0.75; -0.5 to 0.5 for bulbul:v4-flash)
+        pitch: Voice pitch adjustment (-0.5 to 0.5), bulbul:v4-flash only
         pace: Speech rate multiplier (0.3 to 3.0; 0.5 to 2.0 for bulbul:v4-flash)
-        loudness: Volume multiplier (0.5 to 2.0; 0.1 to 2.5 for bulbul:v4-flash)
-        temperature: Sampling temperature (0.01 to 2.0; 0.01 to 1.0 for bulbul:v4-flash),
-            used for v3, v3-beta and v4-flash. bulbul:v4-flash accepts the value then
-            forces it to 0.6 server-side, so setting it there has no effect.
+        loudness: Volume multiplier (0.1 to 2.5), bulbul:v4-flash only
+        temperature: Sampling temperature (0.01 to 2.0; 0.01 to 1.0 for bulbul:v4-flash).
+            bulbul:v4-flash accepts the value then forces it to 0.6 server-side, so
+            setting it there has no effect.
         output_audio_bitrate: Output audio bitrate
         min_buffer_size: Minimum character length for flushing
         max_chunk_length: Maximum chunk length for sentence splitting
         speech_sample_rate: Audio sample rate (8000, 16000, 22050, 24000, 32000, 44100, or 48000;
             streaming bulbul:v4-flash is limited to 8000, 16000, 22050 or 24000)
-        enable_preprocessing: Whether to use text preprocessing (bulbul:v2 and bulbul:v4-flash;
-            bulbul:v4-flash forces it on server-side regardless of this value)
+        enable_preprocessing: Whether to use text preprocessing, bulbul:v4-flash only (which
+            forces it on server-side regardless of this value)
         dict_id: Custom pronunciation dictionary ID (bulbul:v3 and bulbul:v4-flash)
-        enable_cached_responses: Enable response caching beta feature (bulbul:v1/v2 only)
         model: The Sarvam TTS model to use
         base_url: API endpoint URL
         ws_url: WebSocket endpoint URL
@@ -274,9 +325,8 @@ class SarvamTTSOptions:
     max_chunk_length: int = 150
     speech_sample_rate: int = 22050  # Default 22050 Hz
     enable_preprocessing: bool = False
-    dict_id: str | None = None  # Custom pronunciation dictionary (bulbul:v3 only)
-    enable_cached_responses: bool | None = None  # Response caching beta (bulbul:v1/v2 only)
-    model: SarvamTTSModels | str = "bulbul:v2"  # Default to v2
+    dict_id: str | None = None  # Custom pronunciation dictionary
+    model: SarvamTTSModels | str = "bulbul:v3"
     base_url: str = SARVAM_TTS_BASE_URL
     ws_url: str = SARVAM_TTS_WS_URL
     word_tokenizer: tokenize.tokenizer.SentenceTokenizer | None = None
@@ -291,17 +341,12 @@ _V4_STREAM_OPUS_SAMPLE_RATES = (8000, 16000, 24000)
 
 def _model_extra_fields(opts: SarvamTTSOptions) -> dict[str, object]:
     """Model-specific fields shared by the REST body and the websocket config."""
-    extra: dict[str, object] = {}
-    if opts.model in ("bulbul:v2", "bulbul:v4-flash"):
+    extra: dict[str, object] = {"temperature": opts.temperature}
+    if opts.model == "bulbul:v4-flash":
         extra["pitch"] = opts.pitch
         extra["loudness"] = opts.loudness
         extra["enable_preprocessing"] = opts.enable_preprocessing
-    # v3 and v4 silently ignore caching, so it is only ever sent for v2
-    if opts.model == "bulbul:v2" and opts.enable_cached_responses is not None:
-        extra["enable_cached_responses"] = opts.enable_cached_responses
-    if opts.model in _V3_PIPELINE_MODELS:
-        extra["temperature"] = opts.temperature
-    if opts.model in ("bulbul:v3", "bulbul:v4-flash") and opts.dict_id is not None:
+    if opts.dict_id is not None:
         extra["dict_id"] = opts.dict_id
     return extra
 
@@ -360,30 +405,32 @@ class TTS(tts.TTS):
 
     Args:
         target_language_code: BCP-47 language code for supported Indian languages
-        model: Sarvam TTS model to use (bulbul:v2)
+        model: Sarvam TTS model to use (bulbul:v3 or bulbul:v4-flash)
         speaker: Voice to use for synthesis
         speech_sample_rate: Audio sample rate in Hz
         num_channels: Number of audio channels (Sarvam outputs mono)
-        pitch: Voice pitch adjustment (-0.75 to 0.75; -0.5 to 0.5 for bulbul:v4-flash) -
-            only supported in v2 and v4-flash
+        pitch: Voice pitch adjustment (-0.5 to 0.5, default 0.0). bulbul:v4-flash only;
+            other models log a warning and ignore it.
         pace: Speech rate multiplier (0.3 to 3.0; 0.5 to 2.0 for bulbul:v4-flash)
-        loudness: Volume multiplier (0.5 to 2.0; 0.1 to 2.5 for bulbul:v4-flash) -
-            only supported in v2 and v4-flash
-        temperature: Sampling temperature (0.01 to 2.0; 0.01 to 1.0 for bulbul:v4-flash),
-            only used in v3, v3-beta and v4-flash. bulbul:v4-flash accepts the value then
-            forces it to 0.6 server-side, so setting it there has no effect.
+        loudness: Volume multiplier (0.1 to 2.5, default 1.0). bulbul:v4-flash only;
+            other models log a warning and ignore it.
+        temperature: Sampling temperature (0.01 to 2.0; 0.01 to 1.0 for bulbul:v4-flash).
+            bulbul:v4-flash accepts the value then forces it to 0.6 server-side, so
+            setting it there has no effect.
         dict_id: Custom pronunciation dictionary ID (bulbul:v3 and bulbul:v4-flash)
-        enable_cached_responses: Enable response caching beta feature (bulbul:v1/v2 only)
         output_audio_bitrate: Output audio bitrate (default 128k)
         min_buffer_size: Minimum character length for flushing (30 to 200)
         max_chunk_length: Maximum chunk length for sentence splitting (50 to 500)
-        enable_preprocessing: Whether to use text preprocessing (bulbul:v4-flash forces it
-            on server-side regardless of this value)
+        enable_preprocessing: Whether to use text preprocessing (default False).
+            bulbul:v4-flash only, and it forces preprocessing on server-side regardless
+            of this value; other models log a warning and ignore it.
         api_key: Sarvam.ai API key (required)
         base_url: API endpoint URL
         ws_url: WebSocket endpoint URL
         http_session: Optional aiohttp session to use
         output_audio_codec: Optionally choose the output codec format (mp3)
+        **kwargs: Catches arguments earlier versions accepted (``enable_cached_responses``).
+            A warning is logged and the value is ignored.
     """
 
     def __init__(
@@ -394,23 +441,25 @@ class TTS(tts.TTS):
         speaker: SarvamTTSSpeakers | str | None = None,
         speech_sample_rate: int = 22050,
         num_channels: int = 1,  # Sarvam output is mono WAV
-        pitch: float = 0.0,
+        pitch: float | None = None,
         pace: float = 1.0,
-        loudness: float = 1.0,
+        loudness: float | None = None,
         temperature: float = 0.6,
         output_audio_bitrate: SarvamTTSOutputAudioBitrate | str = "128k",
         min_buffer_size: int = 50,
         max_chunk_length: int = 150,
-        enable_preprocessing: bool = False,
+        enable_preprocessing: bool | None = None,
         dict_id: str | None = None,
-        enable_cached_responses: bool | None = None,
         api_key: str | None = None,
         base_url: str = SARVAM_TTS_BASE_URL,
         ws_url: str = SARVAM_TTS_WS_URL,
         http_session: aiohttp.ClientSession | None = None,
         send_completion_event: bool = True,
         output_audio_codec: str = "mp3",
+        **kwargs: Any,
     ) -> None:
+        _check_deprecated_args(kwargs, caller="TTS.__init__")
+
         super().__init__(
             capabilities=tts.TTSCapabilities(streaming=True),
             sample_rate=speech_sample_rate,
@@ -428,14 +477,15 @@ class TTS(tts.TTS):
             raise ValueError("Target language code is required and cannot be empty")
         if not model or not model.strip():
             raise ValueError("Model is required and cannot be empty")
+        _warn_if_removed(model)
+        _warn_ignored_v4_flash_args(
+            model, pitch=pitch, loudness=loudness, enable_preprocessing=enable_preprocessing
+        )
+        pitch = 0.0 if pitch is None else pitch
+        loudness = 1.0 if loudness is None else loudness
+        enable_preprocessing = bool(enable_preprocessing)
         if speaker is None:
-            # speaker = "shubh"
-            if model == "bulbul:v4-flash":
-                speaker = "shubh_en_narration_gentle"
-            elif model == "bulbul:v3-beta" or model == "bulbul:v3":
-                speaker = "shubh"
-            else:
-                speaker = "anushka"
+            speaker = "shubh_en_narration_gentle" if model == "bulbul:v4-flash" else "shubh"
 
         # Validate parameter ranges
         pitch = _clamp_pitch(model, pitch)
@@ -484,7 +534,6 @@ class TTS(tts.TTS):
             max_chunk_length=max_chunk_length,
             enable_preprocessing=enable_preprocessing,
             dict_id=dict_id,
-            enable_cached_responses=enable_cached_responses,
             api_key=self._api_key,
             base_url=base_url,
             ws_url=ws_url,
@@ -523,7 +572,7 @@ class TTS(tts.TTS):
         # Add model parameter to URL like the client does
         ws_url = _websocket_url(self._opts)
 
-        logger.info("Connecting to Sarvam TTS WebSocket")
+        logger.info("connecting to Sarvam TTS WebSocket")
 
         try:
             ws = await asyncio.wait_for(
@@ -541,11 +590,6 @@ class TTS(tts.TTS):
                 timeout,
             )
         except Exception as e:
-            logger.error(
-                "Failed to connect to Sarvam TTS WebSocket",
-                extra={"error": str(e), "url": ws_url},
-                exc_info=True,
-            )
             raise APIConnectionError(f"WebSocket connection failed: {e}") from e
 
         self._start_keepalive(ws)
@@ -619,7 +663,7 @@ class TTS(tts.TTS):
                     except Exception as e:
                         logger.debug(
                             "Sarvam TTS keepalive ping failed; evicting connection from pool",
-                            extra={"error": str(e)},
+                            extra={ATTR_LK_ERROR: str(e), ATTR_ERROR_TYPE: type(e).__name__},
                         )
                         with contextlib.suppress(Exception):
                             self._pool.remove(ws)
@@ -679,9 +723,9 @@ class TTS(tts.TTS):
         max_chunk_length: int | None = None,
         enable_preprocessing: bool | None = None,
         dict_id: str | None = None,
-        enable_cached_responses: bool | None = None,
         send_completion_event: bool | None = None,
         output_audio_codec: str | None = None,
+        **kwargs: Any,
     ) -> None:
         """Update TTS options with validation.
 
@@ -690,6 +734,7 @@ class TTS(tts.TTS):
         leaves the live options untouched, and switching models cannot carry over
         a speaker or a pitch/pace/loudness/temperature the new model refuses.
         """
+        _check_deprecated_args(kwargs, caller="TTS.update_options")
         opts = replace(self._opts)
 
         if target_language_code is not None:
@@ -743,9 +788,6 @@ class TTS(tts.TTS):
         if dict_id is not None:
             opts.dict_id = dict_id
 
-        if enable_cached_responses is not None:
-            opts.enable_cached_responses = enable_cached_responses
-
         if send_completion_event is not None:
             opts.send_completion_event = send_completion_event
 
@@ -772,6 +814,12 @@ class TTS(tts.TTS):
         _validate_param(opts.model, "loudness", opts.loudness)
         _validate_param(opts.model, "temperature", opts.temperature)
         opts.pitch = _clamp_pitch(opts.model, opts.pitch)
+
+        if model is not None:
+            _warn_if_removed(model)
+        _warn_ignored_v4_flash_args(
+            opts.model, pitch=pitch, loudness=loudness, enable_preprocessing=enable_preprocessing
+        )
 
         # model and send_completion_event are pinned in the handshake URL (and v4-flash
         # is served on a different path), so a pooled socket would keep synthesising
@@ -854,7 +902,6 @@ class ChunkedStream(tts.ChunkedStream):
             ) as res:
                 if res.status != 200:
                     error_text = await res.text()
-                    logger.error(f"Sarvam TTS API error: {res.status} - {error_text}")
                     raise APIStatusError(
                         message=f"Sarvam TTS API Error ({res.status}): {error_text}",
                         status_code=res.status,
@@ -976,7 +1023,7 @@ class SynthesizeStream(tts.SynthesizeStream):
         output_emitter.start_segment(segment_id=segment_id)
 
         logger.info(
-            "Starting TTS WebSocket session",
+            "starting TTS WebSocket session",
             extra={**self._build_log_context(), "user-agent": USER_AGENT},
         )
 
@@ -991,15 +1038,14 @@ class SynthesizeStream(tts.SynthesizeStream):
                     "model": self._opts.model,
                     "speech_sample_rate": self._opts.speech_sample_rate,
                     "output_audio_codec": self._opts.output_audio_codec,
+                    "output_audio_bitrate": self._opts.output_audio_bitrate,
+                    "min_buffer_size": self._opts.min_buffer_size,
+                    "max_chunk_length": self._opts.max_chunk_length,
                 }
                 data.update(_model_extra_fields(self._opts))
-                if self._opts.model in _V3_PIPELINE_MODELS:
-                    data["output_audio_bitrate"] = self._opts.output_audio_bitrate
-                    data["min_buffer_size"] = self._opts.min_buffer_size
-                    data["max_chunk_length"] = self._opts.max_chunk_length
                 config_msg = {"type": "config", "data": data}
                 logger.debug(
-                    "Sending TTS config",
+                    "sending TTS config",
                     # carries speaker and dict_id, so it is tagged for redaction
                     extra={**self._build_log_context(), "lk.pii.config": config_msg},
                 )
@@ -1036,14 +1082,8 @@ class SynthesizeStream(tts.SynthesizeStream):
                     raise APIConnectionError(
                         "Sarvam TTS WebSocket transport closed before send completed"
                     ) from e
-                logger.error(
-                    f"Error in send task: {e}", extra=self._build_log_context(), exc_info=True
-                )
                 raise APIConnectionError(f"Send task failed: {e}") from e
             except Exception as e:
-                logger.error(
-                    f"Error in send task: {e}", extra=self._build_log_context(), exc_info=True
-                )
                 raise APIConnectionError(f"Send task failed: {e}") from e
             finally:
                 input_sent_event.set()
@@ -1100,12 +1140,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                             break
 
                     elif msg.type == aiohttp.WSMsgType.ERROR:
-                        error_msg = f"WebSocket error: {msg.data}"
-                        logger.error(error_msg, extra=self._build_log_context())
-                        raise APIConnectionError(error_msg)
+                        raise APIConnectionError(f"WebSocket error: {msg.data}")
 
             except asyncio.TimeoutError as e:
-                logger.error("WebSocket received timeout", extra=self._build_log_context())
                 raise APITimeoutError("WebSocket receive timeout") from e
             except (APIStatusError, APIConnectionError, APITimeoutError):
                 raise
@@ -1125,14 +1162,6 @@ class SynthesizeStream(tts.SynthesizeStream):
                     raise APIConnectionError(
                         "Sarvam TTS WebSocket transport closed during receive"
                     ) from e
-                logger.error(
-                    f"Error in receive task: {e}", extra=self._build_log_context(), exc_info=True
-                )
-                raise
-            except Exception as e:
-                logger.error(
-                    f"Error in receive task: {e}", extra=self._build_log_context(), exc_info=True
-                )
                 raise
 
         try:
@@ -1189,18 +1218,12 @@ class SynthesizeStream(tts.SynthesizeStream):
 
         except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as e:
             self._connection_state = ConnectionState.FAILED
-            logger.error(f"Connection failed: {e}", extra=self._build_log_context())
             raise APIConnectionError(f"Failed to connect to TTS WebSocket: {e}") from e
         except (APIStatusError, APIConnectionError, APITimeoutError):
             self._connection_state = ConnectionState.FAILED
             raise
         except Exception as e:
             self._connection_state = ConnectionState.FAILED
-            logger.error(
-                f"Unexpected error in WebSocket session: {e}",
-                extra=self._build_log_context(),
-                exc_info=True,
-            )
             raise APIStatusError(f"TTS WebSocket session failed: {e}") from e
         finally:
             self._connection_state = ConnectionState.DISCONNECTED
@@ -1226,7 +1249,7 @@ class SynthesizeStream(tts.SynthesizeStream):
 
             if not msg_type:
                 logger.warning(
-                    "Received message without type field",
+                    "received message without type field",
                     extra={**self._build_log_context(), "lk.pii.data": resp},
                 )
                 return True
@@ -1241,24 +1264,23 @@ class SynthesizeStream(tts.SynthesizeStream):
             elif msg_type == "event":
                 return await self._handle_event_message(resp, output_emitter)
             else:
-                logger.debug(f"Unknown message type: {msg_type}", extra=self._build_log_context())
+                logger.debug(
+                    "ignored an unknown Sarvam message",
+                    extra={**self._build_log_context(), "message_type": msg_type},
+                )
                 return True
 
         except json.JSONDecodeError as e:
             logger.warning(
-                f"Invalid JSON in WebSocket message: {e}",
+                "invalid JSON in WebSocket message",
                 extra={**self._build_log_context(), "lk.pii.raw_data": msg_data[:200]},
+                exc_info=e,
             )
             return True  # Continue processing
         except (APIStatusError, APIConnectionError):
             # Preserve provider-originated status/body/retry metadata.
             raise
         except Exception as e:
-            logger.error(
-                f"Error processing WebSocket message: {e}",
-                extra=self._build_log_context(),
-                exc_info=True,
-            )
             raise APIStatusError(
                 message=f"Message processing error: {e}. Raw server message: {msg_data}",
                 body={"raw_message": msg_data},
@@ -1269,7 +1291,7 @@ class SynthesizeStream(tts.SynthesizeStream):
         try:
             audio_data = resp.get("data", {}).get("audio", "")
             if not audio_data:
-                logger.debug("Received empty audio data", extra=self._build_log_context())
+                logger.debug("received empty audio data", extra=self._build_log_context())
                 return True
 
             audio_bytes = base64.b64decode(audio_data)
@@ -1280,7 +1302,11 @@ class SynthesizeStream(tts.SynthesizeStream):
             return True
 
         except Exception as e:  # base64 decode error
-            logger.error(f"Invalid base64 audio data: {e}", extra=self._build_log_context())
+            logger.debug(
+                "failed to decode Sarvam audio chunk; skipping it",
+                extra=self._build_log_context(),
+                exc_info=e,
+            )
             # Don't stop processing for audio decode errors
             return True
 
@@ -1324,11 +1350,14 @@ class SynthesizeStream(tts.SynthesizeStream):
         self._maybe_set_server_request_id(event_data)
 
         if event_type == "final":
-            logger.debug("Generation complete event received", extra=self._build_log_context())
+            logger.debug("generation complete event received", extra=self._build_log_context())
             output_emitter.end_input()
             return False  # Stop processing
         else:
-            logger.debug(f"Unknown event type: {event_type}", extra=self._build_log_context())
+            logger.debug(
+                "ignored an unknown Sarvam event",
+                extra={**self._build_log_context(), "event_type": event_type},
+            )
             return True
 
     def _build_log_context(self) -> dict:

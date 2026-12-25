@@ -12,7 +12,9 @@ OpenAIRealtimeModels = Literal[
 GoogleRealtimeModels = Literal[
     "google/gemini-3.8-live",
     "google/gemini-3.8-live-extended-thinking",
+    "google/gemini-4-live",
     "google/gemini-live",
+    "google/gemini-live-1",
 ]
 
 XAIRealtimeModels = Literal[
@@ -21,11 +23,29 @@ XAIRealtimeModels = Literal[
     "xai/grok-voice-3.0",
 ]
 
-RealtimeModels = OpenAIRealtimeModels | GoogleRealtimeModels | XAIRealtimeModels
+RimeRealtimeModels = Literal["rime/prism"]
+
+FishAudioRealtimeModels = Literal["fishaudio/realtime-1-mini"]
+MetaRealtimeModels = Literal["meta/muse-realtime-voice-1.0"]
+
+RealtimeModels = (
+    OpenAIRealtimeModels
+    | GoogleRealtimeModels
+    | XAIRealtimeModels
+    | RimeRealtimeModels
+    | FishAudioRealtimeModels
+    | MetaRealtimeModels
+)
 
 OpenAIDuplexModels = Literal["openai/gpt-live-1"]
 
-DuplexModels = OpenAIDuplexModels
+GoogleDuplexModels = Literal["google/gemini-live-duplex-1"]
+
+DuplexModels = OpenAIDuplexModels | GoogleDuplexModels
+
+GoogleTranslationModels = Literal["google/gemini-4-live-translate"]
+
+TranslationModels = GoogleTranslationModels
 
 # retired ids the gateway still accepts; they stay realtime so llm="..." keeps working
 DEPRECATED_REALTIME_MODELS: dict[str, str] = {
@@ -37,7 +57,16 @@ DEPRECATED_REALTIME_MODELS: dict[str, str] = {
 _REALTIME_MODEL_IDS: frozenset[str] = frozenset(
     model for literal in get_args(RealtimeModels) for model in get_args(literal)
 ) | frozenset(DEPRECATED_REALTIME_MODELS)
-_DUPLEX_MODEL_IDS: frozenset[str] = frozenset(get_args(DuplexModels))
+_DUPLEX_MODEL_IDS: frozenset[str] = frozenset(
+    model for literal in get_args(DuplexModels) for model in get_args(literal)
+)
+_GOOGLE_DUPLEX_MODEL_IDS: frozenset[str] = frozenset(get_args(GoogleDuplexModels))
+_TRANSLATION_MODEL_IDS: frozenset[str] = frozenset(get_args(TranslationModels))
+
+
+def is_meta_realtime_model(model: str) -> bool:
+    """Whether a realtime model string is Meta's, which speaks Meta's protocol, not OpenAI's."""
+    return model.startswith("meta/")
 
 
 def is_realtime_model(model: str) -> bool:
@@ -56,3 +85,20 @@ def is_duplex_model(model: str) -> bool:
     Only the models listed in ``DuplexModels`` count, as with :func:`is_realtime_model`.
     """
     return model in _DUPLEX_MODEL_IDS
+
+
+def is_google_duplex_model(model: str) -> bool:
+    """Whether a duplex model string names a Gemini Live Duplex model.
+
+    Those speak the Live Interactions API, so they run on ``GeminiLiveDuplexModel`` rather
+    than ``DuplexModel``.
+    """
+    return model in _GOOGLE_DUPLEX_MODEL_IDS
+
+
+def is_translation_model(model: str) -> bool:
+    """Whether a LiveKit Inference model string names a speech-to-speech translation model.
+
+    Only the models listed in ``TranslationModels`` count, as with :func:`is_realtime_model`.
+    """
+    return model in _TRANSLATION_MODEL_IDS

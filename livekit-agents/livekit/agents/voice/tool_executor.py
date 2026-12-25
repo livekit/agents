@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from typing_extensions import TypedDict
 
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
+
 from .. import utils
 from ..llm.chat_context import ChatContext, ChatItem
 from ..llm.tool_context import (
@@ -48,11 +50,19 @@ UPDATE_TEMPLATE = """The tool `{function_name}` has updated, message: {message}
 The task is still running, so DON'T make up or give information not included in the message above."""
 
 DUPLICATE_REJECT = """Same tool `{function_name}` is already running:
+{fnc_calls_text}"""
+
+DUPLICATE_REJECT_WITH_CANCEL = """Same tool `{function_name}` is already running:
 {fnc_calls_text}
 If you want to cancel the existing one, call `lk_agents_cancel_task` with call_id.
 Only do this when user explicitly requests it."""
 
 DUPLICATE_CONFIRM = """Same tool `{function_name}` is already running:
+{fnc_calls_text}
+Re-call with confirm duplicate True to run a duplicate if needed.
+Only run a duplicate when the user explicitly requests it."""
+
+DUPLICATE_CONFIRM_WITH_CANCEL = """Same tool `{function_name}` is already running:
 {fnc_calls_text}
 Re-call with confirm duplicate True to run a duplicate if needed,
 or if you want to cancel the existing one, call `lk_agents_cancel_task` with call_id.
@@ -300,6 +310,10 @@ class _ToolExecutor:
         self._tool_options: AsyncToolOptions = _resolve_async_tool_options(async_tool_options)
 
     def set_owning_activity(self, activity: AgentActivity | None) -> None:
+        for task in self._running_tasks.values():
+            # a running tool's hold moves with the activity that will speak its result
+            task.ctx.session._release_away_timer_hold(self._owning_activity)
+            task.ctx.session._create_away_timer_hold(activity)
         self._owning_activity = activity
 
     def set_tool_options(self, options: AsyncToolOptions) -> None:
@@ -399,7 +413,7 @@ class _ToolExecutor:
                         extra={
                             "function": fnc_name,
                             "call_id": call_id,
-                            "lk.pii.error": output.message,
+                            ATTR_LK_ERROR: output.message,
                         },
                     )
                 else:
@@ -415,9 +429,12 @@ class _ToolExecutor:
             if final.agent_task is not None:
                 # the first update already answered dispatch, so a returned handoff cannot apply
                 logger.error(
-                    f"tool `{fnc_name}` returned an Agent after ctx.update(); "
-                    "agent handoff after a progress update is not supported",
-                    extra={"call_id": call_id, "function": fnc_name},
+                    "tool returned an agent after sending a progress update; ignoring the handoff",
+                    extra={
+                        "call_id": call_id,
+                        "function": fnc_name,
+                        "hint": "return an Agent without calling ctx.update() first",
+                    },
                 )
                 output = ToolError("the agent handoff did not happen")
                 final = run_ctx._make_update_output(output, call_id_suffix="_final")
@@ -445,6 +462,7 @@ class _ToolExecutor:
 
         session = run_ctx.session
         _RunningTasks.setdefault(session, {})[call_id] = running_task
+        session._create_away_timer_hold(self._owning_activity)
 
         session._tool_execution_updated(
             ToolExecutionUpdatedEvent(update=ToolCallStarted(function_call=run_ctx.function_call)),
@@ -454,6 +472,7 @@ class _ToolExecutor:
             self._running_tasks.pop(call_id, None)
             if (session_tasks := _RunningTasks.get(session)) is not None:
                 session_tasks.pop(call_id, None)
+            session._release_away_timer_hold(self._owning_activity)
             # detach so a stashed RunContext can't drive the executor post-completion
             run_ctx._detach_executor()
 
@@ -561,6 +580,8 @@ class _ToolExecutor:
             chat_ctx, exclude_invalid_function_calls=self._owning_activity is not None
         )
         ctx.session.history.insert(items)
+        if (activity := self._owning_activity or ctx.session._activity) is not None:
+            activity._unheard_results.add(items)
 
         if not any(item.type == "function_call_output" and item.reply_required for item in items):
             return
@@ -624,6 +645,12 @@ class _ToolExecutor:
 
                 async with session._activity_lock:
                     pass
+
+        if session._turn_hooks and session._turn_hooks.gates_replies:
+            # AMD owns replies while it runs; its next reply sees the updates in the chat context
+            logger.debug("dropping tool reply while AMD runs")
+            self._pending_updates.clear()
+            return
 
         target_agent = activity.agent
 
@@ -769,11 +796,25 @@ class _ToolExecutor:
                 "fnc_calls_json": fnc_calls_json,
                 "fnc_calls_text": "\n".join(fnc_calls_json),
             }
+            # Only mention lk_agents_cancel_task when an in-flight duplicate is
+            # cancellable — that tool is exposed only for ToolFlag.CANCELLABLE
+            # tools (see AgentActivity.tools), so non-cancellable reject/confirm
+            # must not instruct the model to call a missing function.
+            can_cancel = any(
+                self._running_tasks[fnc_call.call_id].allow_cancellation
+                for fnc_call in running_fnc_calls
+            )
             if on_duplicate == "reject":
-                return _render(self._tool_options["duplicate_reject_template"], dict(args))
+                template = self._tool_options["duplicate_reject_template"]
+                if template is DUPLICATE_REJECT and can_cancel:
+                    template = DUPLICATE_REJECT_WITH_CANCEL
+                return _render(template, dict(args))
 
             if on_duplicate == "confirm" and not confirm_duplicate:
-                return _render(self._tool_options["duplicate_confirm_template"], dict(args))
+                template = self._tool_options["duplicate_confirm_template"]
+                if template is DUPLICATE_CONFIRM and can_cancel:
+                    template = DUPLICATE_CONFIRM_WITH_CANCEL
+                return _render(template, dict(args))
 
         return None
 

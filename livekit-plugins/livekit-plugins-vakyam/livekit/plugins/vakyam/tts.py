@@ -38,6 +38,7 @@ from livekit.agents import (
     tts,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import is_given
 
@@ -307,8 +308,8 @@ class TTS(tts.TTS):
                     await session.ping()
                 except Exception as exc:
                     logger.debug(
-                        "Vakyam TTS keepalive failed (%s); evicting session",
-                        type(exc).__name__,
+                        "Vakyam TTS keepalive failed; evicting the session",
+                        extra={ATTR_ERROR_TYPE: type(exc).__name__},
                     )
                     pool.remove(session)
                     return

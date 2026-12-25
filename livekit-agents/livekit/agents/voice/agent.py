@@ -111,7 +111,9 @@ class Agent:
         self._expressive: NotGivenOr[bool | ExpressiveOptions] = expressive
 
         self._allow_interruptions: NotGivenOr[bool] = NOT_GIVEN
-        self._interruption_detection: NotGivenOr[Literal["adaptive", "vad"]] = NOT_GIVEN
+        self._interruption_detection: NotGivenOr[
+            Literal["adaptive", "vad"] | inference.InterruptionDetector
+        ] = NOT_GIVEN
         if is_given(raw_interruption := turn_handling.get("interruption", NOT_GIVEN)):
             if "enabled" in raw_interruption:
                 self._allow_interruptions = raw_interruption["enabled"]
@@ -136,7 +138,7 @@ class Agent:
         if self._mcp_servers:
             logger.warning(
                 "passing MCP servers to AgentSession or Agent is deprecated "
-                "and will be removed in a future version. Use `MCPToolset` instead."
+                "and will be removed in a future version. Use `MCPToolset` instead"
             )
         self._activity: AgentActivity | None = None
 
@@ -179,7 +181,9 @@ class Agent:
         return _ReadOnlyChatContext(self._chat_ctx.items)
 
     @property
-    def interruption_detection(self) -> NotGivenOr[Literal["adaptive", "vad"]]:
+    def interruption_detection(
+        self,
+    ) -> NotGivenOr[Literal["adaptive", "vad"] | inference.InterruptionDetector]:
         return self._interruption_detection
 
     @property
@@ -348,6 +352,10 @@ class Agent:
 
         This is a good opportunity to update the chat context or edit the new message before it is
         sent to the LLM.
+
+        In a pipeline session, raise ``StopResponse`` to discard this turn. The session cancels
+        any preemptive reply for the turn and leaves the message out of conversation history.
+        The session may still emit ``user_input_transcribed``.
         """
         pass
 
@@ -387,6 +395,9 @@ class Agent:
 
         You can override this node with your own implementation for more flexibility (e.g.,
         custom pre-processing of audio, additional buffering, or alternative STT strategies).
+        Timestamps in the yielded ``SpeechData`` are relative to the first audio frame the
+        node consumes, unless the node sets ``start_time_offset`` on its stream; the default
+        implementation sets it so they are relative to the session start.
 
         If your override buffers audio passed to Agent.default.stt_node, framework
         flushing can occur before that audio reaches STT. Set
@@ -532,10 +543,17 @@ class Agent:
             try:
                 conn_options = activity.session.conn_options.stt_conn_options
                 async with wrapped_stt.stream(conn_options=conn_options) as stream:
-                    _audio_input_started_at: float = (
-                        activity._audio_recognition._input_started_at
+                    # Timestamps are offset onto the session timeline: a new pipeline counts
+                    # from the recording or session start, a recreated stream continues the
+                    # pipeline's timeline. The pipeline anchors them on the same instant.
+                    pipeline = (
+                        activity._audio_recognition._stt_pipeline
                         if activity._audio_recognition is not None
-                        and activity._audio_recognition._input_started_at is not None
+                        else None
+                    )
+                    _audio_input_started_at: float = (
+                        pipeline.input_started_at
+                        if pipeline is not None and pipeline.input_started_at is not None
                         else (
                             activity.session._recorder_io.recording_started_at
                             if activity.session._recorder_io
@@ -546,6 +564,8 @@ class Agent:
                         )
                     )
                     stream.start_time_offset = time.time() - _audio_input_started_at
+                    if pipeline is not None:
+                        pipeline.input_started_at = _audio_input_started_at
 
                     pipeline = _STTPipelineContextVar.get(None)
                     if pipeline:
@@ -925,6 +945,7 @@ class AgentTask(Agent, Generic[TaskResult_T]):
         self._preserve_function_call_history = preserve_function_call_history
 
         self._old_agent: Agent | None = None
+        self.__awaiter: tuple[SpeechHandle | None, asyncio.Task[Any]] | None = None
 
     def done(self) -> bool:
         return self.__fut.done()
@@ -950,7 +971,16 @@ class AgentTask(Agent, Generic[TaskResult_T]):
         from .agent_activity import _SpeechHandleContextVar
 
         speech_handle = _SpeechHandleContextVar.get(None)
-        if speech_handle:
+        # an error raised into an awaiter that is still running inside its own speech is the
+        # awaiter's to handle, so it isn't also that speech's run output
+        awaiter = self.__awaiter
+        raised_into_awaiter = (
+            isinstance(result, Exception)
+            and awaiter is not None
+            and speech_handle is awaiter[0]
+            and not awaiter[1].done()
+        )
+        if speech_handle and not raised_into_awaiter:
             speech_handle._maybe_run_final_output = result
 
         activity = self._activity
@@ -992,6 +1022,7 @@ class AgentTask(Agent, Generic[TaskResult_T]):
         old_agent = old_activity.agent
         session = old_activity.session
         self._old_agent = old_agent
+        self.__awaiter = (speech_handle, current_task)
 
         def _handle_task_done(_: asyncio.Task[Any]) -> None:
             if self.__fut.done():
@@ -1000,7 +1031,8 @@ class AgentTask(Agent, Generic[TaskResult_T]):
             # if the asyncio.Task running the InlineTask completes before the InlineTask itself, log
             # an error and attempt to recover by terminating the InlineTask.
             logger.error(
-                f"The asyncio.Task finished before {self.__class__.__name__} was completed."
+                "task ended before the agent task completed",
+                extra={"agent_task": self.__class__.__name__},
             )
 
             self.complete(
@@ -1028,8 +1060,11 @@ class AgentTask(Agent, Generic[TaskResult_T]):
                 and not old_activity.llm.capabilities.manual_function_calls
             ):
                 logger.error(
-                    f"Realtime model '{old_activity.llm.label}' does not support resuming function calls from chat context, "
-                    "using AgentTask inside a function tool may have unexpected behavior."
+                    "realtime model cannot resume tool calls from chat context",
+                    extra={
+                        "model": old_activity.llm.label,
+                        "hint": "avoid using AgentTask inside a tool with this model",
+                    },
                 )
 
             # TODO(theomonnom): could the RunResult watcher & the blocked_tasks share the same logic?
@@ -1107,7 +1142,9 @@ class AgentTask(Agent, Generic[TaskResult_T]):
                         try:
                             await asyncio.shield(pending_on_enter_task)
                         except BaseException:
-                            logger.exception("error in on_enter task of agent %s", self.id)
+                            logger.exception(
+                                "agent on_enter task failed", extra={"agent_id": self.id}
+                            )
 
                     if session._closing and self._activity is None:
                         # the activity never started (session closing), skip the handoff;
@@ -1115,8 +1152,8 @@ class AgentTask(Agent, Generic[TaskResult_T]):
                         pass
                     elif session.current_agent != self:
                         logger.warning(
-                            f"{self.__class__.__name__} completed, but the agent has changed in the meantime. "
-                            "Ignoring handoff to the previous agent, likely due to `AgentSession.update_agent` being invoked."
+                            "agent task completed after the active agent changed; skipping handoff",
+                            extra={"agent_task": self.__class__.__name__},
                         )
                         await old_activity.aclose()
                     else:

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiohttp
 import pytest
 
-from livekit.agents import DEFAULT_API_CONNECT_OPTIONS, APIStatusError, stt
+from livekit.agents import DEFAULT_API_CONNECT_OPTIONS, APIConnectionError, APIStatusError, stt
 from livekit.plugins.nabrah.stt import STT, SpeechStream
 
 pytestmark = pytest.mark.unit
@@ -126,13 +126,13 @@ async def test_malformed_message_does_not_expose_provider_content(
 ) -> None:
     transcript = "private customer transcript"
     ws = MagicMock(spec=aiohttp.ClientWebSocketResponse)
+    ws.close_code = 1000
     ws.receive = AsyncMock(
         side_effect=[
             MagicMock(type=aiohttp.WSMsgType.TEXT, data='{"type": "transcript"}'),
             MagicMock(type=aiohttp.WSMsgType.CLOSED),
         ]
     )
-    stream._input_done = True
 
     with (
         caplog.at_level("WARNING", logger="livekit.plugins.nabrah"),
@@ -144,12 +144,31 @@ async def test_malformed_message_does_not_expose_provider_content(
     assert transcript not in caplog.text
 
 
-def test_stream_failure_is_not_retried_after_audio_is_consumed(stream: SpeechStream) -> None:
-    assert stream._stream_failure("failed").retryable is True
+async def test_reconnect_does_not_cut_the_next_session_transcript(stream: SpeechStream) -> None:
+    stream._stt._end_of_turn_confirm_delay_seconds = None
+    # end of turn inside an open utterance finalizes its prefix
+    stream._process_message(
+        {"type": "transcript", "text": "hello how <eot>", "is_final": False, "audio_processed": 1.0}
+    )
+    assert stream._utt_flushed_clean == "hello how"
 
-    stream._audio_position = 0.1
+    # the socket drops before the utterance closes and the stream reconnects
+    with (
+        patch.object(stream, "_connect_ws", side_effect=APIConnectionError("reconnect")),
+        pytest.raises(APIConnectionError),
+    ):
+        await stream._run()
 
-    assert stream._stream_failure("failed").retryable is False
+    # a new session restarts its transcript from empty
+    stream._process_message(
+        {
+            "type": "transcript",
+            "text": "I want to book an appointment",
+            "is_final": False,
+            "audio_processed": 1.0,
+        }
+    )
+    assert stream._current_text() == "I want to book an appointment"
 
 
 @pytest.mark.parametrize(
@@ -178,3 +197,20 @@ def test_flush_reports_usage_without_transcript(stream: SpeechStream) -> None:
     assert len(usage_events) == 1
     assert usage_events[0].recognition_usage is not None
     assert usage_events[0].recognition_usage.audio_duration == pytest.approx(1.25)
+
+
+def test_endpoint_preserves_word_end_instead_of_audio_processed(stream: SpeechStream) -> None:
+    stream.start_time_offset = 7.0
+    stream._stt._end_of_turn_confirm_delay_seconds = None
+    emitted: list[stt.SpeechEvent] = []
+    with patch.object(stream, "_emit", side_effect=emitted.append):
+        stream._process_message(
+            {
+                "type": "transcript",
+                "text": "hello <eot>",
+                "audio_processed": 10.0,
+                "words": [{"word": "hello", "start_time": 100, "end_time": 400}],
+            }
+        )
+    endpoint = next(event for event in emitted if event.type == stt.SpeechEventType.END_OF_SPEECH)
+    assert endpoint.alternatives[0].end_time == pytest.approx(7.4)
