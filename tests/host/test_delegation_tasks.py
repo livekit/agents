@@ -2038,3 +2038,63 @@ async def test_an_answer_and_its_correction_reach_the_task_that_asked(
         )
         for task_id in ids.values():
             assert task_id not in spoken(session), "a task ID was spoken"
+
+
+# Catches: a write to the session store for each streamed chunk, which holds a long result back
+# until every write ends; and a saved answer that lost its chunks.
+async def test_a_streamed_answer_is_saved_whole_without_a_write_for_each_chunk(peer: Peer) -> None:
+    words = [f"word{i} " for i in range(50)]
+    answer = "".join(words).strip()
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        ids = {"taskId": "report", "contextId": "trip"}
+
+        def chunk(parts: list[dict[str, str]], **fields: bool) -> dict[str, Any]:
+            artifact = {"artifactId": "answer", "parts": parts}
+            return {"artifactUpdate": {**ids, "artifact": artifact, **fields}}
+
+        return [
+            {
+                "task": {
+                    "id": "report",
+                    "contextId": "trip",
+                    "status": {"state": "TASK_STATE_WORKING"},
+                }
+            },
+            *(chunk([{"text": word}], append=i > 0) for i, word in enumerate(words)),
+            chunk([], append=True, lastChunk=True),
+            {"statusUpdate": {**ids, "status": {"state": "TASK_STATE_COMPLETED"}}},
+        ]
+
+    peer.events = events
+
+    def desk(history: ChatContext) -> str | FunctionToolCall:
+        outputs = [i.output for i in history.items if i.type == "function_call_output"]
+        texts = [i.text_content or "" for i in history.items if i.type == "message"]
+        if any(answer in text for text in outputs + texts):
+            return "Here is the report."
+        if any(item.type == "function_call" for item in history.items):
+            return "One moment."
+        return tool_call("jobs", request="Write the report")
+
+    app, store = _Conversation(), ContextStore()
+    await store.load_context(app)
+    async with VoiceSession(
+        context=store.bind(app), vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help.",
+                tools=[RemoteAgent(peer.url, name="jobs").as_tool()],
+                llm=FakeLLM(desk),
+            )
+        )
+        await session.generate_reply(user_input="Write the report")
+        await until(lambda: said(session, "Here is the report."), "the result was not presented")
+        await session.wait_for_idle()
+        remote = app.session.remote_agents[peer.url]
+        artifacts = remote.tasks["report"].task.artifacts or []
+        assert "".join(part.text or "" for part in artifacts[0].parts) == "".join(words)
+        # the request, the task, the chunks as one update, the last chunk and the outcome
+        assert len(remote.events) == 5

@@ -519,8 +519,9 @@ capture holds nothing the output must report, so the output, and every link of
 its chain, stays usable for the next speech.
 
 Playback completion waits are bounded by the delivered audio duration and a
-transport allowance. A missing completion report cannot hold the speech or
-session open indefinitely, and a timeout does not count unreported audio as heard.
+transport allowance, not counting time the session holds the output paused. A
+missing completion report cannot hold the speech or session open indefinitely,
+and a timeout does not count unreported audio as heard.
 
 After `clear_buffer`, the output keeps the cut segment until its sink reports
 `on_playback_finished` for it, since the old audio may still be playing. A sink
@@ -771,10 +772,12 @@ the thread, before what was said since. The thread saves the call's items in the
 session holds them, its opening handoff first: every saved item stores its position in the
 conversation, and the thread reads items back in that order, whenever each was written.
 
-The history matches what the person heard: what was said is kept in the order it was heard,
-with only the words heard. An item the person never heard, a tool call, its output or a
-handoff, sits with the turn it belongs to. A tool that awaited a `VoiceTask` records its output
-after the task's conversation, since the task's answers produced it.
+The history matches what the person heard: what the agent said is kept in the order it was
+heard, with only the words heard, and a user turn recognized by the session's STT is kept where
+it was accepted, after everything the agent said before that. An item the person never heard, a
+tool call, its output or a handoff, sits with the turn it belongs to. A tool that awaited a
+`VoiceTask` records its output after the task's conversation, since the task's answers produced
+it.
 
 A failure to acquire, restore or persist bound state closes the session with a storage error;
 it never silently switches to in-memory execution. `start()` failures propagate to the entrypoint:

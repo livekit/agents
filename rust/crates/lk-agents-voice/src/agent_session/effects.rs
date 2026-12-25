@@ -58,6 +58,8 @@ pub enum VoiceEffect {
         stt: ResourceId,
         /// The activity the stream runs under; an `stt_node`'s own spans open there.
         span: Option<lk_agents_abi::telemetry::record::SpanContext>,
+        /// Since the call's first audio: the stream's timestamps continue that timeline.
+        start_offset: std::time::Duration,
     },
     OpenVadStream {
         open: u64,
@@ -245,6 +247,8 @@ pub enum Timer {
     UserTurnEnd,
     /// A released user turn's tail heard no audio for long: its input ends.
     UserTurnTail,
+    /// The session's recogniser gave up: a fresh stream opens.
+    SttReopen,
     /// A callback the driver waits on: past it, the callback counts as failed.
     Hook(crate::agent_session::HookId),
     /// `audio_recognition._bounce_eou_task`.

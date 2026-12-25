@@ -241,8 +241,10 @@ impl VoiceDriver {
         self.outbox
             .extend(speeches.into_iter().map(|(id, update)| VoiceEffect::Speech(id, update)));
         let launch_holds = self.activity.launch_hold();
+        let paused = self.activity.paused_speech();
         let view = &self.view;
         if view.launch_holds != launch_holds
+            || view.paused != paused
             || view.config != self.session.config
             || view.agent != self.activity.agent_name()
             || view.agent_scope != self.activity.scope()
@@ -251,6 +253,7 @@ impl VoiceDriver {
         {
             self.view = Arc::new(crate::agent_session::SessionView {
                 launch_holds,
+                paused,
                 config: self.session.config.clone(),
                 agent: self.activity.agent_name().to_owned(),
                 agent_scope: self.activity.scope(),

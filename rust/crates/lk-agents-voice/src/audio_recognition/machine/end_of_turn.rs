@@ -264,6 +264,7 @@ impl AudioRecognition {
             | Timer::Commit
             | Timer::UserTurnEnd
             | Timer::UserTurnTail
+            | Timer::SttReopen
             | Timer::Hook(_)
             | Timer::FalseInterruption
             | Timer::AecWarmup
@@ -953,6 +954,7 @@ impl AudioRecognition {
             late: run.late,
             snapshot: run.snapshot,
             promoted,
+            stamped_at: None,
         };
         eff.extend(self.set_phase(Phase::Committed { turn_id, speaking }));
         eff.push(AudioRecognitionEffect::EndOfTurn(info));

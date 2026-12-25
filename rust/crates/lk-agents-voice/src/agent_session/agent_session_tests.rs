@@ -586,6 +586,7 @@ fn initial_session(
         crate::agent_session::machine::activity::DriverConfig::new(Default::default(), legs);
     let view = Arc::new(SessionView {
         launch_holds: Default::default(),
+        paused: None,
         config: config.clone(),
         agent: parts.agent.clone(),
         agent_scope: 0,

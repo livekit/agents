@@ -272,8 +272,8 @@ class DefaultPipeline:
         tools: list[llm.Tool],
         model_settings: ModelSettings,
     ) -> AsyncIterator[llm.ChatChunk | str | FlushSentinel]:
-        """Send a request to the session's LLM."""
-        model = self._session.llm
+        """Send a request to the agent's LLM, else the session's."""
+        model = ctx.agent.llm if is_given(ctx.agent.llm) else self._session.llm
         assert isinstance(model, llm.LLM), "llm_node needs an LLM (not a realtime model)"
         choice = model_settings.tool_choice
         return _core.llm_node(

@@ -259,9 +259,9 @@ class SessionAdapter:
     def _frame(self, agent: Agent, *, task: bool = False) -> UpdateAgentArgs:
         session = self.session
         agent._config.freeze()
-        # give every leg a node may wrap, so the previous frame's node never stays on it
         binding = _VoiceBinding(session, agent)
         model = binding.llm
+        nodes = self._nodes(agent)
         return UpdateAgentArgs(
             instructions=agent._config.instructions,
             dynamic_instructions=(
@@ -271,13 +271,14 @@ class SessionAdapter:
             agent_host=agent,
             tools_host=self._pool(agent),
             voice_agent=self._voice_agent(agent, task=task),
-            stt=binding.stt,
+            # given, a leg is wrapped again in the agent's own node; an STT given reopens its stream
+            stt=binding.stt if "stt_node" in nodes else NOT_GIVEN,
             # the model the agent runs on, its own or the session's: an agent on another
             # realtime model than the connected one replaces the connection
             llm=NOT_GIVEN if isinstance(model, llm.RealtimeModel) else model,
             realtime=model if isinstance(model, llm.RealtimeModel) else None,
             tts=binding.tts,
-            **self._nodes(agent),
+            **nodes,
         )
 
     def _nodes(self, agent: Agent) -> dict[str, Any]:
@@ -448,7 +449,7 @@ class SessionHost:
             session_sink=session._session_binding._native
             if session._session_binding is not None
             else None,
-            stt=frame.stt if is_given(frame.stt) else None,
+            stt=session.stt,
             vad=session.vad,
             llm=None if isinstance(model, llm.RealtimeModel) else model,
             realtime=realtime,

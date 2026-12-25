@@ -236,3 +236,92 @@ async fn lost_stream(resubscribe: Resubscribe) {
     store.finish_session(false).await.unwrap();
     assert!(!database.held(PARTITION_KEY).await);
 }
+
+/// A stream may start with a chunk of the answer. That event is the only proof of which task
+/// the request started, so it is saved before it is acknowledged, unlike the chunks after it.
+#[tokio::test(start_paused = true)]
+async fn a_task_that_streams_its_answer_first_is_read_again_after_a_restart() {
+    let clock: Arc<dyn Clock> = Arc::new(lk_agents_runtime::net::clock::SimClock::new());
+    let env = environment(clock.clone());
+    let database = Store::open(181, false, clock.clone()).await;
+    let bound = || {
+        ContextStore::bound(
+            database.backend.clone(),
+            database.thread_id.clone(),
+            PARTITION_KEY.into(),
+            env.tracer.root(),
+        )
+    };
+    let store = bound().await.unwrap();
+    let (first, updates, binding, _) = owner(&env, store.clone()).await;
+    let body = a2a::SendMessageRequest {
+        message: message("start", "Book a seat", false),
+        configuration: None,
+        metadata: None,
+        tenant: None,
+    };
+    first
+        .remote(RemoteCommand {
+            remote_id: ENDPOINT.into(),
+            endpoint: ENDPOINT.into(),
+            input: RemoteInput::Prepare {
+                request_id: "start".into(),
+                request: lk_agents_abi::delegation::remote::A2ARequest::Send(Box::new(body)),
+                streaming: true,
+                origin: Some(origin()),
+                input_request: None,
+                control_scope: None,
+            },
+        })
+        .await
+        .unwrap();
+    let journal = journal(first.clone(), "start");
+    journal.dispatch_started().await.unwrap();
+    let request = lk_agents_core::a2a::client::Request {
+        method: lk_agents_core::a2a::client::HttpMethod::Post,
+        url: ENDPOINT.into(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        id: None,
+        streaming: true,
+        replay_safe: false,
+        task: None,
+        context_id: None,
+        task_response: false,
+    };
+    for (text, append) in [("Booked ", false), ("Friday", true)] {
+        let chunk = json!({"artifactUpdate":{"taskId":"booking","contextId":"trip",
+            "artifact":{"artifactId":"receipt","parts":[{"text":text}]},"append":append}});
+        journal.response(&request, serde_json::from_value(chunk).unwrap()).await.unwrap();
+    }
+    // The process stops here: no later event, and no end of the stream, is observed.
+    drop(journal);
+    assert_eq!(
+        Box::new(updates).close(clock.now().saturating_add(Duration::from_secs(15))).await,
+        Closed::Clean
+    );
+    binding.close();
+    store.finish_session(false).await.unwrap();
+    drop(first);
+
+    let fresh_store = bound().await.unwrap();
+    let (second, updates, binding, view) = owner(&env, fresh_store.clone()).await;
+    let snapshot = view._snapshot_data().unwrap().unwrap();
+    let remote = &snapshot.remote_agents[ENDPOINT];
+    assert_eq!(
+        recovery(remote, "start").unwrap(),
+        RemoteRecovery::GetTask(RemoteTaskRef {
+            task_id: "booking".into(),
+            context_id: "trip".into()
+        })
+    );
+    assert_eq!(remote.events.len(), 2, "the request and the first chunk");
+    assert_eq!(
+        Box::new(updates).close(clock.now().saturating_add(Duration::from_secs(15))).await,
+        Closed::Clean
+    );
+    binding.close();
+    fresh_store.finish_session(false).await.unwrap();
+    drop(second);
+    assert!(!database.held(PARTITION_KEY).await);
+}

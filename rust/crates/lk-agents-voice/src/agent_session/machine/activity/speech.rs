@@ -321,7 +321,7 @@ impl VoiceDriver {
     }
 
     /// The reply to a decided user turn. A preemptive generation for another turn is discarded;
-    /// adopted, the user item enters the conversation stamped at the turn's onset.
+    /// adopted, the user item enters the conversation as the turn is committed.
     pub(crate) fn reply_to_turn(&mut self, now: Ts, info: &EndOfTurnInfo, edits: TurnEdits) {
         self.activity.last_turn = Some(info.turn_id);
         if let Some(action) = edits.guardrail.as_deref().filter(|a| a.block) {
@@ -432,18 +432,16 @@ impl VoiceDriver {
         });
     }
 
-    /// Stamped at the turn's onset when known.
+    /// Stamped when the turn is committed, ahead of `on_user_turn_completed`; its onset stays in
+    /// the metrics.
     pub(crate) fn user_turn_item(
         &mut self,
         info: &EndOfTurnInfo,
         text: Option<&str>,
     ) -> ChatMessage {
-        let created_at = match info.metrics.started_speaking_at {
-            Some(at) => self.step.wall_at(at),
-            None => self.step.wall(),
-        };
         let text = text.unwrap_or(&info.new_transcript);
         let id = self.user_input_item_id(info.turn_id);
+        let created_at = info.stamped_at.unwrap_or_else(|| self.step.wall());
         let mut user = ChatMessage::text(id, Role::User, text, created_at);
         user.transcript_confidence = Some(info.transcript_confidence);
         // The reply's `e2e_latency` is measured from here.
@@ -1246,3 +1244,7 @@ fn mode_metadata(mode: &str) -> lk_agents_abi::metrics::base::Metadata {
         model_provider: Some(mode.to_owned()),
     }
 }
+
+#[cfg(test)]
+#[path = "speech_tests.rs"]
+mod tests;

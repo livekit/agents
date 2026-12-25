@@ -341,7 +341,7 @@ mod failed_voice_releases_floor {
                     answer: ToolAnswer::AfterIdle,
                     text: AgentText(String::new()),
                 },
-                Input::Advance { ms: Millis(5_000) },
+                Input::Advance { ms: Millis(8_000) },
             ];
             for input in &inputs {
                 run.apply(input).await;
