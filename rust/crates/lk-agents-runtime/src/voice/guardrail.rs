@@ -20,7 +20,7 @@ use lk_agents_core::llm::decisions::transcript;
 use lk_agents_core::markup::ChatMessageExt;
 use lk_agents_inference::decisions::DecisionRequest;
 use lk_agents_net::env::ProcessEnv;
-use lk_agents_voice::guardrail::{Check, combine};
+use lk_agents_voice::guardrail::{Check, SentenceBlock, combine};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -443,7 +443,7 @@ impl Guardrail for DecisionGuardrail {
 enum Checked {
     Text(String),
     End,
-    Block(Option<String>),
+    Block(SentenceBlock),
 }
 
 /// Keep provider reads and checks concurrent while releasing only the approved prefix.
@@ -455,7 +455,7 @@ pub(super) async fn gate(
     shared: &super::session::SessionShared,
     speech_id: &str,
     tx: &tokio::sync::mpsc::UnboundedSender<lk_agents_voice::generation::SpeechSegmentEvent>,
-) -> Result<Option<String>, ProviderError> {
+) -> Result<Option<SentenceBlock>, ProviderError> {
     use futures_util::stream::{FuturesOrdered, StreamExt};
     use lk_agents_abi::utils::stream::StreamOutput;
     use lk_agents_voice::generation::SpeechSegmentEvent;
@@ -483,8 +483,8 @@ pub(super) async fn gate(
                         let _ = tx.send(SpeechSegmentEvent::Chunk(tail));
                     }
                     let _ = tx.send(SpeechSegmentEvent::End);
-                    if let Checked::Block(say) = part {
-                        return Ok(say);
+                    if let Checked::Block(block) = part {
+                        return Ok(Some(block));
                     }
                     text = SegmentText::new(ctx.vocab(shared));
                 }
@@ -503,7 +503,7 @@ pub(super) async fn gate(
                     });
                     pending.push_back(async move {
                         if let Some(check) = check && let Some(block) = check.await {
-                            return Checked::Block(block.say);
+                            return Checked::Block(SentenceBlock { say: block.say });
                         }
                         if sentence.text.is_empty() {
                             Checked::End

@@ -32,6 +32,9 @@ pub(super) async fn produce_segments(
     match &ctx.plan.source {
         ReplySource::Llm | ReplySource::Realtime => {
             if let Some(action) = ctx.plan.guardrail.as_ref().filter(|a| !a.tool_calls.is_empty()) {
+                if action.tool_choice.is_some() {
+                    tools.reply = lk_agents_voice::tool_executor::ToolFollowUp::Required;
+                }
                 for (index, raw) in action.tool_calls.iter().enumerate() {
                     let call = mint_call(shared, &ctx.plan.message_id, index, raw);
                     tools.dispatch(shared, handle, ctx, call);
@@ -287,13 +290,13 @@ impl LlmInference<'_> {
                 biased;
                 result = &mut drain => result,
                 result = self.read_provider(stream, data, trace, Some(sink)) => {
-                    let replacement = drain.await?;
-                    result.map(|()| replacement)
+                    let block = drain.await?;
+                    result.map(|()| block)
                 },
             }
         })
         .await;
-        data.replacement = result.transpose()?.flatten();
+        data.sentence_block = result.transpose()?.flatten();
         Ok(())
     }
 

@@ -8,14 +8,15 @@ use lk_agents_core::tool_calls::PrepareFailure;
 use lk_agents_voice::agent_session::Answer;
 use lk_agents_voice::generation::{GenEvent, ReplySource};
 use lk_agents_voice::tool_executor::{
-    HostedTool, MadeCall, StepEnd, StepNext, ToolCompletion, ToolExecution, ToolGo, ToolOutcome,
-    ToolReport, answer,
+    HostedTool, MadeCall, StepEnd, StepNext, ToolCompletion, ToolExecution, ToolFollowUp, ToolGo,
+    ToolOutcome, ToolReport, answer,
 };
 use std::sync::Arc;
 
 /// Calls go to the driver as they arrive (latency hides behind the generation's tail), which
 /// starts or drops each. **Order is the contract**: the step pairs by index.
 pub(crate) struct ToolStep {
+    pub(super) reply: ToolFollowUp,
     calls: Vec<Dispatched>,
     /// Each call is the speech's task: a call outlives the reply until the speech is cancelled.
     speeches: crate::voice::SpeechTasks,
@@ -29,7 +30,7 @@ struct Dispatched {
 
 impl ToolStep {
     pub(crate) fn new(speeches: crate::voice::SpeechTasks) -> Self {
-        ToolStep { calls: Vec::new(), speeches }
+        ToolStep { calls: Vec::new(), speeches, reply: ToolFollowUp::Auto }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -466,11 +467,7 @@ async fn tool_step_end(
         executions.push(execution);
     }
     Some(Box::new(StepEnd {
-        force_reply: ctx
-            .plan
-            .guardrail
-            .as_ref()
-            .is_some_and(|action| !action.tool_calls.is_empty() && action.tool_choice.is_some()),
+        reply: tools.reply,
         executions,
         interrupted_before_tools,
         interrupted: handle.interrupted(),

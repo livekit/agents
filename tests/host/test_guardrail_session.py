@@ -33,6 +33,7 @@ from tests.fakes import (
     FakeTTS,
     FakeVAD,
     Hang,
+    tool_call,
     until,
 )
 from tests.host.test_guardrail import ScriptedModel
@@ -89,6 +90,40 @@ async def test_sentence_block_releases_only_the_allowed_prefix_and_replacement()
         ]
     assert messages(session) == ["hello", "Hello!", "Let me check."]
     assert "".join(tts.texts) == "Hello!Let me check."
+
+
+@pytest.mark.parametrize("replacement", [None, "Let me check."])
+async def test_sentence_block_stops_tool_followup(replacement: str | None) -> None:
+    called: list[str] = []
+
+    @function_tool
+    async def lookup() -> str:
+        """Read the booking."""
+        called.append("lookup")
+        return "Booked."
+
+    # The tool is already dispatched when the sentence verdict arrives.
+    delta = llm.ChoiceDelta(
+        role="assistant", content="Thanks. Refund guaranteed.", tool_calls=[tool_call("lookup")]
+    )
+    model = FakeLLM([llm.ChatChunk(id="reply", delta=delta), "Unexpected follow-up."])
+    session = VoiceSession(llm=model)
+    guard = DecisionGuardrail(session, model=ScriptedModel(lambda text: float("Refund" in text)))
+
+    @guard.on_agent_sentence(decisions=CHECK)
+    def check(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+        return BlockResponse(replacement) if ev.get("flag") else None
+
+    async with session:
+        await session.start(Agent(instructions="Help.", tools=[lookup]))
+        await session.generate_reply(user_input="refund")
+        await session.wait_for_idle()
+    assert called == ["lookup"]
+    assert len(model.requests) == 1
+    assert messages(session) == ["refund", "Thanks.", *([replacement] if replacement else [])]
+    [output] = [i for i in session.history.items if i.type == "function_call_output"]
+    assert "Booked." in output.output
+    assert not output.reply_required
 
 
 @pytest.mark.parametrize("block", [False, True])

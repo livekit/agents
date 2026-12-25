@@ -6,6 +6,11 @@ use lk_agents_abi::voice::session_effects::GuardrailAction;
 use lk_agents_core::llm::decisions::validate_questions;
 use lk_agents_core::tokenize::sentences::{SentenceOptions, SentenceSplitter};
 
+/// A silent block also ends the reply, including any follow-up from a tool.
+pub struct SentenceBlock {
+    pub say: Option<String>,
+}
+
 /// Registration order is the tie breaker, independent of completion order.
 pub fn combine(
     verdicts: impl IntoIterator<Item = Option<GuardrailAction>>,

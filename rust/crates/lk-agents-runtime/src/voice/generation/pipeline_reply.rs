@@ -17,7 +17,7 @@ use lk_agents_voice::generation::machine::pipeline::{
 };
 use lk_agents_voice::generation::{FinishInputs, TurnAccumulator, TurnOutcome, TurnStats};
 use lk_agents_voice::generation::{GenEvent, ReplySource, fatal};
-use lk_agents_voice::tool_executor::{NextReply, StepNext};
+use lk_agents_voice::tool_executor::{NextReply, StepNext, ToolFollowUp};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -236,7 +236,7 @@ async fn pipeline_reply_task_impl(
     };
     // `join!`, not `try_join!`: the voice's host TTS stream must reach its `close`.
     let (tx, rx) = mpsc::unbounded_channel::<SpeechSegmentEvent>();
-    let ((words, tools), spoken) = tokio::join!(
+    let ((words, mut tools), spoken) = tokio::join!(
         produce_segments(shared, handle, ctx, tx, speeches),
         voice_leg(shared, handle, ctx, voice, rx)
     );
@@ -286,7 +286,7 @@ async fn pipeline_reply_task_impl(
         let outcome = empty_outcome(shared, ctx, true);
         return Ok(StepOutcome::Done(Finished { outcome, interrupted: true }));
     };
-    let replacement = llm_gen_data.replacement.take();
+    let block = llm_gen_data.sentence_block.take();
     // A step whose audio was cut still has tools running.
     let stats = ctx.plan.source.turn_stats(
         llm_gen_data,
@@ -305,10 +305,14 @@ async fn pipeline_reply_task_impl(
         has_tools,
         tools_running,
     );
-    if !finished.interrupted
-        && let Some(text) = replacement.filter(|s| !s.is_empty())
-    {
-        shared.report(GenEvent::GuardrailReplacement { speech: handle.id(), text });
+    if let Some(block) = block {
+        // Dispatched calls still owe their results to history.
+        tools.reply = ToolFollowUp::Blocked;
+        if !finished.interrupted
+            && let Some(text) = block.say.filter(|s| !s.is_empty())
+        {
+            shared.report(GenEvent::GuardrailReplacement { speech: handle.id(), text });
+        }
     }
     let forwarded_text_empty = finished.outcome.forwarded_text.is_empty();
     let next = run_tools(shared, handle, ctx, tools, forwarded_text_empty).await;
