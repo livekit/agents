@@ -288,7 +288,10 @@ impl VoiceDriver {
         plan.tools = offered.clone();
         plan.record = None;
         plan.new_message = None;
-        plan.turn_instructions = None;
+        // Keep pending presentations through a tool preamble and its follow-up.
+        if plan.pending_outputs.is_empty() {
+            plan.turn_instructions = None;
+        }
         plan.on_enter = false;
         plan.running_tool_calls = Vec::new();
         let mut reply = ReplyRun::new(run, toolset.agent.clone(), plan, realtime, request);

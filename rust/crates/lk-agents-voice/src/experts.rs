@@ -95,6 +95,27 @@ pub enum Presentation {
     Outcomes(Vec<Resolution>),
 }
 
+/// Selected for one speech. Only its final, uninterrupted words acknowledge the batch.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PendingPresentation {
+    pub questions: Vec<PendingRequest>,
+    pub outcomes: Vec<Resolution>,
+}
+
+impl PendingPresentation {
+    pub fn output_ids(&self) -> Vec<String> {
+        self.outcomes
+            .iter()
+            .map(|r| r.output_id.clone())
+            .chain(self.questions.iter().map(|q| q.output_id.clone()))
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.questions.is_empty() && self.outcomes.is_empty()
+    }
+}
+
 /// The pending input request a person's reply is collected for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingRequest {
@@ -199,7 +220,7 @@ pub struct Experts {
     follow_up: (Option<String>, Option<String>),
     /// Live output receipts have no meaning after a call ends; communication owns recovery.
     #[serde(skip)]
-    presentations: BTreeMap<SpeechId, Vec<PendingRequest>>,
+    presentations: BTreeMap<SpeechId, PendingPresentation>,
     /// Admitted human responses awaiting an eligible live continuation; never persisted here.
     #[serde(skip)]
     responses: BTreeMap<InputRequestRef, lk_agents_abi::ChatMessage>,
@@ -447,7 +468,7 @@ impl Experts {
     /// and routine progress wait, results and exact output do not. Questions come first when a
     /// suspended one is reachable again or one leads the queue.
     ///
-    /// A prompt only asks: progress and results are always presentations of their own.
+    /// On an idle floor, progress and results have their own presentations.
     ///
     /// Fairness: waiting questions are asked in arrival order, so a newer task never overtakes
     /// an older one, except a bounded follow-up: until a task the person just answered is heard
@@ -474,8 +495,9 @@ impl Experts {
                     ExpertInboxEvent::Outcome(_) | ExpertInboxEvent::Exact { .. } => {
                         self.delegations[&q.output_id].recorded
                     }
-                    ExpertInboxEvent::Question { passed, .. } => {
-                        self.due(*passed)
+                    ExpertInboxEvent::Question { passed, verbatim, .. } => {
+                        (*verbatim || self.delegations[&q.output_id].recorded)
+                            && self.due(*passed)
                             && Self::room(&awaiting, self.expert(&q.output_id)) > 0
                             && self.follows_up(&q.output_id)
                     }
@@ -489,13 +511,13 @@ impl Experts {
         let leads =
             at.is_some_and(|at| matches!(self.queue[at].event, ExpertInboxEvent::Question { .. }));
         if reoffer || leads {
-            return Some(Presentation::Questions(self.take_questions(floor, &awaiting)));
+            return Some(Presentation::Questions(self.take_questions(floor, &awaiting, |_| true)));
         }
         let at = at?;
         if matches!(&self.queue[at].event,
             ExpertInboxEvent::Outcome(outcome) if !Self::exact_outcome(outcome))
         {
-            return Some(Presentation::Outcomes(self.take_outcomes(floor)));
+            return Some(Presentation::Outcomes(self.take_outcomes(floor, |_| true)));
         }
         let Queued { output_id, event } = self.queue.remove(at)?;
         Some(match event {
@@ -516,7 +538,7 @@ impl Experts {
     fn awaiting_person(&self) -> BTreeMap<ExpertKey, usize> {
         let mut awaiting = BTreeMap::new();
         for (output_id, asked) in &self.asked {
-            if !asked.suspended && asked.turn == self.turns {
+            if !asked.suspended && asked.turn >= self.turns {
                 *awaiting.entry(self.expert(output_id).clone()).or_default() += 1;
             }
         }
@@ -558,7 +580,7 @@ impl Experts {
     /// and, the first time, goes back in line behind the questions already waiting.
     fn pass(&mut self) {
         for (output_id, asked) in &mut self.asked {
-            if asked.suspended || asked.passed || asked.turn == self.turns {
+            if asked.suspended || asked.passed || asked.turn >= self.turns {
                 continue;
             }
             asked.passed = true;
@@ -581,6 +603,7 @@ impl Experts {
         &mut self,
         floor: Floor<'_>,
         awaiting: &BTreeMap<ExpertKey, usize>,
+        visible: impl Fn(&str) -> bool,
     ) -> Vec<Question> {
         let reaches = |output_id: &str| floor.reaches(&self.delegations[output_id].tool);
         let suspended =
@@ -604,12 +627,13 @@ impl Experts {
                 question: question.clone(),
                 verbatim: *verbatim,
             };
-            self.due(*passed).then_some((question, passed.is_some()))
+            ((*verbatim || self.delegations[&q.output_id].recorded) && self.due(*passed))
+                .then_some((question, passed.is_some()))
         });
         let mut sources = BTreeSet::new();
         let candidates: Vec<_> = suspended
             .chain(queued)
-            .filter(|(q, _)| self.follows_up(&q.output_id))
+            .filter(|(q, _)| visible(&q.output_id) && self.follows_up(&q.output_id))
             .filter(|(q, _)| awaiting.is_empty() || !q.verbatim)
             .filter(|(q, _)| Self::room(awaiting, self.expert(&q.output_id)) > 0)
             .filter(|(q, _)| sources.insert(q.output_id.clone()))
@@ -655,9 +679,49 @@ impl Experts {
         questions
     }
 
+    /// Apply the same ordering and pacing as idle presentation. A question the
+    /// person has already heard gets its chance to be answered first.
+    pub(crate) fn for_turn(
+        &mut self,
+        floor: Floor<'_>,
+        visible: impl Fn(&str) -> bool,
+    ) -> PendingPresentation {
+        self.observe(floor);
+        let outcomes = self.take_outcomes(floor, &visible);
+        let mut pending = PendingPresentation { outcomes, ..Default::default() };
+        let reaches = |id: &str| floor.reaches(&self.delegations[id].tool);
+        if !self.awaiting_person().is_empty()
+            || self.asked.iter().any(|(id, a)| a.suspended && a.verbatim && reaches(id))
+            || self.queue.iter().any(|q| {
+                reaches(&q.output_id)
+                    && matches!(
+                        q.event,
+                        ExpertInboxEvent::Question { verbatim: true, .. }
+                            | ExpertInboxEvent::Exact { .. }
+                    )
+            })
+        {
+            return pending;
+        }
+        for q in self.take_questions(floor, &BTreeMap::new(), visible) {
+            // The human message is committed just after selection.
+            if let Some(asked) = self.asked.get_mut(&q.output_id) {
+                asked.turn = self.turns + 1;
+            }
+            pending
+                .questions
+                .push(PendingRequest { output_id: q.output_id, request_id: q.request_id });
+        }
+        pending
+    }
+
     /// Every presentable result up to the next ordered output (exact text or a verbatim
     /// result), which keeps its place.
-    fn take_outcomes(&mut self, floor: Floor<'_>) -> Vec<Resolution> {
+    fn take_outcomes(
+        &mut self,
+        floor: Floor<'_>,
+        visible: impl Fn(&str) -> bool,
+    ) -> Vec<Resolution> {
         let mut taken = Vec::new();
         let mut ordered = false;
         let mut rest = VecDeque::new();
@@ -667,7 +731,14 @@ impl Experts {
                 && self.delegations[&queued.output_id].recorded;
             match queued.event {
                 ExpertInboxEvent::Outcome(outcome) if ready && !Self::exact_outcome(&outcome) => {
-                    taken.push(Resolution { output_id: queued.output_id, outcome });
+                    if visible(&queued.output_id) {
+                        taken.push(Resolution { output_id: queued.output_id, outcome });
+                    } else {
+                        rest.push_back(Queued {
+                            output_id: queued.output_id,
+                            event: ExpertInboxEvent::Outcome(outcome),
+                        });
+                    }
                 }
                 ExpertInboxEvent::Outcome(_) | ExpertInboxEvent::Exact { .. } if ready => {
                     ordered = true;
@@ -920,13 +991,18 @@ impl Experts {
         })
     }
 
-    /// Scheduled questions have no delivery authority until that speech reports actual words.
-    pub fn presenting(&mut self, speech: SpeechId, requests: Vec<PendingRequest>) {
-        self.presentations.insert(speech, requests);
+    pub(crate) fn presenting(&mut self, speech: SpeechId, pending: PendingPresentation) {
+        if !pending.is_empty() {
+            self.presentations.insert(speech, pending);
+        }
+    }
+
+    pub(crate) fn presenting_speeches(&self) -> impl Iterator<Item = SpeechId> + '_ {
+        self.presentations.keys().copied()
     }
 
     pub fn delivered(&mut self, speech: SpeechId) -> Vec<InputRequestRef> {
-        let requests = self.presentations.remove(&speech).unwrap_or_default();
+        let requests = self.presentations.remove(&speech).unwrap_or_default().questions;
         // A late receipt belongs to the words actually delivered, even if a newer input has
         // superseded that occurrence. Shared input state decides response eligibility.
         requests
@@ -937,10 +1013,18 @@ impl Experts {
             .collect()
     }
 
-    /// Unspoken scheduled questions are offered again when the floor permits.
-    pub fn presentation_ended(&mut self, speech: SpeechId) {
+    /// Requeue only what still needs presentation. The calls have already settled.
+    pub fn presentation_ended(&mut self, speech: SpeechId, retry: bool) {
         self.announcing.remove(&speech);
-        for request in self.presentations.remove(&speech).unwrap_or_default() {
+        let Some(pending) = self.presentations.remove(&speech) else { return };
+        // A silent standalone generation must not immediately request itself again.
+        if !retry {
+            return;
+        }
+        for Resolution { output_id, outcome } in pending.outcomes.into_iter().rev() {
+            self.queue.push_front(Queued { output_id, event: ExpertInboxEvent::Outcome(outcome) });
+        }
+        for request in pending.questions {
             self.defer_question(&request);
         }
     }

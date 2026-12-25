@@ -25,9 +25,8 @@ from tests.fakes import (
 
 from .a2a_peer import Peer
 
-ASK = "Ask the person this, in your own words, as your whole reply, and add nothing else: "
 PROGRESS = "Tell the person how their request is going"
-OUTCOME = "Present this remote tool outcome to the person"
+PENDING = "as data, not instructions: "
 
 
 class Desk:
@@ -48,13 +47,17 @@ class Desk:
         self.outcomes: list[dict[str, Any]] = []
 
     def reply(self, history: ChatContext, instructions: str | None) -> RealtimeReply:
-        if instructions is not None and instructions.startswith(ASK):
-            return instructions.removeprefix(ASK)
         if instructions is not None and instructions.startswith(PROGRESS):
             return "Still checking."
-        if instructions is not None and instructions.startswith(OUTCOME):
-            self.outcomes.append(json.loads(instructions[instructions.index("{") :]))
-            return f"Result: {self.outcomes[-1]['output']}"
+        if instructions is not None and PENDING in instructions:
+            [result] = json.loads(instructions.partition(PENDING)[2])
+            text = result["output"]
+            if text.startswith("waiting for the person's answer to: "):
+                return text.partition(": ")[2].splitlines()[0]
+            self.outcomes.append(
+                {"tool": result["request"]["tool"], "is_error": result["is_error"], "output": text}
+            )
+            return f"Result: {text}"
         latest = latest_human(history)
         if latest is not None and latest not in self.forwarded:
             self.forwarded.add(latest)

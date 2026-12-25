@@ -290,9 +290,7 @@ async def test_a_voice_side_question_leaves_the_remote_input_open_until_the_pers
                 return "Confirmed."
             return "I'll pass that on."
         if any(
-            item.type == "message"
-            and item.role != "user"
-            and "Which date?" in (item.text_content or "")
+            item.type == "function_call_output" and "Which date?" in item.output
             for item in history.items
         ):
             return "Which date?"
@@ -407,9 +405,7 @@ async def test_interrupting_voice_input_routing_keeps_the_remote_request_open(pe
 
     def reply(history: ChatContext) -> str | FunctionToolCall:
         if any(
-            item.type == "message"
-            and item.role != "user"
-            and "Which date?" in (item.text_content or "")
+            item.type == "function_call_output" and "Which date?" in item.output
             for item in history.items
         ):
             return "Which date?"
@@ -496,7 +492,7 @@ async def test_a_voice_task_keeps_its_answer_out_of_an_earlier_remote_question(p
         if human == "Call me":
             return tool_call("arrange_callback")
         if any(
-            item.type == "message" and "Which date?" in (item.text_content or "")
+            item.type == "function_call_output" and "Which date?" in item.output
             for item in history.items
         ):
             return "Which date?"
