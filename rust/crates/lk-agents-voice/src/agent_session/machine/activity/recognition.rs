@@ -37,7 +37,7 @@ pub(crate) struct PendingTurn {
     /// `on_user_turn_completed_delay` is measured from here.
     pub(crate) issued_at: Ts,
     /// Set when the turn is parked on a host call.
-    pub(crate) hook: Option<crate::agent_session::HookId>,
+    pub(crate) hook: crate::agent_session::HookId,
 }
 
 /// What a committed turn took of an interim, by identity: its utterance's final replaces exactly
@@ -718,17 +718,7 @@ impl VoiceDriver {
         }
         // A turn that asks for no reply commits its item without `on_user_turn_completed`.
         if self.activity.hook_bound.is_some() && !info.skip_reply {
-            self.issue_turn_hook(
-                now,
-                PendingTurn {
-                    info,
-                    span,
-                    issued_at: now,
-                    hook: None,
-                    corrected: false,
-                    edits: Vec::new(),
-                },
-            );
+            self.issue_turn_hook(now, info, span);
         } else {
             span.end(&mut self.telemetry, telemetry::UserTurnOutcome::Committed);
             self.finish_turn(now, info, Vec::new());

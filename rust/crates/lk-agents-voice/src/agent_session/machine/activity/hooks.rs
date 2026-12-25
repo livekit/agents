@@ -116,7 +116,7 @@ impl VoiceDriver {
         }
         let span = match kind {
             HookKind::OnUserTurnCompleted => (self.activity.pending_turn.as_mut())
-                .filter(|p| p.hook == Some(id))
+                .filter(|p| p.hook == id)
                 .and_then(|p| p.span.hook_issued(&mut self.telemetry, &self.activity.agent)),
             HookKind::OnEnter | HookKind::OnExit => {
                 let arriving = self.activity.handoff.arriving().map(str::to_owned);
@@ -149,7 +149,25 @@ impl VoiceDriver {
     }
 
     /// The turn parks on it until answered, however long that takes.
-    pub(crate) fn issue_turn_hook(&mut self, now: Ts, mut pending: PendingTurn) {
+    pub(crate) fn issue_turn_hook(
+        &mut self,
+        now: Ts,
+        info: crate::audio_recognition::EndOfTurnInfo,
+        span: telemetry::UserTurnSpan,
+    ) {
+        let id = self.activity.hooks.mint();
+        let pending = PendingTurn {
+            info,
+            span,
+            issued_at: now,
+            hook: id,
+            corrected: false,
+            edits: Vec::new(),
+        };
+        self.park_turn(now, pending);
+    }
+
+    fn park_turn(&mut self, now: Ts, mut pending: PendingTurn) {
         let chat_ctx = pending
             .edits
             .iter()
@@ -159,9 +177,8 @@ impl VoiceDriver {
                 _ => None,
             })
             .unwrap_or_else(|| self.session.chat_ctx.agent_chat_ctx().items);
-        let id = self.activity.hooks.mint();
         let call = HookCall::OnUserTurnCompleted {
-            id,
+            id: pending.hook,
             agent: self.activity.agent.clone(),
             scope: self.activity.scope(),
             chat_ctx,
@@ -172,7 +189,6 @@ impl VoiceDriver {
             span: None,
         };
         pending.corrected = false;
-        pending.hook = Some(id);
         self.activity.pending_turn = Some(pending);
         self.issue_hook(now, call, None);
     }
@@ -287,7 +303,7 @@ impl VoiceDriver {
                 HookKind::OnUserTurnCompleted => {
                     let failure = failure.as_ref().map(|f| f as &dyn telemetry::SpanError);
                     if let Some(pending) =
-                        self.activity.pending_turn.as_mut().filter(|p| p.hook == Some(id))
+                        self.activity.pending_turn.as_mut().filter(|p| p.hook == id)
                     {
                         pending.span.hook_finished(&mut self.telemetry, failure, stop);
                     }
@@ -407,9 +423,7 @@ impl VoiceDriver {
                     return;
                 }
                 // Matched to its parked turn; a late answer is dropped.
-                if let Some(mut pending) =
-                    self.activity.pending_turn.take_if(|p| p.hook == Some(id))
-                {
+                if let Some(mut pending) = self.activity.pending_turn.take_if(|p| p.hook == id) {
                     if pending.corrected
                         && self.activity.checks_user_turn
                         && self.activity.waiting_turns.is_empty()
@@ -420,7 +434,8 @@ impl VoiceDriver {
                         // Application edits still apply. The verdict only covered the interim.
                         pending.edits = edits;
                         pending.edits.retain(|e| !matches!(e, TurnEdit::Guardrail(_)));
-                        return self.issue_turn_hook(now, pending);
+                        pending.hook = self.activity.hooks.mint();
+                        return self.park_turn(now, pending);
                     }
                     let mut edits = edits;
                     edits.extend(std::mem::take(&mut pending.edits));
