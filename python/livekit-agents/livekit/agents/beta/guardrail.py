@@ -160,11 +160,7 @@ class _Handler:
             "hook": result.hook,
             "handler": getattr(self.callback, "__qualname__", repr(self.callback)),
         }
-        try:
-            verdict = self.callback(event)
-        except Exception:
-            logger.exception("error in guardrail handler", extra=fields)
-            raise
+        verdict = self.callback(event)
         if verdict is None:
             return None
         if isinstance(verdict, BlockResponse):
@@ -185,7 +181,7 @@ class _Handler:
             except Exception as exc:
                 logger.error(
                     "guardrail handler returned a SteerResponse the reply can't apply",
-                    extra={**fields, "lk.pii.error": str(exc)},
+                    extra={**fields, "error_type": type(exc).__name__, "lk.pii.error": str(exc)},
                 )
                 raise
         calls = [

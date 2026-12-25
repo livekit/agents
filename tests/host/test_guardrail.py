@@ -439,9 +439,14 @@ async def test_user_turn_timeout_and_handler_error_follow_on_error(
 
     @guardrail.on_user_turn(decisions=ABUSIVE, on_error="block", eager=False)
     def broken(ev: GuardrailDecisionEvent) -> None:
-        raise ValueError("bug")
+        raise ValueError(ev.input_text)
 
-    assert await _run_user_turn(session, "hello") == BlockResponse()
+    assert await _run_user_turn(session, "private words") == BlockResponse()
+    failure = next(r for r in caplog.records if r.getMessage() == "guardrail handler failed")
+    assert failure.__dict__["error_type"] == "ValueError"
+    assert "private words" in failure.__dict__["lk.pii.error"]
+    assert "error" not in failure.__dict__
+    assert "private words" not in caplog.text
     await guardrail.aclose()
 
 
@@ -878,7 +883,11 @@ async def test_sentence_gate_on_error_block(caplog: pytest.LogCaptureFixture) ->
     guardrail = DecisionGuardrail(session, model=FailingModel(lambda _: 0.0))
     guardrail.on_agent_sentence(decisions=OFF_POLICY, on_error="block")(lambda _: None)
     assert await _speak(session) == []
-    assert any("provider down" in getattr(r, "error", "") for r in caplog.records)
+    failure = next(r for r in caplog.records if r.getMessage() == "guardrail check failed")
+    assert failure.__dict__["error_type"] == "RuntimeError"
+    assert "provider down" in failure.__dict__["lk.pii.error"]
+    assert "error" not in failure.__dict__
+    assert "provider down" not in caplog.text
 
 
 async def test_invalid_verdict_warns_without_logging_replacement_text(

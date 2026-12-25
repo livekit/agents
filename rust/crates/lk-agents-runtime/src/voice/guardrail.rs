@@ -1,4 +1,5 @@
 //! Execute a session's checks on the same clock and spawner as its replies.
+use crate::telemetry::log_keys;
 use futures_util::future::join_all;
 use lk_agents_abi::errors::{HostError, Invalid, ProviderError};
 use lk_agents_abi::llm::decisions::{DecisionBatch, DecisionKind, DecisionModel, DecisionResponse};
@@ -114,7 +115,9 @@ impl Evaluation {
                 return check.failed();
             }
             Ok(Err(error)) => {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, hook, handler, error = error.to_string().as_str(); "guardrail check failed");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, hook, handler,
+                    error_type = error.host_kind(), (log_keys::ERROR) = error.to_string().as_str();
+                    "guardrail check failed");
                 return check.failed();
             }
             Err(_) => {
@@ -144,7 +147,9 @@ impl Evaluation {
                 check.failed()
             }
             Err(error) => {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, hook, handler, error = error.to_string().as_str(); "guardrail handler failed");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, hook, handler,
+                    error_type = error.host_kind(), (log_keys::ERROR) = error.to_string().as_str();
+                    "guardrail handler failed");
                 check.failed()
             }
         }
@@ -372,7 +377,9 @@ impl Guardrail for DecisionGuardrail {
 
     fn on_transcript(&self, cx: &Cx, text: String, history: &[ChatItem], server_turns: bool) {
         if let Err(error) = self.start_eager(cx, text, history, server_turns) {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, error = error.to_string().as_str(); "could not start eager guardrail check");
+            log::warn!(target: lk_agents_abi::LOG_TARGET,
+                error_type = error.host_kind(), (log_keys::ERROR) = error.to_string().as_str();
+                "could not start eager guardrail check");
         }
     }
 
