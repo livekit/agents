@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import unicodedata
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -7,7 +8,6 @@ import numpy as np
 from livekit.agents import llm
 
 from ...log import logger
-from ...tokenize.tokenizer import is_punctuation
 from ...utils.aio.debounce import Debounced
 
 if TYPE_CHECKING:
@@ -92,8 +92,8 @@ class IVRActivity:
 
 def _split_words(text: str) -> list[str]:
     # not the regex ``\w``, which breaks a word at the vowel signs of scripts such as
-    # Devanagari and Telugu
-    text = "".join(" " if is_punctuation(c) else c for c in text.lower())
+    # Devanagari and Telugu. Split on punctuation (P*) and symbols (S*) instead
+    text = "".join(" " if unicodedata.category(c)[0] in "PS" else c for c in text.lower())
     return [word for word in text.split() if len(word) > 1]
 
 

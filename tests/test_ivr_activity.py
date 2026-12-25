@@ -74,6 +74,19 @@ _MENU = [
             id="telugu-repeated-menu",
         ),
         pytest.param(["पिन डालें"] * 4, 1, id="hindi-repeated-prompt"),
+        # a transcript may space the same amount differently
+        pytest.param(
+            [
+                "For ₹50, press 1.",
+                "For ₹100, press 2.",
+                "For ₹200, press 3.",
+                "For ₹ 50, press 1.",
+                "For ₹ 100, press 2.",
+                "For ₹ 200, press 3.",
+            ],
+            1,
+            id="currency-spacing",
+        ),
     ],
 )
 def test_tfidf_loop_detection(transcripts: list[str], expected_loops: int) -> None:
