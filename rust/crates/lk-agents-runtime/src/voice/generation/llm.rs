@@ -5,7 +5,8 @@ use crate::voice::session::SessionShared;
 use crate::voice::speech_handle::SpeechHandle;
 use lk_agents_abi::errors::ProviderError;
 use lk_agents_abi::metrics::base::AgentMetrics;
-use lk_agents_abi::{ChatRequest, FunctionCall, LlmStream, ProviderId};
+use lk_agents_abi::utils::stream::Entry;
+use lk_agents_abi::{ChatRequest, FunctionCall, LlmStream, ProviderId, StreamInput};
 use lk_agents_core::lexer::Vocabulary;
 use lk_agents_core::usage::ModelKind;
 use lk_agents_voice::agent_session::DriverError;
@@ -30,6 +31,21 @@ pub(super) async fn produce_segments(
     let mut tools = ToolStep::new(speeches.clone());
     match &ctx.plan.source {
         ReplySource::Llm | ReplySource::Realtime => {
+            if let Some(action) = ctx.plan.guardrail.as_ref().filter(|a| !a.tool_calls.is_empty()) {
+                for (index, raw) in action.tool_calls.iter().enumerate() {
+                    let call = mint_call(shared, &ctx.plan.message_id, index, raw);
+                    tools.dispatch(shared, handle, ctx, call);
+                }
+                return (
+                    Ok(LlmGenerationData::new(
+                        shared.time.wall_secs(),
+                        String::new(),
+                        None,
+                        ctx.vocab(shared),
+                    )),
+                    tools,
+                );
+            }
             let inference = LlmInference { shared, handle, ctx, tx: &tx, tools: &mut tools };
             let data = inference.run().await;
             return (data, tools);
@@ -99,7 +115,18 @@ async fn chat_request(
         let rendered = dynamic.render(&ctx.turn_cx(shared), handle.object()).await;
         lk_agents_voice::generation::append_instructions(&mut chat_ctx, rendered)?;
     }
-    Ok(ChatRequest {
+    if let Some(text) = ctx.plan.guardrail.as_ref().and_then(|a| a.instructions.as_ref()) {
+        lk_agents_voice::generation::append_instructions(&mut chat_ctx, Ok(text.clone()))?;
+    }
+    Ok(base_request(shared, ctx, chat_ctx))
+}
+
+pub(super) fn base_request(
+    shared: &SessionShared,
+    ctx: &ReplyExecution,
+    chat_ctx: lk_agents_abi::ChatContext,
+) -> ChatRequest {
+    ChatRequest {
         chat_ctx,
         tool_choice: ctx.plan.tool_choice.clone(),
         tools_host: ctx
@@ -112,7 +139,7 @@ async fn chat_request(
         tools: ctx.plan.request.tools.clone(),
         conn_options: shared.conn.llm.unwrap_or_default(),
         ..ChatRequest::default()
-    })
+    }
 }
 
 /// One step's words and tool calls, retried per the request's budget while nothing was produced.
@@ -230,12 +257,53 @@ impl LlmInference<'_> {
         ended
     }
 
-    /// Tool calls are dispatched on arrival; the inference stream guards against replay.
+    /// Split the raw text before markup, synthesis and history see it. The gate runs
+    /// concurrently with the provider, so later sentences can be checked during playout.
     async fn read_stream(
         &mut self,
         stream: &mut LlmStream,
         data: &mut LlmGenerationData,
         trace: &mut telemetry::LlmTrace,
+    ) -> Result<(), ProviderError> {
+        let (shared, handle, tx, ctx) = (self.shared, self.handle, self.tx, self.ctx);
+        let Some(guardrail) = &ctx.resources.guardrail else {
+            return self.read_provider(stream, data, trace, None).await;
+        };
+        if !guardrail.checks_sentences() {
+            return self.read_provider(stream, data, trace, None).await;
+        }
+        let (sink, input) = crate::voice::nodes::channel();
+        let drain = crate::voice::guardrail::gate(
+            guardrail.as_ref(),
+            input,
+            ctx,
+            shared,
+            handle.speech_id(),
+            tx,
+        );
+        let result = until_interrupted(handle, async {
+            tokio::pin!(drain);
+            tokio::select! {
+                biased;
+                result = &mut drain => result,
+                result = self.read_provider(stream, data, trace, Some(sink)) => {
+                    let replacement = drain.await?;
+                    result.map(|()| replacement)
+                },
+            }
+        })
+        .await;
+        data.replacement = result.transpose()?.flatten();
+        Ok(())
+    }
+
+    /// Tool calls are dispatched on arrival; the inference stream guards against replay.
+    async fn read_provider(
+        &mut self,
+        stream: &mut LlmStream,
+        data: &mut LlmGenerationData,
+        trace: &mut telemetry::LlmTrace,
+        gate: Option<crate::voice::nodes::ChannelSink<String>>,
     ) -> Result<(), ProviderError> {
         let (shared, handle, tx) = (self.shared, self.handle, self.tx);
         let mut calls = 0;
@@ -263,12 +331,28 @@ impl LlmInference<'_> {
                 self.tools.dispatch(shared, handle, self.ctx, call);
             }
             let at = shared.time.now().as_secs_f64();
-            for effect in data.chunk(&chunk, at, || shared.time.wall_secs()) {
-                let _ = tx.send(effect);
+            let effects = data.chunk(&chunk, at, || shared.time.wall_secs());
+            if let Some(gate) = &gate {
+                if let Some(s) = chunk.delta.and_then(|d| d.content).filter(|s| !s.is_empty()) {
+                    gate.send(Entry::Item(s)).await?;
+                }
+                if matches!(effects.last(), Some(SpeechSegmentEvent::End)) {
+                    gate.send(Entry::Item(String::new())).await?;
+                }
+            } else {
+                for effect in effects {
+                    let _ = tx.send(effect);
+                }
             }
         };
         for effect in data.finish_stream() {
-            let _ = tx.send(effect);
+            if let Some(gate) = &gate {
+                if matches!(effect, SpeechSegmentEvent::End) {
+                    gate.send(Entry::Item(String::new())).await?;
+                }
+            } else {
+                let _ = tx.send(effect);
+            }
         }
         ended
     }

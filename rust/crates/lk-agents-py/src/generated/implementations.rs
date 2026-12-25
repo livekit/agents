@@ -31,10 +31,15 @@ impl super::Implementations for Selected {
     type InferenceCredentials = ::lk_agents_runtime::inference::credentials::Credentials;
     type InferenceModels = ::lk_agents_runtime::inference::models::Models;
     type InferenceAvatar = ::lk_agents_runtime::inference::avatar::gateway::GatewayAvatar;
+    type DecisionRegions = ::lk_agents_runtime::inference::decision_gateway::DecisionGateway;
+    type DecisionGateway = ::lk_agents_runtime::inference::decision_gateway::DecisionGateway;
     type InferenceTts = ::lk_agents_runtime::inference::tts::GatewayTts;
     type Logging = crate::py_logging::Logging;
     type ChatContextPlans = ::lk_agents_runtime::cores::ChatPlans;
     type ChatContextDiffs = ::lk_agents_runtime::cores::ChatDiffs;
+    type DecisionTools = ::lk_agents_runtime::cores::Decisions;
+    type DecisionRequest = ::lk_agents_runtime::inference::decisions::DecisionRequest;
+    type FallbackDecision = ::lk_agents_runtime::inference::fallback::decisions::FallbackDecision;
     type FixedGate = ::lk_agents_runtime::inference::duplex::GateClass<
         ::lk_agents_runtime::inference::duplex::FixedGate,
     >;
@@ -139,6 +144,7 @@ impl super::Implementations for Selected {
     type QueueAudio = ::lk_agents_runtime::avatar::output::QueueAudio;
     type PlayState = ::lk_agents_runtime::voice::background_audio::PlayState;
     type BackgroundAudioPlayer = ::lk_agents_runtime::voice::background_audio::BackgroundAudio;
+    type DecisionGuardrail = ::lk_agents_runtime::voice::guardrail::DecisionGuardrail;
     type Playback = ::lk_agents_runtime::voice::playback::Tracker;
     type PlaybackReports = ::lk_agents_runtime::voice::playback::Tracker;
     type AgentNodes = ::lk_agents_runtime::voice::nodes::AgentNodes;

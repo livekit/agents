@@ -434,6 +434,74 @@
       "events": []
     },
     {
+      "name": "decision_model.evaluate",
+      "brief": "One batch of decisions, including retries.",
+      "kind": "client",
+      "parents": [
+        "<current>"
+      ],
+      "outlives_parent": null,
+      "start": [
+        {
+          "key": "gen_ai.request.model",
+          "type": "string",
+          "required": true,
+          "registry": "otel",
+          "label": true
+        },
+        {
+          "key": "gen_ai.provider.name",
+          "type": "string",
+          "required": true,
+          "registry": "otel",
+          "label": true
+        },
+        {
+          "key": "lk.decision_count",
+          "type": "int",
+          "required": true
+        },
+        {
+          "key": "lk.decision_audio_duration",
+          "type": "double",
+          "required": false
+        }
+      ],
+      "end": [
+        {
+          "key": "gen_ai.response.model",
+          "type": "string",
+          "required": true,
+          "registry": "otel",
+          "label": true
+        },
+        {
+          "key": "gen_ai.response.id",
+          "type": "string",
+          "required": false,
+          "registry": "otel"
+        },
+        {
+          "key": "lk.decision_error_count",
+          "type": "int",
+          "required": true
+        },
+        {
+          "key": "gen_ai.usage.input_tokens",
+          "type": "int",
+          "required": false,
+          "registry": "otel"
+        },
+        {
+          "key": "gen_ai.usage.output_tokens",
+          "type": "int",
+          "required": false,
+          "registry": "otel"
+        }
+      ],
+      "events": []
+    },
+    {
       "name": "drain_agent_activity",
       "brief": "Draining an agent's activity before it leaves.",
       "kind": "internal",

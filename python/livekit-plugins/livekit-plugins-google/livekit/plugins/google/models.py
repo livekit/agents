@@ -216,3 +216,5 @@ GeminiTTSModels = Literal[
     "gemini-2.5-flash-lite-preview-tts",
     "gemini-2.5-pro-tts",
 ]
+
+DecisionModels = Literal["gemini-decision-1", "gemini-decision-2"]

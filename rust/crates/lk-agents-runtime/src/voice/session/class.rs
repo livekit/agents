@@ -196,6 +196,7 @@ impl lk_agents_abi::voice::session::VoiceSession for VoiceSession {
         builder.realtime = args.realtime.map(|leg| realtime_model(leg, anchor, spawner.clone()));
         let realtime = builder.realtime.as_ref().map(|model| model.capabilities());
         builder.realtime_tools = args.realtime_tools;
+        resources.set_guardrail(args.guardrail);
         builder.tts = args.tts;
         builder.stt = args.stt;
         builder.forward_chat_context =
@@ -676,6 +677,16 @@ impl lk_agents_abi::voice::session::VoiceSession for VoiceSession {
     fn filler_stop(&self, id: u64) {
         // A closed loop has stopped every filler already.
         let _ = self.send(SpeechCommand::FillerStop { id: FillerId(id) });
+    }
+
+    fn set_guardrail(
+        &self,
+        guardrail: Option<Arc<dyn lk_agents_abi::voice::session_effects::Guardrail>>,
+    ) {
+        let enabled = guardrail.as_ref().is_some_and(|g| g.checks_user_turn());
+        self.resources.set_guardrail(guardrail);
+        // A session that finished while it was detaching needs no update.
+        let _ = self.send(TurnCommand::SetGuardrail(enabled));
     }
 
     fn clear_user_turn(&self) -> Result<(), SessionRefused> {

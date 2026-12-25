@@ -26,10 +26,17 @@ from livekit.agents import (
     _core,
     function_tool,
     http,
+    inference,
     llm,
 )
 from livekit.agents.metrics import LLMMetrics, RealtimeModelMetrics
-from livekit.plugins.openai.realtime import ResponsesDelegationOptions, gpt_live_types
+from livekit.plugins.openai.realtime import (
+    DecisionEventEnvelope,
+    DecisionsOptions,
+    DecisionsTrigger,
+    ResponsesDelegationOptions,
+    gpt_live_types,
+)
 from livekit.plugins.openai.realtime.gpt_live_model import (
     GPTLiveDelegation,
     GPTLiveModel,
@@ -94,6 +101,7 @@ class _Session(TypedDict):
     instructions: str
     audio: dict[str, object]
     delegation: _Delegation
+    triggers: list[DecisionsTrigger]
     input: list[_Input]
 
 
@@ -109,6 +117,7 @@ class _Peer:
     connection sent, audio aside."""
 
     def __init__(self, *, start: bool = True, closed_seconds: float = 0) -> None:
+        self.final_decision: dict[str, object] | None = None
         self.start = start
         self.closed_seconds = closed_seconds
         self.connections: list[list[dict[str, object]]] = []
@@ -117,6 +126,7 @@ class _Peer:
         self.sockets: list[web.WebSocketResponse] = []
 
     async def handle(self, request: web.Request) -> web.WebSocketResponse:
+        self.request = request
         socket = web.WebSocketResponse()
         await socket.prepare(request)
         self.sockets.append(socket)
@@ -133,6 +143,8 @@ class _Peer:
             if event["type"] == "session.start" and self.start:
                 await socket.send_json({"type": "session.started", "session": {"id": "live_1"}})
             elif event["type"] == "session.close":
+                if self.final_decision is not None:
+                    await socket.send_json({"type": "decision.event", "event": self.final_decision})
                 usage = {"seconds": self.closed_seconds}
                 await socket.send_json(
                     {"type": "session.closed", "reason": "close_requested", "usage": usage}
@@ -701,3 +713,186 @@ async def test_every_server_frame_reaches_the_application_unknown_ones_included(
     unknown, known = "session.future_event", "session.output_transcript.delta"
     assert read[-3:] == [unknown, known, "session.closed"]
     assert errors == []
+
+
+def test_decisions_require_a_model_and_the_matching_mode() -> None:
+    with pytest.raises(ValueError, match="decisions_options"):
+        GPTLiveModel(api_key="sk-test", delegation="decisions")
+    with pytest.raises(ValueError, match="responses_options"):
+        GPTLiveModel(
+            api_key="sk-test",
+            delegation="decisions",
+            decisions_options={"model": "gpt-6-luna"},
+            responses_options={},
+        )
+    with pytest.raises(ValueError, match="decisions_options"):
+        GPTLiveModel(api_key="sk-test", decisions_options={"model": "gpt-6-luna"})
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+@pytest.mark.parametrize("delegation", ["responses", "client", "decisions"])
+async def test_live_decisions(
+    hosted: bool,
+    delegation: Literal["responses", "client", "decisions"],
+) -> None:
+    """A trigger works in every mode. Only Decisions delegation accepts manual evaluations."""
+    peer = _Peer()
+    app = web.Application()
+    app.router.add_get("/v1/live/sessions", peer.handle)
+    options: DecisionsOptions = {
+        "model": "gpt-6-luna",
+        "questions": [{"type": "probability", "name": "happy", "instructions": "Happy?"}],
+    }
+    triggers: list[DecisionsTrigger] = [
+        {"type": "decisions", "event_type": "session.input_transcript.delta", "decisions": options}
+    ]
+    async with TestServer(app) as server, http.open():
+        url = str(server.make_url("/v1"))
+        if hosted:
+            extra: dict[str, object] = {"delegation": delegation, "triggers": triggers}
+            if delegation == "decisions":
+                extra["decisions_options"] = options
+            model = inference.DuplexModel(
+                "openai/gpt-live-1",
+                api_key="key",
+                api_secret="secret",
+                base_url=url,
+                extra_kwargs=extra,
+            )
+        else:
+            model = GPTLiveModel(
+                api_key="sk-test",
+                base_url=url,
+                delegation=delegation,
+                triggers=triggers,
+                decisions_options=options if delegation == "decisions" else NOT_GIVEN,
+            )
+        peer.final_decision = {"type": "decision.completed", "decision": {"answers": []}}
+        live = model.session()
+        events: list[DecisionEventEnvelope] = []
+        live.on("decision_event", events.append)
+        try:
+            await live._update_session(instructions="Listen.", tools=[])
+            await until(lambda: live.session_id, "the session did not start")
+            if hosted:
+                assert peer.request.query["model"] == "openai/gpt-live-1"
+                assert peer.request.headers["Authorization"].startswith("Bearer ey")
+            else:
+                assert peer.request.headers["Authorization"] == "Bearer sk-test"
+            start = peer.starts[0]["session"]
+            assert start["triggers"] == triggers
+            if delegation == "decisions":
+                assert start["delegation"] == {"type": "decisions", "decisions": options}
+                event_id = live.create_decision()
+                await until(lambda: "decision.create" in peer.sent(), "no decision command")
+                assert peer.connections[0][-1] == {"type": "decision.create", "event_id": event_id}
+                with pytest.raises(llm.RealtimeError, match="no tool channel"):
+                    await live._update_tools([llm.ToolContext(_Lookups().agent.tools).flatten()[0]])
+            else:
+                with pytest.raises(ValueError, match="manual evaluation"):
+                    live.create_decision()
+            payload = {
+                "type": "decision.completed",
+                "decision": {
+                    "answers": [{"name": "happy", "value": 0.9}],
+                    "usage": {"input_tokens": 10},
+                },
+            }
+            await peer.socket.send_json(
+                {"type": "decision.event", "event_id": "result", "event": payload}
+            )
+            await until(lambda: events, "the decision did not reach the application")
+            assert events[0].event_id == "result"
+            assert events[0].event == payload
+        finally:
+            await live.aclose()
+            await model.aclose()
+        assert len(events) == 2
+        assert events[-1].event == peer.final_decision
+
+
+async def test_on_enter_subscribes_to_the_agents_own_decisions() -> None:
+    peer = _Peer()
+    app = web.Application()
+    app.router.add_get("/v1/live/sessions", peer.handle)
+    agent = Agent(instructions="Listen.")
+    events: list[DecisionEventEnvelope] = []
+
+    @agent.on_enter
+    async def listen(session: VoiceSession) -> None:
+        live = agent.duplex_session
+        assert isinstance(live, GPTVoiceSession)
+        live.on("decision_event", events.append)
+        live.create_decision()
+
+    async with TestServer(app) as server, http.open():
+        model = GPTLiveModel(
+            api_key="sk-test",
+            base_url=str(server.make_url("/v1")),
+            delegation="decisions",
+            decisions_options={"model": "gpt-6-luna"},
+        )
+        async with VoiceSession(llm=model, vad=None) as session:
+            await session.start(agent, room=None)
+            await until(lambda: peer.starts and "decision.create" in peer.sent(), "no decision")
+            await peer.socket.send_json(
+                {"type": "decision.event", "event": {"type": "decision.completed"}}
+            )
+            await until(lambda: events, "missing decision")
+            assert events[0].event_id is None
+        await model.aclose()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {
+            "triggers": [
+                {
+                    "type": "decisions",
+                    "event_type": "session.input_transcript.delta",
+                    "decisions": {},
+                }
+            ]
+        },
+        {"delegation": "decisions", "decisions_options": {"model": "gpt-6-luna"}},
+    ],
+)
+def test_gateway_cannot_restrict_in_session_decisions_to_a_region(
+    options: dict[str, object],
+) -> None:
+    with pytest.raises(ValueError, match="region_restrictions"):
+        inference.DuplexModel("openai/gpt-live-1", extra_kwargs=options, region_restrictions="eu")
+
+
+async def test_gateway_rejects_an_invalid_trigger_without_reconnecting() -> None:
+    peer = _Peer()
+    app = web.Application()
+    app.router.add_get("/v1/live/sessions", peer.handle)
+    async with TestServer(app) as server, http.open():
+        model = inference.DuplexModel(
+            "openai/gpt-live-1",
+            base_url=str(server.make_url("/v1")),
+            api_key="key",
+            api_secret="secret",
+        )
+        live = model.session()
+        errors: list[llm.RealtimeModelError] = []
+        live.on("error", errors.append)
+        try:
+            await live._update_session()
+            await until(lambda: live.session_id, "no session")
+            await peer.socket.send_json({"type": "error", "error": {"code": "invalid_triggers"}})
+            await until(lambda: errors, "missing error")
+            assert not errors[0].recoverable
+        finally:
+            await live.aclose()
+            await model.aclose()
+
+
+def test_gpt_live_model_string_selects_the_duplex_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LIVEKIT_API_KEY", "key")
+    monkeypatch.setenv("LIVEKIT_API_SECRET", "secret")
+    agent = Agent(instructions="Help.", llm="openai/gpt-live-1")
+    assert isinstance(agent.llm, llm.DuplexRealtimeAdapter)
+    assert isinstance(agent.llm.duplex_model, inference.DuplexModel)

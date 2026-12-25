@@ -602,6 +602,7 @@ fn initial_session(
         output_nodes: Default::default(),
         toolset: Default::default(),
         hook_bound,
+        checks_user_turn: false,
         expressive: Default::default(),
         sinks: Default::default(),
         video_instance: None,

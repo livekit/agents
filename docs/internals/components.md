@@ -573,6 +573,28 @@ Tests use split/malformed frames, EOF, duplicate events, partial output,
 reconnect, supersession, cancellation and delayed cleanup. Real-peer fixtures
 validate fake behavior, not just the fake's agreement with its own generator.
 
+#### Decision models and guardrails
+
+A binding converts its chat and audio objects to ABI records. Use
+`core::llm::decisions` for transcript projection, fallback capabilities, System One
+questions and answers, and validation. `inference::decisions::DecisionRequest`
+owns the batch deadline, provider attempts, trace and usage. The provider receives
+one attempt at a time. `inference::decision_gateway::DecisionGateway` builds and
+authenticates each gateway request and interprets its reply. The binding lends the
+HTTP session. Client fallback runs on the shared inference chain. Guardrails
+and recovery probes call the same Rust executor directly. Each provider attempt
+acknowledges cancellation through the host call before the chain finishes cleanup,
+subject to the host teardown deadline.
+
+`voice::guardrail` determines the input to check, which speculative results can be
+reused, sentence boundaries and how verdicts combine. The runtime owns the
+evaluations and invokes each registered callback on its host loop. At the end of
+a user turn, take the speculative evaluations before running the user hook. Check
+the edited transcript and history, then discard any unused evaluations even if
+the hook stopped the reply. The runtime checks generated text before synthesis
+and history. It releases approved sentences in order and cancels later checks
+when one blocks.
+
 ### Rooms, media and bounded interactions
 
 | Component | Owns | Contract |

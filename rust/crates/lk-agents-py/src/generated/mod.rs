@@ -78,10 +78,15 @@ pub trait Implementations: 'static {
     type InferenceCredentials: ::lk_agents_abi::inference::InferenceCredentials;
     type InferenceModels: ::lk_agents_abi::inference::InferenceModels;
     type InferenceAvatar: ::lk_agents_abi::inference::avatar_session::InferenceAvatar;
+    type DecisionRegions: ::lk_agents_abi::inference::decisions::DecisionRegions;
+    type DecisionGateway: ::lk_agents_abi::inference::decisions::DecisionGateway;
     type InferenceTts: ::lk_agents_abi::inference::tts_client::InferenceTts<Options = Self::TtsOptionsCell>;
     type Logging: ::lk_agents_abi::invoke::Logging;
     type ChatContextPlans: ::lk_agents_abi::llm::chat_context::ChatContextPlans;
     type ChatContextDiffs: ::lk_agents_abi::llm::chat_context::ChatContextDiffs;
+    type DecisionTools: ::lk_agents_abi::llm::decisions::DecisionTools;
+    type DecisionRequest: ::lk_agents_abi::llm::decisions::DecisionRequest;
+    type FallbackDecision: ::lk_agents_abi::llm::decisions::FallbackDecision;
     type FixedGate: ::lk_agents_abi::llm::duplex::FixedGate;
     type AdaptiveNoiseGate: ::lk_agents_abi::llm::duplex::AdaptiveNoiseGate;
     type DuplexInput: ::lk_agents_abi::llm::duplex::DuplexInput;
@@ -202,6 +207,7 @@ pub trait Implementations: 'static {
     type QueueAudio: ::lk_agents_abi::voice::avatar_queue::QueueAudio;
     type PlayState: ::lk_agents_abi::voice::background_audio::PlayState;
     type BackgroundAudioPlayer: ::lk_agents_abi::voice::background_audio::BackgroundAudioPlayer<State = Self::PlayState>;
+    type DecisionGuardrail: ::lk_agents_abi::voice::guardrail::DecisionGuardrail;
     type Playback: ::lk_agents_abi::voice::io::Playback;
     type PlaybackReports: ::lk_agents_abi::voice::io::PlaybackReports;
     type AgentNodes: ::lk_agents_abi::voice::nodes::AgentNodes;
@@ -329,6 +335,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(inference::inference_url, m)?)?;
     m.add_function(wrap_pyfunction!(inference::inference_credentials, m)?)?;
     m.add_function(wrap_pyfunction!(inference::identify_host, m)?)?;
+    m.add_function(wrap_pyfunction!(inference::decision_gateway_url, m)?)?;
+    m.add_function(wrap_pyfunction!(inference::decision_gateway_headers, m)?)?;
     m.add_function(wrap_pyfunction!(inference::inference_identity_headers, m)?)?;
     m.add_function(wrap_pyfunction!(inference::inference_quota_usage, m)?)?;
     m.add_function(wrap_pyfunction!(inference::local_models_init, m)?)?;
@@ -341,6 +349,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(inference::stt_fallback_capabilities, m)?)?;
     m.add_function(wrap_pyfunction!(inference::tts_fallback_capabilities, m)?)?;
     m.add_class::<inference::InferenceAvatar>()?;
+    m.add_function(wrap_pyfunction!(inference::decision_region, m)?)?;
+    m.add_class::<inference::DecisionGateway>()?;
     m.add_class::<inference::InferenceTts>()?;
     m.add_function(wrap_pyfunction!(invoke::flush_logs, m)?)?;
     m.add_function(wrap_pyfunction!(llm::_core_payload_to_item, m)?)?;
@@ -349,6 +359,12 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(llm::chat_ctx_merge_plan, m)?)?;
     m.add_function(wrap_pyfunction!(llm::remove_instructions, m)?)?;
     m.add_function(wrap_pyfunction!(llm::compute_chat_ctx_diff, m)?)?;
+    m.add_function(wrap_pyfunction!(llm::decision_transcript, m)?)?;
+    m.add_function(wrap_pyfunction!(llm::decision_input, m)?)?;
+    m.add_function(wrap_pyfunction!(llm::decision_question, m)?)?;
+    m.add_function(wrap_pyfunction!(llm::decision_answers, m)?)?;
+    m.add_class::<llm::DecisionRequest>()?;
+    m.add_class::<llm::FallbackDecision>()?;
     m.add_class::<llm::FixedGate>()?;
     m.add_class::<llm::AdaptiveNoiseGate>()?;
     m.add_class::<llm::DuplexInput>()?;
@@ -490,6 +506,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<voice::CoreQueueAudio>()?;
     m.add_class::<voice::PlayState>()?;
     m.add_class::<voice::BackgroundAudioPlayer>()?;
+    m.add_class::<voice::DecisionGuardrail>()?;
     m.add_class::<voice::PlaybackTracker>()?;
     m.add_function(wrap_pyfunction!(voice::_core_playback_begin, m)?)?;
     m.add_function(wrap_pyfunction!(voice::_core_playback_current_segment, m)?)?;

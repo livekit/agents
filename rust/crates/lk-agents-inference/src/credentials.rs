@@ -112,6 +112,42 @@ impl lk_agents_abi::inference::InferenceCredentials for Credentials {
         lk_agents_net::job_identity::set_user_agent(user_agent);
     }
 
+    fn decision_gateway_url(region: Option<String>) -> Result<String, Invalid> {
+        let url = Self::inference_url();
+        let Some(region) = region else { return Ok(url) };
+        if env("LIVEKIT_INFERENCE_URL").is_some_and(|v| !v.is_empty()) {
+            let prefix = format!("{region}.agent-gateway.");
+            if !url::Url::parse(&url)
+                .ok()
+                .is_some_and(|u| u.host_str().is_some_and(|host| host.starts_with(&prefix)))
+            {
+                log::warn!(target: lk_agents_abi::LOG_TARGET, region_restriction = region.as_str();
+                    "LIVEKIT_INFERENCE_URL overrides the {region} gateway. Requests fail if this gateway has no endpoint in {region}. Pass the regional gateway as base_url to use it.");
+            }
+            return Ok(url);
+        }
+        if region == "eu" && url == crate::headers::STAGING_INFERENCE_URL {
+            return Err(Invalid("no staging inference gateway in region 'eu'".into()));
+        }
+        Ok(url.replacen("https://", &format!("https://{region}."), 1))
+    }
+
+    fn decision_gateway_headers(
+        cx: lk_agents_abi::telemetry::Cx,
+        api_key: String,
+        api_secret: String,
+        region: Option<String>,
+    ) -> Result<crate::headers::Headers, ApiError> {
+        let bearer = lk_agents_net::token::inference_bearer(cx.job(), &api_key, &api_secret)?;
+        let mut headers = crate::headers::job_headers(&cx, None);
+        headers.insert("Authorization", format!("Bearer {bearer}"));
+        headers.insert("Content-Type", "application/json");
+        if let Some(region) = region {
+            headers.insert("X-LiveKit-Deployment-Tags", region);
+        }
+        Ok(headers)
+    }
+
     fn inference_identity_headers(
         cx: lk_agents_abi::telemetry::Cx,
         inference_class: Option<String>,

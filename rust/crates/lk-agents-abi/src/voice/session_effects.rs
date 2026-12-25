@@ -76,6 +76,8 @@ pub struct CompletedUserTurn {
     pub user_text: Option<String>,
     pub items: Option<Vec<crate::ChatItem>>,
     pub stop_response: bool,
+    #[host(default = None)]
+    pub guardrail: Option<GuardrailAction>,
 }
 
 /// The agent's hooks, run by the host and awaited by the core: each hook call is answered with
@@ -127,7 +129,8 @@ pub trait SessionHooks: Send + Sync {
         agent: &'a crate::HostRef,
         chat_ctx: Vec<crate::ChatItem>,
         new_transcript: &'a str,
-        transcript_confidence: f64,
+        turn: Option<u64>,
+        transcript_confidence: Option<f64>,
     ) -> crate::BoxFuture<'a, Result<CompletedUserTurn, crate::errors::HostError>>;
     /// `agent.on_user_turn_exceeded(ev)`.
     #[host(await, name = "_core_on_user_turn_exceeded")]
@@ -213,4 +216,47 @@ pub trait SessionEvents: Send + Sync {
     /// The event stream ended, however the session's runtime ended: no event follows.
     #[host(notify, name = "_core_events_ended")]
     fn ended(&self) {}
+}
+
+/// The combined result of a user-turn guardrail. Only this reply may apply it.
+#[crate::host(record(module = "user_turn", dataclass, emit, extract))]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GuardrailAction {
+    pub block: bool,
+    pub say: Option<String>,
+    pub instructions: Option<String>,
+    pub tool_choice: Option<crate::ToolChoice>,
+    pub tool_calls: Vec<crate::FunctionToolCall>,
+}
+
+/// Native guardrail held by the session and each reply that was admitted with it.
+#[crate::host(native(refused = "expected a native decision guardrail"))]
+pub trait Guardrail: Send + Sync {
+    fn checks_user_turn(&self) -> bool;
+    fn on_transcript(
+        &self,
+        cx: &crate::telemetry::Cx,
+        text: String,
+        history: &[crate::ChatItem],
+        server_turns: bool,
+    );
+    fn on_turn_end(&self, turn: Option<u64>);
+    fn on_turn_dropped(&self, turn: u64);
+
+    fn check_input<'a>(
+        &'a self,
+        cx: &crate::telemetry::Cx,
+        request: &'a crate::ChatRequest,
+        message: crate::ChatMessage,
+    ) -> crate::BoxFuture<'a, Result<Option<GuardrailAction>, crate::errors::HostError>>;
+
+    fn checks_sentences(&self) -> bool;
+
+    fn check_sentence(
+        &self,
+        cx: &crate::telemetry::Cx,
+        history: &[crate::ChatItem],
+        prefix: String,
+        speech_id: &str,
+    ) -> crate::BoxFuture<'static, Option<GuardrailAction>>;
 }

@@ -140,6 +140,7 @@ struct Inner {
     view: SpeechView,
     /// `interrupt()` was called from the host and the loop has not refused it.
     requested: bool,
+    checking_input: bool,
     chat_items: Vec<ChatItem>,
     user_metrics: Option<MetricsReport>,
     /// The host's own object for the speech (its `SpeechHandle`), so every event, tool and hook
@@ -196,6 +197,7 @@ impl SpeechHandle {
             inner: Mutex::new(Inner {
                 view: SpeechView::new(allow),
                 requested: false,
+                checking_input: false,
                 chat_items: Vec::new(),
                 user_metrics: None,
                 host: None,
@@ -269,6 +271,17 @@ impl SpeechHandle {
     /// One update the core published, applied in order.
     fn apply(&self, signals: Option<&SpeechSignals>, id: SpeechId, update: SpeechUpdate) {
         match update {
+            SpeechUpdate::CheckingInput => {
+                let mut requests = self.requests.lock();
+                let mut inner = self.inner.lock();
+                inner.checking_input = true;
+                for command in inner
+                    .pending
+                    .extract_if(.., |c| matches!(c, SpeechCommand::InterruptSpeech { .. }))
+                {
+                    self.requests.send(&mut requests, command);
+                }
+            }
             SpeechUpdate::Created => {
                 let _ = self.speech_id.set(id.to_string().into());
                 let _ = self.id.set(id);
@@ -378,7 +391,9 @@ impl SpeechHandle {
 
     /// The created speech's loop is asked now; an uncreated one's at its creation, in order.
     fn ask(&self, requests: &mut Vec<SpeechCommand>, inner: &mut Inner, command: SpeechCommand) {
-        if self.creation() == Creation::Created {
+        if self.creation() == Creation::Created
+            || (inner.checking_input && matches!(command, SpeechCommand::InterruptSpeech { .. }))
+        {
             self.requests.send(requests, command);
         } else {
             inner.pending.push(command);

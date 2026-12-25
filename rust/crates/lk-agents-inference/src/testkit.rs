@@ -563,3 +563,107 @@ pub fn job_cx(identity: lk_agents_net::job_identity::JobIdentity) -> lk_agents_a
     lk_agents_net::job_identity::open(key.clone(), identity);
     lk_agents_abi::telemetry::Cx::NONE.with_job(Some(key))
 }
+
+pub mod decisions {
+    use lk_agents_abi::errors::{ApiError, HostError, ProviderError};
+    use lk_agents_abi::invoke::Cancellation;
+    use lk_agents_abi::llm::decisions::{
+        Decision, DecisionBatch, DecisionCapabilities, DecisionKind, DecisionModel,
+        DecisionResponse, DecisionResult, Probability, ProbabilityResult,
+    };
+    use lk_agents_abi::metrics::base::DecisionMetrics;
+    use lk_agents_abi::telemetry::Cx;
+    use lk_agents_abi::{ApiConnectOptions, BoxFuture, ProviderId};
+    use std::sync::Arc;
+    use tokio::sync::{mpsc, oneshot};
+
+    pub fn batch(input: &str) -> DecisionBatch {
+        let question = Decision::Probability(Probability { prompt: "Ready?".into() });
+        DecisionBatch {
+            decisions: [("ready".into(), question)].into(),
+            input: input.into(),
+            audio: None,
+            extra_headers: Default::default(),
+        }
+    }
+
+    /// Keep the provider waiting until the test answers or the executor cancels it.
+    pub struct Call {
+        pub batch: DecisionBatch,
+        pub cancel: Arc<dyn Cancellation>,
+        pub reply: oneshot::Sender<Result<DecisionResponse, ProviderError>>,
+    }
+
+    impl Call {
+        pub fn answer(self, value: f64) {
+            let answer = DecisionResult::Probability(ProbabilityResult {
+                value,
+                provider_data: Default::default(),
+            });
+            self.reply
+                .send(Ok(DecisionResponse {
+                    results: [("ready".into(), answer)].into(),
+                    ..Default::default()
+                }))
+                .expect("decision caller dropped before the test answered");
+        }
+    }
+
+    struct Model {
+        name: &'static str,
+        calls: mpsc::UnboundedSender<Call>,
+    }
+
+    pub fn model(name: &'static str) -> (Arc<dyn DecisionModel>, mpsc::UnboundedReceiver<Call>) {
+        let (calls, rx) = mpsc::unbounded_channel();
+        (Arc::new(Model { name, calls }), rx)
+    }
+
+    impl DecisionModel for Model {
+        fn label(&self) -> String {
+            self.name.into()
+        }
+
+        fn read_id(&self) -> Result<Option<ProviderId>, HostError> {
+            Ok(Some(ProviderId {
+                label: self.label(),
+                model: self.name.into(),
+                provider: "test".into(),
+            }))
+        }
+
+        fn capabilities(&self) -> DecisionCapabilities {
+            DecisionCapabilities {
+                decision_kinds: vec![DecisionKind::Probability],
+                input_modalities: vec!["text".into()],
+            }
+        }
+
+        fn attempt<'a>(
+            &'a self,
+            _: &Cx,
+            cancel: Arc<dyn Cancellation>,
+            batch: &'a DecisionBatch,
+            _: ApiConnectOptions,
+        ) -> BoxFuture<'a, Result<DecisionResponse, ProviderError>> {
+            Box::pin(async move {
+                let (reply, response) = oneshot::channel();
+                self.calls
+                    .send(Call { batch: batch.clone(), cancel: cancel.clone(), reply })
+                    .expect("test stopped listening for decision calls");
+                tokio::select! {
+                    _ = cancel.cancelled() => Err(ApiError::cancelled("cancelled by test subject").into()),
+                    result = response => result.expect("missing decision response"),
+                }
+            })
+        }
+
+        fn metrics<'a>(
+            &'a self,
+            _: &Cx,
+            _: DecisionMetrics,
+        ) -> BoxFuture<'a, Result<(), HostError>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+}

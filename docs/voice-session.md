@@ -559,6 +559,31 @@ replacement, and generated or accepted audio is not counted as heard audio.
 Recording and transcript accounting retain the same session timeline across
 the change.
 
+## Decision guardrails
+
+Attach one `beta.DecisionGuardrail(session, model=...)` to a `VoiceSession`.
+Attach it before startup to cover the first turn. You can also attach or close
+it during a session. Each handler registers a batch of [decisions](models.md#decision-models).
+Handlers are synchronous. The model can check the current turn or the conversation history.
+
+| Hook | When it runs | What the handler can do |
+| --- | --- | --- |
+| `on_user_turn` | After turn edits, before a typed or spoken reply | Return `BlockResponse` to suppress the reply or `SteerResponse` to add instructions, run tools or require a tool for the first model step. |
+| `on_agent_sentence` | Before each sentence reaches synthesis and history | Return `BlockResponse` to stop the reply. Approved sentences still play. |
+| `on_agent_turn` | When the assistant message enters history | Observe only. |
+
+A block can supply replacement speech with `say=`. By default a failed check
+allows the turn. Set `on_error="block"` to withhold it on failure or timeout.
+Eager checks start on final transcripts and reuse a result only for matching input.
+The session drains observers on close. It closes models constructed from strings.
+The caller owns any model passed as an object.
+
+For realtime voice, use local turn detection and an STT to check spoken input.
+Server-side turn detection can start an answer before a transcript is available.
+A manual turn without a transcript follows `on_error`. Realtime replies cannot
+run direct guardrail tool calls or check sentences before audio arrives.
+See the [airline support example](../examples/voice_agents/decision_guardrail.py).
+
 ## Answering machine detection
 
 `AMD(session, ...)` classifies who answered an outbound call. Start it before

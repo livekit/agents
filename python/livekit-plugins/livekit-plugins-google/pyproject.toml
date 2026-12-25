@@ -27,11 +27,10 @@ dependencies = [
     # RecognitionFeatures.custom_prompt_config, used by STT's custom_prompt_config option.
     "google-cloud-speech >= 2.36, < 3",
     "google-cloud-texttospeech >= 2.32, < 3",
-    # 2.13 is the floor for AudioTranscriptionConfig.custom_vocabulary, which Gemini STT's
-    # Live setup sends.
-    "google-genai >= 2.13; python_version >= '3.10'",
+    # client.aio.decisions requires google-genai 3.2.
+    "google-genai >= 3.2; python_version >= '3.10'",
     "livekit-agents>=2.0.0b3",
-    # Vertex AI uses an OpenAI-compatible client. google-genai still depends on httpx v1.
+    # Vertex AI uses an OpenAI-compatible client.
     "openai>=3.19,<4",
     "httpx2>=2.12,<3",
 ]

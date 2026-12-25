@@ -371,6 +371,8 @@ pub struct VoiceSessionArgs {
     #[host(default = None)]
     pub realtime_tools: Option<HostRef>,
     #[host(default = None)]
+    pub guardrail: Option<Arc<dyn crate::voice::session_effects::Guardrail>>,
+    #[host(default = None)]
     pub tts: Option<Arc<dyn Tts>>,
     /// Receives each session event, on the calling loop.
     #[host(default = None)]
@@ -830,6 +832,10 @@ pub trait VoiceSession: Send + Sync + Sized + 'static {
     /// `with_filler`'s exit; a no-op once the session closed.
     #[host(call)]
     fn filler_stop(&self, id: u64);
+
+    /// Attach or detach a decision guardrail for subsequent turns.
+    #[host(call)]
+    fn set_guardrail(&self, guardrail: Option<Arc<dyn crate::voice::session_effects::Guardrail>>);
 
     /// Internal turn reset: drop the open turn and everything accumulated for it.
     #[host(call)]

@@ -78,6 +78,13 @@ pub enum VoiceEffect {
         /// The activity the session runs under.
         span: Option<lk_agents_abi::telemetry::record::SpanContext>,
     },
+    /// Keep speculative checks in the same order as recognition, even without a host hook.
+    GuardrailTranscript {
+        text: String,
+        server_turns: bool,
+    },
+    EndGuardrailTurn(Option<crate::audio_recognition::TurnId>),
+    DiscardGuardrailTurn(crate::audio_recognition::TurnId),
     Emit(SessionEvent),
     Journal(Box<Step>),
     Answer(RequestId, Answer),

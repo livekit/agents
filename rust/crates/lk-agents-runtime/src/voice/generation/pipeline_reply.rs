@@ -81,6 +81,16 @@ async fn run(
     mut player: Option<RealtimePlayer>,
     speeches: &SpeechTasks,
 ) -> Result<Finished, DriverError> {
+    // A typed message is fixed only after planning. Spoken turns already ran the check
+    // after on_user_turn_completed, before a speculative reply could be adopted.
+    let typed = ctx.resources.guardrail.as_ref().and_then(|_| {
+        ctx.plan
+            .replan
+            .as_ref()
+            .and_then(|r| r.spec.new_message.as_ref())
+            .filter(|m| m.transcript_confidence.is_none() && handle.scheduled())
+            .cloned()
+    });
     let mut startup =
         ctx.plan.startup(ReplyStartupEvent::Begin { speech: handle.id() }, shared.time.read());
     loop {
@@ -91,6 +101,25 @@ async fn run(
             }
             ReplyStartupEffect::Run => break,
             ReplyStartupEffect::Finished(finished) => return Ok(finished),
+        }
+    }
+    if let (Some(guardrail), Some(message)) = (&ctx.resources.guardrail, typed) {
+        let request = super::llm::base_request(shared, &ctx, ctx.plan.request.chat_ctx.clone());
+        let check = guardrail.check_input(&ctx.turn_cx(shared), &request, message);
+        let Some(result) = super::llm::until_interrupted(handle, check).await else {
+            return Ok(Finished { outcome: empty_outcome(shared, &ctx, true), interrupted: true });
+        };
+        ctx.plan.guardrail =
+            result.map_err(lk_agents_abi::errors::ProviderError::from)?.map(Box::new);
+    }
+    if let Some(action) = &ctx.plan.guardrail {
+        if action.block {
+            ctx.plan.source = ReplySource::Text(action.say.clone().unwrap_or_default());
+        } else if !action.tool_calls.is_empty() {
+            // The guardrail runs these calls itself. A forced choice applies on the next step.
+            ctx.plan.tool_choice = None;
+        } else if action.tool_choice.is_some() {
+            ctx.plan.tool_choice = action.tool_choice.clone();
         }
     }
     // The last step spoken on the realtime path, kept in case its follow-up never arrives.
@@ -219,7 +248,7 @@ async fn pipeline_reply_task_impl(
     );
     // Every call the model made is answered, whatever became of the step, or the next request
     // would make it again.
-    let llm_gen_data = match words {
+    let mut llm_gen_data = match words {
         Ok(data) => data,
         Err(e) => {
             // Give back the floor before awaiting tools: a tool waiting for idle would otherwise
@@ -263,6 +292,7 @@ async fn pipeline_reply_task_impl(
         let outcome = empty_outcome(shared, ctx, true);
         return Ok(StepOutcome::Done(Finished { outcome, interrupted: true }));
     };
+    let replacement = llm_gen_data.replacement.take();
     // A step whose audio was cut still has tools running.
     let stats = ctx.plan.source.turn_stats(
         llm_gen_data,
@@ -281,8 +311,25 @@ async fn pipeline_reply_task_impl(
         has_tools,
         tools_running,
     );
+    if !finished.interrupted
+        && let Some(text) = replacement.filter(|s| !s.is_empty())
+    {
+        shared.report(GenEvent::GuardrailReplacement { speech: handle.id(), text });
+    }
     let forwarded_text_empty = finished.outcome.forwarded_text.is_empty();
     let next = run_tools(shared, handle, ctx, tools, forwarded_text_empty).await;
+    if matches!(next, Some(StepNext::Done))
+        && let Some(action) = &ctx.plan.guardrail
+        && !action.tool_calls.is_empty()
+        && (action.instructions.is_some() || action.tool_choice.is_some())
+    {
+        let names: Vec<_> = action.tool_calls.iter().map(|call| call.name.as_str()).collect();
+        log::warn!(
+            target: lk_agents_abi::LOG_TARGET,
+            speech_id = handle.speech_id(), tools = names.join(", ").as_str();
+            "no reply was generated after the direct tool calls, so the instructions or tool choice given with them were not used"
+        );
+    }
     Ok(match next {
         None | Some(StepNext::Done) => StepOutcome::Done(finished),
         Some(StepNext::Interrupted) => {
@@ -296,13 +343,24 @@ async fn pipeline_reply_task_impl(
 /// (inline-task merges and `update_instructions` included). A pinned toolset is kept.
 fn follow_up(prev: &ReplyExecution, next: NextReply) -> ReplyExecution {
     let NextReply { planned, message_id, previous_user_metrics } = next;
+    let mut guardrail = prev.plan.guardrail.clone();
+    let mut tool_choice = planned.tool_choice;
+    if let Some(action) = &mut guardrail {
+        if !action.tool_calls.is_empty()
+            && action.tool_choice.is_some()
+            && tool_choice != Some(lk_agents_abi::ToolChoice::Forbidden)
+        {
+            tool_choice = action.tool_choice.take();
+        }
+        action.tool_calls.clear();
+    }
     let plan = lk_agents_voice::generation::ReplyContext {
+        guardrail,
         preemptive_tts: prev.plan.preemptive_tts,
         request: planned.request,
         replan: None,
         source: ReplySource::Llm,
-        // Always concrete on a follow-up: `"none"` or `"auto"`, never `"required"`.
-        tool_choice: planned.tool_choice,
+        tool_choice,
         toolset: prev.plan.toolset.clone(),
         providers: prev.plan.providers.clone(),
         // Carried over when this turn forwarded no text, for `e2e_latency`.

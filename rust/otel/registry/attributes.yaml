@@ -205,6 +205,9 @@ groups:
     brief: Attributes declared in `lk_agents_abi::telemetry::spans::inference`.
     attributes:
       - {id: langfuse.observation.completion_start_time, type: string, stability: development, brief: "The first chunk's time, for Langfuse.", annotations: {livekit: {encoding: json}}}
+      - {id: lk.decision_audio_duration, type: double, stability: development, brief: Length of the audio input in seconds.}
+      - {id: lk.decision_count, type: int, stability: development, brief: Number of decisions requested.}
+      - {id: lk.decision_error_count, type: int, stability: development, brief: Number of individual decisions that failed.}
       - {id: lk.fallback.index, type: int, stability: development, brief: Index of that instance in the adapter.}
       - {id: lk.fallback.label, type: string, stability: development, brief: Label of the instance that served the request.}
       - {id: lk.fallback.recovery, type: boolean, stability: development, brief: The request is a fallback adapter's recovery probe.}

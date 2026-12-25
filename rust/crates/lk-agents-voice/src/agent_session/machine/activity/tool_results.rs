@@ -119,6 +119,9 @@ impl VoiceDriver {
                             Some(Delivery::Complete(_) | Delivery::Fail(_))
                         )
                 });
+                if end.force_reply {
+                    output.reply_required = true;
+                }
                 if interrupted || completes_task {
                     output.reply_required = false;
                 }
@@ -263,6 +266,7 @@ mod tests {
                 step: 1,
                 // Both executor reads happened before the host handler started awaiting.
                 end: StepEnd {
+                    force_reply: false,
                     executions: vec![execution],
                     interrupted_before_tools: false,
                     interrupted: false,

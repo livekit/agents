@@ -1,4 +1,4 @@
-use crate::agent_session::effects::Timer;
+use crate::agent_session::effects::{Timer, VoiceEffect};
 use crate::agent_session::machine::activity::ConfigDiff;
 use crate::agent_session::machine::activity::false_interruption::{
     AudioInterruptTrigger, InterruptOutcome, InterruptRefusal,
@@ -417,14 +417,54 @@ impl VoiceDriver {
         }
     }
 
+    pub(crate) fn guardrail_transcript(&mut self, transcript: &crate::events::UserTranscriptEvent) {
+        if self.activity.checks_user_turn
+            && let Some(alt) = transcript.ev.best_alternative()
+        {
+            let server_turns = self.activity.realtime_activity().is_some_and(|rt| {
+                rt.session.capabilities.turn_detection && !rt.turn_detection_disabled
+            });
+            self.record_effect(VoiceEffect::GuardrailTranscript {
+                text: alt.text.clone(),
+                server_turns,
+            });
+        }
+    }
+
+    fn end_guardrail_turn(&mut self, turn: Option<TurnId>) {
+        if self.activity.checks_user_turn {
+            self.record_effect(VoiceEffect::EndGuardrailTurn(turn));
+        }
+    }
+
     pub(crate) fn on_turn(&mut self, now: Ts, cmd: TurnCommand) {
         match cmd {
             TurnCommand::Commit { skip_reply } => {
                 self.record_trace(TurnStep::CommitRequested { skip_reply });
-                if self.activity.realtime().is_some() {
-                    // Nothing is pushed: a blank would re-send the context with a blank user turn.
+                // With local words, commit through recognition. It consumes the
+                // transcript and gives the turn hook its edit before the check.
+                if self.activity.realtime().is_some()
+                    && (!self.activity.checks_user_turn
+                        || skip_reply
+                        || self.activity.audio_recognition.current_transcript().is_empty())
+                {
+                    self.end_guardrail_turn(None);
+                    if skip_reply && self.activity.audio_recognition.stt_enabled() {
+                        // The server already owns the audio. Consume the local words too,
+                        // without creating a second user item or running a turn hook.
+                        let effects = self.activity.audio_recognition.reset_user_turn(now);
+                        self.apply_recognition_effects(effects);
+                    }
                     if !skip_reply {
-                        self.realtime_user_turn(now);
+                        if self.activity.checks_user_turn {
+                            self.guard_realtime_input(
+                                now,
+                                String::new(),
+                                super::realtime::GuardedInput::Audio,
+                            );
+                        } else {
+                            self.realtime_user_turn(now);
+                        }
                     }
                     return;
                 }
@@ -443,7 +483,9 @@ impl VoiceDriver {
                 // A preemptive generation the commit did not adopt has no turn left to wait for.
                 self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
             }
+            TurnCommand::SetGuardrail(enabled) => self.activity.checks_user_turn = enabled,
             TurnCommand::Clear => {
+                self.end_guardrail_turn(None);
                 // A turn parked for a handoff goes with the preemptive generation.
                 self.activity.handoff.held_user_turn = None;
                 self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
@@ -537,6 +579,7 @@ impl VoiceDriver {
         }
         // Inside the transition window the turn is kept for the arriving agent.
         if self.activity.in_window() {
+            self.end_guardrail_turn(None);
             self.hold_user_turn(now, info, None);
             return;
         }
@@ -547,6 +590,11 @@ impl VoiceDriver {
             &self.session.config.effective.turn.interruption,
         );
 
+        // Capture before the hook can park behind an earlier turn. A skipped or
+        // rejected turn has no hook to consume the eager work.
+        let will_check =
+            decision.verdict.replies() && !info.skip_reply && self.activity.hook_bound.is_some();
+        self.end_guardrail_turn(will_check.then_some(info.turn_id));
         self.record_trace(TurnStep::EndOfTurn {
             transcript: info.new_transcript.clone(),
             verdict: decision.verdict,
@@ -655,6 +703,9 @@ impl VoiceDriver {
                 )
                 .with(telemetry::log_keys::USER_INPUT, info.new_transcript.clone()),
             ));
+            if self.activity.checks_user_turn {
+                self.record_effect(VoiceEffect::DiscardGuardrailTurn(info.turn_id));
+            }
             self.activity.last_turn = Some(info.turn_id);
             span.end(&mut self.telemetry, telemetry::UserTurnOutcome::Dropped);
             self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
@@ -682,6 +733,7 @@ impl VoiceDriver {
                 }
                 crate::agent::TurnEdit::UpdateUserMessage(t) => text = Some(t),
                 crate::agent::TurnEdit::UpdateInstructions(_)
+                | crate::agent::TurnEdit::Guardrail(_)
                 | crate::agent::TurnEdit::ReplaceItems(_) => {}
             }
         }
@@ -713,6 +765,7 @@ impl VoiceDriver {
         let mut applied = TurnEdits::default();
         for edit in edits {
             match edit {
+                crate::agent::TurnEdit::Guardrail(action) => applied.guardrail = Some(action),
                 crate::agent::TurnEdit::UpdateInstructions(text) => {
                     applied.instructions = Some(text)
                 }
@@ -812,6 +865,18 @@ impl VoiceDriver {
                         lk_agents_abi::llm::realtime::CommitAudio {},
                     ));
                 }
+            } else if self.activity.checks_user_turn {
+                if self.activity.audio_recognition.stt_enabled() && self.session.closing.is_none() {
+                    return self.begin_commit(
+                        now,
+                        transcript_timeout,
+                        stt_flush_duration,
+                        false,
+                        false,
+                        call,
+                    );
+                }
+                self.guard_realtime_input(now, String::new(), super::realtime::GuardedInput::Audio);
             } else {
                 self.realtime_user_turn(now);
             }

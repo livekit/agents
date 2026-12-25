@@ -31,6 +31,7 @@ enum Resource {
 
 #[derive(Default)]
 struct Table {
+    guardrail: Option<Arc<dyn lk_agents_abi::voice::session_effects::Guardrail>>,
     next: u64,
     live: BTreeMap<ResourceId, Resource>,
 }
@@ -64,6 +65,20 @@ impl Drop for PendingResources {
 }
 
 impl Resources {
+    pub(crate) fn set_guardrail(
+        &self,
+        guardrail: Option<Arc<dyn lk_agents_abi::voice::session_effects::Guardrail>>,
+    ) {
+        let previous = std::mem::replace(&mut self.0.lock().guardrail, guardrail);
+        drop(previous);
+    }
+
+    pub(crate) fn guardrail(
+        &self,
+    ) -> Option<Arc<dyn lk_agents_abi::voice::session_effects::Guardrail>> {
+        self.0.lock().guardrail.clone()
+    }
+
     pub(crate) fn pending(&self, ids: Vec<ResourceId>) -> PendingResources {
         let retained = {
             let table = self.0.lock();
@@ -303,6 +318,7 @@ impl Resources {
     /// The session also owns registrations never submitted to the core (for example a prepared
     /// handoff that was refused). Finalization retires those after owned work settles.
     pub(crate) fn clear(&self) {
+        self.set_guardrail(None);
         let retired = std::mem::take(&mut self.0.lock().live);
         drop(retired);
     }

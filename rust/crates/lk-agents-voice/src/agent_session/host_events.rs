@@ -23,7 +23,8 @@ pub enum HookCall {
         agent: String,
         scope: u64,
         chat_ctx: Vec<lk_agents_abi::ChatItem>,
-        turn: crate::audio_recognition::TurnId,
+        /// None checks a typed or manually committed realtime request without running the user hook.
+        turn: Option<crate::audio_recognition::TurnId>,
         new_transcript: String,
         transcript_confidence: f64,
         span: Option<telemetry::SpanContext>,

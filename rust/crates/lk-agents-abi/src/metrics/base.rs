@@ -324,12 +324,35 @@ pub struct AvatarMetrics {
     pub metadata: Option<Metadata>,
 }
 
+#[crate::host(record(
+    module = "metrics",
+    pydantic,
+    base = "_BaseMetrics",
+    constant(type = "decision_metrics"),
+    emit,
+    extract
+))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecisionMetrics {
+    pub label: String,
+    pub request_id: String,
+    pub timestamp: f64,
+    pub duration: f64,
+    #[host(default = None)]
+    pub input_tokens: Option<u64>,
+    #[host(default = None)]
+    pub output_tokens: Option<u64>,
+    #[host(default = None)]
+    pub metadata: Option<Metadata>,
+}
+
 // `metrics/base.py:224`'s `AgentMetrics` union, in the reference's order.
 #[crate::host(record(module = "metrics", transparent, emit, extract))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentMetrics {
     Stt(SttMetrics),
     Llm(LlmMetrics),
+    Decision(DecisionMetrics),
     Tts(TtsMetrics),
     Vad(VadMetrics),
     Eou(EouMetrics),
@@ -344,6 +367,7 @@ impl AgentMetrics {
         match self {
             AgentMetrics::Stt(m) => m.metadata.as_ref(),
             AgentMetrics::Llm(m) => m.metadata.as_ref(),
+            AgentMetrics::Decision(m) => m.metadata.as_ref(),
             AgentMetrics::Tts(m) => m.metadata.as_ref(),
             AgentMetrics::Vad(m) => m.metadata.as_ref(),
             AgentMetrics::Eou(m) => m.metadata.as_ref(),

@@ -466,6 +466,11 @@ async fn tool_step_end(
         executions.push(execution);
     }
     Some(Box::new(StepEnd {
+        force_reply: ctx
+            .plan
+            .guardrail
+            .as_ref()
+            .is_some_and(|action| !action.tool_calls.is_empty() && action.tool_choice.is_some()),
         executions,
         interrupted_before_tools,
         interrupted: handle.interrupted(),

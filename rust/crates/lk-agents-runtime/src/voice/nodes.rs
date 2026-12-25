@@ -369,15 +369,15 @@ const NODE_INPUT: usize = 256;
 /// What the core hands a node as its input: the node reads what was pushed until the input ends.
 /// Admission is bounded; a stalled consumer refuses further input, and once the node ended or
 /// failed every call answers with that.
-struct ChannelSink<I> {
+pub(super) struct ChannelSink<I> {
     tx: Mutex<Option<mpsc::Sender<I>>>,
     /// The node's failure, read from its output, or its end.
     gate: InputGate,
 }
 
-struct ChannelSource<I>(mpsc::Receiver<I>);
+pub(super) struct ChannelSource<I>(mpsc::Receiver<I>);
 
-fn channel<I>() -> (ChannelSink<I>, ChannelSource<I>) {
+pub(super) fn channel<I>() -> (ChannelSink<I>, ChannelSource<I>) {
     let (tx, rx) = mpsc::channel(NODE_INPUT);
     (ChannelSink { tx: Mutex::new(Some(tx)), gate: InputGate::default() }, ChannelSource(rx))
 }

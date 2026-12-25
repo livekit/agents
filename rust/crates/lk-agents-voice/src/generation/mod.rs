@@ -560,6 +560,7 @@ pub enum ReplySource {
 }
 
 pub struct ReplyContext {
+    pub guardrail: Option<Box<lk_agents_abi::voice::session_effects::GuardrailAction>>,
     /// Resolved from the active agent at creation.
     pub preemptive_tts: bool,
     /// Built by `plan_request`, the only planner.
