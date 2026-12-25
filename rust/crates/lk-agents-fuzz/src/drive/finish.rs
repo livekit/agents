@@ -495,6 +495,8 @@ pub struct Outcome {
     pub case: Case,
     pub failures: Vec<Failure>,
     pub expectations: BTreeMap<&'static str, u32>,
+    /// How many judgements each contract's named exceptions excused.
+    pub excused: crate::check::Excused,
     /// Journal variants this run produced, as `Family::Variant`.
     pub reached: Vec<String>,
     /// Ordered pairs of consecutive journal steps. Variants are a set and cannot see ordering;
@@ -653,9 +655,10 @@ fn record_outcome(run: &Run, outcome: &mut Outcome) {
     if std::env::var_os("VOICE_JOURNAL").is_some() {
         dump_journal(&run.record);
     }
-    let (failures, expectations) = check_all(&run.record);
+    let (failures, expectations, excused) = judge_all(&run.record);
     outcome.failures = failures;
     outcome.expectations = expectations;
+    outcome.excused = excused;
     outcome.reached = run.record.journal_names().into_iter().collect();
     let names: Vec<String> = run.record.journal().iter().map(|(_, s)| step_name(s)).collect();
     outcome.edges = names.windows(2).map(|w| (w[0].clone(), w[1].clone())).collect();

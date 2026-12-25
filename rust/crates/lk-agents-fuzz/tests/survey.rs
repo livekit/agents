@@ -251,6 +251,7 @@ fn campaign(window: &Window) {
     // Every failing seed, since one contract can fail for several causes.
     let mut failing: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let mut exercised: BTreeMap<&'static str, u32> = BTreeMap::new();
+    let mut excused = lk_agents_fuzz::check::Excused::new();
     let mut bands: [Band; BANDS] = Default::default();
     let mut policies: BTreeMap<String, Band> = BTreeMap::new();
     // Runs in which both observers closed a speech: the precondition of a decided turn.
@@ -294,6 +295,9 @@ fn campaign(window: &Window) {
         }
         for (id, made) in &outcome.expectations {
             *exercised.entry(id).or_default() += made;
+        }
+        for (key, made) in &outcome.excused {
+            *excused.entry(*key).or_default() += made;
         }
         for input in &outcome.case.inputs {
             declared.entry(input.name()).or_default().extend(input.outcomes().iter().copied());
@@ -435,6 +439,11 @@ fn campaign(window: &Window) {
     }
     if idle == 0 {
         println!("       none");
+    }
+
+    println!("\njudgements a rule's named exceptions excused:");
+    for ((rule, why), made) in &excused {
+        println!("  {made:>9}  {rule}: {why}");
     }
 
     // The gate: any finding fails it, whatever window found it.

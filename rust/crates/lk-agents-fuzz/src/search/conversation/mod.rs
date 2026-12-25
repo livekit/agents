@@ -598,6 +598,10 @@ impl Talk {
         let Some(row) = uniform::sample_next(&self.run.record, &mut self.rng) else {
             return Err(Halt::Ended);
         };
+        // the speaker counts its own lines, and a second count would play a line ahead of its time
+        if matches!(&row, Input::PlayoutProgressed { segment, .. } if self.begun(segment.nth)) {
+            return Ok(());
+        }
         self.outcome.case.random.push(self.outcome.case.inputs.len());
         match row {
             Input::Advance { ms } => self.advance(ms.0).await?,

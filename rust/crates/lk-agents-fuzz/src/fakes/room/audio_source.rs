@@ -74,6 +74,7 @@ pub struct Speaker {
 pub struct HeardFrame {
     /// How many of [`Speaker::clears`] preceded its capture call.
     pub clears_before: usize,
+    pub from: Ts,
     pub until: Ts,
 }
 
@@ -169,13 +170,10 @@ impl FakeAudioSource {
         }
         while state.queue.front().is_some_and(|q| q.ends_at <= now) {
             let q = state.queue.pop_front().expect("front() just matched");
-            state
-                .speaker
-                .heard
-                .push(HeardFrame { clears_before: q.clears_before, until: q.ends_at });
-            state
-                .heard_audio
-                .push((q.ends_at.saturating_sub(frame_duration(&q.frame)), q.frame.clone()));
+            let from = q.ends_at.saturating_sub(frame_duration(&q.frame));
+            let (clears_before, until) = (q.clears_before, q.ends_at);
+            state.speaker.heard.push(HeardFrame { clears_before, from, until });
+            state.heard_audio.push((from, q.frame.clone()));
             state.played.push(q.frame);
         }
         // `drain_at` is deliberately not clamped to `now`: its readers handle a stale value.
@@ -208,8 +206,10 @@ impl FakeAudioSource {
             if let Some(frame) = audible_prefix(&q, now) {
                 state.heard_audio.push(frame);
             }
-            if q.ends_at.saturating_sub(frame_duration(&q.frame)) < now {
-                state.speaker.heard.push(HeardFrame { clears_before: q.clears_before, until: now });
+            let from = q.ends_at.saturating_sub(frame_duration(&q.frame));
+            if from < now {
+                let clears_before = q.clears_before;
+                state.speaker.heard.push(HeardFrame { clears_before, from, until: now });
             }
             state.discarded.push(q.frame);
         }

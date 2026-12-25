@@ -46,11 +46,19 @@ pub struct Check {
     /// run, which a report must distinguish from passing.
     pub expectations: u32,
     pub failures: Vec<Failure>,
+    /// How many judgements each of the contract's named exceptions excused.
+    pub excused: BTreeMap<&'static str, u32>,
 }
 
 impl Check {
     pub fn new(contract: &'static str) -> Self {
-        Check { contract, expectations: 0, failures: Vec::new() }
+        Check { contract, expectations: 0, failures: Vec::new(), excused: BTreeMap::new() }
+    }
+
+    /// Record a judgement the named exception excused: it holds, and the report counts why.
+    pub fn excuse(&mut self, why: &'static str) {
+        self.expectations += 1;
+        *self.excused.entry(why).or_default() += 1;
     }
 
     /// Record one expectation about a subject. Reaching this call is what marks the rule as
@@ -136,12 +144,25 @@ impl Registered {
 /// Runs every contract over a finished recording; returns the failures and each contract's
 /// expectation count, so a contract with zero is reported as unexercised, not passed.
 pub fn check_all(recording: &Recording) -> (Vec<Failure>, BTreeMap<&'static str, u32>) {
+    let (failures, expectations, _) = judge_all(recording);
+    (failures, expectations)
+}
+
+/// [`check_all`], and how many judgements each contract's named exceptions excused.
+pub fn judge_all(recording: &Recording) -> (Vec<Failure>, BTreeMap<&'static str, u32>, Excused) {
     let mut failures = Vec::new();
     let mut expectations = BTreeMap::new();
+    let mut excused = Excused::new();
     for rule in rules::RULES {
         let check = rule.run(recording);
         *expectations.entry(rule.id()).or_default() += check.expectations;
         failures.extend(check.failures);
+        for (why, made) in check.excused {
+            *excused.entry((rule.id(), why)).or_default() += made;
+        }
     }
-    (failures, expectations)
+    (failures, expectations, excused)
 }
+
+/// Judgements excused, by contract and named exception.
+pub type Excused = BTreeMap<(&'static str, &'static str), u32>;
