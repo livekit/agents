@@ -77,3 +77,37 @@ def test_clear_discards_partial_sample_and_resets_progressive(num_channels: int)
     frames = stream.push(pcm)
     assert [frame.samples_per_channel for frame in frames] == [480]
     assert b"".join(frame.data.tobytes() for frame in frames) == pcm
+
+
+@pytest.mark.parametrize("progressive", [False, True])
+@pytest.mark.parametrize(
+    ("sample_rate", "num_channels", "samples_per_channel", "field"),
+    [
+        (0, 1, 10, "sample_rate"),
+        (-1, 1, 10, "sample_rate"),
+        (16000, 0, 10, "num_channels"),
+        (16000, -1, 10, "num_channels"),
+        (16000, 1, 0, "samples_per_channel"),
+        (16000, 1, -1, "samples_per_channel"),
+        (1, 1, None, "samples_per_channel"),
+    ],
+)
+def test_reject_nonpositive_framing_dimensions(
+    progressive: bool,
+    sample_rate: int,
+    num_channels: int,
+    samples_per_channel: int | None,
+    field: str,
+) -> None:
+    with pytest.raises(ValueError, match=field):
+        AudioByteStream(sample_rate, num_channels, samples_per_channel, progressive)
+
+
+@pytest.mark.parametrize("progressive", [False, True])
+def test_single_sample_frame_makes_progress(progressive: bool) -> None:
+    stream = AudioByteStream(16000, 2, 1, progressive)
+    pcm = b"\x01\x02\x03\x04"
+    frames = stream.push(pcm)
+    assert len(frames) == 1
+    assert frames[0].data.tobytes() == pcm
+    assert stream.buffered_duration == 0
