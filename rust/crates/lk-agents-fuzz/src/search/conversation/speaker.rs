@@ -1,8 +1,7 @@
 use super::*;
 
-/// In a hundred finishes, how many the speaker's transport loses on the way to the tracker; of
-/// the first finish after a reset, which a resetting transport loses far more often.
-const FINISH_LOST: u8 = 2;
+/// How many in a hundred first finishes after a reset are lost: a resetting transport loses far
+/// more than another.
 const FINISH_LOST_AFTER_RESET: u8 = 25;
 
 /// What the speaker keeps between beats.
@@ -101,7 +100,7 @@ impl Talk {
     fn finish(&mut self, segment: u32) -> Input {
         let segment = Ref::new(segment);
         let reset = std::mem::take(&mut self.playback.reset);
-        let lost = if reset { FINISH_LOST_AFTER_RESET } else { FINISH_LOST };
+        let lost = if reset { FINISH_LOST_AFTER_RESET } else { self.providers.finish_lost };
         match self.rng.u8(0..100) < lost {
             true => Input::PlayoutFinishLost { segment },
             false => Input::PlayoutFinished { segment },

@@ -239,7 +239,7 @@ impl Talk {
             }
 
             // the reply goes no further until its hook is answered
-            if self.first(Kind::Hook).is_some() {
+            if self.first(Kind::Hook).is_some() && !self.real {
                 return Ok(());
             }
             let step_ms = match left_ms {
@@ -301,6 +301,7 @@ impl Talk {
         left_ms: Option<u64>,
     ) -> Result<(), Halt> {
         let seg = match deed {
+            Deed::HangUp if !self.may_end() => return Ok(()),
             Deed::HangUp => return self.hang_up().await,
             Deed::Mute => {
                 let muted_ms = self.acts.rng.u64(MUTED_MS);

@@ -4,6 +4,8 @@ use crate::fakes::realtime::server::{
     SPEECH_STOPPED_LAG_SERVER,
 };
 use crate::input::{DTMF_ENTRIES, DtmfEntry, DtmfInput, DtmfKey, sampling::DTMF_TIMEOUT_MS};
+use lk_agents_abi::turn::interruption::InterruptionSignal;
+use lk_agents_voice::{agent_session::effects::DetectorCall, trace::InputStep};
 
 /// The person's side: a stretch of microphone, and what the providers say about it.
 impl Talk {
@@ -119,6 +121,8 @@ impl Talk {
         // never said.
         let segment_start = self.run.record.forwarded().len();
         let mut stt_start: Option<usize> = None;
+        // in a real call a recogniser says only the words it heard to their end
+        let mut heard_to = segment_start;
         // An overlap needs the speaker's own started report, not just audio handed to the
         // output. The detector answers one beat after `VadStart`, once the driver opened it.
         let overlapping = seg.speaking && self.hearing();
@@ -165,6 +169,9 @@ impl Talk {
             }
             let was_speaking = seg.speaking && elapsed < seg.dur_ms;
             let beat_start = self.run.record.forwarded().len();
+            if self.real && was_speaking && chunks > 0 {
+                heard_to = beat_start;
+            }
             self.advance(advance).await?;
             elapsed += advance;
             self.beat().await?;
@@ -208,9 +215,10 @@ impl Talk {
             }
             let over = elapsed >= seg.dur_ms;
             while let Some(verdict) = verdicts.next_if(|v| {
-                v.at_ms <= elapsed && (over || self.sendable(&v.word, segment_start, stt_start))
+                v.at_ms <= elapsed
+                    && (over || self.sendable(&v.word, segment_start, stt_start, heard_to))
             }) {
-                if !self.sendable(&verdict.word, segment_start, stt_start) {
+                if !self.sendable(&verdict.word, segment_start, stt_start, heard_to) {
                     continue;
                 }
                 let opens = matches!(verdict.word, Word::SttStart);
@@ -233,7 +241,21 @@ impl Talk {
             // A stretch long enough to be an interruption is judged as soon as it is one, a
             // shorter one once it has ended.
             let evidence = seg.dur_ms >= BACKCHANNEL_MS || vad_ended;
-            if overlapping && !judged && evidence && vad_started_at.is_some_and(|at| elapsed > at) {
+            // in a real call it judges every overlap it is told of, whoever plays the agent
+            let told_overlap = || {
+                let mut steps = self.run.record.journal().iter().rev();
+                let told = steps.find_map(|(_, step)| match step {
+                    Step::Input(InputStep::DetectorCalled(DetectorCall::Signal(s))) => Some(s),
+                    _ => None,
+                });
+                use InterruptionSignal::{OverlapEnded, OverlapStarted};
+                matches!(
+                    told,
+                    Some(OverlapStarted { .. } | OverlapEnded { agent_ended: false, .. })
+                )
+            };
+            let asked = if self.real { seg.speaking && told_overlap() } else { overlapping };
+            if asked && !judged && evidence && vad_started_at.is_some_and(|at| elapsed > at) {
                 let barge = seg.dur_ms >= BACKCHANNEL_MS;
                 let right = self.rng.u8(0..100) < self.providers.detector_right;
                 self.judge(barge == right).await?;
@@ -298,7 +320,13 @@ impl Talk {
     /// Whether a verdict's stream has heard what the verdict is about: the detector's, the
     /// microphone since the segment began; the recogniser's start, the same; the recogniser's
     /// words, the microphone since the start that opened the utterance.
-    fn sendable(&self, word: &Word, segment_start: usize, stt_start: Option<usize>) -> bool {
+    fn sendable(
+        &self,
+        word: &Word,
+        segment_start: usize,
+        stt_start: Option<usize>,
+        heard_to: usize,
+    ) -> bool {
         match word {
             Word::VadStart | Word::VadEnd => {
                 self.first(Kind::Vad).is_some_and(|vad| self.reached(Kind::Vad, vad, segment_start))
@@ -319,7 +347,7 @@ impl Talk {
                 stt_start.is_some()
                     && self
                         .first(Kind::Stt)
-                        .is_some_and(|stt| self.reached(Kind::Stt, stt, segment_start))
+                        .is_some_and(|stt| self.reached(Kind::Stt, stt, heard_to))
             }
         }
     }
@@ -397,7 +425,10 @@ impl Talk {
     }
 
     pub(super) async fn maybe_keypad(&mut self) -> Result<(), Halt> {
-        if self.keypad_done || self.run.setup.room_legs.is_none() || self.rng.u8(0..100) >= 5 {
+        if self.keypad_done
+            || self.run.setup.room_legs.is_none()
+            || self.rng.u8(0..100) >= self.host.keypad
+        {
             return Ok(());
         }
         // Room legs start with the caller linked; later joins/leaves are observed input events.
