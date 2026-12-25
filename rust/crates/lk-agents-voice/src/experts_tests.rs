@@ -597,6 +597,44 @@ fn an_unheard_group_is_offered_again_together_and_its_receipt_presents_each_sour
 }
 
 #[test]
+fn a_reworded_summary_does_not_hide_the_booking_question() {
+    let tools = [expert("travel")];
+    let mut experts = Experts::default();
+    for (id, text) in [
+        ("cancel", "The ticket is unchanged. What would you like to do next?"),
+        ("book", "The fare includes a bag. Should I go ahead and book it?"),
+    ] {
+        experts.open(id, expert("travel"));
+        experts.recorded(id);
+        experts.ask(id, &format!("{id}_q"), text.into(), false, None);
+    }
+    let pending = experts.for_turn(floor(&tools), |_| true);
+    assert_eq!(pending.questions.len(), 2);
+    experts.presenting(SpeechId(1), pending);
+    experts.person_turn();
+
+    let heard =
+        experts.delivered(SpeechId(1), "The bag is included. Should I go ahead and book it?");
+    assert_eq!(heard, [trip_pending("book")]);
+    assert_eq!(experts.next(floor(&tools)), None, "wait for the person's yes");
+    assert_eq!(experts.collect(floor(&tools)), [trip_pending("book")]);
+}
+
+#[test]
+fn a_question_shared_by_two_summaries_does_not_identify_a_task() {
+    let tools = [exports()];
+    let mut experts = two_exports_asking(
+        "Sales is ready. Should I send it?",
+        "Stock is ready. Should I send it?",
+    );
+    let pending = experts.for_turn(floor(&tools), |_| true);
+    experts.presenting(SpeechId(1), pending);
+    experts.person_turn();
+    assert!(experts.delivered(SpeechId(1), "Should I send it?").is_empty());
+    assert!(experts.collect(floor(&tools)).is_empty());
+}
+
+#[test]
 fn a_reply_that_asks_only_one_question_leaves_the_other_for_the_next_turn() {
     let tools = [exports()];
     let mut experts = two_exports_asking("Which month?", "Which quarter?");

@@ -1027,18 +1027,18 @@ impl Experts {
     }
 
     /// A completed status update is not evidence that the person heard a question.
-    /// Allow a single question to be rephrased. In a group, one question mark cannot
-    /// acknowledge all the requests, so require each question's own words.
     pub(crate) fn delivered(&mut self, speech: SpeechId, words: &str) -> Vec<PendingRequest> {
         let questions = self.presentations.remove(&speech).unwrap_or_default().questions;
-        let single = questions.len() == 1;
         let mut heard = Vec::new();
-        for q in questions {
+        for q in &questions {
             if q.verbatim
                 || words.contains(q.question.trim())
-                || (single && rephrased(&q.question, words))
+                || asked_in_reply(q, &questions, words)
             {
-                heard.push(PendingRequest { output_id: q.output_id, request_id: q.request_id });
+                heard.push(PendingRequest {
+                    output_id: q.output_id.clone(),
+                    request_id: q.request_id.clone(),
+                });
             } else if let Some(asked) = self.asked.get_mut(&q.output_id)
                 && asked.request_id == q.request_id
             {
@@ -1066,6 +1066,29 @@ impl Experts {
     }
 }
 
+fn question_sentences(text: &str) -> impl Iterator<Item = &str> {
+    text.split_inclusive(['.', '!', '?', '？', '؟', '。', '！'])
+        .filter(|s| s.ends_with(['?', '？', '؟']))
+        .map(str::trim)
+}
+
+fn asked_in_reply(q: &Question, group: &[Question], spoken: &str) -> bool {
+    if group.len() == 1 {
+        return rephrased(&q.question, spoken);
+    }
+    // The frontend may summarize the background. In a group, only the exact
+    // question can identify its request, and only if no other request shares it.
+    let mut sentences = question_sentences(&q.question);
+    let Some(question) = sentences.next() else { return false };
+    sentences.next().is_none()
+        && question.chars().any(char::is_alphanumeric)
+        && question_sentences(spoken).any(|s| s == question)
+        && !group.iter().any(|other| {
+            other.output_id != q.output_id
+                && question_sentences(&other.question).any(|s| s == question)
+        })
+}
+
 /// A question mark alone could be "Anything else?". For a paraphrase, look for
 /// at least half the distinct words of the shorter question in the other one.
 fn rephrased(question: &str, spoken: &str) -> bool {
@@ -1075,16 +1098,12 @@ fn rephrased(question: &str, spoken: &str) -> bool {
             .map(str::to_lowercase)
             .collect()
     }
-    fn questions(text: &str) -> impl Iterator<Item = &str> {
-        text.split_inclusive(['.', '!', '?', '？', '؟', '。', '！'])
-            .filter(|s| s.ends_with(['?', '？', '؟']))
-    }
     // Background details in the tool output must not match a different question.
-    let mut sources: Vec<_> = questions(question).map(words).collect();
+    let mut sources: Vec<_> = question_sentences(question).map(words).collect();
     if sources.is_empty() {
         sources.push(words(question));
     }
-    questions(spoken).map(words).any(|asked| {
+    question_sentences(spoken).map(words).any(|asked| {
         sources.iter().any(|source| {
             let shorter = source.len().min(asked.len());
             shorter > 0 && source.intersection(&asked).count() * 2 >= shorter
