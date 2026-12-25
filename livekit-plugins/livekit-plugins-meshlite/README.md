@@ -8,6 +8,8 @@ The agent keeps its own STT, LLM and TTS (or realtime model). The plugin does th
 2. **Hands the token to the visitor's page only**, through the `meshlite.session_token` RPC. Only the visitor participant gets it; the secret key never enters the room.
 3. **Routes the agent's voice to that page** over the avatar data-stream protocol (`lk.audio_stream`, `lk.clear_buffer`, `lk.playback_started`, `lk.playback_finished`). The MeshLite web SDK plays it in sync with the face. After each reply, the plugin also tells the page the reply language (`meshlite.set_language`: English, French or Mandarin) so the lip model follows the conversation (MeshLite web SDK 1.11.62 or later).
 
+The agent can speak any language. English, French and Mandarin have their own lip model; for another language, the face uses one of these three. Pass the language as `AvatarSession(language="es")`, so the plugin does not switch lip models from the replies.
+
 MeshLite adds no participant and no video track to the room.
 
 ## Installation
