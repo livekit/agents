@@ -427,7 +427,7 @@ impl Turn {
                 self.fail_orphans(&call.partition_key, reason, failed).await?
             }
             Operation::ReadPending(named) => {
-                Completion::Task(call.run()?.tasks().pending_ask(named.as_deref()).await?)
+                Completion::Task(call.run()?.tasks().continuation(named.as_deref()).await?)
             }
             Operation::Stage(staged) => call.stage(*staged).await?,
             Operation::Handle(handle) => self.open_handler(call, *handle).await?,
@@ -550,8 +550,9 @@ impl Turn {
         failed: Vec<(String, a2a::Message)>,
     ) -> Result<Completion, StorageError> {
         for (task_id, message) in failed {
-            partition_key.fail_orphan(&task_id, &message).await?;
-            log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(), taskId = task_id.as_str(); "the task fails {reason}");
+            if partition_key.fail_orphan(&task_id, &message).await? {
+                log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(), taskId = task_id.as_str(); "the task fails {reason}");
+            }
         }
         Ok(Completion::Done)
     }

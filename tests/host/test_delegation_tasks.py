@@ -833,21 +833,13 @@ async def test_a_follow_up_to_a_working_task_loses_no_result(
     a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]],
     inbox: Literal["queue", "live"],
     asks: bool,
-    request: pytest.FixtureRequest,
 ) -> None:
-    """A message with `taskId` continues that task while it has not ended, here on the real
-    server. The peer opens another task for it instead, which the caller rejects."""
-    if not (inbox == "live" and asks):
-        request.applymarker(
-            pytest.mark.xfail(
-                strict=True, reason="the server answers the follow-up as a task it did not name"
-            )
-        )
+    """An accepted correction and its result belong to the original task."""
     release = asyncio.Event()
-    received: list[str] = []
+    received: list[tuple[str, str]] = []
 
     async def travel(ctx: agents_a2a.A2ASessionContext) -> str | InputRequired:
-        received.append(ctx.message.text_content or "")
+        received.append((ctx.task_id, ctx.message.text_content or ""))
         if len(received) > 1:
             return "Changed to Saturday"
         await release.wait()
@@ -899,7 +891,9 @@ async def test_a_follow_up_to_a_working_task_loses_no_result(
             )
             await session.wait_for_idle()
             assert not [o.output for o in outputs() if o.is_error]
-            assert any("Changed to Saturday" in o.output for o in outputs())
+            assert received == [(task_ids[0], "Book Friday"), (task_ids[0], "Actually Saturday")]
+            assert "Changed to Saturday" in outputs()[0].output
+            assert sum("Changed to Saturday" in o.output for o in outputs()) == 1
 
 
 async def test_a_working_task_correction_keeps_the_original_call_as_the_only_result_owner(
