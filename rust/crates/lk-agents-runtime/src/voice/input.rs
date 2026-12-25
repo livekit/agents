@@ -65,7 +65,7 @@ impl VoiceRuntime {
                             usage = consumed;
                             Some(verdict)
                         }
-                        None => Some(Ok(lk_agents_abi::session::InputRoute::NoMatch)),
+                        None => Some(Ok(lk_agents_abi::session::InputRoute::Unrouted)),
                     };
                     commands.admit_input(request, verdict).await
                 }

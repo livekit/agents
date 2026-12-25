@@ -928,16 +928,16 @@ impl Experts {
         }
     }
 
-    pub fn waits_for(&self, reference: &InputRequestRef) -> bool {
-        self.delegations.values().any(|delegation| {
-            !delegation.settled
-                && delegation
-                    .waiting
-                    .as_ref()
-                    .and_then(|request| delegation.requests.get(request))
-                    .and_then(Option::as_ref)
-                    == Some(reference)
+    pub(crate) fn waiting_output(&self, reference: &InputRequestRef) -> Option<&str> {
+        self.delegations.iter().find_map(|(output_id, delegation)| {
+            let request = delegation.waiting.as_ref()?;
+            (!delegation.settled && delegation.requests.get(request)?.as_ref() == Some(reference))
+                .then_some(output_id.as_str())
         })
+    }
+
+    pub fn waits_for(&self, reference: &InputRequestRef) -> bool {
+        self.waiting_output(reference).is_some()
     }
 
     pub fn accepts(&self, reference: &InputRequestRef, floor: Floor<'_>) -> bool {

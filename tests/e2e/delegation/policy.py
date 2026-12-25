@@ -26,6 +26,7 @@ NOTES = (
     "This human message responds to these presented input requests",
     "This human message answers a question that no longer applies",
     "This message was not recognized as a response",
+    "Open questions for this message.",
     "Response routing was unclear or unavailable",
 )
 WAITING = "waiting for the person's answer to: "

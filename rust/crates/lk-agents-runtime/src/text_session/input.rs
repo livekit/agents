@@ -36,7 +36,7 @@ impl Driver {
                     } else {
                         SessionEvent::InputRouted {
                             request_id,
-                            result: Some(Ok(lk_agents_abi::session::InputRoute::NoMatch)),
+                            result: Some(Ok(lk_agents_abi::session::InputRoute::Unrouted)),
                             usage: Default::default(),
                         }
                     };
