@@ -558,6 +558,12 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
             raise
 
         llm_source, stt_source = self._model_sources
+        stt_label = "session transcript only"
+        if self._stt is not None:
+            metadata = self._stt.metrics_metadata
+            provider_name = metadata.get("model_provider") or "unknown"
+            model_name = metadata.get("model_name") or "unknown"
+            stt_label = f"{provider_name}/{model_name}"
         # AMD defaults use their own model quotas, apart from the session's models
         source = next((s for s in self._model_sources if s != "default"), "default")
         logger.info(
@@ -565,9 +571,7 @@ class AMD(EventEmitter[Literal["amd_prediction", "amd_completed", "amd_menu_obse
             extra={
                 "llm": f"{model.provider}/{model.model}",
                 "llm_source": llm_source,
-                "stt": f"{self._stt.provider}/{self._stt.model}"
-                if self._stt is not None
-                else "session transcript only",
+                "stt": stt_label,
                 "stt_source": stt_source,
                 "model_source": source,
             },

@@ -456,6 +456,7 @@ def _vad_recognition() -> AudioRecognition:
     ar._stt_pipeline = None
     ar._stt_model = None
     ar._stt_provider = None
+    ar._stt_metadata = None
     ar._audio_transcript = ""
     ar._audio_interim_transcript = ""
     ar._last_speaking_time = None
