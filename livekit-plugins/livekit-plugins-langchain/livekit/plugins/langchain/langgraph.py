@@ -122,6 +122,7 @@ class LangGraphStream(llm.LLMStream, Generic[ContextT]):
 
         # Some LangGraph versions don't accept the `subgraphs` or `context` kwargs yet.
         # Try with them first; fall back gracefully if unsupported.
+        subgraphs = self._subgraphs
         try:
             aiter = self._graph.astream(
                 state,
@@ -131,6 +132,7 @@ class LangGraphStream(llm.LLMStream, Generic[ContextT]):
                 subgraphs=self._subgraphs,
             )
         except TypeError:
+            subgraphs = False
             aiter = self._graph.astream(
                 state,
                 self._config,
@@ -138,6 +140,11 @@ class LangGraphStream(llm.LLMStream, Generic[ContextT]):
             )
 
         async for item in aiter:
+            # With subgraphs, items carry a leading namespace: (namespace, data) or
+            # (namespace, mode, data)
+            if subgraphs and isinstance(item, tuple) and len(item) in (2, 3):
+                item = item[1] if len(item) == 2 else item[1:]
+
             # Multi-mode: item is (mode, data) tuple wrapper
             if is_multi_mode and isinstance(item, tuple) and len(item) == 2:
                 mode, data = item
