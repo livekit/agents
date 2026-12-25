@@ -429,9 +429,15 @@ class RealtimeSession(openai.realtime.RealtimeSession):
                 event.response.metadata = {}
             event.response.metadata["client_event_id"] = self._pending_say_event_ids.popleft()
 
-        self._discard_abandoned_response()
-        self._close_current_generation()
-        self._response_spoke = False
+        client_event_id = (
+            event.response.metadata.get("client_event_id")
+            if isinstance(event.response.metadata, dict)
+            else None
+        )
+        if not (isinstance(client_event_id, str) and client_event_id in self._discarded_event_ids):
+            self._discard_abandoned_response()
+            self._close_current_generation()
+            self._response_spoke = False
         super()._handle_response_created(event)
 
     def _handle_input_audio_buffer_speech_started(

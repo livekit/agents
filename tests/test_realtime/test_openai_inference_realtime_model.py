@@ -876,6 +876,58 @@ async def test_xai_session_discards_abandoned_response(
     await session.aclose()
 
 
+async def test_xai_discarded_late_response_created_preserves_running_generation(
+    paused_realtime_main: None,
+) -> None:
+    model = RealtimeModel(
+        "xai/grok-voice-3.0",
+        api_key="key",
+        api_secret="secret",
+    )
+    session = model.session()
+    try:
+        while not session._msg_ch.empty():
+            session._msg_ch.recv_nowait()
+
+        session._handle_response_created(
+            ResponseCreatedEvent.construct(
+                type="response.created",
+                event_id="evt_active",
+                response={"id": "resp_active", "object": "realtime.response", "output": []},
+            )
+        )
+        running = session._current_generation
+        assert running is not None
+        session._response_spoke = True
+
+        session._discarded_event_ids.add("discarded_evt")
+        session._handle_response_created(
+            ResponseCreatedEvent.construct(
+                type="response.created",
+                event_id="evt_late",
+                response={
+                    "id": "resp_late",
+                    "object": "realtime.response",
+                    "output": [],
+                    "metadata": {"client_event_id": "discarded_evt"},
+                },
+            )
+        )
+
+        assert session._current_generation is running
+        assert not running._done_fut.done()
+        assert not running.message_ch.closed
+        assert not running.function_ch.closed
+        assert session._response_spoke is True
+        assert "discarded_evt" not in session._discarded_event_ids
+
+        queued = session._msg_ch.recv_nowait()
+        assert queued.type == "response.cancel"
+        assert queued.response_id == "resp_late"
+    finally:
+        await session.aclose()
+
+
 async def test_update_options_voice_omits_empty_audio_input_subobject(
     paused_realtime_main: None,
 ) -> None:
