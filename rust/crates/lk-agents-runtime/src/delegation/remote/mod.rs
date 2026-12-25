@@ -145,7 +145,7 @@ impl Port for RemoteInteraction {
         host: Arc<dyn DelegationHost>,
         arguments: Value,
         structured: bool,
-        history: Vec<ChatItem>,
+        history: Option<Vec<ChatItem>>,
         token: Option<String>,
         thread_id: Option<String>,
         conn_options: Option<ApiConnectOptions>,
@@ -276,7 +276,8 @@ impl Port for RemoteInteraction {
 pub struct RemoteInvocation {
     pub arguments: Value,
     pub structured: bool,
-    pub history: Vec<ChatItem>,
+    /// None disables transcript sharing on this tool and its live task driver.
+    pub history: Option<Vec<ChatItem>>,
     pub shared: Option<(String, Option<String>)>,
     /// The application's original custom credential; default minting stays native.
     pub configured_token: Option<String>,
@@ -318,12 +319,14 @@ impl RemoteInteraction {
         );
         let configuration = {
             let state = self.inner.0.lock();
-            configuration::Configuration::new(
+            let mut configuration = configuration::Configuration::new(
                 &state.policy.snapshot().id.endpoint,
                 &state.project,
                 request.configured_token.as_deref(),
                 request.shared.as_ref().map(|(thread, _)| thread.as_str()),
-            )?
+            )?;
+            configuration.share_transcript = request.history.is_some();
+            configuration
         };
         let (driver, commands) = driver::Driver::channel(&background, configuration);
         let delegation = Delegation {
@@ -460,14 +463,19 @@ impl Delegation {
         if let Some(driver) = admitted.driver
             && !Arc::ptr_eq(&driver, &candidate)
         {
-            driver
+            let sent = driver
                 .input(
                     DelegationInput { arguments, structured, input_request: selected },
                     admitted.response_claim,
                     self.request.origin.clone(),
                 )
-                .await?;
-            return Ok(Some(Prepared::Forwarded));
+                .await;
+            return match sent {
+                Err(AgentClientError::TerminalFollowUp) if task_id.is_some() => {
+                    Ok(Some(Prepared::Message { arguments: routing.proposed, structured }))
+                }
+                result => result.map(|()| Some(Prepared::Forwarded)),
+            };
         }
         self.response_claim = admitted.response_claim;
         let mut state = self.interaction.0.lock();
@@ -628,26 +636,17 @@ impl Delegation {
                 let Some(Prepared::Message { arguments, structured }) = prepared else {
                     return Err(protocol("a new delegation needs prepared business input"));
                 };
-                let default_context = match &self.request.owner {
-                    Some(owner) => {
-                        let identity = self.interaction.0.lock().policy.snapshot().id;
-                        owner
-                            .default_context(&identity.remote_id, &identity.endpoint)
-                            .await
-                            .map_err(|error| AgentClientError::Protocol(error.to_string()))?
+                let mut sent = self.send_prepared(arguments, structured).await;
+                if matches!(sent, Err(AgentClientError::TerminalFollowUp)) && !stop.is_cancelled() {
+                    // Only an explicit follow-up refused before admission can start new work.
+                    // A lost acknowledgement or a reserved answer cannot reach this branch.
+                    let mut request = self.request.arguments.clone();
+                    if lk_agents_core::a2a::client::take_task_id(&mut request)?.is_some() {
+                        let id = self.interaction.0.lock().policy.snapshot().id;
+                        self.interaction.0.lock().policy = Policy::new(id).map_err(protocol)?;
+                        sent = self.send_prepared(request, structured).await;
                     }
-                    None => None,
-                };
-                let message = self.interaction.message(
-                    arguments,
-                    structured,
-                    self.client.offers_extension(),
-                    &self.request.history,
-                    self.request.shared.clone(),
-                    default_context,
-                )?;
-                let input = self.interaction.0.lock().policy.snapshot().input_request;
-                let sent = self.send(message, None, input).await;
+                }
                 drop(self.response_claim.take());
                 match sent {
                     Ok(observed) => *reply = observed,
@@ -902,7 +901,7 @@ impl Interaction {
                 .request
         };
         let original_call = state.policy.snapshot().id.parent_call_id;
-        let caller_history = offers_extension
+        let caller_history = (offers_extension && !history.is_empty())
             .then(|| {
                 CallerHistory::from_chat_items(
                     history,

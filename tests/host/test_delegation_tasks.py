@@ -244,10 +244,7 @@ async def test_custom_remote_schema_keeps_business_data_and_strips_task_routing(
     assert peer.messages[1]["contextId"] == "trip"
 
 
-@pytest.mark.parametrize("task_id", ["missing", "remote-task"])
-async def test_unknown_or_terminal_task_returns_tool_feedback_without_dispatch(
-    peer: Peer, task_id: str
-) -> None:
+async def test_unknown_task_returns_tool_feedback_without_dispatch(peer: Peer) -> None:
     remote = RemoteAgent(peer.url, name="flights", description="Book flights.")
     agent = Agent(
         name="desk",
@@ -257,7 +254,7 @@ async def test_unknown_or_terminal_task_returns_tool_feedback_without_dispatch(
             [
                 tool_call("flights", request="Book"),
                 "Booked.",
-                tool_call("flights", request="Correct it", task_id=task_id),
+                tool_call("flights", request="Correct it", task_id="missing"),
                 "That task cannot be continued.",
             ]
         ),
@@ -267,7 +264,7 @@ async def test_unknown_or_terminal_task_returns_tool_feedback_without_dispatch(
     result = await agent.run("Correct it", context=store.bind())
     outputs = [item for item in result.new_messages() if item.type == "function_call_output"]
     assert outputs[-1].is_error
-    assert ("unknown" if task_id == "missing" else "ended") in outputs[-1].output
+    assert "unknown" in outputs[-1].output
     assert len(peer.messages) == 1, "invalid task routing must fail before the network send"
 
 
@@ -323,11 +320,10 @@ async def test_reused_provider_call_ids_do_not_recover_an_earlier_business_reque
     assert "taskId" not in peer.messages[1]
     assert peer.messages[1]["contextId"] == "trip"
     shared = next(part["data"]["items"] for part in peer.messages[1]["parts"] if "data" in part)
-    assert any(item["type"] == "function_call" and item["call_id"] == "reused" for item in shared)
-    assert any(
-        item["type"] == "function_call_output" and "Booked flight" in item["output"]
-        for item in shared
-    )
+    assert [(item["role"], item["content"]) for item in shared] == [
+        ("user", ["Book flight"]),
+        ("user", ["Book hotel"]),
+    ]
 
 
 @pytest.mark.parametrize("structured", [False, True])

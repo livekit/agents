@@ -104,6 +104,7 @@ pub struct HandlerTurn {
     origin: lk_agents_abi::text_session::LiveTurnOrigin,
     managed: Weak<ManagedOwner>,
     initial_history: Vec<lk_agents_abi::storage::ItemRow>,
+    caller_transcript: Option<String>,
     /// Admission work belongs to the handler, not its optional Python receipt reader.
     outputs: Weak<lk_agents_net::task::TaskSet>,
     spawner: Arc<dyn lk_agents_abi::Spawner>,
@@ -122,6 +123,10 @@ impl HandlerTurn {
 }
 
 impl HandlerPort for HandlerTurn {
+    fn caller_transcript(&self) -> Option<(&str, &str)> {
+        Some((&self.origin.request_id, self.caller_transcript.as_deref()?))
+    }
+
     fn inbox_policy(&self) -> lk_agents_abi::a2a::options::Policy {
         self.policy
     }
@@ -352,6 +357,11 @@ impl Handler {
             policy,
             managed: Arc::downgrade(&managed),
             initial_history: ctx.history.clone(),
+            caller_transcript: ctx
+                .caller_history
+                .as_ref()
+                .filter(|_| ctx.delegated)
+                .and_then(lk_agents_core::delegation::remote::transcript::for_model),
             outputs: Arc::downgrade(&outputs),
             spawner,
             output_tail: Mutex::new(None),

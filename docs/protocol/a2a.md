@@ -273,10 +273,9 @@ service's returned `contextId` and pending task ID for subsequent replies.
 
 ### Conversation data part
 
-A delegating caller with no thread to share may attach its conversation
-so far as one `DataPart` on the message, tagged `livekit/kind: chat_ctx`, to
-an endpoint whose card lists the LiveKit extension; other servers receive text
-only:
+A delegating caller may attach conversation context as one `DataPart` on the
+message, tagged `livekit/kind: chat_ctx`, when the endpoint advertises the LiveKit
+extension. Other servers receive the business payload alone.
 
 ```json
 {
@@ -307,9 +306,11 @@ only:
 `data` is the `livekit-agents` chat context JSON: `items`, each with
 `id`, `type` (`message`, `function_call`, `function_call_output`), the fields of that type, and `created_at` in seconds.
 The endpoint reads it as the caller's history and must not store it as its
-own; the message's text parts are the turn. The part is omitted when the
-caller shares its thread, since the endpoint then reads the caller's
-history from it.
+own. The message's text parts are the turn. The remote delegation tool includes
+a [bounded caller transcript](../delegation.md#caller-transcript) by default, even on
+a shared thread. The receiving partition may lack recent turns on the caller's
+partition. Explicit history supplied to the low-level client still requires a
+separate conversation.
 
 The text-only conversation payload has this schema. `items` is required and
 ordered; timestamps are Unix seconds. Optional fields may be omitted.

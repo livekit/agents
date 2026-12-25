@@ -27,6 +27,10 @@ pub fn subscription_unsupported(id: JsonRpcId) -> DoorFrame {
     )
 }
 
+/// A definitive refusal before the peer starts work. Other unsupported operations
+/// (for example a busy thread) must not trigger a new task.
+pub const TERMINAL_FOLLOW_UP: &str = "a follow-up to a terminal task must start a new task";
+
 /// Wire versions are separate from the accepted historical method aliases.
 const VERSIONS: [&str; 1] = ["1.0"];
 
@@ -429,13 +433,10 @@ pub fn follow_up(
 ) -> Result<Option<String>, DoorFrame> {
     match row {
         None => Err(task_not_found(id, task)),
-        Some(row) if row.terminal() => {
-            let message = "a follow-up to a terminal task must start a new task";
-            Err(wire::frame(
-                failure(id, rpc_error(error_code::UNSUPPORTED_OPERATION, message)),
-                None,
-            ))
-        }
+        Some(row) if row.terminal() => Err(wire::frame(
+            failure(id, rpc_error(error_code::UNSUPPORTED_OPERATION, TERMINAL_FOLLOW_UP)),
+            None,
+        )),
         Some(row) => Ok((row.partition_key == partition_key
             && row.status == TaskState::InputRequired
             && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some()))

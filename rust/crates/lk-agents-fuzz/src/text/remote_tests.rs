@@ -621,7 +621,7 @@ async fn interact(
             RemoteInvocation {
                 arguments: json!({"request":"Book a seat"}),
                 structured: false,
-                history: Vec::new(),
+                history: Some(Vec::new()),
                 shared: None,
                 configured_token: None,
                 live: presenter.answer.is_some(),
@@ -799,7 +799,7 @@ async fn owner_shutdown_releases_a_stalled_reconciliation_without_canceling_busi
         RemoteInvocation {
             arguments: json!({"request": "Book a seat"}),
             structured: false,
-            history: Vec::new(),
+            history: Some(Vec::new()),
             shared: None,
             configured_token: None,
             live: true,
@@ -1079,10 +1079,22 @@ async fn reconcile_a_booked_task(lose_intent_write_ack: bool) {
     let restored = view._snapshot_data().unwrap().unwrap();
     let remote = &restored.remote_agents[ENDPOINT];
     assert!(matches!(recovery(remote, &answer_request).unwrap(), RemoteRecovery::GetTask(_)));
-    assert_eq!(second.default_context(ENDPOINT, ENDPOINT).await.unwrap().as_deref(), Some("trip"));
-    assert!(second.default_context(ENDPOINT, "https://another.test").await.is_err());
     assert_eq!(
-        second.default_context("another-remote", "https://another.test").await.unwrap(),
+        second
+            .send_context(ENDPOINT, ENDPOINT, None, None)
+            .await
+            .unwrap()
+            .default_context
+            .as_deref(),
+        Some("trip")
+    );
+    assert!(second.send_context(ENDPOINT, "https://another.test", None, None).await.is_err());
+    assert_eq!(
+        second
+            .send_context("another-remote", "https://another.test", None, None)
+            .await
+            .unwrap()
+            .default_context,
         None
     );
     assert_eq!(

@@ -219,7 +219,7 @@ pub trait RemoteInteraction: Send + Sync + Sized + 'static {
         host: std::sync::Arc<dyn DelegationHost>,
         arguments: Value,
         structured: bool,
-        history: Vec<ChatItem>,
+        history: Option<Vec<ChatItem>>,
         token: Option<String>,
         thread_id: Option<String>,
         conn_options: Option<crate::ApiConnectOptions>,

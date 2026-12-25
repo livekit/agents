@@ -152,19 +152,24 @@ fn unresolved_calls(
 
 /// A tool can address only work observed on its configured remote in this conversation.
 /// Selecting a task grants no permission to consume an input occurrence or a human response.
-pub fn task(remote: &RemoteAgentState, task_id: &str) -> Result<RemoteTaskRef, StorageError> {
+pub fn known_task(remote: &RemoteAgentState, task_id: &str) -> Result<RemoteTaskRef, StorageError> {
     let saved = remote.tasks.get(task_id).ok_or_else(|| {
         StorageError::Invalid("the task is unknown on this remote in this conversation".into())
     })?;
     if task_id.is_empty() || saved.task.id != task_id || saved.task.context_id.is_empty() {
         return Err(StorageError::Invalid("the saved task identity is invalid".into()));
     }
-    if saved.task.status.state.is_terminal() {
+    Ok(RemoteTaskRef { task_id: task_id.into(), context_id: saved.task.context_id.clone() })
+}
+
+pub fn task(remote: &RemoteAgentState, task_id: &str) -> Result<RemoteTaskRef, StorageError> {
+    let target = known_task(remote, task_id)?;
+    if remote.tasks[task_id].task.status.state.is_terminal() {
         return Err(StorageError::Invalid(
             "the task has ended; start new work without task_id".into(),
         ));
     }
-    Ok(RemoteTaskRef { task_id: task_id.into(), context_id: saved.task.context_id.clone() })
+    Ok(target)
 }
 
 /// An active owner can acknowledge an observed cancellation without another transport call.

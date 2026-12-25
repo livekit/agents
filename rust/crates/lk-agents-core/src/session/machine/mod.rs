@@ -137,10 +137,18 @@ impl Session {
         &self,
         remote_id: &str,
         endpoint: &str,
-    ) -> Result<Option<String>, lk_agents_abi::storage::StorageError> {
-        Ok(self
-            .remote_state(remote_id, endpoint)?
-            .and_then(|state| state.default_context_id.clone()))
+        task_id: Option<&str>,
+        answer: Option<&lk_agents_abi::session::InputRequestRef>,
+    ) -> Result<lk_agents_abi::session::RemoteSendContext, lk_agents_abi::storage::StorageError>
+    {
+        let remote = self.remote_state(remote_id, endpoint)?;
+        Ok(crate::delegation::remote::transcript::context(
+            &self.state,
+            remote_id,
+            remote,
+            task_id,
+            answer,
+        ))
     }
 
     pub fn remote_task(

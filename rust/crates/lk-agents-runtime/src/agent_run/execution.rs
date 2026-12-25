@@ -253,6 +253,16 @@ impl Execution {
     ) {
         let cancelled = CancellationToken::new();
         self.descriptions = tools.iter().map(|t| (t.name.clone(), t.description.clone())).collect();
+        // A remote transcript belongs only to the model view of this handler turn.
+        let mut chat_ctx = chat_ctx;
+        if let Some(super::output::Target::Handler(port)) = &self.output
+            && let Some((id, text)) = port.caller_transcript()
+            && let Some(lk_agents_abi::ChatItem::Message(message)) =
+                chat_ctx.items.iter_mut().find(|item| item.id() == id)
+            && message.role == lk_agents_abi::Role::User
+        {
+            message.content.insert(0, lk_agents_abi::ChatContent::Text(text.into()));
+        }
         let req = ChatRequest {
             tools_host: self.setup.tools_host.clone(),
             chat_ctx,
