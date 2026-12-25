@@ -250,6 +250,15 @@ TogetherChatModels = Literal[
     "zero-one-ai/Yi-34B-Chat",
 ]
 
+GenMagicChatModels = Literal[
+    "openai/gpt-6.3-astra",
+    "anthropic/claude-sonnet-5.5",
+    "deepseek/deepseek-v4.1-flash-1214",
+    "meta/muse-ember-1.1",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "google/gemma-4-31b-it:free",
+]
+
 OctoChatModels = Literal[
     "meta-llama-3-70b-instruct",
     "meta-llama-3.1-405b-instruct",

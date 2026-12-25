@@ -54,6 +54,7 @@ from .models import (
     ChatModels,
     CometAPIChatModels,
     DeepSeekChatModels,
+    GenMagicChatModels,
     NebiusChatModels,
     OctoChatModels,
     OpenRouterProviderPreferences,
@@ -623,6 +624,56 @@ class LLM(llm.LLM):
         if api_key is None:
             raise ValueError(
                 "CometAPI API key is required, either as argument or set COMETAPI_API_KEY environmental variable"  # noqa: E501
+            )
+
+        return LLM(
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            client=client,
+            user=user,
+            temperature=temperature,
+            parallel_tool_calls=parallel_tool_calls,
+            tool_choice=tool_choice,
+            reasoning_effort=reasoning_effort,
+            safety_identifier=safety_identifier,
+            prompt_cache_key=prompt_cache_key,
+            top_p=top_p,
+        )
+
+    @staticmethod
+    def with_genmagic(
+        *,
+        model: str | GenMagicChatModels = "openai/gpt-6.3-astra",
+        api_key: str | None = None,
+        base_url: str = "https://genmagic.co/api/v1",
+        client: openai.AsyncClient | None = None,
+        user: NotGivenOr[str] = NOT_GIVEN,
+        temperature: NotGivenOr[float] = NOT_GIVEN,
+        parallel_tool_calls: NotGivenOr[bool] = NOT_GIVEN,
+        tool_choice: ToolChoice = "auto",
+        reasoning_effort: NotGivenOr[ReasoningEffort] = NOT_GIVEN,
+        safety_identifier: NotGivenOr[str] = NOT_GIVEN,
+        prompt_cache_key: NotGivenOr[str] = NOT_GIVEN,
+        top_p: NotGivenOr[float] = NOT_GIVEN,
+    ) -> LLM:
+        """
+        Create a new instance of GenMagic LLM.
+
+        ``api_key`` must be set to your GenMagic API key, either using the argument or by setting
+        the ``GENMAGIC_API_KEY`` environmental variable.
+
+        GenMagic provides an OpenAI-compatible gateway across 450+ models (OpenAI, Anthropic,
+        Google, DeepSeek, Meta, NVIDIA, and free-tier endpoints) on a single balance.
+
+        Get your API key at: https://genmagic.co/get-api-key
+        Browse live models: https://genmagic.co/api/v1/models?category=text
+        """
+
+        api_key = api_key or os.environ.get("GENMAGIC_API_KEY")
+        if api_key is None:
+            raise ValueError(
+                "GenMagic API key is required, either as argument or set GENMAGIC_API_KEY environmental variable"  # noqa: E501
             )
 
         return LLM(
