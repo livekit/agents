@@ -2044,6 +2044,7 @@ async def test_an_answer_and_its_correction_reach_the_task_that_asked(
 # until every write ends; and a saved answer that lost its chunks.
 async def test_a_streamed_answer_is_saved_whole_without_a_write_for_each_chunk(peer: Peer) -> None:
     words = [f"word{i} " for i in range(50)]
+    answer = "".join(words).strip()
 
     def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
         ids = {"taskId": "report", "contextId": "trip"}
@@ -2066,12 +2067,11 @@ async def test_a_streamed_answer_is_saved_whole_without_a_write_for_each_chunk(p
         ]
 
     peer.events = events
-    told: list[Any] = []
 
     def desk(history: ChatContext) -> str | FunctionToolCall:
-        head, data = instruction(history)
-        if head.startswith("Present "):
-            told.append(data)
+        outputs = [i.output for i in history.items if i.type == "function_call_output"]
+        texts = [i.text_content or "" for i in history.items if i.type == "message"]
+        if any(answer in text for text in outputs + texts):
             return "Here is the report."
         if any(item.type == "function_call" for item in history.items):
             return "One moment."
@@ -2094,7 +2094,6 @@ async def test_a_streamed_answer_is_saved_whole_without_a_write_for_each_chunk(p
         await until(lambda: said(session, "Here is the report."), "the result was not presented")
         await session.wait_for_idle()
         remote = app.session.remote_agents[peer.url]
-        assert "".join(words).strip() in str(told)
         artifacts = remote.tasks["report"].task.artifacts or []
         assert "".join(part.text or "" for part in artifacts[0].parts) == "".join(words)
         # the request, the task, the chunks as one update, the last chunk and the outcome
