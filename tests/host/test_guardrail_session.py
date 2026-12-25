@@ -7,7 +7,16 @@ from typing import Literal
 import pytest
 
 from livekit import rtc
-from livekit.agents import AMD, Agent, ModelSettings, RunContext, VoiceSession, function_tool, llm
+from livekit.agents import (
+    AMD,
+    Agent,
+    ModelSettings,
+    RunContext,
+    VoiceSession,
+    function_tool,
+    llm,
+    stt,
+)
 from livekit.agents.beta import (
     BlockResponse,
     DecisionGuardrail,
@@ -23,9 +32,11 @@ from tests.fakes import (
     FakeSTT,
     FakeTTS,
     FakeVAD,
+    Hang,
     until,
 )
 from tests.host.test_guardrail import ScriptedModel
+from tests.host.test_stt_speech import EN, _Provider
 
 CHECK = {"flag": llm.Probability("Should this turn be reviewed?")}
 
@@ -114,6 +125,72 @@ async def test_spoken_turn_checks_hook_edits_before_adopting_a_reply(block: bool
         assert any(
             "Only this turn." in (m.text_content or "") for m in model.requests[-1].messages()
         )
+
+
+@pytest.mark.parametrize(
+    "during_hook, original, final",
+    [
+        pytest.param(True, "allow", "block", id="during_hook"),
+        pytest.param(True, "block", "allow", id="stale_block"),
+        pytest.param(False, "allow", "block", id="after_reply_started"),
+    ],
+)
+async def test_corrected_words_are_checked_before_replying(
+    during_hook: bool, original: str, final: str
+) -> None:
+    provider = _Provider()
+    reply = Hang()
+    model = FakeLLM(["Answer."] if during_hook else [reply, "Answer."])
+    session = VoiceSession(
+        llm=model,
+        stt=provider,
+        turn_handling={"turn_detection": "manual", "preemptive_generation": {"enabled": False}},
+    )
+    session.input.audio = FakeAudioInput()
+    checker = ScriptedModel(lambda text: float("block" in text))
+    guard = DecisionGuardrail(session, model=checker)
+    heard: list[str] = []
+    session.on("user_input_transcribed", lambda ev: heard.append(ev.transcript))
+    hooks: list[str | None] = []
+    release = asyncio.Event()
+
+    @session.on_user_turn_completed
+    async def on_turn(ctx: RunContext, history: llm.ChatContext, message: llm.ChatMessage) -> None:
+        hooks.append(message.text_content)
+        if during_hook:
+            await release.wait()
+
+    @guard.on_user_turn(decisions=CHECK, eager=False)
+    def check(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+        return BlockResponse("No.") if ev.get("flag") else None
+
+    async with session:
+        await session.start(Agent(instructions="Help."))
+        provider.reports.put_nowait(stt.SpeechStarted())
+        provider.reports.put_nowait(stt.Transcript(original, EN))
+        await until(lambda: original in heard, "no interim")
+        await session._commit_user_turn(transcript_timeout=0, stt_flush_duration=0)
+        try:
+            await until(lambda: hooks if during_hook else reply.started.is_set(), "turn stalled")
+            provider.reports.put_nowait(stt.Transcript(final, EN, final=True))
+            if during_hook:
+                # The next interim proves the final reached the driver while the hook was parked.
+                provider.reports.put_nowait(stt.SpeechEnded())
+                provider.reports.put_nowait(stt.SpeechStarted())
+                provider.reports.put_nowait(stt.Transcript("next", EN))
+                await until(lambda: "next" in heard, "final did not reach the driver")
+                session._clear_user_turn()
+        finally:
+            release.set()
+        await until(lambda: len(messages(session)) >= 2, "no reply")
+
+    assert hooks == [original]
+    assert checker.inputs == [original, final]
+    assert messages(session) == [final, "No." if final == "block" else "Answer."]
+    assert [
+        next(m.text_content for m in request.messages() if m.role == "user")
+        for request in model.requests
+    ] == ([] if during_hook and final == "block" else ["allow"])
 
 
 @pytest.mark.parametrize("required, returns", [(False, True), (False, False), (True, False)])

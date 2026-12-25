@@ -639,6 +639,8 @@ pub struct Providers {
 /// model request waits; admission and the floor stay with the session.
 #[derive(Debug, Clone)]
 pub struct Replan {
+    /// A typed input or late correction has no verdict from the turn hook.
+    pub check_input: bool,
     /// Wait for this predecessor's accepted history, when one is being interrupted.
     pub after: Option<SpeechId>,
     pub spec: PlanSpec,

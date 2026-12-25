@@ -30,9 +30,13 @@ pub(crate) struct DecidedTurn {
 pub(crate) struct PendingTurn {
     pub(crate) info: EndOfTurnInfo,
     pub(crate) span: telemetry::UserTurnSpan,
+    /// A late final replaced the words sent to the turn hook.
+    pub(crate) corrected: bool,
+    /// Application edits retained while checking the corrected words.
+    pub(crate) edits: Vec<crate::agent::TurnEdit>,
     /// `on_user_turn_completed_delay` is measured from here.
     pub(crate) issued_at: Ts,
-    /// `None` when no host runs hooks.
+    /// Set when the turn is parked on a host call.
     pub(crate) hook: Option<crate::agent_session::HookId>,
 }
 
@@ -295,12 +299,11 @@ impl VoiceDriver {
     fn correct_user_words(&mut self, now: Ts, promoted: &PromotedWords, text: &str) {
         let turn = promoted.turn;
         let a = &mut self.activity;
-        let deciding = (a.pending_turn.iter_mut().map(|t| &mut t.info))
-            .chain(a.waiting_turns.iter_mut().map(|t| &mut t.info))
-            .find(|info| info.turn_id == turn);
         let mut item_id = None;
-        if let Some(info) = deciding {
-            promoted.replace(&mut info.new_transcript, text);
+        if let Some(pending) = a.pending_turn.as_mut().filter(|t| t.info.turn_id == turn) {
+            pending.corrected = promoted.replace(&mut pending.info.new_transcript, text);
+        } else if let Some(waiting) = a.waiting_turns.iter_mut().find(|t| t.info.turn_id == turn) {
+            promoted.replace(&mut waiting.info.new_transcript, text);
         } else if let Some(mut message) = self.session.chat_ctx.user_turn_message(turn).cloned() {
             let corrected = message.content.iter_mut().any(|part| match part {
                 lk_agents_abi::ChatContent::Text(said) => promoted.replace(said, text),
@@ -348,6 +351,7 @@ impl VoiceDriver {
                 // Replanning must recognize the corrected words before invoking the frontend;
                 // the previous verdict authorized only the earlier version of this same item.
                 new_message: Some(user),
+                check_input: true,
                 turn: Some(turn),
                 ..SpeechSpec::new(SpeechKind::TurnReply, ReplySource::Llm, interruptible)
             },
@@ -714,7 +718,17 @@ impl VoiceDriver {
         }
         // A turn that asks for no reply commits its item without `on_user_turn_completed`.
         if self.activity.hook_bound.is_some() && !info.skip_reply {
-            self.issue_turn_hook(now, info, span);
+            self.issue_turn_hook(
+                now,
+                PendingTurn {
+                    info,
+                    span,
+                    issued_at: now,
+                    hook: None,
+                    corrected: false,
+                    edits: Vec::new(),
+                },
+            );
         } else {
             span.end(&mut self.telemetry, telemetry::UserTurnOutcome::Committed);
             self.finish_turn(now, info, Vec::new());

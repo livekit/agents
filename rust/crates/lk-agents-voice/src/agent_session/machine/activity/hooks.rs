@@ -149,25 +149,31 @@ impl VoiceDriver {
     }
 
     /// The turn parks on it until answered, however long that takes.
-    pub(crate) fn issue_turn_hook(
-        &mut self,
-        now: Ts,
-        info: crate::audio_recognition::EndOfTurnInfo,
-        span: telemetry::UserTurnSpan,
-    ) {
+    pub(crate) fn issue_turn_hook(&mut self, now: Ts, mut pending: PendingTurn) {
+        let chat_ctx = pending
+            .edits
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                TurnEdit::ReplaceItems(items) => Some(items.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.session.chat_ctx.agent_chat_ctx().items);
         let id = self.activity.hooks.mint();
         let call = HookCall::OnUserTurnCompleted {
             id,
             agent: self.activity.agent.clone(),
             scope: self.activity.scope(),
-            chat_ctx: self.session.chat_ctx.agent_chat_ctx().items,
-            turn: Some(info.turn_id),
-            new_transcript: info.new_transcript.clone(),
-            transcript_confidence: info.transcript_confidence,
+            chat_ctx,
+            // A correction needs only a new guardrail verdict. Never repeat the user's hook.
+            turn: (!pending.corrected).then_some(pending.info.turn_id),
+            new_transcript: pending.info.new_transcript.clone(),
+            transcript_confidence: pending.info.transcript_confidence,
             span: None,
         };
-        self.activity.pending_turn =
-            Some(PendingTurn { info, span, issued_at: now, hook: Some(id) });
+        pending.corrected = false;
+        pending.hook = Some(id);
+        self.activity.pending_turn = Some(pending);
         self.issue_hook(now, call, None);
     }
 
@@ -401,7 +407,23 @@ impl VoiceDriver {
                     return;
                 }
                 // Matched to its parked turn; a late answer is dropped.
-                if let Some(pending) = self.activity.pending_turn.take_if(|p| p.hook == Some(id)) {
+                if let Some(mut pending) =
+                    self.activity.pending_turn.take_if(|p| p.hook == Some(id))
+                {
+                    if pending.corrected
+                        && self.activity.checks_user_turn
+                        && self.activity.waiting_turns.is_empty()
+                        && !edits.iter().any(|e| {
+                            matches!(e, TurnEdit::StopResponse | TurnEdit::UpdateUserMessage(_))
+                        })
+                    {
+                        // Application edits still apply. The verdict only covered the interim.
+                        pending.edits = edits;
+                        pending.edits.retain(|e| !matches!(e, TurnEdit::Guardrail(_)));
+                        return self.issue_turn_hook(now, pending);
+                    }
+                    let mut edits = edits;
+                    edits.extend(std::mem::take(&mut pending.edits));
                     let info = if local { pending.info } else { pending.finished(now) };
                     self.finish_turn(now, info, edits);
                     if !local {

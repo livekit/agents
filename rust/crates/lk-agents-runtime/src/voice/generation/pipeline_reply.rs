@@ -81,16 +81,10 @@ async fn run(
     mut player: Option<RealtimePlayer>,
     speeches: &SpeechTasks,
 ) -> Result<Finished, DriverError> {
-    // A typed message is fixed only after planning. Spoken turns already ran the check
-    // after on_user_turn_completed, before a speculative reply could be adopted.
-    let typed = ctx.resources.guardrail.as_ref().and_then(|_| {
-        ctx.plan
-            .replan
-            .as_ref()
-            .and_then(|r| r.spec.new_message.as_ref())
-            .filter(|m| m.transcript_confidence.is_none() && handle.scheduled())
-            .cloned()
-    });
+    let unchecked =
+        ctx.resources.guardrail.as_ref().and_then(|_| {
+            ctx.plan.replan.as_ref().filter(|r| r.check_input)?.spec.new_message.clone()
+        });
     let mut startup =
         ctx.plan.startup(ReplyStartupEvent::Begin { speech: handle.id() }, shared.time.read());
     loop {
@@ -103,7 +97,7 @@ async fn run(
             ReplyStartupEffect::Finished(finished) => return Ok(finished),
         }
     }
-    if let (Some(guardrail), Some(message)) = (&ctx.resources.guardrail, typed) {
+    if let (Some(guardrail), Some(message)) = (&ctx.resources.guardrail, unchecked) {
         let request = super::llm::base_request(shared, &ctx, ctx.plan.request.chat_ctx.clone());
         let check = guardrail.check_input(&ctx.turn_cx(shared), &request, message);
         let Some(result) = super::llm::until_interrupted(handle, check).await else {
