@@ -658,7 +658,7 @@ async def test_languages_without_a_lip_model_are_accepted(
 ) -> None:
     with caplog.at_level(logging.INFO, logger="livekit.plugins.meshlite"):
         avatar, room, session, identity = await started(meshlite_api.url, language=language)
-    assert "keeps its current lip model" in caplog.text
+    assert "speaks this language with its current lips" in caplog.text
     await room.rpc(meshlite.SESSION_TOKEN_RPC, identity)
     assert "conversation" not in meshlite_api.requests[0]["body"]
     session.say("你好，我可以幫你處理你嘅訂單。")  # Cantonese: not the Mandarin lips

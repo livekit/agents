@@ -11,12 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tell which lip model fits what the agent says.
+"""Tell the page when the agent changes language, so the lips follow.
 
-The face's lips are computed in the visitor's browser by a small speech model
-trained for one language. The MeshLite web SDK has one model each for English,
-French and Mandarin Chinese. An agent can speak any other language: the face then
-keeps the lip model it has.
+An agent can speak any language.
 """
 
 from __future__ import annotations
@@ -27,7 +24,7 @@ import unicodedata
 from livekit.agents import LanguageCode
 
 MESHLITE_LANGUAGES = ("en", "fr", "zh-CN")
-"""Language codes the MeshLite web SDK has a lip model for."""
+"""Language codes sent to the page."""
 
 # Common words, without accents.
 _FRENCH_WORDS = frozenset(
@@ -54,7 +51,7 @@ _SHARED_WORDS = frozenset(
     toute tres tu un y
     """.split()
 )
-# Common words of languages without a lip model that could pass for French or English.
+# Common words of other languages that could pass for French or English.
 _OTHER_WORDS = frozenset(
     """
     al alla amb anche ao aquest aquesta aqui auf bij che ciao com como con cu cual cuando da
@@ -76,14 +73,14 @@ _WORDS = re.compile("[a-z']+")
 
 
 def lip_language_of(language: str) -> str | None:
-    """Return the lip-model code for a language in any common format.
+    """Return the code sent to the page for a language in any common format.
 
     Args:
         language: A language name or code (``"french"``, ``"en-US"``, ``"zh"``).
 
     Returns:
-        ``"en"``, ``"fr"`` or ``"zh-CN"``, or ``None`` for a language without its
-        own lip model (``"es"``, ``"yue"``): the face still speaks it.
+        The code to send, or ``None`` when the lips stay as they are. The face
+        speaks the language in both cases.
 
     Raises:
         ValueError: If the value is not a language name or code.
@@ -91,7 +88,7 @@ def lip_language_of(language: str) -> str | None:
     tag = LanguageCode(language)
     if not _LANGUAGE_CODE.fullmatch(tag.language):
         raise ValueError(f'language must be a language code such as "en" or "es", got {language!r}')
-    # "zh-yue" names Cantonese, like "yue": the Chinese lip model is Mandarin.
+    # "zh-yue" names Cantonese, like "yue", not Mandarin.
     # Three letters are a variety; three digits ("cmn-142") are a region.
     variety = tag.split("-")[1:2]
     if (
@@ -109,7 +106,7 @@ def lip_language_of(language: str) -> str | None:
 
 
 def spoken_language_of(text: str) -> str | None:
-    """Return the lip-model code of the language a text is written in, if it is clear.
+    """Return the code of the language a text is written in, if it is clear.
 
     Args:
         text: What the agent said in one reply.

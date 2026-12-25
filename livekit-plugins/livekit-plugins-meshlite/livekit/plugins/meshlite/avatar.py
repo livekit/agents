@@ -32,9 +32,8 @@ What the agent does (:class:`AvatarSession`):
    (``lk.audio_stream`` + ``lk.clear_buffer`` / ``lk.playback_*`` RPCs), as
    the other avatar plugins do between the agent and their avatar worker.
 4. **Keeps the lips in the agent's language.** After each reply whose
-   language is clear, RPC ``meshlite.set_language``
-   (``{"language": "en" | "fr" | "zh-CN"}``) so the page loads the lip model
-   of the language the agent really speaks.
+   language is clear, RPC ``meshlite.set_language`` so the lips follow the
+   language the agent really speaks.
 """
 
 from __future__ import annotations
@@ -68,7 +67,7 @@ _MAX_SAMPLE_RATE = 48000
 SESSION_TOKEN_RPC = "meshlite.session_token"
 SET_LANGUAGE_RPC = "meshlite.set_language"
 _SET_LANGUAGE_TIMEOUT = 5.0
-_LIPS_KEPT = "the avatar speaks this language and keeps its current lip model"
+_LIPS_KEPT = "the avatar speaks this language with its current lips"
 
 # RPC error codes returned to the page (application range, outside 1xxx).
 SESSION_FAILED_ERROR = 2001  # refused (not the visitor, or MeshLite said no)
@@ -103,8 +102,7 @@ class AvatarSession(BaseAvatarSession):
             else the workspace default avatar.
         language: language the agent starts in, in any format
             :class:`LanguageCode` accepts (``"en"``, ``"en-US"``, ``"french"``,
-            ``"zh"``). Any language works. ``follow_language`` applies to English,
-            French and Chinese (Mandarin) and pauses for another one.
+            ``"zh"``). Any language works.
         visitor_identity: identity of the browser participant whose page shows
             the face. When omitted, the first standard (non-agent, non-SIP)
             remote participant, the one :class:`AgentSession` links to.
@@ -202,8 +200,8 @@ class AvatarSession(BaseAvatarSession):
         self._started = False
         self._closed = False
         self._language: str | None = lip_language
-        # The agent declared a language without a lip model: its replies say
-        # nothing about the lips (written Cantonese reads as Mandarin).
+        # The declared language keeps the current lips, so the replies must not
+        # change them.
         self._follow_paused = language is not None and lip_language is None
         self._language_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
@@ -367,21 +365,19 @@ class AvatarSession(BaseAvatarSession):
     # -- language ----------------------------------------------------------
 
     async def set_language(self, language: str) -> bool:
-        """Ask the page to load the lip model of ``language``.
+        """Tell the page which language the agent speaks now.
 
         Use it when your agent switches language on its own terms; with
         ``follow_language=True`` the plugin already does it after each reply.
 
         Args:
             language: any language, in any format :class:`LanguageCode` accepts
-                (``"en-US"``, ``"french"``, ``"zh"``). The page switches its
-                lip model for English, French and Chinese (Mandarin). For another
-                one it keeps the current model, and ``follow_language`` pauses
-                until the next call with one of these three.
+                (``"en-US"``, ``"french"``, ``"zh"``). When the lips stay as they
+                are, ``follow_language`` pauses until a call that changes them.
 
         Returns:
             ``True`` when the page applied it, ``False`` when the lips did not
-            change (another language, older SDK, page not attached yet).
+            change (nothing to change, older SDK, page not attached yet).
             Waits for a change already sent to the page.
 
         Raises:
