@@ -12,40 +12,106 @@ from .tokenizer import SentenceStream, TokenData, WordStream
 TokenizeCallable = Callable[[str], list[str] | list[tuple[str, int, int]]]
 
 # the tag name must start with a letter so "<5>" / "<3 wins>" are not counted as
-# tags — this keeps the depth counter consistent with the letter-start tail check
-# in _has_unclosed_xml_tags (all TTS markup tags are letter-named)
-_XML_TAG_RE = re.compile(r"<(/?)([A-Za-z]\w*)[^>]*?(/?)\s*>")
+# tags — _has_unclosed_xml_tags applies the same name rule to incomplete tags
+# (all TTS markup tags are letter-named)
+# XML 1.0 NameStartChar and NameChar. Element candidates retain the narrower
+# ASCII initial-letter rule so literal speech such as "<α>" still streams.
+_XML_NAME_START = (
+    r":A-Z_a-z\xC0-\xD6\xD8-\xF6\xF8-\u02FF\u0370-\u037D\u037F-\u1FFF"
+    r"\u200C-\u200D\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF"
+    r"\uFDF0-\uFFFD\U00010000-\U000EFFFF"
+)
+_XML_NAME_TAIL = rf"[{_XML_NAME_START}.0-9\xB7\u0300-\u036F\u203F-\u2040-]*"
+_XML_NAME_RE = re.compile(rf"[A-Za-z]{_XML_NAME_TAIL}")
+_XML_ATTR_NAME_RE = re.compile(rf"[{_XML_NAME_START}]{_XML_NAME_TAIL}")
+_XML_TAG_RE = re.compile(
+    rf"<(/?)({_XML_NAME_RE.pattern})"
+    rf"""(?:\s+{_XML_ATTR_NAME_RE.pattern}\s*=\s*(?:"[^"]*"|'[^']*'))*\s*(/?)\s*>"""
+)
 
 
-def _has_unclosed_xml_tags(text: str) -> bool:
-    """Return True if *text* contains an incomplete or unclosed XML tag."""
-    if "<" not in text:
-        return False
+def _is_tag_name_start(char: str) -> bool:
+    # same rule as the first character of the name in _XML_TAG_RE
+    return char.isascii() and char.isalpha()
 
-    # incomplete tag at end: a tag-shaped "<" without a matching ">". Only "<"
-    # followed by a name start ("/" or a letter) is tag-shaped — a bare "<" as in
-    # "3 < 5" or "<3" is plain text and must not hold up streaming. Text ending
-    # exactly at "<" is treated as tag-shaped: the next chunk resolves it.
-    last_open = text.rfind("<")
-    last_close = text.rfind(">")
-    if last_open > last_close:
-        nxt = text[last_open + 1 : last_open + 2]
-        if not nxt or nxt == "/" or nxt.isalpha():
+
+def _tag_end(text: str, name_pos: int) -> int | None:
+    """Return the tag's closing index, -1 for a valid incomplete prefix, or None for prose."""
+    size = len(text)
+    name = _XML_NAME_RE.match(text, name_pos)
+    if name is None:
+        return None
+    pos = name.end()
+    while pos < size:
+        before_space = pos
+        while pos < size and text[pos].isspace():
+            pos += 1
+        if pos == size:
+            return -1
+        if text[pos] == ">":
+            return pos
+        if text[pos] == "/":
+            pos += 1
+            while pos < size and text[pos].isspace():
+                pos += 1
+            return -1 if pos == size else pos if text[pos] == ">" else None
+        if pos == before_space:
+            return None
+        attr = _XML_ATTR_NAME_RE.match(text, pos)
+        if attr is None:
+            return None
+        pos = attr.end()
+        while pos < size and text[pos].isspace():
+            pos += 1
+        if pos == size:
+            return -1
+        if text[pos] != "=":
+            return None
+        pos += 1
+        while pos < size and text[pos].isspace():
+            pos += 1
+        if pos == size:
+            return -1
+        # A quote can only begin an attribute value after an assignment.
+        if text[pos] not in "\"'":
+            return None
+        closing_quote = text.find(text[pos], pos + 1)
+        if closing_quote == -1:
+            return -1
+        pos = closing_quote + 1
+    return -1
+
+
+def _has_unclosed_xml_tags(text: str, start: int = 0, stop: int | None = None) -> bool:
+    """Check markup in [start, stop), using following text to disambiguate prose."""
+    depth = 0
+    size = len(text)
+    boundary = size if stop is None else stop
+    i = text.find("<", start, boundary)
+    while i != -1:
+        name_pos = i + 2 if text.startswith("/", i + 1) else i + 1
+        if name_pos >= size:
+            # text ends at "<" or "</": the next chunk resolves it
+            return True
+        if not _is_tag_name_start(text[name_pos]):
+            i = text.find("<", i + 1, boundary)
+            continue
+
+        end = _tag_end(text, name_pos)
+        if end is None:
+            # A malformed tag candidate is prose, e.g. "x<y, that's true".
+            i = text.find("<", i + 1, boundary)
+            continue
+        if end == -1 or end >= boundary:
             return True
 
-    # unbalanced open/close pairs
-    depth = 0
-    for m in _XML_TAG_RE.finditer(text):
-        is_closing = m.group(1) == "/"
-        is_self_closing = m.group(3) == "/"
-        if is_self_closing:
-            continue
-        elif is_closing:
+        if text[i + 1] == "/":
             # a closing tag whose opener is not in this text (already emitted, or
             # never sent) must not cancel out a later opening tag
             depth = max(depth - 1, 0)
-        else:
+        elif not text[name_pos:end].rstrip().endswith("/"):
             depth += 1
+        i = text.find("<", end + 1, boundary)
 
     return depth > 0
 
@@ -136,8 +202,8 @@ def _xml_wrap_tokenizer(
         if result:
             merged: list[tuple[str, int, int]] = [result[0]]
             for sent_text, s_start, s_end in result[1:]:
-                prev_text, prev_start, _ = merged[-1]
-                if _has_unclosed_xml_tags(prev_text) or _is_xml_only(prev_text):
+                prev_text, prev_start, prev_end = merged[-1]
+                if _has_unclosed_xml_tags(text, prev_start, prev_end) or _is_xml_only(prev_text):
                     merged[-1] = (text[prev_start:s_end].strip(), prev_start, s_end)
                 else:
                     merged.append((sent_text, s_start, s_end))
@@ -198,7 +264,11 @@ class BufferedTokenStream:
             tok_text = tok[0] if isinstance(tok, tuple) else tok
 
             # don't emit a token that would split an XML tag
-            if self._xml_aware and _has_unclosed_xml_tags(tok_text):
+            if isinstance(tok, tuple):
+                token_end = tok[2]
+            else:
+                token_end = max(self._in_buf.find(tok_text), 0) + len(tok_text)
+            if self._xml_aware and _has_unclosed_xml_tags(self._in_buf, stop=token_end):
                 break
 
             tokens.pop(0)
@@ -226,10 +296,9 @@ class BufferedTokenStream:
                 self._out_buf = ""
 
             if isinstance(tok, tuple):
-                self._in_buf = self._in_buf[tok[2] :]
+                self._in_buf = self._in_buf[token_end:]
             else:
-                tok_i = max(self._in_buf.find(tok), 0)
-                self._in_buf = self._in_buf[tok_i + len(tok) :].lstrip()
+                self._in_buf = self._in_buf[token_end:].lstrip()
 
     @typing.no_type_check
     def flush(self) -> None:
