@@ -1456,8 +1456,8 @@ async def test_a_result_that_arrives_during_the_persons_turn_is_in_the_reply_to_
 
 
 async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(peer: Peer) -> None:
-    """The person cuts a question off and says "go on": the record has only the words they heard,
-    so without the question on its call the model makes up the rest."""
+    """After an incomplete answer and its retry, the original call still holds the open
+    question until the backend replaces it."""
     questions = ["A room is 90 dollars, or 120 with breakfast. Which one?", "For how many nights?"]
     turns = 0
 
@@ -1473,10 +1473,16 @@ async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(
 
     peer.events = events
     read: dict[str, str] = {}
+    seen: set[str] = set()
 
     def desk(history: ChatContext) -> str | FunctionToolCall:
-        if pending_outputs(history):
+        if question := asked_question(history):
+            if question in seen:
+                return question
+            seen.add(question)
             return "A room is 90 dollars"
+        if pending_outputs(history):
+            return "Booked"
         said = latest_human(history) or ""
         calls = [item for item in history.items if item.type == "function_call"]
         outputs = [item.output for item in history.items if item.type == "function_call_output"]
@@ -1503,8 +1509,8 @@ async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(
         for n, said_next in enumerate(["Book a room", "With breakfast", "Two nights"], 1):
             await session.generate_reply(user_input=said_next)
 
-            def presented(expected: int = n) -> bool:
-                return assistant_replies(session).count("A room is 90 dollars") == expected
+            def presented(expected: str = [*questions, "Booked"][n - 1]) -> bool:
+                return said(session, expected)
 
             await until(presented, "the question or the result was not presented")
             await session.wait_for_idle()
@@ -1562,6 +1568,54 @@ async def test_continuing_one_remote_leaves_another_with_the_same_task_id_open(p
         assert any("What hotel budget?" in output for output in outputs)
 
 
+async def test_a_status_reply_cannot_present_a_question_or_trigger_an_idle_loop(peer: Peer) -> None:
+    peer.question = "Should I book the trip?"
+    attempts: list[str] = []
+    store = ContextStore()
+
+    def desk(history: ChatContext) -> str | FunctionToolCall:
+        if question := asked_question(history):
+            attempts.append(question)
+            if len(attempts) == 1:
+                return "I will let you know when they confirm."
+            if len(attempts) == 2:
+                return "Your trip is booked."
+            return "May I go ahead and book your trip?"
+        if not any(item.type == "function_call" for item in history.items):
+            return tool_call("travel", request="Find flights")
+        return "I'm checking."
+
+    async with VoiceSession(
+        context=store.bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help with travel.",
+                tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+                llm=FakeLLM(desk),
+            )
+        )
+        await session.generate_reply(user_input="Find flights")
+        await until(lambda: len(attempts) >= 2, "the unasked question did not come back")
+        await session.wait_for_idle()
+        assert attempts == [peer.question, peer.question]
+
+        async def receipt() -> str | None:
+            state = json.loads((await store.load_session())._to_json())["state"]
+            requests = state["remote_agents"][peer.url]["tasks"]["remote-task"]["input_requests"]
+            [request] = requests.values()
+            return request.get("presented_message_id")
+
+        assert await receipt() is None
+        await session.generate_reply(user_input="Any news?")
+        await until(lambda: said(session, "May I go ahead and book your trip?"), "lost question")
+        await session.wait_for_idle()
+        assert await receipt() == session.history.items[-1].id
+        assert len(attempts) == 3
+        assert len(peer.messages) == 1
+
+
 # Catches: a turn answered without the question that a remote task waits on, which claims progress or
 # a result that does not exist, and a question asked again after its answer was sent.
 @pytest.mark.parametrize(
@@ -1593,7 +1647,9 @@ async def test_a_question_the_person_has_not_fully_heard_is_in_the_reply_to_thei
 
     def desk(history: ChatContext) -> str | FunctionToolCall | list[Any]:
         if asked_question(history):
-            assert question not in (last_input(history) or "")
+            instruction = last_input(history) or ""
+            assert "work waits for the person's answer" in instruction
+            assert json.dumps(question, ensure_ascii=False) in instruction
             assert asked_question(history) == question
             assert 'task_id "seat"' in pending_outputs(history)[0]
             if latest_human(history) == "Book a seat":

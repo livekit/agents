@@ -349,8 +349,7 @@ impl VoiceDriver {
             now,
             SpeechSpec {
                 pending_outputs: pending.output_ids(),
-                turn_instructions: (!pending.is_empty())
-                    .then(|| super::experts::PRESENT.to_owned()),
+                turn_instructions: Self::presentation_instructions(&pending),
                 new_message: Some(user),
                 chat_ctx,
                 turn: Some(info.turn_id),
@@ -363,7 +362,7 @@ impl VoiceDriver {
                 )
             },
         );
-        self.track_presentation(speech, pending);
+        self.session.experts.presenting(speech, pending);
     }
 
     /// Emitted once the reply speech exists so it carries its id; never for a turn with no reply.
@@ -986,25 +985,24 @@ impl VoiceDriver {
     ) {
         let Some((item, source)) = item else { return };
         if self.activity.speech_scheduler.add_to_chat_ctx(speech) {
-            let message_id = item
-                .as_message()
-                .filter(|message| {
-                    complete
-                        && !message.interrupted
-                        && message.role == Role::Assistant
-                        && message.raw_text_content().is_some_and(|text| !text.trim().is_empty())
-                })
-                .map(|message| message.id.clone());
-            let presents = match message_id {
-                Some(message_id) => {
-                    let mut requests = self.session.experts.delivered(speech);
-                    requests.extend(self.local_input_presented(speech, &message_id));
-                    requests.sort();
-                    requests.dedup();
-                    requests
+            let mut presents = Vec::new();
+            if complete
+                && let Some(message) = item.as_message()
+                && !message.interrupted
+                && message.role == Role::Assistant
+                && let Some(words) = message.raw_text_content()
+                && !words.trim().is_empty()
+            {
+                for request in self.session.experts.delivered(speech, &words) {
+                    self.presenting_local_input(speech, request.request_id.clone());
+                    if let Some(reference) = self.session.experts.reference(&request) {
+                        presents.push(reference.clone());
+                    }
                 }
-                None => Vec::new(),
-            };
+                presents.extend(self.local_input_presented(speech, &message.id));
+                presents.sort();
+                presents.dedup();
+            }
             self.commit_presenting(item, source, Visibility::Both, presents);
         } else if let Some(state) = self.activity.speech_scheduler.speech_mut(speech) {
             state.item_added(&item);

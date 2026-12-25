@@ -91,21 +91,21 @@ fn a_late_speech_receipt_keeps_the_occurrence_it_actually_presented() {
         request_id: request.into(),
     };
     experts.ask("call_1", "r1", "Which email?".into(), false, Some(reference("input_1")));
-    experts.next(floor(&tools));
-    experts.presenting(
-        SpeechId(1),
-        PendingPresentation { questions: vec![pending("r1")], ..Default::default() },
-    );
+    let Some(Presentation::Questions(questions)) = experts.next(floor(&tools)) else {
+        panic!("the first question was not offered");
+    };
+    experts.presenting(SpeechId(1), PendingPresentation { questions, ..Default::default() });
 
     experts.ask("call_1", "r2", "Which address?".into(), false, Some(reference("input_2")));
-    assert_eq!(experts.delivered(SpeechId(1)), [reference("input_1")]);
-    experts.next(floor(&tools));
-    experts.presenting(
-        SpeechId(2),
-        PendingPresentation { questions: vec![pending("r2")], ..Default::default() },
-    );
-    assert_eq!(experts.delivered(SpeechId(2)), [reference("input_2")]);
-    assert_eq!(experts.delivered(SpeechId(2)), [], "one receipt presents an occurrence once");
+    let heard = experts.delivered(SpeechId(1), "Which email?");
+    assert_eq!(experts.reference(&heard[0]), Some(&reference("input_1")));
+    let Some(Presentation::Questions(questions)) = experts.next(floor(&tools)) else {
+        panic!("the replacement was not offered");
+    };
+    experts.presenting(SpeechId(2), PendingPresentation { questions, ..Default::default() });
+    let heard = experts.delivered(SpeechId(2), "Which address?");
+    assert_eq!(experts.reference(&heard[0]), Some(&reference("input_2")));
+    assert!(experts.delivered(SpeechId(2), "Which address?").is_empty());
 }
 
 #[test]
@@ -144,13 +144,58 @@ fn an_unspoken_question_is_available_for_representing() {
     let tools = [refunds()];
     let mut experts = opened();
     assert!(ask(&mut experts, "r1"));
-    assert_eq!(experts.next(floor(&tools)), Some(question("r1")));
-    experts.presenting(
-        SpeechId(1),
-        PendingPresentation { questions: vec![pending("r1")], ..Default::default() },
-    );
+    let Some(Presentation::Questions(questions)) = experts.next(floor(&tools)) else {
+        panic!("the question was not offered");
+    };
+    experts.presenting(SpeechId(1), PendingPresentation { questions, ..Default::default() });
     experts.presentation_ended(SpeechId(1), true);
     assert_eq!(experts.next(floor(&tools)), Some(question("r1")));
+}
+
+#[test]
+fn a_silent_standalone_question_waits_for_the_next_turn() {
+    let tools = [refunds()];
+    let mut experts = opened();
+    ask(&mut experts, "r1");
+    let Some(Presentation::Questions(questions)) = experts.next(floor(&tools)) else {
+        panic!("expected a question");
+    };
+    experts.presenting(SpeechId(1), PendingPresentation { questions, ..Default::default() });
+    experts.presentation_ended(SpeechId(1), false);
+    assert_eq!(experts.next(floor(&tools)), None);
+    assert!(experts.collect(floor(&tools)).is_empty());
+    let retry = experts.for_turn(floor(&tools), |_| true);
+    assert_eq!(retry.output_ids(), ["call_1"]);
+}
+
+#[test]
+fn a_generic_question_cannot_replace_a_booking_confirmation() {
+    let tools = [refunds()];
+    let mut experts = opened();
+    let confirm = "Should I book these flights? I can help with anything else later.";
+    experts.ask("call_1", "r1", confirm.into(), false, None);
+    let pending = experts.for_turn(floor(&tools), |_| true);
+    experts.presenting(SpeechId(1), pending);
+    experts.person_turn();
+    assert!(
+        experts.delivered(SpeechId(1), "You're booked. Can I help with anything else?").is_empty()
+    );
+    assert!(experts.collect(floor(&tools)).is_empty());
+    assert_eq!(experts.next(floor(&tools)), Some(asked("call_1", "r1", confirm)));
+}
+
+#[test]
+fn a_tool_follow_up_drops_a_replaced_question_without_consuming_its_replacement() {
+    let tools = [refunds()];
+    let mut experts = opened();
+    ask(&mut experts, "r1");
+    let pending = experts.for_turn(floor(&tools), |_| true);
+    experts.presenting(SpeechId(1), pending);
+    experts.person_turn();
+    experts.ask("call_1", "r2", "Which address?".into(), false, None);
+    assert!(experts.follow_up_presentation(SpeechId(1)).unwrap().is_empty());
+    assert!(experts.delivered(SpeechId(1), "I'm checking.").is_empty());
+    assert_eq!(experts.next(floor(&tools)), Some(asked("call_1", "r2", "Which address?")));
 }
 
 #[test]
@@ -421,7 +466,8 @@ fn a_refused_verbatim_question_keeps_its_reference_and_retries_the_same_occurren
     ));
     let first = experts.next(floor(&tools)).unwrap();
     let request = pending("r1");
-    experts.defer_question(&request);
+    let Presentation::Questions(questions) = &first else { panic!("expected a question") };
+    experts.defer_question(&questions[0], true);
     assert_eq!(experts.reference(&request), Some(&reference));
     assert!(experts.waits_for(&reference));
     assert!(
@@ -536,7 +582,7 @@ fn an_unheard_group_is_offered_again_together_and_its_receipt_presents_each_sour
     experts.ask("sales", "s1", "Normal or high priority?".into(), false, Some(reference("s")));
     experts.ask("stock", "k1", "Which quarter?".into(), false, Some(reference("k")));
     let group = experts.next(floor(&tools));
-    let both = vec![exports_pending("sales", "s1"), exports_pending("stock", "k1")];
+    let Some(Presentation::Questions(both)) = group.clone() else { panic!("expected questions") };
     experts.presenting(
         SpeechId(1),
         PendingPresentation { questions: both.clone(), ..Default::default() },
@@ -545,7 +591,26 @@ fn an_unheard_group_is_offered_again_together_and_its_receipt_presents_each_sour
     assert_eq!(experts.collect(floor(&tools)), [], "unheard questions take no reply");
     assert_eq!(experts.next(floor(&tools)), group);
     experts.presenting(SpeechId(2), PendingPresentation { questions: both, ..Default::default() });
-    assert_eq!(experts.delivered(SpeechId(2)), [reference("s"), reference("k")]);
+    let heard = experts.delivered(SpeechId(2), "Normal or high priority? Which quarter?");
+    assert_eq!(experts.reference(&heard[0]), Some(&reference("s")));
+    assert_eq!(experts.reference(&heard[1]), Some(&reference("k")));
+}
+
+#[test]
+fn a_reply_that_asks_only_one_question_leaves_the_other_for_the_next_turn() {
+    let tools = [exports()];
+    let mut experts = two_exports_asking("Which month?", "Which quarter?");
+    let pending = experts.for_turn(floor(&tools), |_| true);
+    experts.presenting(SpeechId(1), pending);
+    experts.person_turn();
+    assert_eq!(experts.delivered(SpeechId(1), "Okay. Which month?").len(), 1);
+    assert_eq!(experts.next(floor(&tools)), None, "wait for the answer");
+    experts.person_turn();
+    let Some(Presentation::Questions(questions)) = experts.next(floor(&tools)) else {
+        panic!("the missing question was lost");
+    };
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].question, "Which quarter?");
 }
 
 #[test]
@@ -1011,7 +1076,7 @@ fn a_turn_and_an_idle_reply_share_delivery_and_ordering() {
     assert_eq!(retry.output_ids(), ["export_0", "export_2", "export_1"]);
     experts.presenting(SpeechId(2), retry);
     experts.person_turn();
-    experts.delivered(SpeechId(2));
+    experts.delivered(SpeechId(2), "Sales and stock exported. Which region?");
     experts.presentation_ended(SpeechId(2), true);
     assert!(experts.for_turn(busy, |_| true).is_empty());
     assert_eq!(experts.next(floor(&tools)), None);

@@ -792,6 +792,12 @@ impl VoiceDriver {
             .cloned()
             .collect();
         let mut plan = reply.plan.clone();
+        if !plan.pending_outputs.is_empty()
+            && let Some(presentation) = self.session.experts.follow_up_presentation(speech)
+        {
+            plan.pending_outputs = presentation.output_ids();
+            plan.turn_instructions = Self::presentation_instructions(presentation);
+        }
         let added: Vec<ToolSpec> =
             tools.into_iter().filter(|t| plan.tools.iter().all(|o| o.name != t.name)).collect();
         plan.tools.extend(added);

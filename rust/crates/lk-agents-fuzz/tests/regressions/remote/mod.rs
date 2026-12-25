@@ -29,6 +29,7 @@ fn frontend(script: PeerScript, routing: bool) -> Setup {
 /// `recognised`; the frontend says a line, or calls the desk when `next_call` holds a request.
 struct Call {
     answered: BTreeSet<u32>,
+    asked: usize,
     pub next_call: Option<String>,
     pub verdict: &'static str,
     pub recognised: &'static str,
@@ -38,6 +39,7 @@ impl Call {
     fn new() -> Self {
         Call {
             answered: BTreeSet::new(),
+            asked: 0,
             next_call: None,
             verdict: r#"{"action":"respond","candidate":0,"response":0}"#,
             recognised: r#"{"candidates":[0],"unclear":false}"#,
@@ -78,7 +80,20 @@ impl Call {
                         args: ToolArgs(serde_json::json!({ "request": request }).to_string()),
                     }
                 } else {
-                    Input::LlmText { chat: at, text: AgentText("Okay.".into()) }
+                    // The scripted frontend asks each new question. Acknowledging it with
+                    // "Okay" would leave the person's next reply without a destination.
+                    let question = run
+                        .record
+                        .remote()
+                        .iter()
+                        .filter_map(|(_, step)| match step {
+                            RemoteStep::Presented { text, .. } => Some(text),
+                            _ => None,
+                        })
+                        .nth(self.asked);
+                    self.asked += usize::from(question.is_some());
+                    let text = question.cloned().unwrap_or_else(|| "Okay.".into());
+                    Input::LlmText { chat: at, text: AgentText(text) }
                 };
                 run.apply(&first).await;
                 run.apply(&Input::LlmEnd { chat: at }).await;
