@@ -20388,7 +20388,7 @@ pub mod storage_class {
         py: Python<'py>,
         value: ::lk_agents_abi::storage::TaskInternal,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let ::lk_agents_abi::storage::TaskInternal { ask, answered } = value;
+        let ::lk_agents_abi::storage::TaskInternal { ask, answered, caller_transcript: _ } = value;
         let kwargs = ::pyo3::types::PyDict::new(py);
         kwargs.set_item(
             "ask",

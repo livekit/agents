@@ -421,10 +421,7 @@ fn transcript_tracks_accepted_versions_per_task_and_retries_undelivered_lines() 
         },
     );
     assert!(words(&state, "flight").is_empty());
-    assert_eq!(
-        words(&state, "hotel"),
-        ["Private topic", "From New York", "Either airport", "West Coast"]
-    );
+    assert_eq!(words(&state, "hotel"), ["Either airport", "West Coast"]);
 }
 
 #[test]
@@ -441,5 +438,5 @@ fn transcript_stops_before_the_matched_answer_and_skips_another_tasks_answer() {
             .collect::<Vec<_>>()
     };
     assert_eq!(context(Some("flight"), Some(&reference)), ["city"]);
-    assert_eq!(context(Some("hotel"), None), ["city", "later"]);
+    assert_eq!(context(Some("hotel"), None), ["later"]);
 }

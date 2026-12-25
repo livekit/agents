@@ -255,13 +255,19 @@ impl Execution {
         self.descriptions = tools.iter().map(|t| (t.name.clone(), t.description.clone())).collect();
         // A remote transcript belongs only to the model view of this handler turn.
         let mut chat_ctx = chat_ctx;
-        if let Some(super::output::Target::Handler(port)) = &self.output
-            && let Some((id, text)) = port.caller_transcript()
-            && let Some(lk_agents_abi::ChatItem::Message(message)) =
-                chat_ctx.items.iter_mut().find(|item| item.id() == id)
-            && message.role == lk_agents_abi::Role::User
-        {
-            message.content.insert(0, lk_agents_abi::ChatContent::Text(text.into()));
+        if let Some(super::output::Target::Handler(port)) = &self.output {
+            for item in &mut chat_ctx.items {
+                let lk_agents_abi::ChatItem::Message(message) = item else { continue };
+                if message.role == lk_agents_abi::Role::User {
+                    for (index, text) in port.caller_transcript(&message.id).iter().rev() {
+                        if *index < message.content.len() {
+                            message
+                                .content
+                                .insert(*index, lk_agents_abi::ChatContent::Text(text.clone()));
+                        }
+                    }
+                }
+            }
         }
         let req = ChatRequest {
             tools_host: self.setup.tools_host.clone(),

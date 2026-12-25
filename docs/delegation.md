@@ -309,8 +309,9 @@ By default, `RemoteAgent` sends recent caller text to peers that advertise the L
 extension. Set `RemoteAgent(target, share_transcript=False)` to disable this per remote.
 Other A2A peers receive the usual business payload.
 
-- New work gets the last two caller turns. Consecutive speech recognition fragments
-  count as one turn.
+- New work gets the last two caller turns. Each text input counts as a turn, even
+  if the frontend stays silent. Consecutive speech recognition fragments count as
+  one voice turn.
 - A follow-up gets caller text since that task's last acknowledged send. A revised
   line goes again with its updated text. A failed send leaves its lines eligible.
 - A matched answer stays the exact message text. The transcript stops before that
@@ -321,9 +322,11 @@ Other A2A peers receive the usual business payload.
   that should receive only the request or answer.
 
 The [conversation data part](protocol/a2a.md#conversation-data-part) is available as
-`ctx.caller_history`. A handler that runs the incoming `ctx.message` with its bound
-session gives the model this context for the current turn. The stored message retains
-its original content.
+`ctx.caller_history` for the last message in the batch. When the handler runs
+`ctx.message` with its bound session, the model sees each request with its own caller
+text. An open task keeps a private copy under the same limits. When it resumes,
+revised lines replace earlier versions by message ID. Closing the task clears the
+copy. The stored chat messages and public task history omit the transcript.
 
 ### Single-question fast path
 
