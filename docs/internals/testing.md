@@ -266,10 +266,11 @@ campaign reached and which it never did.
 
 One generator, `search::explore(setup, seed, budget)`, draws everything in a run from its seed:
 the setup, the conversation, the providers' behaviour, the queue policy and the scheduler. Four
-actors each act only on what they observed: a person who speaks, pauses, barges in and waits;
-the developer's program, calling the API and answering hooks and tools; the end of the call;
-and providers that answer and fail as real ones do. Uniform moves at a per-seed rate span the
-range from a pure conversation to a pure uniform sampler.
+actors each act only on what they observed: a person who speaks, pauses, barges in, backchannels,
+makes false starts, corrects themselves, coughs, mutes and waits, some acts aimed at moments of the
+agent's turn; the developer's program, calling the API and answering hooks and tools; the end of
+the call; and providers that answer and fail as real ones do. Uniform moves at a per-seed rate
+span the range from a pure conversation to a pure uniform sampler.
 
 ### Known gaps
 

@@ -30,7 +30,7 @@ impl Talk {
 
     /// How much of a segment the speaker has played by now, never past its length: the time since
     /// it began, less its output's pauses. `None` before it began or while its output is paused.
-    fn played_ms(&self, segment: u32, length: u64) -> Option<u64> {
+    pub(super) fn played_ms(&self, segment: u32, length: u64) -> Option<u64> {
         self.playback.heard.get(&segment)?;
         let (record, output) = (&self.run.record, self.run.segments[&segment]);
         // the line begins when its output takes the start report, which time may pass before

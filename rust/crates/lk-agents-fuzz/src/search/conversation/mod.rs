@@ -28,11 +28,13 @@ use crate::{
     record::{Detail, Kind, Sink, Tag},
 };
 
+mod acts;
 mod microphone;
 mod providers;
 mod speaker;
 mod tools;
 
+use acts::Acts;
 pub use providers::{STT_MODELS, SttModel};
 use providers::{SttKnobs, recogniser, recogniser_noise};
 
@@ -109,6 +111,12 @@ struct Segment {
     /// Whether this is the end of what the person meant to say -- what the end-of-turn predictor
     /// is asked to tell, and the ground truth its answer is sampled from.
     done: bool,
+}
+
+impl Segment {
+    fn steady(speaking: bool, dur_ms: u64, text: Option<&'static str>, done: bool) -> Self {
+        Segment { speaking, dur_ms, pacing: Pacing::Steady, text, done }
+    }
 }
 
 /// How a segment's frames reach the driver in virtual time. The frames always add up to the
@@ -488,6 +496,8 @@ struct Talk {
     current_speaker: Option<Speaker>,
     /// Who is on the line this run.
     persona: Persona,
+    /// What they do at chosen moments of the agent's turn.
+    acts: Acts,
     /// The developer's program this run.
     host: Host,
     /// How the models, outputs and room behave this run.
@@ -539,6 +549,7 @@ impl Talk {
             // bytes -- so a caller and a program never share a coin, and adding a rate to one never
             // changes the other.
             persona: Persona::draw(&mut Rng::with_seed(seed ^ 0x0050_6572_736f_6e61)),
+            acts: Acts::draw(seed),
             host: Host::draw(&mut Rng::with_seed(seed ^ 0x0000_0000_486f_7374)),
             providers: Providers::draw(seed),
             randomness: dials.randomness,
@@ -882,6 +893,7 @@ impl Talk {
         if refused {
             self.send(Input::Close { drain: false }).await?;
         }
+        self.last_words().await?;
         for _ in 0..CLOSING_BEATS {
             self.advance(BEAT_MS).await?;
             self.act().await?;
@@ -956,6 +968,11 @@ impl Talk {
                 self.beat().await?;
                 continue;
             };
+            if self.line_left_ms().is_some() {
+                self.acts.aim(false);
+                self.cues().await?;
+            }
+            self.long_silence().await?;
             if self.rng.u8(0..100) < self.host.unprompted {
                 self.stray().await?;
             }
@@ -984,8 +1001,10 @@ impl Talk {
             } else {
                 // A pause for thought, then more words: the agent should not get a turn here,
                 // and whether it takes one anyway is the endpointing decision under test.
-                let pause = self.segment(false, false);
-                self.stretch(mic, &pause, Vec::new()).await?;
+                if !self.pause_into_reply(mic).await? {
+                    let pause = self.segment(false, false);
+                    self.stretch(mic, &pause, Vec::new()).await?;
+                }
                 barged = false;
             }
         }
@@ -998,6 +1017,8 @@ impl Talk {
     /// the hooks, the playout -- round by round, while the model streams on its own clock. Returns
     /// whether the person is about to talk over a playout still going.
     async fn reply(&mut self) -> Result<bool, Halt> {
+        self.acts.aim(true);
+        self.cues().await?;
         let wait = Millis(self.rng.u64(ENDPOINT_MS) * self.persona.patience / 100);
         let wait = self.wait(wait);
         self.advance(wait.0).await?;
@@ -1067,6 +1088,7 @@ impl Talk {
             for row in rows {
                 self.send(row).await?;
             }
+            self.cues().await?;
             if self.listen().await? {
                 return Ok(true);
             }

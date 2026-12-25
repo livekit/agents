@@ -11,7 +11,7 @@ impl Talk {
     pub(super) fn backchannel(&mut self) -> Segment {
         let text = BACKCHANNELS[self.rng.usize(0..BACKCHANNELS.len())];
         let dur_ms = self.rng.u64(BACKCHANNEL_SAID_MS);
-        Segment { speaking: true, dur_ms, pacing: Pacing::Steady, text: Some(text), done: false }
+        Segment::steady(true, dur_ms, Some(text), false)
     }
 
     pub(super) fn segment(&mut self, speaking: bool, done: bool) -> Segment {
