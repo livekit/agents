@@ -71,6 +71,7 @@ async def test_recent_caller_text_reaches_the_model_separately_from_the_request(
         await TextSession(agent=frontend).run("Round trip from New York", context=store.bind())
 
     assert received == ["Find flights"]
+    assert model.requests[0].messages()[-1].text_content == "Find flights"
     assert transcripts == [["I need flights", "Round trip from New York"] if share else []]
     prompt = str(model.requests[0].to_dict())
     assert ("Round trip from New York" in prompt) is share
@@ -203,6 +204,7 @@ async def test_resuming_a_remote_question_gives_the_model_the_missing_departure(
         await desk.run("West Coast", context=store.bind())
 
     assert requests == ["Find flights", "West Coast"]
+    assert model.requests[-1].messages()[-1].text_content == "West Coast"
     assert tasks[0] == tasks[1]
     assert ("From Newark" in str(model.requests[0].to_dict())) is early
     assert str(model.requests[-1].to_dict()).count("From Newark") == 1
@@ -257,8 +259,10 @@ async def test_revised_caller_text_stays_private_to_the_task(
     assert "From New" not in unrelated
 
 
-async def test_batch_pairs_caller_text_with_its_request_even_if_the_last_has_none(
+@pytest.mark.parametrize("second_has_context", [False, True])
+async def test_batch_pairs_caller_text_with_its_request(
     a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]],
+    second_has_context: bool,
 ) -> None:
     model = FakeLLM(["Okay."])
     agent = Agent(name="travel", instructions="Help.", llm=model)
@@ -276,12 +280,19 @@ async def test_batch_pairs_caller_text_with_its_request_even_if_the_last_has_non
             thread = one.task["contextId"]
             assert isinstance(thread, str)
             second = send("Find hotels", "second", context_id=thread, kind="delegation")
+            if second_has_context:
+                add_city(second, "In Seattle")
             async with streaming(door, second) as two:
                 await one.reader
                 await two.reader
     assert received == ["Find flights\nFind hotels"]
     prompt = str(model.requests[0].to_dict())
     assert prompt.index("From Newark") < prompt.index("Find flights") < prompt.index("Find hotels")
+    if second_has_context:
+        assert (
+            prompt.index("Find flights") < prompt.index("In Seattle") < prompt.index("Find hotels")
+        )
+        assert model.requests[0].messages()[-1].text_content == "Find hotels"
 
 
 async def test_silent_text_turns_still_count_toward_the_sharing_limit(peer: Peer) -> None:
