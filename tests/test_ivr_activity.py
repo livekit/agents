@@ -61,6 +61,19 @@ _MENU = [
             0,
             id="human-small-talk",
         ),
+        # vowel signs are part of a word in these scripts
+        pytest.param(
+            [
+                "తెలుగు కోసం ఒకటి నొక్కండి",
+                "హిందీ కోసం రెండు నొక్కండి",
+                "ఇంగ్లీష్ కోసం మూడు నొక్కండి",
+                "తమిళం కోసం నాలుగు నొక్కండి",
+            ]
+            * 2,
+            2,
+            id="telugu-repeated-menu",
+        ),
+        pytest.param(["पिन डालें"] * 4, 1, id="hindi-repeated-prompt"),
     ],
 )
 def test_tfidf_loop_detection(transcripts: list[str], expected_loops: int) -> None:
