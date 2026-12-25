@@ -311,6 +311,8 @@ pub enum RemoteRecovery {
 pub enum RemoteCancelOutcome {
     /// The task's observed state is canceled.
     Cancelled,
+    /// The task ended another way before the control stopped it.
+    Ended,
     /// The peer definitely refused the latest control; the task was not canceled by it.
     Refused,
     /// Neither: a lost reply or an unconfirmed state after reconciliation.

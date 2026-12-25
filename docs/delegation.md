@@ -353,6 +353,7 @@ a plain fact for the frontend to relay:
 | --- | --- |
 | The task's state is canceled | The task is cancelled; it has stopped. |
 | The peer definitely refused the control | That task could not be cancelled. |
+| The task ended before the control reached it | That task ended before it could be cancelled. |
 | A lost reply, or reconciliation showing work still running | Cancelling the task was requested, but it is not confirmed yet whether it stopped. |
 
 One live task has one native observer and original result owner. Further calls to it wait for

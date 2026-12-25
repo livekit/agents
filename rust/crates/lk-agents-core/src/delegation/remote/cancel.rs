@@ -249,6 +249,7 @@ const ALREADY_FINISHED: &str = "That task already finished, so there is nothing 
 const ALREADY_ENDED: &str =
     "That task already ended without finishing, so there is nothing to cancel.";
 const CANCELLED: &str = "The task is cancelled; it has stopped.";
+const ENDED_FIRST: &str = "That task ended before it could be cancelled.";
 const REFUSED: &str = "That task could not be cancelled.";
 const UNCONFIRMED: &str =
     "Cancelling the task was requested, but it is not confirmed yet whether it stopped.";
@@ -282,14 +283,17 @@ pub fn model_target(
 }
 
 /// Judged from checkpointed facts after the control settled, never from an error's wording:
-/// an observed canceled state, else a typed definite refusal of the latest control.
+/// an observed ended state, else a typed definite refusal of the latest control.
 pub fn model_outcome(remote: &RemoteAgentState, target: &RemoteTaskRef) -> RemoteCancelOutcome {
-    let canceled = remote.tasks.get(&target.task_id).is_some_and(|saved| {
-        saved.task.context_id == target.context_id
-            && saved.task.status.state == a2a::TaskState::Canceled
-    });
-    if canceled {
+    let state = remote
+        .tasks
+        .get(&target.task_id)
+        .filter(|saved| saved.task.context_id == target.context_id)
+        .map(|saved| &saved.task.status.state);
+    if state == Some(&a2a::TaskState::Canceled) {
         RemoteCancelOutcome::Cancelled
+    } else if state.is_some_and(a2a::TaskState::is_terminal) {
+        RemoteCancelOutcome::Ended
     } else if retry_after(remote, target).is_some() {
         RemoteCancelOutcome::Refused
     } else {
@@ -301,6 +305,7 @@ pub fn model_outcome(remote: &RemoteAgentState, target: &RemoteTaskRef) -> Remot
 pub fn outcome_text(outcome: RemoteCancelOutcome) -> &'static str {
     match outcome {
         RemoteCancelOutcome::Cancelled => CANCELLED,
+        RemoteCancelOutcome::Ended => ENDED_FIRST,
         RemoteCancelOutcome::Refused => REFUSED,
         RemoteCancelOutcome::Unconfirmed => UNCONFIRMED,
     }

@@ -405,6 +405,8 @@ fn the_model_hears_cancelled_only_from_an_observed_state_and_refused_only_from_a
     assert_eq!(model_outcome(&running, &target()), RemoteCancelOutcome::Unconfirmed);
     let canceled = with_state(retained("booking", None), a2a::TaskState::Canceled);
     assert_eq!(model_outcome(&canceled, &target()), RemoteCancelOutcome::Cancelled);
+    let completed = with_state(retained("booking", None), a2a::TaskState::Completed);
+    assert_eq!(model_outcome(&completed, &target()), RemoteCancelOutcome::Ended);
     let foreign = RemoteTaskRef { task_id: "booking".into(), context_id: "other".into() };
     assert_eq!(model_outcome(&canceled, &foreign), RemoteCancelOutcome::Unconfirmed);
 
