@@ -170,6 +170,7 @@ async def test_session_update_carries_the_fish_settings(open_session: Any) -> No
     assert first["type"] == "session.update"
     assert first["session"] == {
         "type": "realtime",
+        "output_modalities": ["audio"],
         "audio": {
             "input": {
                 "format": {"type": "audio/pcm", "rate": 24000},

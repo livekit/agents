@@ -8,9 +8,9 @@ import math
 import os
 import time
 import weakref
-from collections.abc import Iterator
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from collections.abc import AsyncIterable, AsyncIterator, Iterator
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 from pydantic import Field
 
@@ -72,6 +72,44 @@ class _ChatCtxToolResponse(types.LiveClientToolResponse):
     call_ids: set[str] = Field(default_factory=set, exclude=True)
 
 
+def _unless_stale(msg: ClientEvents) -> ClientEvents | None:
+    """A reply request no one waits for anymore asks for nothing; the user text it carries is
+    still input."""
+    if not isinstance(msg, _ReplyRequest) or msg.pending:
+        return msg
+    if not msg.item_ids or not msg.text:
+        return None
+    return _ChatCtxContent(
+        turns=[types.Content(role="user", parts=[types.Part(text=msg.text)])],
+        turn_complete=False,
+        item_ids=msg.item_ids,
+    )
+
+
+def _user_text(turns: list[types.Content]) -> str | None:
+    """The text of user turns made of text alone, or None."""
+    if any(content.role != "user" for content in turns):
+        return None
+    parts = [part for content in turns for part in content.parts or []]
+    if not parts:
+        return None
+    if any(not part.text or part.inline_data or part.file_data for part in parts):
+        return None
+    return "\n".join(part.text for part in parts if part.text)
+
+
+class _ReplyRequest(types.LiveClientRealtimeInput):
+    """Gemini Live 1's reply request: realtime text the model answers. `item_ids` are the chat
+    items whose text it carries; `reply_fut` is the generate_reply waiting on it."""
+
+    item_ids: set[str] = Field(default_factory=set, exclude=True)
+    reply_fut: object = Field(default=None, exclude=True)
+
+    @property
+    def pending(self) -> bool:
+        return isinstance(self.reply_fut, asyncio.Future) and not self.reply_fut.done()
+
+
 # stop rejecting tool calls after this many in a row to avoid a loop (tool_choice="none")
 MAX_TOOL_CALL_REJECTIONS = 3
 
@@ -83,6 +121,11 @@ _AVATAR_QUIET_TIMEOUT = 2.0
 # How much continuous speech the avatar stream needs before its media alone opens a reply,
 # so a click or a breath in the idle stream does not interrupt the agent
 _AVATAR_SPEECH_ONSET = 0.1
+
+# How long after its audio would have played out the speech of a tool call ends without a
+# marker, for audio the server sends a little behind real time. The server ends a blocking
+# call's turn only after the results, which the agent sends once the speech has played
+_TOOL_CALL_PLAYOUT_MARGIN = 0.3
 
 # On the Gemini API the Live models are served on v1beta (and v1alpha), not on the v1 that
 # google-genai uses when no version is given, where the handshake fails with a bare 404.
@@ -105,6 +148,7 @@ KNOWN_GEMINI_API_MODELS: frozenset[str] = frozenset(
         "gemini-3.8-live",
         "gemini-3.8-live-extended-thinking",
         "gemini-4-live",
+        "gemini-live-1",
         "gemini-3.1-flash-live-preview",
         "gemini-2.5-flash-native-audio-preview-12-2025",
     }
@@ -127,7 +171,7 @@ MODELS_DEFAULT_NON_BLOCKING: tuple[str, ...] = ("3.8", "gemini-4-live")
 
 
 def _default_tool_behavior(model: str) -> NotGivenOr[types.Behavior]:
-    if any(tag in model for tag in MODELS_DEFAULT_NON_BLOCKING):
+    if any(tag in model for tag in MODELS_DEFAULT_NON_BLOCKING) or _is_gemini_live_1(model):
         return types.Behavior.NON_BLOCKING
     return NOT_GIVEN
 
@@ -149,6 +193,21 @@ def _supports_context_update(model: str, use_vertexai: bool) -> bool:
     if any(tag in model for tag in MODELS_WITH_CONTEXT_UPDATE):
         return True
     return bool(use_vertexai and "3.8" in model)
+
+
+# Gemini Live 1 takes no conversation history (no history_config, no model-role turns in
+# client content), and above MINIMAL thinking reasons in the background, speaking again
+# after generation_complete.
+GEMINI_LIVE_1_MODELS: tuple[str, ...] = ("gemini-live-1",)
+
+
+def _is_gemini_live_1(model: str) -> bool:
+    # exact names, so a later model that shares the prefix keeps the default behavior
+    return model.rsplit("/", 1)[-1] in GEMINI_LIVE_1_MODELS
+
+
+def _supports_history(model: str) -> bool:
+    return not _is_gemini_live_1(model)
 
 
 def _has_retrieval_tool(tools: list[types.Tool]) -> bool:
@@ -178,15 +237,18 @@ def _warn_vertex_scheduling_unsupported() -> None:
     )
 
 
-# Above MINIMAL thinking, the Gemini API closes these models' sessions with 1007 on any tool
-# response that sets `scheduling`, whatever its value (#8911), and rejects BLOCKING tools.
+# Above MINIMAL thinking, the Gemini API closes these models' sessions (and Gemini Live 1's)
+# with 1007 on any tool response that sets `scheduling`, whatever its value (#8911), and
+# rejects BLOCKING tools.
 MODELS_WITH_BACKGROUND_REASONING: tuple[str, ...] = ("gemini-4-live",)
 
 
 def _thinks_above_minimal(
     model: str, use_vertexai: bool, thinking_config: NotGivenOr[types.ThinkingConfig]
 ) -> bool:
-    if use_vertexai or not any(tag in model for tag in MODELS_WITH_BACKGROUND_REASONING):
+    if use_vertexai or not (
+        any(tag in model for tag in MODELS_WITH_BACKGROUND_REASONING) or _is_gemini_live_1(model)
+    ):
         return False
     if not is_given(thinking_config) or thinking_config.thinking_level is None:
         return False
@@ -207,6 +269,120 @@ def _warn_scheduling_rejected_by_thinking(model: str) -> None:
     logger.warning(
         f"tool_response_scheduling will be ignored: '{model}' rejects scheduling on tool "
         "responses when thinking_level is above MINIMAL."
+    )
+
+
+@dataclass
+class _Declaration:
+    """What declaring a tool tells the server, whatever the tool behavior."""
+
+    tool: llm.Tool
+    full: str
+    signature: str
+    """The name and parameters, what a call's arguments follow; the description left out"""
+
+
+def _declaration(tool: llm.Tool, *, use_parameters_json_schema: bool) -> _Declaration:
+    config, _ = create_tools_config(
+        llm.ToolContext([tool]), use_parameters_json_schema=use_parameters_json_schema
+    )
+    dumped = [t.model_dump(mode="json", exclude_none=True) for t in config]
+    return _Declaration(
+        tool=tool,
+        full=json.dumps(dumped, sort_keys=True),
+        signature=json.dumps(_canonical_refs(_without_descriptions(dumped)), sort_keys=True),
+    )
+
+
+_DEFINITION_KEYS = ("$defs", "definitions")
+
+
+def _canonical_refs(value: Any, *, names: bool = False) -> Any:
+    """Name local schema definitions by the order they are used in, so tools whose nested
+    models differ only in name compare equal. ``names`` marks a map whose keys are names
+    (``properties``), not keywords."""
+    if isinstance(value, list):
+        return [_canonical_refs(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    key = (
+        None
+        if names
+        else next((k for k in _DEFINITION_KEYS if isinstance(value.get(k), dict)), None)
+    )
+    if key is None:
+        return {
+            k: _canonical_refs(item, names=not names and k in _SCHEMA_NAME_MAPS)
+            for k, item in value.items()
+        }
+    definitions: dict[str, Any] = value[key]
+    prefix = f"#/{key}/"
+    order: list[str] = []
+
+    def _collect(node: Any, *, names: bool = False) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _collect(item)
+        elif isinstance(node, dict):
+            ref = None if names else node.get("$ref")
+            if isinstance(ref, str) and ref.startswith(prefix):
+                name = ref[len(prefix) :]
+                if name in definitions and name not in order:
+                    order.append(name)
+                    _collect(definitions[name])
+            for k, item in sorted(node.items()):
+                if names or k not in _DEFINITION_KEYS:
+                    _collect(item, names=not names and k in _SCHEMA_NAME_MAPS)
+
+    _collect(value)
+    order += sorted(name for name in definitions if name not in order)
+    labels = {name: f"def{i}" for i, name in enumerate(order)}
+
+    def _rename(node: Any, *, names: bool = False) -> Any:
+        if isinstance(node, list):
+            return [_rename(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        renamed: dict[str, Any] = {}
+        for k, item in node.items():
+            if (
+                not names
+                and k == "$ref"
+                and isinstance(item, str)
+                and item[len(prefix) :] in labels
+            ):
+                renamed[k] = prefix + labels[item[len(prefix) :]]
+            else:
+                renamed[k] = _rename(item, names=not names and k in _SCHEMA_NAME_MAPS)
+        return renamed
+
+    result = {
+        k: _rename(item, names=k in _SCHEMA_NAME_MAPS) for k, item in value.items() if k != key
+    }
+    result[key] = {labels[name]: _rename(schema) for name, schema in definitions.items()}
+    return result
+
+
+# schema keys whose value maps names to schemas, so its keys are names, not keywords
+_SCHEMA_NAME_MAPS = frozenset({"properties", "$defs", "definitions", "defs"})
+
+
+def _without_descriptions(value: Any, *, names: bool = False) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _without_descriptions(item, names=not names and key in _SCHEMA_NAME_MAPS)
+            for key, item in value.items()
+            if names or key not in ("description", "title")
+        }
+    if isinstance(value, list):
+        return [_without_descriptions(item) for item in value]
+    return value
+
+
+def _warn_applies_to_new_session(model: str, what: str) -> None:
+    logger.warning(
+        f"model '{model}' can't change {what} mid-session; the change applies from the next new "
+        "session (a resumed one keeps the old ones)"
     )
 
 
@@ -297,10 +473,30 @@ class _ResponseGeneration:
     """The timestamp when the generation is created"""
     _completed_timestamp: float | None = None
     """The timestamp when the generation is completed"""
+    function_calls: list[llm.FunctionCall] = field(default_factory=list)
+    """The tool calls it made, recorded in the chat context once it is done"""
+    _playout_end: float = 0.0
+    """Loop time at which the audio received so far ends playing, if played as it arrives"""
     _done: bool = False
     """Whether the generation is done (set when the turn is complete)"""
     _extra_content_warned: bool = False
     """Whether we've warned about audio/text arriving after generation completed"""
+    message_id: str = ""
+    """The message being streamed; a continued turn streams more than one"""
+    _segments: list[tuple[str, str]] = field(default_factory=list)
+    """Messages finished earlier in the turn, as (message_id, text)"""
+    _interrupted: bool = False
+    """Whether the server reported a barge-in during this generation"""
+    _stopped_locally: bool = False
+    """Whether interrupt() stopped this generation's playout"""
+    _consumed: bool = False
+    """Whether core started reading the generation's output, so an interrupt() may be for it"""
+    _tail_open: bool = False
+    """Whether generation_complete ended this tool call's generation before its turn ended"""
+
+    def messages(self) -> list[tuple[str, str]]:
+        """The turn's messages so far, as (message_id, text)."""
+        return [*self._segments, (self.message_id, self.output_text)]
 
     def push_text(self, text: str) -> None:
         if self.text_ch.closed:
@@ -317,6 +513,21 @@ class _ResponseGeneration:
             self.output_text = text
 
         self.text_ch.send_nowait(text)
+
+
+_T = TypeVar("_T")
+
+
+class _MarksConsumed(Generic[_T]):
+    """A message stream that marks its generation consumed once core starts reading it."""
+
+    def __init__(self, gen: _ResponseGeneration, ch: utils.aio.Chan[_T]) -> None:
+        self._gen = gen
+        self._ch = ch
+
+    def __aiter__(self) -> AsyncIterator[_T]:
+        self._gen._consumed = True
+        return self._ch.__aiter__()
 
 
 class RealtimeModel(llm.RealtimeModel):
@@ -393,14 +604,15 @@ class RealtimeModel(llm.RealtimeModel):
             proactivity (bool, optional): Whether to enable proactive audio. Defaults to False.
             realtime_input_config (RealtimeInputConfig, optional): The configuration for realtime input. Defaults to None.
             context_window_compression (ContextWindowCompressionConfig, optional): The configuration for context window compression. Defaults to None.
-            tool_behavior (Behavior, optional): The behavior for tool call. Defaults to NON_BLOCKING on models that declare it by default (Gemini 3.8 Live, Gemini 4 Live), and to the server default (BLOCKING) elsewhere. gemini-4-live rejects BLOCKING when thinking_level is above MINIMAL.
+            tool_behavior (Behavior, optional): The behavior for tool call. Defaults to NON_BLOCKING on models that declare it by default (Gemini 3.8 Live, Gemini 4 Live, Gemini Live 1), and to the server default (BLOCKING) elsewhere. gemini-4-live and gemini-live-1 reject BLOCKING when thinking_level is above MINIMAL.
             tool_response_scheduling (FunctionResponseScheduling, optional): The scheduling for tool response. Default scheduling is WHEN_IDLE.
             use_parameters_json_schema (bool, optional): Whether to declare function tools with `parameters_json_schema` instead of the simplified Gemini schema in `parameters`. The JSON schema keeps keywords the simplified one drops, such as `additionalProperties` on free-form object arguments. Defaults to True on Gemini 3.1 Flash Live and Gemini 3.8 Live, and to False elsewhere.
             session_resumption (SessionResumptionConfig, optional): The configuration for session resumption. Defaults to None.
             thinking_config (ThinkingConfig, optional): Native audio thinking configuration.
                 thinking_level is not supported by gemini-3.8-live on the Gemini API.
-                On gemini-4-live above MINIMAL, tool responses carry no scheduling, so a
-                result that wants no reply still gets a spoken answer.
+                On gemini-4-live and gemini-live-1 above MINIMAL, tool responses carry no
+                scheduling, so a result that wants no reply still gets a spoken answer.
+                gemini-live-1 does not support thinking_budget.
             labels (dict[str, str], optional): Custom labels to attach to the Vertex AI request. Defaults to None.
             avatar_config (AvatarConfig, optional): Live Avatar configuration (Gemini 3.8 Live on
                 VertexAI). The model renders a talking-head video along with its speech, and
@@ -408,7 +620,7 @@ class RealtimeModel(llm.RealtimeModel):
             conn_options (APIConnectOptions, optional): The configuration for the API connection. Defaults to DEFAULT_API_CONNECT_OPTIONS.
 
         Raises:
-            ValueError: If the API key or VertexAI project is missing, thinking_level is unsupported, or avatar_config and the VIDEO modality are not set together.
+            ValueError: If the API key or VertexAI project is missing, thinking_level is unsupported, thinking_budget is set on gemini-live-1, tool_behavior is BLOCKING on gemini-4-live or gemini-live-1 above MINIMAL thinking, or avatar_config and the VIDEO modality are not set together.
         """  # noqa: E501
         if not is_given(input_audio_transcription):
             input_audio_transcription = types.AudioTranscriptionConfig()
@@ -453,8 +665,9 @@ class RealtimeModel(llm.RealtimeModel):
                 audio_output=types.Modality.AUDIO in modalities
                 or types.Modality.VIDEO in modalities,
                 manual_function_calls=False,
-                mutable_chat_context=True,
-                mutable_instructions=True,
+                mutable_chat_context=_supports_history(model),
+                # on the Gemini API, new instructions go out as a model-role turn
+                mutable_instructions=use_vertexai or _supports_history(model),
                 mutable_tools=_supports_context_update(model, use_vertexai),
                 per_response_tool_choice=False,
             )
@@ -504,6 +717,16 @@ class RealtimeModel(llm.RealtimeModel):
                 "Omit thinking_level or use 'gemini-3.8-live-extended-thinking'."
             )
 
+        if (
+            _is_gemini_live_1(model)
+            and is_given(thinking_config)
+            and thinking_config.thinking_budget is not None
+        ):
+            # the server closes the session with 1007 on connect
+            raise ValueError(
+                f"Model '{model}' does not support thinking_budget. Use thinking_level instead."
+            )
+
         if _thinks_above_minimal(model, use_vertexai, thinking_config):
             if tool_behavior == types.Behavior.BLOCKING:
                 raise ValueError(
@@ -512,6 +735,22 @@ class RealtimeModel(llm.RealtimeModel):
                 )
             if is_given(tool_response_scheduling):
                 _warn_scheduling_rejected_by_thinking(model)
+
+        if _is_gemini_live_1(model):
+            dropped_options = [
+                name
+                for name, value in (
+                    ("enable_affective_dialog", enable_affective_dialog),
+                    ("proactivity", proactivity),
+                )
+                if is_given(value)
+            ]
+            if dropped_options:
+                logger.warning(
+                    f"Model '{model}' does not support {', '.join(dropped_options)}; ignoring"
+                )
+                enable_affective_dialog = NOT_GIVEN
+                proactivity = NOT_GIVEN
 
         self._opts = _RealtimeOptions(
             model=model,
@@ -556,6 +795,7 @@ class RealtimeModel(llm.RealtimeModel):
         )
 
         self._sessions = weakref.WeakSet[RealtimeSession]()
+        self._resumption_handle_taken = False
         self._avatar_session: AvatarSession | None = None
 
     @property
@@ -624,10 +864,14 @@ class RealtimeModel(llm.RealtimeModel):
 
 
 class RealtimeSession(llm.RealtimeSession):
+    # set in __init__; the default keeps a session built without it on the default path
+    _live1 = False
+
     def __init__(self, realtime_model: RealtimeModel) -> None:
         super().__init__(realtime_model)
         self._gemini_model = realtime_model
-        self._opts = realtime_model._opts
+        # a copy, so the session can tell which model-level updates need a new connection
+        self._opts = replace(realtime_model._opts)
         self._tools = llm.ToolContext.empty()
         self._chat_ctx = llm.ChatContext.empty()
         self._msg_ch = utils.aio.Chan[ClientEvents]()
@@ -696,9 +940,6 @@ class RealtimeSession(llm.RealtimeSession):
         # ended while frames received before that end are still decoding
         self._avatar_turn_gen: _ResponseGeneration | None = None
         self._avatar_closing_gen: _ResponseGeneration | None = None
-        # the generation that called a tool, whose sentence is still being delivered: the
-        # server ends its turn after that sentence, and answers the results in a new turn
-        self._avatar_tool_gen: _ResponseGeneration | None = None
         # quiet decoded since the open turn's last speech, in seconds
         self._avatar_quiet = 0.0
         # speech decoded outside a turn that has not yet lasted long enough to open a reply
@@ -729,7 +970,10 @@ class RealtimeSession(llm.RealtimeSession):
         self._context_updated = False
         # 3.x takes tool calls and results as initial history; 2.5 closes with 1007 on them
         # and Vertex is unverified
-        self._replay_tool_history = not self._opts.vertexai and "2.5" not in self._opts.model
+        self._live1 = _is_gemini_live_1(self._opts.model)
+        self._replay_tool_history = (
+            not self._opts.vertexai and "2.5" not in self._opts.model and not self._live1
+        )
 
         self._session_id: str | None = None
         self._session_resumption_handle: str | None = (
@@ -737,12 +981,40 @@ class RealtimeSession(llm.RealtimeSession):
             if is_given(self._opts.session_resumption)
             else None
         )
+        if self._live1 and self._session_resumption_handle is not None:
+            # the model's handle resumes its first session only; a handoff starts a new one
+            if realtime_model._resumption_handle_taken:
+                self._session_resumption_handle = None
+            realtime_model._resumption_handle_taken = True
         # chat ctx the handle stands for; None until the first handle arrives
         self._resumption_chat_ctx: llm.ChatContext | None = None
         # chat ctx received while no session is active, synced on the next connect
         self._pending_chat_ctx: llm.ChatContext | None = None
         # ids of chat ctx items queued but not yet sent, so a handle does not claim them
         self._unsent_item_ids: set[str] = set()
+        # Gemini Live 1 only, which takes no history: its queue carries over a reconnect, so
+        # what a new socket must still receive is tracked by item id
+        # - queued: chat ctx items whose event waits in the queue
+        # - live input: user messages the server hasn't received, sent on a fresh connect
+        self._queued_item_ids: set[str] = set()
+        self._live_input_ids: set[str] = set()
+        # the first chat ctx is the (dropped) initial history; later user messages are input
+        self._history_seeded = False
+        self._history_drop_warned = False
+        self._model_turns_drop_warned = False
+        self._tools_warned = False
+        self._has_connected = False
+        # chat ctx items and reply requests sent since the last resumption handle, which a
+        # resume sends again
+        self._sent_since_handle: set[str] = set()
+        self._replies_since_handle: list[_ReplyRequest] = []
+        # the tools declared to the server, and the ones allowed now (`_tools`), by id
+        self._server_tools: dict[str, _Declaration] = {}
+        self._allowed_tools: dict[str, _Declaration] = {}
+        self._tools_warned_for: set[tuple[str, str]] = set()
+
+        # events taken off a closed socket's queue that the next socket sends first
+        self._carried: list[ClientEvents] = []
 
         self._in_user_activity = False
         self._session_lock = asyncio.Lock()
@@ -761,11 +1033,19 @@ class RealtimeSession(llm.RealtimeSession):
                 finally:
                     self._active_session = None
 
-    def _mark_restart_needed(self, on_error: bool = False) -> None:
+    def _mark_restart_needed(
+        self, on_error: bool = False, *, keep_resumption: bool = False
+    ) -> None:
         if not self._session_should_close.is_set():
             self._session_should_close.set()
             # reset the msg_ch, do not send messages from previous session
-            if not on_error:
+            if self._live1:
+                unsent, self._carried = self._carried, []
+                while not self._msg_ch.empty():
+                    unsent.append(self._msg_ch.recv_nowait())
+                for msg in unsent:
+                    self._settle_unsent(msg)
+            elif not on_error:
                 while not self._msg_ch.empty():
                     msg = self._msg_ch.recv_nowait()
                     if isinstance(msg, types.LiveClientContent) and msg.turn_complete is True:
@@ -776,9 +1056,27 @@ class RealtimeSession(llm.RealtimeSession):
 
             self._msg_ch = utils.aio.Chan[ClientEvents]()
 
-        if not on_error:
+        if not on_error and not keep_resumption:
             # a resumed session keeps its old instructions and tools
             self._fresh_session_needed = True
+
+    def _settle_unsent(self, msg: ClientEvents) -> None:
+        """An event the server may not have received: the next socket gets its chat items as
+        new input and its reply request as is."""
+        if isinstance(msg, _ChatCtxContent | _ChatCtxToolResponse | _ReplyRequest):
+            self._queued_item_ids -= msg.item_ids
+        if isinstance(msg, _ReplyRequest) and msg.pending:
+            self._carried.append(msg)
+            self._queued_item_ids |= msg.item_ids
+        elif isinstance(msg, _ChatCtxContent | _ReplyRequest):
+            self._live_input_ids |= msg.item_ids
+        elif isinstance(msg, types.LiveClientToolResponse) and not isinstance(
+            msg, _ChatCtxToolResponse
+        ):
+            logger.warning(
+                "dropping a tool response the Gemini session never received",
+                extra={"function_call_ids": [r.id for r in msg.function_responses or []]},
+            )
 
     def update_options(
         self,
@@ -834,19 +1132,32 @@ class RealtimeSession(llm.RealtimeSession):
                 )
 
         if should_restart:
-            self._mark_restart_needed()
+            if self._defers_config_changes:
+                _warn_applies_to_new_session(
+                    self._opts.model, "voice, temperature or tool_behavior"
+                )
+            else:
+                self._mark_restart_needed()
+
+    @property
+    def _defers_config_changes(self) -> bool:
+        # a new session would start without the conversation Gemini Live 1 can't take back
+        return self._live1 and self._has_connected
 
     async def update_instructions(self, instructions: str) -> None:
         if not is_given(self._opts.instructions) or self._opts.instructions != instructions:
             self._opts.instructions = instructions
 
             async with self._session_lock:
-                if not self._active_session:
-                    # No active session yet — restart will pick up new instructions via _build_connect_config
-                    self._mark_restart_needed()
+                if not self._realtime_model.capabilities.mutable_instructions and (
+                    self._active_session or self._defers_config_changes
+                ):
+                    _warn_applies_to_new_session(self._opts.model, "instructions")
                     return
 
-                if not self._realtime_model.capabilities.mutable_instructions:
+                if not self._active_session:
+                    # No active session yet — restart will pick up new instructions via _build_connect_config
+                    self._mark_restart_needed(keep_resumption=self._live1)
                     return
 
                 if _supports_context_update(self._opts.model, self._opts.vertexai):
@@ -897,9 +1208,35 @@ class RealtimeSession(llm.RealtimeSession):
             exclude_config_update=True,
         )
         async with self._session_lock:
-            if not self._active_session:
+            if not self._live1:
+                if not self._active_session:
+                    self._pending_chat_ctx = chat_ctx
+                    return
+            elif not self._has_connected:
+                # until the first connect takes the pending context; after it, an update
+                # queues even while reconnecting: the queue carries over to the next socket
+                if self._history_seeded:
+                    base = (
+                        self._pending_chat_ctx
+                        if self._pending_chat_ctx is not None
+                        else self._chat_ctx
+                    )
+                    known = {item.id for item in base.items}
+                    self._live_input_ids |= {
+                        item.id
+                        for item in chat_ctx.items
+                        if item.type == "message" and item.role == "user" and item.id not in known
+                    }
+                self._history_seeded = True
                 self._pending_chat_ctx = chat_ctx
                 return
+
+        if self._live1 and not self._history_seeded:
+            # history that arrives once connected is dropped too, not sent as new input
+            self._history_seeded = True
+            self._warn_history_dropped(len(chat_ctx.items), initial=True)
+            self._chat_ctx = chat_ctx
+            return
 
         self._sync_chat_ctx(chat_ctx)
 
@@ -921,6 +1258,16 @@ class RealtimeSession(llm.RealtimeSession):
             return NOT_GIVEN
         return self._opts.tool_response_scheduling
 
+    def _sync_ahead_of_queue(self, chat_ctx: llm.ChatContext, *, known: llm.ChatContext) -> None:
+        """Sync on connect: what the server missed came before anything queued since."""
+        backlog, self._msg_ch = self._msg_ch, utils.aio.Chan[ClientEvents]()
+        self._sync_chat_ctx(chat_ctx, known=known)
+        carried, self._carried = self._carried, []
+        for msg in carried:
+            self._msg_ch.send_nowait(msg)
+        while not backlog.empty():
+            self._msg_ch.send_nowait(backlog.recv_nowait())
+
     def _sync_chat_ctx(
         self, chat_ctx: llm.ChatContext, *, known: llm.ChatContext | None = None
     ) -> None:
@@ -935,7 +1282,12 @@ class RealtimeSession(llm.RealtimeSession):
         append_ctx = llm.ChatContext.empty()
         for _, item_id in diff_ops.to_create:
             item = chat_ctx.get_by_id(item_id)
-            if item:
+            if item and not (
+                # a result for a call this session doesn't know would be refused
+                self._live1
+                and item.type == "function_call_output"
+                and item.call_id not in self._open_call_ids
+            ):
                 append_ctx.items.append(item)
 
         if append_ctx.items:
@@ -966,19 +1318,42 @@ class RealtimeSession(llm.RealtimeSession):
                 synthetic_call_ids=self._synthetic_call_ids,
             )
             turns: list[types.Content] = []
-            if self._realtime_model.capabilities.mutable_chat_context:
-                turns_dict, _ = append_ctx.copy(exclude_function_call=True).to_provider_format(
-                    format="google", inject_dummy_user_message=False
-                )
-                turns = [types.Content.model_validate(turn) for turn in turns_dict]
-                if turns:
-                    item_ids = {
-                        item.id for item in append_ctx.items if item.type != "function_call_output"
-                    }
-                    self._unsent_item_ids |= item_ids
-                    self._send_client_event(
-                        _ChatCtxContent(turns=turns, turn_complete=False, item_ids=item_ids)
+            sendable = append_ctx.copy(exclude_function_call=True)
+            dropped: set[str] = set()
+            if self._live1:
+                # no model-role turns, but new user input still goes out
+                dropped = {
+                    item.id
+                    for item in sendable.items
+                    if not (item.type == "message" and item.role == "user")
+                }
+                if dropped:
+                    if not self._model_turns_drop_warned:
+                        self._model_turns_drop_warned = True
+                        logger.warning(
+                            f"model '{self._opts.model}' takes no conversation history; "
+                            "only new user messages are sent",
+                            extra={"dropped_item_ids": sorted(dropped)},
+                        )
+                    sendable = llm.ChatContext(
+                        [item for item in sendable.items if item.id not in dropped]
                     )
+            turns_dict, _ = sendable.to_provider_format(
+                format="google", inject_dummy_user_message=False
+            )
+            turns = [types.Content.model_validate(turn) for turn in turns_dict]
+            if turns:
+                item_ids = {
+                    item.id
+                    for item in append_ctx.items
+                    if item.type != "function_call_output"
+                    and item.id not in dropped
+                    and not (self._live1 and item.type == "function_call")
+                }
+                self._unsent_item_ids |= item_ids
+                self._send_client_event(
+                    _ChatCtxContent(turns=turns, turn_complete=False, item_ids=item_ids)
+                )
             if tool_results:
                 item_ids = {
                     item.id for item in append_ctx.items if item.type == "function_call_output"
@@ -1006,6 +1381,10 @@ class RealtimeSession(llm.RealtimeSession):
         if self._tools == tool_ctx:
             return
 
+        if self._live1:
+            self._allow_live_1_tools(tool_ctx)
+            return
+
         had_retrieval = _has_retrieval_tool(self._tools_config())
         self._tools = tool_ctx
         if not self._realtime_model.capabilities.mutable_tools:
@@ -1031,6 +1410,83 @@ class RealtimeSession(llm.RealtimeSession):
                     tools=types.LiveClientContextUpdateTools(tools=tools_config)
                 )
             )
+
+    def _allow_live_1_tools(self, tool_ctx: llm.ToolContext) -> None:
+        """Gemini Live 1 can't change tools mid-session, and a new session would lose the
+        conversation. Function tools seen before the first connect are all declared, and
+        `_tools` is the set allowed now: calls to the others are refused. A tool the server
+        doesn't have as currently defined is declared on the next new session."""
+        if tool_ctx.flatten() and not self._above_minimal_thinking() and not self._tools_warned:
+            self._tools_warned = True
+            logger.warning(
+                f"Model '{self._opts.model}' calls tools only with thinking_level LOW, MEDIUM "
+                "or HIGH; at MINIMAL (or unset) it answers without them."
+            )
+        self._tools = tool_ctx
+        self._allowed_tools = {
+            tool.id: self._known_declaration(tool)
+            or _declaration(tool, use_parameters_json_schema=self._opts.use_parameters_json_schema)
+            for tool in tool_ctx.flatten()
+        }
+        if not self._has_connected:
+            before = {tool_id: d.full for tool_id, d in self._server_tools.items()}
+            self._declare_allowed_tools(keep_function_tools=True)
+            if {tool_id: d.full for tool_id, d in self._server_tools.items()} != before:
+                self._mark_restart_needed(keep_resumption=True)
+            return
+
+        undeclared = [
+            tool_id
+            for tool_id, current in self._allowed_tools.items()
+            if (declared := self._server_tools.get(tool_id)) is None
+            or declared.signature != current.signature
+        ]
+        if undeclared:
+            self._warn_tools_once(
+                "changed",
+                undeclared,
+                f"model '{self._opts.model}' can't change tools mid-session; the change applies "
+                "from the next new session (a resumed one keeps the old ones)",
+            )
+        elif any(
+            self._server_tools[tool_id].full != current.full
+            for tool_id, current in self._allowed_tools.items()
+        ):
+            logger.debug(
+                "tool descriptions changed; the session keeps the old ones until a new session"
+            )
+        if dropped := [
+            tool_id
+            for tool_id, declared in self._server_tools.items()
+            if isinstance(declared.tool, llm.ProviderTool) and tool_id not in self._allowed_tools
+        ]:
+            self._warn_tools_once(
+                "provider",
+                dropped,
+                f"model '{self._opts.model}' can't drop provider tools mid-session; they stay "
+                "active until the next new session",
+            )
+
+    def _known_declaration(self, tool: llm.Tool) -> _Declaration | None:
+        for declarations in (self._allowed_tools, self._server_tools):
+            if (known := declarations.get(tool.id)) is not None and known.tool is tool:
+                return known
+        return None
+
+    def _warn_tools_once(self, reason: str, tool_ids: list[str], message: str) -> None:
+        new = [tool_id for tool_id in tool_ids if (reason, tool_id) not in self._tools_warned_for]
+        self._tools_warned_for |= {(reason, tool_id) for tool_id in tool_ids}
+        (logger.warning if new else logger.debug)(message, extra={"tools": tool_ids})
+
+    def _declare_allowed_tools(self, *, keep_function_tools: bool) -> None:
+        """Declare the tools allowed now; function tools declared before stay declared too
+        when `keep_function_tools`, so a narrowing can be restored."""
+        kept = {
+            tool_id: declared
+            for tool_id, declared in self._server_tools.items()
+            if keep_function_tools and not isinstance(declared.tool, llm.ProviderTool)
+        }
+        self._server_tools = {**kept, **self._allowed_tools}
 
     @property
     def chat_ctx(self) -> llm.ChatContext:
@@ -1081,6 +1537,55 @@ class RealtimeSession(llm.RealtimeSession):
     def _send_client_event(self, event: ClientEvents) -> None:
         with contextlib.suppress(utils.aio.channel.ChanClosed):
             self._msg_ch.send_nowait(event)
+            if self._live1 and isinstance(
+                event, _ChatCtxContent | _ChatCtxToolResponse | _ReplyRequest
+            ):
+                self._queued_item_ids |= event.item_ids
+
+    def _reply_request(
+        self, fut: asyncio.Future[llm.GenerationCreatedEvent], instructions: NotGivenOr[str]
+    ) -> _ReplyRequest:
+        """Gemini Live 1 answers realtime text. With instructions, they're the text; otherwise
+        a user message still waiting in the queue is (it's the turn being answered), or '.'."""
+        if is_given(instructions):
+            text = _DEFAULT_INLINE_INSTRUCTIONS_TEMPLATE.format(content=instructions)
+            return _ReplyRequest(text=text, reply_fut=fut)
+
+        queued: list[ClientEvents] = []
+        while not self._msg_ch.empty():
+            queued.append(self._msg_ch.recv_nowait())
+        turn = next(
+            (
+                msg
+                for msg in reversed(queued)
+                if isinstance(msg, _ChatCtxContent | _ChatCtxToolResponse)
+            ),
+            None,
+        )
+        turn_text = _user_text(turn.turns or []) if isinstance(turn, _ChatCtxContent) else None
+        if turn_text and isinstance(turn, _ChatCtxContent):
+            queued.remove(turn)
+            self._queued_item_ids -= turn.item_ids
+        for msg in queued:
+            self._msg_ch.send_nowait(msg)
+        if turn_text and isinstance(turn, _ChatCtxContent):
+            return _ReplyRequest(text=turn_text, item_ids=turn.item_ids, reply_fut=fut)
+
+        # not sent yet and not queued: input the next connect would send
+        ctx = self._pending_chat_ctx if self._pending_chat_ctx is not None else self._chat_ctx
+        newest = ctx.items[-1] if ctx.items else None
+        if (
+            turn is None
+            and isinstance(newest, llm.ChatMessage)
+            and newest.role == "user"
+            and newest.id in self._live_input_ids
+            and all(isinstance(c, str) for c in newest.content)
+            and (newest_text := newest.text_content)
+        ):
+            self._live_input_ids.discard(newest.id)
+            self._unsent_item_ids.add(newest.id)
+            return _ReplyRequest(text=newest_text, item_ids={newest.id}, reply_fut=fut)
+        return _ReplyRequest(text=".", reply_fut=fut)
 
     def generate_reply(
         self,
@@ -1091,14 +1596,6 @@ class RealtimeSession(llm.RealtimeSession):
     ) -> asyncio.Future[llm.GenerationCreatedEvent]:
         if is_given(tools):
             logger.warning("per-response tools is not supported by Google Realtime API, ignoring")
-        if not self._realtime_model.capabilities.mutable_chat_context and is_given(instructions):
-            fut = asyncio.Future[llm.GenerationCreatedEvent]()
-            fut.set_exception(
-                llm.RealtimeError(
-                    f"generate_reply with 'instructions' is not compatible with '{self._opts.model}'"
-                )
-            )
-            return fut
         if self._pending_generation_fut and not self._pending_generation_fut.done():
             logger.warning(
                 "generate_reply called while another generation is pending, cancelling previous"
@@ -1110,6 +1607,9 @@ class RealtimeSession(llm.RealtimeSession):
             old_fut.cancel("Superseded by new generate_reply call")
 
         fut = asyncio.Future[llm.GenerationCreatedEvent]()
+        if self._live1 and self._msg_ch.closed:
+            fut.set_exception(llm.RealtimeError("generate_reply called on a closed session"))
+            return fut
         self._pending_generation_fut = fut
 
         if self._in_user_activity:
@@ -1120,19 +1620,22 @@ class RealtimeSession(llm.RealtimeSession):
             )
             self._in_user_activity = False
 
-        turns = []
-        placeholder = _needs_reply_placeholder(self._opts.model)
-        if is_given(instructions):
+        if self._live1:
+            self._send_client_event(self._reply_request(fut, instructions))
+        else:
+            turns = []
+            placeholder = _needs_reply_placeholder(self._opts.model)
+            if is_given(instructions):
+                if placeholder:
+                    turns.append(types.Content(parts=[types.Part(text=instructions)], role="model"))
+                else:
+                    # a trailing model turn is continued: these models speak their reasoning
+                    # or stay silent. Unwrapped, they later quote it back as the user's words.
+                    text = _DEFAULT_INLINE_INSTRUCTIONS_TEMPLATE.format(content=instructions)
+                    turns.append(types.Content(parts=[types.Part(text=text)], role="user"))
             if placeholder:
-                turns.append(types.Content(parts=[types.Part(text=instructions)], role="model"))
-            else:
-                # a trailing model turn is continued: these models speak their reasoning
-                # or stay silent. Unwrapped, they later quote it back as the user's words.
-                text = _DEFAULT_INLINE_INSTRUCTIONS_TEMPLATE.format(content=instructions)
-                turns.append(types.Content(parts=[types.Part(text=text)], role="user"))
-        if placeholder:
-            turns.append(types.Content(parts=[types.Part(text=".")], role="user"))
-        self._send_client_event(types.LiveClientContent(turns=turns, turn_complete=True))
+                turns.append(types.Content(parts=[types.Part(text=".")], role="user"))
+            self._send_client_event(types.LiveClientContent(turns=turns, turn_complete=True))
 
         def _on_timeout() -> None:
             if not fut.done():
@@ -1153,7 +1656,12 @@ class RealtimeSession(llm.RealtimeSession):
                 self._pending_generation_fut = None
             if f.cancelled() and is_current:
                 # external cancel: signal interrupt to Gemini via activity_start
-                self.interrupt()
+                if self._live1:
+                    # the reply never started, so the generation in flight is not the one
+                    # stopped
+                    self._signal_interrupt()
+                else:
+                    self.interrupt()
 
         fut.add_done_callback(_on_fut_done)
 
@@ -1177,13 +1685,24 @@ class RealtimeSession(llm.RealtimeSession):
             # the session muted the avatar for this reply, and the server may not send
             # `interrupted` for it; its first speech frame must not lift that mute
             self._avatar_interrupted_gen = gen
-        # Gemini Live treats activity start as interruption, so we rely on start_user_activity
-        # notifications to handle it
-        if (
+        if self._live1 and gen and gen._consumed:
+            # only a generation core is playing can be the one it stops: what the server
+            # streams of it after generation_complete is then not more of stopped speech
+            gen._stopped_locally = True
+        self._signal_interrupt()
+
+    @property
+    def _no_interruption(self) -> bool:
+        return bool(
             self._opts.realtime_input_config
             and self._opts.realtime_input_config.activity_handling
             == types.ActivityHandling.NO_INTERRUPTION
-        ):
+        )
+
+    def _signal_interrupt(self) -> None:
+        # Gemini Live treats activity start as interruption, so we rely on start_user_activity
+        # notifications to handle it
+        if self._no_interruption:
             return
         self.start_user_activity()
 
@@ -1248,6 +1767,10 @@ class RealtimeSession(llm.RealtimeSession):
                 self._session_resumption_handle = None
                 self._resumption_chat_ctx = None
             session = None
+            if self._live1 and self._session_resumption_handle is None:
+                # the first session also keeps the function tools seen before it; a later
+                # new session declares only the tools allowed now
+                self._declare_allowed_tools(keep_function_tools=not self._has_connected)
             try:
                 config = self._build_connect_config()
                 logger.debug("connecting to Gemini Realtime API")
@@ -1275,10 +1798,6 @@ class RealtimeSession(llm.RealtimeSession):
                         self._avatar_quiet = 0.0
                         self._avatar_onset = []
                         self._avatar_ended_tool_gen = None
-                        if self._avatar_tool_gen:
-                            # the rest of its sentence went with the old stream
-                            self._close_output_streams(self._avatar_tool_gen)
-                            self._avatar_tool_gen = None
                         if self._gemini_model._avatar_session:
                             self._gemini_model._avatar_session._on_stream_started()
                     async with self._session_lock:
@@ -1311,8 +1830,16 @@ class RealtimeSession(llm.RealtimeSession):
                                     tools=resend_tools,
                                 )
 
+                        first_connect = not self._has_connected
+                        self._has_connected = True
+                        handled_live_ids = set(self._live_input_ids)
                         pending_ctx, self._pending_chat_ctx = self._pending_chat_ctx, None
-                        if self._session_resumption_handle is not None:
+                        if self._live1:
+                            await self._connect_without_history(
+                                session, pending_ctx, first_connect=first_connect
+                            )
+                            self._live_input_ids -= handled_live_ids
+                        elif self._session_resumption_handle is not None:
                             # the handle restores the conversation; send only what came after it
                             target = pending_ctx if pending_ctx is not None else self._chat_ctx
                             if self._resumption_chat_ctx is None:
@@ -1511,14 +2038,146 @@ class RealtimeSession(llm.RealtimeSession):
                 await self._close_avatar_decoder()
                 await self._close_active_session()
 
+    async def _connect_without_history(
+        self,
+        session: AsyncSession,
+        pending_ctx: llm.ChatContext | None,
+        *,
+        first_connect: bool,
+    ) -> None:
+        """Gemini Live 1 takes no history: a connect sends only what the server hasn't received,
+        and the queue carried over from the last socket goes out after it."""
+        target = pending_ctx if pending_ctx is not None else self._chat_ctx
+        if self._session_resumption_handle is not None:
+            # the handle restores the conversation as it was, with the calls it had made by
+            # then: what went out since is sent again, results of calls it restores included
+            restored_calls = (
+                {
+                    item.call_id
+                    for item in self._resumption_chat_ctx.items
+                    if item.type == "function_call"
+                }
+                if self._resumption_chat_ctx is not None
+                else set()
+            )
+            sent, self._sent_since_handle = self._sent_since_handle, set()
+            self._carry_pending_replies()
+            self._open_call_ids |= {
+                item.call_id
+                for item in target.items
+                if item.type == "function_call_output"
+                and item.id in sent
+                and item.call_id in restored_calls
+            }
+            self._drop_unknown_calls(restored_calls)
+            new_input = (
+                self._live_input_ids
+                | {
+                    item.id
+                    for item in target.items
+                    if (item.id in sent and item.type == "message" and item.role == "user")
+                    or (item.type == "function_call_output" and item.call_id in self._open_call_ids)
+                }
+            ) - self._queued_item_ids
+            self._sync_ahead_of_queue(
+                target,
+                known=llm.ChatContext([item for item in target.items if item.id not in new_input]),
+            )
+            return
+
+        self._chat_ctx = target
+        self._sent_since_handle.clear()
+        self._carry_pending_replies()
+        self._drop_unknown_calls(set())
+        live = llm.ChatContext(
+            [
+                item
+                for item in self._chat_ctx.items
+                if item.id in self._live_input_ids
+                and item.type == "message"
+                and item.role == "user"
+            ]
+        )
+        self._warn_history_dropped(
+            len(self._chat_ctx.items) - len(live.items), initial=first_connect
+        )
+        turns_dict, _ = live.to_provider_format(format="google", inject_dummy_user_message=False)
+        if turns := [types.Content.model_validate(turn) for turn in turns_dict]:
+            # no longer input waiting to go out, so a reply asked for meanwhile can't take it
+            live_ids = {item.id for item in live.items}
+            self._live_input_ids -= live_ids
+            try:
+                await session.send_client_content(turns=turns, turn_complete=False)  # type: ignore
+            except BaseException:
+                self._live_input_ids |= live_ids
+                raise
+        self._unsent_item_ids &= self._queued_item_ids
+
+    def _carry_pending_replies(self) -> None:
+        """A reply request the new session never got, still waited for, is asked again, with
+        the text it carries."""
+        replies = [reply for reply in self._replies_since_handle if reply.pending]
+        self._replies_since_handle = []
+        self._carried[:0] = replies
+        for reply in replies:
+            self._queued_item_ids |= reply.item_ids
+
+    def _warn_history_dropped(self, count: int, *, initial: bool) -> None:
+        if not count:
+            return
+        if not initial:
+            logger.warning(
+                f"Model '{self._opts.model}' does not support chat history: the new session "
+                f"starts without the {count} item(s) of the conversation so far."
+            )
+        elif not self._history_drop_warned:
+            self._history_drop_warned = True
+            logger.warning(
+                f"Model '{self._opts.model}' does not support initial chat history. "
+                f"Dropping {count} item(s) from the chat context."
+            )
+
+    def _drop_unknown_calls(self, known_call_ids: set[str]) -> None:
+        if lost := self._open_call_ids - known_call_ids:
+            logger.warning(
+                "the new Gemini session doesn't know these open tool calls; their results "
+                "won't reach the model",
+                extra={"function_call_ids": sorted(lost)},
+            )
+            self._open_call_ids &= known_call_ids
+
+    async def _outgoing(self, ch: utils.aio.Chan[ClientEvents]) -> AsyncIterator[ClientEvents]:
+        while self._carried:
+            if (msg := _unless_stale(self._carried.pop(0))) is not None:
+                yield msg
+        async for msg in ch:
+            if (msg := _unless_stale(msg)) is not None:
+                yield msg
+
     async def _send_task(self, session: AsyncSession) -> None:
+        ch = self._msg_ch
+        # taken off the queue and not yet sent; settled if this task ends first
+        taken: ClientEvents | None = None
         try:
-            async for msg in self._msg_ch:
+            async for msg in self._outgoing(ch) if self._live1 else ch:
+                taken = msg
                 async with self._session_lock:
                     if self._session_should_close.is_set() or (
                         not self._active_session or self._active_session != session
                     ):
+                        if (
+                            self._live1
+                            and self._msg_ch is ch
+                            and not (isinstance(msg, _ReplyRequest) and not msg.pending)
+                        ):
+                            # the queue carries over to the next session: so does this event
+                            self._carried.insert(0, msg)
+                            taken = None
                         break
+                if self._live1 and isinstance(
+                    msg, _ChatCtxContent | _ChatCtxToolResponse | _ReplyRequest
+                ):
+                    self._queued_item_ids -= msg.item_ids
                 if isinstance(msg, types.LiveClientContent):
                     await session.send_client_content(
                         turns=msg.turns,  # type: ignore
@@ -1555,8 +2214,13 @@ class RealtimeSession(llm.RealtimeSession):
                         "ignored an unhandled Gemini message", extra={"message_type": type(msg)}
                     )
 
-                if isinstance(msg, _ChatCtxContent | _ChatCtxToolResponse):
+                if isinstance(msg, _ChatCtxContent | _ChatCtxToolResponse | _ReplyRequest):
                     self._unsent_item_ids -= msg.item_ids
+                    if self._live1:
+                        self._sent_since_handle |= msg.item_ids
+                if isinstance(msg, _ReplyRequest):
+                    self._replies_since_handle.append(msg)
+                taken = None
                 if lk_google_debug and isinstance(
                     msg,
                     (
@@ -1583,6 +2247,8 @@ class RealtimeSession(llm.RealtimeSession):
                 self._session_error = e
                 self._mark_restart_needed(on_error=True)
         finally:
+            if self._live1 and taken is not None:
+                self._settle_unsent(taken)
             logger.debug("send task finished")
 
     async def _recv_task(self, session: AsyncSession) -> None:
@@ -1625,6 +2291,13 @@ class RealtimeSession(llm.RealtimeSession):
                         self._reject_tool_calls(response.tool_call.function_calls or [])
                         continue
 
+                    if self._live1:
+                        if response.tool_call and not self._refuse_unavailable_calls(
+                            response.tool_call
+                        ):
+                            continue
+                        self._place_gemini_live_1_speech(response)
+
                     if not self._current_generation or self._current_generation._done:
                         if (sc := response.server_content) and sc.interrupted:
                             # two cases an interrupted event is sent without an active generation
@@ -1663,11 +2336,15 @@ class RealtimeSession(llm.RealtimeSession):
                                     if item.id not in self._unsent_item_ids
                                 ]
                             )
+                            self._sent_since_handle.clear()
+                            self._replies_since_handle.clear()
 
-                    if response.server_content:
-                        self._handle_server_content(response.server_content)
+                    # a message can carry a tool call with the turn_complete that ends its
+                    # generation, so the calls go first
                     if response.tool_call:
                         self._handle_tool_calls(response.tool_call)
+                    if response.server_content:
+                        self._handle_server_content(response.server_content)
                     if response.tool_call_cancellation:
                         self._handle_tool_call_cancellation(response.tool_call_cancellation)
                     if response.usage_metadata:
@@ -1683,10 +2360,13 @@ class RealtimeSession(llm.RealtimeSession):
                 self._mark_restart_needed(on_error=True)
         finally:
             self._mark_current_generation_done()
+            if self._current_generation:
+                # the next connection sends nothing more of this turn
+                self._current_generation._tail_open = False
 
-    def _tools_config(self) -> list[types.Tool]:
+    def _tools_config(self, tools: llm.ToolContext | None = None) -> list[types.Tool]:
         tools_config, _ = create_tools_config(
-            self._tools,
+            tools if tools is not None else self._tools,
             tool_behavior=self._opts.tool_behavior,
             use_parameters_json_schema=self._opts.use_parameters_json_schema,
         )
@@ -1695,7 +2375,11 @@ class RealtimeSession(llm.RealtimeSession):
     def _build_connect_config(self) -> types.LiveConnectConfig:
         temp = self._opts.temperature if is_given(self._opts.temperature) else None
 
-        tools_config = self._tools_config()
+        tools_config = (
+            self._tools_config(llm.ToolContext([d.tool for d in self._server_tools.values()]))
+            if self._live1
+            else self._tools_config()
+        )
         conf = types.LiveConnectConfig(
             response_modalities=self._opts.response_modalities,
             history_config=(
@@ -1756,6 +2440,77 @@ class RealtimeSession(llm.RealtimeSession):
 
         return conf
 
+    @property
+    def _forwards_model_text(self) -> bool:
+        # with audio output and output transcription on, spoken words arrive through
+        # output_transcription; model-turn text is not spoken and must not leak into captions
+        return (
+            not self._realtime_model.capabilities.audio_output
+            or self._opts.output_audio_transcription is None
+        )
+
+    def _model_turn_speaks(self, sc: types.LiveServerContent) -> bool:
+        return any(
+            not part.thought and (part.inline_data or (part.text and self._forwards_model_text))
+            for part in (sc.model_turn.parts or [] if sc.model_turn else [])
+        )
+
+    def _place_gemini_live_1_speech(self, resp: types.LiveServerMessage) -> None:
+        """Gemini Live 1 keeps a server turn open past what core plays as one generation: it
+        answers a barge-in right after `interrupted`, and above MINIMAL thinking it speaks again
+        after generation_complete (a filler, then the answer). Starts the generation or message
+        that speech belongs to."""
+        gen = self._current_generation
+        if not gen or gen._done:
+            return
+        after_complete = self._above_minimal_thinking() and gen.text_ch.closed
+        if not (gen._interrupted or after_complete):
+            return
+        sc = resp.server_content
+        if sc and sc.interrupted:
+            return
+
+        speaks = bool(sc and self._model_turn_speaks(sc))
+        if sc and sc.output_transcription and sc.output_transcription.text and not speaks:
+            # transcript with no speech of its own is the lagging tail of speech that ended
+            # or was cut off, not the start of what comes next
+            self._drop_lagging_transcript(gen, sc.output_transcription.text)
+            sc.output_transcription = None
+        heard = bool(sc and sc.input_transcription and sc.input_transcription.text)
+
+        if gen._interrupted:
+            if speaks or heard or resp.tool_call:
+                # core stops reading an interrupted generation, so the answer starts a new one
+                self._mark_current_generation_done()
+                self._start_new_generation()
+        elif gen._stopped_locally:
+            # core abandoned this turn: until `interrupted` or turn_complete ends it, its speech
+            # is its own answer and dropped; a tool call needs a generation core reads to run it
+            if resp.tool_call:
+                self._mark_current_generation_done()
+                self._start_new_generation()
+            elif speaks and not gen._extra_content_warned:
+                gen._extra_content_warned = True
+                logger.warning("Gemini sent the answer of a stopped turn; dropping it")
+        elif (
+            self._pending_generation_fut
+            and not self._pending_generation_fut.done()
+            and (speaks or resp.tool_call)
+        ):
+            # a reply was asked for since: this speech (or tool call) starts it, in a new
+            # generation (turn_complete waits for the playout to end, so the turn looks open)
+            self._mark_current_generation_done()
+            self._start_new_generation()
+        elif speaks:
+            self._start_next_message()
+
+    def _drop_lagging_transcript(self, gen: _ResponseGeneration, text: str) -> None:
+        if gen.text_ch.closed:
+            gen.push_text(text)  # warns and drops, as for any text after generation_complete
+        elif not gen._extra_content_warned:
+            gen._extra_content_warned = True
+            logger.warning("Gemini sent transcript of interrupted speech; dropping it")
+
     def _start_new_generation(self) -> None:
         self._rejected_tool_calls = 0
         if self._current_generation and not self._current_generation._done:
@@ -1770,23 +2525,10 @@ class RealtimeSession(llm.RealtimeSession):
             input_id=utils.shortuuid("GI_"),
             text_ch=utils.aio.Chan[str](),
             audio_ch=utils.aio.Chan[rtc.AudioFrame](),
+            message_id=response_id,
             _created_timestamp=time.time(),
         )
-        if not self._realtime_model.capabilities.audio_output:
-            self._current_generation.audio_ch.close()
-
-        msg_modalities = asyncio.Future[list[Literal["text", "audio"]]]()
-        msg_modalities.set_result(
-            ["audio", "text"] if self._realtime_model.capabilities.audio_output else ["text"]
-        )
-        self._current_generation.message_ch.send_nowait(
-            llm.MessageGeneration(
-                message_id=response_id,
-                text_stream=self._current_generation.text_ch,
-                audio_stream=self._current_generation.audio_ch,
-                modalities=msg_modalities,
-            )
-        )
+        self._send_message(self._current_generation)
 
         generation_event = llm.GenerationCreatedEvent(
             message_stream=self._current_generation.message_ch,
@@ -1924,8 +2666,11 @@ class RealtimeSession(llm.RealtimeSession):
         # a blocking tool called without a sentence opens no turn, and the server waits for
         # its results, which are sent once its audio ends. A non-blocking call's sentence can
         # still follow after a pause
+        gen = self._current_generation
         tool_waits = (
-            self._avatar_tool_gen is not None
+            gen is not None
+            and bool(gen.function_calls)
+            and not gen._done
             and self._opts.tool_behavior != types.Behavior.NON_BLOCKING
         )
         if speech or not (self._avatar_turn_open or tool_waits):
@@ -1949,6 +2694,9 @@ class RealtimeSession(llm.RealtimeSession):
         self._avatar_closing_gen = None
         self._avatar_quiet = 0.0
         self._avatar_onset.clear()
+        if self._avatar_ended_tool_gen:
+            # a tool turn closed without turn_complete sends no more tail
+            self._avatar_ended_tool_gen._tail_open = False
         self._avatar_ended_tool_gen = None
 
     def _end_quiet_avatar_turn(self, media_time: float | None) -> None:
@@ -1957,7 +2705,11 @@ class RealtimeSession(llm.RealtimeSession):
         # speech of a tool call whose turn ended without a marker. A reply its transcript
         # opened is left to the server
         gen = self._current_generation
-        media_gen = gen is not None and gen is self._avatar_media_gen and not gen._done
+        ends_gen = (
+            gen is not None
+            and not gen._done
+            and (gen is self._avatar_media_gen or bool(gen.function_calls))
+        )
         # a tool turn that ended with generation_complete alone left its turn open, and
         # speech in an open turn opens no reply
         stale_turn = (
@@ -1965,13 +2717,10 @@ class RealtimeSession(llm.RealtimeSession):
             and self._avatar_turn_gen is not None
             and self._avatar_turn_gen is self._avatar_ended_tool_gen
         )
-        if not media_gen and self._avatar_tool_gen is None and not stale_turn:
+        if not ends_gen and not stale_turn:
             return
         logger.debug("ending a quiet Gemini avatar turn that the server did not end")
-        if self._avatar_tool_gen is not None:
-            self._close_output_streams(self._avatar_tool_gen)
-            self._avatar_tool_gen = None
-        if media_gen:
+        if ends_gen:
             # called from the decoder, so every frame before this one was dispatched
             self._mark_current_generation_done(drained=True)
         self._close_avatar_turn(media_time if media_time is not None else self._avatar_turn_end)
@@ -1993,24 +2742,47 @@ class RealtimeSession(llm.RealtimeSession):
             decoder, self._avatar_decoder = self._avatar_decoder, None
             await decoder.aclose()
 
+    def _send_message(self, gen: _ResponseGeneration) -> None:
+        if not self._realtime_model.capabilities.audio_output:
+            gen.audio_ch.close()
+
+        msg_modalities = asyncio.Future[list[Literal["text", "audio"]]]()
+        msg_modalities.set_result(
+            ["audio", "text"] if self._realtime_model.capabilities.audio_output else ["text"]
+        )
+        text_stream: AsyncIterable[str] = gen.text_ch
+        audio_stream: AsyncIterable[rtc.AudioFrame] = gen.audio_ch
+        if self._live1:
+            text_stream = _MarksConsumed(gen, gen.text_ch)
+            audio_stream = _MarksConsumed(gen, gen.audio_ch)
+        gen.message_ch.send_nowait(
+            llm.MessageGeneration(
+                message_id=gen.message_id,
+                text_stream=text_stream,
+                audio_stream=audio_stream,
+                modalities=msg_modalities,
+            )
+        )
+
+    def _start_next_message(self) -> None:
+        """Stream more speech of the current turn as a new message of the same generation."""
+        gen = self._current_generation
+        assert gen is not None
+        gen._segments.append((gen.message_id, gen.output_text))
+        gen.output_text = ""
+        gen._extra_content_warned = False
+        gen.message_id = utils.shortuuid("GR_")
+        gen.text_ch = utils.aio.Chan[str]()
+        gen.audio_ch = utils.aio.Chan[rtc.AudioFrame]()
+        self._send_message(gen)
+
     def _handle_server_content(
         self, server_content: types.LiveServerContent, *, drained: bool = False
     ) -> None:
         """`drained` means every avatar frame received before this content was dispatched."""
         current_gen = self._current_generation
-        if (
-            self._avatar_decoder
-            and self._avatar_tool_gen
-            and not drained
-            and (server_content.generation_complete or server_content.turn_complete)
-        ):
-            # the end of the turn that called a tool, after the sentence that announced it
-            tool_gen, self._avatar_tool_gen = self._avatar_tool_gen, None
-            if not server_content.turn_complete:
-                self._avatar_ended_tool_gen = tool_gen
-            self._avatar_decoder.call_when_drained(
-                functools.partial(self._close_output_streams, tool_gen)
-            )
+        if current_gen and server_content.turn_complete:
+            current_gen._tail_open = False
         if (
             self._avatar_decoder
             and (not current_gen or current_gen._done)
@@ -2035,13 +2807,7 @@ class RealtimeSession(llm.RealtimeSession):
                 logger.warning("received server content but no active generation")
             return
 
-        # With audio output and output transcription on, spoken words arrive through
-        # output_transcription. Model-turn text is not spoken and must not leak into captions.
-        forward_model_text = (
-            not self._realtime_model.capabilities.audio_output
-            or self._opts.output_audio_transcription is None
-        )
-
+        forward_model_text = self._forwards_model_text
         if model_turn := server_content.model_turn:
             for part in model_turn.parts or []:
                 if part.thought:
@@ -2070,6 +2836,10 @@ class RealtimeSession(llm.RealtimeSession):
                             samples_per_channel=len(frame_data) // (2 * OUTPUT_AUDIO_CHANNELS),
                         )
                         current_gen.audio_ch.send_nowait(frame)
+                        now = asyncio.get_running_loop().time()
+                        current_gen._playout_end = (
+                            max(current_gen._playout_end, now) + frame.duration
+                        )
                     except ValueError as e:
                         logger.error(
                             "failed to create audio frame from Gemini response", exc_info=e
@@ -2101,9 +2871,16 @@ class RealtimeSession(llm.RealtimeSession):
         if server_content.generation_complete or server_content.turn_complete:
             current_gen._completed_timestamp = time.time()
 
+        if server_content.generation_complete and current_gen.function_calls:
+            # the speech that made a tool call ends its generation: the reply to the results
+            # opens another, in this turn for a blocking call or in the next one
+            if self._avatar_decoder and not drained and not server_content.turn_complete:
+                self._avatar_ended_tool_gen = current_gen
+            current_gen._tail_open = not server_content.turn_complete
+            self._mark_current_generation_done(drained=drained)
         # gemini delays turn_complete until it thinks client-side playback finished, so end
         # the output streams on generation_complete instead
-        if server_content.generation_complete:
+        elif server_content.generation_complete:
             if self._avatar_decoder and not drained:
                 # the reply's last fragments may still be decoding
                 self._avatar_decoder.call_when_drained(
@@ -2114,6 +2891,7 @@ class RealtimeSession(llm.RealtimeSession):
 
         if server_content.interrupted:
             self._avatar_interrupted_gen = current_gen
+            current_gen._interrupted = True
         if server_content.interrupted and not self._pending_generation_fut:
             # interrupt agent if there is no pending user initiated generation
             self._handle_input_speech_started()
@@ -2133,9 +2911,7 @@ class RealtimeSession(llm.RealtimeSession):
         if server_content.turn_complete:
             self._close_avatar_turn_when_drained()
 
-    def _mark_current_generation_done(
-        self, *, drained: bool = False, close_output: bool = True
-    ) -> None:
+    def _mark_current_generation_done(self, *, drained: bool = False) -> None:
         if not self._current_generation or self._current_generation._done:
             return
 
@@ -2143,6 +2919,8 @@ class RealtimeSession(llm.RealtimeSession):
         self._handle_input_speech_stopped()
 
         gen = self._current_generation
+        # the turn's calls went into `chat_ctx` as they arrived, so its messages go before them
+        turn_at = gen._created_timestamp if gen.function_calls else NOT_GIVEN
 
         # The only way we'd know that the transcription is complete is by when they are
         # done with generation
@@ -2163,18 +2941,16 @@ class RealtimeSession(llm.RealtimeSession):
                 role="user",
                 content=gen.input_transcription,
                 id=gen.input_id,
+                created_at=turn_at,
             )
 
-        if gen.output_text:
-            self._chat_ctx.add_message(
-                role="assistant",
-                content=gen.output_text,
-                id=gen.response_id,
-            )
+        for message_id, text in gen.messages():
+            if text:
+                self._chat_ctx.add_message(
+                    role="assistant", content=text, id=message_id, created_at=turn_at
+                )
 
-        if not close_output:
-            pass
-        elif self._avatar_decoder and not drained:
+        if self._avatar_decoder and not drained:
             # the reply's last fragments may still be decoding
             self._avatar_decoder.call_when_drained(
                 functools.partial(self._close_output_streams, gen)
@@ -2209,8 +2985,19 @@ class RealtimeSession(llm.RealtimeSession):
         )
 
     def _reject_tool_calls(self, function_calls: list[types.FunctionCall]) -> None:
-        if not function_calls:
+        output = "Tool calls are disabled for this turn, respond to the user directly."
+        self._send_error_responses(
+            [(fnc_call, output) for fnc_call in function_calls], reason="tool_choice='none'"
+        )
+
+    def _send_error_responses(
+        self, rejected: list[tuple[types.FunctionCall, str]], *, reason: str
+    ) -> None:
+        """Answer each call with its error output; one rejection toward the loop limit."""
+        if not rejected:
             return
+
+        function_calls = [fnc_call for fnc_call, _ in rejected]
 
         self._rejected_tool_calls += 1
         extra = {"functions": [fnc_call.name for fnc_call in function_calls]}
@@ -2218,35 +3005,62 @@ class RealtimeSession(llm.RealtimeSession):
             # stop responding to break the loop; the user can still interrupt by voice
             if self._rejected_tool_calls == MAX_TOOL_CALL_REJECTIONS + 1:
                 logger.error(
-                    "model kept calling tools with tool_choice set to none; stopped rejecting calls",
-                    extra={**extra, "max_tool_call_rejections": MAX_TOOL_CALL_REJECTIONS},
+                    "model kept calling rejected tools; stopped rejecting calls",
+                    extra={
+                        **extra,
+                        "reason": reason,
+                        "max_tool_call_rejections": MAX_TOOL_CALL_REJECTIONS,
+                    },
                 )
             return
 
-        logger.warning("rejecting tool call requested while tool_choice='none'", extra=extra)
+        logger.warning(f"rejecting tool call requested while {reason}", extra=extra)
         responses = [
             create_function_response(
                 llm.FunctionCallOutput(
                     name=fnc_call.name or "",
                     call_id=fnc_call.id or "",
-                    output="Tool calls are disabled for this turn, respond to the user directly.",
+                    output=output,
                     is_error=True,
                 ),
                 vertexai=self._opts.vertexai,
                 tool_response_scheduling=self._tool_response_scheduling(),
                 send_id=bool(fnc_call.id),
             )
-            for fnc_call in function_calls
+            for fnc_call, output in rejected
         ]
         self._send_client_event(types.LiveClientToolResponse(function_responses=responses))
+
+    def _refuse_unavailable_calls(self, tool_call: types.LiveServerToolCall) -> bool:
+        """Refuses calls to declared tools that aren't allowed now, or whose declared
+        parameters aren't the current ones (the call's arguments follow the old schema), and
+        keeps the rest; returns whether any are left."""
+        calls = tool_call.function_calls or []
+        refused: list[tuple[types.FunctionCall, str]] = []
+        for call in calls:
+            if (declared := self._server_tools.get(call.name or "")) is None:
+                continue
+            if (current := self._allowed_tools.get(call.name or "")) is None:
+                refused.append((call, f"The tool '{call.name}' isn't available right now."))
+            elif current.signature != declared.signature:
+                refused.append(
+                    (call, f"The tool '{call.name}' can't be used until the session restarts.")
+                )
+        if refused:
+            self._send_error_responses(refused, reason="the tool isn't available")
+            refused_calls = [call for call, _ in refused]
+            tool_call.function_calls = [call for call in calls if call not in refused_calls]
+        return bool(tool_call.function_calls)
 
     def _handle_tool_calls(self, tool_call: types.LiveServerToolCall) -> None:
         if not self._current_generation:
             logger.warning("received tool call but no active generation")
             return
 
+        # The tools run as their calls arrive, and the generation goes on: the call can come in
+        # the middle of the sentence that announces it (gemini-4-live, avatars on Vertex), and
+        # the rest of that sentence still belongs to it
         gen = self._current_generation
-        calls: list[tuple[str, str, str]] = []
         for fnc_call in tool_call.function_calls or []:
             arguments = json.dumps(fnc_call.args)
             call_id = fnc_call.id
@@ -2254,31 +3068,33 @@ class RealtimeSession(llm.RealtimeSession):
                 call_id = utils.shortuuid("fnc-call-")
                 self._synthetic_call_ids.add(call_id)
             self._open_call_ids.add(call_id)
-            calls.append((call_id, fnc_call.name or "", arguments))
-
+            name = fnc_call.name or ""
+            call = llm.FunctionCall(call_id=call_id, name=name, arguments=arguments)
+            gen.function_calls.append(call)
+            # the server holds the call from now on, so a resumption handle restores it
+            self._chat_ctx.insert(call)
             gen.function_ch.send_nowait(
-                llm.FunctionCall(
-                    call_id=call_id,
-                    name=fnc_call.name,
-                    arguments=arguments,
-                )
+                llm.FunctionCall(call_id=call_id, name=name, arguments=arguments)
             )
-        if self._avatar_decoder:
-            # The call arrives while the sentence announcing it is still being delivered (on
-            # Vertex about 2 s of it), and the server ends the turn after that sentence. The
-            # generation keeps its audio and its turn until then, so that speech is part of
-            # it and opens no other reply; the reply to the results comes in a new turn
-            if self._avatar_tool_gen and self._avatar_tool_gen is not gen:
-                self._close_output_streams(self._avatar_tool_gen)
-            self._avatar_tool_gen = gen
-            self._mark_current_generation_done(close_output=False)
+
+        if not self._avatar_decoder:
+            # the server sends no marker to end a blocking call's speech, and the connection may
+            # still run a behavior the options no longer hold, so any call's speech ends once its
+            # audio has played, unless a marker ends it first (the avatar ends it on its quiet
+            # stream instead)
+            gen._playout_end = max(gen._playout_end, asyncio.get_running_loop().time())
+            self._end_generation_when_played(gen)
+
+    def _end_generation_when_played(self, gen: _ResponseGeneration) -> None:
+        """End the generation once the audio it received has played, unless more arrives."""
+        if gen._done or gen is not self._current_generation:
+            return
+        loop = asyncio.get_running_loop()
+        due = gen._playout_end + _TOOL_CALL_PLAYOUT_MARGIN
+        if due > loop.time():
+            loop.call_at(due, self._end_generation_when_played, gen)
         else:
             self._mark_current_generation_done()
-
-        # mirror the server history, after the turn's messages added above, so the
-        # tool results the framework appends to `chat_ctx` keep their calls
-        for call_id, name, arguments in calls:
-            self._chat_ctx.insert(llm.FunctionCall(call_id=call_id, name=name, arguments=arguments))
 
     def _handle_tool_call_cancellation(
         self, tool_call_cancellation: types.LiveServerToolCallCancellation
@@ -2403,18 +3219,21 @@ class RealtimeSession(llm.RealtimeSession):
         if resp.tool_call:
             return True
 
+        gen = self._current_generation
         if (sc := resp.server_content) and (
             sc.model_turn
             or (
-                sc.output_transcription and sc.output_transcription and sc.output_transcription.text
+                sc.output_transcription
+                and sc.output_transcription.text
+                and not (gen and gen._tail_open)
             )
-            or (sc.input_transcription and sc.input_transcription and sc.input_transcription.text)
+            or (sc.input_transcription and sc.input_transcription.text)
             # or (sc.generation_complete is not None)
             # or (sc.turn_complete is not None)
         ):
-            # Some Gemini models send a `generation_complete` event after tool calls, but others do not.
-            # We mark the generation as done after a tool call and need to ignore any empty transcriptions or generation_complete events.
-            # This prevents new empty generations from starting and interrupting tool execution.
+            # a tool call's generation can be done before its turn ends, and the markers, empty
+            # transcriptions and transcript tail without speech that follow must not open a
+            # generation that would interrupt the tool execution
             return True
 
         return False

@@ -2598,6 +2598,9 @@ class _TestRecognitionHooks:
         if ev.is_interruption:
             self.interruptions.append(ev)
 
+    def on_interruption_error(self, error: inference.InterruptionDetectionError) -> None:
+        raise AssertionError("Unexpected interruption detector error") from error.error
+
     def on_backchannel_confirmed(self) -> None:
         pass
 
@@ -2955,6 +2958,41 @@ async def test_runtime_endpointing_opts_survive_handoff() -> None:
         await session.aclose()
 
 
+async def test_session_close_during_a_handoff_runs_on_exit_once() -> None:
+    exit_started = asyncio.Event()
+    release_exit = asyncio.Event()
+    exits = 0
+
+    class DepartingAgent(Agent):
+        async def on_exit(self) -> None:
+            nonlocal exits
+            exits += 1
+            exit_started.set()
+            await release_exit.wait()
+
+    async with AgentSession(llm=FakeLLM()) as session:
+        await session.start(DepartingAgent(instructions="old agent"))
+        session.update_agent(Agent(instructions="new agent"))
+        handoff = session._update_activity_atask
+        assert handoff is not None
+
+        async def close_during_handoff() -> None:
+            await exit_started.wait()
+            # set() doesn't yield, so this drain queues before the handoff's close.
+            # The drain inside session.aclose() then queues behind that close.
+            release_exit.set()
+            await session.drain()
+            await session.aclose()
+
+        try:
+            await asyncio.wait_for(close_during_handoff(), timeout=SESSION_TIMEOUT)
+        finally:
+            release_exit.set()
+            await asyncio.wait_for(handoff, timeout=SESSION_TIMEOUT)
+
+    assert exits == 1
+
+
 class FlushMultiSegmentAgent(Agent):
     """Agent whose llm_node flushes the reply into two segments via FlushSentinel."""
 
@@ -3042,6 +3080,42 @@ async def test_a_failed_start_closes_what_it_opened_and_keeps_the_callers_io() -
         await session.start(Agent(instructions="hi"))
     assert model.active_session.closed
     assert session.input.audio is audio_input
+
+
+async def test_a_cancelled_start_closes_what_it_opened(monkeypatch: pytest.MonkeyPatch) -> None:
+    from livekit.agents.voice import room_io
+
+    from .fake_realtime import FakeRealtimeSession
+
+    bringing_up = asyncio.Event()
+
+    async def hang(self: FakeRealtimeSession, chat_ctx: ChatContext) -> None:
+        bringing_up.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(FakeRealtimeSession, "update_chat_ctx", hang)
+    model = FakeRealtimeModel()
+    session = AgentSession(llm=model)
+    start = asyncio.create_task(
+        session.start(
+            Agent(instructions="hi"),
+            capture_run=True,
+            room=rtc.Room(),
+            room_options=room_io.RoomOptions(audio_input=False, audio_output=False),
+        )
+    )
+    await bringing_up.wait()
+    opened = session._room_io
+    assert opened is not None and session._activity is not None
+
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    assert session._room_io is None and session._activity is None
+    assert session._global_run_state is None
+    assert model.active_session.closed
+    assert opened._init_atask is not None and opened._init_atask.done()
+    assert asyncio.all_tasks() == {asyncio.current_task()}
 
 
 def _user_lines(chat_ctx: ChatContext) -> list[str | None]:

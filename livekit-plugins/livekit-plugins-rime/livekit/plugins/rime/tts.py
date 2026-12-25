@@ -520,6 +520,10 @@ class TTS(tts.TTS):
             )
         return ChunkedStream(tts=self, input_text=text, conn_options=conn_options)
 
+    @property
+    def _supports_synthesize(self) -> bool:
+        return not self._use_websocket
+
     def update_options(
         self,
         *,
