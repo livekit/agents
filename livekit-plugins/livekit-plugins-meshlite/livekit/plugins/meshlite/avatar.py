@@ -442,5 +442,5 @@ class AvatarSession(BaseAvatarSession):
             await self._send_language(language, following=True)
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 - never break the agent for a lip model
+        except Exception:  # noqa: BLE001 - never break the agent for the lips
             logger.exception("could not send the avatar language")

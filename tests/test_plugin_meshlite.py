@@ -622,7 +622,7 @@ async def test_lips_follow_the_language_the_agent_speaks() -> None:
 
 
 @pytest.mark.parametrize(
-    ("language", "lip_model"),
+    ("language", "sent"),
     [
         ("en", "en"),
         ("en-US", "en"),
@@ -636,38 +636,34 @@ async def test_lips_follow_the_language_the_agent_speaks() -> None:
         ("cmn-142", "zh-CN"),
     ],
 )
-async def test_common_language_formats_are_accepted(
-    meshlite_api, language: str, lip_model: str
-) -> None:
+async def test_common_language_formats_are_accepted(meshlite_api, language: str, sent: str) -> None:
     avatar, room, _, identity = await started(meshlite_api.url, language=language)
     await room.rpc(meshlite.SESSION_TOKEN_RPC, identity)
-    assert meshlite_api.requests[0]["body"]["conversation"]["language"] == lip_model
+    assert meshlite_api.requests[0]["body"]["conversation"]["language"] == sent
     await avatar.aclose()
 
     avatar, room, _, _ = await started()
     assert await avatar.set_language(language) is True
-    assert languages_sent(room) == [lip_model]
+    assert languages_sent(room) == [sent]
     await avatar.aclose()
 
 
 @pytest.mark.parametrize(
     "language", ["es", "german", "pt-BR", "yue", "yue-HK", "zh-yue", "zh-yue-HK", "zh_nan"]
 )
-async def test_languages_without_a_lip_model_are_accepted(
-    meshlite_api, caplog, language: str
-) -> None:
+async def test_any_other_language_is_accepted(meshlite_api, caplog, language: str) -> None:
     with caplog.at_level(logging.INFO, logger="livekit.plugins.meshlite"):
         avatar, room, session, identity = await started(meshlite_api.url, language=language)
     assert "speaks this language with its current lips" in caplog.text
     await room.rpc(meshlite.SESSION_TOKEN_RPC, identity)
     assert "conversation" not in meshlite_api.requests[0]["body"]
-    session.say("你好，我可以幫你處理你嘅訂單。")  # Cantonese: not the Mandarin lips
+    session.say("你好，我可以幫你處理你嘅訂單。")  # Cantonese: the lips stay as they are
     await asyncio.sleep(0.01)
     assert languages_sent(room) == []
     await avatar.aclose()
 
 
-async def test_agent_can_switch_to_a_language_without_a_lip_model(meshlite_api) -> None:
+async def test_agent_can_switch_to_any_other_language(meshlite_api) -> None:
     avatar, room, session, identity = await started(meshlite_api.url, language="fr")
     assert await avatar.set_language("yue") is False
     session.say("你好，我可以幫你處理你嘅訂單。")
@@ -703,6 +699,7 @@ async def test_declared_language_wins_over_a_reply_in_progress() -> None:
         "Le prix de la chambre est de cent euros la nuit, petit déjeuner compris.",
         "Votre commande a été expédiée hier, elle arrivera à la fin de la semaine.",
         "C\u2019est une très bonne question, et la réponse est oui.",
+        "Je ne le lui dirai qu\u2019après la fête.",
     ],
 )
 async def test_plain_french_replies_are_recognized(reply: str) -> None:
@@ -713,7 +710,7 @@ async def test_plain_french_replies_are_recognized(reply: str) -> None:
     await avatar.aclose()
 
 
-@pytest.mark.parametrize("language", ["", "  ", "multi", "not a language"])
+@pytest.mark.parametrize("language", ["", "  ", "multi", "not a language", "es-", "es--MX"])
 async def test_values_that_are_not_a_language_are_refused(language: str) -> None:
     with pytest.raises(ValueError, match="language must be"):
         make(language=language)
@@ -734,6 +731,7 @@ async def test_values_that_are_not_a_language_are_refused(language: str) -> None
         "Você também pode trocar o produto.",
         "La camera che le consiglio è al secondo piano e la colazione è servita dalle sette.",
         "Se puede cambiar la fecha de la reserva de la mesa.",
+        "Sí, nos vemos en la entrada de la estación.",
         "Non è possibile, la camera non è disponibile.",
         "Je pakket is onderweg en je krijgt de code in de mail.",
         "Les gusta la zona sur y les cuesta poco: la parada les queda a dos calles.",
@@ -747,6 +745,16 @@ async def test_other_languages_are_not_taken_for_french(reply: str) -> None:
     session.say(reply)
     await asyncio.sleep(0.01)
     assert languages_sent(room) == []
+    await avatar.aclose()
+
+
+async def test_a_foreign_name_does_not_hide_the_language() -> None:
+    avatar, room, session, _ = await started(language="fr")
+    session.say("Your reservation is confirmed for the hotel in Łódź.")
+    await asyncio.sleep(0.01)
+    session.say("这首歌的作者是约翰\u30fb庞德\u30fb奥德威。")
+    await asyncio.sleep(0.01)
+    assert languages_sent(room) == ["en", "zh-CN"]
     await avatar.aclose()
 
 
