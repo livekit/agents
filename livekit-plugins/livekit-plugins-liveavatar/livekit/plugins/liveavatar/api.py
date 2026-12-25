@@ -5,6 +5,8 @@ import logging
 import os
 from typing import TYPE_CHECKING, Any
 
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
+
 if TYPE_CHECKING:
     from .avatar import VideoQuality
 
@@ -126,8 +128,8 @@ class LiveAvatarAPI:
                     raise
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 logger.warning(
-                    f"API request to {url} failed on attempt {i}",
-                    extra={"error": str(e)},
+                    "LiveAvatar API request failed",
+                    extra={"lk.pii.error": str(e), ATTR_ERROR_TYPE: type(e).__name__, "attempt": i},
                 )
             except Exception:
                 logger.exception("failed to call LiveAvatar API")

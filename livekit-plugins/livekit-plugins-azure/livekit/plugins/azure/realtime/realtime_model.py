@@ -55,6 +55,7 @@ from livekit import rtc
 from livekit.agents import APIConnectionError, APIError, llm, utils
 from livekit.agents.metrics import RealtimeModelMetrics
 from livekit.agents.metrics.base import Metadata
+from livekit.agents.telemetry.trace_types import ATTR_LK_ERROR
 from livekit.agents.types import (
     DEFAULT_API_CONNECT_OPTIONS,
     NOT_GIVEN,
@@ -471,17 +472,22 @@ class RealtimeSession(
                             recoverable=False,
                         )
                         logger.error(
-                            f"Azure Voice Live connection failed after {num_retries} attempts",
+                            "Azure Voice Live could not connect after exhausting retries",
                             exc_info=e,
+                            extra={"max_attempts": num_retries},
                         )
                         return
 
                     self._emit_error(e, recoverable=True)
                     retry_interval = self._opts.conn_options._interval_for_retry(num_retries)
                     logger.warning(
-                        f"Azure Voice Live connection failed, retrying in {retry_interval}s",
+                        "Azure Voice Live connection failed; retrying",
                         exc_info=e,
-                        extra={"attempt": num_retries, "max_retries": max_retries},
+                        extra={
+                            "attempt": num_retries,
+                            "max_retries": max_retries,
+                            "retry_interval_s": retry_interval,
+                        },
                     )
                     await asyncio.sleep(retry_interval)
                     num_retries += 1
@@ -954,7 +960,9 @@ class RealtimeSession(
         if isinstance(generation, _ResponseGeneration):
             self._close_generation(generation)
             if reason:
-                logger.warning(f"in-progress Azure Voice Live generation closed due to {reason}")
+                logger.warning(
+                    "closed an in-progress Azure Voice Live generation", extra={"reason": reason}
+                )
 
     def _generation_for(self, response_id: str | None) -> _ResponseGeneration | None:
         """The current generation, if the event of `response_id` belongs to it."""
@@ -1234,10 +1242,11 @@ class RealtimeSession(
             )
         elif status in ("cancelled", "incomplete"):
             logger.debug(
-                f"Azure Voice Live response {status}",
+                "received Azure Voice Live response status",
                 extra={
                     "response_id": response_id,
                     "reason": getattr(getattr(response, "status_details", None), "reason", None),
+                    "status": status,
                 },
             )
 
@@ -1303,8 +1312,8 @@ class RealtimeSession(
                     if self._remote_chat_ctx.get(replayed_id) is not None:
                         self._remote_chat_ctx.delete(replayed_id)
                     logger.warning(
-                        f"Azure Voice Live rejected a replayed conversation item: {message}",
-                        extra={"item_id": replayed_id, "code": code},
+                        "Azure Voice Live rejected a replayed conversation item",
+                        extra={"item_id": replayed_id, "code": code, ATTR_LK_ERROR: message},
                     )
                     self._check_established()
                     return
@@ -1330,7 +1339,7 @@ class RealtimeSession(
 
             if event_id in self._ignored_error_event_ids:
                 self._ignored_error_event_ids.discard(event_id)
-                logger.debug(f"Azure Voice Live (ignored): {message}")
+                logger.debug("Azure Voice Live error ignored", extra={ATTR_LK_ERROR: message})
                 return
 
             # a rejected conversation.item.create fails its update_chat_ctx
@@ -1349,10 +1358,10 @@ class RealtimeSession(
         # cancelling a response that already ended is a harmless race
         lowered = message.lower()
         if code == "response_cancel_not_active" or "no active response" in lowered:
-            logger.debug(f"Azure Voice Live (suppressed): {message}")
+            logger.debug("Azure Voice Live error suppressed", extra={ATTR_LK_ERROR: message})
             return
 
-        logger.error(f"Azure Voice Live error: {message}", extra={"code": code})
+        logger.error("Azure Voice Live error", extra={"code": code, ATTR_LK_ERROR: message})
         self._emit_error(
             APIError(f"Azure Voice Live error: {message}", body=error, retryable=True),
             recoverable=True,
@@ -1616,7 +1625,7 @@ class RealtimeSession(
         self._send(ClientEventInputAudioBufferClear())
 
     def commit_user_turn(self) -> None:
-        logger.warning("commit_user_turn is not supported by Azure Realtime API.")
+        logger.warning("commit_user_turn is not supported by Azure Realtime API")
 
     def _emit_error(self, error: Exception, recoverable: bool) -> None:
         """Emit an error event."""

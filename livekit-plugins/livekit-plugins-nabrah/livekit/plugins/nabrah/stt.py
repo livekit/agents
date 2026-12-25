@@ -231,7 +231,6 @@ class SpeechStream(stt.SpeechStream):
     _utt_closed: bool = False
     _utt_flushed_clean: str = ""
     _utt_flushed_chars: int = 0
-    _input_done: bool = False
     _turn_words: tuple[TimedString, ...] = ()
     _utt_words: tuple[TimedString, ...] = ()
     _utt_flushed_words: int = 0
@@ -249,7 +248,11 @@ class SpeechStream(stt.SpeechStream):
         self._stt: STT = stt_instance
         self._language = LanguageCode(language)
         self._session = http_session
+        self._reset_session_state()
 
+    def _reset_session_state(self) -> None:
+        # Transcripts, word cursors and audio positions are relative to one Nabrah session.
+        # A reconnect starts a new session, so stale cursors would cut its first words.
         self._is_speaking = False
 
         self._turn_text = ""
@@ -298,16 +301,8 @@ class SpeechStream(stt.SpeechStream):
         ) as e:
             raise APIConnectionError("failed to connect to nabrah STT") from e
 
-    def _stream_failure(self, message: str) -> APIConnectionError:
-        return APIConnectionError(message, retryable=self._audio_position == 0.0)
-
     async def _run(self) -> None:
-        self._latest_audio_processed = None
-        self._audio_position = 0.0
-        self._reported_audio_position = 0.0
-        self._last_message_position = 0.0
-        self._input_done = False
-
+        self._reset_session_state()
         ws = await self._connect_ws()
         try:
             try:
@@ -324,6 +319,8 @@ class SpeechStream(stt.SpeechStream):
                 while True:
                     try:
                         msg = await monitor.receive()
+                    except APIError:
+                        raise
                     except Exception as e:
                         raise APIConnectionError(
                             f"nabrah STT ready handshake failed ({type(e).__name__})"
@@ -356,10 +353,13 @@ class SpeechStream(stt.SpeechStream):
             send_task = asyncio.create_task(self._send_task(ws))
             recv_task = asyncio.create_task(self._recv_task(ws))
             try:
-                await asyncio.gather(send_task, recv_task)
+                await self._run_connection_tasks(
+                    send_task,
+                    recv_task,
+                    background=[watchdog_task],
+                    require_completion=False,
+                )
             finally:
-                watchdog_task.cancel()
-                await utils.aio.gracefully_cancel(send_task, recv_task, watchdog_task)
                 if (
                     self._current_text()
                     or self._is_speaking
@@ -397,10 +397,9 @@ class SpeechStream(stt.SpeechStream):
                     if audio_bytes:
                         self._audio_position += data.samples_per_channel / data.sample_rate
                         await ws.send_bytes(audio_bytes)
-            self._input_done = True
             await ws.send_str(json.dumps({"type": "eof"}))
         except Exception as e:
-            raise self._stream_failure(f"nabrah STT send failed ({type(e).__name__})") from None
+            raise APIConnectionError(f"nabrah STT send failed ({type(e).__name__})") from None
 
     async def _recv_task(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         monitor = utils.aio.WebSocketMonitor(
@@ -409,8 +408,10 @@ class SpeechStream(stt.SpeechStream):
         while True:
             try:
                 msg = await monitor.receive()
+            except APIError:
+                raise
             except Exception as e:
-                raise self._stream_failure(
+                raise APIConnectionError(
                     f"nabrah STT receive failed ({type(e).__name__})"
                 ) from None
             if msg.type in (
@@ -418,11 +419,7 @@ class SpeechStream(stt.SpeechStream):
                 aiohttp.WSMsgType.CLOSE,
                 aiohttp.WSMsgType.CLOSING,
             ):
-                if not self._input_done:
-                    raise self._stream_failure("nabrah STT closed unexpectedly")
                 return
-            if msg.type == aiohttp.WSMsgType.ERROR:
-                raise self._stream_failure("nabrah STT WebSocket failed")
             if msg.type != aiohttp.WSMsgType.TEXT:
                 continue
             try:

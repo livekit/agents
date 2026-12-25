@@ -19,6 +19,7 @@ from livekit.agents import (
     get_job_context,
     utils,
 )
+from livekit.agents.telemetry.trace_types import ATTR_ERROR_TYPE
 from livekit.agents.utils import is_given
 from livekit.agents.voice.avatar import AvatarSession as BaseAvatarSession, DataStreamAudioOutput
 from livekit.agents.voice.room_io import ATTRIBUTE_PUBLISH_ON_BEHALF
@@ -112,23 +113,20 @@ class AvatarSession(BaseAvatarSession):
         livekit_url = livekit_url or (os.getenv("LIVEKIT_URL") or NOT_GIVEN)
         livekit_api_key = livekit_api_key or (os.getenv("LIVEKIT_API_KEY") or NOT_GIVEN)
         livekit_api_secret = livekit_api_secret or (os.getenv("LIVEKIT_API_SECRET") or NOT_GIVEN)
-        if not livekit_url or not livekit_api_key or not livekit_api_secret:
-            raise RunwayException(
-                "livekit_url, livekit_api_key, and livekit_api_secret must be set "
-                "by arguments or environment variables"
-            )
+        if not livekit_url:
+            raise RunwayException("livekit_url must be set by arguments or environment variables")
 
         job_ctx = get_job_context()
         self._local_participant_identity = job_ctx.local_participant_identity
 
-        livekit_token = (
-            api.AccessToken(api_key=livekit_api_key, api_secret=livekit_api_secret)
-            .with_kind("agent")
-            .with_identity(self._avatar_participant_identity)
-            .with_name(self._avatar_participant_name)
-            .with_grants(api.VideoGrants(room_join=True, room=room.name))
-            .with_attributes({ATTRIBUTE_PUBLISH_ON_BEHALF: self._local_participant_identity})
-            .to_jwt()
+        livekit_token = await job_ctx.create_participant_token(
+            kind="agent",
+            identity=self._avatar_participant_identity,
+            name=self._avatar_participant_name,
+            grants=api.VideoGrants(room_join=True, room=room.name),
+            attributes={ATTRIBUTE_PUBLISH_ON_BEHALF: self._local_participant_identity},
+            api_key=livekit_api_key or None,
+            api_secret=livekit_api_secret or None,
         )
 
         logger.debug("starting Runway avatar session")
@@ -193,7 +191,7 @@ class AvatarSession(BaseAvatarSession):
                 if isinstance(error, APIConnectionError):
                     logger.warning(
                         "failed to call Runway avatar API",
-                        extra={"error": str(error)},
+                        extra={"lk.pii.error": str(error), ATTR_ERROR_TYPE: type(error).__name__},
                     )
                 else:
                     logger.exception("failed to call Runway avatar API")
@@ -232,7 +230,7 @@ class AvatarSession(BaseAvatarSession):
             except Exception as exc:
                 logger.warning(
                     "error ending Runway realtime session via data channel",
-                    extra={"error": str(exc)},
+                    extra={"lk.pii.error": str(exc), ATTR_ERROR_TYPE: type(exc).__name__},
                 )
 
         # Fallback for hard shutdowns where the room is already disconnected
@@ -267,13 +265,17 @@ class AvatarSession(BaseAvatarSession):
                         extra={
                             "session_id": session_id,
                             "status": response.status,
-                            "body": await response.text(),
+                            "lk.pii.body": await response.text(),
                         },
                     )
         except Exception as exc:
             logger.warning(
                 "error cancelling Runway realtime session",
-                extra={"session_id": session_id, "error": str(exc)},
+                extra={
+                    "session_id": session_id,
+                    "lk.pii.error": str(exc),
+                    ATTR_ERROR_TYPE: type(exc).__name__,
+                },
             )
 
     async def aclose(self) -> None:

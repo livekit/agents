@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import ssl
 import weakref
 from dataclasses import dataclass, replace
 from typing import Any
@@ -36,10 +35,6 @@ from livekit.agents.utils import is_given
 
 from . import qwen3_tts
 from .models import TTSModels
-
-ssl_context = ssl.create_default_context()
-ssl_context.check_hostname = False
-ssl_context.verify_mode = ssl.CERT_NONE
 
 _END_SENTINEL = "__END__"
 
@@ -287,7 +282,7 @@ class ChunkedStream(tts.ChunkedStream):
             async with self._tts._ensure_session().post(
                 self._tts._model_endpoint,
                 headers={
-                    "Authorization": f"Api-Key {self._tts._api_key}",
+                    "Authorization": f"Bearer {self._tts._api_key}",
                 },
                 json={
                     "prompt": self._input_text,
@@ -296,7 +291,6 @@ class ChunkedStream(tts.ChunkedStream):
                     "language": self._opts.language,
                 },
                 timeout=aiohttp.ClientTimeout(total=30, sock_connect=self._conn_options.timeout),
-                ssl=ssl_context,
             ) as resp:
                 resp.raise_for_status()
 
@@ -368,8 +362,7 @@ class SynthesizeStream(tts.SynthesizeStream):
         try:
             async with self._tts._ensure_session().ws_connect(
                 self._tts._model_endpoint,
-                headers={"Authorization": f"Api-Key {self._tts._api_key}"},
-                ssl=ssl_context,
+                headers={"Authorization": f"Bearer {self._tts._api_key}"},
             ) as ws:
                 await ws.send_json(
                     {

@@ -42,8 +42,12 @@ async def test_provider_pinning_warns_only_when_explicitly_passed(
     try:
         if kwargs:
             assert len(caplog.messages) == 1
-            assert "provider is deprecated and will be removed on March 1, 2027" in caplog.text
-            assert "Omit this argument" in caplog.text
+            assert any(
+                getattr(record, "options", None) == "provider"
+                and "March 1, 2027" in record.removal
+                and "Omit this argument" in record.hint
+                for record in caplog.records
+            )
         else:
             assert not caplog.messages
     finally:
@@ -298,6 +302,41 @@ async def _wire_body(model: inference.LLM, **chat_kwargs: Any) -> dict[str, Any]
 
 
 @pytest.mark.parametrize(
+    "response_format",
+    [
+        {"type": "text"},
+        {"type": "json_object"},
+        {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "Answer",
+                "schema": {
+                    "type": "object",
+                    "properties": {"ok": {"type": "boolean"}},
+                    "required": ["ok"],
+                    "additionalProperties": False,
+                },
+                "strict": True,
+            },
+        },
+    ],
+    ids=["text", "json-object", "json-schema"],
+)
+async def test_response_format_dict_is_sent_unchanged(response_format: dict) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(json.loads(request.content))
+        return _sse_response(_TEXT + _STOP + _DONE)
+
+    async with _client(handler) as client, openai_plugin.LLM(model="m", client=client) as model:
+        response = await model.chat(chat_ctx=_ctx(), response_format=response_format).collect()
+
+    assert response.text == "hello"
+    assert captured["response_format"] == response_format
+
+
+@pytest.mark.parametrize(
     ("model_kwargs", "chat_kwargs", "effort"),
     [
         ({}, {}, None),
@@ -421,6 +460,7 @@ class _Stream(httpx.AsyncByteStream):
 
 def _retry_llm(
     responder: Callable[[int], httpx.AsyncByteStream],
+    **kwargs: Any,
 ) -> tuple[inference.LLM, list[httpx.Request], list[LLMMetrics]]:
     attempts: list[httpx.Request] = []
     metrics: list[LLMMetrics] = []
@@ -429,7 +469,9 @@ def _retry_llm(
         attempts.append(request)
         return _sse_response(responder(len(attempts)))
 
-    model = inference.LLM(model="google/gemma-4-31b-it", api_key=_SECRET, api_secret=_SECRET)
+    model = inference.LLM(
+        model="google/gemma-4-31b-it", api_key=_SECRET, api_secret=_SECRET, **kwargs
+    )
     model._client = _client(handler)
     model.on("metrics_collected", metrics.append)
     return model, attempts, metrics
@@ -489,6 +531,16 @@ async def test_retries_get_fresh_sdk_session_ids(monkeypatch: pytest.MonkeyPatch
         "inference_second",
         "inference_third",
     ]
+
+
+@pytest.mark.parametrize("region", [None, "eu"])
+async def test_region_restriction_is_sent_on_every_attempt(region: str | None) -> None:
+    model, attempts, _ = _retry_llm(lambda _: _Stream([_METADATA_ONLY]), region_restrictions=region)
+
+    with pytest.raises(APIConnectionError):
+        await _drain(model)
+
+    assert [r.headers.get("X-LiveKit-Deployment-Tags") for r in attempts] == [region] * 3
 
 
 async def test_stream_read_timeout_is_a_timeout_error() -> None:

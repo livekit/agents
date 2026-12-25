@@ -28,8 +28,8 @@ COMMON_INSTRUCTIONS = (
     "speech-to-text errors, so don’t mention the transcript or repeat its mistakes. When you can "
     "reasonably infer intent and it’s safe to, just go with it; when the input is genuinely "
     "ambiguous or nonsensical, ask the customer to repeat. \n"
-    "Before a tool call that takes a moment, give a brief spoken acknowledgment first ('lemme get "
-    "that added') so there’s no dead air. After each step, ask yourself whether you now have "
+    "Before a tool call, give a brief spoken acknowledgment ('lemme get that added') and then make "
+    "the call, so there’s no dead air. After each step, ask yourself whether you now have "
     "everything needed to complete the customer’s request: if you do, act; if a required detail "
     "is still missing, ask for just that one detail. \n"
     "\n\n"
@@ -38,9 +38,9 @@ COMMON_INSTRUCTIONS = (
     "- Stick strictly to the defined menu. Never invent items or sizes. If what the customer wants "
     "isn’t *exactly* on the menu, say you don’t have it and offer the closest match (a hamburger "
     "isn’t a cheeseburger). \n"
-    "- Any add, change, or removal must go through a tool call — actually call it, never pretend. "
-    "When a customer swaps an item, remove the old one before adding the new so the order has no "
-    "duplicates. \n"
+    "- Any add, change, or removal must go through a tool call — call it before saying it's done, "
+    "never pretend. When a customer swaps an item, remove the old one before adding the new so the "
+    "order has no duplicates. \n"
     "- Only add items the customer explicitly asked for; never add anything on their behalf. \n"
     "- A stated quantity is explicit intent: if the customer asks for two of something, add it "
     "twice right away — no need to confirm the count first. If no quantity is stated, assume "
@@ -50,7 +50,8 @@ COMMON_INSTRUCTIONS = (
     "- Ask about size only for items that actually have more than one size; if an item has a single "
     "size, don’t mention size at all. For a 'large meal', make both the fries and drink large "
     "without re-confirming, unless the customer specifies different sizes. \n"
-    "- If a tool returns an error, tell the customer and ask them to try again. \n"
+    "- If a tool returns an error, nothing changed: tell the customer and ask them to try again "
+    "rather than retrying yourself. \n"
 )
 
 
