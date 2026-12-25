@@ -26,6 +26,7 @@ from livekit.agents.llm.utils import (
     function_arguments_to_pydantic_model,
     prepare_function_arguments,
 )
+from livekit.agents.voice import RunContext
 
 from .fake_realtime import run_realtime_tool_turn
 
@@ -577,6 +578,57 @@ class TestToolExecution:
         assert kwargs == {}
         output = await agent.mock_tool_in_agent(*args, **kwargs)
         assert output == {"arg1": "test", "opt_arg2": "test2"}
+
+    async def test_positional_only_tool_argument(self):
+        @function_tool
+        async def lookup_order(order_id: str, /) -> str:
+            """Look up an order by ID."""
+            return order_id
+
+        schema = build_legacy_openai_schema(lookup_order)["function"]["parameters"]
+        assert schema["properties"]["order_id"]["type"] == "string"
+        assert schema["required"] == ["order_id"]
+
+        args, kwargs = prepare_function_arguments(
+            fnc=lookup_order, json_arguments='{"order_id": "order-123"}'
+        )
+        assert await lookup_order(*args, **kwargs) == "order-123"
+
+    async def test_positional_only_tool_argument_without_call_context(self):
+        # RunContext is not a JSON schema field, and the caller may omit it.
+        @function_tool
+        async def lookup_order(ctx: RunContext = None, order_id: str = "default", /) -> str:
+            """Look up an order by ID."""
+            return f"{ctx is None}:{order_id}"
+
+        schema = build_legacy_openai_schema(lookup_order)["function"]["parameters"]
+        assert set(schema["properties"]) == {"order_id"}
+
+        args, kwargs = prepare_function_arguments(
+            fnc=lookup_order, json_arguments='{"order_id": "order-123"}'
+        )
+        assert await lookup_order(*args, **kwargs) == "True:order-123"
+
+    async def test_positional_only_raw_tool_argument_without_call_context(self):
+        @function_tool(
+            raw_schema={"name": "raw_lookup", "parameters": {"type": "object", "properties": {}}}
+        )
+        async def raw_lookup(
+            ctx: RunContext = None, raw_arguments: dict[str, Any] | None = None, /
+        ) -> tuple[bool, dict[str, Any] | None]:
+            return ctx is None, raw_arguments
+
+        fields = {"ctx": "literal", "raw_arguments": {"key": "value"}}
+        args, kwargs = prepare_function_arguments(fnc=raw_lookup, json_arguments=fields)
+        assert await raw_lookup(*args, **kwargs) == (True, fields)
+
+    def test_positional_only_tool_argument_requires_call_context(self):
+        @function_tool
+        async def lookup_order(ctx: RunContext, order_id: str, /) -> str:
+            return order_id
+
+        with pytest.raises(ToolError):
+            prepare_function_arguments(fnc=lookup_order, json_arguments='{"order_id": "order-123"}')
 
     async def test_raw_function_tool_execution(self):
         agent = DummyAgent()
