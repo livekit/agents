@@ -81,10 +81,10 @@ async fn run(
     mut player: Option<RealtimePlayer>,
     speeches: &SpeechTasks,
 ) -> Result<Finished, DriverError> {
-    let unchecked =
-        ctx.resources.guardrail.as_ref().and_then(|_| {
-            ctx.plan.replan.as_ref().filter(|r| r.check_input)?.spec.new_message.clone()
-        });
+    let unchecked = ctx.resources.guardrail.as_ref().and_then(|_| {
+        let spec = &ctx.plan.replan.as_ref()?.spec;
+        Some((spec.new_message.clone()?, spec.input_check.clone()?))
+    });
     let mut startup =
         ctx.plan.startup(ReplyStartupEvent::Begin { speech: handle.id() }, shared.time.read());
     loop {
@@ -97,7 +97,7 @@ async fn run(
             ReplyStartupEffect::Finished(finished) => return Ok(finished),
         }
     }
-    if let (Some(guardrail), Some(message)) = (&ctx.resources.guardrail, unchecked) {
+    if let (Some(guardrail), Some((message, prior))) = (&ctx.resources.guardrail, unchecked) {
         let request = super::llm::base_request(shared, &ctx, ctx.plan.request.chat_ctx.clone());
         let check = guardrail.check_input(&ctx.turn_cx(shared), &request, message);
         let Some(result) = super::llm::until_interrupted(handle, check).await else {
@@ -105,6 +105,9 @@ async fn run(
         };
         ctx.plan.guardrail =
             result.map_err(lk_agents_abi::errors::ProviderError::from)?.map(Box::new);
+        if let Some(action) = ctx.plan.guardrail.as_deref_mut() {
+            prior.reconcile(action, &ctx.plan.request.chat_ctx.items);
+        }
     }
     if let Some(action) = &ctx.plan.guardrail {
         if action.block {

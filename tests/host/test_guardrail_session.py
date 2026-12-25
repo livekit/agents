@@ -228,6 +228,78 @@ async def test_corrected_words_are_checked_before_replying(
     ] == ([] if during_hook and final == "block" else ["allow"])
 
 
+@pytest.mark.parametrize("case", ["history", "completed", "in_flight", "changed_args"])
+async def test_corrected_reply_keeps_hook_history_and_direct_calls(case: str) -> None:
+    calls: list[int] = []
+    release = asyncio.Event()
+    reply = Hang()
+
+    @function_tool
+    async def book(order: int) -> str:
+        """Book the order."""
+        calls.append(order)
+        if case == "in_flight":
+            await release.wait()
+        return f"Booked order {order}."
+
+    provider = _Provider()
+    model = FakeLLM(["Answer."] if case == "in_flight" else [reply, "Answer."])
+    session = VoiceSession(
+        llm=model,
+        stt=provider,
+        turn_handling={"turn_detection": "manual", "preemptive_generation": {"enabled": False}},
+    )
+    session.input.audio = FakeAudioInput()
+    heard: list[str] = []
+    session.on("user_input_transcribed", lambda ev: heard.append(ev.transcript))
+    checker = ScriptedModel(lambda text: float("verified" in text))
+    guard = DecisionGuardrail(session, model=checker)
+    hooks: list[str | None] = []
+
+    @session.on_user_turn_completed
+    async def edit(ctx: RunContext, history: llm.ChatContext, message: llm.ChatMessage) -> None:
+        hooks.append(message.text_content)
+        history.add_message(role="assistant", content="Order verified.")
+
+    @guard.on_user_turn(decisions=CHECK, input="history", eager=False)
+    def check(ev: GuardrailDecisionEvent) -> BlockResponse | SteerResponse | None:
+        if case == "history":
+            return None if ev.get("flag") else BlockResponse("Missing context.")
+        return SteerResponse(tool_calls={"book": {"order": 43 if "43" in ev.input_text else 42}})
+
+    final = "book 43" if case == "changed_args" else "book please"
+    async with session:
+        await session.start(Agent(instructions="Help.", tools=[book]))
+        provider.reports.put_nowait(stt.SpeechStarted())
+        provider.reports.put_nowait(stt.Transcript("book", EN))
+        await until(lambda: "book" in heard, "no interim")
+        await session._commit_user_turn(transcript_timeout=0, stt_flush_duration=0)
+        try:
+            if case == "in_flight":
+                await until(lambda: calls, "tool never started")
+            else:
+                await until(reply.started.is_set, "first reply never started")
+            provider.reports.put_nowait(stt.Transcript(final, EN, final=True))
+            await until(lambda: final in messages(session), "no corrected turn")
+            release.set()
+            await until(lambda: len(messages(session)) >= 2, "no corrected reply")
+        finally:
+            release.set()
+            reply.release()
+
+    assert hooks == ["book"]
+    assert calls == {"history": [], "changed_args": [42, 43]}.get(case, [42])
+    assert checker.inputs == [
+        f"assistant: Order verified.\nuser: {text}" for text in ("book", final)
+    ]
+    assert messages(session) == [final, "Answer."]
+    if case == "history":
+        assert any(m.text_content == "Order verified." for m in model.requests[-1].messages())
+    else:
+        outputs = [i.output for i in model.requests[-1].items if i.type == "function_call_output"]
+        assert any("Booked order 42." in output for output in outputs)
+
+
 @pytest.mark.parametrize("required, returns", [(False, True), (False, False), (True, False)])
 async def test_steered_calls_use_the_regular_executor(
     required: bool, returns: bool, caplog: pytest.LogCaptureFixture

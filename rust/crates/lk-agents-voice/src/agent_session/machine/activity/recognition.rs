@@ -14,7 +14,7 @@ use crate::audio_recognition::{
     CommitInputs, CommitSpeech, EndOfTurnInfo, PendingCommit, Phase, TurnEdits, TurnId,
     UserTurnCommitVerdict, Utterance, decide_commit,
 };
-use crate::generation::ReplySource;
+use crate::generation::{InputCheck, ReplySource};
 use crate::telemetry;
 use crate::trace::{
     CloseAct, CloseStep, CoreStep, InputStep, InterruptCause, InterruptStep, TurnStep,
@@ -48,6 +48,11 @@ pub(crate) struct PromotedWords {
     segment: String,
     span: std::ops::Range<usize>,
     words: String,
+    // The hook runs once. Keep its request edits and the identities of its direct calls,
+    // but the corrected words must earn a fresh guardrail verdict.
+    chat_ctx: Option<ChatContext>,
+    instructions: Option<String>,
+    direct_call_ids: Vec<String>,
 }
 
 impl PromotedWords {
@@ -286,7 +291,7 @@ impl VoiceDriver {
         {
             let text = ev.best_alternative().map_or("", |a| a.text.trim());
             if !text.is_empty() && text != promoted.words.trim() {
-                self.correct_user_words(now, &promoted, text);
+                self.correct_user_words(now, promoted, text);
             }
         }
         true
@@ -296,7 +301,7 @@ impl VoiceDriver {
     /// as a new turn. A turn still deciding carries it; a committed one's message is rewritten,
     /// and its reply, while none of it was heard, is made again from the corrected record. A
     /// reply partly heard stays: the next turn reads the corrected record.
-    fn correct_user_words(&mut self, now: Ts, promoted: &PromotedWords, text: &str) {
+    fn correct_user_words(&mut self, now: Ts, promoted: PromotedWords, text: &str) {
         let turn = promoted.turn;
         let a = &mut self.activity;
         let mut item_id = None;
@@ -327,12 +332,13 @@ impl VoiceDriver {
             && self.activity.last_turn == Some(turn)
             && self.activity.realtime().is_none()
         {
-            self.reply_again_unheard(now, turn);
+            self.reply_again_unheard(now, promoted);
         }
     }
 
     /// The newest reply, while none of it was heard, is cancelled and made again from the record.
-    fn reply_again_unheard(&mut self, now: Ts, turn: TurnId) {
+    fn reply_again_unheard(&mut self, now: Ts, promoted: PromotedWords) {
+        let turn = promoted.turn;
         let scheduling = &self.activity.speech_scheduler;
         let reply = scheduling.speeches().rev().find_map(|(id, handle)| {
             // A preemptive generation not yet adopted guesses a newer turn.
@@ -351,7 +357,12 @@ impl VoiceDriver {
                 // Replanning must recognize the corrected words before invoking the frontend;
                 // the previous verdict authorized only the earlier version of this same item.
                 new_message: Some(user),
-                check_input: true,
+                chat_ctx: promoted.chat_ctx,
+                instructions_override: promoted.instructions,
+                input_check: Some(InputCheck {
+                    previous: (!promoted.direct_call_ids.is_empty()).then_some(reply),
+                    direct_call_ids: promoted.direct_call_ids,
+                }),
                 turn: Some(turn),
                 ..SpeechSpec::new(SpeechKind::TurnReply, ReplySource::Llm, interruptible)
             },
@@ -568,6 +579,9 @@ impl VoiceDriver {
                 segment: self.activity.last_final_segment.clone()?,
                 span: p.span.clone(),
                 words: info.new_transcript.get(p.span.clone())?.to_owned(),
+                chat_ctx: None,
+                instructions: None,
+                direct_call_ids: Vec::new(),
             })
         });
         // The commit resets recognition's anchors: a realtime reply measures from this speech.
@@ -803,6 +817,14 @@ impl VoiceDriver {
                 self.supersede_unheard_reply(now);
             }
             self.interrupt_for_user_turn(now);
+        }
+        if let Some(promoted) = self.activity.promoted.as_mut().filter(|p| p.turn == info.turn_id) {
+            promoted.chat_ctx = applied.chat_ctx.clone();
+            promoted.instructions = applied.instructions.clone();
+            if let Some(action) = &applied.guardrail {
+                promoted.direct_call_ids =
+                    action.tool_calls.iter().map(|c| c.call_id.clone()).collect();
+            }
         }
         self.reply_to_turn(now, &info, applied);
     }

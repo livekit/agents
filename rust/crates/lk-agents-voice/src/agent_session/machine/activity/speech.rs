@@ -11,7 +11,7 @@ use crate::agent_session::{
 use crate::audio_recognition::{EndOfTurnInfo, TurnEdits};
 use crate::events::SessionEvent;
 use crate::generation::TurnOutcome as GenTurnOutcome;
-use crate::generation::{GenEvent, Providers, Replan, ReplyContext, ReplySource};
+use crate::generation::{GenEvent, InputCheck, Providers, Replan, ReplyContext, ReplySource};
 use crate::tool_executor::{ToolCompletion, Toolset};
 use crate::trace::{GenerationStep, InterruptStep, PlayoutStep, SpeechStep, ToolStep};
 use lk_agents_abi::ChatItem;
@@ -32,7 +32,7 @@ struct EndOfSpeech {
 pub(crate) const SAY_WITHOUT_TTS_REFUSED: &str = "trying to generate speech from text without a TTS model or a RealtimeSession that supports say(); add a TTS model to AgentSession to enable say()";
 
 pub(crate) struct SpeechSpec {
-    pub(crate) check_input: bool,
+    pub(crate) input_check: Option<InputCheck>,
     pub(crate) guardrail: Option<Box<lk_agents_abi::voice::session_effects::GuardrailAction>>,
     pub(crate) voice_run: VoiceRunParticipation,
     pub(crate) new_message: Option<ChatMessage>,
@@ -67,7 +67,7 @@ impl SpeechSpec {
     /// Added to the context, planned against the record and the agent's prompt and tools.
     pub(crate) fn new(kind: SpeechKind, source: ReplySource, allow_interruptions: bool) -> Self {
         SpeechSpec {
-            check_input: false,
+            input_check: None,
             guardrail: None,
             voice_run: kind.voice_run(),
             new_message: None,
@@ -303,7 +303,7 @@ impl VoiceDriver {
         self.start_speech(
             now,
             SpeechSpec {
-                check_input: new_message.is_some(),
+                input_check: new_message.is_some().then(InputCheck::default),
                 new_message,
                 turn_instructions: instructions,
                 on_enter,
@@ -484,6 +484,7 @@ impl VoiceDriver {
             _ => self.session.expressive_layers(),
         };
         let mut plan = crate::generation::PlanSpec {
+            input_check: spec.input_check,
             record: spec.chat_ctx.clone(),
             new_message: spec.new_message.clone(),
             instructions: spec.instructions_override.clone(),
@@ -501,7 +502,8 @@ impl VoiceDriver {
             .activity
             .current_speech()
             .filter(|(_, s)| !s.done() && s.interrupted())
-            .map(|(id, _)| id);
+            .map(|(id, _)| id)
+            .or_else(|| plan.input_check.as_ref()?.previous);
 
         let (id, state) = self.new_speech(spec.host_speech, spec.allow_interruptions);
 
@@ -541,8 +543,7 @@ impl VoiceDriver {
         let needs_plan = after.is_some()
             || self.session.storage.enabled
             || (kind.scheduled() && plan.new_message.is_some());
-        let check_input = spec.check_input;
-        let replan = (is_reply && needs_plan).then_some(Replan { after, check_input, spec: plan });
+        let replan = (is_reply && needs_plan).then_some(Replan { after, spec: plan });
 
         let completion = if self.activity.voice_tasks.running() {
             ToolCompletion::EndsTask
