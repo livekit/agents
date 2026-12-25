@@ -145,6 +145,8 @@ impl VoiceDriver {
         let mut intent =
             InputProviders { stt: self.session.stt.is_some(), vad: self.session.vad.is_some() };
         if let Maybe::Given(stt) = stt {
+            // whoever sets the recogniser owns its next open
+            self.clear_deadline_if_set(Timer::SttReopen);
             match stt {
                 Some(stt) => {
                     let same_stt =
@@ -476,3 +478,7 @@ pub(crate) struct InputProviders {
     pub(crate) stt: bool,
     pub(crate) vad: bool,
 }
+
+#[cfg(test)]
+#[path = "io_tests.rs"]
+mod tests;
