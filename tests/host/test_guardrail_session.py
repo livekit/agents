@@ -302,16 +302,31 @@ async def test_corrected_reply_keeps_hook_history_and_direct_calls(case: str) ->
 
 
 @pytest.mark.parametrize(
-    "case", ["foreground", "cancel", "interrupt", "silent", "no_reply", "forced"]
+    "case",
+    [
+        "foreground",
+        "cancel",
+        "interrupt",
+        "protected",
+        "force_interrupt",
+        "silent",
+        "no_reply",
+        "forced",
+    ],
 )
 async def test_corrected_turn_waits_for_direct_tools(case: str) -> None:
+    protected = case in ("protected", "force_interrupt")
     provider = _Provider()
     model = FakeLLM(["Answer."])
     session = VoiceSession(
         llm=model,
         stt=provider,
         tts=FakeTTS(),
-        turn_handling={"turn_detection": "manual", "preemptive_generation": {"enabled": False}},
+        turn_handling={
+            "turn_detection": "manual",
+            "preemptive_generation": {"enabled": False},
+            "interruption": {"enabled": not protected},
+        },
     )
     session.input.audio = FakeAudioInput()
     heard: list[str] = []
@@ -332,7 +347,7 @@ async def test_corrected_turn_waits_for_direct_tools(case: str) -> None:
             async with ctx.foreground() as live:
                 await live.say("Received.")
             return "Marked."
-        if case in ("cancel", "interrupt"):
+        if protected or case in ("cancel", "interrupt"):
             return "Marked."
         if case == "no_reply":
             return ToolResult("Marked.", reply_required=False)
@@ -364,8 +379,11 @@ async def test_corrected_turn_waits_for_direct_tools(case: str) -> None:
                 assert corrected.done()
             elif case == "cancel":
                 corrected.interrupt()
-            elif case == "interrupt":
-                await session.interrupt()
+            elif case == "protected":
+                with pytest.raises(RuntimeError, match="does not allow interruptions"):
+                    await session.interrupt()
+            elif case in ("interrupt", "force_interrupt"):
+                await session.interrupt(force=case == "force_interrupt")
         finally:
             release.set()
         async with asyncio.timeout(3):
@@ -373,8 +391,14 @@ async def test_corrected_turn_waits_for_direct_tools(case: str) -> None:
             await speeches[0]
 
     assert calls == ["mark"]
-    assert checker.inputs == (["mark"] if case in ("cancel", "interrupt") else ["mark", "mark it"])
-    expected = {"foreground": ["Received.", "Answer."], "forced": ["Answer."]}.get(case, [])
+    interrupted = case in ("cancel", "interrupt", "force_interrupt")
+    assert corrected.interrupted == interrupted
+    assert checker.inputs == (["mark"] if interrupted else ["mark", "mark it"])
+    expected = {
+        "foreground": ["Received.", "Answer."],
+        "protected": ["Answer."],
+        "forced": ["Answer."],
+    }.get(case, [])
     assert messages(session) == ["mark it", *expected]
     assert len(model.requests) == int(bool(expected))
 
