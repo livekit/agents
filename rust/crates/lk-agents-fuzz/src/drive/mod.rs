@@ -760,7 +760,7 @@ pub struct Run {
     /// The last `start_user_turn()`'s handle.
     user_turn: Option<Arc<lk_agents_runtime::voice::session::UserTurn>>,
     /// Which output each flushed segment sits on, kept after the segment is gone.
-    segments: BTreeMap<u32, u32>,
+    pub(crate) segments: BTreeMap<u32, u32>,
     /// Journal steps the probe stamped, waiting to be absorbed. The probe runs under the
     /// driver's own lock and cannot touch the recording, so it parks them here.
     steps: Arc<Mutex<Vec<(Observed, Step)>>>,
