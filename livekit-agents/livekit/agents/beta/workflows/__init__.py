@@ -5,6 +5,7 @@ from .dtmf_inputs import GetDtmfResult, GetDtmfTask
 from .email_address import GetEmailResult, GetEmailTask
 from .name import GetNameResult, GetNameTask
 from .phone_number import GetPhoneNumberResult, GetPhoneNumberTask
+from .spelling import join_spelled_identifiers
 from .task_group import TaskCompletedEvent, TaskGroup, TaskGroupResult
 from .utils import WorkflowInstructions
 from .warm_transfer import TwilioConnectorWarmTransferTask, WarmTransferResult, WarmTransferTask
@@ -31,4 +32,5 @@ __all__ = [
     "WarmTransferTask",
     "TwilioConnectorWarmTransferTask",
     "WarmTransferResult",
+    "join_spelled_identifiers",
 ]
