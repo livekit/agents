@@ -215,3 +215,18 @@ fn caller_history_shares_only_selected_public_extra_and_never_internal_nested_da
         assert!(CallerHistory::decode(incoming).is_err());
     }
 }
+
+#[test]
+fn retained_caller_text_is_bounded_and_revisions_replace_lines_in_place() {
+    let line = |i: usize, text: &str| CallerLine { id: i.to_string(), text: text.into() };
+    let mut saved = Vec::new();
+    merge_lines(&mut saved, (0..MAX_MESSAGES + 1).map(|i| line(i, "a")));
+    assert_eq!(saved.len(), MAX_MESSAGES);
+    assert_eq!(saved[0], line(1, "a"));
+    merge_lines(&mut saved, [line(1, "revised")]);
+    assert_eq!(saved[0], line(1, "revised"));
+    assert_eq!(saved.len(), MAX_MESSAGES);
+    let full = line(MAX_MESSAGES + 1, &"é".repeat(MAX_CHARS));
+    merge_lines(&mut saved, [full.clone()]);
+    assert_eq!(saved, [full]);
+}

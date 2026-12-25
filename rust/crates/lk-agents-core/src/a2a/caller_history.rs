@@ -1,4 +1,5 @@
 use lk_agents_abi::a2a_protocol as a2a;
+use lk_agents_abi::storage::CallerLine;
 use lk_agents_abi::{unix_secs, wall_from_secs};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 // Deliberately narrower than a stored chat context, in both directions; decoding never stores it.
+
+pub(crate) const MAX_MESSAGES: usize = 8;
+pub(crate) const MAX_CHARS: usize = 4096;
 
 /// Explicit application selection; no internal or provider extra is shared by default.
 #[derive(Debug, Default)]
@@ -347,6 +351,79 @@ impl CallerHistory {
         }
         Ok(())
     }
+}
+
+/// Keep the latest wording of each line in speech order. Drop whole old lines so
+/// a retained fragment cannot change the meaning of a confirmation.
+fn merge_lines(saved: &mut Vec<CallerLine>, incoming: impl IntoIterator<Item = CallerLine>) {
+    for line in incoming {
+        if let Some(old) = saved.iter_mut().find(|old| old.id == line.id) {
+            *old = line;
+        } else {
+            saved.push(line);
+        }
+        if saved.len() > MAX_MESSAGES {
+            saved.remove(0);
+        }
+    }
+    let mut remaining = MAX_CHARS;
+    let count = saved
+        .iter()
+        .rev()
+        .take_while(|line| {
+            let Some(left) = remaining.checked_sub(line.text.chars().count()) else { return false };
+            remaining = left;
+            true
+        })
+        .count();
+    saved.drain(..saved.len() - count);
+}
+
+/// The model sees each transcript immediately before its own business parts. The
+/// canonical batch stays unchanged. Only a resumed task inherits its previous
+/// lines, even if another task shares the same partition.
+pub(crate) fn model_context(
+    batch: &[super::Message],
+    saved: &mut Vec<CallerLine>,
+) -> Vec<(usize, String)> {
+    let mut notes = Vec::new();
+    let mut offset = 0;
+    let target = batch.last().and_then(|m| m.task_id.as_deref());
+    let mut previous = std::mem::take(saved);
+    for message in batch {
+        let start = offset;
+        offset += message.parts.len();
+        if message.channel != super::DELEGATION_CHANNEL {
+            continue;
+        }
+        // The last envelope owns the resulting task. Keep other destinations' context
+        // local to their envelope, and show a resumed task's prior lines only once.
+        let same_task = message.task_id.as_deref() == target;
+        let mut lines = if same_task { std::mem::take(&mut previous) } else { Vec::new() };
+        if let Ok(Some(history)) = CallerHistory::from_message(&message.raw) {
+            merge_lines(
+                &mut lines,
+                history.items.into_iter().filter_map(|item| {
+                    let Item::Message { role: Role::User, id, content, .. } = item else {
+                        return None;
+                    };
+                    let text = content.join("\n");
+                    (!text.trim().is_empty()).then_some(CallerLine { id, text })
+                }),
+            );
+        }
+        if !lines.is_empty() && !message.parts.is_empty() {
+            let words: Vec<_> = lines.iter().map(|line| &line.text).collect();
+            notes.push((start, format!(
+                "Recent caller transcript (context only). Use the current message for requests and confirmations. {}\nCurrent message follows.\n",
+                serde_json::json!(words)
+            )));
+            if same_task {
+                merge_lines(saved, lines);
+            }
+        }
+    }
+    notes
 }
 
 fn selected_extra(extra: &Map<String, Value>, sharing: &HistorySharing) -> Map<String, Value> {
