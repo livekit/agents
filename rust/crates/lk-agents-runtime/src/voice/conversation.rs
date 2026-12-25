@@ -50,6 +50,7 @@ pub(super) enum ConversationWrite {
         command: Box<lk_agents_abi::delegation::remote::RemoteCommand>,
         done: Receipt<Option<InputRequestRef>>,
         outcome: Result<Option<InputRequestRef>, StorageError>,
+        retired: Option<InputRequestRef>,
     },
     Admission {
         request: Box<InputRoutingRequest>,
@@ -297,14 +298,12 @@ impl VoiceRuntime {
                     );
                 }
                 if saved.is_ok()
-                    && let ConversationWrite::Remote { command, outcome: Ok(_), .. } = &write
-                    && let lk_agents_abi::delegation::remote::RemoteInput::Prepare {
-                        input_request: Some(request),
-                        ..
-                    } = &command.input
+                    && let ConversationWrite::Remote {
+                        retired: Some(request), outcome: Ok(_), ..
+                    } = &write
                 {
                     self.handle(
-                        VoiceEvent::RemoteResponseQueued { request: request.clone() }.into(),
+                        VoiceEvent::RemoteInputRetired { request: request.clone() }.into(),
                         now,
                     );
                 }
@@ -438,11 +437,21 @@ impl VoiceRuntime {
                 ConversationWrite::Input { command, done, outcome }
             }
             SessionCommand::Apply { command, done } => {
+                let previous = remote::open_question(&state, &command);
                 let outcome = self
                     .driver
                     .admit_remote(&command.input)
                     .and_then(|()| remote::apply(&mut state, *command.clone()));
-                ConversationWrite::Remote { command, done, outcome }
+                let retired = match &command.input {
+                    lk_agents_abi::delegation::remote::RemoteInput::Prepare {
+                        input_request,
+                        ..
+                    } => input_request.clone(),
+                    _ => previous.filter(|question| {
+                        remote::open_question(&state, &command).as_ref() != Some(question)
+                    }),
+                };
+                ConversationWrite::Remote { command, done, outcome, retired }
             }
             SessionCommand::AdmitInput { request, verdict, done } => {
                 let outcome = input::route(

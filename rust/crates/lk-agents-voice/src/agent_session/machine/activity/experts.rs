@@ -7,7 +7,7 @@ use crate::agent_session::{ToolUpdate, VoiceDriver};
 use crate::events::{SessionEvent, ToolEndStatus, ToolLifecycle};
 use crate::experts::{ExpertTool, Floor, PendingRequest, Presentation, Resolution};
 use crate::generation::ReplySource;
-use crate::tool_executor::{CallId, Delivery, HostedTool, ToolOutcome, answer};
+use crate::tool_executor::{CallId, HostedTool, ToolOutcome, answer};
 use crate::trace::InterruptCause;
 use lk_agents_abi::llm::tool_executor::ASK_IN_OWN_WORDS;
 use lk_agents_abi::{ChatItem, ChatMessage, Ts};
@@ -126,6 +126,7 @@ impl VoiceDriver {
             },
         }
         if matches!(update, ToolUpdate::Final { .. }) {
+            self.refresh_expert_output(&output_id);
             self.withdraw_overtaken_announcements(now, &output_id);
         }
         self.try_present_experts(now);
@@ -150,11 +151,22 @@ impl VoiceDriver {
         request: &lk_agents_abi::session::InputRequestRef,
     ) -> bool {
         let consumed = self.session.experts.response_queued(request);
-        if consumed {
+        for request in &consumed {
+            let id = &request.output_id;
+            if let Some(text) = self.session.experts.take_running(id)
+                && let Some(entry) = self.session.chat_ctx.entry(id)
+                && let ChatItem::FunctionCallOutput(output) = &entry.item
+            {
+                let mut output = output.clone();
+                output.output = text;
+                self.replace_expert_output(output);
+            }
+        }
+        if !consumed.is_empty() {
             let at = self.step.now.saturating_add(FOLLOW_UP_WAIT);
             self.set_deadline(crate::agent_session::effects::Timer::ExpertFollowUp, at);
         }
-        consumed
+        !consumed.is_empty()
     }
 
     /// The answered task stayed silent: other tasks' questions no longer wait for it.
@@ -287,17 +299,16 @@ impl VoiceDriver {
             .unwrap_or_default()
     }
 
-    /// Each outcome becomes its originating call's output in place of its pending one; the
-    /// ones that ask for a reply are presented in one reply with the full history.
+    /// The call has already ended. Only the ordered presentation remains.
     fn present_outcomes(&mut self, now: Ts, resolutions: Vec<Resolution>) {
         let mut results = Vec::new();
         for Resolution { output_id, outcome } in resolutions {
-            match self.resolve_expert_output(&output_id, outcome) {
-                Some(Resolved::Say(text)) => {
-                    self.say_tool_text(now, text, VoiceRunParticipation::Outside);
-                }
-                Some(Resolved::Reply(result)) => results.push(result),
-                None => {}
+            let Some(entry) = self.session.chat_ctx.entry(&output_id) else { continue };
+            let ChatItem::FunctionCallOutput(output) = &entry.item else { continue };
+            if let Some(text) = lk_agents_core::tool_outcome::verbatim(&outcome) {
+                self.say_tool_text(now, text.to_owned(), VoiceRunParticipation::Outside);
+            } else if output.reply_required {
+                results.push(json!({"tool": output.name, "is_error": output.is_error, "output": output.output}));
             }
         }
         let instructions = match results.as_slice() {
@@ -308,21 +319,36 @@ impl VoiceDriver {
         self.reply_with_instructions(now, instructions, None, VoiceRunParticipation::Outside);
     }
 
-    /// The outcome replaces the originating call's pending output and ends that call.
-    fn resolve_expert_output(&mut self, output_id: &str, outcome: ToolOutcome) -> Option<Resolved> {
-        let (mut call, mut pending) = (None, None);
-        for item in self.session.chat_ctx.items() {
-            match item {
-                ChatItem::FunctionCall(c) if c.output_id() == output_id => call = Some(c.clone()),
-                ChatItem::FunctionCallOutput(o) if o.id == output_id => {
-                    pending = Some(o.id.clone())
-                }
-                _ => {}
-            }
+    fn replace_expert_output(&mut self, output: lk_agents_abi::FunctionCallOutput) {
+        if let Some(turn) = &mut self.activity.pending_turn
+            && let Some(entry) = self.session.chat_ctx.entry(&output.id)
+            && let ChatItem::FunctionCallOutput(previous) = &entry.item
+        {
+            turn.previous_outputs
+                .entry(output.id.clone())
+                .or_insert_with(|| previous.output.clone());
         }
-        // The application replaced the record meanwhile: nothing is left to resolve.
-        let (Some(call), Some(pending)) = (call, pending) else {
-            return None;
+        self.replace_items([ChatItem::FunctionCallOutput(output)]);
+    }
+
+    pub(super) fn refresh_expert_output(&mut self, output_id: &str) {
+        let Some(entry) = self.session.chat_ctx.entry(output_id) else { return };
+        let ChatItem::FunctionCallOutput(output) = &entry.item else { return };
+        let Some(outcome) = self.session.experts.pending_output(output_id, &output.output) else {
+            return;
+        };
+        if let ToolOutcome::InputRequired { question, .. } = outcome {
+            let mut output = output.clone();
+            output.output =
+                format!("{}{question}", lk_agents_abi::llm::tool_executor::WAITING_PREFIX);
+            self.replace_expert_output(output);
+            return;
+        }
+        let Some(call) = self.session.chat_ctx.items().find_map(|item| match item {
+            ChatItem::FunctionCall(call) if call.output_id() == output_id => Some(call.clone()),
+            _ => None,
+        }) else {
+            return;
         };
         let mut execution = answer(&call, outcome.into(), self.step.wall());
         let status = execution.end.unwrap_or(ToolEndStatus::Done);
@@ -333,19 +359,8 @@ impl VoiceDriver {
             message: Some(execution.output.output.clone()),
             status,
         }));
-        let reply_required = execution.output.reply_required;
-        let result = serde_json::json!({
-            "tool": call.name,
-            "is_error": execution.output.is_error,
-            "output": execution.output.output,
-        });
-        execution.output.id = pending;
-        self.replace_items([ChatItem::FunctionCallOutput(execution.output)]);
-        match execution.delivery {
-            Some(Delivery::Say(text)) => Some(Resolved::Say(text)),
-            _ if reply_required => Some(Resolved::Reply(result)),
-            _ => None,
-        }
+        execution.output.id = output_id.to_owned();
+        self.replace_expert_output(execution.output);
     }
 
     fn reply_to_held_responses(&mut self, now: Ts) {
@@ -391,14 +406,6 @@ impl VoiceDriver {
             self.session.experts.reserve(reference, message.clone());
         }
     }
-}
-
-/// What presenting a resolved call still needs.
-enum Resolved {
-    /// Its verbatim text, said as is.
-    Say(String),
-    /// Its result, worded by the frontend.
-    Reply(serde_json::Value),
 }
 
 impl super::AgentActivity {
