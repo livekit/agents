@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lk_agents_abi::BoxFuture;
 use lk_agents_abi::a2a_protocol as a2a;
@@ -17,6 +18,8 @@ pub struct Journal {
     origin: Option<ToolCallRef>,
     input_request: Option<InputRequestRef>,
     observed_input: Mutex<Option<InputRequestRef>>,
+    /// An event of this exchange is saved, so recovery knows which task to read.
+    task_saved: AtomicBool,
     /// Streamed answer chunks received since the last checkpoint, merged into one update.
     chunks: Mutex<Option<a2a::TaskArtifactUpdateEvent>>,
     control_scope: Option<RemoteControlScope>,
@@ -39,6 +42,7 @@ impl Journal {
             origin,
             input_request,
             observed_input: Mutex::new(None),
+            task_saved: AtomicBool::new(false),
             chunks: Mutex::new(None),
             control_scope: None,
         }
@@ -160,6 +164,7 @@ impl RequestObserver for Journal {
     ) -> BoxFuture<'a, Result<a2a::StreamResponse, ClientError>> {
         Box::pin(async move {
             if request.streaming
+                && self.task_saved.load(Ordering::Acquire)
                 && let a2a::StreamResponse::ArtifactUpdate(chunk) = &response
                 && chunk.last_chunk != Some(true)
             {
@@ -214,6 +219,7 @@ impl RequestObserver for Journal {
                 a2a::StreamResponse::Message(_) => None,
             };
             let Some(target) = target else { return Ok(raw) };
+            self.task_saved.store(true, Ordering::Release);
             let accepted = self
                 .owner
                 .recover(
