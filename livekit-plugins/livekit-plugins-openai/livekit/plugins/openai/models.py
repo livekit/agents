@@ -169,12 +169,12 @@ CometAPIChatModels = Literal[
 
 MartLLMChatModels = Literal[
     # model ids as returned by GET https://api.martllm.com/v1/models
-    "anthropic/claude-haiku-4.5",
-    "anthropic/claude-sonnet-4.5",
     "deepseek/deepseek-v3.2",
+    "deepseek/deepseek-v4.1-flash",
     "meta-llama/llama-3.3-70b-instruct",
     "mistralai/mistral-small-4",
     "moonshotai/kimi-k2",
+    "z-ai/glm-5.3",
 ]
 
 TogetherChatModels = Literal[
