@@ -319,15 +319,16 @@ impl VoiceDriver {
             instructions.push('\n');
             instructions.push_str(&observation);
         }
+        self.answer(Some(call), Answer::ReplyPlan(Some(self.plan_reply(plan))));
+    }
+
+    pub(super) fn plan_reply(
+        &self,
+        plan: crate::generation::ReplyPlan,
+    ) -> Box<crate::generation::PlannedReply> {
         let instructions = self.activity.instructions.render(Some(Modality::Audio));
         let record = self.session.chat_ctx.agent_chat_ctx();
         let request = plan.spec.plan(&record, &instructions, self.step.wall());
-        self.answer(
-            Some(call),
-            Answer::ReplyPlan(Some(Box::new(crate::generation::PlannedReply {
-                request,
-                tool_choice: plan.tool_choice,
-            }))),
-        );
+        Box::new(crate::generation::PlannedReply { request, tool_choice: plan.tool_choice })
     }
 }

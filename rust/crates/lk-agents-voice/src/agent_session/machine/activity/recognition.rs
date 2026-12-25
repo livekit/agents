@@ -829,8 +829,19 @@ impl VoiceDriver {
         self.reply_to_turn(now, &info, applied);
     }
 
-    /// Stops the current speech if it allows it; otherwise the reply queues behind it.
+    /// A new user turn can interrupt an unheard correction even before it takes the floor.
     pub(crate) fn interrupt_for_user_turn(&mut self, now: Ts) {
+        let scheduler = &self.activity.speech_scheduler;
+        let waiting: Vec<_> = scheduler
+            .speeches()
+            .filter_map(|(id, handle)| {
+                (scheduler.status(id) == Some(Status::WaitingForTools) && handle.interruptible())
+                    .then_some(id)
+            })
+            .collect();
+        for id in waiting {
+            let _ = self.interrupt_speech(now, id, InterruptCause::UserTurn);
+        }
         let Some((current, _)) = self.activity.current_speech().filter(|(_, h)| h.interruptible())
         else {
             return;
@@ -859,7 +870,7 @@ impl VoiceDriver {
                 SpeechKind::Say | SpeechKind::GenerateReply | SpeechKind::Realtime => false,
             };
             let unheard = match scheduling.status(id)? {
-                Status::Queued => true,
+                Status::Queued | Status::WaitingForTools => true,
                 Status::Current => !speaking && paused != Some(id),
                 Status::Preemptive | Status::Working | Status::Discarded => false,
             };

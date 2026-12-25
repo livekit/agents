@@ -54,6 +54,8 @@ mod speech_scheduler {
         /// to commit.
         Preemptive,
         Current,
+        /// An unheard correction needs the preceding direct tools, which may ask for the floor.
+        WaitingForTools,
         /// Step spoken, tools running: neither current nor queued until requeued or finished.
         Working,
         /// Rejected or discarded: the driver interrupted it and it is winding down to its end.
@@ -297,6 +299,13 @@ mod speech_scheduler {
 
         pub(super) fn enqueue(&mut self, speech: SpeechId) {
             self.speech_q.push_back(speech);
+        }
+
+        pub(crate) fn resume_after_tools(&mut self, speech: SpeechId) {
+            if self.status(speech) == Some(Status::WaitingForTools) {
+                self.set_status(speech, Status::Queued);
+                self.enqueue(speech);
+            }
         }
 
         /// The owed gap expires where it is read, and the head is authorized, armed behind the
@@ -806,6 +815,7 @@ impl VoiceDriver {
         add_to_chat_ctx: bool,
         host_asked: bool,
         voice_run: VoiceRunParticipation,
+        wait_for_tools: bool,
     ) -> bool {
         // Only a generation the realtime server started on its own is not user-initiated.
         let user_initiated = kind != SpeechKind::Realtime || host_asked;
@@ -830,6 +840,7 @@ impl VoiceDriver {
         let status = match (rejected, kind) {
             (Some(_), _) => Status::Discarded,
             (None, SpeechKind::Preemptive) => Status::Preemptive,
+            (None, _) if wait_for_tools => Status::WaitingForTools,
             (None, _) => Status::Queued,
         };
         if status == Status::Preemptive {
@@ -849,7 +860,8 @@ impl VoiceDriver {
             None if status == Status::Preemptive => {
                 s.hold_preemptive_generation(speech, preflight.unwrap_or_default())
             }
-            None => s.enqueue(speech),
+            None if status == Status::Queued => s.enqueue(speech),
+            None => {}
         }
         rejected.is_none()
     }

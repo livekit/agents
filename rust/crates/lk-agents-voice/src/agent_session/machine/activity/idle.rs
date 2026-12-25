@@ -91,12 +91,13 @@ impl AgentActivity {
     pub(crate) fn is_idle(&self) -> bool {
         let activity = self;
         // Busy: every held handle is in flight, except one whose tools run (the current speech is
-        // released for `foreground()` from inside a tool) and a live preemptive generation.
+        // released for `foreground()` from inside a tool), a correction waiting for those tools,
+        // and a live preemptive generation.
         let scheduling = &activity.speech_scheduler;
         let winding_down = scheduling.speech_ids().any(|id| match scheduling.status(id) {
             None => true,
             Some(Status::Working) => !activity.tools_in_flight.contains(&id),
-            Some(Status::Preemptive) => false,
+            Some(Status::Preemptive | Status::WaitingForTools) => false,
             Some(Status::Current | Status::Queued | Status::Discarded) => true,
         });
         scheduling.no_current_speech()

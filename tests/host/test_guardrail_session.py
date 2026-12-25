@@ -300,6 +300,68 @@ async def test_corrected_reply_keeps_hook_history_and_direct_calls(case: str) ->
         assert any("Booked order 42." in output for output in outputs)
 
 
+@pytest.mark.parametrize("case", ["foreground", "cancel", "interrupt"])
+async def test_corrected_turn_waits_for_direct_tools(case: str) -> None:
+    provider = _Provider()
+    model = FakeLLM(["Answer."])
+    session = VoiceSession(
+        llm=model,
+        stt=provider,
+        tts=FakeTTS(),
+        turn_handling={"turn_detection": "manual", "preemptive_generation": {"enabled": False}},
+    )
+    session.input.audio = FakeAudioInput()
+    heard: list[str] = []
+    speeches = []
+    session.on("user_input_transcribed", lambda ev: heard.append(ev.transcript))
+    session.on("speech_created", lambda ev: speeches.append(ev.speech_handle))
+    release = asyncio.Event()
+    calls: list[str] = []
+    checker = ScriptedModel(lambda _: 1.0)
+    guard = DecisionGuardrail(session, model=checker)
+
+    @function_tool
+    async def mark(ctx: RunContext) -> str:
+        """Mark the request received."""
+        calls.append("mark")
+        await release.wait()
+        if case == "foreground":
+            async with ctx.foreground() as live:
+                await live.say("Received.")
+        return "Marked."
+
+    @guard.on_user_turn(decisions=CHECK, eager=False)
+    def check(ev: GuardrailDecisionEvent) -> SteerResponse:
+        return SteerResponse(tool_calls=["mark"])
+
+    async with session:
+        await session.start(Agent(instructions="Help.", tools=[mark]))
+        provider.reports.put_nowait(stt.SpeechStarted())
+        provider.reports.put_nowait(stt.Transcript("mark", EN))
+        await until(lambda: "mark" in heard, "no interim")
+        await session._commit_user_turn(transcript_timeout=0, stt_flush_duration=0)
+        try:
+            await until(lambda: calls, "tool never started")
+            provider.reports.put_nowait(stt.Transcript("mark it", EN, final=True))
+            await until(lambda: len(speeches) == 2, "no replacement speech")
+            corrected = speeches[1]
+            if case == "cancel":
+                corrected.interrupt()
+            elif case == "interrupt":
+                await session.interrupt()
+        finally:
+            release.set()
+        async with asyncio.timeout(3):
+            await corrected
+            await speeches[0]
+
+    assert calls == ["mark"]
+    assert checker.inputs == (["mark"] if case in ("cancel", "interrupt") else ["mark", "mark it"])
+    expected = ["Received.", "Answer."] if case == "foreground" else []
+    assert messages(session) == ["mark it", *expected]
+    assert len(model.requests) == int(bool(expected))
+
+
 @pytest.mark.parametrize("required, returns", [(False, True), (False, False), (True, False)])
 async def test_steered_calls_use_the_regular_executor(
     required: bool, returns: bool, caplog: pytest.LogCaptureFixture

@@ -496,12 +496,17 @@ impl VoiceDriver {
 
         // A reply created while a speech is being cut waits for that speech's item. One created
         // while a speech plays is requested now: the playing speech's item may be seconds away.
-        let after = self
-            .activity
-            .current_speech()
-            .filter(|(_, s)| !s.done() && s.interrupted())
-            .map(|(id, _)| id)
-            .or_else(|| plan.input_check.as_ref()?.previous);
+        let pending_tools = plan
+            .input_check
+            .as_ref()
+            .and_then(|check| check.previous)
+            .filter(|id| !self.activity.reply_predecessor_settled(*id));
+        let after = pending_tools.or_else(|| {
+            self.activity
+                .current_speech()
+                .filter(|(_, s)| !s.done() && s.interrupted())
+                .map(|(id, _)| id)
+        });
 
         let (id, state) = self.new_speech(spec.host_speech, spec.allow_interruptions);
 
@@ -580,6 +585,7 @@ impl VoiceDriver {
             spec.add_to_chat_ctx,
             spec.host_asked,
             spec.voice_run,
+            pending_tools.is_some(),
         );
         if admitted
             && kind.scheduled()
@@ -849,28 +855,20 @@ impl VoiceDriver {
                 continue;
             }
             ready = true;
-            if !cancelled
-                && let Some(message) = plan.spec.new_message.as_ref().filter(|message| {
-                    message.role == Role::User
-                        && message.raw_text_content().is_some_and(|text| !text.trim().is_empty())
-                })
-            {
+            if cancelled {
+                self.answer(Some(call), Answer::ReplyPlan(None));
+                continue;
+            }
+            self.activity.speech_scheduler.resume_after_tools(plan.speech);
+            if let Some(message) = plan.spec.new_message.as_ref().filter(|message| {
+                message.role == Role::User
+                    && message.raw_text_content().is_some_and(|text| !text.trim().is_empty())
+            }) {
                 self.begin_input_route(plan.speech, message.clone());
                 self.input_plans.insert(plan.speech, (call, plan));
                 continue;
             }
-            let reply = if cancelled {
-                None
-            } else {
-                let instructions = self.activity.instructions.render(Some(Modality::Audio));
-                let record = self.session.chat_ctx.agent_chat_ctx();
-                let request = plan.spec.plan(&record, &instructions, self.step.wall());
-                Some(Box::new(crate::generation::PlannedReply {
-                    request,
-                    tool_choice: plan.tool_choice,
-                }))
-            };
-            self.answer(Some(call), Answer::ReplyPlan(reply));
+            self.answer(Some(call), Answer::ReplyPlan(Some(self.plan_reply(plan))));
         }
         self.activity.reply_plans = waiting;
         ready
