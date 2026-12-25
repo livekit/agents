@@ -151,9 +151,11 @@ impl VoiceDriver {
     pub(crate) fn issue_turn_hook(
         &mut self,
         now: Ts,
-        info: crate::audio_recognition::EndOfTurnInfo,
+        mut info: crate::audio_recognition::EndOfTurnInfo,
         span: telemetry::UserTurnSpan,
     ) {
+        // what the hook adds follows the user's words
+        info.stamped_at = Some(self.step.wall());
         let id = self.activity.hooks.mint();
         let call = HookCall::OnUserTurnCompleted {
             id,

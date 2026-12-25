@@ -268,6 +268,68 @@ fn false_interruption_discards_the_abandoned_user_anchor() {
     assert!(started >= 1_704_067_211.0, "stale false-interruption anchor: {started}");
 }
 
+/// A sentence said after a sound with no words follows the agent line that started in between,
+/// in the conversation and in the request for its reply.
+/// https://github.com/livekit/agents/pull/9477 https://github.com/livekit/agents/issues/7063
+#[test]
+fn a_sentence_after_a_wordless_sound_follows_the_agent_line_between() {
+    let setup = Setup { stt: true, vad: true, ..Setup::default() };
+    let sentence = |utterance: u32, text: &str| {
+        [
+            Input::VadStart { vad: Ref::new(0), speech_ms: Millis(300) },
+            Input::SttStart { stt: Ref::new(0) },
+            Input::Advance { ms: Millis(500) },
+            Input::SttFinal {
+                utterance: Ref::new(utterance),
+                text: UserText(text.into()),
+                speaker: None,
+            },
+            Input::VadEnd { vad: Ref::new(0), silence_ms: Millis(250) },
+            Input::SttEnd { utterance: Ref::new(utterance) },
+            Input::Advance { ms: Millis(800) },
+        ]
+    };
+    let mut inputs = sentence(0, "Where is my order?").to_vec();
+    inputs.extend([
+        // the sound comes after the turn is committed and before its reply starts
+        Input::VadStart { vad: Ref::new(0), speech_ms: Millis(100) },
+        Input::Advance { ms: Millis(100) },
+        Input::VadEnd { vad: Ref::new(0), silence_ms: Millis(250) },
+        Input::LlmText {
+            chat: Ref::new(0),
+            text: AgentText("It left the warehouse this morning. ".repeat(4)),
+        },
+        Input::LlmEnd { chat: Ref::new(0) },
+        Input::Advance { ms: Millis(1_000) },
+    ]);
+    inputs.extend(sentence(1, "And when does it arrive?"));
+    let run = simulate(async {
+        let mut run = Run::start(&setup, 0, Default::default()).await;
+        for input in &inputs {
+            crate::playout::apply_with_playout(&mut run, input).await;
+        }
+        run
+    });
+    let events = run.record.host_view().events();
+    let messages: Vec<_> = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            SessionEvent::ConversationItemAdded { item, .. } => item.as_message(),
+            _ => None,
+        })
+        .collect();
+    let line = messages.iter().find(|m| m.role == Role::Assistant).expect("the reply was heard");
+    let second = messages.iter().rfind(|m| m.role == Role::User).expect("two user turns");
+    let request = run.record.journal().iter().rev().find_map(|(_, step)| match step {
+        lk_agents_voice::trace::Step::Generation(
+            lk_agents_voice::trace::GenerationStep::ChatRequested { ctx_ids, .. },
+        ) => Some(ctx_ids),
+        _ => None,
+    });
+    assert_eq!(request.and_then(|ids| ids.last()), Some(&second.id), "the request ends with it");
+    assert!(line.created_at < second.created_at, "the sentence follows the line");
+}
+
 /// When the adaptive interruption detector fails, local VAD interrupts the agent at once.
 /// https://github.com/livekit/agents/pull/7923 https://github.com/livekit/agents/pull/5142
 #[test]

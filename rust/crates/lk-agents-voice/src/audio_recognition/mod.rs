@@ -381,6 +381,9 @@ pub struct EndOfTurnInfo {
     pub snapshot: TurnSnapshot,
     /// The interim the turn committed with, while its final may still come.
     pub promoted: Option<Promoted>,
+    /// The user item's stamp, taken as `on_user_turn_completed` is called; `None` until then and
+    /// without host hooks.
+    pub stamped_at: Option<std::time::SystemTime>,
 }
 
 pub use lk_agents_abi::turn::interruption::{InterruptionSignal, OverlapVerdict};
