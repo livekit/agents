@@ -7,7 +7,7 @@ import enum
 import random
 from collections.abc import AsyncGenerator, AsyncIterator, Generator
 from importlib.resources import as_file, files
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
@@ -21,6 +21,9 @@ from ..utils.aio import cancel_and_wait
 from ..utils.audio import audio_frames_from_file
 from .agent_session import AgentSession
 from .events import AgentStateChangedEvent
+
+if TYPE_CHECKING:
+    from livekit.rtc.audio_mixer import _Contribution
 
 _resource_stack = contextlib.ExitStack()
 atexit.register(_resource_stack.close)
@@ -131,6 +134,49 @@ _AUDIO_SOURCE_BUFFER_MS = 400
 _TRACK_NAME = "background_audio"
 
 
+class _PlayoutMixer(rtc.AudioMixer):
+    """Associate each sound with the local playout deadline of its last mixed block."""
+
+    def __init__(self, stream_timeout_ms: int) -> None:
+        super().__init__(48000, 1, blocksize=4800, capacity=1, stream_timeout_ms=stream_timeout_ms)
+        self._handles: dict[AsyncIterator[rtc.AudioFrame], PlayHandle] = {}
+        self._captures: dict[int, asyncio.Future[float]] = {}
+        self._frames_read = 0
+
+    def add_sound(self, stream: AsyncIterator[rtc.AudioFrame], handle: PlayHandle) -> None:
+        self._handles[stream] = handle
+        self.add_stream(stream)
+
+    def remove_stream(self, stream: AsyncIterator[rtc.AudioFrame]) -> None:
+        self._handles.pop(stream, None)
+        super().remove_stream(stream)
+
+    async def _get_contribution(
+        self, stream: AsyncIterator[rtc.AudioFrame], buf: np.ndarray
+    ) -> _Contribution:
+        contribution = await super()._get_contribution(stream, buf)
+        if (handle := self._handles.get(stream)) is not None and not handle.done():
+            if contribution.had_data:
+                # The mixer enqueues one block after gathering this round's contributions.
+                # Earlier blocks have either been read by capture() or are still in the FIFO.
+                index = self._frames_read + self._queue.qsize() + 1
+                if index not in self._captures:
+                    self._captures[index] = asyncio.get_running_loop().create_future()
+                handle._last_capture = self._captures[index]
+            if contribution.exhausted:
+                handle._finish_input()
+        return contribution
+
+    async def capture(self, source: rtc.AudioSource) -> None:
+        loop = asyncio.get_running_loop()
+        async for frame in self:
+            self._frames_read += 1
+            capture = self._captures.pop(self._frames_read, None)
+            await source.capture_frame(frame)
+            if capture is not None:
+                capture.set_result(loop.time() + source.queued_duration)
+
+
 class BackgroundAudioPlayer:
     def __init__(
         self,
@@ -169,9 +215,7 @@ class BackgroundAudioPlayer:
         self._thinking_sound = thinking_sound if is_given(thinking_sound) else None
 
         self._audio_source = rtc.AudioSource(48000, 1, queue_size_ms=_AUDIO_SOURCE_BUFFER_MS)
-        self._audio_mixer = rtc.AudioMixer(
-            48000, 1, blocksize=4800, capacity=1, stream_timeout_ms=stream_timeout_ms
-        )
+        self._audio_mixer = _PlayoutMixer(stream_timeout_ms)
         self.publication: rtc.LocalTrackPublication | None = None
         self._lock = asyncio.Lock()
 
@@ -418,15 +462,22 @@ class BackgroundAudioPlayer:
                     if stop_t is not None and (t - stop_t) >= int(fade_out * frame.sample_rate):
                         break
             finally:
-                # use try/finally because the mixer's asyncio.wait_for can cancel
-                # __anext__, which finalizes the generator and skips code after
-                # the async for loop
-                play_handle._mark_playout_done()
+                # A new thinking cue may start while the previous cue drains locally.
+                if self._thinking_handle is play_handle:
+                    self._thinking_handle = None
+                # A zero-length source has no local playout to wait for.
+                if not t:
+                    play_handle._mark_playout_done()
 
         gen = _gen_wrapper()
         try:
-            self._audio_mixer.add_stream(gen)
-            await play_handle.wait_for_playout()
+            self._audio_mixer.add_sound(gen, play_handle)
+            assert self._mixer_atask is not None
+            done, _ = await asyncio.wait(
+                (play_handle._done_fut, self._mixer_atask), return_when=asyncio.FIRST_COMPLETED
+            )
+            if self._mixer_atask in done and not self._mixer_atask.cancelled():
+                play_handle._mark_playout_done(self._mixer_atask.exception())
         finally:
             self._audio_mixer.remove_stream(gen)
             play_handle._mark_playout_done()
@@ -440,8 +491,7 @@ class BackgroundAudioPlayer:
 
     @log_exceptions(logger=logger)
     async def _run_mixer_task(self) -> None:
-        async for frame in self._audio_mixer:
-            await self._audio_source.capture_frame(frame)
+        await self._audio_mixer.capture(self._audio_source)
 
     async def _publish_track(self) -> None:
         if self.publication is not None:
@@ -455,9 +505,10 @@ class BackgroundAudioPlayer:
 
 class PlayHandle:
     def __init__(self, fade_out: float = 0.0) -> None:
-        self._done_fut = asyncio.Future[None]()
+        self._done_fut = asyncio.Future[BaseException | None]()
         self._stop_fut = asyncio.Future[None]()
         self._fade_out = fade_out
+        self._last_capture: asyncio.Future[float] | None = None
 
     def done(self) -> bool:
         """
@@ -471,7 +522,7 @@ class PlayHandle:
 
         If the source was started with a ``fade_out`` duration, this
         triggers the fade-out and the handle stays "not done" until the
-        generator has finished tailing out. With ``fade_out=0`` (the
+        fade has played out on the local source. With ``fade_out=0`` (the
         default), playback is cut immediately as before.
         """
         if self.done():
@@ -480,17 +531,16 @@ class PlayHandle:
         with contextlib.suppress(asyncio.InvalidStateError):
             self._stop_fut.set_result(None)
             # Mark done immediately only when there's no fade-out to
-            # honour; otherwise the play task's wait_for_playout would
-            # return before the generator has tailed out, and the
-            # finally block would aclose() the generator mid-fade.
+            # honour; the play task keeps the generator alive during the fade.
             if self._fade_out <= 0:
                 self._mark_playout_done()
 
     async def wait_for_playout(self) -> None:
         """
-        Waits for the sound to finish playing.
+        Waits for this sound to finish playing on the local audio source.
         """
-        await asyncio.shield(self._done_fut)
+        if (error := await asyncio.shield(self._done_fut)) is not None:
+            raise error
 
     def __await__(self) -> Generator[Any, None, PlayHandle]:
         async def _await_impl() -> PlayHandle:
@@ -499,9 +549,20 @@ class PlayHandle:
 
         return _await_impl().__await__()
 
-    def _mark_playout_done(self) -> None:
+    def _finish_input(self) -> None:
+        if self._last_capture is None:
+            self._mark_playout_done()
+            return
+
+        # Snapshotting the deadline at capture lets later sounds continue playing.
+        loop = asyncio.get_running_loop()
+        self._last_capture.add_done_callback(
+            lambda capture: loop.call_at(capture.result(), self._mark_playout_done)
+        )
+
+    def _mark_playout_done(self, error: BaseException | None = None) -> None:
         with contextlib.suppress(asyncio.InvalidStateError):
-            self._done_fut.set_result(None)
+            self._done_fut.set_result(error)
 
 
 async def _loop_audio_frames(file_path: str) -> AsyncGenerator[rtc.AudioFrame, None]:
