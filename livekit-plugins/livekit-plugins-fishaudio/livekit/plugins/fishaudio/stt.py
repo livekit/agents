@@ -389,7 +389,13 @@ class STT(stt.STT):
         session = self._agent_session
         # With more than one stream open, another session or caller shares this STT, and which
         # stream hears the user of this agent isn't known. Then nobody's agent is speaking.
-        if self._agent_replying and session is not None and len(streams) == 1:
+        # The same goes for a session whose agent now listens through another STT.
+        if (
+            self._agent_replying
+            and session is not None
+            and len(streams) == 1
+            and _uses_stt(session, self)
+        ):
             # a reply that is only text has the same states, but nobody acknowledges it aloud
             audible = session.output.audio is not None and session.output.audio_enabled
             speaking = audible and _stt_ends_turns(session)
@@ -983,13 +989,12 @@ def _uses_stt(session: AgentSession, instance: STT) -> bool:
 
     A job can run more sessions than its primary one, and their agents speak at other times.
     """
-    try:
-        active = session.current_agent.stt
-    except RuntimeError:
+    # not current_agent: during a handoff that is the next agent, while this one still speaks
+    activity = session._activity
+    if activity is None:
         # the session is still starting
         return False
-    if not is_given(active):
-        active = session.stt
+    active = activity.stt
     if isinstance(active, stt.FallbackAdapter):
         return any(candidate is instance for candidate in active._stt_instances)
     return active is instance

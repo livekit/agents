@@ -22,6 +22,7 @@ from livekit.agents.llm import ChatMessage
 from livekit.agents.stt import FallbackAdapter, SpeechEvent, SpeechEventType
 from livekit.agents.testing import fake_job_context
 from livekit.agents.utils.aio.channel import ChanEmpty
+from livekit.agents.voice.agent_activity import AgentActivity
 from livekit.agents.voice.events import ConversationItemAddedEvent
 from livekit.plugins.fishaudio import STT
 from livekit.plugins.fishaudio.stt import SpeechStream, _close_code_to_status
@@ -746,6 +747,7 @@ def _agent_session(job: JobContext, stt, *, agent: Agent | None = None) -> Agent
     """The job's session, with an agent that can be heard, but not started."""
     session = AgentSession(stt=stt, turn_handling=TurnHandlingOptions(turn_detection="stt"))
     session._agent = agent or Agent(instructions="")
+    session._activity = AgentActivity(session._agent, session)
     session.output.audio = FakeAudioOutput()
     job._primary_agent_session = session
     return session
@@ -981,6 +983,7 @@ async def test_agent_speech_is_reported_only_if_the_stt_ends_turns(
     stt = STT(api_key="test-key", http_session=MagicMock())
     session = AgentSession(stt=stt, turn_handling=turn_handling(session_mode))
     session._agent = Agent(instructions="", turn_handling=turn_handling(agent_mode))
+    session._activity = AgentActivity(session._agent, session)
     session.output.audio = FakeAudioOutput()
     job._primary_agent_session = session
     stream = _make_stream(stt)
@@ -1098,3 +1101,46 @@ async def test_a_closed_stt_stops_following_the_agent(job: JobContext):
 
     session._update_agent_state("speaking")
     assert not stt._agent_speaking
+
+
+@pytest.mark.virtual_time
+async def test_an_agent_that_left_the_stt_is_not_reported_to_another_session(job: JobContext):
+    server = FishServer()
+    stt = STT(api_key="test-key", http_session=server)
+    sessions = []
+    for _ in range(2):
+        session = AgentSession(
+            stt=stt,
+            tts=FakeTTS(fake_audio_duration=1.0),
+            vad=None,
+            turn_handling=TurnHandlingOptions(turn_detection="stt"),
+        )
+        session.input.audio = FakeAudioInput()
+        session.output.audio = FakeAudioOutput()
+        await session.start(Agent(instructions=""), record=False)
+        sessions.append(session)
+    await wait_until(lambda: len(server.sockets) == 2 and bool(server.sockets[1].sent))
+    primary, other = sessions
+
+    primary.update_agent(Agent(instructions="", stt=FakeSTT()))
+    await wait_until(lambda: server.sockets[0].closed)
+    await primary.say("Hello.")
+    await asyncio.sleep(0.1)
+    assert [_flags(ws) for ws in server.sockets] == [[], []]
+
+    await primary.aclose()
+    await other.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_the_last_words_before_a_handoff_to_another_stt_are_speech(job: JobContext):
+    session, ws = await _start_llm_session(FishServer(), ttft=0.5)
+
+    # the old agent says this before the handoff, when the new one is already the current agent
+    goodbye = session.say("I'll put you through.")
+    session.update_agent(Agent(instructions="", stt=FakeSTT()))
+    await wait_until(lambda: session.agent_state == "speaking")
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == [True]
+    await goodbye
+    await session.aclose()
