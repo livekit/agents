@@ -1567,6 +1567,14 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             await activity.aclose()
         self._activity = None
 
+        if (
+            handoff_task := self._update_activity_atask
+        ) is not None and handoff_task is not asyncio.current_task():
+            handoff_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            await asyncio.wait([handoff_task])
+            if self._update_activity_atask is handoff_task:
+                self._update_activity_atask = None
+
         # the final usage of every realtime session must land before the session closes;
         # asyncio.wait, unlike gather, never cancels a provider's own close
         if self._rt_closing:
@@ -2189,7 +2197,9 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                     if reuse_resources is not None:
                         await reuse_resources.cleanup()
                         reuse_resources = None
-                    self._next_activity = None
+                    if self._next_activity is not None:
+                        await self._next_activity.aclose()
+                        self._next_activity = None
                     self._activity = None
                     return
 
