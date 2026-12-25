@@ -2,19 +2,30 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
 import statistics
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
 
-from livekit.agents import Agent, DelegationOptions, InputRequired, TextSession, llm
+from livekit.agents import (
+    Agent,
+    DelegationOptions,
+    InputRequired,
+    TextSession,
+    VoiceSession,
+    llm,
+)
+from livekit.agents.a2a import RemoteAgent
 from livekit.agents.storage import ContextStore
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
-from tests.fakes import FakeLLM, tool_call
+from tests.fakes import FakeLLM, last_input, tool_call, until
+from tests.host.a2a_peer import serving
 
 from .models import write_live_report
 
@@ -59,15 +70,22 @@ def routing_cases() -> list[RoutingCase]:
 
 
 class RoutingModel(llm.LLM):
-    """Observe real provider output; optional prompt experiments keep native tools and validation."""
+    """Observe real provider output; optional prompt experiments keep native tools and validation.
+    `prompt` replaces the instructions of the requests that offer `tool`."""
 
-    def __init__(self, model: llm.LLM, *, prompt: str | None = None) -> None:
+    def __init__(
+        self, model: llm.LLM, *, prompt: str | None = None, tool: str = "route_input_response"
+    ) -> None:
         super().__init__()
         self.inner = model
+        self.scripted: Callable[[str, dict[str, Any]], llm.FunctionToolCall | None] | None = None
+        """Given the tool a request offers and its input, what answers in the model's place."""
         self.prompt = prompt
+        self.tool = tool
         self.requests: list[llm.ChatContext] = []
         self.calls: list[llm.FunctionToolCall] = []
-        self.seconds = 0.0
+        self.durations: list[tuple[str, float]] = []
+        """The tool each finished request offered, and how long it took."""
 
     @property
     def model(self) -> str:
@@ -85,8 +103,14 @@ class RoutingModel(llm.LLM):
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
         **kwargs: Any,
     ) -> llm.LLMStream:
+        if self.scripted is not None:
+            answer = self.scripted(_offered(tools), json.loads(last_input(chat_ctx) or ""))
+            if answer is not None:
+                return FakeLLM([answer]).chat(
+                    chat_ctx=chat_ctx, tools=tools, conn_options=conn_options
+                )
         history = chat_ctx.copy()
-        if self.prompt is not None:
+        if self.prompt is not None and _offered(tools) == self.tool:
             first = history.items[0]
             assert first.type == "message" and first.role == "system"
             items = history.items
@@ -98,6 +122,14 @@ class RoutingModel(llm.LLM):
         return _RoutingStream(
             self, chat_ctx=history, tools=tools or [], conn_options=conn_options, extra=kwargs
         )
+
+
+def _offered(tools: list[llm.Tool] | None) -> str:
+    """The one tool a routing request offers."""
+    assert tools is not None
+    [tool] = tools
+    assert isinstance(tool, llm.RawFunctionTool)
+    return tool.info.name
 
 
 class _RoutingStream(llm.LLMStream):
@@ -120,7 +152,7 @@ class _RoutingStream(llm.LLMStream):
                         self._llm.calls.extend(chunk.delta.tool_calls)
                     self.send(chunk)
         finally:
-            self._llm.seconds += perf_counter() - started
+            self._llm.durations.append((_offered(self._tools), perf_counter() - started))
 
 
 async def evaluate_routing(case: RoutingCase, model: RoutingModel, directory: Path) -> None:
@@ -173,7 +205,7 @@ async def evaluate_routing(case: RoutingCase, model: RoutingModel, directory: Pa
         observed.update(
             expected=expected,
             actual=actual,
-            detector_seconds=model.seconds,
+            detector_seconds=sum(seconds for _, seconds in model.durations),
             prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
             prompt=prompt,
             offered=offered,
@@ -215,15 +247,245 @@ async def evaluate_routing(case: RoutingCase, model: RoutingModel, directory: Pa
         )
 
 
-def routing_summary(directory: Path) -> dict[str, object]:
-    """Summarize every case, deduplicating pytest's artifact symlinks; failures stay in the total."""
-    paths = {path.resolve() for path in directory.glob("*/live-model-report.json")}
+@dataclass(frozen=True)
+class CallTask:
+    """A task of the remote agent: running, or waiting for the answer to its `question`."""
+
+    request: str
+    question: str | None = None
+    human: str | None = None  # what the person said for it, when not the request itself
+    progress: str | None = None  # what the running task last reported
+
+
+@dataclass(frozen=True, kw_only=True)
+class CallCase:
+    """A remote call the frontend makes for `human`, and what should happen to it."""
+
+    id: str
+    split: Literal["development", "heldout"]
+    kind: str
+    tasks: tuple[CallTask, ...]
+    human: str
+    request: str
+    action: Literal["new", "replace", "nothing", "continue", "respond", "unclear"]
+    task: int | None
+    because: str
+    selected: int | None = None  # the task the frontend names in the call
+    accepts: tuple[str, ...] = ()  # other actions that do the person no harm here
+    after_talk: bool = False  # small talk comes before `human`
+
+
+CALL_TOOL = "route_remote_call"
+# what the routing model answers to the turns before the one it is judged on
+NOTHING_TO_DO: dict[str, dict[str, Any]] = {
+    CALL_TOOL: {"action": "new", "candidate": None, "response": None},
+    "route_input_response": {"candidates": [], "unclear": False},
+}
+
+
+def _corpus(name: str) -> dict[str, Any]:
+    corpus: dict[str, Any] = json.loads((Path(__file__).parents[1] / "cases" / name).read_text())
+    cases = {item["id"]: item for item in corpus["cases"]}
+    if len(cases) != len(corpus["cases"]):
+        raise ValueError(f"case IDs in {name} must be unique")
+    for item in corpus["cases"]:
+        # a case can repeat another one under a new condition
+        item.update({**cases.get(item.pop("like", ""), {}), **item})
+        item["tasks"] = tuple(
+            task if isinstance(task, CallTask) else CallTask(**task) for task in item["tasks"]
+        )
+    return corpus
+
+
+def call_cases() -> list[CallCase]:
+    return [CallCase(**case) for case in _corpus("call_routing.json")["cases"]]
+
+
+async def evaluate_call_routing(case: CallCase, model: RoutingModel, directory: Path) -> None:
+    """Judge with `model` what happens to the call the frontend makes for the case's words."""
+    call: dict[str, Any] = {"request": case.request}
+    if case.selected is not None:
+        call["task_id"] = f"task-{case.selected}"
+
+    talk = _corpus("call_routing.json")["talk"] if case.after_talk else []
+    answers: dict[str, str | llm.FunctionToolCall] = {
+        **{
+            task.human or task.request: tool_call("travel", request=task.request)
+            for task in case.tasks
+        },
+        **dict(talk),
+        case.human: tool_call("travel", **call),
+    }
+
+    def frontend(history: llm.ChatContext) -> str | llm.FunctionToolCall:
+        latest = last_input(history) or ""
+        if latest.startswith("Ask the person"):
+            return next(t.question for t in case.tasks if t.question and t.question in latest)
+        human = [
+            item.text_content
+            for item in history.items
+            if item.type == "message" and item.role == "user"
+        ][-1]
+        # each of the person's messages is answered once
+        return answers.pop(human or "", "OK.")
+
+    def scripted(offered: str, asked: dict[str, Any]) -> llm.FunctionToolCall | None:
+        human = (
+            asked.get("latest_message")
+            or [entry["text"] for entry in asked["history"] if entry["role"].lower() == "user"][-1]
+        )
+        if human == case.human:
+            return None
+        return tool_call(offered, **NOTHING_TO_DO[offered])
+
+    store = ContextStore()
+    model.scripted = scripted
+    observed: dict[str, Any] = {"case": asdict(case)}
+    try:
+        async with serving() as peer:
+
+            def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+                number = len(peer.messages) - 1
+                task = {
+                    "id": message.get("taskId", f"task-{number}"),
+                    "contextId": message.get("contextId", "travel-context"),
+                }
+                known = case.tasks[number] if number < len(case.tasks) else CallTask("")
+                state = "INPUT_REQUIRED" if known.question else "WORKING"
+                status: dict[str, Any] = {"state": f"TASK_STATE_{state}"}
+                if text := known.question or known.progress:
+                    status["message"] = {
+                        "messageId": f"{task['id']}-status",
+                        "role": "ROLE_AGENT",
+                        "parts": [{"text": text}],
+                    }
+                return [{"task": {**task, "status": status}}, asyncio.Event()]
+
+            peer.events = events
+            remote = RemoteAgent(peer.url, name="travel", description="Bookings and orders.")
+            async with VoiceSession(
+                context=store.bind(), vad=None, delegation=DelegationOptions(routing_model=model)
+            ) as session:
+                await session.start(
+                    Agent(
+                        name="desk",
+                        instructions="Help the person.",
+                        tools=[remote.as_tool()],
+                        llm=FakeLLM(frontend),
+                    )
+                )
+                for count, task in enumerate(case.tasks, 1):
+                    await session.generate_reply(user_input=task.human or task.request)
+                    await until(lambda n=count: len(peer.messages) == n, "a task never started")
+                    words = task.question or "OK."
+                    await until(
+                        lambda words=words: any(
+                            item.type == "message" and item.text_content == words
+                            for item in session.history.items
+                        ),
+                        "the person never heard the task's question",
+                    )
+                    await session.wait_for_idle()
+                for human, _ in talk:
+                    await session.generate_reply(user_input=human)
+                    await session.wait_for_idle()
+                await session.generate_reply(user_input=case.human)
+                await until(
+                    lambda: any(offered == CALL_TOOL for offered, _ in model.durations),
+                    "the call was never judged",
+                    timeout=30,
+                )
+        seconds = sum(seconds for offered, seconds in model.durations if offered == CALL_TOOL)
+        instructions, question = model.requests[-1].items
+        assert instructions.type == "message" and question.type == "message"
+        prompt = instructions.text_content or ""
+        observed.update(
+            detector_seconds=seconds,
+            input=json.loads(question.text_content or ""),
+            prompt=prompt,
+            prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+        )
+        verdict = next(json.loads(call.arguments) for call in model.calls if call.name == CALL_TOOL)
+        observed["verdict"] = verdict
+        chosen = None
+        if verdict["candidate"] is not None:
+            offered = observed["input"]["candidates"]
+            chosen = int(offered[verdict["candidate"]]["task_id"].removeprefix("task-"))
+        expected = {"action": case.action, "task": case.task}
+        actual = {"action": verdict["action"], "task": chosen}
+        observed.update(expected=expected, actual=actual)
+        assert actual == expected or (
+            verdict["action"] in case.accepts and chosen in (None, case.task)
+        ), f"{case.id}: {case.because}"
+        observed["passed"] = True
+    except BaseException as error:
+        observed.update(passed=False, error_type=type(error).__name__)
+        raise
+    finally:
+        write_live_report(
+            directory,
+            models={"frontend": "scripted", "routing": model.model},
+            turns=[{"human": case.human}],
+            state=await store.load_session(),
+            observations=observed,
+        )
+
+
+def verdict_summary(directory: Path) -> dict[str, object]:
+    """Correct verdicts per split and kind of case, with the harmful mistakes counted alone."""
+    reports = _reports(directory)
+    cases = [report["observations"] for report in reports]
+    judged = [case for case in cases if "actual" in case]
+    wrong = [case["actual"].get("action") for case in judged if not case.get("passed")]
+    correct: dict[str, dict[str, list[bool]]] = {}
+    for case in cases:
+        of = correct.setdefault(case["case"]["split"], {}).setdefault(case["case"]["kind"], [])
+        of.append(case.get("passed") is True)
+    return {
+        "models": sorted({report["models"]["routing"] for report in reports}),
+        "cases": len(cases),
+        "correct": {
+            split: {kind: f"{sum(of)}/{len(of)}" for kind, of in sorted(kinds.items())}
+            for split, kinds in sorted(correct.items())
+        },
+        "wrong_replace": wrong.count("replace"),
+        "wrong_nothing": wrong.count("nothing"),
+        "wrong_continue_for_running_work": sum(
+            case["actual"].get("action") == "continue"
+            and case["actual"]["task"] is not None
+            and case["case"]["tasks"][case["actual"]["task"]]["question"] is None
+            for case in judged
+            if not case.get("passed")
+        ),
+        "without_verdict": len(cases) - len(judged),
+        "detector_seconds": _percentiles([c["detector_seconds"] for c in cases if "prompt" in c]),
+        "failed_cases": {
+            case["case"]["id"]: case.get("actual") for case in cases if not case.get("passed")
+        },
+    }
+
+
+def _reports(directory: Path) -> list[dict[str, Any]]:
+    """Every case's report, once: pytest links to its latest artifacts."""
+    paths = {path.resolve() for path in directory.rglob("live-model-report.json")}
     if not paths:
         raise ValueError(f"no routing reports in {directory}")
-    reports = [json.loads(path.read_text()) for path in sorted(paths)]
+    return [json.loads(path.read_text()) for path in sorted(paths)]
+
+
+def _percentiles(seconds: list[float]) -> dict[str, float | None]:
+    ordered = sorted(seconds)
+    return {
+        "p50": statistics.median(ordered) if ordered else None,
+        "p95": ordered[math.ceil(len(ordered) * 0.95) - 1] if ordered else None,
+    }
+
+
+def routing_summary(directory: Path) -> dict[str, object]:
+    """Summarize every case; failures stay in the total."""
+    reports = _reports(directory)
     cases = [report["observations"] for report in reports]
     judged = [case for case in cases if "actual" in case and "expected" in case]
-    durations = sorted(case["detector_seconds"] for case in judged)
     return {
         "cases": len(cases),
         "exact_passes": sum(case.get("passed") is True for case in cases),
@@ -246,10 +508,7 @@ def routing_summary(directory: Path) -> dict[str, object]:
             for case in judged
         ),
         "without_verdict": len(cases) - len(judged),
-        "detector_seconds": {
-            "p50": statistics.median(durations) if durations else None,
-            "p95": durations[math.ceil(len(durations) * 0.95) - 1] if durations else None,
-        },
+        "detector_seconds": _percentiles([case["detector_seconds"] for case in judged]),
         "models": sorted({report["models"]["routing"] for report in reports}),
         "prompt_sha256": sorted({case["prompt_sha256"] for case in judged}),
         "failed_cases": [case["case"]["id"] for case in cases if not case.get("passed")],
@@ -261,4 +520,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Summarize a labeled routing evaluation run.")
     parser.add_argument("directory", type=Path)
-    print(json.dumps(routing_summary(parser.parse_args().directory), indent=2))
+    parser.add_argument("--verdicts", action="store_true", help="the run judged calls")
+    args = parser.parse_args()
+    summarize = verdict_summary if args.verdicts else routing_summary
+    print(json.dumps(summarize(args.directory), indent=2))
