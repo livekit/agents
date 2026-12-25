@@ -66,6 +66,12 @@ def deprecate_params(
                 )
             return fn(*args, **kwargs)
 
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def async_wrapper(*args: _P.args, **kwargs: _P.kwargs) -> Any:
+                return await cast(Any, wrapper(*args, **kwargs))
+
+            return cast(Callable[_P, _R], async_wrapper)
         return wrapper
 
     return cast(Callable[[_F], _F], decorator)
