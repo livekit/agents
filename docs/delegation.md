@@ -284,9 +284,11 @@ task's question. Input-occurrence IDs remain framework correlation and do not ap
 model's arguments.
 
 With `task_id` omitted or null, the owner routes the proposed tool call separately from human
-response recognition. It can forward a captured response, continue known work or start new
-work. One human turn can answer a flight question and start an independent hotel search.
-An earlier forwarding decision does not disable the remote tool for the rest of the turn.
+response recognition. It can forward a captured response, continue known work,
+[replace running work](#c1-the-person-changes-or-repeats-a-running-request), send nothing or
+start new work. One human turn can answer a flight question and start an independent hotel
+search. An earlier forwarding decision does not disable the remote tool for the rest of the
+turn.
 
 `DelegationOptions(routing_model=None)` explicitly disables automatic routing. An explicit
 `task_id` then continues known work; omitting it starts new work. Unknown, foreign and terminal
@@ -650,12 +652,16 @@ The frontend identifies affected work and preserves unchanged constraints. An ea
 cannot satisfy a revised request. Repetition alone does not authorize another business action.
 An explicit `task_id` continues known work; continuation does not undo committed effects.
 
-**Unspecified:** whether automatic routing continues or replaces changed/repeated work, how
-replacement links old and new tasks, and what happens if cancellation or replacement fails.
+With a routing model, a call that changes running work may replace it: the framework cancels
+the task, then starts a new one that names it in `referenceTaskIds` and, for a text request,
+carries all the person told the old one. A refused or unconfirmed cancel sends nothing, and
+the call's output says so. When the new request fails after a confirmed cancel, the output
+says that the old task was cancelled and that the new request may not have arrived. A call
+that running work already covers sends nothing. A task waiting for input is never replaced,
+and without a routing model no task is.
 
 **Example:** "Find a table Friday for six" becomes "Make it Saturday". Six remains the party
-size, and a Friday result cannot be presented as Saturday's booking. Continuing versus
-replacing the task is unspecified.
+size, and a Friday result cannot be presented as Saturday's booking.
 
 #### C2. A change answers an open question
 
@@ -679,7 +685,7 @@ is sent. Otherwise, the framework reconciles the earlier send and handles seven 
 
 Only identified tasks receive the change; unrelated work continues unchanged. An ambiguous
 destination requires clarification. This also applies to tasks on one backend. Continuation
-versus replacement follows the unspecified rule in C1.
+versus replacement follows the rule in C1.
 
 **Example:** "Seven people for Friday" changes Friday only; "Seven for both" changes both
 dinner bookings. "Seven" requires clarification if either booking is plausible.
@@ -780,7 +786,7 @@ same effective request when they refer to the same work.
 The frontend does not wait through a debounce period to discover whether more text is coming.
 Endpoint queue, batch and live policies govern admission. They do not by themselves establish
 that an earlier task was canceled. Automatic continuation or replacement follows the
-unspecified rule in C1.
+rule in C1.
 
 **Example:** The person sends "Book dinner Friday", "seven people" and "at eight" as
 three messages before a reply. The effective request retains Friday, seven people and 8 pm.
