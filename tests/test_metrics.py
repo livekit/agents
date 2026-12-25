@@ -20,6 +20,7 @@ from livekit.agents.llm import (
 )
 from livekit.agents.llm.tool_context import ToolContext
 from livekit.agents.metrics import (
+    DecisionMetrics,
     LLMMetrics,
     LLMModelUsage,
     ModelUsageCollector,
@@ -253,6 +254,39 @@ def test_collector_aggregates_reasoning_tokens() -> None:
     assert usage.output_reasoning_tokens == 72
     # reasoning is a subset of the output tokens, never added on top of them
     assert usage.output_tokens == 150
+
+
+def test_collector_counts_decision_model_tokens_as_llm_usage() -> None:
+    collector = ModelUsageCollector()
+    meta = Metadata(model_provider="openai", model_name="gpt-4.1-mini")
+    collector.collect(
+        DecisionMetrics(
+            label="d",
+            request_id="r1",
+            timestamp=0.0,
+            duration=0.2,
+            input_tokens=50,
+            output_tokens=5,
+            metadata=meta,
+        )
+    )
+    # a provider may omit a count; the other one is still counted
+    collector.collect(
+        DecisionMetrics(
+            label="d",
+            request_id="r2",
+            timestamp=0.0,
+            duration=0.2,
+            input_tokens=30,
+            metadata=meta,
+        )
+    )
+
+    [usage] = collector.flatten()
+    assert isinstance(usage, LLMModelUsage)
+    assert (usage.provider, usage.model) == ("openai", "gpt-4.1-mini")
+    assert usage.input_tokens == 80
+    assert usage.output_tokens == 5
 
 
 def _stt_metrics(**overrides: object) -> STTMetrics:

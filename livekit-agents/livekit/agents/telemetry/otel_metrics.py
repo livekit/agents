@@ -6,6 +6,7 @@ from opentelemetry import metrics as metrics_api
 
 from ..metrics.base import (
     AgentMetrics,
+    DecisionMetrics,
     InterruptionMetrics,
     LLMMetrics,
     Metadata,
@@ -251,6 +252,13 @@ def collect_usage(ev: AgentMetrics) -> None:
             _genai_operation_duration.record(ev.duration, attributes=genai_attrs)
         if ev.ttft >= 0:
             _genai_time_to_first_chunk.record(ev.ttft, attributes=genai_attrs)
+
+    elif isinstance(ev, DecisionMetrics):
+        attrs = _model_attrs(ev.metadata)
+        if ev.input_tokens:
+            _llm_input_tokens.add(ev.input_tokens, attributes=attrs)
+        if ev.output_tokens:
+            _llm_output_tokens.add(ev.output_tokens, attributes=attrs)
 
     elif isinstance(ev, RealtimeModelMetrics):
         attrs = _model_attrs(ev.metadata)
