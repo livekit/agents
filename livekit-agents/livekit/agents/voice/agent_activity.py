@@ -4974,7 +4974,7 @@ class AgentActivity(RecognitionHooks):
             max_steps_reached = speech_handle.num_steps >= self._session.options.max_tool_steps + 1
 
             if max_steps_reached:
-                logger.warning(
+                logger.info(
                     "maximum number of function calls steps reached, "
                     "generating final response with tool_choice='none'",
                     extra={"speech_id": speech_handle.id},
@@ -6099,7 +6099,7 @@ class AgentActivity(RecognitionHooks):
                 self._rt_session.interrupt()
 
                 if max_steps_reached:
-                    logger.warning(
+                    logger.info(
                         "maximum number of function calls steps reached, "
                         "generating final response with tool_choice='none'",
                         extra={"speech_id": speech_handle.id},
