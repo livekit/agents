@@ -172,4 +172,48 @@ def to_fnc_ctx(tool_ctx: llm.ToolContext, *, strict: bool = True) -> list[dict[s
                 }
             )
 
+    for tool_schema in schemas:
+        if tool_schema.get("strict"):
+            tool_schema["input_schema"] = _move_unsupported_constraints(tool_schema["input_schema"])
+
     return schemas
+
+
+# Strict mode rejects numerical constraints and array constraints beyond `minItems` of 0 or 1
+# with a 400. Like the Anthropic SDK's schema transform, they are moved into the description,
+# and the tool's pydantic model still validates the arguments against them.
+_UNSUPPORTED_STRICT_KEYWORDS = frozenset(
+    {
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "maxItems",
+        "uniqueItems",
+        "prefixItems",
+    }
+)
+
+
+def _move_unsupported_constraints(json_schema: dict[str, Any]) -> dict[str, Any]:
+    schema: dict[str, Any] = {}
+    moved: dict[str, Any] = {}
+    for key, value in json_schema.items():
+        if key in _UNSUPPORTED_STRICT_KEYWORDS or (key == "minItems" and value > 1):
+            moved[key] = value
+        elif key in ("properties", "$defs", "definitions") and isinstance(value, dict):
+            schema[key] = {name: _move_unsupported_constraints(sub) for name, sub in value.items()}
+        elif key == "items" and isinstance(value, dict):
+            schema[key] = _move_unsupported_constraints(value)
+        elif key in ("anyOf", "allOf") and isinstance(value, list):
+            schema[key] = [_move_unsupported_constraints(variant) for variant in value]
+        else:
+            schema[key] = value
+
+    if moved:
+        constraints = "{" + ", ".join(f"{k}: {json.dumps(v)}" for k, v in moved.items()) + "}"
+        description = schema.get("description")
+        schema["description"] = f"{description}\n\n{constraints}" if description else constraints
+
+    return schema
