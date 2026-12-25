@@ -714,6 +714,7 @@ impl VoiceDriver {
                 Timer::UserTurnTail => {
                     self.route_audio(crate::data_plane::AudioInputRouterCommand::EndTail)
                 }
+                Timer::SttReopen => self.reopen_failed_stt(),
                 Timer::Hook(id) => self.hook_timed_out(now, id),
                 // `PausedSpeech` owns this one.
                 Timer::FalseInterruption => self.on_false_interruption_timeout(now),

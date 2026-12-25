@@ -264,6 +264,7 @@ impl AudioRecognition {
             | Timer::Commit
             | Timer::UserTurnEnd
             | Timer::UserTurnTail
+            | Timer::SttReopen
             | Timer::Hook(_)
             | Timer::FalseInterruption
             | Timer::AecWarmup
