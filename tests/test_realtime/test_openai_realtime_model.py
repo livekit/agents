@@ -1242,6 +1242,77 @@ def test_clear_drops_buffered_audio() -> None:
     assert set(_appended(sent[cleared:])) == {2}
 
 
+@pytest.mark.parametrize("sample_rate", [24000, 48000])
+def test_push_audio_downmixes_stereo_before_resampling(sample_rate: int) -> None:
+    samples = sample_rate // 5  # 200 ms -> two 100 ms chunks at 24 kHz
+    half_period = sample_rate // 2000
+    periods = samples // (2 * half_period)
+    stereo_pcm = array(
+        "h",
+        ([30000, 20000] * half_period + [-20000, -10000] * half_period) * periods,
+    ).tobytes()
+    mono_pcm = array(
+        "h",
+        ([25000] * half_period + [-15000] * half_period) * periods,
+    ).tobytes()
+
+    mono_session, mono_sent = _audio_session()
+    mono_session.push_audio(rtc.AudioFrame(mono_pcm, sample_rate, 1, samples))
+
+    stereo_session, stereo_sent = _audio_session()
+    stereo_session.push_audio(rtc.AudioFrame(stereo_pcm, sample_rate, 2, samples))
+
+    expected = b"".join(
+        base64.b64decode(e.audio) for e in mono_sent if e.type == "input_audio_buffer.append"
+    )
+    actual = b"".join(
+        base64.b64decode(e.audio) for e in stereo_sent if e.type == "input_audio_buffer.append"
+    )
+    assert len(actual) == len(expected)
+    if sample_rate == 24000:
+        assert actual == expected
+        assert len(actual) == 4800 * 2
+        assert stereo_session._input_resampler is None
+        assert stereo_session._pushed_duration_s == pytest.approx(0.2)
+    else:
+        # Independent AudioResampler instances dither by +/- 1-2 PCM quantization steps.
+        assert (
+            max(abs(a - b) for a, b in zip(array("h", actual), array("h", expected), strict=True))
+            <= 2
+        )
+
+
+def test_push_audio_stereo_duration_and_format_switch() -> None:
+    # 60 ms of 24 kHz stereo must not double into 120 ms and falsely trigger commit (> 100 ms)
+    session, sent = _audio_session()
+    short_samples = 24000 * 60 // 1000
+    short_stereo = array("h", [12000, 8000] * short_samples).tobytes()
+    session.push_audio(rtc.AudioFrame(short_stereo, 24000, 2, short_samples))
+    session.commit_audio()
+    assert not any(e.type == "input_audio_buffer.commit" for e in sent)
+    appended = _appended(sent)
+    assert len(appended) == short_samples
+    assert set(appended) == {10000}
+
+    # switching from 48 kHz stereo to 24 kHz stereo clears the resampler and keeps exact mono PCM
+    session2, sent2 = _audio_session()
+    session2.push_audio(rtc.AudioFrame(b"\x00\x00" * 960 * 2, 48000, 2, 960))
+    assert session2._input_resampler is not None
+    session2.clear_audio()
+    cleared = len(sent2)
+
+    samples_24k = 2400  # 100 ms
+    stereo_24k = array("h", [20000, 10000] * samples_24k).tobytes()
+    session2.push_audio(rtc.AudioFrame(stereo_24k, 24000, 2, samples_24k))
+    assert session2._input_resampler is None
+    appended2 = _appended(sent2[cleared:])
+    assert len(appended2) == samples_24k
+    assert set(appended2) == {15000}
+
+    # empty stereo frame is handled cleanly without raising
+    session2.push_audio(rtc.AudioFrame(b"", 24000, 2, 0))
+
+
 # --------------------------------------------------------------------------- #
 # item ids over the API's 32-char limit
 # --------------------------------------------------------------------------- #

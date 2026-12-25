@@ -6,6 +6,7 @@ import math
 from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
 from openai.types import realtime, responses
 from openai.types.beta.realtime.conversation_item_input_audio_transcription_completed_event import (
     Logprob as BetaLogprob,
@@ -370,3 +371,20 @@ def calculate_confidence_from_logprobs(
     total_logprob = sum(lp.logprob for lp in logprobs)
     geometric_mean = math.exp(total_logprob / len(logprobs))
     return geometric_mean
+
+
+def _downmix_to_mono(frame: rtc.AudioFrame) -> rtc.AudioFrame:
+    """Mix interleaved multichannel int16 PCM audio down to a single channel."""
+    if frame.num_channels <= 1:
+        return frame
+    samples = np.frombuffer(
+        frame.data, dtype=np.int16, count=frame.samples_per_channel * frame.num_channels
+    )
+    mono = samples.reshape(-1, frame.num_channels).mean(axis=1).astype(np.int16)
+    return rtc.AudioFrame(
+        data=mono.tobytes(),
+        sample_rate=frame.sample_rate,
+        num_channels=1,
+        samples_per_channel=frame.samples_per_channel,
+        userdata=frame.userdata,
+    )
