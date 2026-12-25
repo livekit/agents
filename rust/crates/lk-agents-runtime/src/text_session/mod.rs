@@ -182,7 +182,7 @@ impl Driver {
                 event = input::routed(&self.routing), if !paused => DriverEvent::Routed(Box::new(event)),
                 event = live::committed(&self.live_commit), if !paused => DriverEvent::Committed(Box::new(event)),
                 settled = settle_work(&mut self.work), if !paused => DriverEvent::Core(settled.map(|(invocation_id, event)| Box::new(SessionEvent::Run { invocation_id, event }))),
-                _ = self.routing_background.tasks.wait_empty(&*clock, None), if self.finished && !paused => DriverEvent::Core(None),
+                _ = self.routing_background.tasks.wait_empty(&*clock, None), if self.finished && !paused && !self.routing_background.tasks.is_empty() => DriverEvent::Core(None),
             };
             let event = match ready {
                 DriverEvent::Owner(command) => {
