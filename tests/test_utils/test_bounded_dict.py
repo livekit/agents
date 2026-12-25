@@ -173,3 +173,37 @@ class TestOrderPreservation:
         for k in "abcde":
             bd[k] = ord(k)
         assert list(bd.keys()) == ["c", "d", "e"]
+
+
+def test_copy_retains_capacity_and_shallow_values() -> None:
+    original: BoundedDict[str, list[int]] = BoundedDict(2)
+    original["a"] = [1]
+    original["b"] = [2]
+    cloned = original.copy()
+    assert cloned.maxsize == 2
+    assert cloned["b"] is original["b"]
+    cloned["c"] = [3]
+    assert list(cloned) == ["b", "c"]
+    assert list(original) == ["a", "b"]
+
+
+def test_union_preserves_merge_order_before_eviction() -> None:
+    original: BoundedDict[str, int] = BoundedDict(2)
+    original.update({"a": 1, "b": 2})
+    merged = original | {"c": 3, "a": 10}
+    assert merged.maxsize == 2
+    assert list(merged.items()) == [("b", 2), ("c", 3)]
+    assert list(original.items()) == [("a", 1), ("b", 2)]
+    reverse = {"x": 0, "a": 99} | original
+    assert reverse.maxsize == 2
+    assert list(reverse.items()) == [("a", 1), ("b", 2)]
+
+
+def test_union_unbounded_and_left_capacity() -> None:
+    left: BoundedDict[str, int] = BoundedDict(1)
+    right: BoundedDict[str, int] = BoundedDict()
+    left["a"] = 1
+    right.update({"b": 2, "c": 3})
+    assert list((left | right).items()) == [("c", 3)]
+    assert (right | left).maxsize is None
+    assert list((right | left).items()) == [("b", 2), ("c", 3), ("a", 1)]

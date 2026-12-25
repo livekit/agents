@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from copy import copy
 from collections.abc import Callable
 from typing import Any, TypeVar
 
@@ -22,6 +23,29 @@ class BoundedDict(OrderedDict[K, V]):
 
         while self.maxsize is not None and len(self) > self.maxsize:
             self.popitem(last=False)
+
+    def copy(self) -> BoundedDict[K, V]:
+        """Return a shallow copy retaining the current capacity."""
+        return copy(self)
+
+    def __or__(self, other: Any) -> BoundedDict[Any, Any]:
+        if not isinstance(other, dict):
+            return NotImplemented
+        # Merge before trimming so overwritten keys keep their original order.
+        merged = OrderedDict(self)
+        merged.update(other)
+        result = BoundedDict(maxsize=self.maxsize)
+        result.update(merged)
+        return result
+
+    def __ror__(self, other: Any) -> BoundedDict[Any, Any]:
+        if not isinstance(other, dict):
+            return NotImplemented
+        merged = OrderedDict(other)
+        merged.update(self)
+        result = BoundedDict(maxsize=self.maxsize)
+        result.update(merged)
+        return result
 
     def update_value(self, key: K, **kwargs: Any) -> V | None:
         """Update the value of a key with the given keyword arguments.
