@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -35,9 +34,7 @@ def _emit_thinking(session: rtc.EventEmitter[str]) -> None:
 
 
 @pytest.mark.asyncio
-async def test_thinking_state_change_during_aclose_does_not_play(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+async def test_thinking_state_change_during_aclose_does_not_play() -> None:
     player, session = await _started_player()
 
     # the agent starts thinking while the player is tearing down its mixer
@@ -49,10 +46,9 @@ async def test_thinking_state_change_during_aclose_does_not_play(
 
     player._audio_mixer.aclose = _aclose_while_thinking  # type: ignore[method-assign]
 
-    with caplog.at_level(logging.ERROR):
+    with patch.object(player, "play") as play:
         await player.aclose()
-
-    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    play.assert_not_called()
 
 
 @pytest.mark.asyncio
