@@ -243,6 +243,33 @@ async def test_usage_is_reported_as_deltas_of_each_interaction() -> None:
     await session.aclose()
 
 
+async def test_usage_preserves_fractional_seconds_without_truncation() -> None:
+    http = _FakeHTTPSession()
+    session = await _start(_model(http), http)
+    metrics: list[Any] = []
+    session.on("metrics_collected", metrics.append)
+
+    session._handle_event(
+        {"event_type": "interaction.status_update", "usage": {"total_audio_seconds": 0.6}}
+    )
+    session._handle_event(
+        {
+            "event_type": "interaction.status_update",
+            "usage": {"total_audio_seconds": 1.4, "total_audio_video_seconds": 0.25},
+        }
+    )
+    session._handle_event(
+        {
+            "event_type": "interaction.completed",
+            "usage": {"total_audio_seconds": 1.9, "total_audio_video_seconds": 0.75},
+        }
+    )
+
+    assert [m.session_duration for m in metrics] == pytest.approx([0.6, 1.05, 1.0])
+    assert sum(m.session_duration for m in metrics) == pytest.approx(2.65)
+    await session.aclose()
+
+
 async def test_hosted_tools_are_refused() -> None:
     http = _FakeHTTPSession()
     session = _model(http).session()

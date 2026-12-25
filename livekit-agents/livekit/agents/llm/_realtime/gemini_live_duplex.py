@@ -816,6 +816,14 @@ class GeminiLiveDuplexSession(
                 return 0
             return max(0, int(now) - (int(before) if isinstance(before, (int, float)) else 0))
 
+        def _seconds_delta(key: str) -> float:
+            now, before = usage.get(key), previous.get(key)
+            if not isinstance(now, (int, float)):
+                return 0.0
+            return max(
+                0.0, float(now) - (float(before) if isinstance(before, (int, float)) else 0.0)
+            )
+
         def _by_modality(key: str) -> dict[str, int]:
             tokens = {"audio_tokens": 0, "text_tokens": 0, "image_tokens": 0}
             for counts, sign in ((usage.get(key), 1), (previous.get(key), -1)):
@@ -826,7 +834,9 @@ class GeminiLiveDuplexSession(
             return {name: max(0, n) for name, n in tokens.items()}
 
         # duplex bills per second of the session, with video at its own rate
-        seconds = _delta("total_audio_seconds") + _delta("total_audio_video_seconds")
+        seconds = _seconds_delta("total_audio_seconds") + _seconds_delta(
+            "total_audio_video_seconds"
+        )
         # thoughts and tool prompts bill as output and input, and count in the total
         input_tokens = _delta("total_input_tokens") + _delta("total_tool_use_tokens")
         output_tokens = _delta("total_output_tokens") + _delta("total_thought_tokens")
