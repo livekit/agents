@@ -703,15 +703,17 @@ class _Session:
         self.urls: list[str] = []
         self.headers: list[dict[str, str]] = []
         self.heartbeats: list[float] = []
+        self.max_msg_sizes: list[int] = []
         self.sockets: list[_ScriptedWs] = []
         self._fail_first = fail_first
 
     async def ws_connect(
-        self, url: str, *, headers: dict[str, str], heartbeat: float
+        self, url: str, *, headers: dict[str, str], heartbeat: float, max_msg_size: int
     ) -> _ScriptedWs:
         self.urls.append(url)
         self.headers.append(headers)
         self.heartbeats.append(heartbeat)
+        self.max_msg_sizes.append(max_msg_size)
         if self._fail_first is not None:
             fail, self._fail_first = self._fail_first, None
             fail()
@@ -726,7 +728,9 @@ class _RefusingSession:
         self._status = status
         self._headers = headers or {}
 
-    async def ws_connect(self, url: str, *, headers: dict[str, str], heartbeat: float) -> None:
+    async def ws_connect(
+        self, url: str, *, headers: dict[str, str], heartbeat: float, max_msg_size: int
+    ) -> None:
         request_url = URL(url)
         request_info = aiohttp.RequestInfo(
             url=request_url,
@@ -796,6 +800,8 @@ async def test_ws_dial_url_and_fresh_token(monkeypatch: pytest.MonkeyPatch) -> N
         URL("wss://gw.test/v1/responses").update_query(model="openai/gpt-4.1")
     )
     assert session.heartbeats[0] == 30.0
+    # a hosted video read's output frames run past aiohttp's 4 MiB default
+    assert session.max_msg_sizes[0] > 4 * 1024 * 1024
     assert [h["Authorization"] for h in session.headers] == ["Bearer token-1", "Bearer token-2"]
     assert session.headers[0]["User-Agent"].startswith("LiveKit Agents/")
 

@@ -28,7 +28,7 @@ from openai.types.shared_params import ResponsesModel
 from yarl import URL
 
 from .. import llm, utils
-from .._exceptions import APIConnectionError, APIStatusError, APITimeoutError
+from .._exceptions import APIConnectionError, APIError, APIStatusError, APITimeoutError
 from ..inference.llm import drop_unsupported_params
 from ..log import logger
 from ..types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
@@ -39,8 +39,138 @@ OPENAI_RESPONSES_WS_URL = f"wss://{_OPENAI_HOST}/v1/responses"
 
 # ws ping interval; keeps idle pooled sockets warm and lets aiohttp detect dead peers
 _WS_HEARTBEAT = 30.0
+# a hosted video read returns its frames as data URLs, past aiohttp's 4 MiB default; this is
+# the API's own cap on inline media in a request
+_WS_MAX_MSG_SIZE = 512 * 1024 * 1024
 # max connections to try when a reused socket is stale, before the outer retry takes over
 _WS_SEND_MAX_ATTEMPTS = 6
+
+
+# models that read audio parts and the video_read tool in the Responses API; the gateway
+# prefixes the provider
+_AUDIO_VIDEO_INPUT_MODELS: frozenset[str] = frozenset({"gpt-6.3-astra"})
+
+
+def _reads_audio_and_video(model: str) -> bool:
+    # exact names, like the other per-model capabilities in the openai plugin's models.py
+    return model.rsplit("/", 1)[-1] in _AUDIO_VIDEO_INPUT_MODELS
+
+
+# the least silence a request with VideoRead waits for between Responses events, when
+# stream_idle_timeout isn't set
+_VIDEO_READ_IDLE_TIMEOUT = 120.0
+
+# models already warned that they were sent a request without VideoRead
+_warned_video_read: set[str] = set()
+_warned_video_upload: set[str] = set()
+
+
+def _without_video_read_choice(extra_kwargs: dict[str, Any], *, has_tools: bool) -> dict[str, Any]:
+    """Drop video_read from the tool_choice of a request sent without the tool."""
+    choice = extra_kwargs.get("tool_choice")
+    if choice is None:
+        return extra_kwargs
+    if isinstance(choice, dict) and choice.get("type") == "allowed_tools":
+        allowed = [t for t in choice.get("tools", []) if t.get("type") != "video_read"]
+        choice = {**choice, "tools": allowed} if allowed else None
+    elif isinstance(choice, dict) and choice.get("type") == "video_read":
+        choice = None
+    if choice is None or not has_tools:
+        # a tool_choice naming no tool the request carries (e.g. "required") is rejected
+        return {k: v for k, v in extra_kwargs.items() if k != "tool_choice"}
+    return {**extra_kwargs, "tool_choice": choice}
+
+
+# the input-item schema of each replayed video item, as (required, optional) fields; an
+# output item can leave out a required one or carry extras the input rejects
+_VIDEO_REPLAY_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "video_read_call": (
+        (
+            "id",
+            "call_id",
+            "type",
+            "status",
+            "execution",
+            "start_seconds",
+            "end_seconds",
+            "modalities",
+        ),
+        ("compression", "file_id", "frames", "video_id"),
+    ),
+    "video_read_call_output": (
+        ("call_id", "type", "status", "execution", "output"),
+        ("id",),
+    ),
+    "video_metadata_call": (("id", "call_id", "type", "execution"), ("file_id", "video_id")),
+    "video_metadata_call_output": (("call_id", "type", "output"), ("id", "execution")),
+}
+
+
+def _held_prefix_len(items: list[dict[str, Any]], held: list[dict[str, Any]]) -> int | None:
+    """How many of ``items`` the server already holds as ``held``, or None if they differ.
+
+    Video reads are left out of the comparison: the server holds them either way, and a
+    caller that saved only the answer text (not the replay metadata in its ``extra``)
+    would otherwise never chain a follow-up.
+    """
+
+    def _is_video(it: dict[str, Any]) -> bool:
+        return it.get("type") in _VIDEO_REPLAY_FIELDS
+
+    want = [it for it in held if not _is_video(it)]
+    seen = 0
+    for i, it in enumerate(items):
+        if seen == len(want):
+            return i
+        if _is_video(it):
+            continue
+        if it != want[seen]:
+            return None
+        seen += 1
+    return len(items) if seen == len(want) else None
+
+
+def _replayable_video_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The video calls of a response that can be replayed as input items, with their results.
+
+    A history resent in full (``store=False``, or after an interrupted reply) carries
+    them ahead of the answer they produced. Only a completed call with its completed
+    result can be replayed; one without the other is rejected.
+    """
+
+    def _media_complete(it: dict[str, Any]) -> bool:
+        # output media may leave out a url or timestamp that replayed input requires
+        if it["type"] != "video_read_call_output":
+            return True
+        media = it.get("output")
+        if isinstance(media, str):
+            return True  # a completed read can return a diagnostic instead of media
+        if not isinstance(media, dict):
+            return False
+        audio = media.get("audio")
+        return all(
+            "image_url" in f and "timestamp_seconds" in f for f in media.get("frames") or []
+        ) and (audio is None or ("audio_url" in audio and "start_seconds" in audio))
+
+    done = {
+        (it["type"], it.get("call_id"))
+        for it in items
+        if it["type"] in _VIDEO_REPLAY_FIELDS
+        and it.get("status", "completed") == "completed"
+        and all(k in it for k in _VIDEO_REPLAY_FIELDS[it["type"]][0])
+        and _media_complete(it)
+    }
+
+    def _paired(it: dict[str, Any]) -> bool:
+        call = it["type"].removesuffix("_output")
+        return {(call, it.get("call_id")), (f"{call}_output", it.get("call_id"))} <= done
+
+    return [
+        {k: v for k, v in it.items() if k in {*required, *optional}}
+        for it in items
+        if _paired(it)
+        for required, optional in [_VIDEO_REPLAY_FIELDS[it["type"]]]
+    ]
 
 
 def check_idle_timeout(timeout: float | None) -> float | None:
@@ -91,6 +221,7 @@ class ResponsesWebsocket:
                     self._base_url,
                     headers={"Authorization": f"Bearer {self._api_key}"},
                     heartbeat=_WS_HEARTBEAT,
+                    max_msg_size=_WS_MAX_MSG_SIZE,
                 ),
                 timeout,
             )
@@ -266,6 +397,10 @@ class ResponsesLLMStream(llm.LLMStream):
         self._commentary_ids: set[str] = set()
         self._held_commentary: list[str] = []
         self._answer_started = False
+        self._phase: str | None = None
+        self._video_items: list[dict[str, Any]] = []
+        self._reads_video = False
+        self._text_sent = False
         self._prev_resp = prev_resp
         self._input_items: list[dict[str, Any]] = []
 
@@ -280,7 +415,35 @@ class ResponsesLLMStream(llm.LLMStream):
         # only text frames reset this; transport pings and pongs don't
         if self._llm._stream_idle_timeout is not None:
             return self._llm._stream_idle_timeout
+        if self._reads_video:
+            # a read's frames arrive as one message of many megabytes, and response.completed
+            # repeats them; the deadline only resets once a whole message is in
+            return max(self._conn_options.timeout, _VIDEO_READ_IDLE_TIMEOUT)
         return self._conn_options.timeout
+
+    async def _upload_videos(self) -> dict[str, str]:
+        """The Files API id of each user video, uploading the ones not uploaded yet."""
+        videos = {
+            c.id: c
+            for item in self._chat_ctx.items
+            if item.type == "message" and item.role == "user"
+            for c in item.content
+            if isinstance(c, llm.VideoContent)
+        }
+        if not videos:
+            return {}
+        upload = getattr(self._llm, "_upload_video", None)
+        if upload is None:
+            # e.g. the inference gateway, which has no file store to upload to
+            if type(self._llm).__name__ not in _warned_video_upload:
+                _warned_video_upload.add(type(self._llm).__name__)
+                logger.warning(
+                    "this LLM can't upload videos; sending requests without them",
+                    extra={"llm": type(self._llm).__name__},
+                )
+            return {}
+        file_ids = await asyncio.gather(*(upload(video) for video in videos.values()))
+        return dict(zip(videos, file_ids, strict=True))
 
     async def _run(self) -> None:
         if self._llm._active_streams > 0:
@@ -300,20 +463,9 @@ class ResponsesLLMStream(llm.LLMStream):
         self._commentary_ids = set()
         self._held_commentary = []
         self._answer_started = False
-        chat_ctx, _ = self._chat_ctx.to_provider_format(
-            format="openai.responses", prompt_cache_breakpoints=self._prompt_cache_breakpoints
-        )
-        # the phase of an assistant message is not compared: the agent merges a response's
-        # messages into one, whose phase may differ from any single one the server holds
-        self._input_items = [{k: v for k, v in it.items() if k != "phase"} for it in chat_ctx]
-        extra_kwargs = self._extra_kwargs
-        if self._prev_resp is not None:
-            prev_resp_id, prev_items = self._prev_resp
-            # the server already holds these items, so send only what follows them;
-            # any difference (e.g. an interrupted reply) resends everything
-            if self._input_items[: len(prev_items)] == prev_items:
-                chat_ctx = chat_ctx[len(prev_items) :]
-                extra_kwargs = {**extra_kwargs, "previous_response_id": prev_resp_id}
+        self._phase = None
+        self._video_items = []
+        self._text_sent = False
         self._tool_ctx = llm.ToolContext(self.tools)
         tool_schemas = cast(
             list[ToolParam],
@@ -323,6 +475,49 @@ class ResponsesLLMStream(llm.LLMStream):
                 provider_tool_type=self._llm._provider_tool_type,
             ),
         )
+        extra_kwargs = self._extra_kwargs
+        reads_media = _reads_audio_and_video(str(self._model))
+        video_read = any(t.get("type") == "video_read" for t in tool_schemas)
+        if video_read and not reads_media:
+            # e.g. a FallbackAdapter backup handed the primary model's tools; once per model,
+            # not every turn
+            if str(self._model) not in _warned_video_read:
+                _warned_video_read.add(str(self._model))
+                logger.warning(
+                    "model can't read video; sending requests without openai.tools.VideoRead",
+                    extra={
+                        "model": str(self._model),
+                        "hint": "use gpt-6.3-astra for video, or remove VideoRead from its tools",
+                    },
+                )
+            tool_schemas = [t for t in tool_schemas if t.get("type") != "video_read"]
+            video_read = False
+            extra_kwargs = _without_video_read_choice(extra_kwargs, has_tools=bool(tool_schemas))
+        if video_read and any(t.get("type") == "function" for t in tool_schemas):
+            # the hint goes in the message: APIError's str() shows only the message
+            raise APIError(
+                "openai.tools.VideoRead can't be combined with function tools; use an agent "
+                "without function tools for video, or hand off to one",
+                retryable=False,
+            )
+        self._reads_video = video_read
+        chat_ctx, _ = self._chat_ctx.to_provider_format(
+            format="openai.responses",
+            prompt_cache_breakpoints=self._prompt_cache_breakpoints,
+            audio_input=reads_media,
+            # a video reference without the tool that reads it is rejected
+            video_files=await self._upload_videos() if video_read else None,
+        )
+        # the phase of an assistant message is not compared: the agent merges a response's
+        # messages into one, whose phase may differ from any single one the server holds
+        self._input_items = [{k: v for k, v in it.items() if k != "phase"} for it in chat_ctx]
+        if self._prev_resp is not None:
+            prev_resp_id, prev_items = self._prev_resp
+            # the server already holds these items, so send only what follows them;
+            # any difference (e.g. an interrupted reply) resends everything
+            if (held := _held_prefix_len(self._input_items, prev_items)) is not None:
+                chat_ctx = chat_ctx[held:]
+                extra_kwargs = {**extra_kwargs, "previous_response_id": prev_resp_id}
 
         if self._llm._opts.use_websocket is not False:
             retryable = True
@@ -476,6 +671,12 @@ class ResponsesLLMStream(llm.LLMStream):
             self._handle_response_failed(event)
         if isinstance(event, ResponseIncompleteEvent):
             self._handle_response_incomplete(event)
+        if chunk is not None and chunk.delta and chunk.delta.content and not self._text_sent:
+            # the reads go on the reply with its first text: past it the stream neither retries
+            # nor falls back, so they can't outlive the attempt that made them
+            self._text_sent = True
+            if self._video_items:
+                chunk.delta.extra = {**(chunk.delta.extra or {}), **self._openai_extra()}
         if chunk is not None:
             self._event_ch.send_nowait(chunk)
         return chunk
@@ -516,15 +717,26 @@ class ResponsesLLMStream(llm.LLMStream):
             # openai web_search, xAI web_search and x_search's custom_tool_call subcalls),
             # so anything not in this set is a provider-executed tool.
             if item.type not in ("message", "reasoning", "function_call", "function_call_output"):
+                # a hosted video read carries its frames and audio as data URLs, megabytes a
+                # turn. getattr: core's openai floor predates the video item classes
+                result = (
+                    {"call_id": getattr(item, "call_id", None)}
+                    if item.type.startswith("video_")
+                    else item.model_dump(exclude_none=True)
+                )
                 logger.info(
                     "provider tool executed",
-                    extra={
-                        "tool_type": item.type,
-                        "lk.pii.result": item.model_dump(exclude_none=True),
-                    },
+                    extra={"tool_type": item.type, "lk.pii.result": result},
                 )
 
         self._response_completed = True
+        video_items = _replayable_video_items(
+            [
+                it.model_dump(exclude_none=True)
+                for it in event.response.output
+                if it.type.startswith("video_")
+            ]
+        )
 
         def _output_wire_items() -> list[dict[str, Any]]:
             # the output as the agent stores it: the spoken text as one assistant message,
@@ -542,7 +754,9 @@ class ResponsesLLMStream(llm.LLMStream):
                 )
 
             text = _join(commentary=False) or _join(commentary=True)
-            items: list[dict[str, Any]] = [{"role": "assistant", "content": text}] if text else []
+            items: list[dict[str, Any]] = (
+                [*video_items, {"role": "assistant", "content": text}] if text else []
+            )
             items.extend(
                 {
                     "call_id": item.call_id,
@@ -613,15 +827,30 @@ class ResponsesLLMStream(llm.LLMStream):
         elif isinstance(event.item, ResponseOutputMessage) and event.item.phase is not None:
             # Models like gpt-5.3-codex label assistant messages as intermediate
             # `commentary` or the `final_answer`
+            self._phase = event.item.phase
             chunk = llm.ChatChunk(
                 id=self._response_id,
-                delta=llm.ChoiceDelta(
-                    role="assistant",
-                    content=None,
-                    extra={"openai": {"phase": event.item.phase}},
-                ),
+                delta=llm.ChoiceDelta(role="assistant", content=None, extra=self._openai_extra()),
             )
+        elif event.item.type.startswith("video_"):
+            # stored on the assistant message, so a resent history replays the reads, even
+            # after a reply interrupted before response.completed
+            self._video_items.append(event.item.model_dump(exclude_none=True))
+            if self._text_sent:
+                chunk = llm.ChatChunk(
+                    id=self._response_id,
+                    delta=llm.ChoiceDelta(role="assistant", extra=self._openai_extra()),
+                )
         return chunk
+
+    def _openai_extra(self) -> dict[str, Any]:
+        # extra merges shallowly, so every chunk carries all of extra["openai"]
+        extra: dict[str, Any] = {}
+        if self._phase is not None:
+            extra["phase"] = self._phase
+        if self._text_sent and (video_items := _replayable_video_items(self._video_items)):
+            extra["video_items"] = video_items
+        return {"openai": extra}
 
     def _handle_response_output_text_delta(
         self, event: ResponseTextDeltaEvent
