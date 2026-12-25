@@ -92,18 +92,12 @@ impl Turn {
                 }
             }
             lease.check()?;
-            let poll = async {
-                match poll_at {
-                    Some(at) => self.clock.wait_until(at).await,
-                    None => std::future::pending().await,
-                }
-            };
             let read = tokio::select! {
                 biased;
                 Some(write) = call.checkpoints.recv() => LiveRead::Checkpoint(write),
                 (id, read) = next_handler(&mut call.handlers) => LiveRead::Handler(id, read),
                 error = lease.lost() => return Err(error),
-                () = poll => LiveRead::Poll,
+                () = wait(&*self.clock, poll_at) => LiveRead::Poll,
             };
             let (id, read) = match read {
                 LiveRead::Checkpoint(write) => {
@@ -166,7 +160,7 @@ impl Turn {
                 let event = match *output {
                     Ok(output) => self.handler_output(output)?,
                     Err(error) => HandlerEvent::Output(Box::new(
-                        lk_agents_core::a2a::live_handler_error(error)?,
+                        lk_agents_core::a2a::canceled_handler_error(error)?,
                     )),
                 };
                 let HandlerEvent::Output(output) = event else {

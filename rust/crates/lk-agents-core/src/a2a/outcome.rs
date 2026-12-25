@@ -23,7 +23,7 @@ pub fn interrupted_metadata() -> Map<String, Value> {
     m
 }
 
-/// Why a turn yields at a checkpoint.
+/// Why a turn stops before its handler finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
     /// A client canceled the task with `tasks/cancel`.

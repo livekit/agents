@@ -1,5 +1,6 @@
 use lk_agents_abi::a2a::turn::{HandlerOutput, HandlerPort, TurnEvent, TurnHost};
 use lk_agents_abi::errors::ProviderError;
+use lk_agents_abi::invoke::Cancellation as _;
 use lk_agents_abi::{BoxFuture, Clock, Ts};
 use lk_agents_net::outbox::{Outbox, outbox};
 use lk_agents_net::task::Cancellation;
@@ -104,7 +105,7 @@ pub struct HandlerTurn {
     origin: lk_agents_abi::text_session::LiveTurnOrigin,
     managed: Weak<ManagedOwner>,
     initial_history: Vec<lk_agents_abi::storage::ItemRow>,
-    /// Admission work belongs to the handler, not its optional Python receipt reader.
+    /// Admission work and managed runs belong to the handler, not to who reads their results.
     outputs: Weak<lk_agents_net::task::TaskSet>,
     spawner: Arc<dyn lk_agents_abi::Spawner>,
     /// The last ordered admission, including ones waiting for bounded report capacity.
@@ -181,6 +182,13 @@ impl HandlerPort for HandlerTurn {
         &self,
         task: lk_agents_abi::OwnedTask,
     ) -> Result<(), lk_agents_abi::storage::StorageError> {
+        if self.policy != lk_agents_abi::a2a::options::Policy::Live {
+            let work = async move { task.settled().await };
+            if let Some(owner) = self.outputs.upgrade() {
+                owner.try_spawn(&*self.spawner, "A2A handler run", work);
+            }
+            return Ok(());
+        }
         let managed = self.managed()?;
         let mut execution = managed.execution.lock();
         if execution.as_ref().is_some_and(|task| !task.is_finished()) {
@@ -310,6 +318,25 @@ pub struct Handler {
 impl Handler {
     pub(super) fn cancel(&mut self) {
         self.cancel.cancel();
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Waits for the work a canceled handler left running when it returned.
+    pub(super) async fn settled(&mut self, clock: &dyn Clock) {
+        self.drop_reports();
+        self.outputs.wait_empty(clock, None).await;
+    }
+
+    /// Ends every unread report and its receipt, so no work waits for an answer.
+    fn drop_reports(&mut self) {
+        self.reports.close();
+        while let Ok(report) = self.reports.try_recv() {
+            drop(report);
+        }
+        self.pending = PendingReplies::None;
     }
 
     pub(super) fn returned(&self) -> bool {
@@ -485,12 +512,8 @@ impl Handler {
     /// was still running then.
     pub async fn close(mut self, clock: &dyn Clock, deadline: Ts) -> bool {
         self.outputs.close();
-        self.reports.close();
         // Receipts in unread reports must end before waiting for the host that may await one.
-        while let Ok(report) = self.reports.try_recv() {
-            drop(report);
-        }
-        self.pending = PendingReplies::None;
+        self.drop_reports();
         let outputs_settled = self.outputs.wait_empty(clock, Some(deadline)).await;
         let Some(call) = self.call.take() else {
             return outputs_settled;

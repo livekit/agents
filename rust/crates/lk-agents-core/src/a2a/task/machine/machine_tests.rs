@@ -42,7 +42,7 @@ fn turn(m: &mut TaskMachine, pending: Option<TaskRow>, output: HandlerOutput) ->
             Operation::ReadPending(_) => step(m, Completion::Task(pending.clone())),
             Operation::Stage(staged) if staged.end.is_some() => return step(m, Completion::Done),
             Operation::Stage(_) | Operation::Handle(_) => step(m, Completion::Done),
-            Operation::Next(_) => {
+            Operation::Next { .. } => {
                 step(m, Completion::Event(HandlerEvent::Output(Box::new(output.clone()))))
             }
             other => panic!("unexpected {other:?}"),
@@ -660,6 +660,41 @@ fn a_watched_task_that_asks_a_question_is_answered() {
     assert_eq!(answer.task.as_ref().map(|t| t.status), Some(TaskState::InputRequired));
 }
 
+/// A client cancel read while the handler runs cancels it; its turn keeps only the message.
+#[test]
+fn a_client_cancel_cancels_the_running_handler() {
+    let mut m = machine(Policy::Queue);
+    m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
+    m.pending = Some(1);
+    step(&mut m, Completion::Done);
+    let Operation::Handle(handle) = step(&mut m, Completion::Task(None)) else {
+        panic!("the turn opens its handler")
+    };
+    let read = step(&mut m, Completion::Done);
+    assert_eq!(read, Operation::Next { should_yield: None, pause: Some(PARTITION_POLL_PAUSE) });
+    let poll = step(&mut m, Completion::Event(HandlerEvent::Running));
+    assert_eq!(poll, Operation::Poll(vec!["receipt".into()]));
+
+    let canceled = Completion::Checkpoint { statuses: vec![Some(TaskState::Canceled)] };
+    assert_eq!(step(&mut m, canceled), Operation::CancelSource(handle.message.id.clone()));
+    let read = step(&mut m, Completion::Done);
+    assert_eq!(read, Operation::Next { should_yield: None, pause: None });
+
+    let interrupted = HandlerOutput { interrupted: true, ..HandlerOutput::default() };
+    step(&mut m, Completion::Event(HandlerEvent::Output(Box::new(interrupted))));
+    let Operation::Stage(staged) = step(&mut m, Completion::Task(Some(row(TaskState::Canceled))))
+    else {
+        panic!("the turn settles")
+    };
+    let [HistoryEdit::Add { item, .. }] = staged.edits.as_slice() else {
+        panic!("{:?}", staged.edits)
+    };
+    assert_eq!(item.id, handle.message.id);
+    assert!(staged.transitions.is_empty(), "the client wrote the row");
+    let end = staged.end.unwrap();
+    assert_eq!((end.outcome, end.state), (RunOutcome::Canceled, None));
+}
+
 /// A run that raises writes only its `run_ended`;
 /// the context it saved and its managed transactions roll back with the turn.
 #[test]
@@ -685,7 +720,7 @@ fn a_raised_handler_commits_none_of_its_staged_writes() {
             Operation::ReadPending(_) => step(&mut m, Completion::Task(None)),
             Operation::Stage(staged) if staged.end.is_some() => break staged.end.unwrap(),
             Operation::Stage(_) | Operation::Handle(_) => step(&mut m, Completion::Done),
-            Operation::Next(_) => {
+            Operation::Next { .. } => {
                 step(&mut m, Completion::Event(HandlerEvent::Output(Box::new(raised.clone()))))
             }
             other => panic!("unexpected {other:?}"),
