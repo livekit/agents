@@ -91,6 +91,9 @@ class RunContext(_facades.RunContext[Context_T]):
         self._body_task: asyncio.Task[Any] | None = None
         self._cancellable: list[asyncio.Task[Any]] = []
         self._cancel_requested = False
+        self._cancel_forced = False
+        # the tool calls its agent tool's child runs
+        self._child_calls: set[RunContext[Any]] = set()
 
     @property
     def live_session(self) -> VoiceSession[Context_T] | None:
@@ -189,12 +192,15 @@ class RunContext(_facades.RunContext[Context_T]):
         self.speech_handle.allow_interruptions = False
 
     def _request_cancel(self, forced: bool) -> None:
-        """Stop the tasks inside a block; when `forced`, the whole call."""
+        """Stop the tasks inside a block; when `forced`, the whole call and its child's calls."""
         self._cancel_requested = True
         tasks = set(self._cancellable)
         if forced:
-            assert self._body_task is not None, "a running call has its task"
-            tasks.add(self._body_task)
+            self._cancel_forced = True
+            if self._body_task is not None:
+                tasks.add(self._body_task)
+            for call in self._child_calls:
+                call._request_cancel(True)
         for task in tasks:
             _cancel_once(task)
 

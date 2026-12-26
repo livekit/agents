@@ -173,6 +173,8 @@ class _TextRun(Generic[Context_T]):
         self.frame_id: FrameId | None = None
         # the agent tools this run is a delegate of
         self.depth = 0
+        # the tool call this run is the child of
+        self.caller: RunContext[Any] | None = None
 
     @property
     def usage(self) -> Usage:
@@ -454,6 +456,9 @@ class AgentCallbacks:
             prepared.ctx._invocation = invocation
             key = _operation_key(invocation)
             self._bodies[key] = prepared.ctx
+            caller = binding.caller if isinstance(binding, _TextRun) else None
+            if caller is not None:
+                caller._child_calls.add(prepared.ctx)
             prepared.ctx._body_task = asyncio.current_task()
             try:
                 if key in self._early_cancels:
@@ -474,6 +479,8 @@ class AgentCallbacks:
                 return _completion(prepared.ctx, _classified(prepared.ctx.function_call, None, e))
             finally:
                 self._bodies.pop(key, None)
+                if caller is not None:
+                    caller._child_calls.discard(prepared.ctx)
                 prepared.ctx._body_task = None
             report = _classified(prepared.ctx.function_call, output, None)
             if isinstance(output, Completed):
@@ -550,7 +557,8 @@ class AgentCallbacks:
         key = _operation_key(invocation)
         body = self._bodies.get(key)
         if body is not None:
-            body._request_cancel(forced)
+            caller = body._run.caller if body._run is not None else None
+            body._request_cancel(forced or (caller is not None and caller._cancel_forced))
         elif (task := self._running.get(key)) is not None:
             _cancel_once(task)
         else:
@@ -725,6 +733,7 @@ async def run_agent_tool(
         history, thread, store = list(session.history.items), session.thread, session._store
         conn_options = DEFAULT_API_CONNECT_OPTIONS
     run = _TextRun(agent, history=[], context=ctx.context, hooks=None, conn_options=conn_options)
+    run.caller = ctx
     run.depth = (parent.depth if parent is not None else 0) + 1
     resources = run_resources(agent, None, [run])
     try:

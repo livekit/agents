@@ -30,7 +30,16 @@ from livekit.agents.storage import ContextStore
 from livekit.agents.types import FlushSentinel
 from livekit.agents.utils import aio
 from livekit.agents.voice.run_result import StreamEvent
-from tests.fakes import FakeAudioOutput, FakeLLM, FakeTTS, Hang, audio_frame, tool_call, until
+from tests.fakes import (
+    FakeAudioOutput,
+    FakeLLM,
+    FakeTTS,
+    Hang,
+    audio_frame,
+    last_input,
+    tool_call,
+    until,
+)
 
 from .a2a_peer import Peer
 
@@ -425,6 +434,66 @@ async def test_a_cancel_inside_a_block_leaves_the_tools_other_tasks_running() ->
     with pytest.raises(asyncio.CancelledError):
         await run
     assert steps == ["stopped", "sent"]
+
+
+@pytest.mark.parametrize("asked", [False, True])
+async def test_a_session_close_stops_the_tool_of_an_agent_tools_child(asked: bool) -> None:
+    """Closing the call stops a child's tool outside every block, also after a replacing call only
+    asked it to."""
+    started: list[str] = []
+    heard: list[str] = []
+    stopped: list[str] = []
+    model = FakeLLM([tool_call("book", call_id="c1"), tool_call("book", call_id="c2")])
+    child = Agent(name="booking", instructions="Book.", output_type=str, llm=model)
+
+    @child.tool
+    async def book(ctx: RunContext) -> str:
+        """Book a table."""
+        call_id = ctx.function_call.call_id
+
+        async def listen() -> None:
+            try:
+                async with ctx.allow_cancellation():
+                    await asyncio.Future[None]()
+            finally:
+                heard.append(call_id)
+
+        listener = asyncio.create_task(listen())
+        started.append(call_id)
+        try:
+            await asyncio.wait([listener])
+            await asyncio.Future[None]()
+        finally:
+            stopped.append(call_id)
+        return "unreachable"
+
+    booking_tool = child.as_tool()
+    calls = {
+        "Book": tool_call("booking", call_id="p1"),
+        "Again": tool_call("booking", call_id="p2"),
+    }
+    # any other request speaks the update
+    replies = FakeLLM(lambda chat_ctx: calls.get(last_input(chat_ctx) or "", "One moment."))
+    desk = Agent(instructions="Help.", llm=replies)
+
+    @desk.tool(on_duplicate="replace")
+    async def booking(ctx: RunContext) -> object:
+        """Book through the booking agent."""
+        await ctx.update("Checking.")
+        return await booking_tool(ctx)
+
+    session = VoiceSession(vad=None, tts=FakeTTS(), turn_handling={"turn_detection": None})
+    session.output.audio = FakeAudioOutput()
+    async with session:
+        await session.start(desk)
+        session.generate_reply(user_input="Book")
+        await until(lambda: started == ["c1"], "the child's tool did not start")
+        if asked:
+            session.generate_reply(user_input="Again")
+            await until(lambda: started == ["c1", "c2"], "the call was not replaced")
+            assert heard == ["c1"] and not stopped
+
+    assert sorted(stopped) == started
 
 
 @pytest.mark.parametrize("on_a_call", [False, True])

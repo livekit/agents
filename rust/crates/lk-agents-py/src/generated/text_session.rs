@@ -382,7 +382,7 @@ impl CoreLocalInteraction {
         Ok(())
     }
 
-    /// After `cancelled()`: the child's settlement, bounded by the teardown limit.
+    /// After `cancelled()`: the child's settlement, once every tool it runs returned.
     fn settled<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
         let this = ::std::sync::Arc::clone(&self.0);

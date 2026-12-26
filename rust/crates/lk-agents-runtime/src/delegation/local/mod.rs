@@ -128,11 +128,9 @@ impl Port for LocalInteraction {
     async fn settled(&self) {
         let running = self.running.lock().as_ref().map(|(_, settled)| settled.clone());
         if let Some(settled) = running
-            && lk_agents_abi::timeout(&*self.clock, HOST_TEARDOWN_TIMEOUT, settled.wait())
-                .await
-                .is_err()
+            && settled.wait().await.is_err()
         {
-            log::error!(target: lk_agents_abi::LOG_TARGET, "agent tool cleanup incomplete");
+            log::error!(target: lk_agents_abi::LOG_TARGET, "the agent tool's child ended unsettled");
         }
     }
 
@@ -360,6 +358,10 @@ impl Delegate {
                 None => break Err(RunError::Cancelled),
             }
         };
+        // a stopped child ends with its tools: one that runs on keeps the call that started it
+        if cancelling {
+            active.driving.wait_empty(&*self.clock, None).await;
+        }
         let output = match &settled {
             Ok(settled) => match settled.result.outcome {
                 RunOutcome::Completed { output: Output::Validated(validation) } => {

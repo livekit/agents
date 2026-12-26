@@ -568,7 +568,8 @@ done needs its own recovery. Each task is cancelled once: a tool that catches `C
 and goes on is not stopped again.
 
 MCP tools, remote agents and agent tools can be cancelled while they wait. A cancelled agent
-tool only asks the tools its child runs: outside a block they run on.
+tool passes the cancel to the tools its child runs, under the same rules, and ends when they
+have returned.
 
 ## On a call
 
