@@ -47,7 +47,16 @@ impl VoiceDriver {
         else {
             return;
         };
-        if let Some(tool) = self.activity.expert_tools().into_iter().find(|t| t.name == name) {
+        // A handoff can replace the active toolset while the original call is starting.
+        if let Some(tool) = self
+            .activity
+            .tools
+            .replies
+            .get(&speech)
+            .and_then(|reply| reply.agent.as_ref())
+            .and_then(|agent| agent.definition().tools.iter().find(|t| t.spec.name == name))
+            .and_then(expert_tool)
+        {
             self.session.experts.open(&output_id, tool);
         }
     }
@@ -473,14 +482,14 @@ impl super::AgentActivity {
         let Some(agent) = &self.toolset.agent else {
             return Vec::new();
         };
-        let tools = &agent.definition().tools;
-        tools
-            .iter()
-            .filter_map(|tool| match (&tool.remote, &tool.local_agent) {
-                (Some(id), None) => Some(ExpertTool::remote(id, &tool.spec.name)),
-                (None, Some(agent)) => Some(ExpertTool::local(agent, &tool.spec.name)),
-                _ => None,
-            })
-            .collect()
+        agent.definition().tools.iter().filter_map(expert_tool).collect()
+    }
+}
+
+fn expert_tool(tool: &lk_agents_abi::agent::FunctionToolInfo) -> Option<ExpertTool> {
+    match (&tool.remote, &tool.local_agent) {
+        (Some(id), None) => Some(ExpertTool::remote(id, &tool.spec.name, tool.remote_scope)),
+        (None, Some(agent)) => Some(ExpertTool::local(agent, &tool.spec.name)),
+        _ => None,
     }
 }

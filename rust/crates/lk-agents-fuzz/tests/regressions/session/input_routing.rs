@@ -384,6 +384,7 @@ fn response_handoff(reused_call_ids: bool) {
                 let frame = args.voice_agent.as_ref().unwrap();
                 let mut definition = frame.definition().clone();
                 definition.tools[0].remote = Some(REMOTE.into());
+                definition.tools[0].remote_scope = Some(0);
                 let callbacks = lk_agents_fuzz::fakes::FakeTools::new(registry.clone());
                 args.tools = Some(definition.tools.clone());
                 args.voice_agent = Some(Arc::new(VoiceAgentFrame::new(

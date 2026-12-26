@@ -179,14 +179,28 @@ impl ToolCalls {
         mut item: FunctionCall,
         agent: &AgentDefinition,
         offered: Option<&[lk_agents_abi::session::InputCandidate]>,
+        forwarded: bool,
         fx: &mut Vec<E>,
     ) -> Option<FinalCandidate> {
-        if item.name == FINAL_RESULT_TOOL && matches!(agent.output, OutputSpec::Structured { .. }) {
+        if forwarded
+            || (item.name == FINAL_RESULT_TOOL
+                && matches!(agent.output, OutputSpec::Structured { .. }))
+        {
             item.extra.remove(crate::delegation::remote::routing::INPUT_OFFERS_KEY);
             item.extra.remove(lk_agents_abi::llm::tool_executor::LIVE_LOCAL_PENDING_KEY);
             item.extra.remove(lk_agents_abi::llm::tool_executor::REMOTE_REPORT_KEY);
-            let candidate = FinalCandidate { call: id, value: final_value(agent, &item.arguments) };
-            let phase = Phase::Validating;
+            let (phase, candidate) = if forwarded {
+                let outcome = value_outcome(
+                    "The session is already forwarding the caller's entire message to this task. Wait for its result.",
+                );
+                fx.push(result_event(&item, &outcome).into());
+                (Phase::Settled(Settled { outcome, input_request: None, retry: false }), None)
+            } else {
+                (
+                    Phase::Validating,
+                    Some(FinalCandidate { call: id, value: final_value(agent, &item.arguments) }),
+                )
+            };
             self.calls.push(Call {
                 id,
                 item,
@@ -194,7 +208,7 @@ impl ToolCalls {
                 cancellation_requested: false,
                 reports_remote: false,
             });
-            return Some(candidate);
+            return candidate;
         }
         self.add_with_offers(id, item, &agent.tools, offered, fx);
         None

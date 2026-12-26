@@ -257,6 +257,7 @@ impl VoiceDriver {
         {
             run.add(&usage);
         }
+        let mut omitted = Vec::new();
         if let Some(reply) = self.activity.tools.replies.get_mut(&speech) {
             let ReplyInputGate::Routing { request_id: current, human_id } = &reply.input_gate
             else {
@@ -295,8 +296,17 @@ impl VoiceDriver {
                 }
                 _ => Vec::new(),
             };
-            if result.as_ref().is_some_and(|result| result.is_ok()) {
+            if let Some(Ok(admission)) = &result {
                 reply.input_offers(offered);
+                // A realtime provider may already have proposed a call. Bind the exclusion
+                // to this reply before releasing queued calls, even without a pipeline plan.
+                for request in &admission.requests {
+                    if let Some((remote, _, _)) = request.remote()
+                        && self.session.experts.forwarding(request)
+                    {
+                        omitted.extend(reply.omit_remote_tools(remote));
+                    }
+                }
             } else {
                 reply.run.input_offers_unavailable();
             }
@@ -312,20 +322,6 @@ impl VoiceDriver {
         if canceled {
             self.answer(Some(call), Answer::ReplyPlan(None));
             return;
-        }
-        // The live task gets the entire caller message, including any extra request.
-        // Keep this reply from starting a second task with the same remote.
-        let mut omitted = Vec::new();
-        if let Some(Ok(admission)) = &result
-            && let Some(reply) = self.activity.tools.replies.get_mut(&speech)
-        {
-            for request in &admission.requests {
-                if let Some((remote, _, _)) = request.remote()
-                    && self.session.experts.owns_request(request)
-                {
-                    omitted.extend(reply.omit_remote_tools(remote));
-                }
-            }
         }
         if !omitted.is_empty() {
             plan.spec.tools.retain(|tool| !omitted.contains(&tool.name));

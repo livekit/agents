@@ -73,6 +73,7 @@ fn proposed_remote_call() -> (VoiceDriver, SpeechId, ModelRequestId) {
             duplicate_scope: DuplicateScope::Name,
             retries: None,
             remote: Some("https://travel.test".into()),
+            remote_scope: Some(0),
             local_agent: None,
         }],
         output: OutputSpec::Text { validated: false },

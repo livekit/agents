@@ -32,7 +32,7 @@ pub struct ReplyRun {
     pub(super) input_scope: super::input::ReplyInputScope,
     deferred_spoken: Option<Option<String>>,
     /// The agent hosting the reply's callbacks.
-    agent: Option<Arc<dyn AgentFrame>>,
+    pub(super) agent: Option<Arc<dyn AgentFrame>>,
     /// What the reply's next steps are planned with.
     plan: PlanSpec,
     /// A realtime reply: its server plans each step.

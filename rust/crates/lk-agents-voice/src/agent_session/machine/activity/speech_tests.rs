@@ -96,7 +96,7 @@ fn a_preamble_does_not_acknowledge_a_result_before_the_follow_up() {
     use crate::experts::{ExpertTool, Floor, Presentation};
     use crate::tool_executor::ToolOutcome;
     let mut driver = crate::agent_session::tests::driver();
-    let tools = [ExpertTool::remote("travel", "travel")];
+    let tools = [ExpertTool::remote("travel", "travel", Some(0))];
     let floor = Floor { tools: &tools, free: true, task: false };
     let speech = driver
         .start_speech(Ts::ZERO, SpeechSpec::new(SpeechKind::TurnReply, ReplySource::Llm, true));
@@ -121,7 +121,7 @@ fn a_cut_confirmation_offers_only_its_actual_words_and_only_for_that_request() {
     use lk_agents_abi::session::InputRequestRef;
 
     let mut driver = crate::agent_session::tests::driver();
-    let tools = [ExpertTool::remote("travel", "travel")];
+    let tools = [ExpertTool::remote("travel", "travel", Some(0))];
     let floor = Floor { tools: &tools, free: true, task: false };
     let question = "The fare is $106. Do you confirm I should book these flights?";
     let reference = InputRequestRef::RemoteTask {

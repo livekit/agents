@@ -79,6 +79,16 @@ pub trait ToolsetScopes: Send + Sync + Sized + 'static {
     type Env;
     #[host(new)]
     fn new(env: &Self::Env) -> Self;
+    /// Same session and live remote configuration, independent of the tool name.
+    #[host(call)]
+    fn remote_scope(
+        &self,
+        endpoint: String,
+        token: Option<String>,
+        project_url: String,
+        api_key: String,
+        api_secret: String,
+    ) -> Result<u64, crate::a2a::client::AgentClientError>;
     /// Zero is the whole-session scope; other IDs are stable host agent identities.
     #[host(await)]
     async fn acquire(

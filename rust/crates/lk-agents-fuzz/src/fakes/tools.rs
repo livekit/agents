@@ -152,6 +152,7 @@ fn tool_info(name: &str) -> FunctionToolInfo {
         duplicate_scope: DuplicateScope::Name,
         retries: None,
         remote: remote.then(|| super::a2a_peer::ENDPOINT.into()),
+        remote_scope: remote.then_some(0),
         local_agent: None,
     }
 }

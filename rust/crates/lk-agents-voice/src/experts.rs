@@ -18,19 +18,23 @@ enum ExpertKey {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ExpertTool {
     key: ExpertKey,
+    /// A saved remote ID cannot restore the authority of a live tool.
+    #[serde(skip)]
+    remote_scope: Option<u64>,
     /// Used to select a newly detached call from the current installed model tools.
     pub name: String,
 }
 
 impl ExpertTool {
-    pub fn remote(remote_id: &str, name: &str) -> Self {
-        Self { key: ExpertKey::RemoteId(remote_id.into()), name: name.into() }
+    pub fn remote(remote_id: &str, name: &str, remote_scope: Option<u64>) -> Self {
+        Self { key: ExpertKey::RemoteId(remote_id.into()), name: name.into(), remote_scope }
     }
 
     pub fn local(agent: &str, name: &str) -> Self {
         Self {
             key: ExpertKey::LocalTool { agent: agent.into(), tool: name.into() },
             name: name.into(),
+            remote_scope: None,
         }
     }
 }
@@ -48,7 +52,12 @@ pub struct Floor<'a> {
 
 impl Floor<'_> {
     fn reaches(&self, tool: &ExpertTool) -> bool {
-        !self.task && self.tools.iter().any(|candidate| candidate.key == tool.key)
+        // Restored events can still be presented by ID. Only live scopes can send a reply.
+        !self.task
+            && self.tools.iter().any(|candidate| {
+                candidate.key == tool.key
+                    && (tool.remote_scope.is_none() || candidate.remote_scope == tool.remote_scope)
+            })
     }
 }
 
@@ -947,6 +956,10 @@ impl Experts {
         })
     }
 
+    pub(crate) fn forwarding(&self, reference: &InputRequestRef) -> bool {
+        self.owns_request(reference) && !self.responses.contains_key(reference)
+    }
+
     pub fn waits_for(&self, reference: &InputRequestRef) -> bool {
         self.waiting_output(reference).is_some()
     }
@@ -1015,7 +1028,10 @@ impl Experts {
             return ready;
         }
         for (output_id, delegation) in &self.delegations {
-            if delegation.settled || !floor.reaches(&delegation.tool) {
+            if delegation.settled
+                || delegation.tool.remote_scope.is_none()
+                || !floor.reaches(&delegation.tool)
+            {
                 continue;
             }
             if let Some(id) = &delegation.waiting

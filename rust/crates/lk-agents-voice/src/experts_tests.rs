@@ -1,7 +1,7 @@
 use super::*;
 
 fn refunds() -> ExpertTool {
-    ExpertTool::remote("https://back.office/agents/refunds", "refunds")
+    ExpertTool::remote("https://back.office/agents/refunds", "refunds", Some(0))
 }
 
 fn floor(tools: &[ExpertTool]) -> Floor<'_> {
@@ -133,10 +133,21 @@ fn an_admitted_response_waits_for_its_remote_tool_and_cannot_answer_a_newer_requ
     experts.observe(floor(&[]));
     experts.reserve(reference("input_1"), message.clone());
     assert!(experts.take_responses(floor(&[])).is_empty());
+    let mut restored: Experts =
+        serde_json::from_value(serde_json::to_value(&experts).unwrap()).unwrap();
+    restored.reserve(reference("input_1"), message.clone());
+    assert!(restored.take_responses(floor(&[refunds()])).is_empty());
+    let mut replacement = refunds();
+    replacement.remote_scope = Some(1);
+    assert!(experts.take_responses(floor(&[replacement])).is_empty());
+    assert!(!experts.forwarding(&reference("input_1")));
+    let mut renamed = refunds();
+    renamed.name = "another_name".into();
     assert_eq!(
-        experts.take_responses(floor(&[refunds()])),
+        experts.take_responses(floor(&[renamed])),
         [(reference("input_1"), message.clone())]
     );
+    assert!(experts.forwarding(&reference("input_1")));
     assert!(experts.take_responses(floor(&[refunds()])).is_empty());
     experts.answer(&pending("r1")).unwrap();
     assert!(experts.take_responses(floor(&[refunds()])).is_empty());
@@ -228,11 +239,12 @@ fn events_reach_only_an_agent_exposing_the_configured_remote_tool() {
     let mut experts = opened();
     assert!(experts.progress("call_1", 1, "Working on it".into()));
     // The same model-visible name on another endpoint is not this expert's tool.
-    let lookalike = [ExpertTool::remote("https://elsewhere/agents/refunds", "refunds")];
+    let lookalike = [ExpertTool::remote("https://elsewhere/agents/refunds", "refunds", Some(0))];
     assert_eq!(experts.next(floor(&lookalike)), None);
     assert_eq!(experts.next(floor(&[])), None);
     // A different configured agent exposing the same remote tool presents it.
-    let replacement = [ExpertTool::remote("https://back.office/agents/refunds", "refunds")];
+    let replacement =
+        [ExpertTool::remote("https://back.office/agents/refunds", "refunds", Some(0))];
     assert!(matches!(experts.next(floor(&replacement)), Some(Presentation::Progress(_))));
 }
 
@@ -439,11 +451,12 @@ fn exact_outputs_keep_order_and_receipts_when_later_progress_and_results_overtak
 #[test]
 fn stable_remote_identity_reaches_a_replacement_agent_after_its_model_tool_is_renamed() {
     let mut experts = Experts::default();
-    experts.open("original-output", ExpertTool::remote("flights-primary", "old_flight_tool"));
+    experts
+        .open("original-output", ExpertTool::remote("flights-primary", "old_flight_tool", Some(0)));
     assert!(experts.progress("original-output", 1, "Still searching".into()));
-    let other_config = [ExpertTool::remote("flights-backup", "old_flight_tool")];
+    let other_config = [ExpertTool::remote("flights-backup", "old_flight_tool", Some(0))];
     assert_eq!(experts.next(floor(&other_config)), None);
-    let replacement = [ExpertTool::remote("flights-primary", "search_flights")];
+    let replacement = [ExpertTool::remote("flights-primary", "search_flights", Some(0))];
     assert!(matches!(experts.next(floor(&replacement)), Some(Presentation::Progress(_))));
 }
 
@@ -452,7 +465,7 @@ fn remote_ids_cannot_alias_local_agent_tool_identity() {
     let mut experts = Experts::default();
     experts.open("local-output", ExpertTool::local("helper", "help"));
     assert!(experts.progress("local-output", 1, "Local work".into()));
-    let remote_lookalike = [ExpertTool::remote("agent:helper", "help")];
+    let remote_lookalike = [ExpertTool::remote("agent:helper", "help", Some(0))];
     assert_eq!(experts.next(floor(&remote_lookalike)), None);
     let local = [ExpertTool::local("helper", "help")];
     assert!(matches!(experts.next(floor(&local)), Some(Presentation::Progress(_))));
@@ -487,7 +500,7 @@ fn a_refused_verbatim_question_keeps_its_reference_and_retries_the_same_occurren
 }
 
 fn exports() -> ExpertTool {
-    ExpertTool::remote("https://back.office/agents/exports", "exports")
+    ExpertTool::remote("https://back.office/agents/exports", "exports", Some(0))
 }
 
 fn export_question(output_id: &str, request_id: &str, question: &str) -> Question {
@@ -864,7 +877,7 @@ fn an_unheard_announcement_overtaken_by_its_result_is_withdrawn() {
 }
 
 fn expert(name: &str) -> ExpertTool {
-    ExpertTool::remote(&format!("https://back.office/agents/{name}"), name)
+    ExpertTool::remote(&format!("https://back.office/agents/{name}"), name, Some(0))
 }
 
 fn trip_question(output_id: &str, question: &str) -> Question {

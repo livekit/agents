@@ -2898,6 +2898,22 @@ impl CoreToolsetScopes {
         ::pyo3::PyResult::Ok(CoreToolsetScopes(::std::sync::Arc::new(out)))
     }
 
+    /// Same session and live remote configuration, independent of the tool name.
+    #[pyo3(signature = (endpoint, token, project_url, api_key, api_secret))]
+    fn remote_scope(
+        &self,
+        py: Python<'_>,
+        endpoint: ::std::string::String,
+        token: ::std::option::Option<::std::string::String>,
+        project_url: ::std::string::String,
+        api_key: ::std::string::String,
+        api_secret: ::std::string::String,
+    ) -> PyResult<u64> {
+        crate::py_calls::check_pid()?;
+        let out = crate::py_calls::detached(py, || <CoreToolsetScopesImpl as ::lk_agents_abi::llm::toolsets::ToolsetScopes>::remote_scope(&self.0, endpoint, token, project_url, api_key, api_secret)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+        ::pyo3::PyResult::Ok(out)
+    }
+
     /// Zero is the whole-session scope; other IDs are stable host agent identities.
     #[pyo3(signature = (scope, toolsets))]
     fn acquire<'py>(

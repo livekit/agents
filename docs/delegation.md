@@ -288,10 +288,12 @@ response recognition. It can forward a captured response, continue known work or
 work. One human turn can answer a flight question and start an independent hotel search.
 
 When a voice session automatically forwards an answer to a live task, the task gets
-the caller's entire message, including any additional request. For this reply the
-frontend omits that remote's delegation tool and tells the model that forwarding
-is already underway. Other remote agents remain available. The tool returns on the
-next turn and the instruction expires. Text sessions still route each proposed call.
+the caller's entire message, including any additional request. For this reply a
+pipeline frontend omits that remote's delegation tool and tells the model that
+forwarding is underway. Realtime providers use session-wide tools and can propose
+a call before routing finishes. The session acknowledges a call to the same remote
+without sending it again. Other remotes remain available. The restriction expires
+on the next turn. Text sessions still route each proposed call.
 
 `DelegationOptions(routing_model=None)` explicitly disables automatic routing. An explicit
 `task_id` then continues known work; omitting it starts new work. Unknown, foreign and terminal
@@ -870,9 +872,8 @@ the taxi task in the same turn.
 
 #### A5. The speaking agent lacks the remote tool
 
-A recognized answer is retained. Dispatch waits for an eligible agent and revalidates
-access. A tool rename does not change remote identity; a matching name does not grant
-access.
+A recognized answer is retained. Dispatch waits until the active agent has a tool
+with the original remote ID, endpoint and credentials. The tool name can change.
 
 **Example:** A restaurant question has been presented, but a local agent without the
 restaurant tool is now speaking. "Six for Friday" is recognized and retained. It is dispatched
