@@ -980,6 +980,96 @@ def test_schema_merges_variants_with_reordered_nested_required_fields() -> None:
     jsonschema.validate({"kind": "express", "address": {"zip": "2", "city": "B"}}, advertised)
 
 
+def test_schema_resolves_chained_refs_in_unions() -> None:
+    schema = {
+        "$defs": {
+            "Alias": {"$ref": "#/$defs/Address"},
+            "Address": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+            "Other": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+        "oneOf": [{"$ref": "#/$defs/Alias"}, {"$ref": "#/$defs/Other"}],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+    }
+
+
+def test_schema_ignores_schema_keywords_inside_defaults() -> None:
+    schema = {
+        "$defs": {
+            "First": {
+                "type": "object",
+                "properties": {
+                    "kind": {"const": "first", "type": "string"},
+                    "config": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}},
+                        "default": {"required": [{"field": "first"}]},
+                    },
+                },
+                "required": ["kind", "config"],
+            },
+            "Second": {
+                "type": "object",
+                "properties": {
+                    "kind": {"const": "second", "type": "string"},
+                    "config": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}},
+                        "default": {"required": [{"field": "second"}]},
+                    },
+                },
+                "required": ["kind", "config"],
+            },
+        },
+        "oneOf": [{"$ref": "#/$defs/First"}, {"$ref": "#/$defs/Second"}],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["first", "second"]},
+            "config": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+            },
+        },
+        "required": ["kind", "config"],
+    }
+
+
+def test_schema_keeps_scalar_branch_when_union_has_sibling_properties() -> None:
+    address = {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+    }
+    schema = {
+        "properties": {"address": address},
+        "anyOf": [
+            {"type": "string"},
+            {
+                "type": "object",
+                "properties": {"address": address},
+                "required": ["address"],
+            },
+        ],
+    }
+
+    assert proto.sanitize_schema(schema) == {"type": "string"}
+
+
 def test_client_events_use_the_envelope() -> None:
     for event in (
         proto.build_audio_append(b"\x01\x02"),

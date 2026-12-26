@@ -109,7 +109,12 @@ def _resolve_ref(schema: dict[str, Any], defs: dict[str, Any], depth: int) -> di
         return None
     for prefix in ("#/$defs/", "#/definitions/"):
         if ref.startswith(prefix) and isinstance(target := defs.get(ref[len(prefix) :]), dict):
-            return {**target, **{k: v for k, v in schema.items() if k != "$ref"}}
+            resolved = {**target, **{k: v for k, v in schema.items() if k != "$ref"}}
+            if "$ref" in resolved:
+                chained = _resolve_ref(resolved, defs, depth + 1)
+                if chained is not None:
+                    return chained
+            return resolved
     return None
 
 
@@ -137,7 +142,13 @@ def _same_schema(first: Any, second: Any) -> bool:
             return False
         for key, value in first.items():
             other = second[key]
-            if key == "required" and isinstance(value, list) and isinstance(other, list):
+            if (
+                key == "required"
+                and isinstance(value, list)
+                and isinstance(other, list)
+                and all(isinstance(v, str) for v in value)
+                and all(isinstance(v, str) for v in other)
+            ):
                 if set(value) != set(other):
                     return False
             elif not _same_schema(value, other):
@@ -189,11 +200,11 @@ def _resolve_property_schema(schema: Any, defs: dict[str, Any], depth: int) -> A
 def _select_union_branch(schema: dict[str, Any], option: dict[str, Any]) -> dict[str, Any]:
     """Use one branch when the variants cannot be merged; keep shared object fields."""
     container_properties = schema.get("properties")
-    if (
-        option.get("type") == "object"
-        or isinstance(option.get("properties"), dict)
-        or isinstance(container_properties, dict)
-    ):
+    option_is_object = option.get("type") == "object" or isinstance(option.get("properties"), dict)
+    option_is_constraint = option.get("type") is None and not any(
+        key in option for key in ("properties", "enum", "const", "items")
+    )
+    if option_is_object or (option_is_constraint and isinstance(container_properties, dict)):
         properties = dict(container_properties or {})
         properties.update(option.get("properties") or {})
         required = list(
