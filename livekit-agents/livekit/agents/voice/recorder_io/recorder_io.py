@@ -86,6 +86,7 @@ class _Track:
         # a new run may be a backlog, held up until now, as long as it outpaces real time
         self._catching_up = False
         self._last_arrival = 0.0
+        self._last_run_end = 0
         self.dropped_samples = 0
 
     def _resample(self, frame: rtc.AudioFrame) -> list[rtc.AudioFrame]:
@@ -139,6 +140,8 @@ class _Track:
             self._place(self._resampler.flush())
             self._resampler = None
             self._source_rate = None
+        if self._run_start is not None:
+            self._last_run_end = self._position(self._run_start) + self._run_samples
         self._run_start = None
         self._run_samples = 0
 
@@ -151,6 +154,14 @@ class _Track:
         if self._resampler is None or self._run_start is None:
             return None
         return self._position(self._run_start) + self._run_samples
+
+    def settled_through(self, until: float) -> int:
+        """How far the channel stays put, up to ``until``."""
+        through = self._position(until)
+        if self._catching_up and until <= self._last_arrival:
+            # the run may still move back, as far as the end of the one before it
+            through = min(through, self._last_run_end)
+        return through
 
     def _place(self, frames: list[rtc.AudioFrame]) -> None:
         if not frames:
@@ -319,13 +330,8 @@ class RecorderIO:
 
         while True:
             await asyncio.sleep(WRITE_INTERVAL)
-            # a blocked event loop holds up the source too: let in what it captured meanwhile,
-            # but not forever, as nothing is written until then
-            for _ in range(5):
-                due = self._loop.time() + WRITE_INTERVAL / 25
-                await asyncio.sleep(WRITE_INTERVAL / 25)
-                if self._loop.time() - due <= RESYNC_TOLERANCE:
-                    break
+            # a blocked event loop holds up the source too: let in what it captured meanwhile
+            await asyncio.sleep(WRITE_INTERVAL / 25)
 
             # a source gone quiet would hold the writer forever, so it is only waited on so long
             settled = max(self._input_settled, time.time() - INPUT_STALL_TIMEOUT)
@@ -379,7 +385,7 @@ class RecorderIO:
                         tracks[item.channel].end_run()
                         continue
 
-                    end = round((item.until - self._t0) * self._sample_rate)
+                    end = min(track.settled_through(item.until) for track in tracks)
                     held = end - round(MAX_RESAMPLER_LAG * self._sample_rate)
                     for track in tracks:
                         if (through := track.placed_through) is None:
