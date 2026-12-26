@@ -23,6 +23,7 @@ from livekit.agents.llm._realtime.gpt_live import (
     GPTLiveVoices as GPTLiveVoices,
     ResponsesDelegationOptions as ResponsesDelegationOptions,
     Role as Role,
+    WakePolicy as WakePolicy,
     lk_oai_debug as lk_oai_debug,
 )
 
