@@ -88,6 +88,24 @@ async def test_recent_dialogue_reaches_the_model_separately_from_the_request(
     assert "Private desk policy" not in prompt
 
 
+async def test_a_long_frontend_reply_cannot_hide_the_departure(peer: Peer) -> None:
+    agent = Agent(
+        name="desk",
+        instructions="Help.",
+        tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+        llm=FakeLLM(["x" * 4097, tool_call("travel", request="Find flights"), "Done."]),
+    )
+    session = TextSession(agent=agent)
+    store = ContextStore()
+    await session.run("From Newark", context=store.bind())
+    await session.run("To Seattle", context=store.bind())
+    [request] = peer.messages
+    assert [item["content"] for item in request["parts"][1]["data"]["items"]] == [
+        ["From Newark"],
+        ["To Seattle"],
+    ]
+
+
 @pytest.mark.parametrize("share", [True, False])
 async def test_a_live_task_gets_intervening_dialogue(peer: Peer, share: bool) -> None:
     peer.question = "Where to?"

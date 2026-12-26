@@ -3,7 +3,7 @@ use lk_agents_abi::storage::CallerLine;
 use lk_agents_abi::{unix_secs, wall_from_secs};
 use std::collections::{BTreeMap, BTreeSet};
 
-use lk_agents_abi::a2a::metadata::KIND_KEY;
+use lk_agents_abi::a2a::metadata::{ANSWER_CONTEXT_ID_KEY, KIND_KEY};
 use lk_agents_abi::llm::chat_context::{
     ChatContent, ChatItem, ChatMessage, FunctionCall, FunctionCallOutput, Role,
 };
@@ -230,6 +230,20 @@ impl CallerHistory {
         let mut part = a2a::Part::data(self.to_value()?);
         part.metadata =
             Some([(lk_agents_abi::a2a::metadata::KIND_KEY.to_owned(), "chat_ctx".into())].into());
+        Ok(part)
+    }
+
+    /// A presentation sent ahead of the backlog belongs only to this answer.
+    pub fn delegation_part(
+        context: &lk_agents_abi::session::RemoteSendContext,
+    ) -> Result<a2a::Part, HistoryError> {
+        let history = Self::from_chat_items(&context.transcript, None, &HistorySharing::default())?;
+        let mut part = history.to_part()?;
+        if let Some(id) = &context.answer_context_id {
+            part.metadata
+                .get_or_insert_default()
+                .insert(ANSWER_CONTEXT_ID_KEY.into(), id.clone().into());
+        }
         Ok(part)
     }
 
@@ -473,6 +487,14 @@ pub(crate) fn model_context(
             if same_task {
                 if !prior.is_empty() {
                     *saved = prior;
+                }
+                // Do not save an early question ahead of older, still-undelivered lines.
+                let transient =
+                    message.raw.parts.iter().find(|part| super::is_chat_ctx_part(part)).and_then(
+                        |part| part.metadata.as_ref()?.get(ANSWER_CONTEXT_ID_KEY)?.as_str(),
+                    );
+                if let Some(id) = transient {
+                    current.retain(|line| !line.from_frontend || line.id != id);
                 }
                 merge_lines(saved, current);
             }
