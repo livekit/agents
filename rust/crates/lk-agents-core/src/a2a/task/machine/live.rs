@@ -248,8 +248,12 @@ impl TaskMachine {
 
     fn accept_live_inbox(
         &mut self,
-        rows: Vec<lk_agents_abi::storage::thread::RoutedInbox>,
+        mut rows: Vec<lk_agents_abi::storage::thread::RoutedInbox>,
     ) -> Result<Option<Operation>, Finish> {
+        // the saved cursor moves only at a commit, so rows already handed to a turn come back
+        if let Some(last) = self.rows.last() {
+            rows.retain(|entry| entry.row.id > last.id);
+        }
         let rows = self.next_drain(rows);
         if rows.is_empty() {
             if self.live.turns.is_empty() {
