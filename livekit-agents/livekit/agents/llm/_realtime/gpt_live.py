@@ -9,7 +9,7 @@ import os
 import time
 from collections.abc import AsyncIterable, Callable
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, Protocol, TypedDict
 from urllib.parse import urlparse, urlunparse
 
 import aiohttp
@@ -111,6 +111,15 @@ class ResponsesDelegationOptions(TypedDict, total=False):
     """Upper bound on the tokens one backend response may generate; at least 16."""
 
 
+class WakePolicy(TypedDict, total=False):
+    """What starts inference in a session that waits on standby, under ``transport="webrtc"``."""
+
+    type: Literal["speech"]
+    """What wakes the session; ``speech``, the only policy, when unset."""
+    vad_threshold: float
+    """How much evidence of speech wakes the session, from 0 to 1; 0.5 when unset."""
+
+
 class DecisionsOptions(TypedDict, total=False):
     """Decisions model and question definitions, using the upstream Decisions schema."""
 
@@ -178,12 +187,25 @@ class _LiveOptions:
     delegation_recovery: llm.DelegationDetectionOptions | None
     resend_unheard_results: bool
     service_tier: types.ServiceTier | None
+    transport: types.Transport
+    wake_policy: WakePolicy | None
+    idle_timeout: int | None
     api_key: str | None
     base_url: str
     conn_options: APIConnectOptions
     max_session_duration: float | None
     is_azure: bool
     entra_token: str | None
+
+
+class _Connection(Protocol):
+    """What a session asks of its connection: a websocket, or the WebRTC transport."""
+
+    async def send_str(self, data: str) -> None: ...
+
+    async def receive(self) -> aiohttp.WSMessage: ...
+
+    async def close(self) -> object: ...
 
 
 class GPTLiveModel(llm.DuplexModel):
@@ -202,6 +224,9 @@ class GPTLiveModel(llm.DuplexModel):
         delegation_recovery: bool | llm.DelegationDetectionOptions = False,
         resend_unheard_results: bool = False,
         service_tier: NotGivenOr[types.ServiceTier] = NOT_GIVEN,
+        transport: types.Transport = "websocket",
+        wake_policy: NotGivenOr[WakePolicy] = NOT_GIVEN,
+        idle_timeout: NotGivenOr[int] = NOT_GIVEN,
         api_key: str | None = None,
         base_url: NotGivenOr[str] = NOT_GIVEN,
         http_session: aiohttp.ClientSession | None = None,
@@ -239,6 +264,16 @@ class GPTLiveModel(llm.DuplexModel):
             service_tier: Processing tier the session runs under, sent as the
                 ``OpenAI-Service-Tier`` header on the connection, for example ``ultrafast``.
                 Unset leaves the header off, and the account's default applies.
+            transport: What carries the session between the agent and the service.
+                ``websocket`` sends audio and events as JSON on one socket. ``webrtc`` sends
+                audio on media tracks and events on a data channel; it needs the ``webrtc``
+                extra (``pip install 'livekit-agents[webrtc]'``) and is not available on Azure.
+            wake_policy: Keep the session on standby, billed at the standby rate, until the
+                caller speaks: ``{"type": "speech"}``. The session starts on standby, and
+                inference begins when the caller first speaks. Requires ``transport="webrtc"``.
+            idle_timeout: Whole seconds, from 5 to 60, without a transcript from either speaker
+                before the session returns to standby. Unset, it stays active after its first
+                wake. Requires ``wake_policy``.
             api_key: OpenAI API key. Falls back to ``OPENAI_API_KEY``, or to
                 ``AZURE_OPENAI_API_KEY`` on Azure unless ``entra_token`` is given.
             base_url: HTTP base url of the OpenAI API. On Azure, the resource endpoint, falling
@@ -277,7 +312,19 @@ class GPTLiveModel(llm.DuplexModel):
             raise ValueError("responses_options requires delegation='responses'")
         if delegation_recovery is not False and delegation == "decisions":
             raise ValueError("delegation_recovery requires delegation='responses' or 'client'")
+        if is_given(wake_policy) and transport != "webrtc":
+            raise ValueError("wake_policy requires transport='webrtc'")
+        if is_given(idle_timeout):
+            if not is_given(wake_policy):
+                raise ValueError("idle_timeout requires wake_policy")
+            if not 5 <= idle_timeout <= 60:
+                raise ValueError("idle_timeout must be between 5 and 60 seconds")
         is_azure = azure_deployment is not None or entra_token is not None
+        if is_azure and transport == "webrtc":
+            raise ValueError("transport='webrtc' is not supported on Azure")
+        if transport == "webrtc":
+            # a missing extra is reported here, to the caller, not inside the session's task
+            from . import gpt_live_webrtc as gpt_live_webrtc
         if not is_azure:
             api_key = api_key or os.environ.get("OPENAI_API_KEY")
             if api_key is None:
@@ -339,6 +386,9 @@ class GPTLiveModel(llm.DuplexModel):
             delegation_recovery=recovery,
             resend_unheard_results=resend_unheard_results,
             service_tier=service_tier if is_given(service_tier) else None,
+            transport=transport,
+            wake_policy=wake_policy if is_given(wake_policy) else None,
+            idle_timeout=idle_timeout if is_given(idle_timeout) else None,
             api_key=api_key,
             base_url=resolved_base_url,
             conn_options=conn_options,
@@ -482,7 +532,7 @@ class GPTLiveSession(
         ]
     ]
 ):
-    """A session for the OpenAI GPT-Live API (WebSocket), reached with ``Agent.duplex_session``.
+    """A session for the OpenAI GPT-Live API, reached with ``Agent.duplex_session``.
 
     Exposes these extra events:
     - openai_server_event_received: raw server events
@@ -490,6 +540,9 @@ class GPTLiveSession(
     - delegation_created: a :class:`GPTLiveDelegation` for every delegation; under client
       delegation the application answers it
     - decision_event: a :class:`types.DecisionEventEnvelope` with answers and usage
+
+    Under a wake policy the service's ``session.paused`` and ``session.resumed`` events, which
+    mark standby, arrive as ``openai_server_event_received``.
 
     The ``append_*`` methods queue context and return without waiting. Their ``*.appended``
     events arrive at the estimated context-injection end; they do not mean speech has finished.
@@ -545,8 +598,11 @@ class GPTLiveSession(
         # the newest history item the last ask was about, so an ask never repeats one
         self._asked_item_id: str | None = None
 
+        # a websocket takes its audio in 100 ms appends; a WebRTC track sends 20 ms frames
         self._bstream = utils.audio.AudioByteStream(
-            SAMPLE_RATE, NUM_CHANNELS, samples_per_channel=SAMPLE_RATE // 10
+            SAMPLE_RATE,
+            NUM_CHANNELS,
+            samples_per_channel=SAMPLE_RATE // (50 if self._opts.transport == "webrtc" else 10),
         )
 
         # delegation_id -> the backend response in flight, reported to the framework when it ends
@@ -647,7 +703,10 @@ class GPTLiveSession(
                 instructions=self._instructions,
                 input=items or None,
                 audio=types.AudioConfig(
-                    format=types.AudioFormat(type="audio/pcm", rate=SAMPLE_RATE),
+                    # WebRTC negotiates its audio format on the media transport
+                    format=types.AudioFormat(type="audio/pcm", rate=SAMPLE_RATE)
+                    if self._opts.transport == "websocket"
+                    else None,
                     output=types.AudioOutput(voice=self._opts.voice),
                 ),
                 speech_eagerness=self._opts.speech_eagerness,
@@ -662,6 +721,10 @@ class GPTLiveSession(
                 ]
                 if self._opts.triggers is not None
                 else None,
+                wake_policy=types.WakePolicy(**self._opts.wake_policy)
+                if self._opts.wake_policy is not None
+                else None,
+                idle_timeout_s=self._opts.idle_timeout,
             ),
         )
 
@@ -688,7 +751,11 @@ class GPTLiveSession(
         try:
             while not self._msg_ch.closed:
                 try:
-                    ws_conn = await self._create_ws_conn()
+                    ws_conn: _Connection = await (
+                        self._create_webrtc_conn()
+                        if self._opts.transport == "webrtc"
+                        else self._create_ws_conn()
+                    )
                     if reconnecting:
                         self._reset_for_reconnect()
                         self.emit("session_reconnected", llm.RealtimeSessionReconnectedEvent())
@@ -786,6 +853,34 @@ class GPTLiveSession(
                 f"{self._live_model._provider_label} connection error"
             ) from None
 
+    async def _create_webrtc_conn(self) -> _Connection:
+        # imported here so that only a session on this transport needs aiortc
+        from .gpt_live_webrtc import WebRTCConnection
+
+        url, headers = self._create_ws_url_and_headers()
+        conn = WebRTCConnection(
+            http_session=self._live_model._ensure_http_session(),
+            # the same endpoint creates the session, over http(s) where a websocket dials ws(s)
+            url="http" + url.removeprefix("ws"),
+            headers=headers,
+            timeout=self._opts.conn_options.timeout,
+            provider_label=self._live_model._provider_label,
+            on_audio=self._push_output_audio,
+            on_connected=self._report_connection_acquired,
+        )
+        # the request that opens the connection also starts the session, so it waits for the
+        # configuration a websocket is sent once it is open
+        await self._configured.wait()
+        if not self._closing:
+            try:
+                await conn.connect(
+                    self._session_start_event().session.model_dump(exclude_none=True)
+                )
+            except BaseException:
+                await conn.close()
+                raise
+        return conn
+
     def _create_ws_response_error(self, error: aiohttp.ClientResponseError) -> APIError:
         """Map a refused handshake to a generic provider connection error.
 
@@ -793,7 +888,7 @@ class GPTLiveSession(
         """
         return APIConnectionError(f"{self._live_model._provider_label} connection error")
 
-    async def _run_ws(self, ws_conn: aiohttp.ClientWebSocketResponse) -> None:
+    async def _run_ws(self, ws_conn: _Connection) -> None:
         closing = False
 
         async def _close_ws() -> None:
@@ -896,7 +991,7 @@ class GPTLiveSession(
             await ws_conn.close()
 
     async def _ws_send(
-        self, ws_conn: aiohttp.ClientWebSocketResponse, event: types.ClientEvent | dict[str, Any]
+        self, ws_conn: _Connection, event: types.ClientEvent | dict[str, Any]
     ) -> None:
         raw = event if isinstance(event, dict) else event.model_dump(exclude_none=True)
         self.emit("openai_client_event_queued", raw)
@@ -950,6 +1045,9 @@ class GPTLiveSession(
                 "gpt-live acknowledged a command",
                 extra={"type": etype, "client_event_id": event.get("client_event_id")},
             )
+        elif etype in ("session.paused", "session.resumed"):
+            # standby, under a wake policy: inference stops and starts, the session carries on
+            logger.debug("gpt-live session changed standby state", extra={"type": etype})
         elif lk_oai_debug:
             logger.debug("unhandled gpt-live event", extra={"lk.pii.type": etype})
 
@@ -963,12 +1061,16 @@ class GPTLiveSession(
         # every frame is published, silence included: the framework decides what plays
         if not (data := base64.b64decode(event.delta or "")):
             return
-        frame = rtc.AudioFrame(
-            data=data,
-            sample_rate=SAMPLE_RATE,
-            num_channels=NUM_CHANNELS,
-            samples_per_channel=len(data) // 2,
+        self._push_output_audio(
+            rtc.AudioFrame(
+                data=data,
+                sample_rate=SAMPLE_RATE,
+                num_channels=NUM_CHANNELS,
+                samples_per_channel=len(data) // 2,
+            )
         )
+
+    def _push_output_audio(self, frame: rtc.AudioFrame) -> None:
         with contextlib.suppress(utils.aio.channel.ChanClosed):
             self._audio_ch.send_nowait(llm.DuplexAudioFrame(frame=frame))
 
