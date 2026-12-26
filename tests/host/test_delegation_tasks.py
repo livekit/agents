@@ -22,7 +22,6 @@ from livekit.agents import (
     Agent,
     DelegationOptions,
     InputRequired,
-    RunResult,
     SessionState,
     TextSession,
     VoiceSession,
@@ -31,7 +30,7 @@ from livekit.agents import (
     persisted,
 )
 from livekit.agents.a2a import RemoteAgent
-from livekit.agents.llm import ChatContext, FunctionToolCall, RawFunctionTool
+from livekit.agents.llm import ChatContext, FunctionToolCall
 from livekit.agents.storage import ContextStore
 from livekit.agents.voice.events import ToolCallEnded, ToolExecutionUpdatedEvent
 from tests.fakes import (
@@ -948,7 +947,7 @@ async def test_a_matched_confirmation_reaches_the_original_task_without_a_fronte
         """Ask for confirmation."""
         return InputRequired(question, verbatim=True)
 
-    async def travel(ctx: agents_a2a.A2ASessionContext) -> RunResult[str] | InputRequired | str:
+    async def travel(ctx: agents_a2a.A2ASessionContext) -> object:
         received.append((ctx.task_id, ctx.message.text_content or ""))
         if direct:
             return (
@@ -1011,9 +1010,7 @@ async def test_a_matched_confirmation_reaches_the_original_task_without_a_fronte
             await until(thinking.started.is_set, "the frontend did not start planning")
             try:
                 await until(lambda: len(received) > 1, "forwarding waited for the frontend")
-                offered = [
-                    tool.info.name for tool in model.tools[-1] if isinstance(tool, RawFunctionTool)
-                ]
+                offered = [tool.id for tool in model.tools[-1]]
                 assert "travel" not in offered
                 assert "hotel" in offered
                 instructions = " ".join(
@@ -1033,9 +1030,7 @@ async def test_a_matched_confirmation_reaches_the_original_task_without_a_fronte
             )
             await session.wait_for_idle()
             await session.generate_reply(user_input="What did you book?")
-            assert "travel" in [
-                tool.info.name for tool in model.tools[-1] if isinstance(tool, RawFunctionTool)
-            ]
+            assert "travel" in [tool.id for tool in model.tools[-1]]
             assert not any(
                 "Do not call travel" in (m.text_content or "")
                 for m in model.requests[-1].messages()
