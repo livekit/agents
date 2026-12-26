@@ -173,6 +173,9 @@ impl From<WriteError> for StorageError {
 /// is refused by the agent-db code its REST error body's `code` answers.
 pub fn service_error(e: ServiceError) -> StorageError {
     match e {
+        ServiceError::TokenProvider(error) if lk_agents_net::dev_token::refused(&error) => {
+            StorageError::Unauthorized(error.to_string())
+        }
         ServiceError::Twirp(ServerError::Request(e)) => {
             StorageError::Unavailable(Unapplied::new(StorageRetryReason::Transport, e))
         }
@@ -262,12 +265,23 @@ impl AgentDbStorage {
             _ => return Err(StorageError::Invalid(format!("agentstore url {url} is not http(s)"))),
         };
         let http = (env.http)().map_err(|e| unavailable("storage HTTP client", e))?;
-        let api = Arc::new(LiveKitApi::with_api_key_and_client(
-            &opts.url,
-            minter.api_key(),
-            minter.api_secret(),
-            http.client(),
-        ));
+        let api = Arc::new(match &minter {
+            TokenMinter::Key { api_key, api_secret } => {
+                LiveKitApi::with_api_key_and_client(&opts.url, api_key, api_secret, http.client())
+            }
+            TokenMinter::Job(None) => return Err(no_job()),
+            TokenMinter::Job(Some(job_grants)) => {
+                let job_grants = job_grants.clone();
+                LiveKitApi::with_token_provider_and_client(
+                    &opts.url,
+                    move |grants| {
+                        let job_grants = job_grants.clone();
+                        async move { job_grants.thread(grants).await }
+                    },
+                    http.client(),
+                )
+            }
+        });
         let cx = env.tracer.root();
         let pool = Arc::new(DbPool::new(env.clock.clone(), cx.clone()));
         Ok(Self { data_plane, opts, minter, api, pool, background, cx })
@@ -494,16 +508,20 @@ impl Storage for AgentDbStorage {
     }
 }
 
-/// The API key and secret, held for the life of the client; a token is minted on every dial.
+fn no_job() -> StorageError {
+    StorageError::Unauthorized("AgentDB in token mode requires a running RTC job".into())
+}
+
+/// Mint a new grant on each thread request and database dial, including reconnects.
 #[derive(Clone)]
-pub struct TokenMinter {
-    api_key: String,
-    api_secret: String,
+pub enum TokenMinter {
+    Key { api_key: String, api_secret: String },
+    Job(Option<lk_agents_net::dev_token::JobGrants>),
 }
 
 impl std::fmt::Debug for TokenMinter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TokenMinter").field("api_key", &self.api_key).finish_non_exhaustive()
+        f.debug_struct("TokenMinter").finish_non_exhaustive()
     }
 }
 
@@ -518,21 +536,21 @@ impl TokenMinter {
                 "LIVEKIT_API_KEY and LIVEKIT_API_SECRET are required".into(),
             ));
         }
-        Ok(Self { api_key, api_secret })
+        Ok(Self::Key { api_key, api_secret })
     }
 
-    pub fn api_key(&self) -> &str {
-        &self.api_key
-    }
-
-    pub fn api_secret(&self) -> &str {
-        &self.api_secret
-    }
-
-    /// A fresh data-plane token for `database_id` alone, signed by net.
-    pub fn mint(&self, database_id: &str) -> Result<String, StorageError> {
-        lk_agents_net::token::database_token(&self.api_key, &self.api_secret, database_id)
-            .map_err(|e| StorageError::Invalid(format!("token: {e}")))
+    async fn mint(&self, database_id: &str) -> Result<String, StorageError> {
+        match self {
+            Self::Key { api_key, api_secret } => {
+                lk_agents_net::token::database_token(api_key, api_secret, database_id)
+                    .map_err(|e| StorageError::Invalid(format!("token: {e}")))
+            }
+            Self::Job(None) => Err(no_job()),
+            Self::Job(Some(job_grants)) => job_grants
+                .database(database_id)
+                .await
+                .map_err(|e| service_error(ServiceError::TokenProvider(e))),
+        }
     }
 }
 

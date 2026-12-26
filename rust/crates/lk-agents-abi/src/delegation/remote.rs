@@ -138,7 +138,16 @@ pub struct RemoteControlScope {
     /// Public JWT issuer identifier; never a bearer token or signing secret.
     pub project_issuer: String,
     pub caller_identity: String,
-    pub thread_id: String,
+    #[serde(flatten)]
+    pub target: ControlTarget,
+}
+
+/// Keep the original thread_id journal key for bound sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlTarget {
+    ThreadId(String),
+    DevScope(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

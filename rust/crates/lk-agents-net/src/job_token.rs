@@ -53,6 +53,9 @@ struct Cached {
 
 /// The tokens of one job: one per set of claims, each kept until half of its life has passed.
 pub struct JobTokens {
+    thread_id: Option<String>,
+    // A session and remote ID select a fresh scope, never a caller-supplied database scope.
+    delegate_scopes: Mutex<HashMap<String, String>>,
     fetch: Fetch,
     clock: Arc<dyn Clock>,
     cache: Mutex<HashMap<String, Cached>>,
@@ -60,7 +63,18 @@ pub struct JobTokens {
 
 impl JobTokens {
     pub fn new(fetch: Fetch, clock: Arc<dyn Clock>) -> Self {
-        Self { fetch, clock, cache: Mutex::default() }
+        Self {
+            thread_id: None,
+            delegate_scopes: Mutex::default(),
+            fetch,
+            clock,
+            cache: Mutex::default(),
+        }
+    }
+
+    pub fn with_thread(mut self, thread_id: Option<String>) -> Self {
+        self.thread_id = thread_id;
+        self
     }
 
     /// Returns a token with `claims`: the cached one before the middle of its life, else a new
@@ -125,6 +139,23 @@ pub fn open(job: JobKey, tokens: Arc<JobTokens>) {
 /// Removes the tokens of `job`, after it ended and sent its last telemetry.
 pub fn close(job: &JobKey) {
     JOBS.lock().remove(job);
+}
+
+pub(crate) fn assigned_thread(job: &JobKey) -> Result<Option<String>, ApiError> {
+    JOBS.lock().get(job).map(|tokens| tokens.thread_id.clone()).ok_or_else(no_job)
+}
+
+pub(crate) fn delegate_scope(job: &JobKey, expert: &str) -> Result<String, ApiError> {
+    let tokens = JOBS.lock().get(job).cloned().ok_or_else(no_job)?;
+    if tokens.thread_id.is_some() {
+        return Err(ApiError::new(ErrorKind::Auth, "RTC delegation must use the assigned thread"));
+    }
+    Ok(tokens
+        .delegate_scopes
+        .lock()
+        .entry(expert.to_owned())
+        .or_insert_with(|| crate::strings::shortuuid("dev-"))
+        .clone())
 }
 
 fn no_job() -> ApiError {

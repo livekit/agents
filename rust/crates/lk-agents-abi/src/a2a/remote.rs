@@ -181,6 +181,7 @@ pub trait RemoteInteraction: Send + Sync + Sized + 'static {
     /// and verifies a shared thread; empty when there is none.
     #[host(new)]
     fn new(
+        cx: crate::telemetry::Cx,
         endpoint: String,
         function_call: ChatItem,
         project_url: String,
@@ -282,6 +283,26 @@ pub trait RemoteConfiguration: Send + Sync + Sized + 'static {
     /// to cancel.
     #[host(function)]
     fn _core_cancel_tool(name: String) -> AgentCard;
+
+    /// Whether a call without a thread can delegate through the CLI.
+    #[host(function)]
+    fn _core_dev_delegation(
+        cx: crate::telemetry::Cx,
+        endpoint: String,
+        project_url: String,
+        api_key: String,
+        api_secret: String,
+    ) -> bool;
+
+    /// Discover a delegated endpoint in dev mode without granting thread access.
+    #[host(function)]
+    async fn _core_dev_card_token(
+        cx: crate::telemetry::Cx,
+        endpoint: String,
+        project_url: String,
+        api_key: String,
+        api_secret: String,
+    ) -> Result<Option<String>, AgentClientError>;
 
     /// Resolve an endpoint credential: `token` as given; else, for an endpoint on the server's
     /// project's origin (`project_url`, signed with `api_key`/`api_secret`; empty when there is

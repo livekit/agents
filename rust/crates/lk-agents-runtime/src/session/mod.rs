@@ -148,6 +148,7 @@ impl SessionCommand {
 /// ending it drops queued producers and settles every caller, even if another sender survives.
 #[derive(Clone)]
 pub(crate) struct CommandPort {
+    pub(crate) session_id: Option<String>,
     pub(crate) live: Option<Arc<crate::text_session::live::LiveControl>>,
     sender: mpsc::Sender<SessionCommand>,
     drivers: Arc<drivers::Drivers>,
@@ -163,6 +164,7 @@ impl CommandPort {
         (
             Self {
                 sender,
+                session_id: None,
                 drivers: Arc::new(drivers::Drivers::default()),
                 routing_model,
                 live: None,
@@ -189,6 +191,10 @@ impl CommandPort {
 }
 
 impl lk_agents_abi::session::SessionCommands for CommandPort {
+    fn delegation_session(&self) -> Option<String> {
+        self.session_id.clone()
+    }
+
     fn ended(&self) -> lk_agents_abi::BoxFuture<'_, ()> {
         Box::pin(self.sender.closed())
     }

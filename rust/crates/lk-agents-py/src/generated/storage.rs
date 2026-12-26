@@ -116,6 +116,7 @@ impl Storage {
     ) -> PyResult<Storage> {
         crate::py_calls::check_pid()?;
         let env = crate::process::env();
+        let cx = crate::py_calls::entry_cx()?;
         let local = local
             .map(|v| {
                 crate::generated::records::storage_class::local_storage_options_from_py(v.as_any())
@@ -132,6 +133,7 @@ impl Storage {
         let out = crate::py_calls::detached(py, || {
             <StorageImpl as ::lk_agents_abi::storage::Storage>::new(
                 &env,
+                cx,
                 local,
                 url,
                 api_key,

@@ -103,6 +103,7 @@ async fn probe() {
     let (url, server) = http_server(cert.clone(), &key).await;
     let storage = Namespace::new(
         &ProcessEnv::current_runtime(),
+        lk_agents_abi::telemetry::Cx::NONE,
         None,
         Some(url),
         Some("key".into()),
@@ -175,6 +176,7 @@ async fn reject_certificate(cert: CertificateDer<'static>, key: &[u8]) {
                 let env = ProcessEnv::current_runtime();
                 let storage = Namespace::new(
                     &env,
+                    lk_agents_abi::telemetry::Cx::NONE,
                     None,
                     Some(url),
                     Some("key".into()),

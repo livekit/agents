@@ -94,9 +94,22 @@ impl Auth {
     pub fn bearer(
         &self,
         cx: &lk_agents_abi::telemetry::Cx,
+        base_url: &str,
     ) -> Result<String, lk_agents_abi::errors::ApiError> {
         match self {
             Auth::Gateway { api_key, api_secret } => {
+                // A jobless endpoint may use the worker credential only at LiveKit gateways.
+                if cx.job().is_none()
+                    && matches!(
+                        base_url.trim_end_matches('/'),
+                        crate::headers::DEFAULT_INFERENCE_URL
+                            | crate::headers::STAGING_INFERENCE_URL
+                    )
+                    && let Some(token) = lk_agents_net::env::server_setting("LIVEKIT_TOKEN")
+                    && lk_agents_net::token::token_mode(api_key, api_secret, &token)
+                {
+                    return Ok(token);
+                }
                 lk_agents_net::token::inference_bearer(cx.job(), api_key, api_secret)
             }
             Auth::ProviderKey { key, .. } => Ok(key.clone()),

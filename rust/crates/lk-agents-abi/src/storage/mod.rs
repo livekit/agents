@@ -210,6 +210,7 @@ pub trait Storage: Send + Sync + Sized + 'static {
     )]
     fn new(
         env: &Self::Env,
+        cx: crate::telemetry::Cx,
         #[host(kw, default = None)] local: Option<LocalStorageOptions>,
         #[host(default = None)] url: Option<String>,
         #[host(default = None)] api_key: Option<String>,

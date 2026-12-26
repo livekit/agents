@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 /// The job an inference request is made for.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct JobIdentity {
+    pub fake: bool,
     pub room_sid: Option<String>,
     pub job_id: Option<String>,
     /// The agent participant's sid, once the room is connected.

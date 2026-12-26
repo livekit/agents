@@ -96,7 +96,7 @@ impl GatewayLlm {
         let opts = self.options();
         // The host serialized every image onto its item already.
         let images = PreResolved::from_pairs(Vec::<(String, _)>::new());
-        let bearer = opts.auth.bearer(cx)?;
+        let bearer = opts.auth.bearer(cx, &opts.base_url)?;
         let request = build_request(&opts, cx, &images, chat_ctx, tools, args, &bearer)?;
         let (tx, rx) = mpsc::channel(OBSERVATION_QUEUE);
         Ok(LlmChunks {
@@ -263,7 +263,7 @@ impl Llm for GatewayLlm {
     /// Opens a connection in the background so the first request finds it pooled.
     fn prewarm(&self, cx: &telemetry::Cx) {
         let opts = self.options();
-        let Ok(bearer) = opts.auth.bearer(cx) else {
+        let Ok(bearer) = opts.auth.bearer(cx, &opts.base_url) else {
             return;
         };
         let headers = match opts.auth {
@@ -575,9 +575,7 @@ impl LlmChunks {
     fn start_attempt(&mut self, attempt: u32) {
         let (exchange, reporter) = (self.exchange.clone(), self.reporter.clone());
         let closed = self.reporter.clone();
-        let work = async move {
-            send_attempt(&exchange.http, exchange.request.clone(), attempt, reporter).await
-        };
+        let work = async move { send_attempt(&exchange, attempt, reporter).await };
         let settle = move |outcome| async move {
             if outcome == TaskOutcome::Panicked {
                 log::error!(target: lk_agents_abi::LOG_TARGET, attempt; "LLM request attempt panicked");
@@ -624,17 +622,13 @@ impl StreamOutput<LlmChunk> for LlmChunks {
 impl lk_agents_abi::utils::stream::ProviderStream<LlmChunk> for LlmChunks {}
 
 /// One LLM request attempt: the completion's event stream decoded into chunk events.
-async fn send_attempt(
-    http: &GatewayHttp,
-    request: HttpRequest,
-    attempt: u32,
-    reporter: Reporter<Event>,
-) {
+async fn send_attempt(exchange: &Exchange, attempt: u32, reporter: Reporter<Event>) {
+    let request = exchange.request.clone();
     let sent = |sent| match sent {
         Sent::Connected => Event::Connected { attempt },
         Sent::RequestWritten => Event::RequestWritten { attempt },
     };
-    let failure = match http.send(request, &reporter, sent).await {
+    let failure = match exchange.http.send(request, &reporter, sent).await {
         Err(failure) => Some(failure),
         Ok(response) => read_events(response, attempt, &reporter).await,
     };

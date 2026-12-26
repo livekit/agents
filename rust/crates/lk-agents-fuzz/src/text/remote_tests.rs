@@ -653,6 +653,7 @@ fn call() -> ChatItem {
 fn interaction() -> lk_agents_runtime::delegation::remote::RemoteInteraction {
     use lk_agents_abi::a2a::remote::RemoteInteraction as _;
     lk_agents_runtime::delegation::remote::RemoteInteraction::new(
+        lk_agents_abi::telemetry::Cx::NONE,
         ENDPOINT.into(),
         call(),
         String::new(),

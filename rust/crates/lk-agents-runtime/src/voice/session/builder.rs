@@ -418,7 +418,7 @@ impl DriverBuilder {
                 room_link: self.room_link.take(),
                 agent: self.agent.clone(),
                 chat_ctx: self.chat_ctx.clone(),
-                session_id,
+                session_id: session_id.clone(),
                 id_seed,
                 storage_enabled: self.storage.is_some(),
                 telemetry: telemetry::SessionTelemetry {
@@ -487,10 +487,11 @@ impl DriverBuilder {
             session: session_cx,
         };
 
-        let (conversation, commands) = crate::session::CommandPort::channel(
+        let (mut conversation, commands) = crate::session::CommandPort::channel(
             32,
             self.delegation.as_ref().and_then(|options| options.routing_model.clone()),
         );
+        conversation.session_id = Some(session_id);
         let conversation = Arc::new(conversation);
         if let Some(sink) = &self.session_sink {
             let owner: Arc<dyn lk_agents_abi::session::SessionCommands> = conversation.clone();

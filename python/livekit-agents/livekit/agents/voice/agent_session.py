@@ -368,12 +368,15 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         await self._native.start(host.storage, host, job=job)
         if self.thread is None and ctx is not None and not ctx.is_fake_job():
             from ..a2a import _RemoteTool
+            from ..job import _server_credentials
 
-            # a delegate without a token of its own shares the call's thread
+            project = _server_credentials()
             delegates = [
                 tool.id
                 for tool in [*agent.tools, *self.tools]
-                if isinstance(tool, _RemoteTool) and tool._agent._token is None
+                if isinstance(tool, _RemoteTool)
+                and tool._agent._token is None
+                and not _core._core_dev_delegation(tool._agent._url(), *project)
             ]
             if delegates:
                 logger.warning(

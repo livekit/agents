@@ -16,6 +16,7 @@ pub struct ConfiguredTrust<'a> {
 /// Credentials are intentionally not Debug: errors and diagnostics never print a bearer or secret.
 pub enum AuthorityAssertion<'a> {
     Grant { project_url: &'a str, api_key: &'a str, api_secret: &'a str, token: &'a str },
+    Job(&'a crate::dev_token::DelegateGrant),
     ConfiguredTrust(ConfiguredTrust<'a>),
 }
 
@@ -65,25 +66,13 @@ pub fn verify(
             let claims = TokenVerifier::with_api_key(api_key, api_secret)
                 .verify(token)
                 .map_err(|_| AuthorityError::InvalidToken)?;
-            let now = now
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| AuthorityError::InactiveToken)?
-                .as_secs();
-            // TokenVerifier has JWT clock-skew leeway. Disclosure requires an active grant at
-            // the boundary, so an already-expired or not-yet-valid token conveys no authority.
-            if u64::try_from(claims.exp).map_or(true, |expires| expires <= now)
-                || u64::try_from(claims.nbf).map_or(true, |starts| starts > now)
-            {
-                return Err(AuthorityError::InactiveToken);
+            verify_claims(&claims, caller_thread, caller_identity, now)?;
+        }
+        AuthorityAssertion::Job(grant) => {
+            if grant.endpoint != endpoint {
+                return Err(AuthorityError::WrongProject);
             }
-            if claims.sub != caller_identity {
-                return Err(AuthorityError::WrongCaller);
-            }
-            if !claims.agent_thread.can_read(caller_thread)
-                || !claims.agent_thread.can_write(caller_thread)
-            {
-                return Err(AuthorityError::ThreadDenied);
-            }
+            verify_claims(&grant.claims, caller_thread, caller_identity, now)?;
         }
         AuthorityAssertion::ConfiguredTrust(trust) => {
             if checked_endpoint(trust.endpoint)?.as_str().trim_end_matches('/')
@@ -116,3 +105,27 @@ fn checked_endpoint(endpoint: &str) -> Result<url::Url, AuthorityError> {
 #[cfg(test)]
 #[path = "authority_tests.rs"]
 mod tests;
+
+fn verify_claims(
+    claims: &livekit_token::Claims,
+    caller_thread: &str,
+    caller_identity: &str,
+    now: SystemTime,
+) -> Result<(), AuthorityError> {
+    let now = now.duration_since(UNIX_EPOCH).map_err(|_| AuthorityError::InactiveToken)?.as_secs();
+    // TokenVerifier has JWT clock-skew leeway. Disclosure requires an active grant at
+    // the boundary, so an already-expired or not-yet-valid token conveys no authority.
+    if u64::try_from(claims.exp).map_or(true, |expires| expires <= now)
+        || u64::try_from(claims.nbf).map_or(true, |starts| starts > now)
+    {
+        return Err(AuthorityError::InactiveToken);
+    }
+    if claims.sub != caller_identity {
+        return Err(AuthorityError::WrongCaller);
+    }
+    if !claims.agent_thread.can_read(caller_thread) || !claims.agent_thread.can_write(caller_thread)
+    {
+        return Err(AuthorityError::ThreadDenied);
+    }
+    Ok(())
+}

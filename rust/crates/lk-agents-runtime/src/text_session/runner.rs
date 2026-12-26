@@ -29,6 +29,10 @@ impl Runner {
 }
 
 impl lk_agents_abi::session::SessionCommands for Runner {
+    fn delegation_session(&self) -> Option<String> {
+        self.commands().ok()?.session_id
+    }
+
     fn ended(&self) -> lk_agents_abi::BoxFuture<'_, ()> {
         let owner = self.commands();
         Box::pin(async move {
@@ -447,12 +451,12 @@ fn start(
         .transpose()
         .map_err(|error| Invalid(error.to_string()))?
         .flatten();
+    let session_id =
+        state.as_ref().map_or_else(|| request.session_id.clone(), |state| state.session_id.clone());
     let mut session = Session::new(
         runner.config.clone(),
         SessionInput {
-            session_id: state
-                .as_ref()
-                .map_or_else(|| request.session_id.clone(), |state| state.session_id.clone()),
+            session_id: session_id.clone(),
             id_seed: request.id_seed.unwrap_or_else(telemetry::random_seed),
             execution_id: request.execution_id.clone(),
             task_id: request.task_id.clone(),
@@ -508,6 +512,7 @@ fn start(
         32,
         runner.delegation.as_ref().and_then(|options| options.routing_model.clone()),
     );
+    commands_tx.session_id = Some(session_id);
     let (usage_tx, usage) = signal::signal(session.usage());
     if live_origin.is_some() {
         commands_tx.live = Some(Arc::new(live::LiveControl {

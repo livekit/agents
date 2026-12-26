@@ -347,7 +347,10 @@ impl Inner {
         let fetch: Fetch = Box::new(move |claims| {
             Box::pin(ask_worker(parent.clone(), requests.clone(), clock.clone(), claims))
         });
-        let tokens = Arc::new(JobTokens::new(fetch, self.clock.clone()));
+        let tokens = Arc::new(
+            JobTokens::new(fetch, self.clock.clone())
+                .with_thread(self.job.get()?.thread_id.clone()),
+        );
         let claims = [INFERENCE_CLAIMS, OBSERVABILITY_CLAIMS];
         let mut delay = tokens.renew(&claims).await;
         job_token::open(job.clone(), tokens.clone());

@@ -92,7 +92,11 @@ class RemoteAgent:
     async def _resolved_card(self) -> AgentCard:
         """The tool's card: declared in code, else the remote card's, read once."""
         if self._card is None:
-            client = AgentClient(self._url(), token=self._token, conn_options=self._conn_options)
+            url = self._url()
+            token = self._token
+            if token is None:
+                token = await _core._core_dev_card_token(url, *_server_credentials())
+            client = AgentClient(url, token=token, conn_options=self._conn_options)
             try:
                 card = await client.connect()
             finally:
@@ -214,7 +218,12 @@ class _RemoteTool(Toolset):
                 else None,
             )
         except APIStatusError as e:
-            if e.status_code != 403 or agent._token is not None or thread is not None:
+            if (
+                e.status_code != 403
+                or agent._token is not None
+                or thread is not None
+                or _core._core_dev_delegation(url, *project)
+            ):
                 raise
             # a call without a thread holds no grant the expert can start its work under
             logger.error(

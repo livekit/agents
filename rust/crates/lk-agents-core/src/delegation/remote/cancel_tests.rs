@@ -128,7 +128,7 @@ fn scope() -> RemoteControlScope {
         project_origin: "https://travel.test".into(),
         project_issuer: "project-key-id".into(),
         caller_identity: "delegate".into(),
-        thread_id: "trip".into(),
+        target: ControlTarget::ThreadId("trip".into()),
     }
 }
 
@@ -269,6 +269,23 @@ fn transport_or_unknown_rpc_errors_never_become_definite_refusal_from_their_word
 }
 
 #[test]
+fn scoped_control_requires_the_same_local_scope_even_when_the_remote_context_matches() {
+    let proof = RemoteControlScope { target: ControlTarget::DevScope("office".into()), ..scope() };
+    let remote = retained("booking", Some(proof.clone()));
+    authorize(&remote, &target(), &proof).unwrap();
+    let other = RemoteControlScope { target: ControlTarget::DevScope("billing".into()), ..proof };
+    assert!(authorize(&remote, &target(), &other).is_err());
+    assert!(authorize(&remote, &target(), &scope()).is_err());
+}
+
+#[test]
+fn bound_control_preserves_the_original_journal_format() {
+    let saved = json!({"project_origin":"https://travel.test","project_issuer":"project-key-id","caller_identity":"delegate","thread_id":"trip"});
+    assert_eq!(serde_json::to_value(scope()).unwrap(), saved);
+    assert_eq!(serde_json::from_value::<RemoteControlScope>(saved).unwrap(), scope());
+}
+
+#[test]
 fn idle_authority_is_exactly_the_original_task_project_principal_and_bound_thread() {
     let remote = retained("booking", Some(scope()));
     authorize(&remote, &target(), &scope()).unwrap();
@@ -276,7 +293,7 @@ fn idle_authority_is_exactly_the_original_task_project_principal_and_bound_threa
         RemoteControlScope { project_origin: "https://other-project.test".into(), ..scope() },
         RemoteControlScope { project_issuer: "another-project-key".into(), ..scope() },
         RemoteControlScope { caller_identity: "another-principal".into(), ..scope() },
-        RemoteControlScope { thread_id: "foreign-thread".into(), ..scope() },
+        RemoteControlScope { target: ControlTarget::ThreadId("foreign-thread".into()), ..scope() },
     ] {
         assert!(authorize(&remote, &target(), &changed).is_err());
     }

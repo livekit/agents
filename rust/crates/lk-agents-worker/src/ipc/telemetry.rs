@@ -34,6 +34,7 @@ pub(crate) use lk_agents_telemetry::{Cx, ScopedSpan, SpanContext, SpanEnd, end, 
 /// The job the exporter's registry knows, from its dispatch.
 pub(crate) struct Job {
     pub key: JobKey,
+    pub thread_id: Option<String>,
     /// The simulation run the job is part of.
     pub simulation: Option<Simulation>,
 }
@@ -120,6 +121,7 @@ pub(crate) fn start_job(
     lk_agents_net::job_identity::open(
         key.clone(),
         lk_agents_net::job_identity::JobIdentity {
+            fake: start.info.fake_job,
             room_sid: known(&room.sid),
             job_id: known(&job.id),
             agent_sid: None,
@@ -159,7 +161,14 @@ pub(crate) fn start_job(
     if let Some(at) = started_on_server.filter(|at| *at > 0) {
         lk_agents_telemetry::event_at(&span, JobStartedOnServer, at);
     }
-    JobTrace { job: Job { key, simulation: simulation(job) }, span }
+    JobTrace {
+        job: Job {
+            key,
+            thread_id: lk_agents_abi::worker::job::job_thread(job).map(str::to_owned),
+            simulation: simulation(job),
+        },
+        span,
+    }
 }
 
 #[cfg(test)]

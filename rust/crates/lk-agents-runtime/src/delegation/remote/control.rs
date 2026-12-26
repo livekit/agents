@@ -23,7 +23,7 @@ use lk_agents_net::owned::Owned;
 use lk_agents_net::signal;
 use lk_agents_telemetry as telemetry;
 
-use super::{DELEGATE, Project, RemoteInteraction, cancel as transport, journal};
+use super::{ControlTarget, DELEGATE, Project, RemoteInteraction, cancel as transport, journal};
 
 pub(super) struct Receipt(signal::Cell<Option<Result<(), AgentClientError>>>);
 
@@ -220,11 +220,11 @@ async fn execute(
     }
 }
 
-/// Current worker/server credentials are read for every control. The grant source is the
-/// bound store's thread, never an untrusted context ID copied from a retained remote task.
-struct CurrentScope {
+/// Control uses the current project and either the bound thread or a locally derived
+/// session scope. A retained task's context ID never determines the grant.
+pub(super) struct CurrentScope {
     project: Project,
-    proof: RemoteControlScope,
+    pub(super) proof: RemoteControlScope,
 }
 
 impl CurrentScope {
@@ -237,15 +237,15 @@ impl CurrentScope {
             server_setting("LIVEKIT_URL").unwrap_or_default(),
             server_setting("LIVEKIT_API_KEY").unwrap_or_default(),
             server_setting("LIVEKIT_API_SECRET").unwrap_or_default(),
+            bound.job(),
         );
-        Self::for_thread(&project, endpoint, thread_id)
+        Self::for_target(&project, endpoint, ControlTarget::ThreadId(thread_id))
     }
 
-    /// The project's grant scope for `thread_id`, when `endpoint` is on the project's origin.
-    fn for_thread(
+    pub(super) fn for_target(
         project: &Project,
         endpoint: &str,
-        thread_id: String,
+        target: ControlTarget,
     ) -> Result<Option<Self>, AgentClientError> {
         let Some(project) = project.serving(endpoint)? else { return Ok(None) };
         let origin = url::Url::parse(&project.url)
@@ -255,22 +255,25 @@ impl CurrentScope {
         Ok(Some(Self {
             proof: RemoteControlScope {
                 project_origin: origin,
-                project_issuer: project.api_key.clone(),
+                project_issuer: project.issuer(),
                 caller_identity: DELEGATE.into(),
-                thread_id,
+                target,
             },
             project,
         }))
     }
 
     fn token(self, endpoint: &str) -> Result<String, AgentClientError> {
+        let ControlTarget::ThreadId(thread_id) = self.proof.target else {
+            return Err(unavailable("a dev scope requires the launching CLI"));
+        };
         RemoteInteraction::_core_remote_token(
             endpoint.into(),
             self.project.url,
             self.project.api_key,
             self.project.api_secret,
             None,
-            Some(self.proof.thread_id),
+            Some(thread_id),
         )?
         .ok_or_else(|| unavailable("the current project does not serve this task endpoint"))
     }
@@ -278,7 +281,7 @@ impl CurrentScope {
 
 /// The frontend model's cancel, inside a tool call of the conversation `owner` serializes. The
 /// owner resolves the task and shares any pending attempt; a retained task is controlled with
-/// the current project's grant for the call's own thread, as a bound control would be.
+/// the current project's grant for the original thread or dev scope.
 pub(super) async fn cancel_for_model(
     env: &ProcessEnv,
     owner: Arc<dyn SessionCommands>,
@@ -290,7 +293,17 @@ pub(super) async fn cancel_for_model(
 ) -> Result<lk_agents_abi::delegation::remote::RemoteCancelOutcome, AgentClientError> {
     let background = env.background().map_err(|error| unavailable(error.to_string()))?;
     let current = match thread_id {
-        Some(thread_id) => CurrentScope::for_thread(project, endpoint, thread_id)?,
+        Some(id) => CurrentScope::for_target(project, endpoint, ControlTarget::ThreadId(id))?,
+        None if project.job_grants.is_some() => {
+            match owner.delegation_session().filter(|s| !s.is_empty()) {
+                Some(session) => CurrentScope::for_target(
+                    project,
+                    endpoint,
+                    super::dev_scope(Some(session), remote_id),
+                )?,
+                None => None,
+            }
+        }
         None => None,
     };
     let (done, candidate) = Receipt::pair();
@@ -355,8 +368,14 @@ async fn perform(
     let operation =
         policy::operation(&target.task, recovery, lk_agents_net::strings::shortuuid("request_"))
             .map_err(AgentClientError::from)?;
-    let token = current.token(&target.endpoint)?;
-    let client = Arc::new(
+    let client = Arc::new(if let Some(job_grants) = current.project.job_grants {
+        let grant = job_grants
+            .delegate(&target.endpoint, current.proof.target)
+            .await
+            .map_err(super::protocol)?;
+        AgentClient::delegated(env, Arc::new(grant), Default::default())?
+    } else {
+        let token = current.token(&target.endpoint)?;
         match http {
             None => AgentClient::new(env, target.endpoint.clone(), Some(token), Default::default()),
             Some(http) => AgentClient::with_transport(
@@ -368,8 +387,8 @@ async fn perform(
                 env.clock.clone(),
             ),
         }
-        .map_err(AgentClientError::from)?,
-    );
+        .map_err(AgentClientError::from)?
+    });
     let close_clock = background.clock.clone();
     let owned = Owned::new(
         &background,

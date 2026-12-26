@@ -14,6 +14,10 @@ impl VoiceSession {
 }
 
 impl SessionCommands for VoiceSession {
+    fn delegation_session(&self) -> Option<String> {
+        self.conversation().ok()?.session_id
+    }
+
     fn ended(&self) -> lk_agents_abi::BoxFuture<'_, ()> {
         let owner = self.conversation();
         Box::pin(async move {

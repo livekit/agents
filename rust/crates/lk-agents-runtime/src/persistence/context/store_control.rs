@@ -53,6 +53,10 @@ struct ControlResource {
 }
 
 impl BoundSessionControl for ControlBinding {
+    fn job(&self) -> Option<&lk_agents_abi::telemetry::record::JobKey> {
+        self.database.as_ref()?.cx.job()
+    }
+
     fn thread_id(&self) -> Result<Option<String>, StorageError> {
         self.ensure_control_process()?;
         self.view.ensure_control_process()?;

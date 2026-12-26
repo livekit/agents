@@ -51,6 +51,7 @@ struct Operation {
 }
 
 struct Inner {
+    grant: Option<AsyncMutex<Arc<crate::dev_token::DelegateGrant>>>,
     core: Mutex<Client>,
     http: Arc<dyn HttpExchangePort>,
     spawner: Arc<dyn lk_agents_abi::Spawner>,
@@ -89,6 +90,18 @@ impl AgentClient {
         )
     }
 
+    /// An RTC job can renew its delegation grant only for the original endpoint.
+    pub fn delegated(
+        env: &ProcessEnv,
+        grant: Arc<crate::dev_token::DelegateGrant>,
+        options: ApiConnectOptions,
+    ) -> Result<Self, ClientError> {
+        let mut client = Self::new(env, grant.endpoint.clone(), None, options)?;
+        Arc::get_mut(&mut client.inner).expect("new client is unshared").grant =
+            Some(AsyncMutex::new(grant));
+        Ok(client)
+    }
+
     /// Inject only the socket boundary; production request policy, framing and ownership run
     /// unchanged on virtual time in deterministic simulations.
     pub fn with_transport(
@@ -115,6 +128,7 @@ impl AgentClient {
     ) -> Result<Self, ClientError> {
         Ok(Self {
             inner: Arc::new(Inner {
+                grant: None,
                 core: Mutex::new(core),
                 http,
                 spawner,
@@ -129,6 +143,12 @@ impl AgentClient {
         })
     }
 
+    pub async fn current_grant(
+        &self,
+    ) -> Result<Option<Arc<crate::dev_token::DelegateGrant>>, ClientError> {
+        self.inner.current_grant().await
+    }
+
     /// Automatic and idempotent: concurrent first operations fetch exactly one card.
     pub async fn connect(&self) -> Result<AgentCard, ClientError> {
         let _gate = self.inner.connect.lock().await;
@@ -136,7 +156,8 @@ impl AgentClient {
         if let Some(card) = self.inner.core.lock().card() {
             return Ok(card.clone());
         }
-        let request = self.inner.core.lock().card_request()?;
+        let mut request = self.inner.core.lock().card_request()?;
+        self.inner.authorize(&mut request).await?;
         let discovery = self.inner.read_response(&request);
         let body = tokio::select! {
             biased;
@@ -277,6 +298,9 @@ impl AgentClient {
         observer: Option<Arc<dyn observer::RequestObserver>>,
     ) -> Result<(TaskRef, ReplyUpdates), ClientError> {
         self.inner.ensure_open()?;
+        // A failed renewal must leave cancellation safe to dispatch on the next attempt.
+        let mut request = request;
+        self.inner.authorize(&mut request).await?;
         if let Some(observer) = &observer {
             observer.prepared(&request).await?;
             observer.dispatch_started().await?;
@@ -407,6 +431,28 @@ impl Inner {
                 op.settled.clone()
             })
             .collect()
+    }
+
+    async fn current_grant(
+        &self,
+    ) -> Result<Option<Arc<crate::dev_token::DelegateGrant>>, ClientError> {
+        if let Some(grant) = &self.grant {
+            let mut grant = grant.lock().await;
+            if let Some(fresh) =
+                grant.renewal().await.map_err(|e| ClientError::Protocol(e.to_string()))?
+            {
+                *grant = Arc::new(fresh);
+            }
+            return Ok(Some(grant.clone()));
+        }
+        Ok(None)
+    }
+
+    async fn authorize(&self, request: &mut Request) -> Result<(), ClientError> {
+        if let Some(grant) = self.current_grant().await? {
+            request.headers.push(("Authorization".into(), format!("Bearer {}", grant.token())));
+        }
+        Ok(())
     }
 
     fn exchange(&self, request: &Request) -> Exchange {

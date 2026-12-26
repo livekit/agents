@@ -410,11 +410,14 @@ const CONTROL_KEY: &str = "worker-key";
 const CONTROL_SECRET: &str = "worker-secret-not-saved";
 
 fn control_credentials() -> lk_agents_runtime::net::env::ServerSettings {
-    lk_agents_runtime::net::env::serve_settings(vec![
-        ("LIVEKIT_URL", ENDPOINT.into()),
-        ("LIVEKIT_API_KEY", CONTROL_KEY.into()),
-        ("LIVEKIT_API_SECRET", CONTROL_SECRET.into()),
-    ])
+    lk_agents_runtime::net::env::serve_settings(
+        vec![
+            ("LIVEKIT_URL", ENDPOINT.into()),
+            ("LIVEKIT_API_KEY", CONTROL_KEY.into()),
+            ("LIVEKIT_API_SECRET", CONTROL_SECRET.into()),
+        ],
+        None,
+    )
 }
 
 fn control_environment(clock: Arc<dyn Clock>, service: Arc<Service>) -> Arc<Env> {
@@ -442,6 +445,7 @@ async fn verified_delegation(
     .unwrap()
     .unwrap();
     let interaction = lk_agents_runtime::delegation::remote::RemoteInteraction::new(
+        lk_agents_abi::telemetry::Cx::NONE,
         ENDPOINT.into(),
         call(),
         ENDPOINT.into(),

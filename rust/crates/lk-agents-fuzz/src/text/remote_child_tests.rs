@@ -215,6 +215,7 @@ impl AgentCallbacks for Host {
                 .unwrap()
                 .expect("the real Runner attached its serialized owner");
             let interaction = RemoteInteraction::new(
+                lk_agents_abi::telemetry::Cx::NONE,
                 ENDPOINT.into(),
                 call.clone().into(),
                 String::new(),

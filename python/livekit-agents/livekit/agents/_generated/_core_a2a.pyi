@@ -219,6 +219,17 @@ def _core_cancel_tool(name: str) -> AgentCard:
     to cancel.
     """
 
+def _core_dev_delegation(endpoint: str, project_url: str, api_key: str, api_secret: str) -> bool:
+    """Whether a call without a thread can delegate through the CLI."""
+
+async def _core_dev_card_token(
+    endpoint: str,
+    project_url: str,
+    api_key: str,
+    api_secret: str,
+) -> str | None:
+    """Discover a delegated endpoint in dev mode without granting thread access."""
+
 def _core_remote_token(
     endpoint: str,
     project_url: str,

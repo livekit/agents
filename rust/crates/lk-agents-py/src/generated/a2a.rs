@@ -679,9 +679,10 @@ impl CoreRemoteInteraction {
         remote_id: ::std::option::Option<::std::string::String>,
     ) -> PyResult<CoreRemoteInteraction> {
         crate::py_calls::check_pid()?;
+        let cx = crate::py_calls::entry_cx()?;
         let function_call =
             crate::generated::records::chat_items::chat_item_from_py(function_call.as_any())?;
-        let out = crate::py_calls::detached(py, || <CoreRemoteInteractionImpl as ::lk_agents_abi::a2a::remote::RemoteInteraction>::new(endpoint, function_call, project_url, api_key, api_secret, remote_id)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+        let out = crate::py_calls::detached(py, || <CoreRemoteInteractionImpl as ::lk_agents_abi::a2a::remote::RemoteInteraction>::new(cx, endpoint, function_call, project_url, api_key, api_secret, remote_id)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
         ::pyo3::PyResult::Ok(CoreRemoteInteraction(::std::sync::Arc::new(out)))
     }
 
@@ -938,6 +939,42 @@ pub fn _core_cancel_tool<'py>(
         <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_cancel_tool(name)
     });
     crate::generated::records::a2a_client::agent_card_to_py(py, out)
+}
+
+/// Whether a call without a thread can delegate through the CLI.
+#[pyfunction]
+#[pyo3(signature = (endpoint, project_url, api_key, api_secret))]
+pub fn _core_dev_delegation(
+    py: Python<'_>,
+    endpoint: ::std::string::String,
+    project_url: ::std::string::String,
+    api_key: ::std::string::String,
+    api_secret: ::std::string::String,
+) -> PyResult<bool> {
+    crate::py_calls::check_pid()?;
+    let cx = crate::py_calls::entry_cx()?;
+    let out = crate::py_calls::detached(py, || {
+        <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_dev_delegation(cx, endpoint, project_url, api_key, api_secret)
+    });
+    ::pyo3::PyResult::Ok(out)
+}
+
+/// Discover a delegated endpoint in dev mode without granting thread access.
+#[pyfunction]
+#[pyo3(signature = (endpoint, project_url, api_key, api_secret))]
+pub fn _core_dev_card_token<'py>(
+    py: Python<'py>,
+    endpoint: ::std::string::String,
+    project_url: ::std::string::String,
+    api_key: ::std::string::String,
+    api_secret: ::std::string::String,
+) -> PyResult<Bound<'py, PyAny>> {
+    crate::py_calls::check_pid()?;
+    let cx = crate::py_calls::entry_cx()?;
+    crate::py_calls::future_into_py(py, async move {
+        let out = <RemoteConfigurationImpl as ::lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_dev_card_token(cx, endpoint, project_url, api_key, api_secret).await.map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+        Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any(out, py))
+    })
 }
 
 /// Resolve an endpoint credential: `token` as given; else, for an endpoint on the server's

@@ -152,6 +152,7 @@ mod tests {
     #[test]
     fn a_job_adds_its_nonempty_identity_and_its_headers() {
         let job = JobIdentity {
+            fake: false,
             room_sid: Some("RM_1".into()),
             job_id: Some(String::new()),
             agent_sid: Some("PA_1".into()),

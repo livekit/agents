@@ -48,6 +48,7 @@ fn copied_model_history_cannot_resume_an_unbound_remote_task() {
 
 fn interaction(id: &str) -> RemoteInteraction {
     RemoteInteraction::new(
+        lk_agents_abi::telemetry::Cx::NONE,
         "https://expert.test".into(),
         ChatItem::FunctionCall(FunctionCall {
             id: id.into(),

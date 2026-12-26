@@ -22,6 +22,8 @@ from ._generated._core_a2a import (
     _core_Credentials as _core_Credentials,
     _core_delegation_chain as _core_delegation_chain,
     _core_delegation_tool as _core_delegation_tool,
+    _core_dev_card_token as _core_dev_card_token,
+    _core_dev_delegation as _core_dev_delegation,
     _core_HandlerTurn as _core_HandlerTurn,
     _core_remote_id as _core_remote_id,
     _core_remote_token as _core_remote_token,

@@ -5,7 +5,7 @@ import os
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
-from .. import _core
+from .. import _core as _native_api
 from .._generated import facades_storage as _facades, public_storage as _public, semconv
 from .._generated.public_storage import *  # noqa: F403
 from .._generated.storage_class import LocalStorageOptions
@@ -32,9 +32,13 @@ class Storage:
     def __init__(self, args: dict[str, Any]) -> None:
         if type(self) is Storage:
             raise TypeError("Storage is abstract: construct AgentDBStorage or SQLiteStorage")
-        self._core = _core.Storage(**args)
+        self._native = _native_api.Storage(**args)
         # rebuilt from in job processes; an omitted holder stays omitted so each takes its pid
         self._args = args
+
+    @property
+    def _core(self) -> _native_api.Storage:
+        return self._native
 
     @property
     def holder(self) -> str:
@@ -45,12 +49,12 @@ class Storage:
         return functools.partial(_rebuild, type(self), self._args), ()
 
     @property
-    def threads(self) -> _core.Storage:
+    def threads(self) -> _native_api.Storage:
         """Thread lifecycle: ``create_thread``, ``get_thread``, ``list_threads``,
         ``update_thread``, ``delete_thread``, ``get_thread_items``, ``get_thread_tasks``."""
         return self._core
 
-    async def _open(self, thread_id: str) -> _core.Thread:
+    async def _open(self, thread_id: str) -> _native_api.Thread:
         return await self._core.open(thread_id)
 
     async def aclose(self) -> None:
@@ -65,8 +69,8 @@ def _rebuild(cls: type[Storage], args: dict[str, Any]) -> Storage:
 
 
 class _StorageHandle(Storage):
-    def __init__(self, native: _core.Storage) -> None:
-        self._core = native
+    def __init__(self, native: _native_api.Storage) -> None:
+        self._native = native
         self._args = {}
 
     def __reduce__(self) -> tuple[functools.partial[Storage], tuple[()]]:
@@ -105,6 +109,19 @@ class AgentDBStorage(Storage):
             "holder": holder,
         }
         super().__init__(args)
+
+    @property
+    def _core(self) -> _native_api.Storage:
+        from ..job import get_job_context
+
+        ctx = get_job_context(required=False)
+        if ctx is None or not ctx._uses_job_tokens:
+            return self._native
+        # A server namespace can predate dispatch or be shared by several job threads.
+        # Each job needs its own token provider and SQL connections.
+        if self not in ctx._job_storage:
+            ctx._job_storage[self] = _native_api.Storage(**self._args)
+        return ctx._job_storage[self]
 
 
 class SQLiteStorage(Storage):
@@ -152,7 +169,7 @@ class Thread(_facades.Thread):
     ) -> None:
         self._storage = storage
         self._partition_key = partition_key
-        self._native = _core._core_ThreadHandle(storage.threads, thread_id, partition_key)
+        self._native = _native_api._core_ThreadHandle(storage.threads, thread_id, partition_key)
 
     def partition(self, partition_key: str) -> Partition:
         """A partition of this thread: its history and its tasks."""

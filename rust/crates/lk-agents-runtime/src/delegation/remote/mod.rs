@@ -1,3 +1,4 @@
+use lk_agents_abi::delegation::remote::ControlTarget;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -62,6 +63,7 @@ struct State {
     policy: Policy,
     call: FunctionCall,
     livekit: bool,
+    dev_grant: Option<Arc<lk_agents_net::dev_token::DelegateGrant>>,
     project: Project,
     partition_chain: Vec<lk_agents_abi::a2a::remote::DelegationPartition>,
     control_scope: Option<lk_agents_abi::delegation::remote::RemoteControlScope>,
@@ -77,6 +79,7 @@ impl Port for RemoteInteraction {
     type Env = ProcessEnv;
 
     fn new(
+        cx: lk_agents_abi::telemetry::Cx,
         endpoint: String,
         function_call: ChatItem,
         project_url: String,
@@ -93,11 +96,12 @@ impl Port for RemoteInteraction {
         let remote_id = configuration::remote_id(&endpoint, remote_id)?;
         let id = InteractionId { remote_id, endpoint, parent_call_id: function_call.id.clone() };
         let policy = Policy::new(id).map_err(protocol)?;
-        let project = Project::new(project_url, api_key, api_secret);
+        let project = Project::new(project_url, api_key, api_secret, cx.job());
         let state = State {
             policy,
             call: function_call,
             livekit: false,
+            dev_grant: None,
             project,
             partition_chain: Vec::new(),
             control_scope: None,
@@ -155,26 +159,46 @@ impl Port for RemoteInteraction {
         context: CallContext,
         cx: telemetry::Cx,
     ) -> Result<RemoteEvent, AgentClientError> {
-        let (endpoint, project) = {
+        let (identity, project) = {
             let state = self.inner.0.lock();
-            (state.policy.snapshot().id.endpoint, state.project.clone())
+            (state.policy.snapshot().id, state.project.clone())
         };
+        let endpoint = identity.endpoint;
         let configured_token = token.clone();
-        let token = <Self as lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_remote_token(
-            endpoint.clone(),
-            project.url,
-            project.api_key,
-            project.api_secret,
-            token,
-            thread_id.clone(),
-        )?;
+        let mut dev_grant = None;
+        let token = if configured_token.is_none()
+            && let Some(project) = project.serving(&endpoint)?
+            && let Some(job_grants) = project.job_grants
+        {
+            let session = owner.as_ref().and_then(|owner| owner.delegation_session());
+            let target = match &thread_id {
+                Some(id) => ControlTarget::ThreadId(id.clone()),
+                None => dev_scope(session, &identity.remote_id),
+            };
+            let grant = Arc::new(job_grants.delegate(&endpoint, target).await.map_err(protocol)?);
+            let token = grant.token().to_owned();
+            dev_grant = Some(grant);
+            Some(token)
+        } else {
+            <Self as lk_agents_abi::a2a::remote::RemoteConfiguration>::_core_remote_token(
+                endpoint.clone(),
+                project.url,
+                project.api_key,
+                project.api_secret,
+                token,
+                thread_id.clone(),
+            )?
+        };
         let shared = if configured_token.is_none() && token.is_some() {
             thread_id.map(|thread| (thread, token.clone()))
         } else {
             None
         };
         let conn_options = conn_options.unwrap_or_default();
-        let client = AgentClient::new(env, endpoint, token.clone(), conn_options)?;
+        let client = match dev_grant {
+            Some(grant) => AgentClient::delegated(env, grant, conn_options)?,
+            None => AgentClient::new(env, endpoint, token.clone(), conn_options)?,
+        };
         let result = self
             .run_with_client(
                 env,
@@ -638,12 +662,18 @@ impl Delegation {
                     }
                     None => None,
                 };
+                let mut shared = self.request.shared.clone();
+                let grant = self.client.current_grant().await?;
+                if let (Some((_, token)), Some(grant)) = (&mut shared, &grant) {
+                    *token = Some(grant.token().to_owned());
+                }
+                self.interaction.0.lock().dev_grant = grant;
                 let message = self.interaction.message(
                     arguments,
                     structured,
                     self.client.offers_extension(),
                     &self.request.history,
-                    self.request.shared.clone(),
+                    shared,
                     default_context,
                 )?;
                 let input = self.interaction.0.lock().policy.snapshot().input_request;
@@ -856,12 +886,18 @@ impl Interaction {
                         "sharing a thread needs the endpoint on the configured project".into(),
                     )
                 })?;
-                let assertion = lk_agents_net::a2a_client::authority::AuthorityAssertion::Grant {
-                    project_url: &project.url,
-                    api_key: &project.api_key,
-                    api_secret: &project.api_secret,
-                    token,
-                };
+                use lk_agents_net::a2a_client::authority::AuthorityAssertion;
+                let assertion =
+                    if let Some(grant) = state.dev_grant.as_ref().filter(|g| g.token() == token) {
+                        AuthorityAssertion::Job(grant)
+                    } else {
+                        AuthorityAssertion::Grant {
+                            project_url: &project.url,
+                            api_key: &project.api_key,
+                            api_secret: &project.api_secret,
+                            token,
+                        }
+                    };
                 let now = std::time::SystemTime::now();
                 Some(
                     lk_agents_net::a2a_client::authority::verify(
@@ -872,22 +908,19 @@ impl Interaction {
             }
             _ => None,
         };
-        state.control_scope = if authority.is_some() {
-            let project = state
-                .project
-                .serving(&state.policy.snapshot().id.endpoint)?
-                .expect("verified authority was restricted to this project");
-            Some(lk_agents_abi::delegation::remote::RemoteControlScope {
-                project_origin: url::Url::parse(&project.url)
-                    .map_err(protocol)?
-                    .origin()
-                    .ascii_serialization(),
-                project_issuer: project.api_key,
-                caller_identity: DELEGATE.into(),
-                thread_id: thread_id.clone().expect("verified sharing has a caller thread"),
-            })
-        } else {
-            None
+        let target = match (&state.dev_grant, &thread_id) {
+            (Some(grant), None) => Some(grant.target().clone()),
+            (_, Some(id)) if authority.is_some() => Some(ControlTarget::ThreadId(id.clone())),
+            _ => None,
+        };
+        state.control_scope = match target {
+            Some(target) => control::CurrentScope::for_target(
+                &state.project,
+                &state.policy.snapshot().id.endpoint,
+                target,
+            )?
+            .map(|current| current.proof),
+            None => None,
         };
         if !arguments.is_object() {
             return Err(AgentClientError::InvalidInput(
@@ -1077,67 +1110,6 @@ impl lk_agents_abi::a2a::client::MessageContent for RemoteInteraction {
     }
 }
 
-impl lk_agents_abi::a2a::remote::RemoteConfiguration for RemoteInteraction {
-    fn _core_remote_id(endpoint: String, id: Option<String>) -> Result<String, AgentClientError> {
-        configuration::remote_id(&configuration::endpoint(&endpoint)?, id)
-    }
-
-    fn _core_delegation_chain(
-        metadata: Map<String, Value>,
-    ) -> Result<Vec<lk_agents_abi::a2a::remote::DelegationPartition>, AgentClientError> {
-        lk_agents_core::delegation::remote::partition_chain(&metadata)
-    }
-
-    fn _core_delegation_tool(
-        name: String,
-        description: String,
-    ) -> Result<lk_agents_abi::a2a::client::AgentCard, AgentClientError> {
-        Ok(lk_agents_core::a2a::client::delegation_tool(name, description)?)
-    }
-
-    fn _core_cancel_tool(name: String) -> lk_agents_abi::a2a::client::AgentCard {
-        lk_agents_core::a2a::client::cancel_tool(&name)
-    }
-
-    fn _core_remote_token(
-        endpoint: String,
-        project_url: String,
-        api_key: String,
-        api_secret: String,
-        token: Option<String>,
-        thread_id: Option<String>,
-    ) -> Result<Option<String>, AgentClientError> {
-        use lk_agents_abi::a2a::auth::{AuthGrant, Credentials as CredentialsApi};
-
-        if token.is_some() {
-            return Ok(token);
-        }
-        let project = Project::new(project_url, api_key, api_secret);
-        let Some(project) = project.serving(&endpoint)? else {
-            return Ok(None);
-        };
-        let credentials =
-            lk_agents_net::a2a_auth::Credentials::new(project.api_key, project.api_secret);
-        match thread_id.filter(|id| !id.is_empty()) {
-            // An endpoint call alone grants no thread access.
-            Some(thread_id) => credentials.thread_grant_token(
-                AuthGrant {
-                    thread_ids: vec![thread_id],
-                    read: true,
-                    write: true,
-                    ..AuthGrant::default()
-                },
-                DELEGATE.into(),
-                3600,
-            ),
-            // No thread to share: enough to read the card.
-            None => credentials.project_token(DELEGATE.into(), 3600),
-        }
-        .map(Some)
-        .map_err(protocol)
-    }
-}
-
 /// The identity of the tokens a remote tool mints for itself.
 const DELEGATE: &str = "delegate";
 
@@ -1149,31 +1121,61 @@ struct Project {
     api_key: String,
     api_secret: String,
     endpoints: String,
+    job_grants: Option<lk_agents_net::dev_token::JobGrants>,
+}
+
+/// Only local identities determine authority. A peer can choose its context ID.
+fn dev_scope(session: Option<String>, remote_id: &str) -> ControlTarget {
+    use sha2::{Digest, Sha256};
+    let session = session
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| lk_agents_net::strings::shortuuid("session_"));
+    let digest = Sha256::digest(format!("{}:{session}{remote_id}", session.len()));
+    ControlTarget::DevScope(format!("dev-{digest:x}"))
 }
 
 impl Project {
     /// The project the host passes, serving the endpoints of the server this process runs.
-    fn new(url: String, api_key: String, api_secret: String) -> Self {
+    fn new(
+        url: String,
+        api_key: String,
+        api_secret: String,
+        job: Option<&lk_agents_abi::telemetry::record::JobKey>,
+    ) -> Self {
         let endpoints =
             lk_agents_net::env::server_setting("LIVEKIT_AGENT_ENDPOINTS_URL").unwrap_or_default();
-        Self { url, api_key, api_secret, endpoints }
+        let job_grants =
+            lk_agents_net::dev_token::JobGrants::for_job(&url, &api_key, &api_secret, job);
+        Self { url, api_key, api_secret, endpoints, job_grants }
+    }
+
+    fn issuer(&self) -> String {
+        if self.job_grants.is_some() {
+            format!("lk-dev:{}", self.url)
+        } else {
+            self.api_key.clone()
+        }
     }
 
     /// The project with its URL as an HTTP origin, when `endpoint` is on that origin or is one
     /// of the server's own endpoints, wherever its listener is: the project's credentials sign
     /// for both, and the receiving endpoint authorizes the grant as it does any caller's.
     fn serving(&self, endpoint: &str) -> Result<Option<Self>, AgentClientError> {
-        let Project { url, api_key, api_secret, endpoints } = self;
-        if api_key.is_empty() || api_secret.is_empty() {
-            return Ok(None);
-        }
-        let destination = url::Url::parse(endpoint).map_err(protocol)?;
+        let Project { url, api_key, api_secret, endpoints, job_grants } = self;
         let project = |url: url::Url| Project {
             url: url.to_string(),
             api_key: api_key.clone(),
             api_secret: api_secret.clone(),
             endpoints: endpoints.clone(),
+            job_grants: job_grants.clone(),
         };
+        if let Some(job_grants) = job_grants {
+            return Ok(http_url(url).filter(|_| job_grants.serves(endpoint)).map(project));
+        }
+        if api_key.is_empty() || api_secret.is_empty() {
+            return Ok(None);
+        }
+        let destination = url::Url::parse(endpoint).map_err(protocol)?;
         if let Some(own) = http_url(endpoints)
             && own.origin() == destination.origin()
             && destination

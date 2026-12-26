@@ -38,6 +38,7 @@ log.workspace = true
 # HTTPS with phase deadlines (`http`), shared by the gateway clients and the A2A client.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "http2", "multipart"] }
 bytes = "1"
+percent-encoding = "2"
 url = "2"
 # A proxy's `Proxy-Authorization: Basic` credentials.
 base64.workspace = true
