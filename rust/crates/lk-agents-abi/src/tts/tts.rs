@@ -267,6 +267,9 @@ pub type TextSink = Box<dyn StreamInput<String>>;
 /// Both TTS paths yield this, drained by a `TtsStream` (no sink for a one-shot `synthesize()`).
 pub type TtsSource = Box<dyn ProviderStream<SynthesizedAudio>>;
 
+/// Keeps a provider's pooled connections warm while a voice session uses it.
+pub type TtsSessionLease = std::sync::Arc<dyn Send + Sync>;
+
 // The factory methods are `async`: base-class stream constructors call `asyncio.create_task`,
 // which needs the host loop's thread, so a host provider awaits them there.
 //
@@ -313,6 +316,12 @@ pub trait Tts: Send + Sync {
     /// nothing to warm ignores it.
     #[host(notify, name = "_core_prewarm")]
     fn prewarm(&self, _cx: &crate::telemetry::Cx) {}
+
+    /// Held by each voice registration, including during handoff. A shared native provider
+    /// releases idle connections when its last registration retires.
+    fn session_lease(&self, _cx: &crate::telemetry::Cx) -> Option<TtsSessionLease> {
+        None
+    }
 
     /// The rate of the audio the provider produces now, which the framework resamples from.
     // Read when asked: `update_options(sample_rate=..)` changes it. Each frame carries its own

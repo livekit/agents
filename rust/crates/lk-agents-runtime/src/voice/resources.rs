@@ -19,7 +19,7 @@ enum Resource {
     Stt(Arc<dyn Stt>),
     Vad(Arc<dyn Vad>),
     Llm(Arc<dyn Llm>),
-    Tts(Arc<dyn Tts>),
+    Tts { provider: Arc<dyn Tts>, _lease: Option<lk_agents_abi::tts::types::TtsSessionLease> },
     Realtime(Arc<dyn RealtimeSession>),
     RealtimeModel(Arc<dyn lk_agents_abi::Realtime>),
     AudioOutput(Arc<dyn AudioOutput>),
@@ -148,9 +148,10 @@ impl Resources {
         LlmRef { id: self.insert(Resource::Llm(llm)), provider }
     }
 
-    pub fn register_tts(&self, tts: Arc<dyn Tts>) -> TtsRef {
+    pub fn register_tts(&self, tts: Arc<dyn Tts>, cx: &crate::telemetry::Cx) -> TtsRef {
         let (capabilities, num_channels) = (tts.capabilities(), tts.num_channels());
-        TtsRef { id: self.insert(Resource::Tts(tts)), capabilities, num_channels }
+        let resource = Resource::Tts { _lease: tts.session_lease(cx), provider: tts };
+        TtsRef { id: self.insert(resource), capabilities, num_channels }
     }
 
     pub fn register_realtime(
@@ -250,7 +251,10 @@ impl Resources {
     }
 
     pub fn tts(&self, id: ResourceId) -> Option<Arc<dyn Tts>> {
-        self.get(id, |r| if let Resource::Tts(t) = r { Some(Arc::clone(t)) } else { None })
+        self.get(id, |r| match r {
+            Resource::Tts { provider, .. } => Some(provider.clone()),
+            _ => None,
+        })
     }
 
     /// The provider is called after the table lock is released: a host provider's `prewarm` is
@@ -261,7 +265,7 @@ impl Resources {
             Some(Resource::Stt(s)) => s.prewarm(cx),
             Some(Resource::Vad(v)) => v.prewarm(cx),
             Some(Resource::Llm(l)) => l.prewarm(cx),
-            Some(Resource::Tts(t)) => t.prewarm(cx),
+            Some(Resource::Tts { provider, .. }) => provider.prewarm(cx),
             Some(
                 Resource::Recorder(_)
                 | Resource::Instructions(_)
@@ -288,7 +292,7 @@ impl Resources {
             Resource::Stt(_) => "stt",
             Resource::Vad(_) => "vad",
             Resource::Llm(_) => "llm",
-            Resource::Tts(_) => "tts",
+            Resource::Tts { .. } => "tts",
             Resource::Realtime(_) => "realtime",
             Resource::RealtimeModel(_) => "realtime model",
             Resource::AudioOutput(_) => "audio output",

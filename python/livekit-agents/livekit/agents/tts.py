@@ -94,9 +94,6 @@ class FallbackAdapter(_facades.FallbackAdapter[TEvent]):
     by its own options; ``options`` are the serving TTS's. A subclass that relays its members' own
     events names them: ``FallbackAdapter[Literal["my_event"]]``."""
 
-    def prewarm(self) -> None:
-        self._members[0].prewarm()
-
     def update_options(
         self,
         *,

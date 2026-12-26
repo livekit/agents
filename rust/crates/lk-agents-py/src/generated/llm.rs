@@ -883,6 +883,17 @@ impl FallbackTts {
         slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
     }
 
+    /// Warm the first member with the options used for an attempt.
+    fn prewarm(&self, py: Python<'_>) -> PyResult<()> {
+        crate::py_calls::check_pid()?;
+        let engine = self.engine()?;
+        let cx = crate::py_calls::entry_cx()?;
+        crate::py_calls::detached(py, || {
+            <FallbackTtsImpl as ::lk_agents_abi::llm::fallback::FallbackTts>::prewarm(engine, cx)
+        });
+        Ok(())
+    }
+
     /// Which entry most recently served, as a position in the host's list.
     #[getter]
     #[pyo3(name = "_core_active_index")]

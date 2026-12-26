@@ -189,6 +189,10 @@ impl<B: Backend> FallbackChain<B> {
         self.observer.failed(error, recoverable);
     }
 
+    pub(super) fn attempt_options(&self, caller: &ApiConnectOptions) -> ApiConnectOptions {
+        conn_options_for_attempt(caller, &self.policy)
+    }
+
     pub fn entries(&self) -> &[Arc<B>] {
         &self.entries
     }
@@ -302,7 +306,7 @@ impl<B: Backend> FallbackChain<B> {
         }
         let (mut request, recovery_order) = self.chain_request(&caller_conn, deadline);
         let effects = request.handle(ChainEvent::Wake, started).into();
-        let recover_conn = conn_options_for_attempt(&caller_conn, &self.policy);
+        let recover_conn = self.attempt_options(&caller_conn);
         for index in recovery_order {
             if !self.is_available(index) {
                 self.try_recovery(index, slot, req, &recover_conn, deadline);
@@ -677,7 +681,7 @@ impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T
         let launch = AttemptLaunch {
             backend: Arc::clone(&chain.entries[index]),
             req: self.req.clone(),
-            conn: conn_options_for_attempt(&self.caller_conn, &chain.policy),
+            conn: chain.attempt_options(&self.caller_conn),
             deadline: self.deadline,
             clock: chain.clock.clone(),
             closed: chain.stop.clone(),
