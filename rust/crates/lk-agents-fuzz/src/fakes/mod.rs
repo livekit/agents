@@ -87,7 +87,7 @@ pub enum Control {
     Interruption(Arc<interruption::FakeInterruption>),
     Tool(oneshot::Sender<tools::Body>),
     /// A tool that answered `Detached`; its end comes as a `ToolUpdate` command.
-    Running,
+    Running(oneshot::Sender<tools::Body>),
     /// One audio segment, which takes the case's playout reports.
     Segment(Arc<output::Playout>),
     /// An audio output as a whole, for a reset.
@@ -725,15 +725,8 @@ impl Registry {
             Control::Interruption(port) => {
                 (interruption::deliver(&port, input), Some(Control::Interruption(port)))
             }
-            Control::Tool(sender) => {
-                let accepted = tools::deliver(sender, input);
-                let detached = matches!(
-                    input,
-                    Input::ToolAnswered { answer: crate::input::ToolAnswer::Detached, .. }
-                );
-                (accepted, (accepted && detached).then_some(Control::Running))
-            }
-            Control::Running => (false, Some(Control::Running)),
+            Control::Tool(sender) => (tools::deliver(sender, input), None),
+            Control::Running(sender) => (false, Some(Control::Running(sender))),
             Control::Output(playout) => {
                 let segments = playout.reset();
                 self.record_sink(Sink::Reset { output: slot.nth, segments });

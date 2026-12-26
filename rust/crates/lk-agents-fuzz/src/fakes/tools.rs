@@ -91,11 +91,6 @@ pub struct FakeTools {
     /// Prepared calls' speeches until the body takes them or the preparation drops.
     prepared: Arc<Mutex<Preparations>>,
     refs: Arc<dyn lk_agents_abi::RefRegistry>,
-    /// Bodies that answered `Detached` and run on, by call id.
-    detached: Mutex<BTreeMap<String, Slot>>,
-    /// A cancelled call's task is cancelled, so a body still running cannot detach afterwards
-    /// (seed 5818).
-    cancelled: Mutex<std::collections::BTreeSet<String>>,
     /// A cancel ends a running body at once, as the host cancels the callback's task, unless the
     /// bodies refuse it.
     running: Mutex<BTreeMap<String, oneshot::Sender<()>>>,
@@ -112,8 +107,6 @@ impl FakeTools {
             registry,
             prepared,
             refs,
-            detached: Mutex::default(),
-            cancelled: Mutex::default(),
             running: Mutex::default(),
         })
     }
@@ -337,7 +330,6 @@ impl AgentCallbacks for FakeTools {
 
     fn cancel(&self, invocation: &Invocation) {
         let call = call_of(invocation);
-        self.cancelled.lock().unwrap().insert(call.id.clone());
         if let Some(cancel) = self.running.lock().unwrap().remove(&call.id) {
             if self.registry.refuses_cancel() {
                 self.registry.record_cancel_refused(call.call_id.clone());
@@ -345,26 +337,21 @@ impl AgentCallbacks for FakeTools {
                 let _ = cancel.send(());
             }
         }
-        if let Some(slot) = self.detached.lock().unwrap().remove(&call.id) {
-            self.registry.mark_closed(slot);
-        }
     }
 }
 
 /// A callback can be dropped by its executor without polling its cancellation branch. Its
-/// host-owned body is then gone too. A detached body's lifetime transfers to the update path.
+/// host-owned body is then gone too.
 struct BodyLifetime<'a> {
     tools: &'a FakeTools,
     item_id: &'a str,
-    slot: Option<Slot>,
+    slot: Slot,
 }
 
 impl Drop for BodyLifetime<'_> {
     fn drop(&mut self) {
         self.tools.running.lock().unwrap().remove(self.item_id);
-        if let Some(slot) = self.slot {
-            self.tools.registry.mark_closed(slot);
-        }
+        self.tools.registry.mark_closed(self.slot);
     }
 }
 
@@ -412,13 +399,13 @@ impl FakeTools {
         );
         let (cancel, cancelled) = oneshot::channel();
         self.running.lock().unwrap().insert(call.id.clone(), cancel);
-        let mut lifetime = BodyLifetime { tools: self, item_id: &call.id, slot: Some(slot) };
+        let _lifetime = BodyLifetime { tools: self, item_id: &call.id, slot };
         // A hung body still honours its cancellation, as an awaiting Python body does.
         let hazard = self.registry.hazard(Site::ToolBody);
         let body = async {
             match hazard {
                 Some(fault) => strike(fault, Site::ToolBody).await,
-                None => self.body(invocation, call, handle, slot, receiver).await,
+                None => self.body(invocation, call, handle, receiver).await,
             }
         };
         let outcome = tokio::select! {
@@ -426,11 +413,7 @@ impl FakeTools {
             Ok(()) = cancelled => None,
             outcome = body => Some(outcome),
         };
-        let outcome = outcome.unwrap_or(ToolOutcome::Cancelled);
-        if matches!(outcome, ToolOutcome::Update { .. }) {
-            lifetime.slot = None;
-        }
-        outcome
+        outcome.unwrap_or(ToolOutcome::Cancelled)
     }
 
     async fn body(
@@ -438,21 +421,10 @@ impl FakeTools {
         invocation: &Invocation,
         call: &FunctionCall,
         handle: &SpeechHandle,
-        slot: Slot,
         receiver: oneshot::Receiver<Body>,
     ) -> ToolOutcome {
         match receiver.await {
-            Ok(Body::Answer(answer)) => {
-                if let ToolOutcome::Update { .. } = answer {
-                    // The task was cancelled first: the cancellation, not the detach, ends it.
-                    if self.cancelled.lock().unwrap().contains(&call.id) {
-                        self.registry.mark_closed(slot);
-                        return ToolOutcome::Cancelled;
-                    }
-                    self.detached.lock().unwrap().insert(call.id.clone(), slot);
-                }
-                answer
-            }
+            Ok(Body::Answer(answer)) => answer,
             Ok(Body::AfterIdle(answer)) => {
                 // `async with ctx.foreground():`, asked from the tool's own origin so the driver
                 // can tell it from its speech. A refusal at close ends the wait all the same.

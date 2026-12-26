@@ -366,7 +366,7 @@ impl Run {
     /// Whether this tool answered `Detached` and is still running: what the host ends with a
     /// final `ToolUpdate` rather than a second answer.
     pub fn tool_detached(&self, nth: u32) -> bool {
-        matches!(self.controls.get(&Slot { kind: Kind::Tool, nth }), Some(Control::Running))
+        matches!(self.controls.get(&Slot { kind: Kind::Tool, nth }), Some(Control::Running(_)))
     }
 
     /// Whether the driver already ended this tool's call on a report of its own (a host update
@@ -738,6 +738,29 @@ impl Run {
         let Some(control) = self.controls.remove(&slot) else {
             return false;
         };
+        // A detach is the body's first progress report. Keep the body alive until its
+        // final answer so later updates cannot overtake the first through a different port.
+        if let Input::ToolAnswered { answer: ToolAnswer::Detached, text: AgentText(text), .. } =
+            input
+            && let Control::Tool(sender) = control
+        {
+            let Some(Detail::Tool { invocation_id, operation, call_id, .. }) =
+                self.record.resource(Kind::Tool, slot.nth).map(|r| r.detail())
+            else {
+                return false;
+            };
+            let report = fakes::tools::outcome_of(ToolAnswer::Detached, text);
+            if sender.is_closed()
+                || self
+                    .api
+                    .tool_update(invocation_id.clone(), *operation, call_id.clone(), report.into())
+                    .is_err()
+            {
+                return false;
+            }
+            self.controls.insert(slot, Control::Running(sender));
+            return true;
+        }
         let (accepted, keep) = self.registry.deliver(slot, control, input);
         if let Some(control) = keep {
             self.controls.insert(slot, control);
