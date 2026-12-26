@@ -1,0 +1,34 @@
+rust/crates/lk-agents-runtime/src/a2a/door/stream.rs
+  s_61ae96d19b0c86::t_6282c58c9450ab 79,124,181,269,271-279,282-290,292-300,629
+  s_61ae96d19b0c86::t_f8c64a908ac7b0 305-308,310,471,473-474,478-482,591,606-607,611,626-628,630-631,637,646,648-653
+rust/crates/lk-agents-core/src/a2a/task/machine/live.rs
+  s_61ae96d19b0c86::t_6282c58c9450ab 308-312,325
+rust/crates/lk-agents-runtime/src/a2a/door/overlap_tests.rs
+  s_61ae96d19b0c86::t_6282c58c9450ab 1-195,198-215
+  s_61ae96d19b0c86::t_e5d34ae93d192a 196-197
+rust/crates/lk-agents-runtime/src/a2a/mod.rs
+  s_61ae96d19b0c86::t_6282c58c9450ab 474,477-480
+  s_61ae96d19b0c86::t_1760338a15664f 90-93,475-476
+rust/crates/lk-agents-runtime/src/a2a/door/door_tests.rs
+  s_61ae96d19b0c86::t_6282c58c9450ab 50-52
+rust/crates/lk-agents-runtime/src/a2a/door/stream_tests.rs
+  s_61ae96d19b0c86::t_d9a7afc35e2bc8 414-416,418-421,426,434-435,470-495
+rust/crates/lk-agents-runtime/src/a2a/live.rs
+  s_61ae96d19b0c86::t_b93d93431be9eb 144-149,153
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8c3967f5ef15f8ad827ba5b0ca74419bf9e2c7e9",
+  "prompts": {},
+  "sessions": {
+    "s_61ae96d19b0c86": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28ee9-ce34-7c33-9df2-9e2493fcdd7b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
