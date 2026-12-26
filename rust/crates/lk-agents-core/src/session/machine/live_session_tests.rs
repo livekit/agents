@@ -54,6 +54,10 @@ fn a_live_tool_keeps_its_original_result_while_an_independent_turn_completes() {
         message: "Checking availability.".into(),
         silent: false,
     });
+    assert!(driver.request().1.items.iter().any(|item| matches!(item,
+        ChatItem::FunctionCallOutput(output)
+            if output.output.contains("The tool `book` has updated, message: Checking availability.")
+                && output.output.contains("The task is still running"))));
     driver.reply("I'm checking availability.", &[]);
     let (first, original, working) = last_turn(&driver);
     assert_eq!(original.task_ids, ["AST_booking"]);
@@ -413,6 +417,44 @@ fn losing_a_detached_local_body_retains_unknown_progress_and_refuses_resume() {
     assert!(
         !effects.iter().any(|effect| matches!(effect, SessionEffect::InvocationStarted { .. }))
     );
+}
+
+#[test]
+fn two_receipts_from_a_detached_tool_survive_provider_grouping_in_order() {
+    use crate::llm::provider_format::group_tool_calls;
+    use lk_agents_abi::agent::run::SayOutcome;
+
+    let (mut driver, owner, call, _) = root_body();
+    for (id, text) in [(1, "Room reserved."), (2, "Reference ABC.")] {
+        let output = agent_run::ToolOutputId(id);
+        driver.send(SessionEvent::Run {
+            invocation_id: owner.clone(),
+            event: agent_run::AgentRunEvent::ToolOutputRequested {
+                output,
+                call: Some(call),
+                text: text.into(),
+                stream: false,
+            },
+        });
+        driver.send(SessionEvent::Run {
+            invocation_id: owner.clone(),
+            event: agent_run::AgentRunEvent::ToolOutputDelivered {
+                output,
+                outcome: SayOutcome::Delivered,
+            },
+        });
+    }
+
+    let state = &driver.session.state;
+    let grouped = group_tool_calls(&state.frames[&state.active_frame_id].history).unwrap();
+    let replies: Vec<_> = grouped
+        .groups
+        .iter()
+        .filter_map(|group| group.message)
+        .filter(|message| message.role == Role::Assistant)
+        .filter_map(|message| message.raw_text_content())
+        .collect();
+    assert_eq!(replies, ["I'm checking.", "Room reserved.", "Reference ABC."]);
 }
 
 #[test]

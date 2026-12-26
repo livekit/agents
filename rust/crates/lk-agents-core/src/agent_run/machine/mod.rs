@@ -603,12 +603,17 @@ impl AgentRun {
                 if let Some(a) = self.phase.acting() {
                     a.calls.progress(call, message.clone(), silent, &mut fx);
                 }
-                if self.live_tools {
+                if self.live_tools
+                    && let Some(item) = self.phase.acting().and_then(|a| a.calls.running_call(call))
+                {
+                    let rendered = lk_agents_abi::llm::provider_format::tools::UPDATE_TEMPLATE
+                        .replace("{function_name}", &item.name)
+                        .replace("{message}", &message);
                     self.tool_settled(
                         call,
                         ToolOutcome::Update {
-                            raw: message.clone(),
-                            message,
+                            raw: message,
+                            message: rendered,
                             reply_required: !silent,
                         }
                         .into(),
