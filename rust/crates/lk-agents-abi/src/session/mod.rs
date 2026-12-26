@@ -59,6 +59,8 @@ pub enum InputRoute {
     NoMatch,
     Matched(Vec<InputRequestRef>),
     Unclear,
+    /// No routing model judged the message.
+    Unrouted,
 }
 
 /// Ephemeral detector input, resolved from canonical content and actual presentation evidence.
@@ -81,11 +83,20 @@ pub struct InputRoutingRequest {
     pub candidates: Vec<InputCandidate>,
 }
 
+/// Private context for the frontend model. An unrouted turn needs the receiving
+/// agent's installed tools before its note can name any destinations.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum InputObservation {
+    #[default]
+    None,
+    Note(String),
+    Unrouted,
+}
+
 /// Accepted correlation, distinct from the detector's untrusted verdict. Not serialized.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct InputAdmission {
-    /// Private context for the frontend model; never parsed to decide whether to send.
-    pub observation: String,
+    pub observation: InputObservation,
     /// Atomically reserved occurrences; delivery still requires a checkpoint and eligibility.
     pub requests: Vec<InputRequestRef>,
     /// Frozen post-admission occurrences for the frontend model turn this response releases.

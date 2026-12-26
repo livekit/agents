@@ -1,6 +1,6 @@
 use super::{Phase, Session};
 use crate::session::{InputCandidate, input};
-use lk_agents_abi::session::SessionInputCommand;
+use lk_agents_abi::session::{InputObservation, SessionInputCommand};
 use lk_agents_abi::storage::StorageError;
 use lk_agents_abi::{ChatMessage, Role};
 
@@ -88,11 +88,20 @@ impl Session {
         };
         // The current agent receives the same human message exactly once and a private
         // framework observation. It does not lose the conversational floor to the detector.
-        let id = self.mint("input_route");
-        let observation =
-            ChatMessage::text(id, Role::System, admission.observation, self.stamp(now));
-        let frame = self.active_frame_mut();
-        frame.history.push(observation.into());
+        let note = match admission.observation {
+            InputObservation::Note(note) => note,
+            InputObservation::None => String::new(),
+            InputObservation::Unrouted => {
+                let frame = &self.state.frames[&self.state.active_frame_id];
+                let tools = &self.config.agents[&frame.agent_name].definition.tools;
+                input::unrouted(&admission.offered, tools.iter(), |_| false)
+            }
+        };
+        if !note.is_empty() {
+            let id = self.mint("input_route");
+            let observation = ChatMessage::text(id, Role::System, note, self.stamp(now));
+            self.active_frame_mut().history.push(observation.into());
+        }
         self.phase = Phase::NotStarted;
         let offered = crate::delegation::remote::routing::refresh_offered(&self.state, &offered);
         self.invoke_offered(Some(message), Some(offered), Vec::new(), now, effects);

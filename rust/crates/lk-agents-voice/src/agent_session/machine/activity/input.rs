@@ -3,7 +3,7 @@
 use super::scheduling::SpeechId;
 use crate::agent::{Source, Visibility};
 use crate::agent_session::{Answer, VoiceDriver};
-use lk_agents_abi::session::InputAdmission;
+use lk_agents_abi::session::{InputAdmission, InputObservation};
 use lk_agents_abi::storage::StorageError;
 use lk_agents_abi::{ChatMessage, Modality, Role};
 use lk_agents_core::agent_run::RequestId as ModelRequestId;
@@ -201,11 +201,11 @@ impl VoiceDriver {
     /// Admission belongs to the conversation. Later replies and agent changes must retain
     /// its destination, even after the assistant reply awaiting the detector was interrupted.
     pub(crate) fn input_reserved(&mut self, message: ChatMessage, admission: InputAdmission) {
-        if !admission.observation.is_empty() {
+        if let InputObservation::Note(note) = admission.observation {
             let observation = ChatMessage::text(
                 format!("input_route/{}", message.id),
                 Role::System,
-                admission.observation,
+                note,
                 self.step.wall(),
             );
             self.commit_item(observation.into(), Source::InputRouting, Visibility::Model);
@@ -307,7 +307,37 @@ impl VoiceDriver {
             return;
         }
         let observation = match result {
-            // The checkpoint owner publishes the observation before resolving this waiter.
+            // Disabled routing leaves the decision to this reply. Its tool filter and
+            // context override need not match the session's history or the next reply.
+            Some(Ok(admission)) if admission.observation == InputObservation::Unrouted => {
+                let tools = self
+                    .activity
+                    .toolset
+                    .agent
+                    .as_ref()
+                    .map_or(&[][..], |agent| agent.definition().tools.as_slice());
+                lk_agents_core::session::input::unrouted(
+                    &admission.offered,
+                    tools
+                        .iter()
+                        .filter(|tool| plan.spec.tools.iter().any(|t| t.name == tool.spec.name)),
+                    |reference| {
+                        // Respect explicit context edits. A handoff with no original
+                        // output needs the question alongside the new tool name.
+                        let record = &self.session.chat_ctx;
+                        plan.spec.record.is_some()
+                            || self
+                                .session
+                                .experts
+                                .waiting_output(reference)
+                                .and_then(|id| record.entry(id))
+                                .is_some_and(|entry| {
+                                    entry.agent == record.agent() && entry.visibility.model()
+                                })
+                    },
+                )
+            }
+            // The checkpoint owner publishes detector verdicts before resolving this waiter.
             Some(Ok(_)) => String::new(),
             Some(Err(_)) | None => "Response routing could not admit this message. Handle the \
                 message and clarify naturally. Leave the pending requests open; do not forward \
@@ -316,7 +346,9 @@ impl VoiceDriver {
         };
         if !observation.is_empty() {
             let instructions = plan.spec.turn_instructions.get_or_insert_default();
-            instructions.push('\n');
+            if !instructions.is_empty() {
+                instructions.push('\n');
+            }
             instructions.push_str(&observation);
         }
         let instructions = self.activity.instructions.render(Some(Modality::Audio));
