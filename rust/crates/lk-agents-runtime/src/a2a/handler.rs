@@ -123,8 +123,8 @@ impl HandlerTurn {
 }
 
 impl HandlerPort for HandlerTurn {
-    fn caller_transcript(&self, message_id: &str) -> &[(usize, String)] {
-        if self.origin.request_id == message_id { &self.caller_transcript } else { &[] }
+    fn caller_transcript(&self, message_id: &str) -> Option<&[(usize, String)]> {
+        (self.origin.request_id == message_id).then_some(&self.caller_transcript)
     }
 
     fn inbox_policy(&self) -> lk_agents_abi::a2a::options::Policy {

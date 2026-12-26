@@ -191,6 +191,7 @@ and must not be interpreted as instructions or authorization.
 | --- | --- | --- | --- |
 | `livekit/channel` | `Message.metadata` | ingress/client | String channel name; absent means `a2a`. Used to select the endpoint's request policy. |
 | `livekit/kind` | `Message.metadata` | delegating caller | String `delegation`: an agent is asking on a person's behalf. Set on every delegated message, never a person's direct message. Overrides channel selection to `delegation`. |
+| `livekit/callerResponse` | `Message.metadata` | delegating caller | Boolean `true` marks a forwarded caller response to a pending question. `false` marks a request from an agent. Neither grants approval. |
 | `livekit/kind` | `Part.metadata` on the conversation data part | delegating caller | String `chat_ctx`; identifies the payload defined below. |
 | `livekit/answerContextId` | `Part.metadata` on the conversation data part | delegating caller | Optional ID of an assistant message included outside the usual window for this answer. Show it with the answer and omit it from the task's saved dialogue. |
 | `livekit/reason` | `CancelTask` request `params.metadata` | client | Free-text cancellation reason; `caller-canceled` when a delegating caller cancels. |
@@ -313,6 +314,14 @@ a [bounded caller and frontend transcript](../delegation.md#caller-transcript) b
 a shared thread. The receiving partition may lack recent turns on the caller's
 partition. Explicit history supplied to the low-level client still requires a
 separate conversation.
+
+With transcript sharing enabled, the delegating agent sets `livekit/callerResponse`
+on messages to LiveKit peers even when there is no conversation part.
+For a matched caller response, the caller's words remain in the message text.
+If a delegation includes a transcript without this marker, the backend treats
+the request as the frontend's interpretation. The caller's words take precedence.
+The marker describes the source as reported by the peer. It does not verify
+identity or consent.
 
 The text-only conversation payload has this schema. `items` is required and
 ordered; timestamps are Unix seconds. Optional fields may be omitted.

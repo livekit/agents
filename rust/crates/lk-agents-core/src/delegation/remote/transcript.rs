@@ -1,5 +1,5 @@
 //! Delegation shares recent dialogue. The business message and response claim stay intact.
-use crate::a2a::caller_history::{CallerHistory, MAX_CHARS, MAX_MESSAGES};
+use crate::a2a::caller_history::{CallerHistory, MAX_CHARS, MAX_MESSAGES, is_frontend_request};
 use lk_agents_abi::delegation::remote::{
     A2AJournalPayload, A2ARequest, InputRequest, RemoteAgentState,
 };
@@ -76,6 +76,8 @@ pub fn context(
         let Some(input) = remote.and_then(|r| input_request(r, answer)) else { return result };
         let Some(id) = input.human_response_id.as_deref() else { return result };
         let Some(index) = history.iter().position(|m| m.id == id) else { return result };
+        result.caller_response =
+            history[index].role == Role::User && !is_frontend_request(&history[index]);
         history = &history[..index];
         presentation = input.presented_message_id.as_deref();
     }
@@ -157,6 +159,7 @@ fn follow_up(
     for message in history {
         if !matches!(message.role, Role::User | Role::Assistant)
             || elsewhere.contains(message.id.as_str())
+            || is_frontend_request(message)
         {
             continue;
         }
@@ -191,6 +194,11 @@ fn recent<'a>(
     let mut in_speech = false;
     let mut result = Vec::new();
     for message in messages {
+        if is_frontend_request(message) {
+            // An upstream request separates speech fragments without using a caller turn.
+            in_speech = false;
+            continue;
+        }
         if !matches!(message.role, Role::User | Role::Assistant) {
             continue;
         }

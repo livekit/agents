@@ -6,6 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from livekit.agents._generated.a2a_metadata import CALLER_RESPONSE, KIND
 from livekit.agents.a2a import PROGRESS
 from tests.fakes import until
 
@@ -37,7 +38,7 @@ def completed_voice_report(directory: Path) -> bool:
     )
 
 
-def only_remote(snapshot: dict[str, Any], name: str) -> dict[str, Any]:
+def only_remote(snapshot: dict[str, Any], name: str, *, with_transcript: bool) -> dict[str, Any]:
     assert set(snapshot["remote_agents"]) == {name}
     remote: dict[str, Any] = snapshot["remote_agents"][name]
     [task] = remote["tasks"].values()
@@ -48,10 +49,18 @@ def only_remote(snapshot: dict[str, Any], name: str) -> dict[str, Any]:
         if event["kind"] == "request_recorded" and "message" in event["payload"]
     ]
     assert len(sends) == 1, "progress and exact output must not resend business input"
-    request, history = sends[0]["parts"]
+    assert sends[0]["metadata"][CALLER_RESPONSE] is False
+    request, *context = sends[0]["parts"]
     assert request == {"text": REQUEST}
-    assert history["metadata"] == {"https://livekit.io/a2a/ext/agents/v1/kind": "chat_ctx"}
-    assert set(history["data"]) == {"items"}
+    if with_transcript:
+        [history] = context
+        assert history["metadata"] == {KIND: "chat_ctx"}
+        assert set(history["data"]) == {"items"}
+        [caller] = history["data"]["items"]
+        assert caller["role"] == "user" and caller["content"] == [REQUEST]
+    else:
+        # The coordinator's only input was an agent request, even though the words match.
+        assert context == []
     return remote
 
 
@@ -114,10 +123,10 @@ async def test_unawaited_exact_output_crosses_two_remote_hops_and_is_heard_once(
             assert SILENT_STATUS not in perceived
             assert front_state["observations"]["model_requests"] == 3
             assert front_state["observations"]["routing_requests"] == 0
-            only_remote(front_state, "travel")
+            only_remote(front_state, "travel", with_transcript=True)
 
         middle_state = report(directories["coordinator"])
-        remote = only_remote(middle_state, "fulfilment")
+        remote = only_remote(middle_state, "fulfilment", with_transcript=False)
         statuses = [
             event["payload"]["statusUpdate"]["status"]
             for event in remote["events"]

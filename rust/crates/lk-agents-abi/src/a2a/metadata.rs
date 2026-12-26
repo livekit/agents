@@ -15,6 +15,9 @@ pub const RPC_PATH: &str = "/v1";
 pub const CHANNEL_KEY: &str = "https://livekit.io/a2a/ext/agents/v1/channel";
 #[crate::host(constant(name = "KIND"))]
 pub const KIND_KEY: &str = "https://livekit.io/a2a/ext/agents/v1/kind";
+/// The delegating agent forwarded the caller's exact response. This does not imply approval.
+#[crate::host(constant(name = "CALLER_RESPONSE"))]
+pub const CALLER_RESPONSE_KEY: &str = "https://livekit.io/a2a/ext/agents/v1/callerResponse";
 #[crate::host(constant(name = "INTERRUPTED"))]
 pub const INTERRUPTED_KEY: &str = "https://livekit.io/a2a/ext/agents/v1/interrupted";
 #[crate::host(constant(name = "INTERRUPTION_REASON"))]
