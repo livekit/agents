@@ -233,36 +233,77 @@ fn a_live_continuation_is_announced_as_the_task_it_names() {
     assert_eq!(accepted, Some(Operation::Accepted("task_asked".into())));
 }
 
-#[test]
-fn live_poll_skips_rows_already_picked_up_before_the_first_commit() {
-    use lk_agents_abi::storage::thread::RoutedInbox;
-
-    let mut machine = machine();
-    admit(&mut machine, "task_A");
-    let row = RoutedInbox {
+fn inbox_row(
+    machine: &TaskMachine,
+    id: i64,
+    task: &str,
+) -> lk_agents_abi::storage::thread::RoutedInbox {
+    let mut message = machine.message.to_a2a();
+    message.message_id = format!("message_{id}");
+    lk_agents_abi::storage::thread::RoutedInbox {
         row: InboxRow {
-            id: 1,
+            id,
             partition_key: "desk".into(),
-            task_id: "task_A".into(),
-            message_id: "initial".into(),
-            message: machine.message.to_a2a(),
+            task_id: task.into(),
+            message_id: message.message_id.clone(),
+            message,
             received_at_ms: 0,
         },
         endpoint: None,
-    };
+    }
+}
+
+#[test]
+fn live_poll_skips_rows_already_picked_up_before_the_first_commit() {
+    let mut machine = machine();
+    admit(&mut machine, "task_A");
+    let (row, next) = (inbox_row(&machine, 1, "task_A"), inbox_row(&machine, 2, "task_B"));
     machine.rows = vec![row.row.clone()];
     assert!(matches!(
         machine.accept_live_inbox(vec![row.clone()]).unwrap(),
         Some(Operation::LiveWait { .. })
     ));
-
-    let mut next = row.clone();
-    next.row.id = 2;
-    next.row.task_id = "task_B".into();
-    next.row.message_id = "second".into();
-    next.row.message.message_id = "second".into();
     assert_eq!(
         machine.accept_live_inbox(vec![row, next]).unwrap(),
         Some(Operation::Pickup("task_B".into()))
     );
+}
+
+#[test]
+fn a_drain_with_nothing_to_run_keeps_the_open_live_turn() {
+    let mut machine = machine();
+    admit(&mut machine, "task_A");
+    let (row, canceled) = (inbox_row(&machine, 1, "task_A"), inbox_row(&machine, 2, "task_B"));
+    machine.rows = vec![row.row.clone()];
+    let rows = vec![row, canceled];
+    assert_eq!(
+        machine.accept_live_inbox(rows.clone()).unwrap(),
+        Some(Operation::Pickup("task_B".into()))
+    );
+    assert_eq!(
+        machine.complete(Completion::Picked(None), Duration::ZERO).unwrap(),
+        Some(Operation::Commit {
+            answer_task: None,
+            lease: LeaseAfterCommit::Keep,
+            drained_id: Some(2),
+        })
+    );
+
+    let committed = Completion::Committed { task: None, run_id: "drain".into() };
+    assert!(matches!(
+        machine.complete(committed, Duration::ZERO).unwrap(),
+        Some(Operation::Open { .. })
+    ));
+    let opened = Completion::Opened { closed: false, picked_up: false, history_end: 0.0 };
+    assert_eq!(machine.complete(opened, Duration::ZERO).unwrap(), Some(Operation::ReadInbox));
+    let Some(Operation::Checkpoint(open)) =
+        machine.complete(Completion::Inbox(rows), Duration::ZERO).unwrap()
+    else {
+        panic!("the poll checks the open turns' tasks")
+    };
+    let statuses = Completion::Checkpoint { statuses: vec![Some(TaskState::Working); open.len()] };
+    assert!(matches!(
+        machine.complete(statuses, Duration::ZERO).unwrap(),
+        Some(Operation::LiveWait { .. })
+    ));
 }
