@@ -12,6 +12,7 @@ from livekit import rtc
 from livekit.agents import (
     Agent,
     AgentSession,
+    AgentTask,
     APIConnectionError,
     APIConnectOptions,
     APIStatusError,
@@ -1105,6 +1106,48 @@ async def test_a_tool_result_starts_a_new_wait_only_after_the_last(
     await asyncio.sleep(0.1)
     assert len(replies) == 1 and not replies[0].interrupted
     assert _flags(ws) == [True, False, True, False]
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_a_question_asked_by_a_tool_can_be_answered(job: JobContext):
+    class Ask(AgentTask[str]):
+        async def on_enter(self) -> None:
+            await self.session.say("Shall I book it?")
+            await asyncio.sleep(3.0)
+            self.complete("yes")
+
+    @function_tool
+    async def book() -> str:
+        return await Ask(instructions="")
+
+    call = FunctionToolCall(name="book", arguments="{}", call_id="1")
+    llm = FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(
+                input="Book a table.", content="", ttft=0.1, duration=0.1, tool_calls=[call]
+            ),
+            FakeLLMResponse(input="yes", content="Done.", ttft=1.0, duration=1.0),
+        ]
+    )
+    server = FishServer()
+    session = await _start_session(
+        STT(api_key="test-key", http_session=server),
+        llm=llm,
+        agent=Agent(instructions="", tools=[book]),
+    )
+    ws = await _connected(server)
+    reply = session.generate_reply(user_input="Book a table.")
+    # the reply isn't done, but it is the user's turn to speak
+    await asyncio.sleep(1.5)
+    assert not reply.done()
+    assert _flags(ws) == [True, False]
+
+    # LiveKit returns to the first agent with a new stream
+    await reply
+    await asyncio.sleep(0.1)
+    ws = await _connected(server, 2)
+    assert _flags(ws) == [True, False]
     await session.aclose()
 
 
