@@ -147,7 +147,7 @@ def _same_schema(first: Any, second: Any) -> bool:
         return len(first) == len(second) and all(
             _same_schema(a, b) for a, b in zip(first, second, strict=True)
         )
-    return first == second
+    return bool(first == second)
 
 
 def _merge_property_schemas(first: Any, second: Any) -> tuple[Any, bool]:
