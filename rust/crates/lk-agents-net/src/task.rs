@@ -143,8 +143,8 @@ impl LogScope {
         LogScope { thread: thread.map(Arc::from), channel: None, job_id: job_id.map(Arc::from) }
     }
 
-    /// The mirror of `cx`: its thread and channel. An entry builds its scope from the `Cx` it
-    /// decided, never the other way round.
+    /// Mirror the thread and channel of `cx`. Resource opening inherits the caller’s log
+    /// scope, and shared toolset hooks use that scope without retaining the caller’s span.
     pub fn of(cx: &lk_agents_abi::telemetry::Cx) -> Self {
         LogScope {
             thread: cx.thread().map(Arc::from),

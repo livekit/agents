@@ -469,7 +469,8 @@ impl Driver {
             }),
             SessionEffect::Run { invocation_id, effect } => {
                 if let Some(work) = self.work.get_mut(&invocation_id)
-                    && let Some(RunUpdate::IncompleteCleanup(pending)) = work.execute(effect).await
+                    && let Some(RunUpdate::IncompleteCleanup(pending)) =
+                        work.execute_scoped(effect).await
                 {
                     self.updates.send(TextSessionUpdate::IncompleteCleanup(pending)).await;
                 }

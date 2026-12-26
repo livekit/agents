@@ -4569,6 +4569,7 @@ inventory::submit! {
 // Declared in rust/crates/lk-agents-abi/src/voice/session_owner.rs.
 type CoreSessionOwnerImpl =
     <crate::generated::implementations::Selected as super::Implementations>::SessionOwner;
+type SessionOwnerChannelOutput = ::std::option::Option<::std::string::String>;
 type SessionOwnerKeytermsOutput = ::std::vec::Vec<::std::string::String>;
 
 fn _extract_session_owner_release_override_layer(
@@ -4669,6 +4670,18 @@ impl CoreSessionOwner {
         });
         out.map(|value| crate::generated::records::telemetry::span_context_to_py(py, value))
             .transpose()
+    }
+
+    /// The channel selected by the first start, shared by callers joining it.
+    #[getter]
+    fn channel(&self, py: Python<'_>) -> PyResult<SessionOwnerChannelOutput> {
+        crate::py_calls::check_pid()?;
+        let out = crate::py_calls::detached(py, || {
+            <CoreSessionOwnerImpl as ::lk_agents_abi::voice::session_owner::SessionOwner>::channel(
+                &self.0,
+            )
+        });
+        ::pyo3::PyResult::Ok(out)
     }
 
     #[getter]
