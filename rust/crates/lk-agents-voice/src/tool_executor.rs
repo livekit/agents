@@ -373,10 +373,22 @@ pub(crate) struct Handling {
     pub(crate) event: ToolsExecutedEvent,
 }
 
+/// A guardrail can require a tool follow-up or end the reply at a blocked sentence.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum ToolFollowUp {
+    #[default]
+    Auto,
+    Direct {
+        required: bool,
+    },
+    Blocked,
+}
+
 /// A step's tools as the reply task awaited them: the executions in the model's order and the
 /// speech's reads around them. AgentRun owns the outcome; voice supplies its constraints.
 #[derive(Debug)]
 pub struct StepEnd {
+    pub reply: ToolFollowUp,
     pub executions: Vec<ToolExecution>,
     /// Read before the executions were awaited.
     pub interrupted_before_tools: bool,

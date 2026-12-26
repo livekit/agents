@@ -11,7 +11,7 @@ from typing import Any, Self
 
 from pydantic import JsonValue
 
-from livekit.agents.llm import LLM, AudioGate, Toolset
+from livekit.agents.llm import LLM, AudioGate, DecisionModel, Toolset
 from livekit.agents.llm.duplex import DuplexModel
 from livekit.agents.llm.mcp import MCPToolset
 from livekit.agents.llm.realtime import RealtimeModel
@@ -23,6 +23,8 @@ from ..types import NotGivenOr
 from .chat_diff import DiffOps, MergeInsertion
 from .chat_items import ChatItem, ChatRole
 from .connect import APIConnectOptions
+from .decision_request import DecisionBatch
+from .decisions import Decision, DecisionCapabilities, DecisionKind, DecisionResponse
 from .duplex import DuplexInputItem
 from .llm import ChatChunk, SerializedImage
 from .llm_fallback import HostChatContext, HostTools, RealtimeLeg
@@ -84,6 +86,41 @@ def remove_instructions(item_ids: Sequence[str]) -> list[int]:
 
 def compute_chat_ctx_diff(old: Sequence[ChatItem], new: Sequence[ChatItem]) -> DiffOps:
     """The operations turning ``old`` into ``new``."""
+
+def decision_transcript(items: Sequence[ChatItem], include_context_events: bool) -> str: ...
+
+def decision_input(capabilities: DecisionCapabilities, has_input: bool, audio: bool) -> None: ...
+
+def decision_question(definition: Decision) -> dict[str, object]: ...
+
+def decision_answers(answers: dict[str, object], invalid: str) -> DecisionResponse: ...
+
+class DecisionRequest:
+    def __init__(self, batch: DecisionBatch, kinds: Sequence[DecisionKind]) -> None: ...
+    async def evaluate(
+        self,
+        model: DecisionModel[Any],
+        conn_options: APIConnectOptions,
+    ) -> DecisionResponse: ...
+
+class FallbackDecision:
+    def __init__(
+        self,
+        models: Sequence[DecisionModel[Any]],
+        attempt_timeout: float,
+        max_retry_per_model: int,
+        retry_interval: float,
+    ) -> None: ...
+    @property
+    def _core_chain_capabilities(self) -> DecisionCapabilities: ...
+    @property
+    def _core_active_index(self) -> int: ...
+    async def _core_native_evaluate(
+        self,
+        batch: DecisionBatch,
+        conn_options: APIConnectOptions,
+    ) -> DecisionResponse: ...
+    async def aclose(self) -> None: ...
 
 class FixedGate:
     """Opens on output that stands out from a silence the plugin already knows."""

@@ -82,7 +82,7 @@ fn what_the_turn_hook_adds_follows_the_users_words() {
     driver.activity.hook_bound = Some(Duration::from_secs(60));
     driver.handle(None, at(5));
     driver.on_end_of_turn(at(5).at, turn(4, "What is my favorite fruit?"));
-    let hook = driver.activity.pending_turn.as_ref().and_then(|turn| turn.hook).expect("a hook");
+    let hook = driver.activity.pending_turn.as_ref().map(|turn| turn.hook).expect("a hook");
     driver.handle(None, at(9));
     let note = ChatMessage::text("note", Role::Assistant, "Favorite fruit: mango.", at(8).wall);
     let edits = vec![TurnEdit::ReplaceItems(vec![note.into()])];

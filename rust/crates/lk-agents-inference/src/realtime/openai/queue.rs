@@ -20,7 +20,7 @@ const AUDIO_BYTES: usize = 32 * 1024 * 1024;
 enum Ending {
     Open,
     Closed,
-    Failed(Event),
+    Failed(Box<RealtimeModelError>),
 }
 
 #[derive(Clone)]
@@ -106,7 +106,7 @@ impl Delivery {
             if !matches!(terminal, Ending::Open) {
                 return;
             }
-            *terminal = Ending::Failed(Event::Error(RealtimeModelError {
+            *terminal = Ending::Failed(Box::new(RealtimeModelError {
                 timestamp: now,
                 label: label.to_owned(),
                 message: error.message.clone(),
@@ -137,10 +137,10 @@ impl EventReceiver {
                 return Some(event.into_event());
             }
             match self.terminal.get() {
-                Ending::Failed(event) => {
+                Ending::Failed(error) => {
                     self.ended = true;
                     self.events.close();
-                    return Some(event);
+                    return Some(Event::Error(*error));
                 }
                 Ending::Closed => {
                     self.ended = true;

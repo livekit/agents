@@ -286,6 +286,7 @@ impl VoiceDriver {
             super::input::ReplyInputScope::capture(plan.new_message.as_ref(), run.input_answers());
         let mut plan = plan.clone();
         plan.tools = offered.clone();
+        plan.input_check = None;
         plan.record = None;
         plan.new_message = None;
         plan.turn_instructions = None;
@@ -795,6 +796,7 @@ impl VoiceDriver {
         let wall = self.step.wall();
         let next = NextReply {
             planned: PlannedReply {
+                input_check: None,
                 request: plan.plan_pending(&record, &instructions, &pending, wall),
                 tool_choice: Some(tool_choice),
             },

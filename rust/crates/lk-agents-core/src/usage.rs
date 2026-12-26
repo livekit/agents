@@ -429,7 +429,10 @@ fn measure(metrics: &AgentMetrics) -> Option<(ModelKind, u64, Measurement)> {
         AgentMetrics::Interruption(m) => {
             (ModelKind::Interruption, m.num_requests.into(), Measurement::default())
         }
-        AgentMetrics::Vad(_) | AgentMetrics::Eou(_) | AgentMetrics::Avatar(_) => return None,
+        AgentMetrics::Vad(_)
+        | AgentMetrics::Eou(_)
+        | AgentMetrics::Avatar(_)
+        | AgentMetrics::Decision(_) => return None,
     })
 }
 

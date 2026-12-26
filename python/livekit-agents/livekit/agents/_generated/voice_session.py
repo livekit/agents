@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from livekit.agents._core import (
         AgentNodes,
         ConsoleIo,
+        DecisionGuardrail,
         JobRun,
         RoomAudioInput,
         RoomVideoInput,
@@ -166,6 +167,7 @@ class VoiceSessionArgs:
     """The host callable answering the current agent's tools, which a host realtime provider's
     session offers.
     """
+    guardrail: DecisionGuardrail | None = None
     tts: TTS | None = None
     on_event: VoiceSession | None = None
     """Receives each session event, on the calling loop."""

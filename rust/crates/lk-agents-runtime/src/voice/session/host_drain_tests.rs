@@ -117,7 +117,8 @@ impl SessionHooks for ScriptedHooks {
         _: &'a lk_agents_abi::HostRef,
         _: Vec<lk_agents_abi::ChatItem>,
         _: &'a str,
-        _: f64,
+        _: Option<u64>,
+        _: Option<f64>,
     ) -> lk_agents_abi::BoxFuture<
         'a,
         Result<lk_agents_abi::voice::session_effects::CompletedUserTurn, HostError>,
@@ -128,6 +129,7 @@ impl SessionHooks for ScriptedHooks {
                 user_text: self.user_text.clone(),
                 items: Some(Vec::new()),
                 stop_response: self.stop,
+                guardrail: None,
             })
         })
     }
@@ -231,7 +233,7 @@ async fn hook_answers_reach_the_driver_as_the_host_gave_them() {
         scope: 0,
         agent: "agent".into(),
         chat_ctx: Vec::new(),
-        turn: lk_agents_voice::audio_recognition::TurnId(1),
+        turn: Some(lk_agents_voice::audio_recognition::TurnId(1)),
         new_transcript: text.into(),
         transcript_confidence: 0.9,
         span: span(3),

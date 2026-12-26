@@ -11,7 +11,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from livekit.agents.llm.tool_context import ToolChoice
+
 from .chat_items import ChatItem
+from .llm import FunctionToolCall
 
 
 @dataclass
@@ -23,3 +26,15 @@ class CompletedUserTurn:
     user_text: str | None
     items: list[ChatItem] | None
     stop_response: bool
+    guardrail: GuardrailAction | None = None
+
+
+@dataclass
+class GuardrailAction:
+    """The combined result of a user-turn guardrail. Only this reply may apply it."""
+
+    block: bool
+    say: str | None
+    instructions: str | None
+    tool_choice: ToolChoice | None
+    tool_calls: list[FunctionToolCall]

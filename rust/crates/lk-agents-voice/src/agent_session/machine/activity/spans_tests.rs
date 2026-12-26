@@ -120,6 +120,7 @@ impl Session {
             true,
             false,
             VoiceRunParticipation::Outside,
+            None,
         );
         assert!(admitted, "the speech is queued");
         self.d.agent_turn_started(speech, reply)

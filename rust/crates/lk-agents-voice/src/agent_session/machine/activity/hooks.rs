@@ -16,6 +16,7 @@ use std::time::Duration;
 #[derive(Default)]
 pub(crate) struct Hooks {
     pending: BTreeMap<HookId, HookRecord>,
+    realtime_checks: BTreeMap<HookId, (u64, super::realtime::GuardedInput)>,
     next: u64,
 }
 
@@ -89,7 +90,7 @@ impl VoiceDriver {
             HookCall::OnEnter { agent, .. }
             | HookCall::OnExit { agent, .. }
             | HookCall::OnUserTurnExceeded { agent, .. } => (Some(agent.clone()), None, None),
-            HookCall::OnUserTurnCompleted { turn, .. } => (None, None, Some(*turn)),
+            HookCall::OnUserTurnCompleted { turn, .. } => (None, None, *turn),
             HookCall::FillerSource { .. } => (None, None, None),
             HookCall::FunctionToolsExecuted { speech, .. } => (None, Some(*speech), None),
         };
@@ -115,7 +116,7 @@ impl VoiceDriver {
         }
         let span = match kind {
             HookKind::OnUserTurnCompleted => (self.activity.pending_turn.as_mut())
-                .filter(|p| p.hook == Some(id))
+                .filter(|p| p.hook == id)
                 .and_then(|p| p.span.hook_issued(&mut self.telemetry, &self.activity.agent)),
             HookKind::OnEnter | HookKind::OnExit => {
                 let arriving = self.activity.handoff.arriving().map(str::to_owned);
@@ -157,19 +158,98 @@ impl VoiceDriver {
         // what the hook adds follows the user's words
         info.stamped_at = Some(self.step.wall());
         let id = self.activity.hooks.mint();
+        let pending = PendingTurn {
+            info,
+            span,
+            issued_at: now,
+            hook: id,
+            corrected: false,
+            edits: Vec::new(),
+        };
+        self.park_turn(now, pending);
+    }
+
+    fn park_turn(&mut self, now: Ts, mut pending: PendingTurn) {
+        let chat_ctx = pending
+            .edits
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                TurnEdit::ReplaceItems(items) => Some(items.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.session.chat_ctx.agent_chat_ctx().items);
+        let call = HookCall::OnUserTurnCompleted {
+            id: pending.hook,
+            agent: self.activity.agent.clone(),
+            scope: self.activity.scope(),
+            chat_ctx,
+            // A correction needs only a new guardrail verdict. Never repeat the user's hook.
+            turn: (!pending.corrected).then_some(pending.info.turn_id),
+            new_transcript: pending.info.new_transcript.clone(),
+            transcript_confidence: pending.info.transcript_confidence,
+            span: None,
+        };
+        pending.corrected = false;
+        self.activity.pending_turn = Some(pending);
+        self.issue_hook(now, call, None);
+    }
+
+    /// Realtime can answer as soon as it sees a typed item or a commit, so await the
+    /// decision before issuing either command. These checks have no recognition turn.
+    pub(super) fn interrupt_realtime_checks(
+        &mut self,
+        speech: Option<super::scheduling::SpeechId>,
+        cause: crate::trace::InterruptCause,
+    ) {
+        use super::realtime::{GuardedInput, Settled};
+        let checks = self.activity.hooks.realtime_checks.extract_if(.., |_, (_, input)| {
+            speech.is_none() || matches!(input, GuardedInput::Typed { call: Some(c), .. } if Some(c.speech) == speech)
+        }).collect::<Vec<_>>();
+        for (id, (_, input)) in checks {
+            self.abandon_hook(id);
+            if let GuardedInput::Typed { call, .. } = input {
+                self.answer_waiter(
+                    call,
+                    super::scheduling::SpeechKind::GenerateReply,
+                    Settled::Interrupted(cause),
+                );
+            }
+        }
+    }
+
+    pub(super) fn guard_realtime_input(
+        &mut self,
+        now: Ts,
+        text: String,
+        input: super::realtime::GuardedInput,
+    ) {
+        let id = self.activity.hooks.mint();
+        let scope = self.activity.scope();
         let call = HookCall::OnUserTurnCompleted {
             id,
             agent: self.activity.agent.clone(),
-            scope: self.activity.scope(),
+            scope,
             chat_ctx: self.session.chat_ctx.agent_chat_ctx().items,
-            turn: info.turn_id,
-            new_transcript: info.new_transcript.clone(),
-            transcript_confidence: info.transcript_confidence,
+            turn: None,
+            new_transcript: text,
+            transcript_confidence: 0.0,
             span: None,
         };
-        self.activity.pending_turn =
-            Some(PendingTurn { info, span, issued_at: now, hook: Some(id) });
-        self.issue_hook(now, call, None);
+        if let super::realtime::GuardedInput::Typed { call: Some(call), .. } = &input {
+            self.record_effect(crate::agent_session::effects::VoiceEffect::Speech(
+                call.speech,
+                crate::speech_handle::SpeechUpdate::CheckingInput,
+            ));
+        }
+        self.activity.hooks.realtime_checks.insert(id, (scope, input));
+        self.issue_hook(now, call, self.activity.hook_bound);
+        if let Some(run) = self.session.runs.current()
+            && let Some(record) = self.activity.hooks.pending.get_mut(&id)
+        {
+            record.run = Some(run.id);
+            self.session.runs.participated();
+        }
     }
 
     pub(crate) fn on_hook_done(&mut self, now: Ts, id: HookId, outcome: HookOutcome) {
@@ -225,7 +305,7 @@ impl VoiceDriver {
                 HookKind::OnUserTurnCompleted => {
                     let failure = failure.as_ref().map(|f| f as &dyn telemetry::SpanError);
                     if let Some(pending) =
-                        self.activity.pending_turn.as_mut().filter(|p| p.hook == Some(id))
+                        self.activity.pending_turn.as_mut().filter(|p| p.hook == id)
                     {
                         pending.span.hook_finished(&mut self.telemetry, failure, stop);
                     }
@@ -258,6 +338,9 @@ impl VoiceDriver {
     /// All records are invalidated before releasing participation or running the one required
     /// tools-executed fallback. Accepted terminal provenance is retained even when abandoned.
     pub(crate) fn abandon_hooks(&mut self) {
+        for (_, (_, input)) in std::mem::take(&mut self.activity.hooks.realtime_checks) {
+            self.abandon_realtime_input(input);
+        }
         let mut records = self.activity.hooks.take_all();
         for (id, record) in &mut records {
             let how = record.completion.as_ref().map_or(HookEnd::Abandoned, |(how, _)| *how);
@@ -329,8 +412,35 @@ impl VoiceDriver {
                     Failed | Raised(_) => vec![TurnEdit::StopResponse],
                     Returned | Filler(_) | FunctionToolsExecuted { .. } => Vec::new(),
                 };
+                if let Some((scope, input)) = self.activity.hooks.realtime_checks.remove(&id) {
+                    if self.activity.scope() != scope || edits.contains(&TurnEdit::StopResponse) {
+                        self.abandon_realtime_input(input);
+                    } else {
+                        let action = edits.into_iter().find_map(|e| match e {
+                            TurnEdit::Guardrail(action) => Some(*action),
+                            _ => None,
+                        });
+                        self.resume_realtime_input(now, input, action);
+                    }
+                    return;
+                }
                 // Matched to its parked turn; a late answer is dropped.
-                if let Some(pending) = self.activity.pending_turn.take_if(|p| p.hook == Some(id)) {
+                if let Some(mut pending) = self.activity.pending_turn.take_if(|p| p.hook == id) {
+                    if pending.corrected
+                        && self.activity.checks_user_turn
+                        && self.activity.waiting_turns.is_empty()
+                        && !edits.iter().any(|e| {
+                            matches!(e, TurnEdit::StopResponse | TurnEdit::UpdateUserMessage(_))
+                        })
+                    {
+                        // Application edits still apply. The verdict only covered the interim.
+                        pending.edits = edits;
+                        pending.edits.retain(|e| !matches!(e, TurnEdit::Guardrail(_)));
+                        pending.hook = self.activity.hooks.mint();
+                        return self.park_turn(now, pending);
+                    }
+                    let mut edits = edits;
+                    edits.extend(std::mem::take(&mut pending.edits));
                     let info = if local { pending.info } else { pending.finished(now) };
                     self.finish_turn(now, info, edits);
                     if !local {

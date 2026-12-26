@@ -10,9 +10,10 @@ from datetime import date
 from typing import Any, Literal, Self
 
 from livekit.agents._generated.expressive import ExpressiveOptions
+from livekit.agents.beta.guardrail import _Handler
 from livekit.agents.beta.workflows import _TransferHost
 from livekit.agents.job import JobContext
-from livekit.agents.llm import LLM
+from livekit.agents.llm import LLM, DecisionModel
 from livekit.agents.llm.tool_context import ToolChoice
 from livekit.agents.stt import STT
 from livekit.agents.tts import TTS
@@ -33,13 +34,16 @@ from .avatar import AudioReceiverObservation, MediaFrame
 from .avatar_options import AvatarOptions
 from .avatar_queue import QueueEffects
 from .background_audio_wire import Sounds
-from .chat_items import ChatContent, ChatItem
+from .chat_items import ChatContent, ChatItem, ChatMessage
 from .connect import APIConnectOptions, SessionConnectOptions
 from .events import AgentState, CloseReason, UserState, UserTurnResult
+from .guardrail import GuardrailCheck, GuardrailHook, GuardrailUpdate
 from .io_events import AvatarPlaybackSegment, PlaybackSegment
 from .llm import ChatChunk
+from .llm_fallback import HostTools
 from .metrics import AvatarMetrics
 from .playback_events import PlaybackFinishedEvent
+from .realtime import RealtimeCapabilities
 from .room_options import RoomIoConfig
 from .room_runtime import TrackPublished
 from .rtc_frames import AudioFrame
@@ -64,6 +68,7 @@ from .tool_report import ToolReport
 from .transcript import TranscriptChunk
 from .turn import InterruptionMode, TurnHandlingOptions
 from .usage import Usage
+from .user_turn import GuardrailAction
 from .voice_session import (
     DtmfTaskOptions,
     FillerSource,
@@ -279,6 +284,36 @@ class BackgroundAudioPlayer:
     def on_agent_state(self, sounds: Sounds | None, draw: float, thinking: bool) -> None: ...
     @property
     def closed(self) -> bool: ...
+    async def aclose(self) -> None: ...
+
+class DecisionGuardrail:
+    def __new__(cls, model: DecisionModel[Any]) -> Self: ...
+    def register(self, handler: _Handler, check: GuardrailCheck) -> None: ...
+    def update(self, indices: Sequence[int], update: GuardrailUpdate) -> None: ...
+    def enabled(self, hook: GuardrailHook) -> bool: ...
+    def transcribed(
+        self,
+        transcript_text: str,
+        history: Sequence[ChatItem],
+        server_turns: bool,
+    ) -> None: ...
+    def observe(
+        self,
+        message: ChatMessage,
+        history: Sequence[ChatItem],
+        speech_id: str | None,
+    ) -> None: ...
+    def end_turn(self, turn: int | None) -> None:
+        """Freeze the current transcript for its recognition turn, or discard it."""
+    def discard(self, turn: int) -> None: ...
+    async def check(
+        self,
+        turn: int | None,
+        history: Sequence[ChatItem],
+        message: ChatMessage,
+        tools: HostTools,
+        realtime: RealtimeCapabilities | None,
+    ) -> GuardrailAction | None: ...
     async def aclose(self) -> None: ...
 
 class PlaybackTracker:
@@ -772,6 +807,8 @@ class VoiceSession:
         """
     def filler_stop(self, id: int) -> None:
         """`with_filler`'s exit; a no-op once the session closed."""
+    def set_guardrail(self, guardrail: DecisionGuardrail | None) -> None:
+        """Attach or detach a decision guardrail for subsequent turns."""
     def clear_user_turn(self) -> None:
         """Internal turn reset: drop the open turn and everything accumulated for it."""
     def start_user_turn(self) -> UserTurn:
@@ -824,7 +861,12 @@ class VoiceSession:
         """`VoiceSession.drain()`: the driving agent's `on_exit`, then scheduling paused until no
         speech is left. Answers `None`, or why it was refused.
         """
-    async def wait_for_idle(self, *, hold: int | None = None) -> None:
+    async def wait_for_idle(
+        self,
+        *,
+        hold: int | None = None,
+        origin: VoiceCommandOrigin | None = None,
+    ) -> None:
         """`VoiceSession.wait_for_idle()`: answers when the session is idle (no hold but `hold`)."""
     async def wait_for_idle_and_hold(self, *, origin: VoiceCommandOrigin | None = None) -> int:
         """`RunContext.foreground()`: wait for idle, then hold the floor until `release_idle_hold`.

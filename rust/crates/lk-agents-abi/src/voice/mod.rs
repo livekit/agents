@@ -3,6 +3,7 @@ pub mod avatar;
 pub mod avatar_queue;
 pub mod background_audio;
 pub mod events;
+pub mod guardrail;
 pub mod io;
 pub mod nodes;
 pub mod room_binding;

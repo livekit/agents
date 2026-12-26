@@ -89,6 +89,9 @@ pub enum SpeechError {
 /// What the core publishes about a speech, in order; the runtime's handle applies each.
 #[derive(Debug, Clone)]
 pub enum SpeechUpdate {
+    /// A realtime reply is waiting on an input check. Its reserved id already
+    /// accepts an interrupt, before any text is sent or speech is created.
+    CheckingInput,
     /// The loop created the speech: over the host's handle for its id, else a new one.
     Created,
     View(SpeechView),

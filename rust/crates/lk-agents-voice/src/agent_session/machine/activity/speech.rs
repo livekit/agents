@@ -11,7 +11,7 @@ use crate::agent_session::{
 use crate::audio_recognition::{EndOfTurnInfo, TurnEdits};
 use crate::events::SessionEvent;
 use crate::generation::TurnOutcome as GenTurnOutcome;
-use crate::generation::{GenEvent, Providers, ReplyContext, ReplySource};
+use crate::generation::{GenEvent, InputCheck, Providers, Replan, ReplyContext, ReplySource};
 use crate::tool_executor::{ToolCompletion, Toolset};
 use crate::trace::{GenerationStep, InterruptStep, PlayoutStep, SpeechStep, ToolStep};
 use lk_agents_abi::ChatItem;
@@ -32,6 +32,8 @@ struct EndOfSpeech {
 pub(crate) const SAY_WITHOUT_TTS_REFUSED: &str = "trying to generate speech from text without a TTS model or a RealtimeSession that supports say(); add a TTS model to AgentSession to enable say()";
 
 pub(crate) struct SpeechSpec {
+    pub(crate) input_check: Option<InputCheck>,
+    pub(crate) guardrail: Option<Box<lk_agents_abi::voice::session_effects::GuardrailAction>>,
     pub(crate) voice_run: VoiceRunParticipation,
     pub(crate) new_message: Option<ChatMessage>,
     pub(crate) turn_instructions: Option<String>,
@@ -65,6 +67,8 @@ impl SpeechSpec {
     /// Added to the context, planned against the record and the agent's prompt and tools.
     pub(crate) fn new(kind: SpeechKind, source: ReplySource, allow_interruptions: bool) -> Self {
         SpeechSpec {
+            input_check: None,
+            guardrail: None,
             voice_run: kind.voice_run(),
             new_message: None,
             turn_instructions: None,
@@ -220,7 +224,7 @@ impl VoiceDriver {
 
     /// The host's `generate_reply()`. A realtime session answers on its own socket and refuses a
     /// per-reply context or toolset.
-    fn generate_reply(&mut self, now: Ts, request: GenerateReplyRequest) {
+    pub(crate) fn generate_reply(&mut self, now: Ts, request: GenerateReplyRequest) {
         let GenerateReplyRequest {
             user_input,
             instructions,
@@ -235,6 +239,21 @@ impl VoiceDriver {
         if self.activity.realtime().is_some() {
             if chat_ctx.is_some() || toolset.is_some() || tool_names.is_some() {
                 return self.refuse_realtime_reply_overrides(call);
+            }
+            if self.activity.checks_user_turn
+                && let Some(text) = user_input
+            {
+                return self.guard_realtime_input(
+                    now,
+                    text.clone(),
+                    super::realtime::GuardedInput::Typed {
+                        text,
+                        instructions,
+                        allow_interruptions,
+                        tool_choice,
+                        call,
+                    },
+                );
             }
             let role = RealtimeReplyRole::VoiceRun;
             self.realtime_reply(
@@ -284,6 +303,7 @@ impl VoiceDriver {
         self.start_speech(
             now,
             SpeechSpec {
+                input_check: new_message.is_some().then(InputCheck::default),
                 new_message,
                 turn_instructions: instructions,
                 on_enter,
@@ -304,19 +324,47 @@ impl VoiceDriver {
     /// adopted, the user item enters the conversation as the turn is committed.
     pub(crate) fn reply_to_turn(&mut self, now: Ts, info: &EndOfTurnInfo, edits: TurnEdits) {
         self.activity.last_turn = Some(info.turn_id);
+        if let Some(action) = edits.guardrail.as_deref().filter(|a| a.block) {
+            self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
+            if self.activity.realtime().is_some() {
+                self.rt_send(lk_agents_abi::RealtimeCommand::ClearAudio(
+                    lk_agents_abi::llm::realtime::ClearAudio {},
+                ));
+            }
+            let user = self.user_turn_item(info, edits.user_text.as_deref());
+            self.commit_item(
+                ChatItem::Message(user),
+                Source::UserTurn { turn: info.turn_id },
+                Visibility::Both,
+            );
+            if let Some(text) = self.guardrail_replacement(action.say.clone()) {
+                self.on_speech(
+                    now,
+                    SpeechCommand::Say {
+                        text: SayText::Text(text),
+                        allow_interruptions: None,
+                        add_to_chat_ctx: true,
+                        call: None,
+                    },
+                );
+            }
+            return;
+        }
         // A realtime session answers from the audio it heard: the STT's words are neither sent
         // nor kept; the server's own transcript fills the user item.
         if self.activity.realtime().is_some() {
             self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
             // Its speech is announced now, so the metrics name it.
-            let speech = self.realtime_user_turn(now);
+            let speech = self.realtime_checked_turn(now, edits.guardrail.as_deref());
             self.emit_eou_metrics(info, speech);
             return;
         }
         // A preemptive generation for another turn, against a record since changed, or whose
         // request the hook edited, answers a question this turn is not asking.
-        let edited =
-            edits.instructions.is_some() || edits.chat_ctx.is_some() || edits.user_text.is_some();
+        let edited = edits.guardrail.is_some()
+            || edits.instructions.is_some()
+            || edits.chat_ctx.is_some()
+            || edits.user_text.is_some();
         if let Some(preemptive) = self.activity.preemptive.take()
             && (preemptive.turn != info.turn_id
                 || edited
@@ -326,7 +374,7 @@ impl VoiceDriver {
             self.cancel_preemptive_generation(now, PreemptiveDiscard::TurnAbandoned);
         }
         let adopted = self.adopt_preemptive_generation(now, &info.new_transcript);
-        let TurnEdits { instructions, chat_ctx, user_text } = edits;
+        let TurnEdits { instructions, chat_ctx, user_text, guardrail } = edits;
         let user = self.user_turn_item(info, user_text.as_deref());
         if let Some(preemptive) = adopted {
             if let Some(state) = self.activity.speech_scheduler.speech_mut(preemptive) {
@@ -346,6 +394,7 @@ impl VoiceDriver {
             SpeechSpec {
                 new_message: Some(user),
                 chat_ctx,
+                guardrail,
                 turn: Some(info.turn_id),
                 instructions_override: instructions,
                 end_of_turn: Some(info.clone()),
@@ -433,6 +482,7 @@ impl VoiceDriver {
             _ => self.session.expressive_layers(),
         };
         let mut plan = crate::generation::PlanSpec {
+            input_check: spec.input_check,
             record: spec.chat_ctx.clone(),
             new_message: spec.new_message.clone(),
             instructions: spec.instructions_override.clone(),
@@ -446,11 +496,17 @@ impl VoiceDriver {
 
         // A reply created while a speech is being cut waits for that speech's item. One created
         // while a speech plays is requested now: the playing speech's item may be seconds away.
-        let after = self
-            .activity
-            .current_speech()
-            .filter(|(_, s)| !s.done() && s.interrupted())
-            .map(|(id, _)| id);
+        let pending_tools = plan
+            .input_check
+            .as_ref()
+            .and_then(|check| check.previous)
+            .filter(|id| !self.activity.reply_predecessor_settled(*id));
+        let after = pending_tools.or_else(|| {
+            self.activity
+                .current_speech()
+                .filter(|(_, s)| !s.done() && s.interrupted())
+                .map(|(id, _)| id)
+        });
 
         let (id, state) = self.new_speech(spec.host_speech, spec.allow_interruptions);
 
@@ -487,16 +543,10 @@ impl VoiceDriver {
             },
         };
 
-        let replan = match &spec.source {
-            ReplySource::Llm
-                if after.is_some()
-                    || self.session.storage.enabled
-                    || (kind.scheduled() && plan.new_message.is_some()) =>
-            {
-                Some(crate::generation::Replan { after, spec: plan })
-            }
-            _ => None,
-        };
+        let needs_plan = after.is_some()
+            || self.session.storage.enabled
+            || (kind.scheduled() && plan.new_message.is_some());
+        let replan = (is_reply && needs_plan).then_some(Replan { after, spec: plan });
 
         let completion = if self.activity.voice_tasks.running() {
             ToolCompletion::EndsTask
@@ -504,6 +554,7 @@ impl VoiceDriver {
             ToolCompletion::CallOutput
         };
         let ctx = ReplyContext {
+            guardrail: spec.guardrail,
             preemptive_tts: self.session.config.effective.turn.preemptive.enabled()
                 && self.session.config.effective.turn.preemptive.preemptive_tts(),
             request,
@@ -534,6 +585,7 @@ impl VoiceDriver {
             spec.add_to_chat_ctx,
             spec.host_asked,
             spec.voice_run,
+            pending_tools,
         );
         if admitted
             && kind.scheduled()
@@ -661,6 +713,17 @@ impl VoiceDriver {
                 // application tools continue. Their result still belongs to this reply.
                 if !self.session.closing_past_edge() {
                     self.release_to_running_tools(now, speech);
+                }
+            }
+            GenEvent::GuardrailReplacement { speech, text } => {
+                if self.session.closing.is_none()
+                    && self
+                        .activity
+                        .speech_scheduler
+                        .speech(speech)
+                        .is_some_and(|s| !s.interrupted())
+                {
+                    self.say(now, SayText::Text(text), None, true, None);
                 }
             }
             GenEvent::Trace(step) => self.record_trace(step),
@@ -792,28 +855,20 @@ impl VoiceDriver {
                 continue;
             }
             ready = true;
-            if !cancelled
-                && let Some(message) = plan.spec.new_message.as_ref().filter(|message| {
-                    message.role == Role::User
-                        && message.raw_text_content().is_some_and(|text| !text.trim().is_empty())
-                })
-            {
+            if cancelled {
+                self.answer(Some(call), Answer::ReplyPlan(None));
+                continue;
+            }
+            self.activity.speech_scheduler.resume_after_tools(plan.speech);
+            if let Some(message) = plan.spec.new_message.as_ref().filter(|message| {
+                message.role == Role::User
+                    && message.raw_text_content().is_some_and(|text| !text.trim().is_empty())
+            }) {
                 self.begin_input_route(plan.speech, message.clone());
                 self.input_plans.insert(plan.speech, (call, plan));
                 continue;
             }
-            let reply = if cancelled {
-                None
-            } else {
-                let instructions = self.activity.instructions.render(Some(Modality::Audio));
-                let record = self.session.chat_ctx.agent_chat_ctx();
-                let request = plan.spec.plan(&record, &instructions, self.step.wall());
-                Some(Box::new(crate::generation::PlannedReply {
-                    request,
-                    tool_choice: plan.tool_choice,
-                }))
-            };
-            self.answer(Some(call), Answer::ReplyPlan(reply));
+            self.answer(Some(call), Answer::ReplyPlan(Some(self.plan_reply(plan))));
         }
         self.activity.reply_plans = waiting;
         ready

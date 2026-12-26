@@ -1167,6 +1167,265 @@ impl BackgroundAudioPlayer {
     }
 }
 
+// Declared in rust/crates/lk-agents-abi/src/voice/guardrail.rs.
+type DecisionGuardrailImpl =
+    <crate::generated::implementations::Selected as super::Implementations>::DecisionGuardrail;
+
+fn _extract_decision_guardrail_update_indices(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<DecisionGuardrailUpdateIndicesInput> {
+    obj.try_iter().and_then(|items| {
+        items
+            .map(|item| {
+                let item = item?;
+                crate::py_values::number_from_py::<usize>(item.as_any(), "indices")
+            })
+            .collect::<PyResult<Vec<_>>>()
+    })
+}
+type DecisionGuardrailUpdateIndicesInput = ::std::vec::Vec<usize>;
+
+fn _extract_decision_guardrail_end_turn_turn(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<DecisionGuardrailEndTurnTurnInput> {
+    if obj.is_none() {
+        Ok(None)
+    } else {
+        (crate::py_values::number_from_py::<u64>(obj.as_any(), "turn")).map(Some)
+    }
+}
+type DecisionGuardrailEndTurnTurnInput = ::std::option::Option<u64>;
+
+fn _extract_decision_guardrail_discard_turn(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<DecisionGuardrailDiscardTurnInput> {
+    crate::py_values::number_from_py::<u64>(obj.as_any(), "turn")
+}
+type DecisionGuardrailDiscardTurnInput = u64;
+
+fn _extract_decision_guardrail_check_turn(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<DecisionGuardrailCheckTurnInput> {
+    if obj.is_none() {
+        Ok(None)
+    } else {
+        (crate::py_values::number_from_py::<u64>(obj.as_any(), "turn")).map(Some)
+    }
+}
+type DecisionGuardrailCheckTurnInput = ::std::option::Option<u64>;
+
+#[pyclass(frozen, name = "DecisionGuardrail", module = "livekit.agents._core")]
+pub struct DecisionGuardrail(pub(crate) ::std::sync::Arc<DecisionGuardrailImpl>);
+
+#[pymethods]
+impl DecisionGuardrail {
+    #[new]
+    #[pyo3(signature = (model))]
+    fn new(py: Python<'_>, model: Bound<'_, PyAny>) -> PyResult<DecisionGuardrail> {
+        crate::py_calls::check_pid()?;
+        let env = crate::process::env();
+        let model = crate::generated::llm::DecisionModelProxy::from_host(model.as_any())?;
+        let out = crate::py_calls::detached(py, || {
+            <DecisionGuardrailImpl as ::lk_agents_abi::voice::guardrail::DecisionGuardrail>::new(
+                &env, model,
+            )
+        });
+        ::pyo3::PyResult::Ok(DecisionGuardrail(::std::sync::Arc::new(out)))
+    }
+
+    #[pyo3(signature = (handler, check))]
+    fn register(
+        &self,
+        py: Python<'_>,
+        handler: Bound<'_, PyAny>,
+        check: Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        crate::py_calls::check_pid()?;
+        let handler = crate::generated::voice::GuardrailHandlerProxy::from_host(handler.as_any())?;
+        let check = crate::generated::records::guardrail::guardrail_check_from_py(check.as_any())?;
+        crate::py_calls::detached(py, || <DecisionGuardrailImpl as ::lk_agents_abi::voice::guardrail::DecisionGuardrail>::register(&self.0, handler, check)).map_err(|e: ::lk_agents_abi::errors::Invalid| <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e))?;
+        Ok(())
+    }
+
+    #[pyo3(signature = (indices, update))]
+    fn update(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = _extract_decision_guardrail_update_indices)]
+        indices: DecisionGuardrailUpdateIndicesInput,
+        update: Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        crate::py_calls::check_pid()?;
+        let update =
+            crate::generated::records::guardrail::guardrail_update_from_py(update.as_any())?;
+        crate::py_calls::detached(py, || {
+            <DecisionGuardrailImpl as ::lk_agents_abi::voice::guardrail::DecisionGuardrail>::update(
+                &self.0, indices, update,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
+        Ok(())
+    }
+
+    #[pyo3(signature = (hook))]
+    fn enabled(&self, py: Python<'_>, hook: Bound<'_, PyAny>) -> PyResult<bool> {
+        crate::py_calls::check_pid()?;
+        let hook = crate::generated::records::guardrail::guardrail_hook_from_py(hook.as_any())?;
+        let out = crate::py_calls::detached(py, || {
+            <DecisionGuardrailImpl as ::lk_agents_abi::voice::guardrail::DecisionGuardrail>::enabled(
+                &self.0, hook,
+            )
+        });
+        ::pyo3::PyResult::Ok(out)
+    }
+
+    #[pyo3(signature = (transcript_text, history, server_turns))]
+    fn transcribed(
+        &self,
+        py: Python<'_>,
+        transcript_text: ::std::string::String,
+        history: Bound<'_, PyAny>,
+        server_turns: bool,
+    ) -> PyResult<()> {
+        crate::py_calls::check_pid()?;
+        let cx = crate::py_calls::entry_cx()?;
+        let history = history.try_iter().and_then(|items| {
+            items
+                .map(|item| {
+                    let item = item?;
+                    crate::generated::records::chat_items::chat_item_from_py(item.as_any())
+                })
+                .collect::<PyResult<Vec<_>>>()
+        })?;
+        crate::py_calls::detached(py, || <DecisionGuardrailImpl as ::lk_agents_abi::voice::guardrail::DecisionGuardrail>::transcribed(&self.0, cx, transcript_text, history, server_turns)).map_err(|e: ::lk_agents_abi::errors::Invalid| <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e))?;
+        Ok(())
+    }
+
+    #[pyo3(signature = (message, history, speech_id))]
+    fn observe(
+        &self,
+        py: Python<'_>,
+        message: Bound<'_, PyAny>,
+        history: Bound<'_, PyAny>,
+        speech_id: ::std::option::Option<::std::string::String>,
+    ) -> PyResult<()> {
+        crate::py_calls::check_pid()?;
+        let cx = crate::py_calls::entry_cx()?;
+        let message =
+            crate::generated::records::chat_items::chat_message_from_py(message.as_any())?;
+        let history = history.try_iter().and_then(|items| {
+            items
+                .map(|item| {
+                    let item = item?;
+                    crate::generated::records::chat_items::chat_item_from_py(item.as_any())
+                })
+                .collect::<PyResult<Vec<_>>>()
+        })?;
+        crate::py_calls::detached(py, || <DecisionGuardrailImpl as ::lk_agents_abi::voice::guardrail::DecisionGuardrail>::observe(&self.0, cx, message, history, speech_id)).map_err(|e: ::lk_agents_abi::errors::Invalid| <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e))?;
+        Ok(())
+    }
+
+    /// Freeze the current transcript for its recognition turn, or discard it.
+    #[pyo3(signature = (turn))]
+    fn end_turn(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = _extract_decision_guardrail_end_turn_turn)]
+        turn: DecisionGuardrailEndTurnTurnInput,
+    ) -> PyResult<()> {
+        crate::py_calls::check_pid()?;
+        crate::py_calls::detached(py, || {
+            <DecisionGuardrailImpl as ::lk_agents_abi::voice::guardrail::DecisionGuardrail>::end_turn(&self.0, turn)
+        });
+        Ok(())
+    }
+
+    #[pyo3(signature = (turn))]
+    fn discard(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = _extract_decision_guardrail_discard_turn)]
+        turn: DecisionGuardrailDiscardTurnInput,
+    ) -> PyResult<()> {
+        crate::py_calls::check_pid()?;
+        crate::py_calls::detached(py, || {
+            <DecisionGuardrailImpl as ::lk_agents_abi::voice::guardrail::DecisionGuardrail>::discard(
+                &self.0, turn,
+            )
+        });
+        Ok(())
+    }
+
+    #[pyo3(signature = (turn, history, message, tools, realtime))]
+    fn check<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = _extract_decision_guardrail_check_turn)]
+        turn: DecisionGuardrailCheckTurnInput,
+        history: Bound<'_, PyAny>,
+        message: Bound<'_, PyAny>,
+        tools: Bound<'_, PyAny>,
+        realtime: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let cx = crate::py_calls::entry_cx()?;
+        let history = history.try_iter().and_then(|items| {
+            items
+                .map(|item| {
+                    let item = item?;
+                    crate::generated::records::chat_items::chat_item_from_py(item.as_any())
+                })
+                .collect::<PyResult<Vec<_>>>()
+        })?;
+        let message =
+            crate::generated::records::chat_items::chat_message_from_py(message.as_any())?;
+        let tools = crate::generated::records::llm_fallback::host_tools_from_py(tools.as_any())?;
+        let realtime = realtime
+            .map(|v| crate::generated::records::realtime::realtime_capabilities_from_py(v.as_any()))
+            .transpose()?;
+        let this = ::std::sync::Arc::clone(&self.0);
+        crate::py_calls::future_into_py(py, async move {
+            let out = <DecisionGuardrailImpl as ::lk_agents_abi::voice::guardrail::DecisionGuardrail>::check(&this, cx, turn, history, message, tools, realtime)
+                .await;
+            Python::attach(|py| {
+                ::pyo3::IntoPyObjectExt::into_py_any(
+                    out.map(|value| {
+                        crate::generated::records::user_turn::guardrail_action_to_py(py, value)
+                    })
+                    .transpose()?,
+                    py,
+                )
+            })
+        })
+    }
+
+    fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let this = ::std::sync::Arc::clone(&self.0);
+        crate::py_calls::future_into_py(py, async move {
+            let () = <DecisionGuardrailImpl as ::lk_agents_abi::voice::guardrail::DecisionGuardrail>::aclose(&this, )
+                .await;
+            Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
+        })
+    }
+}
+
+// Wherever the host passes a `::lk_agents_abi::voice::session_effects::Guardrail`, an instance of this class is itself.
+inventory::submit! {
+    crate::py_objects::HostNative {
+        trait_id: || ::std::any::TypeId::of::<dyn ::lk_agents_abi::voice::session_effects::Guardrail>(),
+        read: |obj| match obj.cast::<DecisionGuardrail>() {
+            Ok(this) => {
+                let native: ::std::sync::Arc<dyn ::lk_agents_abi::voice::session_effects::Guardrail> = this.get().0.clone();
+                Ok(crate::py_objects::Taken::Native(::std::boxed::Box::new(native)))
+            }
+            Err(_) => Ok(crate::py_objects::Taken::Other),
+        },
+    }
+}
+
 // Declared in rust/crates/lk-agents-abi/src/voice/io.rs.
 type PlaybackTrackerImpl =
     <crate::generated::implementations::Selected as super::Implementations>::Playback;
@@ -3947,6 +4206,33 @@ impl VoiceSession {
         Ok(())
     }
 
+    /// Attach or detach a decision guardrail for subsequent turns.
+    #[pyo3(signature = (guardrail))]
+    fn set_guardrail(&self, py: Python<'_>, guardrail: Option<Bound<'_, PyAny>>) -> PyResult<()> {
+        crate::py_calls::check_pid()?;
+        let guardrail = guardrail
+            .map(|v| {
+                crate::py_objects::native::<dyn ::lk_agents_abi::voice::session_effects::Guardrail>(
+                    v.as_any(),
+                )
+                .and_then(|native| {
+                    native.ok_or_else(|| {
+                        ::pyo3::exceptions::PyTypeError::new_err(concat!(
+                            "guardrail",
+                            ": expected a native decision guardrail"
+                        ))
+                    })
+                })
+            })
+            .transpose()?;
+        crate::py_calls::detached(py, || {
+            <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::set_guardrail(
+                &self.0, guardrail,
+            )
+        });
+        Ok(())
+    }
+
     /// Internal turn reset: drop the open turn and everything accumulated for it.
     fn clear_user_turn(&self, py: Python<'_>) -> PyResult<()> {
         crate::py_calls::check_pid()?;
@@ -4092,15 +4378,21 @@ impl VoiceSession {
     }
 
     /// `VoiceSession.wait_for_idle()`: answers when the session is idle (no hold but `hold`).
-    #[pyo3(signature = (*, hold = None))]
+    #[pyo3(signature = (*, hold = None, origin = None))]
     fn wait_for_idle<'py>(
         &self,
         py: Python<'py>,
         #[pyo3(from_py_with = _extract_voice_session_wait_for_idle_hold)]
         hold: VoiceSessionWaitForIdleHoldInput,
+        origin: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::wait_for_idle(&self.0, hold)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let origin = origin
+            .map(|v| {
+                crate::generated::records::voice_session::voice_command_origin_from_py(v.as_any())
+            })
+            .transpose()?;
+        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::wait_for_idle(&self.0, hold, origin)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let () = call.await.map_err(|e: ::lk_agents_abi::voice::session::IdleRefused| <::lk_agents_abi::voice::session::IdleRefused as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
@@ -7422,6 +7714,140 @@ impl ::lk_agents_abi::voice::background_audio::FrameStream for FrameStreamProxy 
                 };
                 let o = out.value.bind(py);
                 let out = (context.as_ref().map(|context| out.returned_context(py, context)).transpose().and_then(|context| crate::py_calls::returning(context, || if o.is_none() { Ok(None) } else { (crate::generated::records::rtc_frames::audio_frame_from_py(o.as_any())).map(Some) }))).map_err(|e| <::lk_agents_abi::errors::ProviderError as crate::py_errors::FromHostErr>::from_host(py, &e))?;
+                Ok(out)
+            })
+        })
+    }
+}
+
+// Declared in rust/crates/lk-agents-abi/src/voice/guardrail.rs.
+
+/// [`::lk_agents_abi::voice::guardrail::GuardrailHandler`] over a host `livekit.agents.beta.guardrail._Handler`.
+#[derive(Clone)]
+pub struct GuardrailHandlerProxy {
+    host: crate::py_objects::HostObject,
+    /// The host's running loop and a copy of its context, captured when it was taken;
+    /// none when taken with no running loop: each call then runs in its driving operation's.
+    context: ::std::option::Option<::lk_agents_abi::utils::host_ref::HostRef>,
+}
+
+impl GuardrailHandlerProxy {
+    /// A registered native class as itself, any other host object behind this proxy.
+    pub fn from_host(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::std::sync::Arc<dyn ::lk_agents_abi::voice::guardrail::GuardrailHandler>> {
+        if let Some(native) = crate::py_objects::native::<
+            dyn ::lk_agents_abi::voice::guardrail::GuardrailHandler,
+        >(obj)?
+        {
+            return Ok(native);
+        }
+        Ok(::std::sync::Arc::new(Self::take(obj, None, true)?))
+    }
+
+    /// A host object a call returned, owned, its calls run in a copy of the context that call ran in.
+    pub fn in_context(
+        obj: &Bound<'_, PyAny>,
+        context: &::lk_agents_abi::utils::host_ref::HostRef,
+    ) -> PyResult<::std::sync::Arc<dyn ::lk_agents_abi::voice::guardrail::GuardrailHandler>> {
+        if let Some(native) = crate::py_objects::native::<
+            dyn ::lk_agents_abi::voice::guardrail::GuardrailHandler,
+        >(obj)?
+        {
+            return Ok(native);
+        }
+        Ok(::std::sync::Arc::new(Self::take(obj, Some(context), true)?))
+    }
+
+    /// A host object the core owns (`Box<dyn ..>`), always behind this proxy.
+    pub fn owned(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::std::boxed::Box<dyn ::lk_agents_abi::voice::guardrail::GuardrailHandler>> {
+        if crate::py_objects::native::<dyn ::lk_agents_abi::voice::guardrail::GuardrailHandler>(
+            obj,
+        )?
+        .is_some()
+        {
+            return Err(::pyo3::exceptions::PyTypeError::new_err(
+                "a native `GuardrailHandler` is shared, never handed over to be owned",
+            ));
+        }
+        Ok(::std::boxed::Box::new(Self::take(obj, None, true)?))
+    }
+
+    fn take(
+        obj: &Bound<'_, PyAny>,
+        context: ::std::option::Option<&::lk_agents_abi::utils::host_ref::HostRef>,
+        owned: bool,
+    ) -> PyResult<Self> {
+        let host = match owned {
+            true => crate::py_objects::HostObject::owned(obj),
+            false => crate::py_objects::HostObject::weak(obj)?,
+        };
+        let context = match context {
+            Some(context) => Some(::std::clone::Clone::clone(context)),
+            None => crate::py_calls::proxy_context(obj.py()),
+        };
+        Ok(GuardrailHandlerProxy { host, context })
+    }
+}
+
+impl ::lk_agents_abi::voice::guardrail::GuardrailHandler for GuardrailHandlerProxy {
+    fn decide<'a>(
+        &'a self,
+        cx: &::lk_agents_abi::telemetry::Cx,
+        event: ::lk_agents_abi::voice::guardrail::GuardrailResult,
+        request: &::lk_agents_abi::ChatRequest,
+        direct: bool,
+    ) -> ::lk_agents_abi::BoxFuture<
+        'a,
+        ::std::result::Result<
+            ::std::option::Option<::lk_agents_abi::voice::session_effects::GuardrailAction>,
+            ::lk_agents_abi::errors::HostError,
+        >,
+    > {
+        let host = ::std::clone::Clone::clone(&self.host);
+        let event_arg = event;
+        let request_arg = ::std::clone::Clone::clone(request);
+        let direct_arg = direct;
+        let started = ::lk_agents_runtime::host::call(
+            &crate::py_calls::Entry,
+            "GuardrailHandler._core_decide",
+            &crate::py_calls::calling_context(&self.context),
+            &[],
+            cx,
+            ::std::boxed::Box::new(move |py| {
+                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 3] = [
+                    crate::generated::records::guardrail::guardrail_result_to_py(py, event_arg)?,
+                    ::pyo3::Bound::new(
+                        py,
+                        crate::generated::llm::ChatRequest(::std::sync::Arc::new(request_arg)),
+                    )?
+                    .into_any(),
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(direct_arg, py)?,
+                ];
+                Ok((
+                    host.bind(py)?.getattr("_core_decide")?,
+                    ::pyo3::types::PyTuple::new(py, args)?,
+                    None,
+                ))
+            }),
+        );
+        let context = ::lk_agents_abi::agent::HostContext::host_context(
+            &crate::py_calls::calling_context(&self.context),
+        )
+        .cloned();
+        ::std::boxed::Box::pin(async move {
+            let out = started.await;
+            ::pyo3::Python::attach(|py| {
+                let out = match out {
+                    Ok(out) => out,
+                    Err(e) => {
+                        return Err(<::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(py, &e));
+                    }
+                };
+                let o = out.value.bind(py);
+                let out = (context.as_ref().map(|context| out.returned_context(py, context)).transpose().and_then(|context| crate::py_calls::returning(context, || if o.is_none() { Ok(None) } else { (crate::generated::records::user_turn::guardrail_action_from_py(o.as_any())).map(Some) }))).map_err(|e| <::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(py, &e))?;
                 Ok(out)
             })
         })
@@ -12788,7 +13214,8 @@ impl ::lk_agents_abi::voice::session_effects::SessionHooks for SessionHooksProxy
         agent: &::lk_agents_abi::HostRef,
         chat_ctx: ::std::vec::Vec<::lk_agents_abi::ChatItem>,
         new_transcript: &str,
-        transcript_confidence: f64,
+        turn: ::std::option::Option<u64>,
+        transcript_confidence: ::std::option::Option<f64>,
     ) -> ::lk_agents_abi::BoxFuture<
         'a,
         ::std::result::Result<
@@ -12800,6 +13227,7 @@ impl ::lk_agents_abi::voice::session_effects::SessionHooks for SessionHooksProxy
         let agent_arg = ::std::clone::Clone::clone(agent);
         let chat_ctx_arg = chat_ctx;
         let new_transcript_arg = new_transcript.to_owned();
+        let turn_arg = turn;
         let transcript_confidence_arg = transcript_confidence;
         let started = ::lk_agents_runtime::host::call(
             &crate::py_calls::Entry,
@@ -12808,7 +13236,7 @@ impl ::lk_agents_abi::voice::session_effects::SessionHooks for SessionHooksProxy
             &[],
             cx,
             ::std::boxed::Box::new(move |py| {
-                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 4] = [
+                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 5] = [
                     crate::py_objects::object_ref_to_py(py, agent_arg)?,
                     ::pyo3::types::PyList::new(
                         py,
@@ -12819,6 +13247,7 @@ impl ::lk_agents_abi::voice::session_effects::SessionHooks for SessionHooksProxy
                     )?
                     .into_any(),
                     ::pyo3::IntoPyObjectExt::into_bound_py_any(new_transcript_arg, py)?,
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(turn_arg, py)?,
                     ::pyo3::IntoPyObjectExt::into_bound_py_any(transcript_confidence_arg, py)?,
                 ];
                 Ok((

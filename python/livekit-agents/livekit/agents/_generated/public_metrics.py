@@ -6,6 +6,7 @@ from __future__ import annotations
 from .metrics import (
     AgentMetrics as AgentMetrics,
     AvatarMetrics as AvatarMetrics,
+    DecisionMetrics as DecisionMetrics,
     EOTInferenceMetrics as EOTInferenceMetrics,
     EOUMetrics as EOUMetrics,
     InterruptionMetrics as InterruptionMetrics,
@@ -28,5 +29,6 @@ __all__: list[str] = [
     "EOUMetrics",
     "RealtimeModelMetrics",
     "AvatarMetrics",
+    "DecisionMetrics",
     "AgentMetrics",
 ]

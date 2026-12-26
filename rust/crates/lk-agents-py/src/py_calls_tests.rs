@@ -241,6 +241,22 @@ mod cancellation {
             });
         }
 
+        fn queued_call(&self) -> (lk_agents_abi::HostRef, super::HostCall) {
+            let (context, globals) = Python::attach(|py| {
+                let globals = self.0.bind(py);
+                let pair = PyTuple::new(
+                    py,
+                    [globals.getattr("loop").unwrap(), globals.getattr("context").unwrap()],
+                )
+                .unwrap();
+                (crate::py_objects::retain(pair.into_any().unbind()), self.0.clone_ref(py))
+            });
+            let call: super::HostCall = Box::new(move |py| {
+                Ok((globals.bind(py).getattr("callback")?, PyTuple::empty(py), None))
+            });
+            (context, call)
+        }
+
         fn entered(&self) -> bool {
             Python::attach(|py| self.0.bind(py).getattr("entered").unwrap().is_truthy().unwrap())
         }
@@ -259,23 +275,8 @@ mod cancellation {
     #[test]
     fn cancelled_queued_call_never_enters_the_callback_when_the_loop_resumes() {
         let host = ManualLoop::new();
-        let (context, globals) = Python::attach(|py| {
-            let globals = host.0.bind(py);
-            let pair = PyTuple::new(
-                py,
-                [globals.getattr("loop").unwrap(), globals.getattr("context").unwrap()],
-            )
-            .unwrap();
-            (crate::py_objects::retain(pair.into_any().unbind()), host.0.clone_ref(py))
-        });
-        let mut call = super::Entry.enter(
-            &context,
-            None,
-            None,
-            Box::new(move |py| {
-                Ok((globals.bind(py).getattr("callback")?, PyTuple::empty(py), None))
-            }),
-        );
+        let (context, callback) = host.queued_call();
+        let mut call = super::Entry.enter(&context, None, None, callback);
         assert!(matches!(
             call.as_mut().poll(&mut Context::from_waker(Waker::noop())),
             Poll::Pending
@@ -283,6 +284,22 @@ mod cancellation {
         drop(call);
         host.tick();
         assert!(!host.entered(), "a cancelled queued call entered application code");
+    }
+
+    #[test]
+    fn a_queued_call_observes_cancellation_before_its_executor_wakes() {
+        let host = ManualLoop::new();
+        let (context, callback) = host.queued_call();
+        let signal = Arc::new(lk_agents_runtime::host::Cancellation::default());
+        let mut call =
+            super::Entry.enter_cancellable(&context, None, None, callback, signal.clone());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(call.as_mut().poll(&mut cx).is_pending());
+        signal.cancel();
+        // The host loop can run before the executor polls the cancelled future again.
+        host.tick();
+        assert!(!host.entered());
+        assert!(matches!(call.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
     }
 
     #[test]

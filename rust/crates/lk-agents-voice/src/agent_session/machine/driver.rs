@@ -895,6 +895,7 @@ pub struct InitialSession {
     pub output_nodes: crate::agent_session::OutputNodes,
     pub toolset: crate::tool_executor::Toolset,
     pub hook_bound: Option<Duration>,
+    pub checks_user_turn: bool,
     pub expressive: ExpressiveLayers,
     pub sinks: BTreeMap<AudioChannel, ResourceId>,
     pub video_instance: Option<lk_agents_abi::resources::VideoInputRef>,

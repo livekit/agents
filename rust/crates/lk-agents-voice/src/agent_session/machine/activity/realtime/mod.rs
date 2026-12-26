@@ -24,6 +24,8 @@ pub use realtime_state::response_id_of;
 use realtime_state::{Pending, Phase, Reuse, Route, Swap, bare_reply};
 pub use realtime_state::{RealtimeSessionState, Request, RequestKey, Settled};
 
+mod guardrail;
+pub(super) use guardrail::GuardedInput;
 mod model_swap;
 pub(crate) mod realtime_state;
 mod turn_detection;
@@ -246,9 +248,28 @@ impl VoiceDriver {
 
     /// Commits the input buffer when the server did not segment, and asks for the reply.
     pub(crate) fn realtime_user_turn(&mut self, now: Ts) -> Option<SpeechId> {
+        self.realtime_checked_turn(now, None)
+    }
+
+    pub(crate) fn realtime_checked_turn(
+        &mut self,
+        now: Ts,
+        steer: Option<&lk_agents_abi::voice::session_effects::GuardrailAction>,
+    ) -> Option<SpeechId> {
         let rt = self.activity.realtime_activity()?;
         let server_segments = rt.session.capabilities.turn_detection && !rt.turn_detection_disabled;
-        let request = Request::UserTurn { commit_audio: !server_segments };
+        let request = if let Some(steer) = steer {
+            if !server_segments {
+                self.rt_send(RealtimeCommand::CommitAudio(rt::CommitAudio {}));
+            }
+            Request::GenerateReply {
+                instructions: steer.instructions.clone(),
+                tool_choice: steer.tool_choice.clone(),
+                read_back: false,
+            }
+        } else {
+            Request::UserTurn { commit_audio: !server_segments }
+        };
         self.realtime_request(now, request, None, None, VoiceRunParticipation::Outside)
     }
 

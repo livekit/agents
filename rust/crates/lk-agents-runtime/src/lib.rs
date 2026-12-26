@@ -15,6 +15,7 @@ pub mod cores {
     pub use lk_agents_core::agent_authoring::{AgentConfig, ToolNames};
     pub use lk_agents_core::llm::chat_dict::ChatDict;
     pub use lk_agents_core::llm::ctx_diff::ChatDiffs;
+    pub use lk_agents_core::llm::decisions::Decisions;
     pub use lk_agents_core::llm::history::ChatPlans;
     pub use lk_agents_core::markup::{ProviderMarkup, SpeechMarkup};
     pub use lk_agents_core::metrics::provider::{LlmMetricState, ProviderMetrics, TtsMetricState};

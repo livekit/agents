@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import importlib.resources
 import time
+import weakref
 from collections.abc import (
     AsyncIterable,
     AsyncIterator,
@@ -509,6 +510,17 @@ def forward_session_events(
     )
 
 
+class _RealtimeTools:
+    """The provider can outlive the voice session. Neither needs to keep the other alive."""
+
+    def __init__(self, session: VoiceSession[Any]) -> None:
+        self.session = weakref.ref(session)
+
+    def __call__(self) -> list[Tool | Toolset]:
+        current = self.session()
+        return current._adapter._pool(current.current_agent) if current is not None else []
+
+
 class _DuplexSession:
     def __init__(
         self, session: llm.DuplexSession, tools: Callable[[], Sequence[Tool | Toolset]]
@@ -516,6 +528,8 @@ class _DuplexSession:
         from ._generated import realtime_wire
 
         self.plugin = session
+        if isinstance(tools, _RealtimeTools) and (voice := tools.session()) is not None:
+            voice._duplex_session = weakref.ref(session)
         self._tools = tools
         self.events: asyncio.Queue[Any] = asyncio.Queue()
         put = self.events.put_nowait

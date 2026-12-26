@@ -4,8 +4,12 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from . import gpt_live_types as gpt_live_types
     from .gpt_live_model import (
+        DecisionEventEnvelope,
+        DecisionsOptions,
+        DecisionsTrigger,
         GPTLiveDelegation,
         GPTLiveModel,
+        GPTLiveSession,
         GPTLiveVoices,
         GPTVoiceSession,
         ResponsesDelegationOptions,
@@ -56,7 +60,11 @@ _EXPORTS = {
     **{
         name: ("gpt_live_model", name)
         for name in (
+            "DecisionEventEnvelope",
+            "DecisionsOptions",
+            "DecisionsTrigger",
             "GPTLiveModel",
+            "GPTLiveSession",
             "GPTVoiceSession",
             "GPTLiveDelegation",
             "GPTLiveVoices",
@@ -98,7 +106,11 @@ __all__ = [
     "TruncationStrategy",
     "TurnDetection",
     "Voice",
+    "DecisionEventEnvelope",
+    "DecisionsOptions",
+    "DecisionsTrigger",
     "GPTLiveModel",
+    "GPTLiveSession",
     "GPTVoiceSession",
     "GPTLiveDelegation",
     "GPTLiveVoices",

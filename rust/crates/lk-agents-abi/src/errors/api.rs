@@ -163,8 +163,8 @@ pub enum Timeout {
     Total,
 }
 
-/// `body` stays on the Python object. The host class derives `retryable` from `kind`; a native
-/// error the core made final has that attribute cleared after construction.
+/// The host derives `retryable` from `kind`. A native error the core made final has that
+/// attribute cleared after construction.
 #[crate::host(error(
     by = kind,
     cause = cause,
@@ -173,12 +173,12 @@ pub enum Timeout {
         Api(class = "livekit.agents._bindings.APIError", kwargs(kind = error_kind, request_id)),
         Status(
             class = "livekit.agents._bindings.APIStatusError",
-            kwargs(kind = error_kind, status_code, request_id)
+            kwargs(kind = error_kind, status_code, request_id, body)
         ),
         // The reference detects cancellation as `APIStatusError` with status 499.
         Cancelled(
             class = "livekit.agents._bindings.APIStatusError",
-            kwargs(kind = error_kind, status_code, request_id)
+            kwargs(kind = error_kind, status_code, request_id, body)
         ),
         Connection(
             class = "livekit.agents._bindings.APIConnectionError",
@@ -198,6 +198,8 @@ pub struct ApiError {
     /// Whether the retry owner may try again: the kind's answer until the core made it final.
     pub retryable: bool,
     pub status_code: Option<i64>,
+    /// Optional status response exposed to the caller, separate from the displayed message.
+    pub body: Option<Box<serde_json::Value>>,
     pub request_id: Option<String>,
     /// [`ApiErrorKind::Timeout`] only.
     pub timeout: Option<Timeout>,
@@ -237,6 +239,7 @@ impl ApiError {
             message,
             retryable: error_kind.retryable(),
             status_code: None,
+            body: None,
             request_id: None,
             timeout: None,
             cause: None,

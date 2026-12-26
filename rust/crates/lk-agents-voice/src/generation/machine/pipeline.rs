@@ -88,7 +88,7 @@ impl ReplySource {
 
 pub enum ReplyStartupEvent {
     Begin { speech: SpeechId },
-    Planned(Option<super::PlannedReply>),
+    Planned(Option<Box<super::PlannedReply>>),
 }
 
 pub enum Execution {
@@ -111,11 +111,11 @@ impl ReplyContext {
                     spec: replan.spec,
                     tool_choice: self.tool_choice.clone(),
                 }),
-                None => ReplyStartupEffect::Run,
+                None => ReplyStartupEffect::Run(None),
             },
             ReplyStartupEvent::Planned(Some(planned)) => {
                 self.request = planned.request;
-                ReplyStartupEffect::Run
+                ReplyStartupEffect::Run(planned.input_check)
             }
             ReplyStartupEvent::Planned(None) => ReplyStartupEffect::Finished(Finished {
                 outcome: self.empty_outcome(now.wall, lk_agents_abi::unix_secs(now.wall), true),

@@ -6054,6 +6054,967 @@ pub mod dates {
     }
 }
 
+pub mod decision_request {
+    use pyo3::prelude::*;
+
+    // Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+    static DECISION_BATCH: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn decision_batch_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::llm::decisions::DecisionBatch> {
+        let py = obj.py();
+        if !obj.is_instance(DECISION_BATCH.import(
+            py,
+            "livekit.agents._generated.decision_request",
+            "DecisionBatch",
+        )?)? {
+            return Err(super::not_a(obj, "DecisionBatch"));
+        }
+        Ok(::lk_agents_abi::llm::decisions::DecisionBatch {
+            input: crate::py_values::attr_with(obj, "DecisionBatch", "input", |v| {
+                v.extract::<::std::string::String>()
+            })?,
+            decisions: crate::py_values::attr_with(obj, "DecisionBatch", "decisions", |v| {
+                v.cast::<::pyo3::types::PyDict>().map_err(::pyo3::PyErr::from).and_then(|dict| {
+                    dict.iter()
+                        .map(|(key, item)| {
+                            Ok((
+                                key.extract::<::std::string::String>()?,
+                                crate::generated::records::decisions::decision_from_py(
+                                    item.as_any(),
+                                )?,
+                            ))
+                        })
+                        .collect::<PyResult<::indexmap::IndexMap<_, _>>>()
+                })
+            })?,
+            audio: crate::py_values::attr_with(obj, "DecisionBatch", "audio", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (crate::generated::records::rtc_frames::audio_frame_from_py(v)).map(Some)
+                }
+            })?,
+            extra_headers: crate::py_values::attr_with(
+                obj,
+                "DecisionBatch",
+                "extra_headers",
+                |v| {
+                    v.cast::<::pyo3::types::PyDict>().map_err(::pyo3::PyErr::from).and_then(
+                        |dict| {
+                            dict.iter()
+                                .map(|(key, item)| {
+                                    Ok((
+                                        key.extract::<::std::string::String>()?,
+                                        item.extract::<::std::string::String>()?,
+                                    ))
+                                })
+                                .collect::<PyResult<::indexmap::IndexMap<_, _>>>()
+                        },
+                    )
+                },
+            )?,
+        })
+    }
+
+    pub fn decision_batch_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::llm::decisions::DecisionBatch,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::llm::decisions::DecisionBatch {
+            input,
+            decisions,
+            audio,
+            extra_headers,
+        } = value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item("input", ::pyo3::IntoPyObjectExt::into_bound_py_any(input, py)?)?;
+        kwargs.set_item("decisions", {
+            let d = ::pyo3::types::PyDict::new(py);
+            for (k, x) in decisions {
+                d.set_item(
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(k, py)?,
+                    crate::generated::records::decisions::decision_to_py(py, x)?,
+                )?;
+            }
+            d.into_any()
+        })?;
+        kwargs.set_item(
+            "audio",
+            match audio {
+                None => py.None().into_bound(py),
+                Some(x) => crate::generated::records::rtc_frames::audio_frame_to_py(py, x)?,
+            },
+        )?;
+        kwargs.set_item("extra_headers", {
+            let d = ::pyo3::types::PyDict::new(py);
+            for (k, x) in extra_headers {
+                d.set_item(
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(k, py)?,
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+                )?;
+            }
+            d.into_any()
+        })?;
+        crate::py_calls::call(
+            DECISION_BATCH
+                .import(py, "livekit.agents._generated.decision_request", "DecisionBatch")?
+                .as_any(),
+            (),
+            Some(&kwargs),
+        )
+    }
+}
+
+pub mod decisions {
+    use pyo3::prelude::*;
+
+    // Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+
+    pub fn decision_kind_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::llm::decisions::DecisionKind> {
+        let value = obj.extract::<::pyo3::pybacked::PyBackedStr>()?;
+        match &*value {
+            "probability" => Ok(::lk_agents_abi::llm::decisions::DecisionKind::Probability),
+            "choice" => Ok(::lk_agents_abi::llm::decisions::DecisionKind::Choice),
+            "score" => Ok(::lk_agents_abi::llm::decisions::DecisionKind::Score),
+            other => Err(::pyo3::exceptions::PyValueError::new_err(format!(
+                "DecisionKind: {other:?} is not one of 'probability', 'choice', 'score'"
+            ))),
+        }
+    }
+
+    pub fn decision_kind_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::llm::decisions::DecisionKind,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let value = match value {
+            ::lk_agents_abi::llm::decisions::DecisionKind::Probability => "probability",
+            ::lk_agents_abi::llm::decisions::DecisionKind::Choice => "choice",
+            ::lk_agents_abi::llm::decisions::DecisionKind::Score => "score",
+        };
+        ::pyo3::PyResult::Ok(::pyo3::types::PyString::new(py, value).into_any())
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+    static PROBABILITY: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn probability_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::llm::decisions::Probability> {
+        let py = obj.py();
+        if !obj.is_instance(PROBABILITY.import(
+            py,
+            "livekit.agents._generated.decisions",
+            "Probability",
+        )?)? {
+            return Err(super::not_a(obj, "Probability"));
+        }
+        Ok(::lk_agents_abi::llm::decisions::Probability {
+            prompt: crate::py_values::attr_with(obj, "Probability", "prompt", |v| {
+                v.extract::<::std::string::String>()
+            })?,
+        })
+    }
+
+    pub fn probability_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::llm::decisions::Probability,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::llm::decisions::Probability { prompt } = value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item("prompt", ::pyo3::IntoPyObjectExt::into_bound_py_any(prompt, py)?)?;
+        crate::py_calls::call(
+            PROBABILITY.import(py, "livekit.agents._generated.decisions", "Probability")?.as_any(),
+            (),
+            Some(&kwargs),
+        )
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+    static CHOICE: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn choice_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::llm::decisions::Choice> {
+        let py = obj.py();
+        if !obj.is_instance(CHOICE.import(
+            py,
+            "livekit.agents._generated.decisions",
+            "Choice",
+        )?)? {
+            return Err(super::not_a(obj, "Choice"));
+        }
+        Ok(::lk_agents_abi::llm::decisions::Choice {
+            prompt: crate::py_values::attr_with(obj, "Choice", "prompt", |v| {
+                v.extract::<::std::string::String>()
+            })?,
+            options: crate::py_values::attr_with(obj, "Choice", "options", |v| {
+                v.cast::<::pyo3::types::PyDict>().map_err(::pyo3::PyErr::from).and_then(|dict| {
+                    dict.iter()
+                        .map(|(key, item)| {
+                            Ok((
+                                key.extract::<::std::string::String>()?,
+                                item.extract::<::std::string::String>()?,
+                            ))
+                        })
+                        .collect::<PyResult<::indexmap::IndexMap<_, _>>>()
+                })
+            })?,
+        })
+    }
+
+    pub fn choice_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::llm::decisions::Choice,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::llm::decisions::Choice { prompt, options } = value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item("prompt", ::pyo3::IntoPyObjectExt::into_bound_py_any(prompt, py)?)?;
+        kwargs.set_item("options", {
+            let d = ::pyo3::types::PyDict::new(py);
+            for (k, x) in options {
+                d.set_item(
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(k, py)?,
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+                )?;
+            }
+            d.into_any()
+        })?;
+        crate::py_calls::call(
+            CHOICE.import(py, "livekit.agents._generated.decisions", "Choice")?.as_any(),
+            (),
+            Some(&kwargs),
+        )
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+    static SCORE: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn score_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::llm::decisions::Score> {
+        let py = obj.py();
+        if !obj.is_instance(SCORE.import(py, "livekit.agents._generated.decisions", "Score")?)? {
+            return Err(super::not_a(obj, "Score"));
+        }
+        Ok(::lk_agents_abi::llm::decisions::Score {
+            prompt: crate::py_values::attr_with(obj, "Score", "prompt", |v| {
+                v.extract::<::std::string::String>()
+            })?,
+            levels: crate::py_values::attr_with(obj, "Score", "levels", |v| {
+                if v.is_instance_of::<::pyo3::types::PyList>()
+                    || v.is_instance_of::<::pyo3::types::PyTuple>()
+                {
+                    v.try_iter()?
+                        .map(|item| {
+                            let item = &item?;
+                            item.extract::<::std::string::String>()
+                        })
+                        .collect::<PyResult<Vec<_>>>()
+                } else {
+                    Err(::pyo3::exceptions::PyTypeError::new_err(
+                        "Score.levels: expected a list or tuple",
+                    ))
+                }
+            })?,
+        })
+    }
+
+    pub fn score_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::llm::decisions::Score,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::llm::decisions::Score { prompt, levels } = value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item("prompt", ::pyo3::IntoPyObjectExt::into_bound_py_any(prompt, py)?)?;
+        kwargs.set_item(
+            "levels",
+            ::pyo3::types::PyList::new(
+                py,
+                levels
+                    .into_iter()
+                    .map(|x| ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py))
+                    .collect::<PyResult<Vec<_>>>()?,
+            )?
+            .into_any(),
+        )?;
+        crate::py_calls::call(
+            SCORE.import(py, "livekit.agents._generated.decisions", "Score")?.as_any(),
+            (),
+            Some(&kwargs),
+        )
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+    static DECISION__PROBABILITY: ::pyo3::sync::PyOnceLock<Py<PyAny>> =
+        ::pyo3::sync::PyOnceLock::new();
+    static DECISION__CHOICE: ::pyo3::sync::PyOnceLock<Py<PyAny>> = ::pyo3::sync::PyOnceLock::new();
+    static DECISION__SCORE: ::pyo3::sync::PyOnceLock<Py<PyAny>> = ::pyo3::sync::PyOnceLock::new();
+
+    pub fn decision_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::llm::decisions::Decision> {
+        if obj.is_instance(
+            DECISION__PROBABILITY
+                .get_or_try_init(obj.py(), || {
+                    PyResult::Ok(
+                        obj.py()
+                            .import("livekit.agents._generated.decisions")?
+                            .getattr("Probability")?
+                            .unbind(),
+                    )
+                })?
+                .bind(obj.py()),
+        )? {
+            return Ok(::lk_agents_abi::llm::decisions::Decision::Probability(
+                crate::generated::records::decisions::probability_from_py(obj)?,
+            ));
+        }
+        if obj.is_instance(
+            DECISION__CHOICE
+                .get_or_try_init(obj.py(), || {
+                    PyResult::Ok(
+                        obj.py()
+                            .import("livekit.agents._generated.decisions")?
+                            .getattr("Choice")?
+                            .unbind(),
+                    )
+                })?
+                .bind(obj.py()),
+        )? {
+            return Ok(::lk_agents_abi::llm::decisions::Decision::Choice(
+                crate::generated::records::decisions::choice_from_py(obj)?,
+            ));
+        }
+        if obj.is_instance(
+            DECISION__SCORE
+                .get_or_try_init(obj.py(), || {
+                    PyResult::Ok(
+                        obj.py()
+                            .import("livekit.agents._generated.decisions")?
+                            .getattr("Score")?
+                            .unbind(),
+                    )
+                })?
+                .bind(obj.py()),
+        )? {
+            return Ok(::lk_agents_abi::llm::decisions::Decision::Score(
+                crate::generated::records::decisions::score_from_py(obj)?,
+            ));
+        }
+        Err(super::not_a(obj, "Decision"))
+    }
+
+    pub fn decision_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::llm::decisions::Decision,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        Ok(match value {
+            ::lk_agents_abi::llm::decisions::Decision::Probability(x) => {
+                crate::generated::records::decisions::probability_to_py(py, x)?
+            }
+            ::lk_agents_abi::llm::decisions::Decision::Choice(x) => {
+                crate::generated::records::decisions::choice_to_py(py, x)?
+            }
+            ::lk_agents_abi::llm::decisions::Decision::Score(x) => {
+                crate::generated::records::decisions::score_to_py(py, x)?
+            }
+        })
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+    static PROBABILITY_RESULT: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn probability_result_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::llm::decisions::ProbabilityResult> {
+        let py = obj.py();
+        if !obj.is_instance(PROBABILITY_RESULT.import(
+            py,
+            "livekit.agents._generated.decisions",
+            "ProbabilityResult",
+        )?)? {
+            return Err(super::not_a(obj, "ProbabilityResult"));
+        }
+        Ok(::lk_agents_abi::llm::decisions::ProbabilityResult {
+            value: crate::py_values::attr_with(obj, "ProbabilityResult", "value", |v| {
+                crate::py_values::number_from_py::<f64>(v, "ProbabilityResult.value")
+            })?,
+            provider_data: crate::py_values::attr_with(
+                obj,
+                "ProbabilityResult",
+                "provider_data",
+                |v| match crate::py_values::value_from_py(v, "ProbabilityResult.provider_data")? {
+                    ::serde_json::Value::Object(map) => Ok(map),
+                    _ => Err(::pyo3::exceptions::PyTypeError::new_err(
+                        "ProbabilityResult.provider_data: expected a dict",
+                    )),
+                },
+            )?,
+        })
+    }
+
+    pub fn probability_result_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::llm::decisions::ProbabilityResult,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::llm::decisions::ProbabilityResult { value, provider_data } = value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item("value", ::pyo3::IntoPyObjectExt::into_bound_py_any(value, py)?)?;
+        kwargs.set_item(
+            "provider_data",
+            crate::py_values::extra_to_py(py, &provider_data)?.into_any(),
+        )?;
+        crate::py_calls::call(
+            PROBABILITY_RESULT
+                .import(py, "livekit.agents._generated.decisions", "ProbabilityResult")?
+                .as_any(),
+            (),
+            Some(&kwargs),
+        )
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+    static CHOICE_RESULT: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn choice_result_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::llm::decisions::ChoiceResult> {
+        let py = obj.py();
+        if !obj.is_instance(CHOICE_RESULT.import(
+            py,
+            "livekit.agents._generated.decisions",
+            "ChoiceResult",
+        )?)? {
+            return Err(super::not_a(obj, "ChoiceResult"));
+        }
+        Ok(::lk_agents_abi::llm::decisions::ChoiceResult {
+            value: crate::py_values::attr_with(obj, "ChoiceResult", "value", |v| {
+                v.extract::<::std::string::String>()
+            })?,
+            probabilities: crate::py_values::attr_with(
+                obj,
+                "ChoiceResult",
+                "probabilities",
+                |v| {
+                    if v.is_none() {
+                        Ok(None)
+                    } else {
+                        (v.cast::<::pyo3::types::PyDict>().map_err(::pyo3::PyErr::from).and_then(
+                            |dict| {
+                                dict.iter()
+                                    .map(|(key, item)| {
+                                        Ok((
+                                            key.extract::<::std::string::String>()?,
+                                            crate::py_values::number_from_py::<f64>(
+                                                item.as_any(),
+                                                "ChoiceResult.probabilities",
+                                            )?,
+                                        ))
+                                    })
+                                    .collect::<PyResult<::indexmap::IndexMap<_, _>>>()
+                            },
+                        ))
+                        .map(Some)
+                    }
+                },
+            )?,
+            provider_data: crate::py_values::attr_with(
+                obj,
+                "ChoiceResult",
+                "provider_data",
+                |v| match crate::py_values::value_from_py(v, "ChoiceResult.provider_data")? {
+                    ::serde_json::Value::Object(map) => Ok(map),
+                    _ => Err(::pyo3::exceptions::PyTypeError::new_err(
+                        "ChoiceResult.provider_data: expected a dict",
+                    )),
+                },
+            )?,
+        })
+    }
+
+    pub fn choice_result_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::llm::decisions::ChoiceResult,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::llm::decisions::ChoiceResult { value, probabilities, provider_data } =
+            value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item("value", ::pyo3::IntoPyObjectExt::into_bound_py_any(value, py)?)?;
+        kwargs.set_item(
+            "probabilities",
+            match probabilities {
+                None => py.None().into_bound(py),
+                Some(x) => {
+                    let d = ::pyo3::types::PyDict::new(py);
+                    for (k, x) in x {
+                        d.set_item(
+                            ::pyo3::IntoPyObjectExt::into_bound_py_any(k, py)?,
+                            ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+                        )?;
+                    }
+                    d.into_any()
+                }
+            },
+        )?;
+        kwargs.set_item(
+            "provider_data",
+            crate::py_values::extra_to_py(py, &provider_data)?.into_any(),
+        )?;
+        crate::py_calls::call(
+            CHOICE_RESULT
+                .import(py, "livekit.agents._generated.decisions", "ChoiceResult")?
+                .as_any(),
+            (),
+            Some(&kwargs),
+        )
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+    static SCORE_RESULT: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn score_result_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::llm::decisions::ScoreResult> {
+        let py = obj.py();
+        if !obj.is_instance(SCORE_RESULT.import(
+            py,
+            "livekit.agents._generated.decisions",
+            "ScoreResult",
+        )?)? {
+            return Err(super::not_a(obj, "ScoreResult"));
+        }
+        Ok(::lk_agents_abi::llm::decisions::ScoreResult {
+            value: crate::py_values::attr_with(obj, "ScoreResult", "value", |v| {
+                crate::py_values::number_from_py::<f64>(v, "ScoreResult.value")
+            })?,
+            probabilities: crate::py_values::attr_with(obj, "ScoreResult", "probabilities", |v| {
+                v.cast::<::pyo3::types::PyDict>()?
+                    .iter()
+                    .map(|(key, item)| {
+                        let (key, item) = (&key, &item);
+                        Ok((
+                            crate::py_values::number_from_py::<i64>(
+                                key,
+                                "ScoreResult.probabilities",
+                            )?,
+                            crate::py_values::number_from_py::<f64>(
+                                item,
+                                "ScoreResult.probabilities",
+                            )?,
+                        ))
+                    })
+                    .collect::<PyResult<::std::collections::BTreeMap<_, _>>>()
+            })?,
+            levels: crate::py_values::attr_with(obj, "ScoreResult", "levels", |v| {
+                if v.is_instance_of::<::pyo3::types::PyList>()
+                    || v.is_instance_of::<::pyo3::types::PyTuple>()
+                {
+                    v.try_iter()?
+                        .map(|item| {
+                            let item = &item?;
+                            item.extract::<::std::string::String>()
+                        })
+                        .collect::<PyResult<Vec<_>>>()
+                } else {
+                    Err(::pyo3::exceptions::PyTypeError::new_err(
+                        "ScoreResult.levels: expected a list or tuple",
+                    ))
+                }
+            })?,
+            provider_data: crate::py_values::attr_with(obj, "ScoreResult", "provider_data", |v| {
+                match crate::py_values::value_from_py(v, "ScoreResult.provider_data")? {
+                    ::serde_json::Value::Object(map) => Ok(map),
+                    _ => Err(::pyo3::exceptions::PyTypeError::new_err(
+                        "ScoreResult.provider_data: expected a dict",
+                    )),
+                }
+            })?,
+        })
+    }
+
+    pub fn score_result_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::llm::decisions::ScoreResult,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::llm::decisions::ScoreResult {
+            value,
+            probabilities,
+            levels,
+            provider_data,
+        } = value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item("value", ::pyo3::IntoPyObjectExt::into_bound_py_any(value, py)?)?;
+        kwargs.set_item("probabilities", {
+            let d = ::pyo3::types::PyDict::new(py);
+            for (k, x) in probabilities {
+                d.set_item(
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(k, py)?,
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+                )?;
+            }
+            d.into_any()
+        })?;
+        kwargs.set_item(
+            "levels",
+            ::pyo3::types::PyList::new(
+                py,
+                levels
+                    .into_iter()
+                    .map(|x| ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py))
+                    .collect::<PyResult<Vec<_>>>()?,
+            )?
+            .into_any(),
+        )?;
+        kwargs.set_item(
+            "provider_data",
+            crate::py_values::extra_to_py(py, &provider_data)?.into_any(),
+        )?;
+        crate::py_calls::call(
+            SCORE_RESULT.import(py, "livekit.agents._generated.decisions", "ScoreResult")?.as_any(),
+            (),
+            Some(&kwargs),
+        )
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+    static DECISION_RESULT__PROBABILITY_RESULT: ::pyo3::sync::PyOnceLock<Py<PyAny>> =
+        ::pyo3::sync::PyOnceLock::new();
+    static DECISION_RESULT__CHOICE_RESULT: ::pyo3::sync::PyOnceLock<Py<PyAny>> =
+        ::pyo3::sync::PyOnceLock::new();
+    static DECISION_RESULT__SCORE_RESULT: ::pyo3::sync::PyOnceLock<Py<PyAny>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn decision_result_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::llm::decisions::DecisionResult> {
+        if obj.is_instance(
+            DECISION_RESULT__PROBABILITY_RESULT
+                .get_or_try_init(obj.py(), || {
+                    PyResult::Ok(
+                        obj.py()
+                            .import("livekit.agents._generated.decisions")?
+                            .getattr("ProbabilityResult")?
+                            .unbind(),
+                    )
+                })?
+                .bind(obj.py()),
+        )? {
+            return Ok(::lk_agents_abi::llm::decisions::DecisionResult::Probability(
+                crate::generated::records::decisions::probability_result_from_py(obj)?,
+            ));
+        }
+        if obj.is_instance(
+            DECISION_RESULT__CHOICE_RESULT
+                .get_or_try_init(obj.py(), || {
+                    PyResult::Ok(
+                        obj.py()
+                            .import("livekit.agents._generated.decisions")?
+                            .getattr("ChoiceResult")?
+                            .unbind(),
+                    )
+                })?
+                .bind(obj.py()),
+        )? {
+            return Ok(::lk_agents_abi::llm::decisions::DecisionResult::Choice(
+                crate::generated::records::decisions::choice_result_from_py(obj)?,
+            ));
+        }
+        if obj.is_instance(
+            DECISION_RESULT__SCORE_RESULT
+                .get_or_try_init(obj.py(), || {
+                    PyResult::Ok(
+                        obj.py()
+                            .import("livekit.agents._generated.decisions")?
+                            .getattr("ScoreResult")?
+                            .unbind(),
+                    )
+                })?
+                .bind(obj.py()),
+        )? {
+            return Ok(::lk_agents_abi::llm::decisions::DecisionResult::Score(
+                crate::generated::records::decisions::score_result_from_py(obj)?,
+            ));
+        }
+        Err(super::not_a(obj, "DecisionResult"))
+    }
+
+    pub fn decision_result_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::llm::decisions::DecisionResult,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        Ok(match value {
+            ::lk_agents_abi::llm::decisions::DecisionResult::Probability(x) => {
+                crate::generated::records::decisions::probability_result_to_py(py, x)?
+            }
+            ::lk_agents_abi::llm::decisions::DecisionResult::Choice(x) => {
+                crate::generated::records::decisions::choice_result_to_py(py, x)?
+            }
+            ::lk_agents_abi::llm::decisions::DecisionResult::Score(x) => {
+                crate::generated::records::decisions::score_result_to_py(py, x)?
+            }
+        })
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+    static DECISION_RESPONSE: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn decision_response_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::llm::decisions::DecisionResponse> {
+        let py = obj.py();
+        if !obj.is_instance(DECISION_RESPONSE.import(
+            py,
+            "livekit.agents._generated.decisions",
+            "DecisionResponse",
+        )?)? {
+            return Err(super::not_a(obj, "DecisionResponse"));
+        }
+        Ok(::lk_agents_abi::llm::decisions::DecisionResponse {
+            results: crate::py_values::attr_with(obj, "DecisionResponse", "results", |v| {
+                v.cast::<::pyo3::types::PyDict>().map_err(::pyo3::PyErr::from).and_then(|dict| {
+                    dict.iter()
+                        .map(|(key, item)| {
+                            Ok((
+                                key.extract::<::std::string::String>()?,
+                                crate::generated::records::decisions::decision_result_from_py(
+                                    item.as_any(),
+                                )?,
+                            ))
+                        })
+                        .collect::<PyResult<::indexmap::IndexMap<_, _>>>()
+                })
+            })?,
+            errors: crate::py_values::attr_with(obj, "DecisionResponse", "errors", |v| {
+                v.cast::<::pyo3::types::PyDict>().map_err(::pyo3::PyErr::from).and_then(|dict| {
+                    dict.iter()
+                        .map(|(key, item)| {
+                            Ok((
+                                key.extract::<::std::string::String>()?,
+                                item.extract::<::std::string::String>()?,
+                            ))
+                        })
+                        .collect::<PyResult<::indexmap::IndexMap<_, _>>>()
+                })
+            })?,
+            model: crate::py_values::attr_with(obj, "DecisionResponse", "model", |v| {
+                v.extract::<::std::string::String>()
+            })?,
+            provider: crate::py_values::attr_with(obj, "DecisionResponse", "provider", |v| {
+                v.extract::<::std::string::String>()
+            })?,
+            request_id: crate::py_values::attr_with(obj, "DecisionResponse", "request_id", |v| {
+                v.extract::<::std::string::String>()
+            })?,
+            input_tokens: crate::py_values::attr_with(
+                obj,
+                "DecisionResponse",
+                "input_tokens",
+                |v| {
+                    if v.is_none() {
+                        Ok(None)
+                    } else {
+                        (crate::py_values::number_from_py::<u64>(
+                            v,
+                            "DecisionResponse.input_tokens",
+                        ))
+                        .map(Some)
+                    }
+                },
+            )?,
+            output_tokens: crate::py_values::attr_with(
+                obj,
+                "DecisionResponse",
+                "output_tokens",
+                |v| {
+                    if v.is_none() {
+                        Ok(None)
+                    } else {
+                        (crate::py_values::number_from_py::<u64>(
+                            v,
+                            "DecisionResponse.output_tokens",
+                        ))
+                        .map(Some)
+                    }
+                },
+            )?,
+        })
+    }
+
+    pub fn decision_response_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::llm::decisions::DecisionResponse,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::llm::decisions::DecisionResponse {
+            results,
+            errors,
+            model,
+            provider,
+            request_id,
+            input_tokens,
+            output_tokens,
+        } = value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item("results", {
+            let d = ::pyo3::types::PyDict::new(py);
+            for (k, x) in results {
+                d.set_item(
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(k, py)?,
+                    crate::generated::records::decisions::decision_result_to_py(py, x)?,
+                )?;
+            }
+            d.into_any()
+        })?;
+        kwargs.set_item("errors", {
+            let d = ::pyo3::types::PyDict::new(py);
+            for (k, x) in errors {
+                d.set_item(
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(k, py)?,
+                    ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+                )?;
+            }
+            d.into_any()
+        })?;
+        kwargs.set_item("model", ::pyo3::IntoPyObjectExt::into_bound_py_any(model, py)?)?;
+        kwargs.set_item("provider", ::pyo3::IntoPyObjectExt::into_bound_py_any(provider, py)?)?;
+        kwargs
+            .set_item("request_id", ::pyo3::IntoPyObjectExt::into_bound_py_any(request_id, py)?)?;
+        kwargs.set_item(
+            "input_tokens",
+            match input_tokens {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        kwargs.set_item(
+            "output_tokens",
+            match output_tokens {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        crate::py_calls::call(
+            DECISION_RESPONSE
+                .import(py, "livekit.agents._generated.decisions", "DecisionResponse")?
+                .as_any(),
+            (),
+            Some(&kwargs),
+        )
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+    static DECISION_CAPABILITIES: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn decision_capabilities_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::llm::decisions::DecisionCapabilities> {
+        let py = obj.py();
+        if !obj.is_instance(DECISION_CAPABILITIES.import(
+            py,
+            "livekit.agents._generated.decisions",
+            "DecisionCapabilities",
+        )?)? {
+            return Err(super::not_a(obj, "DecisionCapabilities"));
+        }
+        Ok(::lk_agents_abi::llm::decisions::DecisionCapabilities {
+            decision_kinds: crate::py_values::attr_with(
+                obj,
+                "DecisionCapabilities",
+                "decision_kinds",
+                |v| {
+                    if v.is_instance_of::<::pyo3::types::PyList>()
+                        || v.is_instance_of::<::pyo3::types::PyTuple>()
+                    {
+                        v.try_iter()?
+                            .map(|item| {
+                                let item = &item?;
+                                crate::generated::records::decisions::decision_kind_from_py(item)
+                            })
+                            .collect::<PyResult<Vec<_>>>()
+                    } else {
+                        Err(::pyo3::exceptions::PyTypeError::new_err(
+                            "DecisionCapabilities.decision_kinds: expected a list or tuple",
+                        ))
+                    }
+                },
+            )?,
+            input_modalities: crate::py_values::attr_with(
+                obj,
+                "DecisionCapabilities",
+                "input_modalities",
+                |v| {
+                    if v.is_instance_of::<::pyo3::types::PyList>()
+                        || v.is_instance_of::<::pyo3::types::PyTuple>()
+                    {
+                        v.try_iter()?
+                            .map(|item| {
+                                let item = &item?;
+                                item.extract::<::std::string::String>()
+                            })
+                            .collect::<PyResult<Vec<_>>>()
+                    } else {
+                        Err(::pyo3::exceptions::PyTypeError::new_err(
+                            "DecisionCapabilities.input_modalities: expected a list or tuple",
+                        ))
+                    }
+                },
+            )?,
+        })
+    }
+
+    pub fn decision_capabilities_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::llm::decisions::DecisionCapabilities,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::llm::decisions::DecisionCapabilities {
+            decision_kinds,
+            input_modalities,
+        } = value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item(
+            "decision_kinds",
+            ::pyo3::types::PyList::new(
+                py,
+                decision_kinds
+                    .into_iter()
+                    .map(|x| crate::generated::records::decisions::decision_kind_to_py(py, x))
+                    .collect::<PyResult<Vec<_>>>()?,
+            )?
+            .into_any(),
+        )?;
+        kwargs.set_item(
+            "input_modalities",
+            ::pyo3::types::PyList::new(
+                py,
+                input_modalities
+                    .into_iter()
+                    .map(|x| ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py))
+                    .collect::<PyResult<Vec<_>>>()?,
+            )?
+            .into_any(),
+        )?;
+        crate::py_calls::call(
+            DECISION_CAPABILITIES
+                .import(py, "livekit.agents._generated.decisions", "DecisionCapabilities")?
+                .as_any(),
+            (),
+            Some(&kwargs),
+        )
+    }
+}
+
 pub mod delegation {
     use pyo3::prelude::*;
 
@@ -8446,6 +9407,204 @@ pub mod expressive {
                 _ => None,
             },
         })
+    }
+}
+
+pub mod guardrail {
+    use pyo3::prelude::*;
+
+    // Declared in rust/crates/lk-agents-abi/src/voice/guardrail.rs.
+
+    pub fn guardrail_hook_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::voice::guardrail::GuardrailHook> {
+        let value = obj.extract::<::pyo3::pybacked::PyBackedStr>()?;
+        match &*value {
+            "user_turn" => Ok(::lk_agents_abi::voice::guardrail::GuardrailHook::UserTurn),
+            "agent_sentence" => Ok(::lk_agents_abi::voice::guardrail::GuardrailHook::AgentSentence),
+            "agent_turn" => Ok(::lk_agents_abi::voice::guardrail::GuardrailHook::AgentTurn),
+            other => Err(::pyo3::exceptions::PyValueError::new_err(format!(
+                "GuardrailHook: {other:?} is not one of 'user_turn', 'agent_sentence', 'agent_turn'"
+            ))),
+        }
+    }
+
+    pub fn guardrail_hook_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::voice::guardrail::GuardrailHook,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let value = match value {
+            ::lk_agents_abi::voice::guardrail::GuardrailHook::UserTurn => "user_turn",
+            ::lk_agents_abi::voice::guardrail::GuardrailHook::AgentSentence => "agent_sentence",
+            ::lk_agents_abi::voice::guardrail::GuardrailHook::AgentTurn => "agent_turn",
+        };
+        ::pyo3::PyResult::Ok(::pyo3::types::PyString::new(py, value).into_any())
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/voice/guardrail.rs.
+    static GUARDRAIL_CHECK: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn guardrail_check_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::voice::guardrail::GuardrailCheck> {
+        let py = obj.py();
+        if !obj.is_instance(GUARDRAIL_CHECK.import(
+            py,
+            "livekit.agents._generated.guardrail",
+            "GuardrailCheck",
+        )?)? {
+            return Err(super::not_a(obj, "GuardrailCheck"));
+        }
+        Ok(::lk_agents_abi::voice::guardrail::GuardrailCheck {
+            handler: crate::py_values::attr_with(obj, "GuardrailCheck", "handler", |v| {
+                v.extract::<::std::string::String>()
+            })?,
+            hook: crate::py_values::attr_with(obj, "GuardrailCheck", "hook", |v| {
+                crate::generated::records::guardrail::guardrail_hook_from_py(v)
+            })?,
+            decisions: crate::py_values::attr_with(obj, "GuardrailCheck", "decisions", |v| {
+                v.cast::<::pyo3::types::PyDict>().map_err(::pyo3::PyErr::from).and_then(|dict| {
+                    dict.iter()
+                        .map(|(key, item)| {
+                            Ok((
+                                key.extract::<::std::string::String>()?,
+                                crate::generated::records::decisions::decision_from_py(
+                                    item.as_any(),
+                                )?,
+                            ))
+                        })
+                        .collect::<PyResult<::indexmap::IndexMap<_, _>>>()
+                })
+            })?,
+            history: crate::py_values::attr_with(obj, "GuardrailCheck", "history", |v| {
+                v.extract::<bool>()
+            })?,
+            timeout: crate::py_values::attr_with(obj, "GuardrailCheck", "timeout", |v| {
+                crate::py_values::number_from_py::<f64>(v, "GuardrailCheck.timeout")
+            })?,
+            block_on_error: crate::py_values::attr_with(
+                obj,
+                "GuardrailCheck",
+                "block_on_error",
+                |v| v.extract::<bool>(),
+            )?,
+            eager: crate::py_values::attr_with(obj, "GuardrailCheck", "eager", |v| {
+                v.extract::<bool>()
+            })?,
+            enabled: crate::py_values::attr_with(obj, "GuardrailCheck", "enabled", |v| {
+                v.extract::<bool>()
+            })?,
+        })
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/voice/guardrail.rs.
+    static GUARDRAIL_UPDATE: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn guardrail_update_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::voice::guardrail::GuardrailUpdate> {
+        let py = obj.py();
+        if !obj.is_instance(GUARDRAIL_UPDATE.import(
+            py,
+            "livekit.agents._generated.guardrail",
+            "GuardrailUpdate",
+        )?)? {
+            return Err(super::not_a(obj, "GuardrailUpdate"));
+        }
+        Ok(::lk_agents_abi::voice::guardrail::GuardrailUpdate {
+            decisions: crate::py_values::attr_with(obj, "GuardrailUpdate", "decisions", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (v.cast::<::pyo3::types::PyDict>().map_err(::pyo3::PyErr::from).and_then(
+                        |dict| {
+                            dict.iter()
+                                .map(|(key, item)| {
+                                    Ok((
+                                        key.extract::<::std::string::String>()?,
+                                        crate::generated::records::decisions::decision_from_py(
+                                            item.as_any(),
+                                        )?,
+                                    ))
+                                })
+                                .collect::<PyResult<::indexmap::IndexMap<_, _>>>()
+                        },
+                    ))
+                    .map(Some)
+                }
+            })?,
+            history: crate::py_values::attr_with(obj, "GuardrailUpdate", "history", |v| {
+                if v.is_none() { Ok(None) } else { (v.extract::<bool>()).map(Some) }
+            })?,
+            timeout: crate::py_values::attr_with(obj, "GuardrailUpdate", "timeout", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (crate::py_values::number_from_py::<f64>(v, "GuardrailUpdate.timeout"))
+                        .map(Some)
+                }
+            })?,
+            block_on_error: crate::py_values::attr_with(
+                obj,
+                "GuardrailUpdate",
+                "block_on_error",
+                |v| if v.is_none() { Ok(None) } else { (v.extract::<bool>()).map(Some) },
+            )?,
+            enabled: crate::py_values::attr_with(obj, "GuardrailUpdate", "enabled", |v| {
+                if v.is_none() { Ok(None) } else { (v.extract::<bool>()).map(Some) }
+            })?,
+        })
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/voice/guardrail.rs.
+    static GUARDRAIL_RESULT: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn guardrail_result_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::voice::guardrail::GuardrailResult,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::voice::guardrail::GuardrailResult {
+            hook,
+            response,
+            input_text,
+            speech_id,
+            item_id,
+        } = value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item(
+            "hook",
+            crate::generated::records::guardrail::guardrail_hook_to_py(py, hook)?,
+        )?;
+        kwargs.set_item(
+            "response",
+            crate::generated::records::decisions::decision_response_to_py(py, response)?,
+        )?;
+        kwargs
+            .set_item("input_text", ::pyo3::IntoPyObjectExt::into_bound_py_any(input_text, py)?)?;
+        kwargs.set_item(
+            "speech_id",
+            match speech_id {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        kwargs.set_item(
+            "item_id",
+            match item_id {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        crate::py_calls::call(
+            GUARDRAIL_RESULT
+                .import(py, "livekit.agents._generated.guardrail", "GuardrailResult")?
+                .as_any(),
+            (),
+            Some(&kwargs),
+        )
     }
 }
 
@@ -12512,9 +13671,127 @@ pub mod metrics {
     }
 
     // Declared in rust/crates/lk-agents-abi/src/metrics/base.rs.
+    static DECISION_METRICS: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn decision_metrics_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::metrics::base::DecisionMetrics> {
+        let py = obj.py();
+        if !obj.is_instance(DECISION_METRICS.import(
+            py,
+            "livekit.agents._generated.metrics",
+            "DecisionMetrics",
+        )?)? {
+            return Err(super::not_a(obj, "DecisionMetrics"));
+        }
+        Ok(::lk_agents_abi::metrics::base::DecisionMetrics {
+            label: crate::py_values::attr_with(obj, "DecisionMetrics", "label", |v| {
+                v.extract::<::std::string::String>()
+            })?,
+            request_id: crate::py_values::attr_with(obj, "DecisionMetrics", "request_id", |v| {
+                v.extract::<::std::string::String>()
+            })?,
+            timestamp: crate::py_values::attr_with(obj, "DecisionMetrics", "timestamp", |v| {
+                crate::py_values::number_from_py::<f64>(v, "DecisionMetrics.timestamp")
+            })?,
+            duration: crate::py_values::attr_with(obj, "DecisionMetrics", "duration", |v| {
+                crate::py_values::number_from_py::<f64>(v, "DecisionMetrics.duration")
+            })?,
+            input_tokens: crate::py_values::attr_with(
+                obj,
+                "DecisionMetrics",
+                "input_tokens",
+                |v| {
+                    if v.is_none() {
+                        Ok(None)
+                    } else {
+                        (crate::py_values::number_from_py::<u64>(v, "DecisionMetrics.input_tokens"))
+                            .map(Some)
+                    }
+                },
+            )?,
+            output_tokens: crate::py_values::attr_with(
+                obj,
+                "DecisionMetrics",
+                "output_tokens",
+                |v| {
+                    if v.is_none() {
+                        Ok(None)
+                    } else {
+                        (crate::py_values::number_from_py::<u64>(
+                            v,
+                            "DecisionMetrics.output_tokens",
+                        ))
+                        .map(Some)
+                    }
+                },
+            )?,
+            metadata: crate::py_values::attr_with(obj, "DecisionMetrics", "metadata", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (crate::generated::records::metrics::metadata_from_py(v)).map(Some)
+                }
+            })?,
+        })
+    }
+
+    pub fn decision_metrics_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::metrics::base::DecisionMetrics,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::metrics::base::DecisionMetrics {
+            label,
+            request_id,
+            timestamp,
+            duration,
+            input_tokens,
+            output_tokens,
+            metadata,
+        } = value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item("label", ::pyo3::IntoPyObjectExt::into_bound_py_any(label, py)?)?;
+        kwargs
+            .set_item("request_id", ::pyo3::IntoPyObjectExt::into_bound_py_any(request_id, py)?)?;
+        kwargs.set_item("timestamp", ::pyo3::IntoPyObjectExt::into_bound_py_any(timestamp, py)?)?;
+        kwargs.set_item("duration", ::pyo3::IntoPyObjectExt::into_bound_py_any(duration, py)?)?;
+        kwargs.set_item(
+            "input_tokens",
+            match input_tokens {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        kwargs.set_item(
+            "output_tokens",
+            match output_tokens {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        kwargs.set_item(
+            "metadata",
+            match metadata {
+                None => py.None().into_bound(py),
+                Some(x) => crate::generated::records::metrics::metadata_to_py(py, x)?,
+            },
+        )?;
+        crate::py_calls::call(
+            DECISION_METRICS
+                .import(py, "livekit.agents._generated.metrics", "DecisionMetrics")?
+                .as_any(),
+            (),
+            Some(&kwargs),
+        )
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/metrics/base.rs.
     static AGENT_METRICS__STT_METRICS: ::pyo3::sync::PyOnceLock<Py<PyAny>> =
         ::pyo3::sync::PyOnceLock::new();
     static AGENT_METRICS__LLM_METRICS: ::pyo3::sync::PyOnceLock<Py<PyAny>> =
+        ::pyo3::sync::PyOnceLock::new();
+    static AGENT_METRICS__DECISION_METRICS: ::pyo3::sync::PyOnceLock<Py<PyAny>> =
         ::pyo3::sync::PyOnceLock::new();
     static AGENT_METRICS__TTS_METRICS: ::pyo3::sync::PyOnceLock<Py<PyAny>> =
         ::pyo3::sync::PyOnceLock::new();
@@ -12564,6 +13841,22 @@ pub mod metrics {
         )? {
             return Ok(::lk_agents_abi::metrics::AgentMetrics::Llm(
                 crate::generated::records::metrics::llm_metrics_from_py(obj)?,
+            ));
+        }
+        if obj.is_instance(
+            AGENT_METRICS__DECISION_METRICS
+                .get_or_try_init(obj.py(), || {
+                    PyResult::Ok(
+                        obj.py()
+                            .import("livekit.agents._generated.metrics")?
+                            .getattr("DecisionMetrics")?
+                            .unbind(),
+                    )
+                })?
+                .bind(obj.py()),
+        )? {
+            return Ok(::lk_agents_abi::metrics::AgentMetrics::Decision(
+                crate::generated::records::metrics::decision_metrics_from_py(obj)?,
             ));
         }
         if obj.is_instance(
@@ -12691,6 +13984,9 @@ pub mod metrics {
             }
             ::lk_agents_abi::metrics::AgentMetrics::Llm(x) => {
                 crate::generated::records::metrics::llm_metrics_to_py(py, x)?
+            }
+            ::lk_agents_abi::metrics::AgentMetrics::Decision(x) => {
+                crate::generated::records::metrics::decision_metrics_to_py(py, x)?
             }
             ::lk_agents_abi::metrics::AgentMetrics::Tts(x) => {
                 crate::generated::records::metrics::tts_metrics_to_py(py, x)?
@@ -28734,7 +30030,142 @@ pub mod user_turn {
                 "stop_response",
                 |v| v.extract::<bool>(),
             )?,
+            guardrail: crate::py_values::attr_with(obj, "CompletedUserTurn", "guardrail", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (crate::generated::records::user_turn::guardrail_action_from_py(v)).map(Some)
+                }
+            })?,
         })
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/voice/session_effects.rs.
+    static GUARDRAIL_ACTION: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn guardrail_action_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::voice::session_effects::GuardrailAction> {
+        let py = obj.py();
+        if !obj.is_instance(GUARDRAIL_ACTION.import(
+            py,
+            "livekit.agents._generated.user_turn",
+            "GuardrailAction",
+        )?)? {
+            return Err(super::not_a(obj, "GuardrailAction"));
+        }
+        Ok(::lk_agents_abi::voice::session_effects::GuardrailAction {
+            block: crate::py_values::attr_with(obj, "GuardrailAction", "block", |v| {
+                v.extract::<bool>()
+            })?,
+            say: crate::py_values::attr_with(obj, "GuardrailAction", "say", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (v.extract::<::std::string::String>()).map(Some)
+                }
+            })?,
+            instructions: crate::py_values::attr_with(
+                obj,
+                "GuardrailAction",
+                "instructions",
+                |v| {
+                    if v.is_none() {
+                        Ok(None)
+                    } else {
+                        (v.extract::<::std::string::String>()).map(Some)
+                    }
+                },
+            )?,
+            tool_choice: crate::py_values::attr_with(obj, "GuardrailAction", "tool_choice", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (crate::generated::records::from_representation::<
+                        ::lk_agents_abi::ToolChoice,
+                        ::serde_json::Value,
+                    >(crate::py_values::value_from_py(
+                        v,
+                        "GuardrailAction.tool_choice",
+                    )?))
+                    .map(Some)
+                }
+            })?,
+            tool_calls: crate::py_values::attr_with(obj, "GuardrailAction", "tool_calls", |v| {
+                if v.is_instance_of::<::pyo3::types::PyList>()
+                    || v.is_instance_of::<::pyo3::types::PyTuple>()
+                {
+                    v.try_iter()?
+                        .map(|item| {
+                            let item = &item?;
+                            crate::generated::records::llm::function_tool_call_from_py(item)
+                        })
+                        .collect::<PyResult<Vec<_>>>()
+                } else {
+                    Err(::pyo3::exceptions::PyTypeError::new_err(
+                        "GuardrailAction.tool_calls: expected a list or tuple",
+                    ))
+                }
+            })?,
+        })
+    }
+
+    pub fn guardrail_action_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::voice::session_effects::GuardrailAction,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::voice::session_effects::GuardrailAction {
+            block,
+            say,
+            instructions,
+            tool_choice,
+            tool_calls,
+        } = value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item("block", ::pyo3::IntoPyObjectExt::into_bound_py_any(block, py)?)?;
+        kwargs.set_item(
+            "say",
+            match say {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        kwargs.set_item(
+            "instructions",
+            match instructions {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        kwargs.set_item(
+            "tool_choice",
+            match tool_choice {
+                None => py.None().into_bound(py),
+                Some(x) => {
+                    let scalar: ::serde_json::Value = x.into();
+                    crate::py_values::value_to_py(py, &scalar)?
+                }
+            },
+        )?;
+        kwargs.set_item(
+            "tool_calls",
+            ::pyo3::types::PyList::new(
+                py,
+                tool_calls
+                    .into_iter()
+                    .map(|x| crate::generated::records::llm::function_tool_call_to_py(py, x))
+                    .collect::<PyResult<Vec<_>>>()?,
+            )?
+            .into_any(),
+        )?;
+        crate::py_calls::call(
+            GUARDRAIL_ACTION
+                .import(py, "livekit.agents._generated.user_turn", "GuardrailAction")?
+                .as_any(),
+            (),
+            Some(&kwargs),
+        )
     }
 }
 
@@ -29695,6 +31126,24 @@ pub mod voice_session {
                     }
                 },
             )?,
+            guardrail: crate::py_values::attr_with(obj, "VoiceSessionArgs", "guardrail", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (crate::py_objects::native::<
+                        dyn ::lk_agents_abi::voice::session_effects::Guardrail,
+                    >(v.as_any())
+                    .and_then(|native| {
+                        native.ok_or_else(|| {
+                            ::pyo3::exceptions::PyTypeError::new_err(concat!(
+                                "VoiceSessionArgs.guardrail",
+                                ": expected a native decision guardrail"
+                            ))
+                        })
+                    }))
+                    .map(Some)
+                }
+            })?,
             tts: crate::py_values::attr_with(obj, "VoiceSessionArgs", "tts", |v| {
                 if v.is_none() {
                     Ok(None)

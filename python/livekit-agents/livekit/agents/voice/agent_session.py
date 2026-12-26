@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import contextvars
 import copy
+import weakref
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Generic, Literal, cast, overload
@@ -29,6 +30,7 @@ from .._generated.delegation import DelegationOptions
 from .._generated.public_voice_agent_session import *  # noqa: F403
 from .._generated.session_options import SessionKwargs
 from .._generated.session_wire import (
+    FloorChangedWire,
     HostWire,
     SessionErrorWire,
 )
@@ -88,6 +90,7 @@ from .run_result import RunResult
 if TYPE_CHECKING:
     from .._core import VoiceSession as _NativeSession, _core_SessionState as _SessionState
     from .._generated.agent_run import RunFinished
+    from ..beta.guardrail import DecisionGuardrail
     from ..storage import Thread
     from ..storage.context import ContextStore, _SessionBinding
     from ..storage.session_state import BoundContext
@@ -124,7 +127,11 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
     _bound_context: BoundContext[Context_T] | None
     _session_binding: _SessionBinding | None
     _room: rtc.Room | None
+    _guardrail: DecisionGuardrail | None
+    _floor_speech_id: str | None
+    _rt_turn_detection_enabled: bool
     _amd: AMD | None
+    _duplex_session: weakref.ref[llm.DuplexSession] | None
     # what only the core's events settle: failed if they end first
     _event_settled: set[asyncio.Future[Any]]
     _event_snapshots: deque[dict[str, Any]]
@@ -139,7 +146,7 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         *,
         stt: NotGivenOr[stt.STT | str] = NOT_GIVEN,
         vad: NotGivenOr[VAD | None] = NOT_GIVEN,
-        llm: NotGivenOr[llm.LLM | llm.RealtimeModel | str] = NOT_GIVEN,
+        llm: NotGivenOr[llm.LLM | llm.RealtimeModel | llm.DuplexModel | str] = NOT_GIVEN,
         tts: NotGivenOr[tts.TTS | str] = NOT_GIVEN,
         tools: NotGivenOr[list[Tool | Toolset]] = NOT_GIVEN,
         context: Context_T | BoundContext[Context_T] | None = None,
@@ -248,6 +255,11 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         if delivered is not None and delivered[0] is self:
             return delivered[1]
         return self._native.state
+
+    @property
+    def guardrail(self) -> DecisionGuardrail | None:
+        """The decision guardrail attached to this session, if any."""
+        return self._guardrail
 
     @property
     def amd(self) -> AMD | None:
@@ -473,6 +485,8 @@ class VoiceSession(_facades.VoiceSession, rtc.EventEmitter[EventTypes], Generic[
         # the event's callbacks, and the tasks they start, read the session as of the event
         token = _delivered.set((self, state))
         try:
+            if isinstance(wire, FloorChangedWire):
+                self._floor_speech_id = wire.speech_id
             dispatch(self, wire)
         finally:
             _delivered.reset(token)

@@ -264,6 +264,7 @@ impl VoiceDriver {
     /// tools (which finish and commit, with no follow-up).
     pub(crate) fn host_interrupt_speech(&mut self, now: Ts, speech: SpeechId, force: bool) {
         self.record_trace(InterruptStep::HostInterrupt { speech: Some(speech), force });
+        self.interrupt_realtime_checks(Some(speech), InterruptCause::Host);
         let result = if force {
             Ok(self.force_interrupt_speech(now, speech, InterruptCause::Host))
         } else {
@@ -774,8 +775,8 @@ impl VoiceDriver {
     }
 
     /// The session-level `interrupt()`: the preemptive generation, the current speech (a protected
-    /// one is refused), the next speech, the socket once, the speeches in their tools, then the
-    /// queue in pop order until one refuses.
+    /// one is refused), the next speech, pending corrections, the socket once, the speeches in
+    /// their tools, then the queue in pop order until one refuses.
     pub(crate) fn interrupt_all(
         &mut self,
         now: Ts,
@@ -816,6 +817,20 @@ impl VoiceDriver {
         {
             reached.push(id);
         }
+        // A correction awaiting tools is pending speech. Its refusal belongs to the caller.
+        let corrections: Vec<_> = self
+            .activity
+            .speech_scheduler
+            .waiting_for_tools()
+            .map(|(id, _)| id)
+            .filter(|id| !kept.contains(id))
+            .collect();
+        for id in corrections {
+            if self.interrupt_or_refuse(now, id, force, cause)? {
+                reached.push(id);
+            }
+        }
+        self.interrupt_realtime_checks(None, cause);
         if !socket_told {
             self.realtime_interrupt(cause);
         }
@@ -827,8 +842,7 @@ impl VoiceDriver {
             .speech_scheduler
             .speech_ids()
             .filter(|id| {
-                let status = self.activity.speech_scheduler.status(*id);
-                status == Some(Status::Working)
+                self.activity.speech_scheduler.status(*id) == Some(Status::Working)
                     && !self.activity.voice_tasks.awaits(*id)
                     && !kept.contains(id)
             })

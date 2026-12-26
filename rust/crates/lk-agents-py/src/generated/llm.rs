@@ -192,6 +192,350 @@ pub fn compute_chat_ctx_diff<'py>(
     crate::generated::records::chat_diff::diff_ops_to_py(py, out)
 }
 
+// Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+type DecisionToolsImpl =
+    <crate::generated::implementations::Selected as super::Implementations>::DecisionTools;
+
+#[pyfunction]
+#[pyo3(signature = (items, include_context_events))]
+pub fn decision_transcript(
+    py: Python<'_>,
+    items: Bound<'_, PyAny>,
+    include_context_events: bool,
+) -> PyResult<::std::string::String> {
+    crate::py_calls::check_pid()?;
+    let items = items.try_iter().and_then(|items| {
+        items
+            .map(|item| {
+                let item = item?;
+                crate::generated::records::chat_items::chat_item_from_py(item.as_any())
+            })
+            .collect::<PyResult<Vec<_>>>()
+    })?;
+    let out = crate::py_calls::detached(py, || {
+        <DecisionToolsImpl as ::lk_agents_abi::llm::decisions::DecisionTools>::decision_transcript(
+            items,
+            include_context_events,
+        )
+    });
+    ::pyo3::PyResult::Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (capabilities, has_input, audio))]
+pub fn decision_input(
+    py: Python<'_>,
+    capabilities: Bound<'_, PyAny>,
+    has_input: bool,
+    audio: bool,
+) -> PyResult<()> {
+    crate::py_calls::check_pid()?;
+    let capabilities =
+        crate::generated::records::decisions::decision_capabilities_from_py(capabilities.as_any())?;
+    crate::py_calls::detached(py, || {
+        <DecisionToolsImpl as ::lk_agents_abi::llm::decisions::DecisionTools>::decision_input(
+            capabilities,
+            has_input,
+            audio,
+        )
+    })
+    .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+        <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+    })?;
+    Ok(())
+}
+
+#[pyfunction]
+#[pyo3(signature = (definition))]
+pub fn decision_question<'py>(
+    py: Python<'py>,
+    definition: Bound<'_, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    crate::py_calls::check_pid()?;
+    let definition = crate::generated::records::decisions::decision_from_py(definition.as_any())?;
+    let out = crate::py_calls::detached(py, || {
+        <DecisionToolsImpl as ::lk_agents_abi::llm::decisions::DecisionTools>::decision_question(
+            definition,
+        )
+    });
+    ::pyo3::PyResult::Ok(crate::py_values::extra_to_py(py, &out)?.into_any())
+}
+
+#[pyfunction]
+#[pyo3(signature = (answers, invalid))]
+pub fn decision_answers<'py>(
+    py: Python<'py>,
+    answers: Bound<'_, PyAny>,
+    invalid: ::std::string::String,
+) -> PyResult<Bound<'py, PyAny>> {
+    crate::py_calls::check_pid()?;
+    let answers = match crate::py_values::value_from_py(answers.as_any(), "answers")? {
+        ::serde_json::Value::Object(map) => Ok(map),
+        _ => Err(::pyo3::exceptions::PyTypeError::new_err(concat!("answers", ": expected a dict"))),
+    }?;
+    let out = crate::py_calls::detached(py, || {
+        <DecisionToolsImpl as ::lk_agents_abi::llm::decisions::DecisionTools>::decision_answers(
+            answers, invalid,
+        )
+    });
+    crate::generated::records::decisions::decision_response_to_py(py, out)
+}
+
+// Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+type DecisionRequestImpl =
+    <crate::generated::implementations::Selected as super::Implementations>::DecisionRequest;
+
+#[pyclass(frozen, weakref, subclass, name = "DecisionRequest", module = "livekit.agents._core")]
+pub struct DecisionRequest(pub(crate) ::std::sync::OnceLock<::std::sync::Arc<DecisionRequestImpl>>);
+
+#[pymethods]
+impl DecisionRequest {
+    #[new]
+    #[pyo3(signature = (*_args, **_kwargs))]
+    fn new(
+        _args: &Bound<'_, ::pyo3::types::PyTuple>,
+        _kwargs: Option<&Bound<'_, ::pyo3::types::PyDict>>,
+    ) -> Self {
+        Self(::std::sync::OnceLock::new())
+    }
+
+    #[pyo3(signature = (batch, kinds))]
+    fn __init__(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        batch: Bound<'_, PyAny>,
+        kinds: Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        crate::py_calls::check_pid()?;
+        let once =
+            || ::pyo3::exceptions::PyRuntimeError::new_err("DecisionRequest.__init__ runs once");
+        if slf.get().0.get().is_some() {
+            return Err(once());
+        }
+        let env = crate::process::env();
+        let batch =
+            crate::generated::records::decision_request::decision_batch_from_py(batch.as_any())?;
+        let kinds = kinds.try_iter().and_then(|items| {
+            items
+                .map(|item| {
+                    let item = item?;
+                    crate::generated::records::decisions::decision_kind_from_py(item.as_any())
+                })
+                .collect::<PyResult<Vec<_>>>()
+        })?;
+        let out = crate::py_calls::detached(py, || {
+            <DecisionRequestImpl as ::lk_agents_abi::llm::decisions::DecisionRequest>::new(
+                &env, batch, kinds,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
+        slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
+    }
+
+    #[pyo3(signature = (model, conn_options))]
+    fn evaluate<'py>(
+        &self,
+        py: Python<'py>,
+        model: Bound<'_, PyAny>,
+        conn_options: Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let engine = self.engine()?;
+        let cx = crate::py_calls::entry_cx()?;
+        let model = crate::generated::llm::DecisionModelProxy::from_host(model.as_any())?;
+        let conn_options =
+            crate::generated::records::connect::api_connect_options_from_py(conn_options.as_any())?;
+        let this = ::std::sync::Arc::clone(engine);
+        crate::py_calls::future_into_py(py, async move {
+            let out = <DecisionRequestImpl as ::lk_agents_abi::llm::decisions::DecisionRequest>::evaluate(&this, cx, model, conn_options)
+                .await.map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+            Python::attach(|py| {
+                ::pyo3::IntoPyObjectExt::into_py_any(
+                    crate::generated::records::decisions::decision_response_to_py(py, out)?,
+                    py,
+                )
+            })
+        })
+    }
+}
+
+impl DecisionRequest {
+    /// The implementation its `__init__` built.
+    pub(crate) fn engine(&self) -> PyResult<&::std::sync::Arc<DecisionRequestImpl>> {
+        self.0.get().ok_or_else(|| crate::py_objects::unbuilt("DecisionRequest"))
+    }
+}
+
+// Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+type FallbackDecisionImpl =
+    <crate::generated::implementations::Selected as super::Implementations>::FallbackDecision;
+
+fn _extract_fallback_decision_new_attempt_timeout(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<FallbackDecisionNewAttemptTimeoutInput> {
+    crate::py_values::number_from_py::<f64>(obj.as_any(), "attempt_timeout")
+}
+type FallbackDecisionNewAttemptTimeoutInput = f64;
+
+fn _extract_fallback_decision_new_max_retry_per_model(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<FallbackDecisionNewMaxRetryPerModelInput> {
+    crate::py_values::number_from_py::<u32>(obj.as_any(), "max_retry_per_model")
+}
+type FallbackDecisionNewMaxRetryPerModelInput = u32;
+
+fn _extract_fallback_decision_new_retry_interval(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<FallbackDecisionNewRetryIntervalInput> {
+    crate::py_values::number_from_py::<f64>(obj.as_any(), "retry_interval")
+}
+type FallbackDecisionNewRetryIntervalInput = f64;
+
+#[pyclass(frozen, weakref, subclass, name = "FallbackDecision", module = "livekit.agents._core")]
+pub struct FallbackDecision(
+    pub(crate) ::std::sync::OnceLock<::std::sync::Arc<FallbackDecisionImpl>>,
+);
+
+#[pymethods]
+impl FallbackDecision {
+    #[new]
+    #[pyo3(signature = (*_args, **_kwargs))]
+    fn new(
+        _args: &Bound<'_, ::pyo3::types::PyTuple>,
+        _kwargs: Option<&Bound<'_, ::pyo3::types::PyDict>>,
+    ) -> Self {
+        Self(::std::sync::OnceLock::new())
+    }
+
+    #[pyo3(signature = (models, attempt_timeout, max_retry_per_model, retry_interval))]
+    fn __init__(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        models: Bound<'_, PyAny>,
+        #[pyo3(from_py_with = _extract_fallback_decision_new_attempt_timeout)]
+        attempt_timeout: FallbackDecisionNewAttemptTimeoutInput,
+        #[pyo3(from_py_with = _extract_fallback_decision_new_max_retry_per_model)]
+        max_retry_per_model: FallbackDecisionNewMaxRetryPerModelInput,
+        #[pyo3(from_py_with = _extract_fallback_decision_new_retry_interval)]
+        retry_interval: FallbackDecisionNewRetryIntervalInput,
+    ) -> PyResult<()> {
+        crate::py_calls::check_pid()?;
+        let once =
+            || ::pyo3::exceptions::PyRuntimeError::new_err("FallbackDecision.__init__ runs once");
+        if slf.get().0.get().is_some() {
+            return Err(once());
+        }
+        let env = crate::process::env();
+        let observer = crate::generated::llm::ChainObserverProxy::weak(slf.as_any())?;
+        let models = models.try_iter().and_then(|items| {
+            items
+                .map(|item| {
+                    let item = item?;
+                    crate::generated::llm::DecisionModelProxy::from_host(item.as_any())
+                })
+                .collect::<PyResult<Vec<_>>>()
+        })?;
+        let out = crate::py_calls::detached(py, || {
+            <FallbackDecisionImpl as ::lk_agents_abi::llm::decisions::FallbackDecision>::new(
+                &env,
+                observer,
+                models,
+                attempt_timeout,
+                max_retry_per_model,
+                retry_interval,
+            )
+        })
+        .map_err(|e: ::lk_agents_abi::errors::Invalid| {
+            <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
+        })?;
+        slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
+    }
+
+    #[getter]
+    #[pyo3(name = "_core_chain_capabilities")]
+    fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let engine = self.engine()?;
+        let out = crate::py_calls::detached(py, || {
+            <FallbackDecisionImpl as ::lk_agents_abi::llm::decisions::FallbackDecision>::capabilities(engine)
+        });
+        crate::generated::records::decisions::decision_capabilities_to_py(py, out)
+    }
+
+    #[getter]
+    #[pyo3(name = "_core_active_index")]
+    fn active_index(&self, py: Python<'_>) -> PyResult<usize> {
+        crate::py_calls::check_pid()?;
+        let engine = self.engine()?;
+        let out = crate::py_calls::detached(py, || {
+            <FallbackDecisionImpl as ::lk_agents_abi::llm::decisions::FallbackDecision>::active_index(engine)
+        });
+        ::pyo3::PyResult::Ok(out)
+    }
+
+    #[pyo3(name = "_core_native_evaluate")]
+    #[pyo3(signature = (batch, conn_options))]
+    fn evaluate<'py>(
+        &self,
+        py: Python<'py>,
+        batch: Bound<'_, PyAny>,
+        conn_options: Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let engine = self.engine()?;
+        let cx = crate::py_calls::entry_cx()?;
+        let batch =
+            crate::generated::records::decision_request::decision_batch_from_py(batch.as_any())?;
+        let conn_options =
+            crate::generated::records::connect::api_connect_options_from_py(conn_options.as_any())?;
+        let this = ::std::sync::Arc::clone(engine);
+        crate::py_calls::future_into_py(py, async move {
+            let out = <FallbackDecisionImpl as ::lk_agents_abi::llm::decisions::FallbackDecision>::evaluate(&this, cx, batch, conn_options)
+                .await.map_err(|e: ::lk_agents_abi::errors::ProviderError| <::lk_agents_abi::errors::ProviderError as crate::py_errors::HostException>::to_py_err(&e))?;
+            Python::attach(|py| {
+                ::pyo3::IntoPyObjectExt::into_py_any(
+                    crate::generated::records::decisions::decision_response_to_py(py, out)?,
+                    py,
+                )
+            })
+        })
+    }
+
+    fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        crate::py_calls::check_pid()?;
+        let engine = self.engine()?;
+        let this = ::std::sync::Arc::clone(engine);
+        crate::py_calls::future_into_py(py, async move {
+            let () = <FallbackDecisionImpl as ::lk_agents_abi::llm::decisions::FallbackDecision>::aclose(&this, )
+                .await;
+            Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
+        })
+    }
+}
+
+impl FallbackDecision {
+    /// The implementation its `__init__` built.
+    pub(crate) fn engine(&self) -> PyResult<&::std::sync::Arc<FallbackDecisionImpl>> {
+        self.0.get().ok_or_else(|| crate::py_objects::unbuilt("FallbackDecision"))
+    }
+}
+
+// Wherever the host passes a `::lk_agents_abi::llm::decisions::DecisionModel`, an instance of this class is itself once built.
+inventory::submit! {
+    crate::py_objects::HostNative {
+        trait_id: || ::std::any::TypeId::of::<dyn ::lk_agents_abi::llm::decisions::DecisionModel>(),
+        read: |obj| match obj.cast::<FallbackDecision>() {
+            Ok(this) => {
+                let engine = this.get().0.get().cloned().map(|engine| -> ::std::sync::Arc<dyn ::lk_agents_abi::llm::decisions::DecisionModel> { engine });
+                crate::py_objects::built(obj, engine, "FallbackDecision")
+            }
+            Err(_) => Ok(crate::py_objects::Taken::Other),
+        },
+    }
+}
+
 // Declared in rust/crates/lk-agents-abi/src/llm/duplex.rs.
 type FixedGateImpl =
     <crate::generated::implementations::Selected as super::Implementations>::FixedGate;
@@ -2953,6 +3297,247 @@ inventory::submit! {
             }
             Err(_) => Ok(crate::py_objects::Taken::Other),
         },
+    }
+}
+
+// Declared in rust/crates/lk-agents-abi/src/llm/decisions.rs.
+
+/// [`::lk_agents_abi::llm::decisions::DecisionModel`] over a host `livekit.agents.llm.DecisionModel`.
+#[derive(Clone)]
+pub struct DecisionModelProxy {
+    host: crate::py_objects::HostObject,
+    /// The host's running loop and a copy of its context, captured when it was taken;
+    /// none when taken with no running loop: each call then runs in its driving operation's.
+    context: ::std::option::Option<::lk_agents_abi::utils::host_ref::HostRef>,
+    label: ::std::string::String,
+    capabilities: ::lk_agents_abi::llm::decisions::DecisionCapabilities,
+}
+
+impl DecisionModelProxy {
+    /// A registered native class as itself, any other host object behind this proxy.
+    pub fn from_host(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::std::sync::Arc<dyn ::lk_agents_abi::llm::decisions::DecisionModel>> {
+        if let Some(native) =
+            crate::py_objects::native::<dyn ::lk_agents_abi::llm::decisions::DecisionModel>(obj)?
+        {
+            return Ok(native);
+        }
+        Ok(::std::sync::Arc::new(Self::take(obj, None, true)?))
+    }
+
+    /// A host object a call returned, owned, its calls run in a copy of the context that call ran in.
+    pub fn in_context(
+        obj: &Bound<'_, PyAny>,
+        context: &::lk_agents_abi::utils::host_ref::HostRef,
+    ) -> PyResult<::std::sync::Arc<dyn ::lk_agents_abi::llm::decisions::DecisionModel>> {
+        if let Some(native) =
+            crate::py_objects::native::<dyn ::lk_agents_abi::llm::decisions::DecisionModel>(obj)?
+        {
+            return Ok(native);
+        }
+        Ok(::std::sync::Arc::new(Self::take(obj, Some(context), true)?))
+    }
+
+    /// A host object the core owns (`Box<dyn ..>`), always behind this proxy.
+    pub fn owned(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::std::boxed::Box<dyn ::lk_agents_abi::llm::decisions::DecisionModel>> {
+        if crate::py_objects::native::<dyn ::lk_agents_abi::llm::decisions::DecisionModel>(obj)?
+            .is_some()
+        {
+            return Err(::pyo3::exceptions::PyTypeError::new_err(
+                "a native `DecisionModel` is shared, never handed over to be owned",
+            ));
+        }
+        Ok(::std::boxed::Box::new(Self::take(obj, None, true)?))
+    }
+
+    fn take(
+        obj: &Bound<'_, PyAny>,
+        context: ::std::option::Option<&::lk_agents_abi::utils::host_ref::HostRef>,
+        owned: bool,
+    ) -> PyResult<Self> {
+        let host = match owned {
+            true => crate::py_objects::HostObject::owned(obj),
+            false => crate::py_objects::HostObject::weak(obj)?,
+        };
+        let context = match context {
+            Some(context) => Some(::std::clone::Clone::clone(context)),
+            None => crate::py_calls::proxy_context(obj.py()),
+        };
+        let label = {
+            let v = crate::py_calls::read(obj, "_core_label")?;
+            v.extract::<::std::string::String>()?
+        };
+        let capabilities = {
+            let v = crate::py_calls::read(obj, "_core_capabilities")?;
+            crate::generated::records::decisions::decision_capabilities_from_py(v.as_any())?
+        };
+        Ok(DecisionModelProxy { host, context, label, capabilities })
+    }
+}
+
+impl ::lk_agents_abi::llm::decisions::DecisionModel for DecisionModelProxy {
+    fn label(&self) -> ::std::string::String {
+        ::std::clone::Clone::clone(&self.label)
+    }
+
+    fn read_id(
+        &self,
+    ) -> ::std::result::Result<
+        ::std::option::Option<::lk_agents_abi::ProviderId>,
+        ::lk_agents_abi::errors::HostError,
+    > {
+        let host = ::std::clone::Clone::clone(&self.host);
+        let context = ::lk_agents_abi::agent::HostContext::host_context(
+            &crate::py_calls::calling_context(&self.context),
+        )
+        .cloned();
+        let out = ::lk_agents_runtime::host::call_now(
+            &crate::py_calls::Entry,
+            ::std::boxed::Box::new(move |py| {
+                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 0] = [];
+                Ok((
+                    host.bind(py)?.getattr("_core_id")?,
+                    ::pyo3::types::PyTuple::new(py, args)?,
+                    None,
+                ))
+            }),
+        );
+        ::pyo3::Python::attach(|py| {
+            let out = match out {
+                Ok(out) => out,
+                Err(e) => {
+                    return Err(<::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(py, &e));
+                }
+            };
+            let o = out.value.bind(py);
+            let out = (context
+                .as_ref()
+                .map(|context| out.returned_context(py, context))
+                .transpose()
+                .and_then(|context| {
+                    crate::py_calls::returning(context, || {
+                        if o.is_none() {
+                            Ok(None)
+                        } else {
+                            (crate::generated::records::types::provider_id_from_py(o.as_any()))
+                                .map(Some)
+                        }
+                    })
+                }))
+            .map_err(|e| {
+                <::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(
+                    py, &e,
+                )
+            })?;
+            Ok(out)
+        })
+    }
+
+    fn capabilities(&self) -> ::lk_agents_abi::llm::decisions::DecisionCapabilities {
+        ::std::clone::Clone::clone(&self.capabilities)
+    }
+
+    fn metrics<'a>(
+        &'a self,
+        cx: &::lk_agents_abi::telemetry::Cx,
+        metrics: ::lk_agents_abi::metrics::base::DecisionMetrics,
+    ) -> ::lk_agents_abi::BoxFuture<'a, ::std::result::Result<(), ::lk_agents_abi::errors::HostError>>
+    {
+        let host = ::std::clone::Clone::clone(&self.host);
+        let metrics_arg = metrics;
+        let started = ::lk_agents_runtime::host::call(
+            &crate::py_calls::Entry,
+            "DecisionModel._core_metrics",
+            &crate::py_calls::calling_context(&self.context),
+            &[],
+            cx,
+            ::std::boxed::Box::new(move |py| {
+                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 1] =
+                    [crate::generated::records::metrics::decision_metrics_to_py(py, metrics_arg)?];
+                Ok((
+                    host.bind(py)?.getattr("_core_metrics")?,
+                    ::pyo3::types::PyTuple::new(py, args)?,
+                    None,
+                ))
+            }),
+        );
+        ::std::boxed::Box::pin(async move {
+            let out = started.await;
+            ::pyo3::Python::attach(|py| {
+                let out = match out {
+                    Ok(out) => out,
+                    Err(e) => {
+                        return Err(<::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(py, &e));
+                    }
+                };
+                let o = out.value.bind(py);
+                let () = ({ let _ = o; ::pyo3::PyResult::Ok(()) }).map_err(|e| <::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(py, &e))?;
+                Ok(())
+            })
+        })
+    }
+
+    fn attempt<'a>(
+        &'a self,
+        cx: &::lk_agents_abi::telemetry::Cx,
+        cancel: ::std::sync::Arc<dyn ::lk_agents_abi::invoke::Cancellation>,
+        batch: &::lk_agents_abi::llm::decisions::DecisionBatch,
+        conn_options: ::lk_agents_abi::ApiConnectOptions,
+    ) -> ::lk_agents_abi::BoxFuture<
+        'a,
+        ::std::result::Result<
+            ::lk_agents_abi::llm::decisions::DecisionResponse,
+            ::lk_agents_abi::errors::ProviderError,
+        >,
+    > {
+        let host = ::std::clone::Clone::clone(&self.host);
+        let batch_arg = ::std::clone::Clone::clone(batch);
+        let conn_options_arg = conn_options;
+        let started = ::lk_agents_runtime::host::call_cancellable(
+            &crate::py_calls::Entry,
+            "DecisionModel._core_attempt",
+            &crate::py_calls::calling_context(&self.context),
+            &[],
+            cx,
+            cancel,
+            ::std::boxed::Box::new(move |py| {
+                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 2] = [
+                    crate::generated::records::decision_request::decision_batch_to_py(
+                        py, batch_arg,
+                    )?,
+                    crate::generated::records::connect::api_connect_options_to_py(
+                        py,
+                        conn_options_arg,
+                    )?,
+                ];
+                Ok((
+                    host.bind(py)?.getattr("_core_attempt")?,
+                    ::pyo3::types::PyTuple::new(py, args)?,
+                    None,
+                ))
+            }),
+        );
+        let context = ::lk_agents_abi::agent::HostContext::host_context(
+            &crate::py_calls::calling_context(&self.context),
+        )
+        .cloned();
+        ::std::boxed::Box::pin(async move {
+            let out = started.await;
+            ::pyo3::Python::attach(|py| {
+                let out = match out {
+                    Ok(out) => out,
+                    Err(e) => {
+                        return Err(<::lk_agents_abi::errors::ProviderError as crate::py_errors::FromHostErr>::from_host(py, &e));
+                    }
+                };
+                let o = out.value.bind(py);
+                let out = (context.as_ref().map(|context| out.returned_context(py, context)).transpose().and_then(|context| crate::py_calls::returning(context, || crate::generated::records::decisions::decision_response_from_py(o.as_any())))).map_err(|e| <::lk_agents_abi::errors::ProviderError as crate::py_errors::FromHostErr>::from_host(py, &e))?;
+                Ok(out)
+            })
+        })
     }
 }
 

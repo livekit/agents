@@ -211,7 +211,7 @@ impl Run {
                     Some(h) => Some(self.hold_id(*h)?.0),
                     None => None,
                 };
-                let reply = api.wait_for_idle(hold).ok()?;
+                let reply = api.wait_for_idle(hold, None).ok()?;
                 return Some(Pending::answer(AnswerWait::reply(reply, Answer::Idle)));
             }
             Input::WaitForIdleAndHold {} => {

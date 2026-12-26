@@ -3,7 +3,7 @@ use crate::agent_session::machine::activity::reply_run::{Ended, Settled};
 use crate::agent_session::machine::activity::scheduling::SpeechId;
 use crate::agent_session::{HookCall, HookId, RequestId, VoiceDriver};
 use crate::events::{DiagnosticEvent, SessionEvent};
-use crate::tool_executor::{Delivery, Handling, StepEnd, ToolsExecutedEvent};
+use crate::tool_executor::{Delivery, Handling, StepEnd, ToolFollowUp, ToolsExecutedEvent};
 use crate::trace::{CoreStep, ToolStep};
 use lk_agents_abi::{ChatItem, Ts};
 use lk_agents_core::agent_run::AgentRunContinuation;
@@ -104,6 +104,18 @@ impl VoiceDriver {
                 .speech_scheduler
                 .speech(speech)
                 .is_none_or(|state| state.interrupted() || state.done());
+        // Keep the tools' own decisions, including host edits. A correction can reuse any
+        // subset of these calls and supplies its own tool choice.
+        if matches!(end.reply, ToolFollowUp::Direct { .. })
+            && let Some(record) = self.activity.speech_history.records.get_mut(&speech)
+        {
+            record.silent_calls = event
+                .function_call_outputs
+                .iter()
+                .filter(|output| !output.reply_required)
+                .map(|output| output.call_id.clone())
+                .collect();
+        }
         // A host may edit only reply_required. Apply the identical patch to both histories.
         let reply_required: BTreeMap<String, bool> = event
             .function_call_outputs
@@ -119,7 +131,10 @@ impl VoiceDriver {
                             Some(Delivery::Complete(_) | Delivery::Fail(_))
                         )
                 });
-                if interrupted || completes_task {
+                if matches!(end.reply, ToolFollowUp::Direct { required: true }) {
+                    output.reply_required = true;
+                }
+                if interrupted || completes_task || end.reply == ToolFollowUp::Blocked {
                     output.reply_required = false;
                 }
                 (output.call_id.clone(), output.reply_required)
@@ -173,7 +188,9 @@ impl VoiceDriver {
             // Only core's selected terminal question can reach the person. Other delivery
             // forms retain their own domain contract (including VoiceTask completion).
             if matches!(delivery, Delivery::Ask { .. })
-                && (interrupted || terminal_call.as_deref() != Some(&execution.call.call_id))
+                && (interrupted
+                    || end.reply == ToolFollowUp::Blocked
+                    || terminal_call.as_deref() != Some(&execution.call.call_id))
             {
                 continue;
             }
@@ -201,7 +218,10 @@ impl VoiceDriver {
                 .is_some_and(|agent| *agent != self.activity.agent);
         let continuation = if interrupted {
             AgentRunContinuation::Interrupted
-        } else if completes_task || self.session.closing_drained() {
+        } else if end.reply == ToolFollowUp::Blocked
+            || completes_task
+            || self.session.closing_drained()
+        {
             AgentRunContinuation::Stop
         } else {
             AgentRunContinuation::Continue { tools_forbidden: draining || max_steps_reached }
@@ -233,6 +253,7 @@ mod tests {
             true,
             true,
             crate::agent_session::machine::activity::scheduling::VoiceRunParticipation::Joins,
+            None,
         ));
         let call = FunctionCall {
             id: "flight-item".into(),
@@ -263,6 +284,7 @@ mod tests {
                 step: 1,
                 // Both executor reads happened before the host handler started awaiting.
                 end: StepEnd {
+                    reply: ToolFollowUp::Auto,
                     executions: vec![execution],
                     interrupted_before_tools: false,
                     interrupted: false,

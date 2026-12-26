@@ -124,6 +124,7 @@ fn same_payload(left: &ChatItem, right: &ChatItem) -> bool {
 /// One edit the end-of-turn hook asks for, applied to that turn's request.
 #[derive(Debug, Clone, PartialEq, Vocabulary)]
 pub enum TurnEdit {
+    Guardrail(Box<lk_agents_abi::voice::session_effects::GuardrailAction>),
     UpdateInstructions(String),
     /// Plan this request against these items instead of the record; the record is untouched.
     ReplaceItems(Vec<ChatItem>),
