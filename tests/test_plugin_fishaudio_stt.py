@@ -1064,6 +1064,24 @@ async def test_a_microphone_turned_on_late_does_not_restart_the_wait(job: JobCon
 
 
 @pytest.mark.virtual_time
+async def test_a_gap_between_replies_is_not_part_of_the_wait(job: JobContext):
+    slow = FakeTTSResponse(input="One moment.", audio_duration=1.0, ttfb=9.0, duration=9.1)
+    session, ws = await _start_fish_session(
+        tts=FakeTTS(fake_audio_duration=1.0, fake_responses=[slow]),
+        min_consecutive_speech_delay=1.0,
+    )
+    session.say("Hello.")
+    session.say("One moment.")
+    await asyncio.sleep(5.0)
+    assert _flags(ws) == [True, False, True, False]
+    start, end, next_start, next_end = _flag_positions(ws)
+    assert end - start == pytest.approx(1000, abs=60)
+    assert next_start - end == pytest.approx(1000, abs=60)
+    assert next_end - next_start == pytest.approx(2000, abs=60)
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
 async def test_an_empty_reply_ends_the_wait_for_its_audio(job: JobContext):
     session, ws = await _start_fish_session(llm=_llm(0.5, reply=""))
 

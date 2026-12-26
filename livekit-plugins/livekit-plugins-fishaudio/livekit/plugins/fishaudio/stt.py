@@ -390,13 +390,18 @@ class SpeechStream(stt.SpeechStream):
             self._waiting_since = None
             return True
 
+        if reply._authorized_at is None:
+            # silent on purpose: the session holds it back for min_consecutive_speech_delay
+            self._reply = self._waiting_since = None
+            return False
+
         # The reply isn't heard yet, or it has a gap. Another reply starts a new wait. The next
         # step of the same one, after a tool call, does so only if the last wait is over: the
         # user has heard nothing in between.
         now = time.perf_counter()
         if reply is not last_reply and reply.num_steps == 1:
             # not the first frame: the stream can be newer than the reply, or had no audio
-            self._waiting_since = reply._authorized_at or now
+            self._waiting_since = reply._authorized_at
         elif (
             self._waiting_since is None
             or reply is not last_reply
