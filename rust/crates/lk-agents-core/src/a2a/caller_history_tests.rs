@@ -257,6 +257,42 @@ fn corrected_prompt(saved: &mut Vec<CallerLine>) -> String {
 }
 
 #[test]
+fn an_answer_only_revision_cannot_leave_the_old_question_in_saved_dialogue() {
+    for batched in [false, true] {
+        let initial = order_message(
+            "first",
+            json!([
+                {"type":"message","id":"city","role":"user","content":["Seattle"],"created_at":1},
+                {"type":"message","id":"date","role":"assistant","content":["Return May 18?"],"created_at":2}
+            ]),
+        );
+        let mut answer = order_message(
+            "answer",
+            json!([
+                {"type":"message","id":"date","role":"assistant","content":["Return May 19?"],"created_at":2}
+            ]),
+        );
+        answer.raw.parts[1]
+            .metadata
+            .as_mut()
+            .unwrap()
+            .insert(ANSWER_CONTEXT_ID_KEY.into(), "date".into());
+        let mut saved = Vec::new();
+        let notes = if batched {
+            model_context(&[initial, answer], &mut saved)
+        } else {
+            model_context(&[initial], &mut saved);
+            model_context(&[answer], &mut saved)
+        };
+        let prompt = &notes.last().unwrap().1;
+        assert!(prompt.contains("May 19") && !prompt.contains("May 18"));
+        let next = model_context(&[order_message("next", json!([]))], &mut saved);
+        assert!(next[0].1.contains("Seattle"));
+        assert!(!next[0].1.contains("Return May"));
+    }
+}
+
+#[test]
 fn a_trimmed_revision_invalidates_an_earlier_line_in_the_same_batch() {
     let first = order_message(
         "first",

@@ -493,8 +493,13 @@ pub(crate) fn model_context(
                     message.raw.parts.iter().find(|part| super::is_chat_ctx_part(part)).and_then(
                         |part| part.metadata.as_ref()?.get(ANSWER_CONTEXT_ID_KEY)?.as_str(),
                     );
-                if let Some(id) = transient {
-                    current.retain(|line| !line.from_frontend || line.id != id);
+                if let Some(id) = transient
+                    && let Some(index) =
+                        current.iter().position(|line| line.from_frontend && line.id == id)
+                {
+                    let question = current.remove(index);
+                    // This turn can still supersede wording saved earlier, even in this batch.
+                    saved.retain(|line| line.id != id || line == &question);
                 }
                 merge_lines(saved, current);
             }
