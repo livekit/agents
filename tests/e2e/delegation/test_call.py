@@ -564,6 +564,23 @@ async def test_r1_a_result_waits_for_the_person_to_finish_speaking(delegation: D
         assert call.talked_over() == []
 
 
+async def test_r1_the_reply_to_the_persons_turn_has_a_result_that_came_while_they_spoke(
+    delegation: Delegation,
+) -> None:
+    restaurant = delegation.backend("restaurant")
+    async with delegation.call() as call:
+        await call.say("Book dinner on Friday", starts=restaurant)
+        friday = await restaurant.task()
+        await friday.work(1.0)
+
+        async with call.speaking("Is Friday booked?", asks_about=friday):
+            await friday.finish(FRIDAY_BOOKED)
+        assert await call.hear() == FRIDAY_BOOKED
+        await call.hears_nothing(3.0)
+        assert await friday.received(now=True) == ["Book dinner on Friday"]
+        assert list(restaurant.tasks.values()) == [friday]
+
+
 async def test_r2_two_results_ready_together_are_presented_together(delegation: Delegation) -> None:
     restaurant = delegation.backend("restaurant")
     async with delegation.call() as call:

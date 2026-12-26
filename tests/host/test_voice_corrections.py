@@ -217,7 +217,7 @@ async def test_a_correction_after_dispatch_is_sent_to_the_same_task(
     def frontend(history: ChatContext) -> str | FunctionToolCall:
         if (last_input(history) or "").startswith("Ask the person this"):
             return QUESTION
-        if (last_input(history) or "").startswith("Present this remote tool outcome"):
+        if (last_input(history) or "").startswith("New results arrived from background"):
             assert tool_output(history, "changed from high to normal")
             return "Done: the ticket is now normal priority."
         human = latest_human(history)

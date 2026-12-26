@@ -847,7 +847,7 @@ Applications use the session APIs; they do not construct an inbox or poll a dequ
 
 | Mechanism | Scope | Contents | Delivery |
 | --- | --- | --- | --- |
-| Frontend event queue | One frontend conversation | Tool progress, input requests, results and failures | In-process push and wake-up |
+| Frontend event queue | One frontend conversation | Tool progress, input requests, exact output and verbatim results | In-process push and wake-up |
 | Backend request inbox | One transport partition | Incoming messages admitted by endpoint policy | Managed request scheduling and storage |
 
 The presentation queue is transient. Bound SessionState retains communication evidence and
@@ -872,9 +872,12 @@ replace the original final result. A local tool's progress follows the same orde
 
 Enqueueing alone does not invoke the model or start competing speech. The session serializes
 presentation with speech, interruption and VoiceTask scheduling. Progress, questions and
-results use presentation-only replies with business tools withheld. They do not resume an
-unresolved parent tool loop or mark its work complete. Normal human turns and held-response
-wake-ups retain their ordinary planning tools.
+results use presentation-only replies with business tools withheld. A result is written on its
+call when it arrives and told in the deferred reply that local tool results get, which may be
+empty when an earlier reply already told it. For a realtime model that reply's instructions
+also carry the text of each result, local or a backend's, since its server may not hold it.
+Presentations do not resume an unresolved parent tool loop or mark its work complete. Normal
+human turns and held-response wake-ups retain their ordinary planning tools.
 
 Remote latency does not delay interruption handling. A new human turn can reach the frontend
 while the remote body runs. The frontend decides whether acknowledgement is useful; there is
@@ -899,7 +902,7 @@ In voice, the session applies these presentation rules:
 - A ready follow-up can lead the next prompt under the
   [follow-up priority rule](delegation.md#q5-the-answered-task-asks-a-follow-up). Its window
   does not hold the floor or delay another ready question.
-- Results ready together are presented in one reply; each still resolves its own call.
+- Results ready together are told in one reply; each still resolves its own call.
 - A progress announcement not yet heard when its task asks or finishes is withdrawn; the other
   tasks' updates it carried are presented later.
 
@@ -938,8 +941,8 @@ controls its business authorization.
 
 ### Agent replacement and persistence
 
-Queued events are eligible when the active agent exposes the matching configured remote ID
-and the conversational floor is available. The original Agent object need not be active.
+Queued events and results are eligible when the active agent exposes the matching configured
+remote ID and the conversational floor is available. The original Agent object need not be active.
 A similar model-facing tool name does not grant access; replacing an agent never reassigns
 a result to another tool call.
 
@@ -1051,8 +1054,8 @@ for the exact inbox-processing boundaries and a task called from a frontend tool
 ## Structured results in voice
 
 A voice turn delivers conversational speech. `VoiceSession` owns frontend
-remote-tool calls and their pending results; it presents completion after
-resolving the originating tool call. `VoiceTask` returns its typed result to
+remote-tool calls and their pending results; it records a completion when
+it arrives, then presents it. `VoiceTask` returns its typed result to
 the waiting frontend tool. Neither frontend path requires `TextSession`.
 
 The remote backend may use plain `Agent.run()` or a backend
