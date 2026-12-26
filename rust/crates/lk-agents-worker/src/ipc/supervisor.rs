@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::executor::{Connection, Exit, Runner, RunnerExecutor};
 use super::ipc_channel::{ChannelError, SendError, VERSION};
-use super::wire::{Hello, StartJob, ToChild, ToParent, bounded};
+use super::wire::{Hello, ResolvedThread, StartJob, ToChild, ToParent, bounded};
 use lk_agents_abi::worker::ipc::JobRunnerOptions;
 
 #[path = "supervisor_lifecycle.rs"]
@@ -207,6 +207,10 @@ pub trait SupervisorCallbacks: Send + Sync + 'static {
         let _ = (job_id, claims);
         let refused = ApiError::new(ErrorKind::Auth, "the worker is not in token mode");
         Box::pin(std::future::ready(Err(refused)))
+    }
+    /// The runner's job resolved `thread`.
+    fn resolved_thread(&self, thread: ResolvedThread) {
+        let _ = thread;
     }
 }
 
@@ -889,6 +893,7 @@ impl Driver {
             ToParent::CreateJobToken { request_id, claims } => {
                 self.create_job_token(request_id, claims)
             }
+            ToParent::ResolvedThread(thread) => self.host.resolved_thread(thread),
             ToParent::Ready { .. } => {
                 self.fail_protocol(Arc::new(ProtocolError::Unexpected("unsolicited Ready".into())))
             }

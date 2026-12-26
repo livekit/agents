@@ -15,9 +15,10 @@ use livekit_protocol::{
     WorkerMessage,
 };
 use lk_agents_abi::errors::{ApiError, ErrorKind};
+use lk_agents_abi::worker::job::{ResolvedThread, session_channel};
 use lk_agents_abi::worker::types::{DrainOutcome, RegisteredInfo};
 use lk_agents_net::job_token::JobToken;
-use lk_agents_net::strings::shortuuid;
+use lk_agents_net::strings::{is_valid_id, shortuuid};
 use lk_agents_net::token::token_mode;
 use tokio::sync::oneshot;
 
@@ -81,6 +82,8 @@ pub(super) struct Pending {
 pub(super) struct PendingLaunch {
     info: Box<RunningJobInfo>,
     early_status: Option<JobStatus>,
+    /// The thread the job resolved before its launch receipt.
+    early_thread: Option<ResolvedThread>,
     result: lk_agents_abi::BoxFuture<'static, Result<JobId, HostError>>,
 }
 
@@ -122,7 +125,7 @@ impl PendingLaunch {
                 }
             }
         });
-        Self { info: retained, early_status: None, result }
+        Self { info: retained, early_status: None, early_thread: None, result }
     }
 }
 
@@ -314,6 +317,13 @@ impl Worker {
         // Report running jobs after registration so the server can migrate their ownership.
         if !self.active.is_empty() {
             self.queue(migrate_jobs(&self.active), outbox);
+        }
+        // A resolved thread update dropped unsent goes out again, for a job still held; one that
+        // was written before the disconnect is not repeated.
+        for (job_id, update) in outbox.take_lost_threads() {
+            if self.active.iter().any(|j| j.job.id == job_id) {
+                self.queue(update, outbox);
+            }
         }
         self.update_idle_target();
         self.send_worker_status(outbox);
@@ -575,6 +585,9 @@ impl Worker {
                     }
                     self.starting_jobs.insert(job_id.clone(), self.clock.now());
                     self.active.push(*info);
+                    if let Some(thread) = launch.early_thread {
+                        self.on_resolved_thread(job_id.clone(), thread, outbox);
+                    }
                     if let Some(status) = launch.early_status {
                         self.on_job_status(job_id, status, outbox);
                     }
@@ -609,6 +622,30 @@ impl Worker {
             self.dispositions.insert(job_id.clone(), status);
             self.active.retain(|j| j.job.id != job_id);
             self.starting_jobs.remove(&job_id);
+        }
+    }
+
+    /// A job resolved its thread: the server hears it on an update of its own, which repeats the
+    /// job's running status because every update sets the status. An ended job has no server job
+    /// left to record it on, and an ID the server would refuse is not sent.
+    pub(super) fn on_resolved_thread(
+        &mut self,
+        job_id: JobId,
+        thread: ResolvedThread,
+        outbox: &mut Outbox,
+    ) {
+        if !is_valid_id("AT_", &thread.thread_id) {
+            log::debug!(target: lk_agents_abi::LOG_TARGET, job_id = job_id.as_str(); "the job's thread is not a thread ID, the server does not hear it");
+            return;
+        }
+        if let Some(pending) = self.pending.iter_mut().find(|p| p.job.id == job_id)
+            && let PendingState::Launching(launch) = &mut pending.state
+        {
+            launch.early_thread = Some(thread);
+            return;
+        }
+        if self.active.iter().any(|j| j.job.id == job_id) {
+            self.queue(update_resolved_thread(&job_id, &thread), outbox);
         }
     }
 
@@ -793,6 +830,17 @@ pub(super) fn update_job(job_id: &str, status: JobStatus) -> WorkerMessage {
         job_id: job_id.to_string(),
         status: status as i32,
         error: String::new(),
+        ..Default::default()
+    }))
+}
+
+/// A running job's update that tells the server the thread the job resolved.
+fn update_resolved_thread(job_id: &str, thread: &ResolvedThread) -> WorkerMessage {
+    wrap(pb::worker_message::Message::UpdateJob(pb::UpdateJobStatus {
+        job_id: job_id.to_string(),
+        status: JobStatus::JsRunning as i32,
+        thread_id: thread.thread_id.clone(),
+        thread_session_channel: session_channel(thread.channel.as_deref()) as i32,
         ..Default::default()
     }))
 }

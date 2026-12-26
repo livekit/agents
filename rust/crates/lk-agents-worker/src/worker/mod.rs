@@ -12,6 +12,7 @@ use livekit_protocol::{
     self as proto, JobStatus, RegisterWorkerResponse, ServerMessage, WorkerMessage,
 };
 use lk_agents_abi::errors::{ApiError, ErrorKind};
+use lk_agents_abi::worker::job::ResolvedThread;
 use lk_agents_abi::{Clock, Spawner, TimerSet, Ts, WallAnchor};
 use lk_agents_abi::{OwnedTask, SpawnerExt};
 use lk_agents_net::blocking_io::BlockingIo;
@@ -79,6 +80,11 @@ pub enum WorkerCommand {
     JobStatus {
         job_id: JobId,
         status: JobStatus,
+    },
+    /// The job resolved `thread`.
+    ResolvedThread {
+        job_id: JobId,
+        thread: ResolvedThread,
     },
     /// Token mode: asks the server for a token with `claims` for the job `job_id`.
     CreateJobToken {
@@ -355,12 +361,15 @@ fn availability_message(job_id: &str, arguments: crate::AcceptArguments) -> Work
 /// Short-lived write contention only: not a replay log or a delivery guarantee.
 struct Outbox {
     pending: VecDeque<PendingWrite>,
+    /// Each job's latest resolved thread update that was dropped unsent: its job does not
+    /// report the same value twice, so the worker sends it again once it has registered.
+    lost_threads: BTreeMap<JobId, WorkerMessage>,
     timeout: Duration,
     clock: Arc<dyn Clock>,
 }
 impl Outbox {
     fn new(timeout: Duration, clock: Arc<dyn Clock>) -> Self {
-        Self { pending: VecDeque::new(), timeout, clock }
+        Self { pending: VecDeque::new(), lost_threads: BTreeMap::new(), timeout, clock }
     }
 
     fn push(
@@ -396,8 +405,21 @@ impl Outbox {
     fn pop_front(&mut self) -> Option<PendingWrite> {
         self.pending.pop_front()
     }
+    /// Drops what is unsent. A dropped resolved thread update is kept for
+    /// [`take_lost_threads`](Self::take_lost_threads); one already written is not.
     fn clear(&mut self) {
-        self.pending.clear();
+        use livekit_protocol::worker_message::Message as M;
+        for pending in self.pending.drain(..) {
+            if let Some(M::UpdateJob(update)) = &pending.message.message
+                && !update.thread_id.is_empty()
+            {
+                self.lost_threads.insert(update.job_id.clone(), pending.message);
+            }
+        }
+    }
+
+    fn take_lost_threads(&mut self) -> BTreeMap<JobId, WorkerMessage> {
+        std::mem::take(&mut self.lost_threads)
     }
 }
 
@@ -980,6 +1002,9 @@ impl Worker {
             WorkerCommand::Drain { timeout } => self.drain(timeout, outbox),
             WorkerCommand::JobStatus { job_id, status } => {
                 self.on_job_status(job_id, status, outbox)
+            }
+            WorkerCommand::ResolvedThread { job_id, thread } => {
+                self.on_resolved_thread(job_id, thread, outbox)
             }
             WorkerCommand::CreateJobToken { job_id, claims, reply } => {
                 self.request_job_token(job_id, claims, reply, outbox)

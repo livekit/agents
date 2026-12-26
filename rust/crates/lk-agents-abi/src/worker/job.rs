@@ -146,6 +146,25 @@ pub fn job_channel(job: &Job) -> String {
         .unwrap_or_else(|| crate::telemetry::spans::common::VOICE_CHANNEL.to_owned())
 }
 
+/// The protocol's channel of a telemetry channel name, for the job update the server reads;
+/// unspecified for a name it has none for (`delegation`, a custom one).
+pub fn session_channel(name: Option<&str>) -> livekit_protocol::ThreadSessionChannel {
+    name.and_then(|name| {
+        let name = format!("TSC_{}", name.to_ascii_uppercase());
+        livekit_protocol::ThreadSessionChannel::from_str_name(&name)
+    })
+    .unwrap_or_default()
+}
+
+/// The thread a job resolved and the channel its conversation runs on, as its telemetry names
+/// them. The dispatch may name another thread, or none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ResolvedThread {
+    pub thread_id: String,
+    pub channel: Option<String>,
+}
+
 /// The job as its protobuf bytes on the job process channel.
 #[cfg(feature = "serde")]
 mod proto_bytes {
@@ -244,5 +263,25 @@ mod channel_tests {
         }
         assert_eq!(channel_of(Channel::TscUnspecified as i32), (None, "voice".to_owned()));
         assert_eq!(channel_of(9_999), (None, "voice".to_owned()), "a number this build lacks");
+    }
+
+    // Catches: a telemetry channel sent to the server under another enum value, or a name the
+    // protocol has no value for sent as anything but unspecified.
+    #[test]
+    fn a_channel_name_maps_to_the_protocols_value_else_unspecified() {
+        for (name, channel) in [
+            ("voice", Channel::TscVoice),
+            ("chat", Channel::TscChat),
+            ("phone", Channel::TscPhone),
+            ("sms", Channel::TscSms),
+            ("email", Channel::TscEmail),
+            ("a2a", Channel::TscA2a),
+            ("delegation", Channel::TscUnspecified),
+            ("whatsapp", Channel::TscUnspecified),
+            ("unspecified", Channel::TscUnspecified),
+        ] {
+            assert_eq!(session_channel(Some(name)), channel, "{name}");
+        }
+        assert_eq!(session_channel(None), Channel::TscUnspecified);
     }
 }

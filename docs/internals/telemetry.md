@@ -36,9 +36,10 @@ everything to Rust.
    telemetry touchpoint is a path that starts with `telemetry::`: no telemetry
    item is imported under a short name. A reader who cares only about the logic
    skips those lines; review rejects a `use` of a telemetry item outside a
-   telemetry module. Telemetry is output only: logic
-   never reads telemetry state, and removing every `telemetry::` line leaves
-   behavior unchanged.
+   telemetry module. Recorded telemetry is output only:
+   logic never reads recorded spans, metrics or exporter state. The resolved
+   thread and channel on `Cx` are shared context, not recorded telemetry:
+   reporting code may read them (the job update does).
 5. **Standards first.** Model requests, tool calls and agent invocations follow
    the OpenTelemetry GenAI semantic conventions ([reference](telemetry-reference.md#standard-conventions)). LiveKit keys extend them only
    where no convention exists.
@@ -257,6 +258,38 @@ setup and close use the thread and channel from the owner’s log scope without 
 caller's thread.
 
 `Cx.thread` is telemetry only: no storage, routing or delegation code reads it.
+
+**The job's thread reaches the server from the same `Cx`.** The server knows only the thread
+its dispatch names. The job process sends its worker `ToParent::ResolvedThread` with the thread
+and channel of the job's root `Cx` at the job's start, and of the primary session's `Cx` when
+that session starts: a primary session on a store bound to another thread replaces the job's.
+It sends only a value that differs from the last one sent, nothing before a thread resolves,
+and a fake job sends none. The worker forwards a valid `AT_` ID of a job it holds in an
+`UpdateJobStatus` that repeats `JS_RUNNING`, because the server applies the status of every
+update, with `thread_id` and `thread_session_channel`. The status updates themselves carry no
+thread. A thread that resolves before the launch receipt waits for it, and the worker drops a
+thread for a job that ended. A2A turns and standalone text runs have no worker job and send
+nothing.
+
+A job treats the thread and channel its dispatch names as already sent, so it reports only a
+value that differs. The supervisor associates a starting job with its runner before it sends
+`StartJob`, so a thread resolved during the start is delivered. Delivery is best effort: a full
+IPC or worker command queue, or a job process that exits, can lose a report, and two reports
+that arrive before the launch receipt collapse into the last one. A report still unsent when the
+worker's connection drops is sent once after the worker registers again; one already written is
+not repeated. A job kept across a dev reload can lose a report sent before the new worker adopts
+it.
+
+The channel sent is the `Cx`'s, mapped by name to the protocol's enum
+(`worker::job::session_channel`); a name with no value there (`delegation`, a custom one) is
+sent as unspecified. One value is decided for the job update alone: room IO marks
+`RoomIoEvent::ParticipantLinked` with `sip`, the primary session passes it to
+`JobExecution::participant_linked` from its host drain, and while the linked participant is SIP
+and the dispatch names no channel, the job update says `phone`. `sip` is one value: the inbound
+or outbound leg, or none. A relink to another kind, or an unlink, restores the session's
+channel, and a dispatch that names a channel wins over the link. `Cx` does not follow the
+link: for that call `lk.channel` stays `voice` in logs, spans and Cloud metrics while the job
+update says `phone`. This difference is known and accepted.
 
 **The channel travels the same way.** `lk.channel` is one more field next to the thread: on
 `Cx` (`channel()`, `with_channel()`), in the context variable, in the log scope and in the

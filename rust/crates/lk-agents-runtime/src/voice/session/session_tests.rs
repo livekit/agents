@@ -738,7 +738,10 @@ async fn an_outbound_sip_call_has_no_aec_warmup_unless_the_application_set_one()
         let participant = ParticipantLinked { identity: "callee".into() };
         api.api()
             .unwrap()
-            .send(RoomIoEvent::ParticipantLinked { participant, outbound_sip: true })
+            .send(RoomIoEvent::ParticipantLinked {
+                participant,
+                sip: Some(lk_agents_abi::voice::room_owner::SipLeg::Outbound),
+            })
             .unwrap();
         let (call, answer) = api.call(Answer::idle).unwrap();
         let wait = SpeechCommand::WaitForIdle { hold: None, call: Some(call.id) };

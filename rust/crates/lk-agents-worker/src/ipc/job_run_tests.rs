@@ -343,6 +343,8 @@ async fn the_simulator_leaving_ends_the_job_as_a_completed_simulation() {
 struct JobThread {
     me: std::sync::Weak<JobThread>,
     crash: Option<&'static str>,
+    /// The thread a real (not fake) job resolves as it starts; a fake job without one.
+    resolves: Option<&'static str>,
     objects: Arc<Objects>,
     reasons: Arc<Mutex<Vec<Option<String>>>>,
     client: OnceLock<Arc<ChildChannel>>,
@@ -383,13 +385,13 @@ impl JobProcess for JobThread {
     fn start_job(
         &self,
         _cx: &lk_agents_abi::telemetry::Cx,
-        _: StartJob,
+        job: StartJob,
     ) -> BoxFuture<'_, Result<Arc<dyn JobExecution>, HostError>> {
         Box::pin(async move {
             let env = ProcessEnv::current_runtime();
             let run = JobRun::new(
                 &env,
-                true,
+                self.resolves.is_none(),
                 5.0,
                 false,
                 "ws://localhost".into(),
@@ -405,6 +407,10 @@ impl JobProcess for JobThread {
                 false,
                 "r".into(),
             );
+            if let Some(thread) = self.resolves {
+                use lk_agents_abi::worker::ipc_host::JobRun as _;
+                run.start_trace(job, Some(thread.to_owned()));
+            }
             let run = Arc::new(run);
             let host: Arc<dyn JobProcess> = self.me.upgrade().expect("the thread holds its host");
             let client = self.client.get().expect("the client serves the job").clone();
@@ -469,6 +475,8 @@ impl JobProcess for JobThread {
 /// Launches [`JobThread`]s the way `JobLauncher` launches a thread runner.
 struct ThreadLauncher {
     crash: Option<&'static str>,
+    /// The thread a real (not fake) job resolves as it starts; a fake job without one.
+    resolves: Option<&'static str>,
     reasons: Arc<Mutex<Vec<Option<String>>>>,
 }
 
@@ -485,6 +493,7 @@ impl lk_agents_abi::worker::ipc_host::JobLauncher for ThreadLauncher {
         let child = Arc::new_cyclic(|me| JobThread {
             me: me.clone(),
             crash: self.crash,
+            resolves: self.resolves,
             objects: Arc::default(),
             reasons: self.reasons.clone(),
             client: OnceLock::new(),
@@ -523,8 +532,11 @@ async fn a_raising_entrypoint_fails_the_job() {
     use lk_agents_abi::worker::ipc::{JobRunnerOptions, JobStatus};
     use lk_agents_abi::worker::ipc_host::JobSupervisor as _;
     let reasons = Arc::new(Mutex::new(Vec::new()));
-    let launcher =
-        Arc::new(ThreadLauncher { crash: Some("entrypoint raised"), reasons: reasons.clone() });
+    let launcher = Arc::new(ThreadLauncher {
+        crash: Some("entrypoint raised"),
+        resolves: None,
+        reasons: reasons.clone(),
+    });
     let options = JobRunnerOptions {
         thread: true,
         initialize_timeout: 5.0,
@@ -560,7 +572,8 @@ async fn a_job_shut_down_by_its_worker_states_why_and_succeeds() {
     use lk_agents_abi::worker::ipc::{JobRunnerOptions, JobStatus};
     use lk_agents_abi::worker::ipc_host::JobSupervisor as _;
     let reasons = Arc::new(Mutex::new(Vec::new()));
-    let launcher = Arc::new(ThreadLauncher { crash: None, reasons: reasons.clone() });
+    let launcher =
+        Arc::new(ThreadLauncher { crash: None, resolves: None, reasons: reasons.clone() });
     let options = JobRunnerOptions {
         thread: true,
         initialize_timeout: 5.0,
@@ -660,4 +673,234 @@ async fn a_token_mode_job_waits_for_its_parent_and_a_cancelled_run_removes_its_t
     running.abort();
     assert!(running.await.unwrap_err().is_cancelled());
     assert!(job_token::cached(Some(&key), INFERENCE_CLAIMS).is_err(), "the tokens stayed");
+}
+
+/// A job run the parent handed over, its dispatch naming `dispatched` and its start resolving
+/// `resolved`, and the parent's end of its channel.
+fn handed_over(
+    fake: bool,
+    dispatched: &str,
+    resolved: Option<&str>,
+) -> (JobRun, Channel<ToChild, ToParent>) {
+    let job = livekit_protocol::Job {
+        id: "AJ_thread".into(),
+        thread_id: dispatched.into(),
+        ..Default::default()
+    };
+    handed_over_job(fake, job, resolved)
+}
+
+fn handed_over_job(
+    fake: bool,
+    job: livekit_protocol::Job,
+    resolved: Option<&str>,
+) -> (JobRun, Channel<ToChild, ToParent>) {
+    let run = JobRun::new(
+        &ProcessEnv::current_runtime(),
+        fake,
+        5.0,
+        false,
+        "ws://localhost".into(),
+        None,
+        5.0,
+        String::new(),
+        String::new(),
+    )
+    .unwrap();
+    let info = lk_agents_abi::worker::job::RunningJobInfo {
+        accept_arguments: Default::default(),
+        job,
+        url: "ws://localhost".into(),
+        token: "join".into(),
+        worker_id: "AW_1".into(),
+        fake_job: fake,
+        received_at: None,
+        accepted_at: None,
+        assigned_at: None,
+        launched_at: 0.0,
+    };
+    run.start_trace(StartJob { info, traceparent: None }, resolved.map(str::to_owned));
+    let (parent, child) = crate::ipc::ipc_channel::memory::<ToChild, ToParent>(&crate::test_rt());
+    run.report_to(Arc::new(child));
+    (run, parent)
+}
+
+fn session_on(thread: Option<&str>) -> telemetry::Cx {
+    telemetry::Cx::NONE.with_thread(thread).with_channel(Some("voice"))
+}
+
+fn voice_thread(thread_id: &str) -> ToParent {
+    ToParent::ResolvedThread(ResolvedThread {
+        thread_id: thread_id.into(),
+        channel: Some("voice".into()),
+    })
+}
+
+// The storage resolves another thread than the dispatch names, then the primary session opens a
+// third. Catches the dispatch's thread sent for the resolved one, a thread sent again unchanged,
+// and a change the worker never hears.
+#[tokio::test]
+async fn the_worker_hears_each_thread_the_job_resolves_once() {
+    use lk_agents_abi::worker::ipc_host::JobExecution as _;
+    let (run, parent) = handed_over(false, "AT_dispatched", Some("AT_resolved"));
+    assert_eq!(parent.recv().await.unwrap(), voice_thread("AT_resolved"));
+
+    run.session_started(session_on(Some("AT_resolved")));
+    run.session_started(session_on(Some("AT_session")));
+    assert_eq!(parent.recv().await.unwrap(), voice_thread("AT_session"));
+}
+
+// The storage refuses the dispatch's thread, so the job starts without one; its session creates
+// one later. Catches the refused ID sent as the job's thread, and the later thread never sent.
+#[tokio::test]
+async fn a_job_without_a_resolved_thread_reports_none_until_its_session_resolves_one() {
+    use lk_agents_abi::worker::ipc_host::JobExecution as _;
+    let (run, parent) = handed_over(false, "AT_refused", None);
+    run.session_started(session_on(None));
+    run.session_started(session_on(Some("AT_created")));
+    assert_eq!(parent.recv().await.unwrap(), voice_thread("AT_created"));
+}
+
+// Catches: a console or simulated job, which has no job on the server, reporting a thread.
+#[tokio::test]
+async fn a_fake_job_reports_no_thread() {
+    let (run, parent) = handed_over(true, "", Some("AT_resolved"));
+    drop(run);
+    assert!(parent.recv().await.is_err(), "the fake job sent its thread");
+}
+
+fn phone_thread(thread_id: &str) -> ToParent {
+    ToParent::ResolvedThread(ResolvedThread {
+        thread_id: thread_id.into(),
+        channel: Some("phone".into()),
+    })
+}
+
+// The primary session links a SIP participant before its thread resolves. Catches a report with
+// a channel and no thread, and a first report that says `voice` for a phone call.
+#[tokio::test]
+async fn a_sip_link_before_the_thread_makes_the_first_report_phone() {
+    use lk_agents_abi::worker::ipc_host::JobExecution as _;
+    let (run, parent) = handed_over(false, "", None);
+    run.participant_linked(true);
+    run.session_started(session_on(Some("AT_created")));
+    assert_eq!(parent.recv().await.unwrap(), phone_thread("AT_created"));
+}
+
+// The channel the worker hears follows the linked participant: SIP is `phone`, any other is the
+// session's own. Catches a link that changes nothing reported again, a SIP link after the first
+// report never sent, and `phone` kept after a relink to a participant that is not SIP.
+#[tokio::test]
+async fn the_reported_channel_follows_the_linked_participant() {
+    use lk_agents_abi::worker::ipc_host::JobExecution as _;
+    let (run, parent) = handed_over(false, "", Some("AT_resolved"));
+    assert_eq!(parent.recv().await.unwrap(), voice_thread("AT_resolved"));
+
+    run.participant_linked(false);
+    run.participant_linked(true);
+    assert_eq!(parent.recv().await.unwrap(), phone_thread("AT_resolved"));
+    // The job's telemetry does not follow the link: it stays on the dispatch's channel.
+    let channel = {
+        let root = run.inner.root.lock();
+        root.as_ref().expect("the job's span").cx().channel().map(str::to_owned)
+    };
+    assert_eq!(channel.as_deref(), Some("voice"));
+
+    run.participant_linked(true);
+    run.participant_linked(false);
+    assert_eq!(parent.recv().await.unwrap(), voice_thread("AT_resolved"));
+}
+
+// The dispatch names `sms` and the session links a SIP participant. Catches the link overriding
+// the dispatch's channel, so that the job record and the job's telemetry disagree.
+#[tokio::test]
+async fn the_dispatch_channel_wins_over_a_sip_link() {
+    use lk_agents_abi::worker::ipc_host::JobExecution as _;
+    let job = livekit_protocol::Job {
+        id: "AJ_sms".into(),
+        thread_session_channel: livekit_protocol::ThreadSessionChannel::TscSms as i32,
+        ..Default::default()
+    };
+    let (run, parent) = handed_over_job(false, job, Some("AT_resolved"));
+    let sms = |thread_id: &str| {
+        ToParent::ResolvedThread(ResolvedThread {
+            thread_id: thread_id.into(),
+            channel: Some("sms".into()),
+        })
+    };
+    assert_eq!(parent.recv().await.unwrap(), sms("AT_resolved"));
+
+    run.participant_linked(true);
+    run.session_started(
+        telemetry::Cx::NONE.with_thread(Some("AT_session")).with_channel(Some("sms")),
+    );
+    assert_eq!(parent.recv().await.unwrap(), sms("AT_session"));
+}
+
+// The job resolves the thread its dispatch names. Catches an update that tells the server what
+// its dispatch already says, and a SIP link on that job that no longer reports `phone`.
+#[tokio::test]
+async fn a_thread_the_dispatch_names_is_reported_only_when_its_channel_changes() {
+    use lk_agents_abi::worker::ipc_host::JobExecution as _;
+    let job = livekit_protocol::Job {
+        id: "AJ_same".into(),
+        thread_id: "AT_dispatched".into(),
+        ..Default::default()
+    };
+    let (run, parent) = handed_over_job(false, job, Some("AT_dispatched"));
+
+    // The first report on the channel is the link's: none was sent for the dispatch's values.
+    run.participant_linked(true);
+    assert_eq!(parent.recv().await.unwrap(), phone_thread("AT_dispatched"));
+}
+
+// A real job process and its supervisor: the job resolves a thread its dispatch does not name
+// while it starts, before the supervisor holds the job as running. Catches that report dropped
+// at the supervisor, and one reported twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_resolved_as_the_job_starts_reaches_the_worker_once() {
+    use crate::ipc::process_pool::JobReport;
+    use lk_agents_abi::worker::ipc::JobRunnerOptions;
+    use lk_agents_abi::worker::ipc_host::JobSupervisor as _;
+    let launcher = Arc::new(ThreadLauncher {
+        crash: None,
+        resolves: Some("AT_resolved"),
+        reasons: Arc::default(),
+    });
+    let options = JobRunnerOptions {
+        thread: true,
+        initialize_timeout: 5.0,
+        close_timeout: 5.0,
+        memory_warn_mb: 0.0,
+        memory_limit_mb: 0.0,
+        ping_interval: 2.5,
+        ping_timeout: 60.0,
+        high_ping_threshold: 0.5,
+        http_proxy: None,
+        asyncio_debug: false,
+    };
+    let threads = Arc::new(Mutex::new(Vec::new()));
+    let seen = threads.clone();
+    let env = ProcessEnv::current_runtime();
+    let sup = crate::ipc::JobSupervisor::new(&env, launcher, options, CallContext::default())
+        .unwrap()
+        .with_observer(Some(Arc::new(
+            move |job: &lk_agents_abi::worker::job::RunningJobInfo, report| {
+                if let JobReport::Thread(thread) = report {
+                    seen.lock().push((job.job.id.clone(), thread));
+                }
+            },
+        )));
+    let limit = Duration::from_secs(10);
+    tokio::time::timeout(limit, sup.start()).await.unwrap().unwrap();
+    tokio::time::timeout(limit, sup.initialize()).await.unwrap().unwrap();
+    let job = crate::ipc::pool::tests::job("j1");
+    let launched = sup.launch_job(job, CallContext::default(), telemetry::Cx::NONE);
+    tokio::time::timeout(limit, launched).await.unwrap().unwrap();
+    // The job ended and its channel closed: every report it sent was handled.
+    tokio::time::timeout(limit, sup.aclose()).await.unwrap();
+    assert!(tokio::time::timeout(limit, sup.join()).await.unwrap());
+
+    let thread = ResolvedThread { thread_id: "AT_resolved".into(), channel: Some("voice".into()) };
+    assert_eq!(*threads.lock(), [("j1".to_owned(), thread)]);
 }

@@ -572,3 +572,45 @@ async fn closed_setup_task_admission_retires_an_unpolled_handoff_without_panicki
     settle().await;
     api.aclose("user_initiated".into(), false).unwrap().await;
 }
+
+/// A job run that passes on what its primary session tells it of the linked participant.
+struct Links(tokio::sync::mpsc::UnboundedSender<bool>);
+
+impl lk_agents_abi::worker::ipc_host::JobExecution for Links {
+    fn session_closed(&self, _reason: String) {}
+    fn add_framework_shutdown(
+        &self,
+        _name: String,
+        _shutdown: lk_agents_abi::worker::ipc_host::FrameworkShutdown,
+    ) {
+    }
+    fn participant_linked(&self, sip: bool) {
+        let _ = self.0.send(sip);
+    }
+}
+
+// What the session's host drain tells its job for each room event. A job's primary session holds
+// the job's run; a later session of the job holds none
+// (`the_first_session_claimed_is_the_jobs_primary_and_every_one_closes_with_the_job`).
+// Catches: a SIP link or an unlink of the primary session that its job never hears.
+#[test]
+fn a_primary_sessions_sip_link_and_unlink_reach_its_job() {
+    use lk_agents_abi::voice::room_io::{ParticipantLinked, ParticipantUnlinked};
+    use lk_agents_abi::voice::room_owner::{RoomIoEvent, SipLeg};
+    let (links, mut linked) = tokio::sync::mpsc::unbounded_channel();
+    let run = Links(links);
+    let link = |sip| {
+        let participant = ParticipantLinked { identity: "caller".into() };
+        super::VoiceHostEvent::Room(RoomIoEvent::ParticipantLinked { participant, sip })
+    };
+    let reason = lk_agents_abi::voice::rtc::DisconnectReason::ClientInitiated;
+    let unlinked = ParticipantUnlinked { identity: "caller".into(), reason };
+    let unlink = super::VoiceHostEvent::Room(RoomIoEvent::ParticipantUnlinked(unlinked));
+
+    for event in [link(Some(SipLeg::Inbound)), unlink, link(Some(SipLeg::Outbound)), link(None)] {
+        super::report_link(Some(&run), &event);
+        super::report_link(None, &event);
+    }
+    let heard: Vec<bool> = std::iter::from_fn(|| linked.try_recv().ok()).collect();
+    assert_eq!(heard, [true, false, true, false]);
+}

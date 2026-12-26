@@ -116,7 +116,7 @@ impl VoiceDriver {
                     self.begin_closing(now, Close { reason, drain: false, error: None });
                 }
             }
-            RoomIoEvent::ParticipantLinked { participant, outbound_sip } => {
+            RoomIoEvent::ParticipantLinked { participant, sip } => {
                 self.record_trace(RoomStep::Link(RoomLinkStep::Linked));
                 let identity = participant.identity.as_str();
                 let known = self.session.room.link(identity, false);
@@ -126,7 +126,8 @@ impl VoiceDriver {
                     self.apply_user_state_updates(updates);
                 };
                 // An outbound SIP call has no warmup, unless the application set one itself.
-                if *outbound_sip && !self.session.config.aec_warmup_given() {
+                let outbound_sip = *sip == Some(lk_agents_abi::voice::room_owner::SipLeg::Outbound);
+                if outbound_sip && !self.session.config.aec_warmup_given() {
                     let patch = crate::agent_session::options::aec_warmup_layer(None);
                     let diff = self.session.config.configure(&patch);
                     let layer = crate::agent_session::options::ConfigLayer::Session;

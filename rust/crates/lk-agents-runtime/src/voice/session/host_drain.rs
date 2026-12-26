@@ -36,6 +36,7 @@ impl HostDrain {
                     self.answer(call, runner.api().clone(), &mut answering).await
                 }
                 ev => {
+                    report_link(self.job_run.as_deref(), &ev);
                     let speeches = Arc::clone(&runner.speeches);
                     let Some(wire) = ev.wire(self.anchor, &|id| speeches.object(id)) else {
                         continue;
@@ -268,6 +269,21 @@ fn turn_edits(
         edits.push(TurnEdit::ReplaceItems(items));
     }
     edits
+}
+
+/// Tells the job of a primary session whether the participant it links is a SIP one; an unlink
+/// leaves none linked. A session that is not its job's primary holds no run.
+pub(super) fn report_link(
+    job_run: Option<&dyn lk_agents_abi::worker::ipc_host::JobExecution>,
+    event: &VoiceHostEvent,
+) {
+    use lk_agents_abi::voice::room_owner::RoomIoEvent;
+    let (Some(run), VoiceHostEvent::Room(event)) = (job_run, event) else { return };
+    match event {
+        RoomIoEvent::ParticipantLinked { sip, .. } => run.participant_linked(sip.is_some()),
+        RoomIoEvent::ParticipantUnlinked(_) => run.participant_linked(false),
+        _ => {}
+    }
 }
 
 #[cfg(test)]

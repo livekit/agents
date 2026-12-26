@@ -280,7 +280,7 @@ fn room(s: &mut Session, n: u64, ev: RoomIoEvent) {
 
 fn linked(identity: &str) -> RoomIoEvent {
     let participant = ParticipantLinked { identity: identity.into() };
-    RoomIoEvent::ParticipantLinked { participant, outbound_sip: false }
+    RoomIoEvent::ParticipantLinked { participant, sip: None }
 }
 
 fn named<'a>(spans: &'a [SpanRecord], name: &str) -> Vec<&'a SpanRecord> {

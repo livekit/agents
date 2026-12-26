@@ -204,3 +204,24 @@ async fn a_panicking_completion_handler_still_ends_join() {
     assert!(!within(sup.join()).await, "the launcher never heard of the run");
     assert_eq!(launcher.completions.lock().len(), 1);
 }
+
+// Catches: a resolved thread reported without its job, or for a runner that holds none.
+#[test]
+fn a_resolved_thread_is_reported_with_the_runners_job() {
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let seen = reports.clone();
+    let logger = JobLogger {
+        observer: Some(Arc::new(move |job: &RunningJobInfo, report| {
+            seen.lock().push((job.job.id.clone(), report));
+        })),
+        ..JobLogger::default()
+    };
+    let thread = ResolvedThread { thread_id: "AT_1".into(), channel: Some("voice".into()) };
+    logger.resolved_thread(thread.clone());
+    assert!(reports.lock().is_empty(), "reported without a job");
+
+    let held = job("AJ_1");
+    logger.state.lock().running_job = Some(held.clone());
+    logger.resolved_thread(thread.clone());
+    assert_eq!(*reports.lock(), [(held.job.id, JobReport::Thread(thread))]);
+}

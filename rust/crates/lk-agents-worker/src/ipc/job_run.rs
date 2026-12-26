@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::ipc_channel::Channel;
 
-use super::wire::{ToChild, bounded};
+use super::wire::{ResolvedThread, ToChild, bounded};
 use super::{ToParent, secs};
 use lk_agents_net::env::ProcessEnv;
 use lk_agents_net::job_token::{
@@ -117,6 +117,23 @@ struct Inner {
     session: OnceLock<telemetry::Cx>,
     /// The job's `job_entrypoint`, once it runs.
     entry: OnceLock<telemetry::Cx>,
+    thread: Mutex<ThreadReport>,
+}
+
+/// The channel the worker hears for a job whose primary session linked a SIP participant.
+const PHONE_CHANNEL: &str = "phone";
+
+/// The thread the job resolved and the one its worker last heard, so the worker hears each
+/// change once.
+#[derive(Default)]
+struct ThreadReport {
+    resolved: Option<ResolvedThread>,
+    /// The primary session's linked participant is a SIP one: the worker hears `phone` for the
+    /// channel, which the job's telemetry does not follow.
+    sip_linked: bool,
+    /// The dispatch names the channel: the worker hears that one whoever is linked.
+    dispatched_channel: bool,
+    sent: Option<ResolvedThread>,
 }
 
 impl JobExecution for JobRun {
@@ -130,7 +147,13 @@ impl JobExecution for JobRun {
     }
 
     fn session_started(&self, trace: telemetry::Cx) {
+        self.inner.thread_resolved(&trace);
         let _ = self.inner.session.set(trace);
+    }
+
+    fn participant_linked(&self, sip: bool) {
+        self.inner.thread.lock().sip_linked = sip;
+        self.inner.report_thread();
     }
 
     fn rpc_trace(&self) -> Option<telemetry::Cx> {
@@ -151,6 +174,8 @@ impl JobRun {
 
     pub(crate) fn report_to(&self, parent: Arc<Channel<ToParent, ToChild>>) {
         self.inner.parent.modify(|slot| *slot = Some(parent));
+        // The job's own thread resolved before its start returned the run.
+        self.inner.report_thread();
     }
 
     /// Token mode: the parent's answer to a token request of this job.
@@ -228,6 +253,38 @@ fn cancelled(error: &HostError) -> bool {
 }
 
 impl Inner {
+    /// `cx` carries the thread the job runs on: the job's own at its start, then the primary
+    /// session's. A job without a resolved thread reports none.
+    fn thread_resolved(&self, cx: &telemetry::Cx) {
+        let Some(thread_id) = cx.thread() else { return };
+        let channel = cx.channel().map(str::to_owned);
+        self.thread.lock().resolved =
+            Some(ResolvedThread { thread_id: thread_id.to_owned(), channel });
+        self.report_thread();
+    }
+
+    /// Tells the worker the resolved thread and its channel unless it heard both last; nothing
+    /// before a thread resolves. A fake job has no server job to record it on.
+    fn report_thread(&self) {
+        let Some(parent) = self.parent.with(|parent| parent.clone()).filter(|_| !self.fake) else {
+            return;
+        };
+        let mut report = self.thread.lock();
+        let Some(mut thread) = report.resolved.clone() else { return };
+        if report.sip_linked && !report.dispatched_channel {
+            thread.channel = Some(PHONE_CHANNEL.into());
+        }
+        if report.sent.as_ref() == Some(&thread) {
+            return;
+        }
+        match parent.try_send(ToParent::ResolvedThread(thread.clone())) {
+            Ok(()) => report.sent = Some(thread),
+            Err(error) => {
+                log::debug!(target: lk_agents_abi::LOG_TARGET, "the IPC parent did not hear the job's thread: {error}");
+            }
+        }
+    }
+
     fn end(&self, reason: String, cause: ShutdownCause) {
         let mut st = self.state.lock();
         // The session's close can reach the job before the application's own `shutdown`.
@@ -648,6 +705,7 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
                 job: OnceLock::new(),
                 session: OnceLock::new(),
                 entry: OnceLock::new(),
+                thread: Mutex::default(),
             }),
         })
     }
@@ -665,8 +723,20 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
 
     fn start_trace(&self, job: StartJob, thread: Option<String>) {
         let inner = &self.inner;
+        {
+            use lk_agents_abi::worker::job::{dispatch_channel, job_channel, job_thread};
+            let dispatched = &job.info.job;
+            let mut report = inner.thread.lock();
+            report.dispatched_channel = dispatch_channel(dispatched).is_some();
+            // The server holds what its dispatch names: only another value is a report.
+            report.sent = job_thread(dispatched).map(|thread_id| ResolvedThread {
+                thread_id: thread_id.to_owned(),
+                channel: Some(job_channel(dispatched)),
+            });
+        }
         let telemetry::JobTrace { job, span } =
             telemetry::start_job(&inner.tracer, inner.cloud.as_ref(), &job, thread.as_deref());
+        inner.thread_resolved(span.cx());
         let _ = inner.job.set(job);
         *inner.root.lock() = Some(span);
     }
