@@ -628,8 +628,14 @@ turn cannot consume them. Finalizing a handler waits for its admitted output.
 A new unaddressed message reaches the current local agent without automatically creating a task.
 Recognized answers continue their original waiting work; side conversation remains taskless.
 An explicit `taskId` selects existing work under the [A2A continuation contract](protocol/a2a.md#answering-a-task);
-a message that names a working task is a turn of that task beside its running tool, but the
-running turn's answer can still be sent first and then ends the task.
+a message that names a working task is a turn of that task beside its running tool.
+While the tool runs, that turn's reply is progress of the task and its `working` status
+message; every request of the task stays open and ends with the task's one outcome.
+A message picked up but whose handler has not yet called `agent.run` when the running turn
+ends is too late to change it: the old answer completes the task.
+A handler that returns after that outcome keeps all of its context and application writes, or
+none when another handler saved that context after this one loaded it and the two differ: its
+run then ends `failed` with `context-version-conflict`.
 Canceling one task targets that task's owned work; it does not cancel other admitted tasks.
 An opaque handler that has not entered managed execution still owns its own cancellation and
 output. Its committed dialogue is observed by the managed conversation without replaying it

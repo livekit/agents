@@ -13,10 +13,19 @@ from datetime import timedelta
 import httpx
 import pytest
 
-from livekit.agents import Agent, APIStatusError, InputRequired, RunContext
+from livekit.agents import (
+    Agent,
+    APIStatusError,
+    DelegationOptions,
+    InputRequired,
+    RunContext,
+    SessionState,
+    VoiceSession,
+    persisted,
+)
 from livekit.agents._generated.a2a_metadata import KIND, MERGED_INTO
-from livekit.agents.a2a import A2ASessionContext
-from livekit.agents.llm import ChatContext
+from livekit.agents.a2a import A2ASessionContext, RemoteAgent
+from livekit.agents.llm import ChatContext, FunctionCallOutput
 from livekit.agents.storage import ContextStore
 from tests.fakes import FakeLLM, Hang, Reply, tool_call, until
 
@@ -37,6 +46,12 @@ class BookingService:
     pause: Hang = field(default_factory=Hang)
 
 
+@dataclass
+class Desk:
+    session: SessionState = persisted(default_factory=SessionState)
+    nights: int = persisted(default=1)
+
+
 def front_desk(service: BookingService) -> Agent:
     def reply(chat_ctx: ChatContext) -> Reply:
         last = chat_ctx.items[-1]
@@ -44,6 +59,7 @@ def front_desk(service: BookingService) -> Agent:
             return {
                 "Reserve a room.": tool_call("reserve"),
                 "When is check-in?": "Check-in is at 3pm.",
+                "Make it two nights.": tool_call("stay", nights=2),
                 "Book a taxi.": tool_call("taxi"),
                 "Which room?": tool_call("choose"),
                 "The double.": "The double it is.",
@@ -53,6 +69,8 @@ def front_desk(service: BookingService) -> Agent:
             }[last.text_content or ""]
         if last.type == "function_call_output" and last.output == "Taxi T1":
             return "Your taxi is T1."
+        if last.type == "function_call_output" and last.output == "Stay saved":
+            return "Noted: two nights."
         # A delivery turn finds the held call's output in place, where the call was made.
         if any(
             i.type == "function_call_output" and i.output == "Reservation R1"
@@ -73,6 +91,12 @@ def front_desk(service: BookingService) -> Agent:
         await service.gate.wait()
         service.effects.append(ctx.task_id)
         return "Reservation R1"
+
+    @agent.tool
+    async def stay(ctx: RunContext[Desk], nights: int) -> str:
+        """Save the nights of the stay."""
+        ctx.context.nights = nights
+        return "Stay saved"
 
     @agent.tool
     async def taxi(ctx: RunContext) -> str:
@@ -214,6 +238,177 @@ async def test_a_held_tool_keeps_its_task_while_a_side_question_and_another_task
     assert service.effects == [booking_task], "one business effect, on the booking's task"
     for task in (side_task, taxi_task):
         assert MERGED_INTO not in json.dumps(task)
+
+
+async def test_a_follow_up_to_a_live_agent_is_a_turn_beside_its_running_tool(
+    a2a_door: Door,
+) -> None:
+    """A message that names a live task gets a model turn of that task while its tool is held."""
+    service = BookingService()
+    agent = front_desk(service)
+    requests: dict[str, int] = {}
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        app = await ctx.store.load_context(Desk())
+        result = await agent.run(ctx.message, context=ctx.store.bind(app))
+        requests[ctx.messages[0].message_id] = result.usage.requests
+        return result
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(lambda: booking.progress(), "the held tool's progress was not streamed")
+        task, thread = booking.task["id"], booking.task["contextId"]
+        follow_up = send("Make it two nights.", "m-change", context_id=thread, task_id=task)
+        async with streaming(door, follow_up) as change:
+            await until(lambda: change.progress(), "the reply was not streamed")
+            assert change.progress() == ["Noted: two nights."]
+            held = await get_task(door, task, thread)
+            assert held["status"]["state"] == "TASK_STATE_WORKING"  # type: ignore[index]
+            assert change.task["id"] == task
+            assert service.effects == [], "the tool is still held"
+
+            service.gate.set()
+            for stream in (change, booking):
+                await asyncio.wait_for(stream.reader, timeout=5)
+                assert stream.final()["taskId"] == task
+                assert stream.final()["status"]["state"] == "TASK_STATE_COMPLETED"
+                assert "Booked reservation R1." in "".join(stream.answer())
+        assert requests["m-booking"] > 0
+        assert requests["m-change"] == 0, "the outcome's usage counts for one request"
+    assert service.started == [task]
+
+
+async def test_a_delegating_call_ends_with_its_live_tasks_result_after_a_change(
+    a2a_door: Door,
+) -> None:
+    """A change forwarded after the held tool's progress keeps the caller's call open until the
+    task's result."""
+    service = BookingService()
+    desk = front_desk(service)
+    threads: list[str] = []
+    relayed: list[str] = []
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        threads.append(ctx.thread.id)
+        app = await ctx.store.load_context(Desk())
+        return await desk.run(ctx.message, context=ctx.store.bind(app))
+
+    def frontend(history: ChatContext) -> Reply:
+        text = history.items[-1].text_content if history.items[-1].type == "message" else None
+        if text == "Reserve a room.":
+            return tool_call("hotel", request=text)
+        if text == "Make it two nights.":
+            return tool_call("hotel", request=text, task_id=service.started[0])
+        if text and "Noted: two nights." in text:
+            relayed.append(text)
+        return "Okay."
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        VoiceSession(
+            context=ContextStore().bind(),
+            vad=None,
+            delegation=DelegationOptions(routing_model=None),
+        ) as session,
+    ):
+        remote = RemoteAgent(str(door.base_url).rstrip("/"), name="hotel", token="t")
+        await session.start(
+            Agent(
+                name="front", instructions="Help.", tools=[remote.as_tool()], llm=FakeLLM(frontend)
+            )
+        )
+        await session.generate_reply(user_input="Reserve a room.")
+        await until(lambda: service.updated.is_set(), "the held tool reported no progress")
+        async with asyncio.timeout(5):
+            # the backend's model is free: its first turn ended beside the held tool
+            while "I'm checking availability." not in json.dumps(
+                (await get_task(door, service.started[0], threads[0]))["status"]
+            ):
+                await asyncio.sleep(0.01)
+
+        def call() -> FunctionCallOutput:
+            return next(i for i in session.history.items if i.type == "function_call_output")
+
+        await session.generate_reply(user_input="Make it two nights.")
+        await until(lambda: relayed or call().is_error, "the change's reply never arrived", 5)
+        assert not call().is_error, call().output
+        service.gate.set()
+        await until(
+            lambda: "Booked reservation R1." in call().output, "the result never arrived", 5
+        )
+    assert service.effects == [service.started[0]]
+
+
+@pytest.mark.parametrize("change", ["Make it two nights.", "When is check-in?"])
+async def test_a_later_handler_of_a_live_task_saves_its_context_only_if_unchanged(
+    a2a_door: Door, change: str
+) -> None:
+    """The first handler to return saves; a later one that saves another value keeps nothing."""
+    service = BookingService()
+    agent = front_desk(service)
+    nights: dict[str, int] = {}
+    stored: list[object] = []
+
+    async def handler(ctx: A2ASessionContext) -> object:
+        app = await ctx.store.load_context(Desk())
+        async with ctx.store.independent_transaction() as tx:
+            await tx.execute("CREATE TABLE IF NOT EXISTS returns (nights INTEGER)")
+        async with ctx.store.transaction() as tx:
+            stored[:] = [app.nights, await tx.fetch("SELECT nights FROM returns")]
+        result = await agent.run(ctx.message, context=ctx.store.bind(app))
+        nights[ctx.messages[0].message_id] = app.nights
+        await ctx.store.save_context(app)
+        async with ctx.store.transaction() as tx:
+            await tx.execute("INSERT INTO returns VALUES (?)", [app.nights])
+        return result
+
+    async with (
+        a2a_door(handler, inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(lambda: booking.progress(), "the held tool's progress was not streamed")
+        task, thread = booking.task["id"], booking.task["contextId"]
+        follow_up = send(change, "m-change", context_id=thread, task_id=task)
+        async with streaming(door, follow_up) as changed:
+            await until(lambda: changed.progress(), "the reply was not streamed")
+            service.gate.set()
+            await asyncio.wait_for(asyncio.gather(changed.reader, booking.reader), timeout=5)
+        await door.post("/v1", json=send("When is check-in?", "m-side", context_id=thread))
+
+    if change == "Make it two nights.":
+        assert (nights["m-booking"], nights["m-change"]) == (1, 2)
+        assert stored == [1, [[1]]]
+    else:
+        assert stored == [1, [[1], [1]]]
+
+
+async def test_canceling_a_live_task_ends_the_request_that_already_got_its_reply(
+    a2a_door: Door,
+) -> None:
+    """A cancel after the follow-up's reply ends both streams canceled and stops the tool."""
+    service = BookingService()
+    async with (
+        a2a_door(handler_for(front_desk(service)), inbox="live") as door,
+        streaming(door, send("Reserve a room.", "m-booking")) as booking,
+    ):
+        await until(lambda: booking.progress(), "the held tool's progress was not streamed")
+        task, thread = booking.task["id"], booking.task["contextId"]
+        follow_up = send("Make it two nights.", "m-change", context_id=thread, task_id=task)
+        async with streaming(door, follow_up) as change:
+            await until(lambda: change.progress(), "the reply was not streamed")
+            params = {"id": task, "contextId": thread}
+            await door.post(
+                "/v1", json={"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": params}
+            )
+            for stream in (change, booking):
+                await asyncio.wait_for(stream.reader, timeout=5)
+                assert stream.final()["status"]["state"] == "TASK_STATE_CANCELED"
+        # a new owner takes the next message, so the canceled one closed
+        side = await door.post("/v1", json=send("When is check-in?", "m-side", context_id=thread))
+        assert side.json()["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert service.effects == []
 
 
 @pytest.mark.parametrize("inbox", ["queue", "live"])

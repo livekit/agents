@@ -29,6 +29,8 @@ pub const VERBATIM_KEY: &str = "https://livekit.io/a2a/ext/agents/v1/verbatim";
 /// extension negotiation. Unflagged working text is status, not an announcement request.
 #[crate::host(constant(name = "PROGRESS", path = "livekit.agents.a2a"))]
 pub const PROGRESS_KEY: &str = "https://livekit.io/a2a/ext/agents/v1/progress";
+/// The `messageId` of the follow-up a working task's status message replies to.
+pub const REPLY_TO_KEY: &str = "https://livekit.io/a2a/ext/agents/v1/replyTo";
 #[crate::host(constant)]
 pub const KIND_DELEGATION: &str = "delegation";
 #[crate::host(constant)]

@@ -425,6 +425,12 @@ impl Turn {
             Operation::Accepted(task_id) => {
                 self.announce_accepted(&call.partition_key, &task_id).await?
             }
+            Operation::Publish(event) => {
+                if let Some(publisher) = &self.publisher {
+                    publisher.event(&event).await;
+                }
+                Completion::Done
+            }
             Operation::Open { run_id, task_id, channel, access, pickup } => {
                 let options = RunOptions {
                     channel,

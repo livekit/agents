@@ -1,6 +1,7 @@
 use super::PARTITION_POLL_PAUSE;
 use std::time::Duration;
 
+use lk_agents_abi::a2a::metadata::REPLY_TO_KEY;
 use lk_agents_abi::storage::thread::{ItemRow, TaskRow};
 use lk_agents_abi::storage::{Ask, StorageError, TaskState};
 
@@ -320,6 +321,16 @@ impl TaskMachine {
             // the live owner still holds the task, so its requests keep waiting
             for transition in &mut settled.transitions {
                 transition.patch.answered = false;
+                if let Some(reply) = &mut transition.patch.status_message
+                    && turn.task_ids != [turn.answer_task.clone()]
+                {
+                    // the follow-up's own request finds its reply on the task by this key
+                    let answered = turn.batch.last().expect("a turn has a message");
+                    reply
+                        .metadata
+                        .get_or_insert_default()
+                        .insert(REPLY_TO_KEY.to_owned(), answered.message_id.clone().into());
+                }
             }
         }
         // A live continuation answers with the task it continues, even when this request

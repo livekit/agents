@@ -660,6 +660,31 @@ fn a_watched_task_that_asks_a_question_is_answered() {
     assert_eq!(answer.task.as_ref().map(|t| t.status), Some(TaskState::InputRequired));
 }
 
+/// A follow-up's stream carries the reply to its own message, once, and no older reply.
+#[test]
+fn a_follow_up_publishes_the_reply_to_its_message_once() {
+    let mut m = continuing(Policy::Live, Some("waiting"));
+    m.phase = Phase::Observe;
+    m.pending = Some(1);
+    let replied = |message: &str| {
+        let mut working = row(TaskState::Working);
+        let mut reply = a2a::Message::new(a2a::Role::Agent, vec![a2a::Part::text("Noted.")]);
+        reply.message_id = format!("msg_{message}");
+        reply.metadata = Some([(REPLY_TO_KEY.to_owned(), message.into())].into());
+        working.data.status_message = Some(reply);
+        Completion::Task(Some(working))
+    };
+
+    assert_eq!(step(&mut m, replied("older")), Operation::ReadInbox);
+    m.phase = Phase::Observe;
+    let published = step(&mut m, replied("m"));
+    assert!(
+        matches!(published, Operation::Publish(TurnEvent::Progress { text, .. }) if text == "Noted.")
+    );
+    assert!(matches!(step(&mut m, Completion::Done), Operation::ReadTask(_)));
+    assert_eq!(step(&mut m, replied("m")), Operation::ReadInbox);
+}
+
 /// A run that raises writes only its `run_ended`;
 /// the context it saved and its managed transactions roll back with the turn.
 #[test]
