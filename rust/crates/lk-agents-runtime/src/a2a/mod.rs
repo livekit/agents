@@ -458,7 +458,20 @@ impl Turn {
             }
             Operation::Checkpoint(task_ids) => call.checkpoint(&task_ids).await?,
             Operation::Commit { answer_task, lease, drained_id } => {
-                call.commit(CommitOptions { answer_task, lease, drained_id }).await?
+                let committed =
+                    call.commit(CommitOptions { answer_task, lease, drained_id }).await?;
+                if lease == LeaseAfterCommit::Keep
+                    && let Completion::Committed { task: Some(task), .. } = &committed
+                    && lk_agents_core::a2a::task::machine::answered(task)
+                    && let Some(publisher) = &self.publisher
+                {
+                    if task.terminal() || !machine.reporting_progress() {
+                        publisher.finish(task);
+                    } else if task.status == lk_agents_abi::storage::TaskState::InputRequired {
+                        publisher.question(task);
+                    }
+                }
+                committed
             }
             Operation::Abandon { outcome, reason } => {
                 self.close_handler(call).await;
@@ -611,17 +624,19 @@ impl Turn {
         let cx = telemetry::Cx::NONE.continuing(self.span);
         let policy = handle.policy;
         let id = host_ctx.message.id().to_owned();
-        call.handlers.insert(
-            id.clone(),
-            Handler::open_managed(
-                host,
-                cx,
-                host_ctx,
-                policy,
-                call.managed.clone(),
-                call.spawner.clone(),
-            ),
+        let mut handler = Handler::open_managed(
+            host,
+            cx,
+            host_ctx,
+            policy,
+            call.managed.clone(),
+            call.spawner.clone(),
         );
+        if policy == Policy::Live && handle.endpoint == self.endpoint {
+            handler.publisher =
+                self.publisher.as_ref().and_then(|p| p.for_receipt(&handle.receipt_id));
+        }
+        call.handlers.insert(id.clone(), handler);
         call.handler_id = Some(id);
         Ok(Completion::Done)
     }

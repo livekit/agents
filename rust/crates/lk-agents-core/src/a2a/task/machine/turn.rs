@@ -36,7 +36,7 @@ pub(super) enum Step {
 pub(super) struct Turning {
     batch: Vec<Message>,
     /// One received task per message, in order.
-    task_ids: Vec<String>,
+    pub(super) task_ids: Vec<String>,
     /// A batch inbox's drain, under the runner's kept lease.
     pub(super) drain: bool,
     /// Unix seconds: after everything the run loaded.
@@ -255,6 +255,7 @@ impl TaskMachine {
             recent_tasks: TASKS_IN_CONTEXT,
             message,
             batch: turn.batch.clone(),
+            receipt_id: turn.task_ids.last().expect("a turn has a receipt").clone(),
             task_id: turn.answer_task.clone(),
             policy: self.policy,
         };

@@ -182,6 +182,8 @@ pub struct Handle {
     /// The batch as one user chat message.
     pub message: ItemRow,
     pub batch: Vec<Message>,
+    /// The request that started the handler, even when it answers an older task.
+    pub receipt_id: String,
     /// The task that carries the reply.
     pub task_id: String,
     /// Without the partition's lease (`concurrent`) context fields are not written.
@@ -1076,7 +1078,7 @@ impl TaskMachine {
 
 /// Whether a turn answered the row: it ended, it asks a question, or its handler answered it
 /// `Working`.
-fn answered(row: &TaskRow) -> bool {
+pub fn answered(row: &TaskRow) -> bool {
     row.terminal()
         || row.status == TaskState::InputRequired
         || row.internal.as_ref().is_some_and(|i| i.answered)
