@@ -229,13 +229,12 @@ impl TurnHost for Fake {
                 cancelled.set();
                 if *returns {
                     let (port, gate) = (turn.clone(), gate.clone());
-                    turn.retain_session(spawner()().unwrap().spawn(async move {
+                    turn.retain_run(spawner()().unwrap().spawn(async move {
                         gate.wait().await;
                         for _ in 0..=crate::a2a::handler::REPORT_QUEUE {
                             port.progress("working".into()).await;
                         }
-                    }))
-                    .unwrap();
+                    }));
                     let cancelled = HostErrorKind::Cancelled;
                     return Err(HostError { kind: cancelled, ..HostError::new("") }.into());
                 }

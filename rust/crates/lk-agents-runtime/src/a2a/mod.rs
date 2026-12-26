@@ -10,6 +10,7 @@ use crate::telemetry;
 use handler::{Handler, Read};
 use lk_agents_abi::a2a::metadata::REASON_KEY;
 use lk_agents_abi::a2a::turn::Turn as TurnContract;
+use lk_agents_abi::invoke::Cancellation as _;
 use lk_agents_abi::storage::TaskState;
 use lk_agents_abi::storage::thread::{TaskReason, TaskWrite};
 use lk_agents_abi::{Clock, HOST_TEARDOWN_TIMEOUT, Spawner, SpawnerExt as _};
@@ -743,11 +744,13 @@ impl Turn {
                     }
                 }
                 Some(Read::Output(output)) => {
-                    let cancelled = handler.cancelled();
+                    let cancelled = handler.cancel.is_cancelled();
                     if cancelled {
+                        // the work the handler left running, whose reports nobody reads now
+                        handler.drop_reports();
                         tokio::select! {
                             biased;
-                            () = handler.settled(&*self.clock) => {}
+                            _ = handler.runs.wait_empty(&*self.clock, None) => {}
                             error = lost() => return Err(error),
                         }
                     }

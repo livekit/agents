@@ -108,11 +108,13 @@ pub trait HandlerPort: std::any::Any + Send + Sync {
         None
     }
 
-    /// Hands a run's work to the turn of its handler: a live endpoint owns it as its session, any
-    /// other waits for it after a client cancel.
+    /// Hands a live endpoint the driver of its managed session.
     fn retain_session(&self, _task: crate::OwnedTask) -> Result<(), StorageError> {
         Err(StorageError::Invalid("this handler has no live task owner".into()))
     }
+
+    /// Hands the turn a run its handler started: a canceled turn ends once the run has.
+    fn retain_run(&self, _run: crate::OwnedTask) {}
 
     /// One weak owner shared by managed handlers under this partition lease. It is not
     /// serialized, resolved from a task ID, or replaced by a second runner.

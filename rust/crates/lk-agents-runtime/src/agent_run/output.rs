@@ -48,12 +48,9 @@ impl Target {
         if port.inbox_policy() == lk_agents_abi::a2a::options::Policy::Live {
             return;
         }
-        let task = spawner.spawn(async move {
+        port.retain_run(spawner.spawn(async move {
             driving.wait_empty(&*clock, None).await;
-        });
-        if let Err(error) = port.retain_session(task) {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "the handler's turn cannot wait for its run: {error}");
-        }
+        }));
     }
     pub(crate) async fn progress(&self, text: String, silent: bool) {
         if let Self::Handler(port) = self {
