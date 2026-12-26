@@ -181,17 +181,34 @@ class Task:
         self.director.timeline.add("test", f"{self} failed with {text!r} on {self.backend.name}")
         return text
 
+    async def queued(self) -> None:
+        """Returns once a message aimed at this task waits in its backend's store for its turn."""
+
+        async def polled() -> None:
+            while not any(
+                record.status == "submitted"
+                and isinstance(first := next(iter(record.data.history), None), dict)
+                and first.get("taskId") == self.id
+                for record in await self._records()
+            ):
+                await asyncio.sleep(0.2)
+
+        await self.director.bounded(polled(), f"no message waited for {self}")
+        self.director.timeline.add("test", f"a message waits for {self} on {self.backend.name}")
+
     async def _stored_state(self) -> str:
         record = await self._stored()
         return "unknown" if record is None else record.status
 
     async def _stored(self) -> TaskRecord | None:
+        return next((record for record in await self._records() if record.task_id == self.id), None)
+
+    async def _records(self) -> list[TaskRecord]:
         assert self.backend.storage is not None, f"{self.backend.name} never started"
         storage = self.backend.storage()
         try:
             thread = await storage.threads.open(self.thread_id)
-            tasks = await thread.tasks(self.backend.partition)
-            return next((task for task in tasks if task.task_id == self.id), None)
+            return await thread.tasks(self.backend.partition)
         finally:
             await storage.aclose()
 
