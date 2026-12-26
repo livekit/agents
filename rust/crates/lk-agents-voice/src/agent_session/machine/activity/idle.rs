@@ -95,7 +95,11 @@ impl AgentActivity {
         let scheduling = &activity.speech_scheduler;
         let winding_down = scheduling.speech_ids().any(|id| match scheduling.status(id) {
             None => true,
-            Some(Status::Working) => !activity.tools_in_flight.contains(&id),
+            // An interrupted step can clear tools_in_flight while a live tool
+            // still waits for idle. It must not wait on its own finished playout.
+            Some(Status::Working) => {
+                !activity.tools_in_flight.contains(&id) && activity.tools.live(id).next().is_none()
+            }
             Some(Status::Preemptive) => false,
             Some(Status::Current | Status::Queued | Status::Discarded) => true,
         });
