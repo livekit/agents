@@ -725,6 +725,49 @@ fn exports_running(count: usize) -> Experts {
 }
 
 #[test]
+fn a_failed_result_waits_without_joining_another_tasks_announcement() {
+    let tools = [exports()];
+    let open = floor(&tools);
+    let mut experts = exports_running(2);
+    experts.outcome("export_0", value("Sales exported"));
+    for speech in [SpeechId(1), SpeechId(2)] {
+        let Some(Presentation::Outcomes(outcomes)) = experts.next(open) else {
+            panic!("expected the result and one retry");
+        };
+        experts.presenting(speech, PendingPresentation { outcomes, ..Default::default() });
+        experts.output_failed(speech);
+        experts.output_failed(speech);
+        experts.presentation_ended(speech, true);
+    }
+    assert_eq!(experts.next(open), None);
+    experts.outcome("export_1", value("Stock exported"));
+    assert_eq!(experts.next(open), Some(result("export_1", value("Stock exported"))));
+    assert_eq!(experts.next(open), None);
+    let pending = experts.for_turn(open, |_| true);
+    assert_eq!(pending.outcomes, [resolution("export_0", value("Sales exported"))]);
+}
+
+#[test]
+fn failed_question_audio_waits_for_a_new_output_but_interruptions_do_not() {
+    let tools = [refunds()];
+    let mut experts = opened();
+    ask(&mut experts, "r1");
+    for n in 1..=4 {
+        let Some(Presentation::Questions(questions)) = experts.next(floor(&tools)) else {
+            panic!("expected the unheard question");
+        };
+        experts.presenting(SpeechId(n), PendingPresentation { questions, ..Default::default() });
+        if n > 2 {
+            experts.output_failed(SpeechId(n));
+        }
+        experts.presentation_ended(SpeechId(n), true);
+    }
+    assert_eq!(experts.next(floor(&tools)), None);
+    experts.output_replaced();
+    assert_eq!(experts.next(floor(&tools)), Some(question("r1")));
+}
+
+#[test]
 fn results_ready_together_are_one_presentation_up_to_the_next_ordered_output() {
     let tools = [exports()];
     let mut experts = exports_running(4);

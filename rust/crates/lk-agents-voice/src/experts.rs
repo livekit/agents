@@ -200,6 +200,12 @@ impl Asked {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioRetry {
+    Once(SpeechId),
+    Deferred,
+}
+
 /// The queue's records: serializable delegation references, queued events in order, and the
 /// asked questions. Saved under the frontend conversation's identity when the application
 /// persists frontend delivery; never a live await.
@@ -230,6 +236,9 @@ pub struct Experts {
     /// Live output receipts have no meaning after a call ends; communication owns recovery.
     #[serde(skip)]
     presentations: BTreeMap<SpeechId, PendingPresentation>,
+    /// Only the failed outputs wait. A new result can still take the floor.
+    #[serde(skip)]
+    audio_retries: BTreeMap<String, AudioRetry>,
     /// Admitted human responses awaiting an eligible live continuation; never persisted here.
     #[serde(skip)]
     responses: BTreeMap<InputRequestRef, lk_agents_abi::ChatMessage>,
@@ -428,6 +437,7 @@ impl Experts {
 
     /// Drop the call's queued progress and its question, queued or asked.
     fn withdraw(&mut self, output_id: &str) {
+        self.audio_retries.remove(output_id);
         if let Some(delegation) = self.delegations.get(output_id) {
             let current = delegation
                 .waiting
@@ -466,6 +476,27 @@ impl Experts {
     pub fn person_turn(&mut self) {
         self.turns += 1;
         self.answered.clear();
+        self.audio_retries.clear();
+    }
+
+    /// Retry a failed presentation once per turn and audio output. Several frames
+    /// can fail on one speech. Interruption still owns requeuing the unheard items.
+    pub(crate) fn output_failed(&mut self, speech: SpeechId) {
+        let Some(pending) = self.follow_up_presentation(speech) else { return };
+        for id in pending.output_ids() {
+            let retry = self.audio_retries.entry(id).or_insert(AudioRetry::Once(speech));
+            if *retry != AudioRetry::Once(speech) {
+                *retry = AudioRetry::Deferred;
+            }
+        }
+    }
+
+    pub(crate) fn output_replaced(&mut self) {
+        self.audio_retries.clear();
+    }
+
+    fn can_retry_audio(&self, id: &str) -> bool {
+        self.audio_retries.get(id) != Some(&AudioRetry::Deferred)
     }
 
     /// The next presentation among events the active agent's tools reach.
@@ -501,11 +532,14 @@ impl Experts {
         let eligible = |q: &Queued| {
             reaches(&q.output_id)
                 && match &q.event {
-                    ExpertInboxEvent::Outcome(_) | ExpertInboxEvent::Exact { .. } => {
+                    ExpertInboxEvent::Outcome(_) => {
                         self.delegations[&q.output_id].recorded
+                            && self.can_retry_audio(&q.output_id)
                     }
+                    ExpertInboxEvent::Exact { .. } => self.delegations[&q.output_id].recorded,
                     ExpertInboxEvent::Question { passed, verbatim, .. } => {
                         (*verbatim || self.delegations[&q.output_id].recorded)
+                            && self.can_retry_audio(&q.output_id)
                             && self.due(*passed)
                             && self.can_ask(&q.output_id, *verbatim, &awaiting)
                     }
@@ -514,7 +548,9 @@ impl Experts {
         };
         let reoffer = awaiting.is_empty()
             && self.answered.is_empty()
-            && self.asked.iter().any(|(id, asked)| asked.can_retry(self.turns) && reaches(id));
+            && self.asked.iter().any(|(id, asked)| {
+                asked.can_retry(self.turns) && reaches(id) && self.can_retry_audio(id)
+            });
         let at = self.queue.iter().position(eligible);
         let leads =
             at.is_some_and(|at| matches!(self.queue[at].event, ExpertInboxEvent::Question { .. }));
@@ -523,14 +559,14 @@ impl Experts {
                 floor,
                 self.turns,
                 &awaiting,
-                |_| true,
+                Self::can_retry_audio,
             )));
         }
         let at = at?;
         if matches!(&self.queue[at].event,
             ExpertInboxEvent::Outcome(outcome) if !Self::exact_outcome(outcome))
         {
-            return Some(Presentation::Outcomes(self.take_outcomes(floor, |_| true)));
+            return Some(Presentation::Outcomes(self.take_outcomes(floor, Self::can_retry_audio)));
         }
         let Queued { output_id, event } = self.queue.remove(at)?;
         Some(match event {
@@ -624,7 +660,7 @@ impl Experts {
         floor: Floor<'_>,
         turn: u64,
         awaiting: &BTreeMap<ExpertKey, usize>,
-        visible: impl Fn(&str) -> bool,
+        visible: impl Fn(&Self, &str) -> bool,
     ) -> Vec<Question> {
         let reaches = |output_id: &str| floor.reaches(&self.delegations[output_id].tool);
         let suspended = self.asked.iter().filter(|(id, a)| a.can_retry(turn) && reaches(id)).map(
@@ -656,7 +692,7 @@ impl Experts {
         let candidates: Vec<_> = suspended
             .chain(queued)
             .filter(|(q, _)| {
-                visible(&q.output_id) && self.can_ask(&q.output_id, q.verbatim, awaiting)
+                visible(self, &q.output_id) && self.can_ask(&q.output_id, q.verbatim, awaiting)
             })
             .filter(|(q, _)| sources.insert(q.output_id.clone()))
             .collect();
@@ -710,7 +746,7 @@ impl Experts {
         visible: impl Fn(&str) -> bool,
     ) -> PendingPresentation {
         self.observe(floor);
-        let outcomes = self.take_outcomes(floor, &visible);
+        let outcomes = self.take_outcomes(floor, |_, id| visible(id));
         let mut pending = PendingPresentation { outcomes, ..Default::default() };
         let reaches = |id: &str| floor.reaches(&self.delegations[id].tool);
         if !self.awaiting_person().is_empty()
@@ -727,7 +763,8 @@ impl Experts {
             return pending;
         }
         // The human message is committed just after selection.
-        pending.questions = self.take_questions(floor, self.turns + 1, &BTreeMap::new(), visible);
+        pending.questions =
+            self.take_questions(floor, self.turns + 1, &BTreeMap::new(), |_, id| visible(id));
         pending
     }
 
@@ -736,21 +773,20 @@ impl Experts {
     fn take_outcomes(
         &mut self,
         floor: Floor<'_>,
-        visible: impl Fn(&str) -> bool,
+        visible: impl Fn(&Self, &str) -> bool,
     ) -> Vec<Resolution> {
         let mut taken = Vec::new();
         let mut ordered = false;
-        let mut rest = VecDeque::new();
-        for queued in self.queue.drain(..) {
+        for queued in std::mem::take(&mut self.queue) {
             let ready = !ordered
                 && floor.reaches(&self.delegations[&queued.output_id].tool)
                 && self.delegations[&queued.output_id].recorded;
             match queued.event {
                 ExpertInboxEvent::Outcome(outcome) if ready && !Self::exact_outcome(&outcome) => {
-                    if visible(&queued.output_id) {
+                    if visible(self, &queued.output_id) {
                         taken.push(Resolution { output_id: queued.output_id, outcome });
                     } else {
-                        rest.push_back(Queued {
+                        self.queue.push_back(Queued {
                             output_id: queued.output_id,
                             event: ExpertInboxEvent::Outcome(outcome),
                         });
@@ -758,12 +794,11 @@ impl Experts {
                 }
                 ExpertInboxEvent::Outcome(_) | ExpertInboxEvent::Exact { .. } if ready => {
                     ordered = true;
-                    rest.push_back(queued);
+                    self.queue.push_back(queued);
                 }
-                _ => rest.push_back(queued),
+                _ => self.queue.push_back(queued),
             }
         }
-        self.queue = rest;
         taken
     }
 

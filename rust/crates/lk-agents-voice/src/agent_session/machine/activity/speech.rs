@@ -865,6 +865,7 @@ impl VoiceDriver {
     ) {
         let source = crate::events::ErrorSource::AudioOutput;
         self.report_error(now, source, true, error.clone(), Some(speech));
+        self.session.experts.output_failed(speech);
         if let Some(state) = self.activity.speech_scheduler.speech_mut(speech) {
             state.output_failed(error);
         }

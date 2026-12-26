@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from a2a.types import a2a_pb2 as pb
 
+from livekit import rtc
 from livekit.agents import (
     Agent,
     DelegationOptions,
@@ -30,8 +31,10 @@ from livekit.agents.storage import ContextStore
 from livekit.agents.voice.events import ToolCallEnded, ToolExecutionUpdatedEvent
 from tests.fakes import (
     FakeAudioInput,
+    FakeAudioOutput,
     FakeLLM,
     FakeSTT,
+    FakeTTS,
     FakeVAD,
     Hang,
     last_input,
@@ -1302,6 +1305,57 @@ def start_route(history: ChatContext) -> FunctionToolCall:
     if "proposed_call" in proposal:
         return call_route(proposal, "new")
     return tool_call("route_input_response", candidates=[], unclear=False)
+
+
+@pytest.mark.parametrize("recovery", ["retry", "output", "turn"])
+async def test_failed_result_audio_retries_once_then_waits(peer: Peer, recovery: str) -> None:
+    peer.events = lambda message: travel_task(
+        message, "flight", "Booked for Friday.", completed=True
+    )
+    attempts: list[list[str]] = []
+
+    class FailingOutput(FakeAudioOutput):
+        async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+            # Let an unexpected third attempt finish so a regression fails at idle.
+            if 0 < len(attempts) <= (1 if recovery == "retry" else 2):
+                raise RuntimeError("audio output unavailable")
+            await super().capture_frame(frame)
+
+    def desk(history: ChatContext) -> str | FunctionToolCall:
+        if results := pending_outputs(history):
+            attempts.append(results)
+            return "Booked for Friday."
+        if not any(item.type == "function_call" for item in history.items):
+            return tool_call("travel", request="Book Friday")
+        return "I'm checking."
+
+    async with VoiceSession(
+        vad=None, tts=FakeTTS(), delegation=DelegationOptions(routing_model=FakeLLM(start_route))
+    ) as session:
+        session.output.audio = FailingOutput()
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help with travel.",
+                tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+                llm=FakeLLM(desk),
+            )
+        )
+        await session.generate_reply(user_input="Book Friday")
+        await until(lambda: len(attempts) >= 2, "the failed result was not retried")
+        await session.wait_for_idle()
+        assert attempts == [["Booked for Friday."]] * 2
+        if recovery != "retry":
+            assert not said(session, "Booked for Friday.")
+            if recovery == "output":
+                session.output.audio = FakeAudioOutput()
+            else:
+                await session.generate_reply(user_input="Any news?")
+            await until(lambda: said(session, "Booked for Friday."), "the result was lost")
+            await session.wait_for_idle()
+            assert attempts == [["Booked for Friday."]] * 3
+        assert assistant_replies(session).count("Booked for Friday.") == 1
+        assert len(peer.messages) == 1
 
 
 async def test_results_ready_together_are_presented_in_one_reply(peer: Peer) -> None:
