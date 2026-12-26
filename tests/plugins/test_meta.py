@@ -32,6 +32,7 @@ class Muse:
 
     url: str = ""
     script: list[Step] = field(default_factory=list)
+    end_stream_code: int = 1000
     refuse: str | None = None
     received: list[tuple[str, object]] = field(default_factory=list)
     requests: list[web.Request] = field(default_factory=list)
@@ -68,7 +69,7 @@ async def muse() -> AsyncIterator[Muse]:
                     assert request.transport is not None
                     request.transport.close()
             elif json.loads(message.data) == {"type": "endStream"}:
-                await socket.close()
+                await socket.close(code=peer.end_stream_code)
         return socket
 
     app = web.Application()
@@ -115,8 +116,11 @@ async def test_handshake_precedes_audio_and_matches_contract(muse: Muse) -> None
 
 
 @pytest.mark.parametrize("ended", [False, True])
-async def test_disconnect_after_audio_retries_only_with_open_input(muse: Muse, ended: bool) -> None:
-    muse.script = ["drop"]
+async def test_disconnect_after_audio_retries_only_before_eof(muse: Muse, ended: bool) -> None:
+    if ended:
+        muse.end_stream_code = 1011
+    else:
+        muse.script = ["drop"]
     provider = meta.STT(api_key="key", url=muse.url)
     options = APIConnectOptions(max_retry=1, retry_interval=0.0, read_timeout=1.0)
 
@@ -124,7 +128,7 @@ async def test_disconnect_after_audio_retries_only_with_open_input(muse: Muse, e
         stream.push_frame(AUDIO)
         if ended:
             stream.end_input()
-            with pytest.raises(APIConnectionError):
+            with pytest.raises(APIConnectionError, match="1011"):
                 async for _ in stream:
                     pass
         else:

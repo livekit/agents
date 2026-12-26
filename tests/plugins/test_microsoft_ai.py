@@ -42,7 +42,7 @@ class MicrosoftAI:
     tts_url: str = ""
     auto_update: bool = True
     auto_commit: bool = True
-    drop_after_audio: bool = False
+    fail_on: str | None = None
     connections: list[CIMultiDict[str]] = field(default_factory=list)
     socket: web.WebSocketResponse | None = None
     sent: list[Wire] = field(default_factory=list)
@@ -57,8 +57,9 @@ async def microsoft(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[MicrosoftA
     """A local Microsoft AI: a realtime transcription socket and an SSML synthesis endpoint.
 
     The socket acknowledges ``session.update`` when ``auto_update`` and answers each commit with
-    a ``turn N`` transcript when ``auto_commit``; ``drop_after_audio`` closes it with a server error at the first
-    audio. ``sent`` lists the client's events and ``commits`` the audio of each commit.
+    a ``turn N`` transcript when ``auto_commit``. On the first connection, ``fail_on`` selects
+    the event that triggers a server error. ``sent`` lists client events. ``commits`` records
+    the audio of each commit.
     Synthesis answers with ``tts_status`` and ``tts_body``; ``tts_requests`` keeps each request.
     """
     peer = MicrosoftAI()
@@ -72,12 +73,13 @@ async def microsoft(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[MicrosoftA
         async for message in socket:
             event = message.json()
             peer.sent.append(event)
+            if event["type"] == peer.fail_on and len(peer.connections) == 1:
+                await socket.close(code=1011)
+                break
             if event["type"] == "session.update" and peer.auto_update:
                 await socket.send_json({"type": "session.updated"})
             elif event["type"] == "input_audio_buffer.append":
                 pending.extend(base64.b64decode(event["audio"], validate=True))
-                if peer.drop_after_audio and len(peer.connections) == 1:
-                    await socket.close(code=1011)
             elif event["type"] == "input_audio_buffer.commit":
                 peer.commits.append(bytes(pending))
                 pending.clear()
@@ -303,10 +305,11 @@ async def test_a_close_before_the_transcript_of_a_commit_is_not_a_clean_end(
 
 
 @pytest.mark.parametrize("ended", [False, True])
-async def test_disconnect_after_audio_retries_only_with_open_input(
+async def test_disconnect_after_audio_retries_only_before_eof(
     microsoft: MicrosoftAI, ended: bool
 ) -> None:
-    microsoft.drop_after_audio = True
+    # Only end_input() flushes this stream, so the commit follows the last queued item.
+    microsoft.fail_on = "input_audio_buffer.commit" if ended else "input_audio_buffer.append"
     instance = _stt(microsoft)
     options = APIConnectOptions(max_retry=3, connect_timeout=0.2, read_timeout=0.2)
 
@@ -314,7 +317,7 @@ async def test_disconnect_after_audio_retries_only_with_open_input(
         stream.push_frame(_audio(817))
         if ended:
             stream.end_input()
-            with pytest.raises(APIConnectionError):
+            with pytest.raises(APIConnectionError, match="1011"):
                 async for _ in stream:
                     pass
         else:
