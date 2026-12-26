@@ -52,7 +52,7 @@ pub enum RuntimeError {
     #[error(
         "could not reach {url} over WebTransport (QUIC over UDP): no answer within {after:?}. A \
          worker with agent endpoints or HTTP routes registers over WebTransport; the server does \
-         not accept it (LiveKit Cloud production does not yet) or the network drops UDP"
+         not accept it or the network drops UDP"
     )]
     WebTransportUnreachable { url: String, after: Duration },
 }
