@@ -147,7 +147,7 @@ enum Behavior {
     /// `state.verified += 1`, `"seen <n>"`.
     Counter,
     /// Replays the scope write from a handler that loaded before the first save.
-    EmptyScope,
+    EmptyScope(Option<Value>),
     /// The handler raised.
     Raise,
     /// The host met a storage error: the run aborts.
@@ -282,9 +282,10 @@ impl Fake {
                     ..HandlerOutput::default()
                 })
             }
-            Behavior::EmptyScope => {
+            Behavior::EmptyScope(state) => {
                 use lk_agents_abi::storage::context::{ContextScope, ContextScopeWrite};
                 Ok(HandlerOutput {
+                    state: state.clone(),
                     scope_writes: vec![ContextScopeWrite {
                         expected_revision: 0,
                         scope: ContextScope {
@@ -1134,7 +1135,7 @@ mod attachments {
 async fn opaque_live_handler_can_commit_an_already_installed_empty_scope() {
     let fx = Backend::Sqlite.fixture(None).await;
     let thread = fx.thread().await;
-    let host = Fake::new(Behavior::EmptyScope);
+    let host = Fake::new(Behavior::EmptyScope(None));
     for id in ["first", "stale"] {
         let result = run_turn(&thread, a2a(id, id, None, None), Some(Policy::Live), host.clone())
             .await
@@ -1146,6 +1147,27 @@ async fn opaque_live_handler_can_commit_an_already_installed_empty_scope() {
         run_turn(&thread, a2a("queued", "queued", None, None), Some(Policy::Queue), host).await;
     assert_eq!(queued.unwrap().task.status, TaskState::Failed);
     assert_eq!(thread.context_scopes(PARTITION_KEY).await.unwrap()[0].revision, 1);
+    fx.cleanup(&[&thread]).await;
+}
+
+#[tokio::test]
+async fn stale_empty_scope_cannot_restore_an_older_session() {
+    let fx = Backend::Sqlite.fixture(None).await;
+    let thread = fx.thread().await;
+    let save = |id, value: &str| {
+        let host = Fake::new(Behavior::EmptyScope(Some(json!({"session": value}))));
+        run_turn(&thread, a2a(id, id, None, None), Some(Policy::Live), host)
+    };
+    assert_eq!(save("reset", "new").await.unwrap().task.status, TaskState::Completed);
+    assert_eq!(save("unchanged", "new").await.unwrap().task.status, TaskState::Completed);
+    assert!(matches!(save("late", "old").await, Err(StorageError::Invalid(_))));
+    let run = thread
+        .partition(PARTITION_KEY)
+        .open(RunOptions::new("peek", "AST_peek"), &lk_agents_storage::Holder::new("test"))
+        .await
+        .unwrap();
+    assert_eq!(run.state(), Some(&json!({"session": "new"})));
+    drop(run);
     fx.cleanup(&[&thread]).await;
 }
 

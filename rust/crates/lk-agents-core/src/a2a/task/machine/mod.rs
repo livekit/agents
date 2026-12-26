@@ -492,8 +492,11 @@ impl TaskMachine {
         format!("{kind}_{}{}", self.ids, self.minted)
     }
 
-    pub fn policy(&self) -> Policy {
-        self.policy
+    /// Only the managed session prepares its snapshot against the current conversation.
+    /// A late opaque handler can still hold an older snapshot, even with no app fields.
+    pub fn can_skip_empty_scopes(&self, end: &RunEnd, current: Option<&Value>) -> bool {
+        self.policy == Policy::Live
+            && (self.live.managed || end.state.is_none() || end.state.as_ref() == current)
     }
 
     pub fn wait_timeout(&self) -> Duration {

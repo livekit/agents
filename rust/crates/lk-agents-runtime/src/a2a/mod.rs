@@ -116,7 +116,11 @@ impl Call {
     }
 
     /// Applies a turn's staged edits, task rows, journal entries and end to the open run.
-    async fn stage(&mut self, staged: Stage, policy: Policy) -> Result<Completion, StorageError> {
+    async fn stage(
+        &mut self,
+        staged: Stage,
+        machine: &TaskMachine,
+    ) -> Result<Completion, StorageError> {
         let run = self.run()?;
         for edit in staged.edits {
             edit.apply(run.history_mut());
@@ -128,7 +132,7 @@ impl Call {
             run.events().append(event);
         }
         if let Some(mut end) = staged.end {
-            if policy == Policy::Live {
+            if machine.can_skip_empty_scopes(&end, run.state()) {
                 skip_installed_scopes(&mut end, run.context_scopes());
             }
             end_run(run, end);
@@ -454,7 +458,7 @@ impl Turn {
             Operation::ReadPending(named) => {
                 Completion::Task(call.run()?.tasks().pending_ask(named.as_deref()).await?)
             }
-            Operation::Stage(staged) => call.stage(*staged, machine.policy()).await?,
+            Operation::Stage(staged) => call.stage(*staged, machine).await?,
             Operation::Handle(handle) => self.open_handler(call, *handle).await?,
             Operation::NextAll { should_yield, pause } => {
                 self.next_all(call, should_yield, pause).await?
