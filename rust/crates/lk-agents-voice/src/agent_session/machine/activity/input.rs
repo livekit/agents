@@ -203,7 +203,8 @@ impl VoiceDriver {
     pub(crate) fn input_reserved(&mut self, message: ChatMessage, admission: InputAdmission) {
         // Live forwarding gets a turn instruction below.
         // Its manual forwarding instruction must never enter the conversation history.
-        if let InputObservation::Note(note) = admission.observation
+        if let InputObservation::Note(note) | InputObservation::Unclear(note) =
+            admission.observation
             && !admission
                 .requests
                 .iter()
@@ -334,6 +335,9 @@ impl VoiceDriver {
             plan.spec.pending_outputs = presentation.output_ids();
             plan.spec.turn_instructions = self.presentation_instructions(&presentation, false);
         }
+        // A destination, or a question about it, settles what this message still needs.
+        let settled = matches!(&result, Some(Ok(admission)) if !admission.requests.is_empty()
+            || matches!(admission.observation, InputObservation::Unclear(_)));
         let observation = match result {
             Some(Ok(_)) if !forwarding.is_empty() => format!(
                 "The session is already forwarding the caller's entire message, including any additional request, \
@@ -378,6 +382,11 @@ impl VoiceDriver {
                 this message automatically as an answer."
                 .into(),
         };
+        // So does an instruction added here for it.
+        plan.spec.unsent &= !settled && observation.is_empty();
+        if let Some(reply) = self.activity.tools.replies.get_mut(&speech) {
+            reply.plan.unsent = plan.spec.unsent;
+        }
         if !observation.is_empty() {
             let instructions = plan.spec.turn_instructions.get_or_insert_default();
             if !instructions.is_empty() {
@@ -385,7 +394,7 @@ impl VoiceDriver {
             }
             instructions.push_str(&observation);
         }
-        let request = self.plan_reply(&plan.spec, &[]);
+        let request = self.plan_reply(&plan.spec, plan.tool_choice.as_ref(), &[]);
         self.answer(
             Some(call),
             Answer::ReplyPlan(Some(Box::new(crate::generation::PlannedReply {

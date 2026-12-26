@@ -34,7 +34,7 @@ pub struct ReplyRun {
     /// The agent hosting the reply's callbacks.
     pub(super) agent: Option<Arc<dyn AgentFrame>>,
     /// What the reply's next steps are planned with.
-    plan: PlanSpec,
+    pub(super) plan: PlanSpec,
     /// A realtime reply: its server plans each step.
     pub(super) realtime: bool,
     /// The model request of the step in flight, until its words are in.
@@ -536,6 +536,15 @@ impl VoiceDriver {
         let request = reply.request?;
         let call_id = call.call_id.clone();
         reply.acting = true;
+        if let Some(agent) = &reply.agent
+            && agent
+                .definition()
+                .tools
+                .iter()
+                .any(|t| t.spec.name == call.name && t.remote.is_some())
+        {
+            reply.plan.unsent = false;
+        }
         let fx = reply.run.handle_with_running_tools(
             AgentRunEvent::CallMade { request, call },
             self.step.now,
@@ -804,7 +813,7 @@ impl VoiceDriver {
         let added: Vec<ToolSpec> =
             tools.into_iter().filter(|t| plan.tools.iter().all(|o| o.name != t.name)).collect();
         plan.tools.extend(added);
-        let request = self.plan_reply(&plan, &pending);
+        let request = self.plan_reply(&plan, Some(&tool_choice), &pending);
         let Some(reply) = self.activity.tools.replies.get_mut(&speech) else { return };
         let next = NextReply {
             planned: PlannedReply { request, tool_choice: Some(tool_choice) },

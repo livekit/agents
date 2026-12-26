@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 import pytest
 from a2a.types import a2a_pb2 as pb
+from pydantic import BaseModel
 
 from livekit import rtc
 from livekit.agents import (
@@ -22,6 +23,7 @@ from livekit.agents import (
     Agent,
     DelegationOptions,
     InputRequired,
+    RunContext,
     SessionState,
     TextSession,
     VoiceSession,
@@ -1104,6 +1106,180 @@ async def test_requests_only_grow_at_the_end_while_a_task_is_open(peer: Peer) ->
     assert len(offered) == 1, "the tool list changed between requests"
 
 
+class _Stay(BaseModel):
+    request: str
+
+
+def sends_first(history: ChatContext) -> bool:
+    """The request tells the model to send the person's message to an open task."""
+    last = history.items[-1]
+    text = (last.text_content or "") if last.type == "message" and last.role == "system" else ""
+    return "call the task's tool with it first" in text
+
+
+@pytest.mark.parametrize("routed", ["disabled", "no match", "answer", "unclear"])
+async def test_a_message_is_asked_to_be_sent_only_while_it_still_needs_sending(
+    peer: Peer, routed: str
+) -> None:
+    """The model does what the request says: once a call sent the message, or the session's
+    routing decided what happens to it, the request no longer asks for a call."""
+    # Without routing, a note about an open question would say how to answer it.
+    running = routed == "disabled"
+    peer.hold, peer.question = running, None if running else "Which date?"
+    change = "Make it Friday"
+    first: list[bool] = []
+
+    def desk(history: ChatContext) -> str | FunctionToolCall:
+        if question := asked_question(history):
+            return question
+        if not any(item.type == "function_call" for item in history.items):
+            return tool_call("travel", request="Book a flight")
+        if latest_human(history) == change:
+            assert task_status(history), "the open task is not in the request"
+            first.append(sends_first(history))
+        if sends_first(history):
+            return tool_call("travel", request=change, task_id="remote-task")
+        return "Okay."
+
+    def route(history: ChatContext) -> FunctionToolCall:
+        proposal = routing_input(history)
+        if "proposed_call" in proposal:
+            return call_route(proposal, "continue", "remote-task")
+        matched = [0] if routed == "answer" else []
+        return tool_call("route_input_response", candidates=matched, unclear=routed == "unclear")
+
+    router = None if routed == "disabled" else FakeLLM(route)
+    microphone = FakeAudioInput()
+    async with VoiceSession(
+        context=ContextStore().bind(),
+        delegation=DelegationOptions(routing_model=router),
+        vad=FakeVAD(),
+        stt=FakeSTT(["Book a flight", change]),
+        turn_handling={"turn_detection": None, "endpointing": {"min_delay": 0.1}},
+        aec_warmup_duration=None,
+    ) as session:
+        session.input.audio = microphone
+        travel = RemoteAgent(peer.url, name="travel").as_tool()
+        await session.start(
+            Agent(name="desk", instructions="Help.", tools=[travel], llm=FakeLLM(desk))
+        )
+        microphone.speak(0.4)
+        started = "Okay." if running else "Which date?"
+        await until(lambda: said(session, started), "the task did not start")
+        await session.wait_for_idle()
+        peer.hold = True
+        microphone.speak(0.4)
+        await until(lambda: first, "the change did not reach the model")
+        if routed != "unclear":
+            await until(lambda: len(peer.messages) == 2, "the message was not sent")
+        await session.wait_for_idle()
+
+    sent = [message["parts"][0]["text"] for message in peer.messages]
+    assert sent == ["Book a flight"] + ([] if routed == "unclear" else [change])
+    assert first[0] == (routed in ("disabled", "no match"))
+    assert not any(first[1:]), "a message already sent was asked for again"
+
+
+async def test_a_request_names_no_tool_to_call_when_none_can_take_the_message(peer: Peer) -> None:
+    """A local agent's running work takes no further message, and a reply can offer no tools."""
+    release = asyncio.Event()
+    hotel = Agent(
+        name="hotel",
+        instructions="Book.",
+        output_type=str,
+        llm=FakeLLM([tool_call("book"), "Booked."]),
+    )
+
+    @hotel.tool
+    async def book(ctx: RunContext) -> str:
+        """Book the room."""
+        await release.wait()
+        return "Booked."
+
+    asked: dict[str, tuple[int, bool]] = {}
+
+    def desk(history: ChatContext) -> str | FunctionToolCall:
+        human = latest_human(history) or ""
+        asked[human] = len(task_status(history)), sends_first(history)
+        called = {item.name for item in history.items if item.type == "function_call"}
+        for name in ("hotel", "travel"):
+            if name in human and name not in called:
+                return tool_call(name, request=human)
+        return "Okay."
+
+    peer.hold = True
+    tools = [hotel.as_tool(parameters=_Stay), RemoteAgent(peer.url, name="travel").as_tool()]
+    async with VoiceSession(
+        context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+        await session.start(Agent(name="desk", instructions="", tools=tools, llm=FakeLLM(desk)))
+        await session.generate_reply(user_input="Book a hotel")
+        await session.generate_reply(user_input="For two nights")
+        await session.generate_reply(user_input="Now find travel")
+        await until(lambda: peer.messages, "the remote task did not start")
+        await session.generate_reply(user_input="On Friday")
+        await session.generate_reply(user_input="Is it done?", tools=[])
+        release.set()
+
+    assert asked["For two nights"] == (1, False)
+    assert asked["On Friday"] == (2, True)
+    assert asked["Is it done?"] == (2, False)
+
+
+async def test_the_task_status_shows_only_what_the_edited_context_shows(peer: Peer) -> None:
+    """An application that hides a name from this reply's context hides it from its status."""
+    peer.question = "Shall I book it for Ada?"
+    release = asyncio.Event()
+    hotel = Agent(
+        name="hotel",
+        instructions="Book.",
+        output_type=str,
+        llm=FakeLLM([tool_call("book"), "Booked."]),
+    )
+
+    @hotel.tool
+    async def book(ctx: RunContext) -> str:
+        """Book the room."""
+        await release.wait()
+        return "Booked."
+
+    def desk(history: ChatContext) -> str | FunctionToolCall | list[Any]:
+        if question := asked_question(history):
+            return question
+        if not any(item.type == "function_call" for item in history.items):
+            return [
+                tool_call("hotel", request="A room for Ada"),
+                tool_call("travel", request="Find a flight"),
+            ]
+        return "Okay."
+
+    model = FakeLLM(desk)
+    tools = [hotel.as_tool(parameters=_Stay), RemoteAgent(peer.url, name="travel").as_tool()]
+    async with VoiceSession(
+        context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+        await session.start(Agent(name="desk", instructions="", tools=tools, llm=model))
+        await session.generate_reply(user_input="Book both")
+        await until(lambda: said(session, "Shall I book it for Ada?"), "the question was not asked")
+        await session.wait_for_idle()
+        await session.generate_reply(user_input="Any news?")
+        shown = {task["tool"]: task for task in task_status(model.requests[-1])}
+        assert shown["hotel"]["request"] == "A room for Ada"
+        assert shown["travel"]["question"] == "Shall I book it for Ada?"
+
+        hidden = session.history.copy()
+        hidden.items = [
+            type(item).model_validate_json(item.model_dump_json().replace("Ada", "redacted"))
+            for item in hidden.items
+        ]
+        await session.generate_reply(user_input="And now?", chat_ctx=hidden)
+        shown = {task["tool"]: task for task in task_status(model.requests[-1])}
+        assert shown["hotel"]["request"] == "A room for redacted"
+        assert shown["travel"]["status"] == "waiting for the person's answer"
+        assert "Ada" not in str(model.requests[-1].items)
+        release.set()
+
+
 async def test_a_forwarded_voice_answer_is_not_reasked_when_the_agent_returns(peer: Peer) -> None:
     """Native answer forwarding clears presentation even while the remote task keeps working."""
     peer.question = "Which date?"
@@ -2146,7 +2322,7 @@ async def test_an_unheard_progress_announcement_is_withdrawn_when_its_question_a
     wording = Hang()
 
     def desk(history: ChatContext) -> str | list[Any]:
-        if (last_input(history) or "").startswith("Tell the person how their request"):
+        if "Tell the person how their request" in (last_input(history) or ""):
             return [wording, "I'm still checking the sales rows."]
         if asked_question(history):
             return "Which region?"

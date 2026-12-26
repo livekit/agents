@@ -652,6 +652,9 @@ pub struct PlanSpec {
     /// `None` plans against the frame's record.
     pub record: Option<lk_agents_abi::ChatContext>,
     pub new_message: Option<lk_agents_abi::ChatMessage>,
+    /// The person's message can still need sending to an open remote task: routing has not
+    /// decided where it goes, and no call of this reply has sent it.
+    pub unsent: bool,
     /// `None` renders the frame's instructions.
     pub instructions: Option<String>,
     pub turn_instructions: Option<String>,
@@ -799,6 +802,7 @@ mod expressive_tests {
         let mut planned = PlanSpec {
             record: None,
             new_message: None,
+            unsent: false,
             instructions: None,
             turn_instructions: None,
             pending_outputs: Vec::new(),

@@ -442,6 +442,7 @@ impl VoiceDriver {
         let mut plan = crate::generation::PlanSpec {
             record: spec.chat_ctx.clone(),
             new_message: spec.new_message.clone(),
+            unsent: spec.new_message.as_ref().is_some_and(|message| message.role == Role::User),
             instructions: spec.instructions_override.clone(),
             turn_instructions: spec.turn_instructions.clone(),
             pending_outputs: spec.pending_outputs.clone(),
@@ -481,7 +482,7 @@ impl VoiceDriver {
             None => self.session.ids.mint("item"),
         };
         let request = match &spec.source {
-            ReplySource::Llm => self.plan_reply(&plan, &[]),
+            ReplySource::Llm => self.plan_reply(&plan, spec.tool_choice.as_ref(), &[]),
             ReplySource::Text(_) | ReplySource::TextStream | ReplySource::Audio { .. } => {
                 plan.plan(&record, &instructions, wall)
             }
@@ -813,7 +814,7 @@ impl VoiceDriver {
             let reply = if cancelled {
                 None
             } else {
-                let request = self.plan_reply(&plan.spec, &[]);
+                let request = self.plan_reply(&plan.spec, plan.tool_choice.as_ref(), &[]);
                 Some(Box::new(crate::generation::PlannedReply {
                     request,
                     tool_choice: plan.tool_choice,

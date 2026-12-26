@@ -287,13 +287,13 @@ With `task_id` omitted or null, the owner routes the proposed tool call separate
 response recognition. It can forward a captured response, continue known work or start new
 work. One human turn can answer a flight question and start an independent hotel search.
 
-When a voice session automatically forwards an answer to a live task, the task gets
-the caller's entire message, including any additional request. For this reply a
-pipeline frontend omits that remote's delegation tool and tells the model that
-forwarding is underway. Realtime providers use session-wide tools and can propose
-a call before routing finishes. The session acknowledges a call to the same remote
-without sending it again. Other remotes remain available. The restriction expires
-on the next turn. Text sessions still route each proposed call.
+When a voice session automatically forwards an answer to a live task, the task
+gets the caller's entire message, including any additional request. For this
+reply a pipeline frontend tells the model that forwarding is underway. The
+remote's delegation tool stays in the list, and the session acknowledges a call
+to it without sending it again. Realtime providers can propose such a call before
+routing finishes. Other remotes remain available. The restriction expires on the
+next turn. Text sessions still route each proposed call.
 
 `DelegationOptions(routing_model=None)` explicitly disables automatic routing. An explicit
 `task_id` then continues known work; omitting it starts new work. Unknown, foreign and terminal
@@ -350,6 +350,11 @@ provider's prompt cache keeps its hits. For the same reason, a tool whose messag
 already forwarded stays in the tool list; a call to it is acknowledged and not sent again. A
 realtime model reads its own copy of the history, so its calls' outputs still carry the open
 question.
+
+The status shows only what the reply's context shows, so text that an application hides from a
+reply stays hidden. It asks the model to send the person's message on only while that can still
+be needed: a remote task is open, the reply can call its tool, routing has not decided where the
+message goes, and no call in the reply has sent it.
 
 Beside the remote tool, `.as_tool()` offers a sibling `cancel_<tool name>` tool for the person's
 "stop that" requests:
