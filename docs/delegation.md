@@ -225,10 +225,10 @@ forwarded when an eligible agent returns. Changing the speaking agent does not r
 `VoiceTask` input stays with its own temporary interaction and does not automatically answer
 an earlier remote question.
 
-A correction can replace a reserved response before dispatch. Once the earlier request may
-have been sent, reconcile that request before assuming it failed. A correction to ongoing
-business work can be sent as another task message; it cannot imply that an already completed
-external action was undone. Recognition itself never grants business approval.
+A correction can replace a held remote response until the session prepares its outgoing
+message. Preparation fixes the answer and removes the question from response recognition.
+A later correction can reach the same task as a follow-up. If delivery is uncertain, the
+framework reconciles the original send. Recognition itself never grants business approval.
 
 ### Answer routing and backend validation
 
@@ -286,7 +286,14 @@ model's arguments.
 With `task_id` omitted or null, the owner routes the proposed tool call separately from human
 response recognition. It can forward a captured response, continue known work or start new
 work. One human turn can answer a flight question and start an independent hotel search.
-An earlier forwarding decision does not disable the remote tool for the rest of the turn.
+
+When a voice session automatically forwards an answer to a live task, the task gets
+the caller's entire message, including any additional request. For this reply a
+pipeline frontend omits that remote's delegation tool and tells the model that
+forwarding is underway. Realtime providers use session-wide tools and can propose
+a call before routing finishes. The session acknowledges a call to the same remote
+without sending it again. Other remotes remain available. The restriction expires
+on the next turn. Text sessions still route each proposed call.
 
 `DelegationOptions(routing_model=None)` explicitly disables automatic routing. An explicit
 `task_id` then continues known work; omitting it starts new work. Unknown, foreign and terminal
@@ -666,13 +673,13 @@ those words and can search Saturday or ask which time.
 
 #### C3. The person corrects an answer
 
-A correction can replace a reserved answer before dispatch. Once the earlier answer may
-have been sent, the framework retains its identity and reconciles admission. Corrections do
-not undo committed effects. Continuation versus replacement after dispatch is unspecified
-as described in C1.
+A held answer can change until local delivery or remote send preparation. A prepared
+send keeps its identity even if a routing decision started earlier and finished before
+dispatch. Corrections do not undo committed effects.
 
-**Example:** "Six" is followed by "Sorry, seven". If six definitely has not left, only seven
-is sent. Otherwise, the framework reconciles the earlier send and handles seven as a correction.
+**Example** — The person says "Six" and then "Sorry, seven". If the session still holds
+the answer, it sends only seven. If it already prepared the message for six, that send
+proceeds and the frontend can send seven as a follow-up to the same task.
 
 #### C4. Several tasks are running when a change arrives
 
@@ -856,8 +863,8 @@ keeps the questions pending so the frontend can clarify.
 
 #### A4. One turn answers a question and requests unrelated work
 
-The answer reaches its original task, and independent work can start through another tool
-call. Forwarding the answer does not disable tools for the rest of the turn.
+The answer reaches its original task. A voice frontend can still start independent
+work through another remote or local tool in the same reply.
 
 **Example:** After Friday's task asks for the party size, the person says "Six for Friday,
 and book a taxi there too". Friday receives the party-size answer, and the frontend can start
@@ -865,9 +872,8 @@ the taxi task in the same turn.
 
 #### A5. The speaking agent lacks the remote tool
 
-A recognized answer is retained. Dispatch waits for an eligible agent and revalidates
-access. A tool rename does not change remote identity; a matching name does not grant
-access.
+A recognized answer is retained. Dispatch waits until the active agent has a tool
+with the original remote ID, endpoint and credentials. The tool name can change.
 
 **Example:** A restaurant question has been presented, but a local agent without the
 restaurant tool is now speaking. "Six for Friday" is recognized and retained. It is dispatched

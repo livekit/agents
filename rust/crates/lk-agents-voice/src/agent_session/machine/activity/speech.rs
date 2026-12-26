@@ -948,6 +948,14 @@ impl VoiceDriver {
         let realtime = kind == Some(SpeechKind::Realtime);
         // A preamble before a tool call does not acknowledge the presentation.
         let final_step = !has_tool_output && !tools_running;
+        if final_step
+            && self.activity.speech_scheduler.add_to_chat_ctx(speech)
+            && let Some((ChatItem::Message(message), _)) = &item
+            && message.role == Role::Assistant
+            && message.raw_text_content().is_some_and(|words| !words.trim().is_empty())
+        {
+            self.session.experts.spoken_prompt(speech, message);
+        }
         if !realtime {
             self.commit_spoken(speech, item.take(), !interrupted && final_step);
         }

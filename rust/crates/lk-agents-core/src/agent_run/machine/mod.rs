@@ -265,6 +265,8 @@ pub struct AgentRun {
     input_answers: BTreeSet<String>,
     /// Only these owner-captured occurrences were offered to this frontend invocation.
     input_offers: FrozenInputOffers,
+    /// A realtime provider can propose these before the session finishes routing.
+    forwarded_tools: BTreeSet<String>,
     /// The surrounding native owner retains identified bodies after their first update.
     live_tools: bool,
     /// Native saved-origin reconciliation prepares only those original remote calls.
@@ -408,6 +410,7 @@ impl AgentRun {
             approval_answers: BTreeSet::new(),
             input_answers: BTreeSet::new(),
             input_offers: FrozenInputOffers::Captured(Vec::new()),
+            forwarded_tools: BTreeSet::new(),
             live_tools: false,
             reconciliation: None,
             tool_outputs: BTreeMap::new(),
@@ -451,6 +454,18 @@ impl AgentRun {
     /// fills its frozen offers before releasing that request to the provider.
     pub fn set_input_offers(&mut self, offered: Vec<lk_agents_abi::session::InputCandidate>) {
         self.input_offers = FrozenInputOffers::Captured(offered);
+    }
+
+    /// Remove a remote from this invocation's tool admission as well as future model steps.
+    pub fn omit_remote_tools(&mut self, remote_id: &str) -> Vec<String> {
+        let names: Vec<_> = self
+            .agent
+            .tools
+            .extract_if(.., |tool| tool.remote.as_deref() == Some(remote_id))
+            .map(|tool| tool.spec.name)
+            .collect();
+        self.forwarded_tools.extend(names.iter().cloned());
+        names
     }
 
     pub fn input_offers(&self) -> &[lk_agents_abi::session::InputCandidate] {
@@ -831,8 +846,9 @@ impl AgentRun {
         let Some(acting) = self.phase.acting() else {
             return;
         };
+        let forwarded = self.forwarded_tools.contains(&call.name);
         let Some(FinalCandidate { call, value }) =
-            acting.calls.add_step_call(id, call, &self.agent, offered, fx)
+            acting.calls.add_step_call(id, call, &self.agent, offered, forwarded, fx)
         else {
             return;
         };

@@ -26,7 +26,6 @@ from tests.fakes import (
     FakeLLM,
     FakeSTT,
     FakeVAD,
-    Hang,
     last_input,
     tool_call,
     until,
@@ -106,8 +105,8 @@ def ticket_desk(peer: Peer, frontend: FakeLLM) -> Agent:
 
 
 async def test_a_correction_before_dispatch_replaces_the_held_answer(peer: Peer) -> None:
-    """The person answers "high", then speaks again with a correction while the frontend is
-    still planning: the ticket service receives one answer, the corrected one."""
+    """An agent without the ticket tool holds the answer. Only the corrected words are
+    forwarded when the ticket desk returns."""
 
     def tickets(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
         if "taskId" not in message:
@@ -115,23 +114,12 @@ async def test_a_correction_before_dispatch_replaces_the_held_answer(peer: Peer)
         return [task(message, "ticket", "COMPLETED", f"Ticket opened: {words(message)}")]
 
     peer.events = tickets
-    thinking = Hang()
 
-    def frontend(history: ChatContext) -> str | FunctionToolCall | list[Any]:
+    def frontend(history: ChatContext) -> str | FunctionToolCall:
         if tool_output(history, "[To present] waiting for"):
             return QUESTION
-        human = latest_human(history)
-        forwarded = len(calls(history)) > 1
-        if human == "High":
-            if not thinking.started.is_set():
-                return [thinking]  # still planning when the person speaks again
-            return "Got it." if forwarded else tool_call("tickets", request="High")
-        if human == "Actually make it normal":
-            if not forwarded:
-                return tool_call("tickets", request="Normal priority")
-            if tool_output(history, "Ticket opened"):
-                return "Your ticket is open at normal priority."
-            return "Updating that."
+        if tool_output(history, "Ticket opened"):
+            return "Your ticket is open at normal priority."
         if not calls(history):
             return tool_call("tickets", request="Open a ticket for my broken login")
         return "One moment."
@@ -140,18 +128,19 @@ async def test_a_correction_before_dispatch_replaces_the_held_answer(peer: Peer)
 
     def route(history: ChatContext) -> FunctionToolCall:
         proposal = json.loads(last_input(history) or "{}")
-        if "proposed_call" in proposal:
-            (candidate,) = proposal["candidates"]
-            (response,) = candidate["responses"]
-            return tool_call(
-                "route_remote_call",
-                action="respond",
-                candidate=candidate["index"],
-                response=response["index"],
-            )
         (candidate,) = proposal["candidates"]
         held.append(candidate["held_response"])
         return tool_call("route_input_response", candidates=[0], unclear=False)
+
+    desk = ticket_desk(peer, FakeLLM(frontend))
+    helper = Agent(
+        name="helper", instructions="Help.", llm=FakeLLM(["I heard high.", "I heard normal."])
+    )
+    entered = asyncio.Event()
+
+    @helper.on_enter
+    async def entered_helper(session: VoiceSession) -> None:
+        entered.set()
 
     store = ContextStore()
     microphone = FakeAudioInput()
@@ -164,13 +153,20 @@ async def test_a_correction_before_dispatch_replaces_the_held_answer(peer: Peer)
         aec_warmup_duration=None,
     ) as session:
         session.input.audio = microphone
-        await session.start(ticket_desk(peer, FakeLLM(frontend)))
+        await session.start(desk)
         microphone.speak(0.4)
         await until(lambda: said(session, QUESTION), "the priority question was not asked")
 
+        session.update_agent(helper)
+        await until(entered.is_set, "the helper did not take the floor")
         microphone.speak(0.4)
-        await until(thinking.started.is_set, "the frontend did not start planning")
+        await until(lambda: said(session, "I heard high."), "the helper did not hear the answer")
         microphone.speak(0.4)
+        await until(
+            lambda: said(session, "I heard normal."), "the helper did not hear the correction"
+        )
+        assert len(peer.messages) == 1
+        session.update_agent(desk)
         await until(
             lambda: said(session, "Your ticket is open at normal priority."),
             "the corrected answer did not complete the ticket",

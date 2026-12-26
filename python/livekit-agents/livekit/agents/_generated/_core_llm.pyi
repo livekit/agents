@@ -565,6 +565,15 @@ class _core_ToolsetGroup:
 
 class _core_ToolsetScopes:
     def __new__(cls) -> Self: ...
+    def remote_scope(
+        self,
+        endpoint: str,
+        token: str | None,
+        project_url: str,
+        api_key: str,
+        api_secret: str,
+    ) -> int:
+        """Same session and live remote configuration, independent of the tool name."""
     async def acquire(self, scope: int, toolsets: Sequence[Toolset]) -> int:
         """Zero is the whole-session scope; other IDs are stable host agent identities."""
     async def release(self, scope: int | None) -> None:

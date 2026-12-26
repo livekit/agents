@@ -144,6 +144,48 @@ async def test_a_realtime_call_presents_the_remote_question_and_answers_the_same
         assert await open_requests(store, peer) == ["responded"]
 
 
+async def test_queued_realtime_call_cannot_duplicate_an_automatically_forwarded_answer(
+    peer: Peer,
+) -> None:
+    peer.question = "Which date?"
+    desk = Desk(peer)
+    detector = Hang()
+    answer = "Friday, and check dental coverage too."
+    proposals: list[dict[str, Any]] = []
+
+    def classify(history: ChatContext) -> list[Any] | FunctionToolCall:
+        prompt = json.loads(last_input(history) or "{}")
+        if "proposed_call" in prompt:
+            proposals.append(prompt["proposed_call"])
+            return tool_call("route_remote_call", action="new", candidate=None, response=None)
+        assert prompt["latest_message"] == answer
+        return [detector, tool_call("route_input_response", candidates=[0], unclear=False)]
+
+    async with VoiceSession(
+        llm=desk.model, vad=None, delegation=DelegationOptions(routing_model=FakeLLM(classify))
+    ) as session:
+        await session.start(desk.agent)
+        session.generate_reply(user_input="Check coverage")
+        await until(lambda: said(session, "Which date?"), "the question was not presented")
+        reply = session.generate_reply(user_input=answer)
+        await until(detector.started.is_set, "the response routing never started")
+        await until(lambda: len(desk.model.calls_read) == 2, "the model never proposed its call")
+        detector.release()
+        await reply
+        await until(lambda: said(session, "Result: Confirmed"), "the original task never finished")
+        await session.wait_for_idle()
+        assert proposals == []
+        assert len(peer.messages) == 2
+        assert peer.messages[1]["taskId"] == "remote-task"
+        assert peer.messages[1]["parts"][0] == {"text": answer}
+        assert any(
+            item.type == "function_call_output"
+            and "already forwarding" in item.output
+            and not item.is_error
+            for item in session.history.items
+        )
+
+
 # Catches: an expert's flagged progress dropped on a realtime call because only a pipeline
 # reply can word it.
 async def test_a_realtime_call_words_the_remote_progress_while_the_task_works(peer: Peer) -> None:

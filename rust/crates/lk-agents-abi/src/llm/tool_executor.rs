@@ -188,6 +188,7 @@ pub struct CompletedReturn {
 
 /// `InputRequired(question, verbatim=)`: the question this call asks the person.
 #[crate::host(record(module = "tool_report", boundary, extract))]
+#[derive(Clone)]
 pub struct InputRequiredReturn {
     pub question: String,
     pub verbatim: bool,

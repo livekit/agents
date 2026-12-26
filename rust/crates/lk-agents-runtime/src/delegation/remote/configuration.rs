@@ -7,7 +7,7 @@ use super::Project;
 // Intentionally neither Debug nor serializable: a custom bearer or worker secret never
 // reaches a snapshot, generated host record, diagnostic or endpoint-only credential registry.
 #[derive(PartialEq, Eq)]
-pub(super) struct Configuration {
+pub(crate) struct Configuration {
     endpoint: String,
     credential: Credential,
 }
@@ -20,6 +20,18 @@ enum Credential {
 }
 
 impl Configuration {
+    /// A voice session keeps the same caller thread across agent handoffs.
+    pub(crate) fn for_tool(
+        url: &str,
+        token: Option<&str>,
+        project_url: String,
+        api_key: String,
+        api_secret: String,
+    ) -> Result<Self, AgentClientError> {
+        let project = Project::new(project_url, api_key, api_secret);
+        Self::new(&endpoint(url)?, &project, token, None)
+    }
+
     pub(super) fn new(
         endpoint: &str,
         project: &Project,

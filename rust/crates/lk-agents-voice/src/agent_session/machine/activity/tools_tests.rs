@@ -279,7 +279,7 @@ fn an_experts_question_keeps_the_exact_body_live_for_answer_progress_and_outcome
     let mut body = running("expert-run", 4);
     body.updates = 1;
     driver.activity.tools.running.push(body);
-    let tools = [ExpertTool::remote("https://expert.invalid/agent", "lookup")];
+    let tools = [ExpertTool::remote("https://expert.invalid/agent", "lookup", Some(0))];
     driver.session.experts.open("new-call-item_out", tools[0].clone());
     driver.session.experts.recorded("new-call-item_out");
     driver.on_tool_update(

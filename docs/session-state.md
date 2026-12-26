@@ -205,8 +205,8 @@ task status:
 
 Presentation, recognition and delivery are separate facts. A question is eligible for automatic
 response recognition only after its human-facing presentation is established. A side question
-does not answer it. A correction can replace a held response before dispatch; once sending may
-have started, recovery reconciles that immutable request. Timestamp or recognition-metadata
+does not answer it. A correction can replace a held response until local delivery or remote
+send preparation. Recovery preserves the prepared message. Timestamp or recognition-metadata
 normalization does not change the person's words or grant another response.
 
 ## Bound and detached inspection

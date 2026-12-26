@@ -96,7 +96,7 @@ fn a_preamble_does_not_acknowledge_a_result_before_the_follow_up() {
     use crate::experts::{ExpertTool, Floor, Presentation};
     use crate::tool_executor::ToolOutcome;
     let mut driver = crate::agent_session::tests::driver();
-    let tools = [ExpertTool::remote("travel", "travel")];
+    let tools = [ExpertTool::remote("travel", "travel", Some(0))];
     let floor = Floor { tools: &tools, free: true, task: false };
     let speech = driver
         .start_speech(Ts::ZERO, SpeechSpec::new(SpeechKind::TurnReply, ReplySource::Llm, true));
@@ -113,4 +113,59 @@ fn a_preamble_does_not_acknowledge_a_result_before_the_follow_up() {
     driver.step_spoken(Ts::ZERO, speech, 2, true, false, false, None);
     assert!(matches!(driver.session.experts.next(floor), Some(Presentation::Outcomes(_))));
     assert_eq!(driver.session.experts.next(floor), None);
+}
+
+#[test]
+fn a_cut_confirmation_offers_only_its_actual_words_and_only_for_that_request() {
+    use crate::experts::{ExpertTool, Floor, PendingPresentation, Presentation};
+    use lk_agents_abi::session::InputRequestRef;
+
+    let mut driver = crate::agent_session::tests::driver();
+    let tools = [ExpertTool::remote("travel", "travel", Some(0))];
+    let floor = Floor { tools: &tools, free: true, task: false };
+    let question = "The fare is $106. Do you confirm I should book these flights?";
+    let reference = InputRequestRef::RemoteTask {
+        remote_id: "travel".into(),
+        task: lk_agents_abi::delegation::remote::RemoteTaskRef {
+            task_id: "booking".into(),
+            context_id: "trip".into(),
+        },
+        request_id: "confirm".into(),
+    };
+    let speech = driver.start_speech(
+        Ts::ZERO,
+        SpeechSpec::new(SpeechKind::Say, ReplySource::Text(question.into()), true),
+    );
+    let experts = &mut driver.session.experts;
+    experts.open("call", tools[0].clone());
+    experts.recorded("call");
+    experts.ask("call", "ask", question.into(), true, Some(reference.clone()));
+    let Some(Presentation::Questions(questions)) = experts.next(floor) else {
+        panic!("no confirmation");
+    };
+    experts.presenting(speech, PendingPresentation { questions, ..Default::default() });
+    assert!(driver.remote_prompt_candidates().is_empty(), "nothing has played");
+
+    // The caller's turn can interrupt the prompt before the playout receipt arrives.
+    driver.session.experts.presentation_ended(speech, true);
+    driver.activity.speech_scheduler.speech_mut(speech).unwrap().authorize_generation();
+    let mut heard = ChatMessage::text(
+        "prefix",
+        Role::Assistant,
+        "The fare is $106. Do you confirm I should book these",
+        UNIX_EPOCH,
+    );
+    heard.interrupted = true;
+    driver.step_spoken(Ts::ZERO, speech, 1, true, false, false, Some(Box::new(heard.clone())));
+    let candidates = driver.remote_prompt_candidates();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].presentation, heard);
+    assert_eq!(candidates[0].question, question);
+    assert_eq!(candidates[0].reference, reference);
+    assert!(driver.session.experts.collect(floor).is_empty(), "the prefix is not a receipt");
+    assert_eq!(driver.session.experts.next(floor), None, "replayed before the reply");
+    driver.session.experts.person_turn();
+    assert!(matches!(driver.session.experts.next(floor), Some(Presentation::Questions(_))));
+    driver.session.experts.ask("call", "other", "Add insurance?".into(), true, None);
+    assert!(driver.remote_prompt_candidates().is_empty(), "a new request inherited the prefix");
 }

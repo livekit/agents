@@ -24,6 +24,7 @@ fn offered_schema_changes_preserve_installed_policies() {
         duplicate_scope: DuplicateScope::NameAndArgs,
         retries: Some(2),
         remote: Some("https://expert.invalid/lookup".into()),
+        remote_scope: Some(0),
         local_agent: None,
     };
     let mut offered = installed.spec.clone();
@@ -37,6 +38,7 @@ fn offered_schema_changes_preserve_installed_policies() {
     assert_eq!(projected.duplicate_scope, DuplicateScope::NameAndArgs);
     assert_eq!(projected.retries, Some(2));
     assert_eq!(projected.remote.as_deref(), Some("https://expert.invalid/lookup"));
+    assert_eq!(projected.remote_scope, Some(0));
 }
 
 #[test]
@@ -285,6 +287,7 @@ fn tool_reply(
         duplicate_scope: DuplicateScope::Name,
         retries: None,
         remote: None,
+        remote_scope: None,
         local_agent: None,
     };
     let mut run = AgentRun::new(

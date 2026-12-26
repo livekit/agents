@@ -1,4 +1,5 @@
 use super::group::Group;
+use crate::delegation::remote::Configuration;
 use lk_agents_abi::errors::HostError;
 use lk_agents_abi::llm::toolsets::{self, Lifetime, ToolsetGroup as _, ToolsetHooks};
 use lk_agents_core::toolsets::Scopes as Policy;
@@ -15,6 +16,7 @@ struct State {
     policy: Policy,
     next: u64,
     lifetimes: Vec<Arc<dyn Lifetime>>,
+    remotes: Vec<Configuration>,
     /// Activations stay owned until their close settles, including after the policy releases
     /// them. Whole-session shutdown must join an earlier close whose waiter was cancelled.
     groups: BTreeMap<u64, Arc<Group>>,
@@ -60,6 +62,26 @@ impl toolsets::ToolsetScopes for Scopes {
     fn new(env: &ProcessEnv) -> Self {
         Self { env: env.clone(), state: Arc::default() }
     }
+
+    fn remote_scope(
+        &self,
+        endpoint: String,
+        token: Option<String>,
+        project_url: String,
+        api_key: String,
+        api_secret: String,
+    ) -> Result<u64, lk_agents_abi::a2a::client::AgentClientError> {
+        let config =
+            Configuration::for_tool(&endpoint, token.as_deref(), project_url, api_key, api_secret)?;
+        let mut state = self.state.lock();
+        if let Some(index) = state.remotes.iter().position(|other| other == &config) {
+            return Ok(index as u64);
+        }
+        let index = state.remotes.len();
+        state.remotes.push(config);
+        Ok(index as u64)
+    }
+
     async fn acquire(
         &self,
         scope: u64,

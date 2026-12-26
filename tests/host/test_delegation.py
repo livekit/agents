@@ -247,11 +247,11 @@ async def test_a_remote_agents_failure_is_the_calling_tools_outcome(peer: Peer) 
 
 
 @pytest.mark.parametrize("bound", [False, True])
-@pytest.mark.parametrize("change_agent", [False, True])
+@pytest.mark.parametrize("change_agent", [None, "no-tool", "different-credentials"])
 async def test_a_voice_side_question_leaves_the_remote_input_open_until_the_person_answers(
     peer: Peer,
     bound: bool,
-    change_agent: bool,
+    change_agent: str | None,
 ) -> None:
     peer.question = "Which date?"
     remote = RemoteAgent(
@@ -272,10 +272,15 @@ async def test_a_voice_side_question_leaves_the_remote_input_open_until_the_pers
         )
         if latest == "Why do you need the date?":
             return "To check which coverage applies."
+        if any(
+            item.type == "function_call_output" and "Confirmed" in item.output
+            for item in history.items
+        ):
+            return "Confirmed."
         if latest == "Friday":
-            # Even a frontend that repeats the tool call must continue the one remote task,
-            # including when the original body finished before the repeated invocation.
-            if (
+            # After a handoff the desk makes no further call. Otherwise deliberately
+            # repeat the answer to check that it reaches the original task only once.
+            if not change_agent and (
                 sum(
                     item.type == "function_call" and "Friday" in item.arguments
                     for item in history.items
@@ -283,11 +288,6 @@ async def test_a_voice_side_question_leaves_the_remote_input_open_until_the_pers
                 < 2
             ):
                 return tool_call("coverage_expert", request="Friday, please.")
-            if any(
-                item.type == "function_call_output" and "Confirmed" in item.output
-                for item in history.items
-            ):
-                return "Confirmed."
             return "I'll pass that on."
         if any(
             item.type == "function_call_output" and "Which date?" in item.output
@@ -330,7 +330,7 @@ async def test_a_voice_side_question_leaves_the_remote_input_open_until_the_pers
                 candidate=candidate["index"],
                 response=response["index"],
             )
-        assert prompt["latest_message"] in ("Why do you need the date?", "Friday")
+        assert prompt["latest_message"] in ("Why do you need the date?", "Friday", "Are you there?")
         [candidate] = prompt["candidates"]
         assert candidate["question"] == "Which date?"
         return tool_call(
@@ -366,10 +366,14 @@ async def test_a_voice_side_question_leaves_the_remote_input_open_until_the_pers
 
         if change_agent:
             helper_entered = asyncio.Event()
+            other = RemoteAgent(
+                peer.url, name="other_desk", description="Checks coverage.", token="other"
+            )
             helper = Agent(
                 name="helper",
                 instructions="Help.",
-                llm=FakeLLM(["I'll keep that for the travel desk."]),
+                tools=[other.as_tool()] if change_agent == "different-credentials" else [],
+                llm=FakeLLM(["I'll keep that for the travel desk.", "Yes, I'm here."]),
             )
 
             @helper.on_enter
@@ -378,7 +382,7 @@ async def test_a_voice_side_question_leaves_the_remote_input_open_until_the_pers
 
             root_entered.clear()
             session.update_agent(helper)
-            await until(helper_entered.is_set, "the agent without the remote tool never took over")
+            await until(helper_entered.is_set, "the helper never took over")
 
         microphone.speak(0.4)
         if change_agent:
@@ -386,6 +390,8 @@ async def test_a_voice_side_question_leaves_the_remote_input_open_until_the_pers
                 lambda: said(session, "I'll keep that for the travel desk."),
                 "the current agent did not handle the whole response",
             )
+            await session.generate_reply(user_input="Are you there?")
+            await session.wait_for_idle()
             assert len(peer.messages) == 1, "a response cannot dispatch through an ineligible agent"
             if bound:
                 state = await store.load_session()
@@ -394,6 +400,15 @@ async def test_a_voice_side_question_leaves_the_remote_input_open_until_the_pers
             session.update_agent(agent)
             await until(root_entered.is_set, "the eligible agent never returned")
         await until(lambda: said(session, "Confirmed."), "the remote result was not presented")
+        assert (
+            sum(
+                item.type == "message"
+                and item.role == "assistant"
+                and item.text_content == "Which date?"
+                for item in session.history.items
+            )
+            == 1
+        )
         assert len(peer.messages) == 2
         assert peer.messages[1]["taskId"] == "remote-task"
         assert peer.messages[1]["parts"] == [{"text": "Friday"}]
