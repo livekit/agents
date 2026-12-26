@@ -347,6 +347,7 @@ impl WorkerHost for GatedHost {
         Ok(info.job.id)
     }
     async fn terminate_job(&self, _: JobId) -> HostResult {
+        self.started.send("terminate").unwrap();
         Ok(())
     }
     async fn user_load(&self) -> Option<HostResult<f32>> {
