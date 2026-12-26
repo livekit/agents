@@ -662,6 +662,10 @@ result; otherwise the call is sent. Routing never cancels or replaces a task. Th
 | It sent nothing, because running work already covers it | `This request is already tracked by the existing remote task; ...` |
 | Its message reached a task that had just ended | `the task has ended; start new work without task_id` |
 
+A follow-up that a `queue` backend admitted has already been answered as forwarded. When its task
+is canceled before its turn, the backend never runs it: the original call ends without a result,
+and nothing tells the model that the change was not applied.
+
 **Example:** "Find a table Friday for six" becomes "Make it Saturday". Six remains the party
 size, and a Friday result cannot be presented as Saturday's booking. The same task receives
 "Make it Saturday".

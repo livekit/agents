@@ -9,7 +9,7 @@ mod turn;
 use super::effects::A2aTaskEffect;
 use std::time::Duration;
 
-use lk_agents_abi::a2a::metadata::MERGED_INTO_KEY;
+use lk_agents_abi::a2a::metadata::{MERGED_INTO_KEY, REASON_KEY};
 use lk_agents_abi::a2a_protocol as a2a;
 use lk_agents_abi::storage::StorageError;
 use lk_agents_abi::storage::TaskState;
@@ -97,9 +97,10 @@ pub enum Operation {
     Pickup(String),
     /// The open run's `working` rows, as of its acquire.
     ReadWorking,
-    /// Ends each named `working` task `failed` with its status message, which names `reason`.
+    /// Ends each named `working` task with `status` and its status message, which names `reason`.
     FailOrphans {
         reason: TaskReason,
+        status: TaskState,
         failed: Vec<(String, a2a::Message)>,
     },
     /// The named continuation target, or the newest pending question for an implicit reply.
@@ -569,7 +570,13 @@ impl TaskMachine {
             Ok(None) => Vec::new(),
             Err(Finish::Answer(answer)) => {
                 self.phase = Phase::Finished;
-                vec![A2aTaskEffect::Finished(Ok(*answer))]
+                let status = answer.task.as_ref().and_then(|row| row.data.status_message.as_ref());
+                let reason = status.and_then(|message| message.metadata.as_ref()?.get(REASON_KEY));
+                // every sender of a refused follow-up hears what the door answers for an ended task
+                let refused =
+                    reason.and_then(Value::as_str) == Some(TaskReason::EndedTask.as_str());
+                let answer = if refused { Err(StorageError::EndedTask) } else { Ok(*answer) };
+                vec![A2aTaskEffect::Finished(answer)]
             }
             Err(Finish::Error(error)) => {
                 self.phase = Phase::Finished;
@@ -787,9 +794,7 @@ impl TaskMachine {
         match completion {
             Completion::Task(Some(row)) if row.partition_key == self.partition_key => {
                 if row.terminal() {
-                    return Err(Finish::Error(StorageError::Invalid(
-                        "a follow-up to a terminal task must start a new task".into(),
-                    )));
+                    return Err(Finish::Error(StorageError::EndedTask));
                 }
                 Ok(Some(self.arrive()))
             }
@@ -898,8 +903,8 @@ impl TaskMachine {
                     }
                     self.next(Next::Open)
                 } else {
-                    let then = Phase::Answer { reason: Some(TaskReason::LeaseTimeout) };
-                    self.fail_task(self.task_id.clone(), TaskReason::LeaseTimeout, then)
+                    let then = Phase::Answer { reason: Some(TaskReason::EndedTask) };
+                    self.fail_task(self.task_id.clone(), TaskReason::EndedTask, then)
                 }
             }
             (Path::Main, RunStep::Commit, Completion::Committed { task, run_id }) => {

@@ -121,13 +121,18 @@ class Stream:
     def __init__(self, door: httpx.AsyncClient, body: dict[str, object]) -> None:
         self.door, self.body = door, body
         self.events: list[dict[str, object]] = []
+        self.error: dict[str, object] | None = None
         self.reader: asyncio.Task[None]
 
     async def read(self) -> None:
         async with self.door.stream("POST", "/v1", json=self.body) as response:
             async for line in response.aiter_lines():
                 if line.startswith("data:"):
-                    self.events.append(json.loads(line.removeprefix("data:"))["result"])
+                    frame = json.loads(line.removeprefix("data:"))
+                    if "error" in frame:
+                        self.error = frame["error"]
+                    else:
+                        self.events.append(frame["result"])
 
     @property
     def task(self) -> dict[str, object]:
@@ -163,6 +168,12 @@ async def get_task(door: httpx.AsyncClient, task_id: str, context_id: str) -> di
         "params": {"id": task_id, "contextId": context_id},
     }
     return (await door.post("/v1", json=body)).json()["result"]  # type: ignore[no-any-return]
+
+
+async def cancel_task(door: httpx.AsyncClient, task_id: str, context_id: str) -> None:
+    params = {"id": task_id, "contextId": context_id}
+    body = {"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": params}
+    assert "error" not in (await door.post("/v1", json=body)).json()
 
 
 def handler_for(agent: Agent) -> Callable[[A2ASessionContext], object]:
@@ -365,6 +376,82 @@ async def test_a_follow_up_reaches_a_managed_agent_whose_tool_asked_as_a_new_mes
                 assert stream.final()["status"]["state"] == "TASK_STATE_COMPLETED"
                 assert stream.answer() == ["Booked for Saturday."]
     assert read[-1] == "message: Actually Saturday"
+
+
+@pytest.mark.parametrize("inbox", ["queue", "live"])
+async def test_a_follow_up_is_refused_when_its_task_is_canceled(a2a_door: Door, inbox: str) -> None:
+    """A follow-up that waited for a canceled task never runs; each send hears the refusal an
+    ended task gives."""
+    started = asyncio.Event()
+    calls: list[str] = []
+
+    async def book(ctx: A2ASessionContext) -> None:
+        calls.append(ctx.message.text_content or "")
+        started.set()
+        await asyncio.Future[None]()
+
+    async with (
+        a2a_door(book, inbox=inbox) as door,
+        streaming(door, send("Book Friday", "start")) as first,
+    ):
+        await until(lambda: started.is_set() and first.events, "the booking did not start")
+        task, thread = first.task["id"], first.task["contextId"]
+
+        def follow_up(message_id: str) -> dict[str, object]:
+            return send("Actually Saturday", message_id, context_id=thread, task_id=task)
+
+        blocking = asyncio.create_task(door.post("/v1", json=follow_up("blocking")))
+        async with streaming(door, follow_up("streaming")) as second:
+            await until(lambda: second.events, "the follow-up was not admitted")
+            listing: dict[str, object] = {"jsonrpc": "2.0", "id": 4, "method": "tasks/list"}
+            listing["params"] = {"contextId": thread}
+            async with asyncio.timeout(10):  # until the blocking send was admitted too
+                while (await door.post("/v1", json=listing)).json()["result"]["totalSize"] < 3:
+                    await asyncio.sleep(0.01)
+            await cancel_task(door, task, thread)
+            answered = (await asyncio.wait_for(blocking, timeout=10)).json()
+            await asyncio.wait_for(second.reader, timeout=10)
+        late = (await door.post("/v1", json=follow_up("late"))).json()
+
+    assert calls == ["Book Friday"]
+    assert second.task["id"] == task
+    assert late["error"]["message"] == "a follow-up to a terminal task must start a new task"
+    assert answered["error"] == second.error == late["error"]
+
+
+async def test_a_follow_up_is_refused_while_its_canceled_turn_still_works(a2a_door: Door) -> None:
+    """On `queue`, a follow-up that waits for the partition of a canceled task is refused before
+    the canceled turn lets the partition go."""
+    started, release = asyncio.Event(), asyncio.Event()
+    calls: list[str] = []
+
+    async def book(ctx: A2ASessionContext) -> None:
+        calls.append(ctx.message.text_content or "")
+        started.set()
+        try:
+            await asyncio.Future[None]()
+        finally:
+            await release.wait()
+
+    async with (
+        a2a_door(book, inbox="queue", wait_timeout=timedelta(seconds=0.2)) as door,
+        streaming(door, send("Book Friday", "start")) as first,
+    ):
+        await until(lambda: started.is_set() and first.events, "the booking did not start")
+        task, thread = first.task["id"], first.task["contextId"]
+        change = send("Actually Saturday", "change", context_id=thread, task_id=task)
+        async with streaming(door, change) as second:
+            await until(lambda: second.events, "the follow-up was not admitted")
+            await asyncio.sleep(1)  # past its wait: it still waits for the open task
+            assert not second.reader.done()
+            await cancel_task(door, task, thread)
+            await asyncio.wait_for(second.reader, timeout=10)
+        late = (await door.post("/v1", json=change | {"id": 9})).json()
+        release.set()
+
+    assert calls == ["Book Friday"]
+    assert second.error is not None and second.error == late["error"]
+    assert second.error["message"] == "a follow-up to a terminal task must start a new task"
 
 
 async def test_only_an_explicit_task_id_continues_a_task_on_a_live_endpoint(

@@ -347,9 +347,7 @@ pub(crate) async fn receive(
             first_cell(out.at(existing)?.rows()).and_then(SqlValue::as_str).map(str::to_owned);
         // An addressed task can finish between the initial lookup and the insert.
         if task_id.is_none() && message.task_id.is_some() {
-            return Err(StorageError::Invalid(
-                "a follow-up to a terminal task must start a new task".into(),
-            ));
+            return Err(StorageError::EndedTask);
         }
         return Ok(Receive::Duplicate(task_id));
     }

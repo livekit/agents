@@ -15,7 +15,8 @@ pub use rows::*;
 
 /// A storage failure. Every database failure is one of six: `Uncertain`,
 /// `Rejected`, `LeaseLost`, `Unavailable`, `NotFound`, `VersionConflict`; the rest are the
-/// caller's (`Invalid`, `NotSerializable`, `TooLarge`, `Unauthorized`) or a cancelled turn.
+/// caller's (`Invalid`, `EndedTask`, `NotSerializable`, `TooLarge`, `Unauthorized`) or a
+/// cancelled turn.
 /// `Unavailable` is the one retryable error. The host raises the classes of
 /// `livekit.agents.storage`: a cancelled turn is the `asyncio.CancelledError` the host raised, an
 /// invalid argument a `ValueError`, and a failure with no class of its own a plain `StorageError`.
@@ -60,6 +61,10 @@ pub enum StorageError {
     /// A refused token on either plane.
     #[error("unauthorized: {0}")]
     Unauthorized(String),
+    /// A message whose `taskId` names a task that ended.
+    #[error("a follow-up to a terminal task must start a new task")]
+    #[host(kind = "ValueError")]
+    EndedTask,
     /// The host cancelled the handler mid-turn: the run ended `canceled` and nothing was written.
     #[error("the turn was cancelled: {0}")]
     #[host(kind = "asyncio.CancelledError")]

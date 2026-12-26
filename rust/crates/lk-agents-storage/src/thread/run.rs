@@ -706,20 +706,14 @@ impl Tasks {
         }
     }
 
-    /// An addressed working task or pending question. Only a question can be implicit.
+    /// The stored row of the task a message names, which a client may have canceled since the
+    /// acquire, else the pending question.
     pub async fn continuation(
         &self,
         task_id: Option<&str>,
     ) -> Result<Option<TaskRow>, StorageError> {
         if let Some(task_id) = task_id {
-            return Ok(self
-                .find(|row| row.task_id == task_id, self.partition_key.task(task_id))
-                .await?
-                .filter(|row| {
-                    row.status == TaskState::Working
-                        || (row.status == TaskState::InputRequired
-                            && row.internal.as_ref().is_some_and(|internal| internal.ask.is_some()))
-                }));
+            return self.partition_key.task(task_id).await;
         }
 
         if let Some(rows) = self.snapshot() {

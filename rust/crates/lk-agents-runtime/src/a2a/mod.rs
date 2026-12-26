@@ -10,6 +10,7 @@ use crate::telemetry;
 use handler::{Handler, Read};
 use lk_agents_abi::a2a::metadata::REASON_KEY;
 use lk_agents_abi::a2a::turn::Turn as TurnContract;
+use lk_agents_abi::storage::TaskState;
 use lk_agents_abi::storage::thread::{TaskReason, TaskWrite};
 use lk_agents_abi::{Clock, HOST_TEARDOWN_TIMEOUT, Spawner};
 use lk_agents_core::a2a::task::{
@@ -425,8 +426,8 @@ impl Turn {
                 Completion::Picked(call.partition_key.pickup(&task_id).await?)
             }
             Operation::ReadWorking => Completion::Tasks(call.run()?.tasks().working().await?),
-            Operation::FailOrphans { reason, failed } => {
-                self.fail_orphans(&call.partition_key, reason, failed).await?
+            Operation::FailOrphans { reason, status, failed } => {
+                self.fail_orphans(&call.partition_key, reason, status, failed).await?
             }
             Operation::ReadPending(named) => {
                 Completion::Task(call.run()?.tasks().continuation(named.as_deref()).await?)
@@ -553,12 +554,18 @@ impl Turn {
     async fn fail_orphans(
         &self,
         partition_key: &Partition,
-        reason: lk_agents_abi::storage::thread::TaskReason,
+        reason: TaskReason,
+        status: TaskState,
         failed: Vec<(String, a2a::Message)>,
     ) -> Result<Completion, StorageError> {
+        // a refused follow-up is an ordinary answer
+        let level = match status {
+            TaskState::Rejected => log::Level::Info,
+            _ => log::Level::Warn,
+        };
         for (task_id, message) in failed {
-            if partition_key.fail_orphan(&task_id, &message).await? {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(), taskId = task_id.as_str(); "the task fails {reason}");
+            if partition_key.fail_orphan(&task_id, status, &message).await? {
+                log::log!(target: lk_agents_abi::LOG_TARGET, level, partition_key = self.partition_key.as_str(), taskId = task_id.as_str(); "the task ends {}: {reason}", status.as_str());
             }
         }
         Ok(Completion::Done)
