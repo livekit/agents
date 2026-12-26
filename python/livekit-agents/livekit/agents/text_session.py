@@ -11,7 +11,7 @@ from ._generated.delegation import DelegationOptions
 from ._generated.public_text_session import *  # noqa: F403
 from ._generated.run_result import Output_T
 from .storage.session_state import BoundContext
-from .types import DEFAULT_API_CONNECT_OPTIONS
+from .types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 from .voice import Agent, AgentRetries, _BindingContextVar, _LocalAgentTool
 from .voice.agent_run import RunHooks, _TextRun, door_hooks, run_resources, settled_result
 from .voice.events import Context_T
@@ -25,10 +25,14 @@ class TextSession(Generic[Context_T, Output_T]):
         agent: Agent[Context_T, Output_T],
         max_depth: int = 8,
         delegation: DelegationOptions | None = None,
+        conn_options: APIConnectOptions | None = None,
     ) -> None:
+        """``conn_options`` are every model request's connection options, retries and timeouts;
+        the framework default when omitted."""
         self._agent = agent
         self._max_depth = max_depth
         self._delegation = delegation
+        self._conn_options = conn_options or DEFAULT_API_CONNECT_OPTIONS
 
     async def run(
         self,
@@ -84,7 +88,7 @@ class TextSession(Generic[Context_T, Output_T]):
                         history=[],
                         context=app,
                         hooks=hooks,
-                        conn_options=DEFAULT_API_CONNECT_OPTIONS,
+                        conn_options=self._conn_options,
                     )
                     for agent in _agents(self._agent)
                 ]
@@ -139,7 +143,7 @@ class TextSession(Generic[Context_T, Output_T]):
                         task_id=hooks.task_id if hooks is not None else None,
                         message=incoming,
                         delegated=hooks.delegated if hooks is not None else False,
-                        conn_options=DEFAULT_API_CONNECT_OPTIONS,
+                        conn_options=self._conn_options,
                     ),
                     stream,
                     resources,

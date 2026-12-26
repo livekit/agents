@@ -82,7 +82,9 @@ impl lk_agents_abi::session::SessionCommands for Runner {
         )
     }
 
-    fn routing_model(&self) -> Option<std::sync::Arc<dyn lk_agents_abi::Llm>> {
+    fn routing_model(
+        &self,
+    ) -> Option<(std::sync::Arc<dyn lk_agents_abi::Llm>, lk_agents_abi::ApiConnectOptions)> {
         self.commands().ok().and_then(|port| port.routing_model())
     }
 
@@ -506,7 +508,11 @@ fn start(
     let (owner_tx, owner_commands) = mpsc::channel(2);
     let (mut commands_tx, commands) = CommandPort::channel(
         32,
-        runner.delegation.as_ref().and_then(|options| options.routing_model.clone()),
+        runner
+            .delegation
+            .as_ref()
+            .and_then(|options| options.routing_model.clone())
+            .map(|model| (model, request.conn_options)),
     );
     let (usage_tx, usage) = signal::signal(session.usage());
     if live_origin.is_some() {

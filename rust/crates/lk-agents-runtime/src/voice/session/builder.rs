@@ -489,7 +489,10 @@ impl DriverBuilder {
 
         let (conversation, commands) = crate::session::CommandPort::channel(
             32,
-            self.delegation.as_ref().and_then(|options| options.routing_model.clone()),
+            self.delegation
+                .as_ref()
+                .and_then(|options| options.routing_model.clone())
+                .map(|model| (model, self.conn.llm.unwrap_or_default())),
         );
         let conversation = Arc::new(conversation);
         if let Some(sink) = &self.session_sink {

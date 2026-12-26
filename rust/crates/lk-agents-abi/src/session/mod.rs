@@ -141,8 +141,10 @@ pub trait SessionCommands: std::any::Any + Send + Sync {
         Result<crate::a2a::remote::RemoteCallAdmission, crate::storage::StorageError>,
     >;
 
-    /// The owner's separate classifier; `None` deliberately disables automatic routing.
-    fn routing_model(&self) -> Option<std::sync::Arc<dyn crate::Llm>>;
+    /// The owner's separate classifier with the owner's model connection options, which also
+    /// govern its input-response classification; `None` deliberately disables automatic routing.
+    /// A remote endpoint's own transport options never apply to this model.
+    fn routing_model(&self) -> Option<(std::sync::Arc<dyn crate::Llm>, crate::ApiConnectOptions)>;
 
     /// Weak runtime resources never enter the saved state. Register before preparing the
     /// operation so a concurrent observer cannot claim a task without being discoverable.

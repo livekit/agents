@@ -67,7 +67,9 @@ impl SessionCommands for VoiceSession {
         })
     }
 
-    fn routing_model(&self) -> Option<std::sync::Arc<dyn lk_agents_abi::Llm>> {
+    fn routing_model(
+        &self,
+    ) -> Option<(std::sync::Arc<dyn lk_agents_abi::Llm>, lk_agents_abi::ApiConnectOptions)> {
         self.conversation().ok().and_then(|port| port.routing_model())
     }
 
