@@ -349,7 +349,11 @@ impl VoiceDriver {
             now,
             SpeechSpec {
                 pending_outputs: pending.output_ids(),
-                turn_instructions: Self::presentation_instructions(&pending),
+                turn_instructions: Self::presentation_instructions(
+                    &self.session.chat_ctx,
+                    &pending,
+                    false,
+                ),
                 new_message: Some(user),
                 chat_ctx,
                 turn: Some(info.turn_id),

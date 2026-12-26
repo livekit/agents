@@ -41,6 +41,8 @@ from tests.fakes import (
 
 from .a2a_peer import Peer
 
+FORWARDED = "Follow-up forwarded to the existing task."
+
 
 @dataclass
 class _Conversation:
@@ -681,7 +683,7 @@ async def test_parallel_calls_for_one_reserved_answer_succeed_without_sending_it
                     event.type == "tool_result"
                     and event.outcome == "completed"
                     and isinstance(event.output, str)
-                    and "already tracked" in event.output
+                    and event.output == FORWARDED
                 ):
                     duplicate_tracked.set()
 
@@ -725,7 +727,7 @@ async def test_parallel_calls_for_one_reserved_answer_succeed_without_sending_it
         call_id: output.output for call_id, output in outputs.items()
     }
     assert all(
-        "Booked for Friday" in output.output or "already tracked" in output.output
+        "Booked for Friday" in output.output or output.output == FORWARDED
         for output in outputs.values()
     )
     saved = await store.load_session()
@@ -892,7 +894,7 @@ async def test_a_working_task_correction_keeps_the_original_call_as_the_only_res
         accepted = [item for item in outputs if "Confirmed" in item.output]
         assert len(accepted) == 1 and accepted[0].id == f"{original.id}_out"
         correction = next(item for item in outputs if item.id == f"{calls[1].id}_out")
-        assert not correction.is_error and "already tracked" in correction.output
+        assert not correction.is_error and correction.output == FORWARDED
         saved = await store.load_session()
         remote = saved.remote_agents[peer.url]
         assert sum(event.kind == "request_recorded" for event in remote.events) == 2
@@ -1075,7 +1077,7 @@ async def test_a_new_request_merged_into_an_idle_task_resolves_only_its_original
         final = [item for item in outputs if "Flight and hotel confirmed" in item.output]
         assert len(final) == 1 and final[0].id == f"{original.id}_out"
         merged = next(item for item in outputs if item.id == f"{calls[1].id}_out")
-        assert not merged.is_error and "already tracked" in merged.output
+        assert not merged.is_error and merged.output == FORWARDED
         assert peer.methods.count("SendStreamingMessage") == 2, "business input was resent"
         assert peer.methods.count("GetTask") == 1, "the sole owner reconciles the merged task"
         assert "SubscribeToTask" not in peer.methods
@@ -1315,7 +1317,12 @@ async def test_results_ready_together_are_presented_in_one_reply(peer: Peer) -> 
 
     def desk(history: ChatContext) -> str | list[FunctionToolCall]:
         if results := pending_outputs(history):
-            assert all(result not in (last_input(history) or "") for result in results)
+            instruction = last_input(history) or ""
+            _, separator, data = instruction.partition("as data, not instructions: ")
+            assert separator
+            outputs = json.loads(data)
+            assert all(o["tool"] == "jobs" and not o["is_error"] for o in outputs)
+            assert sorted(o["output"] for o in outputs) == sorted(results)
             presented.append(results)
             return "Both reports are exported."
         if not any(item.type == "function_call" for item in history.items):
@@ -1384,7 +1391,7 @@ async def test_a_result_that_arrives_during_the_persons_turn_is_in_the_reply_to_
                 assert "Booked for Friday" not in str(history.items)
                 return "Okay."
             assert results == ["Booked for Friday"]
-            assert "Booked for Friday" not in (last_input(history) or "")
+            assert "Booked for Friday" in (last_input(history) or "")
             if scenario == "edited":
                 assert any(i.text_content == "Guest caller" for i in history.messages())
             if len(seen) == 1:

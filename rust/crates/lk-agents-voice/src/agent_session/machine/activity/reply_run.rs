@@ -796,7 +796,11 @@ impl VoiceDriver {
             && let Some(presentation) = self.session.experts.follow_up_presentation(speech)
         {
             plan.pending_outputs = presentation.output_ids();
-            plan.turn_instructions = Self::presentation_instructions(presentation);
+            plan.turn_instructions = Self::presentation_instructions(
+                &self.session.chat_ctx,
+                presentation,
+                reply.realtime,
+            );
         }
         let added: Vec<ToolSpec> =
             tools.into_iter().filter(|t| plan.tools.iter().all(|o| o.name != t.name)).collect();

@@ -673,11 +673,12 @@ fn response_handoff(reused_call_ids: bool) {
         );
         // The new caller reports dispatch while the original body still owns the eventual
         // result. Reused provider IDs must not redirect that result to this newer call.
+        let acknowledgement = "Follow-up forwarded to the existing task.";
         for input in [
             Input::ToolAnswered {
                 tool: Ref::new(1),
                 answer: lk_agents_fuzz::input::ToolAnswer::Value,
-                text: AgentText("The response is with the existing task.".into()),
+                text: AgentText(acknowledgement.into()),
             },
             Input::Advance { ms: Millis(100) },
             Input::LlmText { chat: Ref::new(4), text: AgentText("I will let you know.".into()) },
@@ -710,6 +711,11 @@ fn response_handoff(reused_call_ids: bool) {
             )),
             "the presentation lost the result behind a newer handoff acknowledgement"
         );
+        let turn = presentation.chat_ctx.items.last().unwrap().as_message().unwrap();
+        assert_eq!(turn.role, Role::System);
+        let instruction = turn.raw_text_content().unwrap();
+        assert!(instruction.contains("Booked for Friday."));
+        assert!(!instruction.contains(acknowledgement));
         let accepted = binding.restore().unwrap().unwrap();
         let original_output = accepted.frames[&accepted.root_frame_id]
             .history
@@ -739,7 +745,7 @@ fn response_handoff(reused_call_ids: bool) {
                 _ => None,
             })
             .expect("the continuation tool output disappeared");
-        assert_eq!(continuation_output.output, "The response is with the existing task.");
+        assert_eq!(continuation_output.output, acknowledgement);
         run.apply(&Input::Close { drain: false }).await;
         run.apply(&Input::Advance { ms: Millis(5_000) }).await;
         run.apply(&Input::AwaitExit {}).await;
