@@ -257,6 +257,44 @@ async def test_an_admitted_correction_keeps_the_original_task_open(
         assert calls == [task, task]
 
 
+@pytest.mark.parametrize("asks", [True, False], ids=["question", "failure"])
+@pytest.mark.parametrize("inbox", ["queue", "live"])
+async def test_a_question_or_failure_of_an_overtaken_turn_is_not_sent(
+    a2a_door: Door, inbox: str, asks: bool
+) -> None:
+    """A turn that a waiting correction overtook sends neither its question nor its failure."""
+    release = asyncio.Event()
+    calls: list[str] = []
+
+    async def book(ctx: A2ASessionContext) -> str | InputRequired:
+        calls.append(ctx.task_id)
+        if len(calls) > 1:
+            return "Saturday"
+        await release.wait()
+        if asks:
+            return InputRequired("Window or aisle?")
+        raise RuntimeError("the booking system is down")
+
+    async with (
+        a2a_door(book, inbox=inbox) as door,
+        streaming(door, send("Book Friday", "start")) as first,
+    ):
+        await until(lambda: calls and first.events, "the booking did not start")
+        task, thread = first.task["id"], first.task["contextId"]
+        correction = send("Actually Saturday", "change", context_id=thread, task_id=task)
+        async with streaming(door, correction) as second:
+            await until(lambda: second.events, "the correction was not admitted")
+            release.set()
+            await asyncio.wait_for(asyncio.gather(first.reader, second.reader), timeout=5)
+            for stream in (first, second):
+                updates = [e["statusUpdate"] for e in stream.events if "statusUpdate" in e]
+                states = {u["status"]["state"] for u in updates}  # type: ignore[index]
+                assert not states & {"TASK_STATE_INPUT_REQUIRED", "TASK_STATE_FAILED"}
+                assert stream.final()["taskId"] == task
+                assert stream.answer() == ["Saturday"]
+        assert calls == [task, task]
+
+
 async def test_a_correction_waits_for_a_turn_longer_than_the_wait_timeout(
     a2a_door: Door,
 ) -> None:
@@ -287,6 +325,46 @@ async def test_a_correction_waits_for_a_turn_longer_than_the_wait_timeout(
                 assert stream.final()["taskId"] == task
                 assert stream.answer() == ["Saturday"]
         assert calls == [task, task]
+
+
+async def test_a_follow_up_reaches_a_managed_agent_whose_tool_asked_as_a_new_message(
+    a2a_door: Door,
+) -> None:
+    """On `queue`, a question held back for a follow-up is not what the follow-up answers."""
+    gate = asyncio.Event()
+    read: list[str] = []
+
+    def reply(chat_ctx: ChatContext) -> Reply:
+        last = chat_ctx.items[-1]
+        read.append(f"{last.type}: {last.text_content if last.type == 'message' else last.output}")
+        if last.type == "message" and last.text_content == "Book a seat.":
+            return tool_call("seat")
+        return "Booked for Saturday."
+
+    agent = Agent(name="desk", instructions="Help.", llm=FakeLLM(reply))
+
+    @agent.tool
+    async def seat(ctx: RunContext) -> InputRequired:
+        """Ask for the seat."""
+        await gate.wait()
+        return InputRequired("Window or aisle?")
+
+    async with (
+        a2a_door(handler_for(agent), inbox="queue") as door,
+        streaming(door, send("Book a seat.", "start")) as first,
+    ):
+        await until(lambda: read and first.events, "the booking did not start")
+        task, thread = first.task["id"], first.task["contextId"]
+        change = send("Actually Saturday", "change", context_id=thread, task_id=task)
+        async with streaming(door, change) as second:
+            await until(lambda: second.events, "the follow-up was not admitted")
+            gate.set()
+            await asyncio.wait_for(asyncio.gather(first.reader, second.reader), timeout=5)
+            for stream in (first, second):
+                assert stream.final()["taskId"] == task
+                assert stream.final()["status"]["state"] == "TASK_STATE_COMPLETED"
+                assert stream.answer() == ["Booked for Saturday."]
+    assert read[-1] == "message: Actually Saturday"
 
 
 async def test_only_an_explicit_task_id_continues_a_task_on_a_live_endpoint(

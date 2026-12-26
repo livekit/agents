@@ -509,8 +509,8 @@ statement! {
     /// Inserts a task row or updates every column but its `pos`; a terminal row stays as it is,
     /// and a task id another partition holds fails the commit as [`InsertItem`] does.
     /// Check for a submitted follow-up in this same transaction. Either it wins
-    /// and the next turn supplies the answer, or completion wins and admission
-    /// refuses a late follow-up. Never publish the superseded artifact.
+    /// and the next turn supplies the outcome, or completion wins and admission
+    /// refuses a late follow-up. Never publish the superseded answer, question or failure.
     UpsertTask<'a> {
         partition_key: &'a str,
         version: i64,
@@ -527,9 +527,11 @@ INSERT INTO tasks
 SELECT :task_id, :partition_key,
   :name, :message_id, CASE WHEN pending THEN 'working' ELSE :status END,
   CASE WHEN pending THEN jsonb_remove(:data, '$.artifacts', '$.status_message') ELSE jsonb(:data) END,
-  jsonb(:internal), CAST(unixepoch('subsec') * 1000 AS INTEGER)
+  CASE WHEN pending THEN jsonb_remove(:internal, '$.ask') ELSE jsonb(:internal) END,
+  CAST(unixepoch('subsec') * 1000 AS INTEGER)
 FROM partitions, (
-  SELECT CASE WHEN :status = 'completed' AND json_type(:data, '$.artifacts') IS NOT NULL THEN EXISTS (
+  SELECT CASE WHEN (:status = 'completed' AND json_type(:data, '$.artifacts') IS NOT NULL)
+    OR :status IN ('failed', 'input-required') THEN EXISTS (
     SELECT 1 FROM tasks receipt
     WHERE receipt.partition_key = :partition_key AND receipt.status = 'submitted'
       AND json_extract(receipt.data, '$.history[0].taskId') = :task_id
