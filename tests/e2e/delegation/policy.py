@@ -125,9 +125,25 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
         calls.append({"call": backend.name, "arguments": {"request": utterance.text}})
     if calls:
         return calls
+    if utterance.asks_about is not None:
+        return [_record(utterance.asks_about, chat_ctx)]
     if utterance.reply is not None:
         return [utterance.reply]
     raise PolicyFailure(f"the test gave no intent for {utterance}")
+
+
+def _record(task: Task, chat_ctx: ChatContext) -> str:
+    """What the request shows of `task`: the output of the call that started it."""
+    calls = {
+        item.call_id
+        for item in chat_ctx.items
+        if item.type == "function_call"
+        and json.loads(item.arguments).get("request") == task.messages[0]
+    }
+    for item in chat_ctx.items:
+        if item.type == "function_call_output" and item.call_id in calls:
+            return item.output
+    raise PolicyFailure(f"the request shows no output of the call that started {task}")
 
 
 def _answered(chat_ctx: ChatContext) -> bool:
