@@ -352,7 +352,7 @@ a plain fact for the frontend to relay:
 
 | Observed | The model reads |
 | --- | --- |
-| The task's state is canceled | The task is cancelled; it has stopped. |
+| The task's state is canceled | The task is cancelled. Work that cannot be stopped may still finish; its result will not arrive. |
 | The peer definitely refused the control | That task could not be cancelled. |
 | A lost reply, or reconciliation showing work still running | Cancelling the task was requested, but it is not confirmed yet whether it stopped. |
 

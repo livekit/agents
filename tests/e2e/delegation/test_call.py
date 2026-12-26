@@ -14,7 +14,10 @@ FRIDAY = "How many people for Friday?"
 SATURDAY = "How many people for Saturday?"
 FRIDAY_BOOKED = "Your table on Friday is booked."
 SATURDAY_BOOKED = "Your table on Saturday is booked."
-CANCELLED = "The task is cancelled; it has stopped."
+CANCELLED = (
+    "The task is cancelled. Work that cannot be stopped may still finish; "
+    "its result will not arrive."
+)
 GROUPED = pytest.mark.choice(
     "Q1: the frontend can merge related questions into one prompt; asking them one at a time is "
     "also allowed"
@@ -700,8 +703,8 @@ async def test_s2_a_tool_that_ignores_its_cancel_holds_a_queue_backend(
         await call.say("Forget the flight", cancels=lisbon)
         await lisbon.cancelled()
         await call.say("Book a flight to Porto", starts=flights)
-        # longer than a canceled run waits for its tool
-        await asyncio.sleep(8.0)
+        # longer than the 5 s a canceled run waits for its tool
+        await asyncio.sleep(6.0)
         assert len(flights.tasks) == 1
         await lisbon.finish("Your flight to Lisbon is booked.")
         porto = await flights.task()

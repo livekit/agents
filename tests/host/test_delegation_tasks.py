@@ -1805,7 +1805,10 @@ async def test_an_answered_tasks_follow_up_is_asked_before_another_tasks_waiting
         assert prompts() == order
 
 
-CANCELLED = "The task is cancelled; it has stopped."
+CANCELLED = (
+    "The task is cancelled. Work that cannot be stopped may still finish; "
+    "its result will not arrive."
+)
 REFUSED = "That task could not be cancelled."
 UNCONFIRMED = "Cancelling the task was requested, but it is not confirmed yet whether it stopped."
 
