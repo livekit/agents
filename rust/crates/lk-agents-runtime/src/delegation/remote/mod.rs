@@ -1159,9 +1159,11 @@ impl Project {
         Self { url, api_key, api_secret, endpoints }
     }
 
-    /// The project with its URL as an HTTP origin, when `endpoint` is on that origin or is one
+    /// The project with its URL as an HTTP origin, when `endpoint` is on that project or is one
     /// of the server's own endpoints, wherever its listener is: the project's credentials sign
-    /// for both, and the receiving endpoint authorizes the grant as it does any caller's.
+    /// for both, and the receiving endpoint authorizes the grant as it does any caller's. The
+    /// project comes first: Cloud serves its endpoints on another host, and a task keeps the
+    /// origin of the project, whichever host its endpoint was called on.
     fn serving(&self, endpoint: &str) -> Result<Option<Self>, AgentClientError> {
         let Project { url, api_key, api_secret, endpoints } = self;
         if api_key.is_empty() || api_secret.is_empty() {
@@ -1174,6 +1176,11 @@ impl Project {
             api_secret: api_secret.clone(),
             endpoints: endpoints.clone(),
         };
+        if let Some(url) = http_url(url)
+            && lk_agents_net::strings::same_project(&url, &destination)
+        {
+            return Ok(Some(project(url)));
+        }
         if let Some(own) = http_url(endpoints)
             && own.origin() == destination.origin()
             && destination
@@ -1183,10 +1190,7 @@ impl Project {
         {
             return Ok(Some(project(own)));
         }
-        match http_url(url) {
-            Some(url) if url.origin() == destination.origin() => Ok(Some(project(url))),
-            _ => Ok(None),
-        }
+        Ok(None)
     }
 }
 

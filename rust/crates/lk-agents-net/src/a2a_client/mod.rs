@@ -150,9 +150,9 @@ impl AgentClient {
         for interface in &card.supported_interfaces {
             if interface.protocol_binding == a2a::TRANSPORT_PROTOCOL_JSONRPC {
                 let rpc = checked_url(&interface.url)?;
-                if rpc.origin() != self.inner.endpoint.origin() {
+                if !crate::strings::same_project(&rpc, &self.inner.endpoint) {
                     return Err(ClientError::invalid_response(
-                        "the card's JSONRPC interface must have the endpoint's origin",
+                        "the card's JSONRPC interface must be on the endpoint's origin or project",
                     ));
                 }
             }
