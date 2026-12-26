@@ -29,6 +29,27 @@ pub fn admit(
     Ok(())
 }
 
+/// The open question on the task a peer response concerns. Compare before and after
+/// projection: a continuation can ask for clarification without answering the question.
+pub fn open_question(
+    snapshot: &SessionSnapshot,
+    command: &RemoteCommand,
+) -> Option<InputRequestRef> {
+    let RemoteInput::Response { request_id, .. } = &command.input else { return None };
+    let remote = snapshot.remote_agents.get(&command.remote_id)?;
+    let task = remote.requests.get(request_id)?.task.as_ref()?;
+    let saved = remote.tasks.get(&task.task_id)?;
+    let (id, _) = saved
+        .input_requests
+        .iter()
+        .find(|(_, input)| input.state == lk_agents_abi::session::InputRequestState::Open)?;
+    Some(InputRequestRef::RemoteTask {
+        remote_id: command.remote_id.clone(),
+        task: task.clone(),
+        request_id: id.clone(),
+    })
+}
+
 pub fn apply(
     snapshot: &mut SessionSnapshot,
     command: RemoteCommand,

@@ -629,10 +629,12 @@ impl VoiceDriver {
             .and_then(|s| self.activity.speech_agent(s).map(str::to_owned))
             .unwrap_or_else(|| self.activity.agent.clone());
         self.reply_recorded(&item, &source);
-        // A delegated call's pending output: its expert's outcome may now replace it.
-        if let ChatItem::FunctionCallOutput(output) = &item {
-            self.session.experts.recorded(&output.id);
-        }
+        let expert = match &item {
+            ChatItem::FunctionCallOutput(o) if self.session.experts.recorded(&o.id) => {
+                Some(o.id.clone())
+            }
+            _ => None,
+        };
         let user_turn = match (&item, &source) {
             (ChatItem::Message(message), Source::UserTurn { turn }) => {
                 Some((*turn, message.clone()))
@@ -641,6 +643,9 @@ impl VoiceDriver {
         };
         let commit = self.session.chat_ctx.commit(item, source, visibility, &agent);
         self.perform_commit(commit, presents);
+        if let Some(id) = expert {
+            self.refresh_expert_output(&id);
+        }
         if let Some((turn, message)) = user_turn {
             self.user_turn_message_added(turn, &message);
         }

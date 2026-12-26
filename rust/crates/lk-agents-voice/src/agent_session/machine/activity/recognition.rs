@@ -32,6 +32,8 @@ pub(crate) struct PendingTurn {
     pub(crate) span: telemetry::UserTurnSpan,
     /// `on_user_turn_completed_delay` is measured from here.
     pub(crate) issued_at: Ts,
+    /// Outputs that changed while the host edited its snapshot, before the first change.
+    pub(crate) previous_outputs: std::collections::BTreeMap<String, String>,
     /// `None` when no host runs hooks.
     pub(crate) hook: Option<crate::agent_session::HookId>,
 }
