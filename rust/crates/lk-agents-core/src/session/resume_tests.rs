@@ -81,3 +81,11 @@ fn a_progress_result_does_not_prove_the_live_local_body_finished() {
     call.extra.remove(lk_agents_abi::llm::tool_executor::LIVE_LOCAL_PENDING_KEY);
     assert!(validate_resume(&history).is_ok());
 }
+
+#[test]
+fn another_root_agent_is_refused_with_how_to_share_the_partition() {
+    let state = SessionSnapshot::new("conversation".into(), "text".into(), "chat_agent".into());
+    let error = validate_voice(&state, "voice_agent").unwrap_err().0;
+    assert!(error.contains("\"chat_agent\"") && error.contains("\"voice_agent\""), "{error}");
+    assert!(error.contains("same name"), "{error}");
+}

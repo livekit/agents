@@ -63,7 +63,9 @@ type into tools. Tools read application data and services through
 The name identifies the agent definition. It is `name=` when given;
 otherwise a module-level `Agent(...)` takes the name of the variable it is
 assigned to when it is first bound. An unnamed agent built anywhere else is
-`default_agent`.
+`default_agent`. A saved conversation resumes only an agent with its root agent's
+name, so a chat agent and a voice agent sharing a partition need the same name; see
+[partitions](threads.md#partitions-and-local-agent-state).
 
 Tools, instruction functions, and lifecycle hooks are registered with
 decorators at import. The first time a run or a session uses the agent they
