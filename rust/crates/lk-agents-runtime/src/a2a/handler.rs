@@ -297,6 +297,7 @@ pub enum Read {
 
 /// One open handler: its host call, its unread reports, the checkpoint awaiting a verdict.
 pub struct Handler {
+    pub(super) publisher: Option<Arc<super::door::stream::Publisher>>,
     call: Option<BoxFuture<'static, Result<HandlerOutput, ProviderError>>>,
     /// The call's result, until the reports it awaited before returning were read.
     output: Option<Result<HandlerOutput, ProviderError>>,
@@ -372,6 +373,7 @@ impl Handler {
             result
         });
         Self {
+            publisher: None,
             call: Some(call),
             output: None,
             reports: unread,

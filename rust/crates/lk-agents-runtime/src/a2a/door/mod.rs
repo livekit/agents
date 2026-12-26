@@ -65,6 +65,7 @@ pub struct Door {
 }
 
 struct Inner {
+    observers: Arc<stream::Observers>,
     server: Option<std::sync::Weak<dyn lk_agents_abi::worker::server_host::ServerConfiguration>>,
     /// The host's namespace, whose backend opens on first use.
     namespace: Arc<Namespace>,
@@ -107,6 +108,7 @@ impl A2ADoor for Door {
         Ok(Self {
             env: env.clone(),
             inner: Arc::new(Inner {
+                observers: Arc::default(),
                 server: server.as_ref().map(Arc::downgrade),
                 owner: namespace.a2a_tasks(),
                 namespace,
@@ -224,8 +226,10 @@ impl Door {
             let _ownership = ownership;
             let _admission = admission;
             let id = request.id.clone();
+            let mut reply = Some(sender);
             if let Err(error) =
-                inner.execute(request, principal, last_event_id, sender.clone(), host_context, parent).await
+                inner.execute(request, principal, last_event_id, &mut reply, host_context, parent).await
+                && let Some(sender) = reply
                 && !sender.try_send(match error {
                     DoorError::Storage(error) => Ok(rpc::storage_failure(id, &error)),
                     auth => Err(auth),
@@ -285,11 +289,12 @@ impl Inner {
         request: Request,
         principal: AuthPrincipal,
         last_event_id: Option<String>,
-        sender: Sender,
+        reply: &mut Option<Sender>,
         host_context: Option<lk_agents_abi::HostRef>,
         parent: Option<telemetry::Cx>,
     ) -> Result<(), DoorError> {
         let id = request.id;
+        let sender = reply.as_ref().expect("the response starts open");
         let frame = match request.call {
             Call::Send { message, history_length, streaming } => {
                 let parent = parent.unwrap_or_else(|| self.tracer.root());
@@ -303,19 +308,19 @@ impl Inner {
                 );
                 let call = TurnCall { host_context, span: span.cx().span() };
                 let sent =
-                    self.send(id, &principal, message, history_length, streaming, &sender, call);
+                    self.send(id, &principal, message, history_length, streaming, reply, call);
                 let sent = sent.await;
                 telemetry::end(span, sent.as_ref().map(|_| ()));
                 let frames = sent?;
                 for frame in frames {
-                    sender.send(Ok(frame)).await;
+                    reply.as_ref().expect("unpersisted response").send(Ok(frame)).await;
                 }
                 return Ok(());
             }
             Call::Subscribe { task, offset } => {
                 // A reconnecting EventSource names where it stopped in `Last-Event-ID`.
                 let offset = offset.or(last_event_id);
-                return self.subscribe(id, &principal, &task, offset, &sender).await;
+                return self.subscribe(id, &principal, &task, offset, sender).await;
             }
             Call::Get { task, history_length } => {
                 let thread = self.thread(&principal, &task.context_id, AuthOperation::Read).await?;
@@ -596,7 +601,7 @@ impl Inner {
         mut message: a2a::Message,
         history: Option<usize>,
         streaming: bool,
-        sender: &Sender,
+        reply: &mut Option<Sender>,
         call: TurnCall,
     ) -> Result<Vec<DoorFrame>, DoorError> {
         let context = match self.context(principal, message.context_id.as_deref()).await? {
@@ -654,11 +659,14 @@ impl Inner {
                 return Err(error.into());
             }
         };
-        let publisher = Arc::new(stream::Publisher::new(
+        let task_id = shortuuid("AST_");
+        // Transfer the only response sender. A live lease can outlast this request.
+        let mut sender = reply.take();
+        let publisher = stream::Publisher::new(
             id.clone(),
             context.clone(),
             continuing,
-            streaming.then_some(sender.clone()),
+            if streaming { sender.take() } else { None },
             streams.map(|streams| stream::Keeping {
                 asked,
                 message_id: message.message_id.clone(),
@@ -667,7 +675,12 @@ impl Inner {
                 owner: &self.owner,
                 clock: self.clock.clone(),
             }),
-        ));
+        );
+        if let Some(sender) = sender {
+            publisher.unary(sender, history);
+        }
+        let publisher =
+            publisher.register(self.observers.clone(), task_id.clone(), message.task_id.clone());
         let turn = Turn {
             server: self.server.clone(),
             namespace: Some(self.namespace.clone()),
@@ -686,17 +699,18 @@ impl Inner {
                 self.options.clone(),
             )
         };
-        let result = turn.run_message(message, None).await;
+        let result = turn.run_message(message, Some(task_id)).await;
         thread.close().await;
         match result {
             Ok(result) => {
-                publisher.finish(&result).await;
-                let answer = rpc::sent(id, &result.task, &context, history);
-                Ok(if streaming { Vec::new() } else { vec![answer] })
+                publisher.finish(&result.task);
+                publisher.flush().await;
+                Ok(Vec::new())
             }
             Err(error) => {
                 // Its error follows the events it published.
                 publisher.flush().await;
+                *reply = publisher.take_reply();
                 Err(error.into())
             }
         }

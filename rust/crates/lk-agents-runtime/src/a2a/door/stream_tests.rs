@@ -320,3 +320,143 @@ async fn a_turn_waits_once_the_backlog_is_full() {
     drop((publisher, receiver));
     store.close().await;
 }
+
+#[tokio::test]
+async fn live_output_only_reaches_the_registered_task_in_its_context() {
+    let observers = Arc::new(Observers::default());
+    let owner = Publisher::new(JsonRpcId::Number(1), "trip".into(), None, None, None).register(
+        observers.clone(),
+        "owner".into(),
+        None,
+    );
+    let (sender, mut receiver) = outbox(8);
+    let peer = Publisher::new(
+        JsonRpcId::Number(2),
+        "trip".into(),
+        Some("task".into()),
+        Some(sender),
+        None,
+    )
+    .register(observers.clone(), "receipt".into(), Some("task".into()));
+    let other = Publisher::new(JsonRpcId::Number(3), "other".into(), None, None, None).register(
+        observers.clone(),
+        "third".into(),
+        None,
+    );
+    assert!(other.for_receipt("receipt").is_none());
+    owner.for_receipt("receipt").unwrap().exact("task", &exact()).await.unwrap();
+    peer.accepted(&task()).await;
+    let first = receiver.recv().await.unwrap().unwrap();
+    let envelope: serde_json::Value = serde_json::from_str(&first.json).unwrap();
+    assert_eq!(envelope["result"]["task"]["id"], "task");
+    let frame = receiver.recv().await.unwrap().unwrap();
+    let envelope: serde_json::Value = serde_json::from_str(&frame.json).unwrap();
+    assert_eq!(envelope["id"], 2);
+    drop(peer);
+    assert!(!observers.0.lock().contains_key("receipt"));
+    assert!(owner.for_receipt("receipt").is_none());
+    assert!(receiver.recv().await.is_none());
+}
+
+#[test]
+fn the_committed_answer_closes_matching_tokens_and_replaces_a_draft() {
+    for (tokens, append) in [("answer", true), ("progressanswer", false)] {
+        let mut publication = Publication::new("draft".into());
+        publication.announce("task", "trip", 0);
+        let token = TurnEvent::Token { task_id: "task".into(), delta: tokens.into() };
+        publication.event(&token, "trip", "msg".into(), 1).unwrap();
+        let mut row = task();
+        row.status = TaskState::Completed;
+        row.data.artifacts = Some(vec![lk_agents_core::a2a::outcome::artifact(
+            &serde_json::json!("answer"),
+            "stored".into(),
+        )]);
+        let events = publication.finish_task(&row, "trip", 2);
+        let StreamResponse::ArtifactUpdate(update) = &events[0] else { panic!("answer artifact") };
+        assert_eq!(update.artifact.artifact_id, "draft");
+        assert_eq!(update.append, Some(append));
+        assert_eq!(update.last_chunk, Some(true));
+        if !append {
+            assert_eq!(update.artifact.parts, vec![a2a::Part::text("answer")]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn routed_output_before_acceptance_and_early_finish_are_kept_once() {
+    let store = lk_agents_storage::testing::Backend::streaming_store().await;
+    let streams = store.namespace.task_streams().await.unwrap().unwrap();
+    let env = lk_agents_net::env::ProcessEnv::current_runtime();
+    let spawner = (env.spawner)().unwrap();
+    let owner = store.namespace.a2a_tasks();
+    let (sender, _receiver) = outbox(8);
+    let task_id = "AST_routed".to_owned();
+    let observers = Arc::new(Observers::default());
+    let peer = Publisher::new(JsonRpcId::Number(2), "AT_trip".into(), None, None, None).register(
+        observers.clone(),
+        "peer".into(),
+        None,
+    );
+    let keeping = Keeping {
+        asked: None,
+        message_id: "input".into(),
+        streams: streams.clone(),
+        spawner: &*spawner,
+        owner: &owner,
+        clock: env.clock.clone(),
+    };
+    let publisher =
+        Publisher::new(JsonRpcId::Number(1), "AT_trip".into(), None, Some(sender), Some(keeping))
+            .register(observers, task_id.clone(), None);
+    let mut row = TaskRow { task_id: task_id.clone(), ..task() };
+    peer.for_receipt(&task_id).unwrap().exact(&task_id, &exact()).await.unwrap();
+    publisher.accepted(&row).await;
+    row.status = TaskState::Completed;
+    publisher.finish(&row);
+    publisher.finish(&row);
+    publisher.flush().await;
+    let kept = streams.read(&task_id, lk_agents_storage::streams::START, false).await.unwrap();
+    assert!(kept.closed);
+    assert_eq!(kept.records.len(), 3);
+    assert_eq!(kept.records[0].1["task"]["id"], task_id);
+    let StreamResponse::StatusUpdate(update) =
+        StreamResponse::deserialize(&kept.records[1].1).unwrap()
+    else {
+        panic!("missing exact output");
+    };
+    assert_eq!(update.status.message.unwrap().message_id, exact().id);
+    assert!(matches!(last_of(&kept.records[2].1), super::super::Last::Terminal));
+    drop(publisher);
+    store.close().await;
+}
+
+#[tokio::test]
+async fn a_running_target_is_announced_consistently_even_if_its_receipt_reports_first() {
+    for accepted in [false, true] {
+        let (sender, mut receiver) = outbox(8);
+        let publisher =
+            Publisher::new(JsonRpcId::Number(1), "trip".into(), None, Some(sender), None).register(
+                Arc::default(),
+                "receipt".into(),
+                Some("task".into()),
+            );
+        if accepted {
+            publisher.accepted(&task()).await;
+        }
+        publisher
+            .event(&TurnEvent::Progress {
+                task_id: "receipt".into(),
+                text: "checking".into(),
+                reply_required: false,
+            })
+            .await;
+        if !accepted {
+            publisher.accepted(&task()).await;
+        }
+        let first = receiver.recv().await.unwrap().unwrap();
+        let envelope: serde_json::Value = serde_json::from_str(&first.json).unwrap();
+        assert_eq!(envelope["result"]["task"]["id"], "task");
+        assert!(receiver.is_empty());
+        assert!(!publisher.shared.lock().kept);
+    }
+}

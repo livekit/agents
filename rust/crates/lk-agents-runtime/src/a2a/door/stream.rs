@@ -3,7 +3,6 @@ use lk_agents_abi::a2a::door::{DoorError, DoorFrame};
 use lk_agents_abi::a2a::turn::TurnEvent;
 use lk_agents_abi::errors::HostError;
 use lk_agents_abi::{Clock, Spawner, Ts};
-use lk_agents_core::a2a::TurnResult;
 use lk_agents_core::a2a::wire::{self, Delivery, Publication};
 use lk_agents_net::clock::unix_now_ms;
 use lk_agents_net::task::TaskSet;
@@ -12,7 +11,7 @@ use lk_agents_storage::streams::{StreamWriter, TaskStreams};
 use lk_agents_storage::thread::schema::TaskRow;
 use parking_lot::Mutex;
 use serde::Deserialize as _;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
@@ -42,11 +41,18 @@ pub struct Keeping<'a> {
     pub clock: Arc<dyn Clock>,
 }
 
+/// Each request has a unique receipt, even when it continues another task.
+#[derive(Default)]
+pub(super) struct Observers(parking_lot::Mutex<std::collections::HashMap<String, Weak<Publisher>>>);
+
 pub struct Publisher {
+    observers: Option<(Arc<Observers>, String)>,
     request_id: JsonRpcId,
     context: String,
     /// The task a continuation names, announced in place of its receipt.
     continuing: Option<String>,
+    /// A named request may refer to a running task without continuing a question.
+    requested: Option<String>,
     /// Held only between awaits: events are published and queued under it, in order.
     shared: Arc<Mutex<Shared>>,
     /// The writer of the task's durable stream; `None` when tasks keep none, and events go
@@ -63,11 +69,22 @@ pub struct Publisher {
 struct Shared {
     publication: Publication,
     observer: Option<Sender>,
+    unary: Option<(Sender, Option<usize>)>,
     /// The message was received for a task of its own, or answers its task's question, so its
     /// events go in the task's stream. A resent message's answer is the original's, already kept
     /// there, and a message joining a task another turn runs is that turn's to keep: theirs go
     /// only to their observer.
     kept: bool,
+    finished: bool,
+}
+
+impl Shared {
+    fn finish(&mut self, reply: Option<(Sender, DoorFrame)>) {
+        self.observer.take();
+        if let Some((sender, frame)) = reply {
+            sender.try_send(Ok(frame));
+        }
+    }
 }
 
 /// What the stream's writer is given, in order.
@@ -75,6 +92,8 @@ enum Job {
     Event(Box<Queued>),
     /// Told once everything queued before it was sent.
     Flush(oneshot::Sender<()>),
+    /// Close this response after its final events, without blocking the lease owner.
+    Finish(Option<(Sender, DoorFrame)>),
 }
 
 /// An event waiting for its stream: its observer gets it once it is kept.
@@ -87,6 +106,12 @@ struct Queued {
     exact: bool,
     /// Told once the event was sent: whether its observer took it.
     sent: Option<oneshot::Sender<bool>>,
+}
+
+impl Queued {
+    fn event(task_id: &str, event: StreamResponse, close: bool) -> Self {
+        Self { event, task_id: task_id.to_owned(), close, exact: false, sent: None }
+    }
 }
 
 /// Where a publisher's events are kept for a resubscribing reader.
@@ -105,7 +130,37 @@ enum TaskStream {
     Failed,
 }
 
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        if let Some((observers, id)) = &self.observers {
+            observers.0.lock().remove(id);
+        }
+    }
+}
+
 impl Publisher {
+    pub(super) fn register(
+        mut self,
+        observers: Arc<Observers>,
+        id: String,
+        requested: Option<String>,
+    ) -> Arc<Self> {
+        self.requested = requested;
+        self.observers = Some((observers.clone(), id.clone()));
+        let publisher = Arc::new(self);
+        observers.0.lock().insert(id, Arc::downgrade(&publisher));
+        publisher
+    }
+
+    pub(crate) fn for_receipt(self: &Arc<Self>, id: &str) -> Option<Arc<Self>> {
+        let Some((observers, own)) = &self.observers else { return Some(self.clone()) };
+        if id == own {
+            return Some(self.clone());
+        }
+        let peer = observers.0.lock().get(id).and_then(Weak::upgrade);
+        peer.filter(|peer| peer.context == self.context)
+    }
+
     /// With `streams`, a writer of the owner's set keeps each event in the task's stream before
     /// its observer gets it, batching what is published while an append is in flight; the turn
     /// waits for an append only once `BACKLOG` events are queued behind it.
@@ -119,7 +174,9 @@ impl Publisher {
         let shared = Arc::new(Mutex::new(Shared {
             publication: Publication::new(shortuuid("art_")),
             observer: sender,
+            unary: None,
             kept: false,
+            finished: false,
         }));
         let message_id = keeping.as_ref().map(|keeping| keeping.message_id.clone());
         let places = Arc::new(tokio::sync::Semaphore::new(BACKLOG));
@@ -138,42 +195,16 @@ impl Publisher {
                 );
                 owner.try_spawn(spawner, "a2a task stream", work).then_some(writer)
             });
-        Self { request_id, context, continuing, shared, writer, places, message_id }
-    }
-
-    /// Publishes the events `publish` makes, in order, for `task_id`, closing its stream after
-    /// them with `close`; returns once its observer had them when `wait`.
-    async fn publish(
-        &self,
-        task_id: &str,
-        close: bool,
-        wait: bool,
-        publish: impl FnOnce(&mut Publication) -> Vec<StreamResponse>,
-    ) {
-        let sent = {
-            let mut shared = self.shared.lock();
-            let events = publish(&mut shared.publication);
-            let (tell, sent) = oneshot::channel();
-            let mut tell = wait.then_some(tell);
-            let mut owed = 0;
-            let last = events.len().saturating_sub(1);
-            for (i, event) in events.into_iter().enumerate() {
-                let queued = Queued {
-                    event,
-                    task_id: task_id.to_owned(),
-                    close: close && i == last,
-                    exact: false,
-                    sent: if i == last { tell.take() } else { None },
-                };
-                owed += usize::from(self.queue(&mut shared, queued));
-            }
-            (sent, owed)
-        };
-        let (sent, owed) = sent;
-        self.wait_room(owed).await;
-        // A sender dropped unread: the writer's set was cancelled with the events still queued.
-        if wait && sent.await.is_err() {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "A2A task stream writer stopped before sending its events");
+        Self {
+            observers: None,
+            requested: continuing.clone(),
+            request_id,
+            context,
+            continuing,
+            shared,
+            writer,
+            places,
+            message_id,
         }
     }
 
@@ -186,7 +217,7 @@ impl Publisher {
                 Ok(()) => return self.places.try_acquire().map(|place| place.forget()).is_err(),
                 // The writer's set was cancelled: the event is sent without a cursor.
                 Err(mpsc::error::SendError(Job::Event(queued))) => *queued,
-                Err(mpsc::error::SendError(Job::Flush(_))) => return false,
+                Err(mpsc::error::SendError(Job::Flush(_) | Job::Finish(_))) => return false,
             },
             _ => queued,
         };
@@ -221,24 +252,84 @@ impl Publisher {
         }
     }
 
+    pub(super) fn unary(&self, sender: Sender, history: Option<usize>) {
+        self.shared.lock().unary = Some((sender, history));
+    }
+
+    pub(super) fn take_reply(&self) -> Option<Sender> {
+        let mut shared = self.shared.lock();
+        if shared.finished {
+            return None;
+        }
+        shared.observer.take().or_else(|| shared.unary.take().map(|(sender, _)| sender))
+    }
+
+    /// A managed tool still owns this response after asking for input.
+    pub fn question(&self, task: &TaskRow) {
+        let mut shared = self.shared.lock();
+        if !shared.finished {
+            let question = wire::final_status(task, &self.context);
+            self.queue(&mut shared, Queued::event(&task.task_id, question, false));
+        }
+    }
+
     /// The turn's answer and final status; a terminal one closes the task's stream.
-    pub async fn finish(&self, result: &TurnResult) {
-        let close = result.task.status.is_terminal();
-        self.publish(&result.task.task_id, close, true, |publication| {
-            publication.finish(result, &self.context, unix_now_ms())
-        })
-        .await;
+    pub fn finish(&self, task: &TaskRow) {
+        let mut shared = self.shared.lock();
+        if shared.finished {
+            return;
+        }
+        shared.finished = true;
+        let events = shared.publication.finish_task(task, &self.context, unix_now_ms());
+        let count = events.len();
+        for (index, event) in events.into_iter().enumerate() {
+            let close = task.status.is_terminal() && index + 1 == count;
+            self.queue(&mut shared, Queued::event(&task.task_id, event, close));
+        }
+        let reply = shared.unary.take().map(|(sender, history)| {
+            (sender, super::rpc::sent(self.request_id.clone(), task, &self.context, history))
+        });
+        if let Some(writer) = &self.writer
+            && shared.kept
+        {
+            if let Err(mpsc::error::SendError(Job::Finish(reply))) = writer.send(Job::Finish(reply))
+            {
+                shared.finish(reply);
+            }
+        } else {
+            shared.finish(reply);
+        }
     }
 
     /// The message's task is durable, before admission waits or application work.
     pub async fn accepted(&self, task: &TaskRow) {
         let task_id = self.continuing.as_deref().unwrap_or(&task.task_id);
         let own = task.message_id.is_some() && task.message_id == self.message_id;
-        self.shared.lock().kept = self.continuing.is_some() || own;
-        self.publish(task_id, false, false, |publication| {
-            publication.announce(task_id, &self.context, unix_now_ms()).into_iter().collect()
-        })
-        .await;
+        self.announce(task_id, self.continuing.is_some() || own).await;
+    }
+
+    async fn announce(&self, task_id: &str, kept: bool) {
+        let owed = {
+            let mut shared = self.shared.lock();
+            let Some(event) = shared.publication.announce(task_id, &self.context, unix_now_ms())
+            else {
+                return;
+            };
+            shared.kept = kept;
+            self.queue(&mut shared, Queued::event(task_id, event, false))
+        };
+        self.wait_room(usize::from(owed)).await;
+    }
+
+    // A peer can pick up the inbox row before this request reads its acceptance.
+    async fn announce_registered(&self, task_id: &str) {
+        if self
+            .observers
+            .as_ref()
+            .is_some_and(|(_, own)| self.requested.as_ref().unwrap_or(own) == task_id)
+        {
+            self.announce(task_id, self.requested.is_none() || self.continuing.is_some()).await;
+        }
     }
 
     /// A source-owned exact output. Success means this local A2A observer boundary accepted
@@ -250,6 +341,7 @@ impl Publisher {
         task_id: &str,
         message: &lk_agents_abi::ChatMessage,
     ) -> Result<(), HostError> {
+        self.announce_registered(task_id).await;
         let event =
             TurnEvent::Exact { task_id: task_id.into(), message: Box::new(message.clone()) };
         let sent = {
@@ -257,7 +349,7 @@ impl Publisher {
             if shared.observer.as_ref().is_some_and(Sender::is_closed) {
                 shared.observer = None;
             }
-            if shared.observer.is_none() {
+            if shared.finished || shared.observer.is_none() {
                 return Err(HostError::new("the exact A2A output has no live observer"));
             }
             let published = shared
@@ -291,13 +383,20 @@ impl Publisher {
         let (TurnEvent::Progress { task_id, .. }
         | TurnEvent::Exact { task_id, .. }
         | TurnEvent::Token { task_id, .. }) = event;
-        self.publish(task_id, false, false, |publication| {
-            publication
-                .event(event, &self.context, shortuuid("msg_"), unix_now_ms())
-                .into_iter()
-                .collect()
-        })
-        .await;
+        self.announce_registered(task_id).await;
+        let owed = {
+            let mut shared = self.shared.lock();
+            if shared.finished {
+                return;
+            }
+            let Some(event) =
+                shared.publication.event(event, &self.context, shortuuid("msg_"), unix_now_ms())
+            else {
+                return;
+            };
+            self.queue(&mut shared, Queued::event(task_id, event, false))
+        };
+        self.wait_room(usize::from(owed)).await;
     }
 }
 
@@ -349,10 +448,12 @@ async fn write(
     // Since when its observer has had no room at once.
     let mut behind = None;
     while queue.recv_many(&mut jobs, BATCH).await > 0 {
+        let mut finish = None;
         for job in jobs.drain(..) {
             match job {
                 Job::Event(queued) => batch.push(*queued),
                 Job::Flush(done) => flushes.push(done),
+                Job::Finish(reply) => finish = Some(reply),
             }
         }
         places.add_permits(batch.len());
@@ -400,6 +501,9 @@ async fn write(
             if let Some(sent) = queued.sent {
                 let _ = sent.send(taken || kept_exact);
             }
+        }
+        if let Some(reply) = finish {
+            shared.lock().finish(reply);
         }
         for done in flushes.drain(..) {
             let _ = done.send(());

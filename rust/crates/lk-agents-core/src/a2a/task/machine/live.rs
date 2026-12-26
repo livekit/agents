@@ -305,11 +305,24 @@ impl TaskMachine {
         Ok(Some(Operation::PrepareDialogue { source, messages }))
     }
 
+    /// The report being committed leaves its handler available for further output.
+    pub fn reporting_progress(&self) -> bool {
+        self.live.report.as_ref().is_some_and(|report| report.working)
+    }
+
     pub(super) fn commit_live_turn(&mut self) -> Operation {
-        self.turn.take();
+        // The original request can finish before the other live handlers.
+        let answer_task = self
+            .turn
+            .take()
+            .filter(|turn| {
+                matches!(self.phase, Phase::Turn(Step::Settle))
+                    && turn.task_ids.contains(&self.task_id)
+            })
+            .map(|turn| turn.answer_task);
         self.phase = Phase::Live(LiveStep::Commit);
         Operation::Commit {
-            answer_task: None,
+            answer_task,
             lease: LeaseAfterCommit::Keep,
             drained_id: self.rows.last().map(|row| row.id),
         }
