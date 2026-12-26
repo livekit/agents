@@ -53,6 +53,7 @@ fn played_until(until_ms: u64) -> Recording {
     let at = |ms: u64| Ts::ZERO.saturating_add(Duration::from_millis(ms));
     let mut r = Recording::default();
     r.set_room_speakers(vec![Speaker {
+        track: String::new(),
         clears: vec![at(100)],
         heard: vec![
             HeardFrame { clears_before: 0, until: at(100) },

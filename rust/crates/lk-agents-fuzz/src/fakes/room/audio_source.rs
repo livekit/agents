@@ -63,6 +63,8 @@ struct Pending {
 /// What reached the speaker, against the source's clears.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Speaker {
+    /// The published track's name: the agent's voice, or its background sounds.
+    pub track: String,
     pub clears: Vec<Ts>,
     pub heard: Vec<HeardFrame>,
 }
@@ -83,7 +85,11 @@ impl FakeAudioSource {
             queue_size: Duration::from_millis(opts.queue_size_ms as u64),
             close_started: tokio::sync::watch::Sender::new(false),
             close_flow: tokio::sync::watch::channel(true).0,
-            state: Mutex::new(SourceState { drain_at: now, ..SourceState::default() }),
+            state: Mutex::new(SourceState {
+                drain_at: now,
+                speaker: Speaker { track: opts.name.clone(), ..Speaker::default() },
+                ..SourceState::default()
+            }),
             wake: Notify::new(),
         }
     }
@@ -130,6 +136,14 @@ impl FakeAudioSource {
             }
         }
         heard
+    }
+
+    /// What the speaker still holds to play.
+    pub fn queued(&self) -> Duration {
+        let now = self.clock.now();
+        let mut state = self.state.lock().unwrap();
+        self.settle_locked(&mut state, now);
+        Self::queued_locked(&state, now)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -363,10 +377,7 @@ impl AudioSource for FakeAudioSource {
     }
 
     fn queued_seconds(&self) -> Result<f64> {
-        let now = self.clock.now();
-        let mut state = self.state.lock().unwrap();
-        self.settle_locked(&mut state, now);
-        Ok(Self::queued_locked(&state, now).as_secs_f64())
+        Ok(self.queued().as_secs_f64())
     }
 
     fn playback_info(&self) -> Result<PlaybackInfo> {

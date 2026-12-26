@@ -253,6 +253,10 @@ impl Run {
         let api = &self.api;
         match input {
             Input::ToolUpdate { tool, progress, end } => {
+                // a body sends its updates in order: none passes the one that detaches it
+                if self.tool_detached(tool.nth) && !self.registry.has_detached(tool.nth) {
+                    return None;
+                }
                 let Detail::Tool { invocation_id, operation, call_id, .. } =
                     self.record.resource(Kind::Tool, tool.nth)?.detail()
                 else {
@@ -288,7 +292,7 @@ impl Run {
                 let call_id = self.tool_call_id(*tool)?;
                 let args = frame(
                     &self.setup,
-                    &self.legs,
+                    &mut self.legs,
                     &self.registry,
                     agent,
                     &format!("You are {agent}."),
@@ -339,8 +343,14 @@ impl Run {
                 return self.loop_runs().then(Pending::default);
             }
             Input::Handoff { agent, instructions, tools, turn } => {
-                let mut args =
-                    frame(&self.setup, &self.legs, &self.registry, agent, &instructions.0, tools);
+                let mut args = frame(
+                    &self.setup,
+                    &mut self.legs,
+                    &self.registry,
+                    agent,
+                    &instructions.0,
+                    tools,
+                );
                 args.turn_handling = turn.and_then(|t| turn_update(t.knob, t.mode, t.ms));
                 return Some(Pending::answer(AnswerWait::reply(
                     api.update_agent(args).ok()?,

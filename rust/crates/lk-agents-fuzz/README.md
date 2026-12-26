@@ -252,13 +252,18 @@ uv run --no-sync cargo test --manifest-path rust/Cargo.toml --release \
 # One voice seed. Preserve the original budget and any explicit policy override.
 VOICE_SEED=4372 VOICE_BUDGET=3000 VOICE_POLICY=TaskBridge \
   uv run --no-sync cargo test --manifest-path rust/Cargo.toml --release \
-  -p lk-agents-fuzz --test survey -- --ignored --nocapture
+  -p lk-agents-fuzz --test survey -- --ignored --exact survey --nocapture
 
 # A small voice campaign. Omit VOICE_POLICY to use each seed's selected policy.
 VOICE_SEEDS=8 VOICE_BUDGET=3000 \
   uv run --no-sync cargo test --manifest-path rust/Cargo.toml --release \
-  -p lk-agents-fuzz --test survey -- --ignored --nocapture
+  -p lk-agents-fuzz --test survey -- --ignored --exact survey --nocapture
 ```
+
+`--exact real_calls` in place of `--exact survey` runs a window of calls to an application as one
+is usually written: it has a voice, its hooks return, and nothing is stored through a failing
+database. It narrows the setup and the faults, and claims no rate of real use. `dst.sh` does not
+run it.
 
 `--test soak` runs longer conversations, `--test pos` compares scheduling policies and
 `--test text` holds the text campaign (`TEXT_SEEDS`, `TEXT_FIRST_SEED`, `TEXT_SEED`), each

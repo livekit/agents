@@ -760,7 +760,7 @@ pub struct Run {
     /// The last `start_user_turn()`'s handle.
     user_turn: Option<Arc<lk_agents_runtime::voice::session::UserTurn>>,
     /// Which output each flushed segment sits on, kept after the segment is gone.
-    segments: BTreeMap<u32, u32>,
+    pub(crate) segments: BTreeMap<u32, u32>,
     /// Journal steps the probe stamped, waiting to be absorbed. The probe runs under the
     /// driver's own lock and cannot touch the recording, so it parks them here.
     steps: Arc<Mutex<Vec<(Observed, Step)>>>,
@@ -841,6 +841,22 @@ impl Run {
     /// PCM at the room's own speaker, independent of framework playback events.
     pub fn room_heard_audio(&self) -> Vec<(Ts, AudioFrame)> {
         self.room.local_participant().sources().iter().flat_map(|s| s.heard_audio()).collect()
+    }
+
+    /// How much of the agent's voice the room, the avatar or the console still holds to play.
+    pub fn voice_left_ms(&self) -> u64 {
+        let sources = self.room.local_participant().sources();
+        let in_room = sources
+            .iter()
+            .filter(|s| s.speaker().track != lk_agents_voice::background_audio::TRACK_NAME)
+            .map(|s| s.queued())
+            .max();
+        let held = [
+            in_room,
+            self.avatar.as_ref().and_then(|avatar| avatar.due_in()),
+            self.console.as_ref().map(fakes::FakeCli::queued),
+        ];
+        held.into_iter().flatten().max().unwrap_or_default().as_millis() as u64
     }
 
     /// The order of every step dispatched so far, folded: a seed replays it exactly.

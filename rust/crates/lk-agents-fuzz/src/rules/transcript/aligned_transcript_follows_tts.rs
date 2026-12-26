@@ -55,6 +55,8 @@ impl Rule for AlignedTranscriptFollowsTts {
             aligned_and_shown_at_stamps,
             off_forwards_the_model_text,
             a_word_split_across_syntheses,
+            an_emoji_the_voice_never_says,
+            the_count_restarted_mid_line,
         ],
         counterexamples: &[
             stamped_while_off,
@@ -117,10 +119,10 @@ impl Rule for AlignedTranscriptFollowsTts {
                 && !inputs.voice_failed()
                 && !inputs.outputs_touched_by(until)
             {
-                // a blank the end released has no word to be stamped for
+                // a blank, or a mark the voice never says, has no word to be stamped for
                 let unstamped: Vec<&str> = forwarded
                     .iter()
-                    .filter(|(t, s, ..)| s.is_none() && !t.trim().is_empty())
+                    .filter(|(t, s, spoken, ..)| s.is_none() && *spoken && !t.trim().is_empty())
                     .map(|(t, ..)| t.as_str())
                     .collect();
                 check.expect(
@@ -130,7 +132,11 @@ impl Rule for AlignedTranscriptFollowsTts {
                 );
             }
 
-            if setup.synchronized && forwarded.iter().all(|(_, s, ..)| s.is_some()) {
+            // an output that resets counts from zero again, so its positions are not the voice's
+            let reset = trace
+                .steps()
+                .any(|(_, step)| matches!(step, Step::Playout(PlayoutStep::SinkReset { .. })));
+            if setup.synchronized && !reset && forwarded.iter().all(|(_, s, ..)| s.is_some()) {
                 // Segment by segment: each synthesis is stamped from its own start.
                 type Segment<'a> = (Vec<(String, Option<f64>)>, Vec<Shown<'a>>);
                 let mut segments: Vec<Segment<'_>> = Vec::new();
@@ -284,6 +290,39 @@ fn a_word_split_across_syntheses() -> Recording {
         .journal(forwarded("Up", Some(0.0)))
         .journal(requested())
         .journal(forwarded("grade", Some(0.0)))
+        .speech(1, Handle::finished())
+        .done()
+}
+
+/// The line ends on an emoji, which is shown and not spoken.
+fn an_emoji_the_voice_never_says() -> Recording {
+    Authored::new()
+        .transcript(setup(true))
+        .journal(requested())
+        .stamped(0, 0, "Sure", &[("Sure ", 0.0)])
+        .journal(forwarded("Sure ", Some(0.0)))
+        .journal(Step::Playout(PlayoutStep::TranscriptForwarded {
+            speech: SpeechId(1),
+            text: "☕".into(),
+            start_time: None,
+            spoken: false,
+        }))
+        .journal(Step::Playout(PlayoutStep::AudioPlayed { speech: SpeechId(1), frames: 1 }))
+        .speech(1, Handle::finished())
+        .done()
+}
+
+/// The output resets before "I": its count starts again, and "I" is shown at what it then reads.
+fn the_count_restarted_mid_line() -> Recording {
+    Authored::new()
+        .transcript(setup(true))
+        .stamped(0, 0, "Sure, I", &[("Sure, ", 0.0), ("I ", 0.005)])
+        .journal(requested())
+        .journal(forwarded("Sure, ", Some(0.0)))
+        .journal(forwarded("I ", Some(0.005)))
+        .journal(shown("Sure, ", 0.0))
+        .journal(Step::Playout(PlayoutStep::SinkReset { speech: SpeechId(1) }))
+        .journal(shown("I ", 0.001))
         .speech(1, Handle::finished())
         .done()
 }

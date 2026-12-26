@@ -1,24 +1,16 @@
 use super::*;
 
-/// In a hundred finishes, how many the speaker's transport loses on the way to the tracker; of
-/// the first finish after a reset, which a resetting transport loses far more often.
-const FINISH_LOST: u8 = 2;
+/// How many in a hundred first finishes after a reset are lost: a resetting transport loses far
+/// more than another.
 const FINISH_LOST_AFTER_RESET: u8 = 25;
 
 /// What the speaker keeps between beats.
 #[derive(Default)]
 pub(super) struct Playback {
-    /// Segments whose audio the person has heard begin: the speaker reported them started, and
-    /// how far its reports have got.
-    heard: BTreeMap<u32, Playing>,
+    /// Segments the speaker began, and how far its reports have got.
+    heard: BTreeMap<u32, u64>,
     /// The output reset since the speaker last finished a segment.
     pub(super) reset: bool,
-}
-
-/// A segment the speaker started: when, and how much of it the speaker has reported played.
-pub(super) struct Playing {
-    pub(super) at: u64,
-    pub(super) reported: u64,
 }
 
 impl Talk {
@@ -28,9 +20,31 @@ impl Talk {
         self.run.record.live().of(Kind::Segment).iter().any(|s| self.playback.heard.contains_key(s))
     }
 
+    /// Whether the session holds the segment's output paused now: its speaker plays nothing, and
+    /// reports nothing.
+    fn held(&self, segment: u32) -> bool {
+        let output = self.run.segments[&segment];
+        self.run.record.person_view().paused(output).last().is_some_and(|p| p.to.is_none())
+    }
+
+    /// How much of a segment the speaker has played by now, never past its length: the time since
+    /// it began, less its output's pauses. `None` before it began or while its output is paused.
+    pub(super) fn played_ms(&self, segment: u32, length: u64) -> Option<u64> {
+        self.playback.heard.get(&segment)?;
+        let (record, output) = (&self.run.record, self.run.segments[&segment]);
+        // the line begins when its output takes the start report, which time may pass before
+        let began = record.sink().iter().rev().find_map(|(at, sink)| match sink {
+            Sink::Started { segment: s, accepted: true } if *s == segment => Some(*at),
+            _ => None,
+        })?;
+        let played = record.person_view().playing_time_ms(output, began, record.now());
+        (!self.held(segment)).then_some(played.min(length))
+    }
+
     /// The speaker starts the oldest segment it was handed and has not started, once nothing is
-    /// playing: one segment at a time, in order, as a speaker plays them. The moment a listener
-    /// hears it begin, and the moment the driver marks the agent speaking.
+    /// playing and its output is not paused: one segment at a time, in order, as a speaker plays
+    /// them. The moment a listener hears it begin, and the moment the driver marks the agent
+    /// speaking.
     pub(super) async fn hear(&mut self) -> Result<(), Halt> {
         if self.hearing() {
             return Ok(());
@@ -42,9 +56,8 @@ impl Talk {
             .of(Kind::Segment)
             .into_iter()
             .find(|s| !self.playback.heard.contains_key(s));
-        if let Some(segment) = next {
-            let at = self.now_ms();
-            self.playback.heard.insert(segment, Playing { at, reported: 0 });
+        if let Some(segment) = next.filter(|s| !self.held(*s)) {
+            self.playback.heard.insert(segment, 0);
             self.send(Input::PlayoutStarted { segment: Ref::new(segment) }).await?;
         }
         Ok(())
@@ -53,14 +66,13 @@ impl Talk {
     /// The speaker reports how much of every segment it is playing has played by now, as a real
     /// output does at a discontinuity: the stretch since its last report, never past the segment.
     pub(super) async fn report_progress(&mut self) -> Result<(), Halt> {
-        let now = self.now_ms();
         for segment in self.run.record.live().of(Kind::Segment) {
             let Some(length) = self.segment_ms(segment) else { continue };
-            let Some(playing) = self.playback.heard.get_mut(&segment) else { continue };
-            let played = now.saturating_sub(playing.at).min(length);
-            if played > playing.reported {
-                let ms = Millis(played - playing.reported);
-                playing.reported = played;
+            let Some(played) = self.played_ms(segment, length) else { continue };
+            let Some(reported) = self.playback.heard.get_mut(&segment) else { continue };
+            if played > *reported {
+                let ms = Millis(played - *reported);
+                *reported = played;
                 self.send(Input::PlayoutProgressed { segment: Ref::new(segment), ms }).await?;
             }
         }
@@ -71,10 +83,9 @@ impl Talk {
     /// report, then the end. A segment still taking frames cannot have finished, and the output
     /// refuses the end; it is asked again on a later beat.
     pub(super) async fn finish_played(&mut self) -> Result<(), Halt> {
-        let now = self.now_ms();
         for segment in self.run.record.live().of(Kind::Segment) {
             let Some(length) = self.segment_ms(segment) else { continue };
-            if self.playback.heard.get(&segment).is_none_or(|p| now < p.at + length) {
+            if self.played_ms(segment, length).is_none_or(|played| played < length) {
                 continue;
             }
             self.report_progress().await?;
@@ -89,7 +100,7 @@ impl Talk {
     fn finish(&mut self, segment: u32) -> Input {
         let segment = Ref::new(segment);
         let reset = std::mem::take(&mut self.playback.reset);
-        let lost = if reset { FINISH_LOST_AFTER_RESET } else { FINISH_LOST };
+        let lost = if reset { FINISH_LOST_AFTER_RESET } else { self.providers.finish_lost };
         match self.rng.u8(0..100) < lost {
             true => Input::PlayoutFinishLost { segment },
             false => Input::PlayoutFinished { segment },

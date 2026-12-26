@@ -30,6 +30,8 @@ impl Talk {
                 0..45 if name != TRACK_DELIVERY_TOOL => ToolMode::Quick,
                 45..80 if name != TRACK_DELIVERY_TOOL => ToolMode::Slow,
                 0..95 => ToolMode::Updates,
+                // a real tool gives up on a service that never answers
+                _ if self.real => ToolMode::Slow,
                 _ => ToolMode::Stalled,
             };
             let mut events = self.tool_schedule(tool, &name, at, mode);
@@ -86,6 +88,8 @@ impl Talk {
                 .expect("a tool outcome is always available")
             {
                 ToolAnswer::Detached => ToolAnswer::Value,
+                // a usual tool does not cancel itself
+                ToolAnswer::Cancelled if self.real => ToolAnswer::Value,
                 answer => answer,
             }
         };

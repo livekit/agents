@@ -1,5 +1,5 @@
 use lk_agents_fuzz::{
-    drive::{ConnSetup, Outcome, Run, Setup, StorageSetup, finish, simulate},
+    drive::{Case, ConnSetup, Outcome, Run, Setup, StorageSetup, finish, run, simulate},
     input::{AgentText, Input, Millis, Ref},
     record::{Recording, StorageOperation, StorageStep},
 };
@@ -423,4 +423,43 @@ fn a_write_refused_and_resent_is_owed_until_its_answer() {
         finish(run, Outcome::default()).await
     });
     assert!(outcome.failures.is_empty(), "{:#?}", outcome.failures);
+}
+
+/// A remote agent's question waits behind a reply until an outage outlasts the lease and the call
+/// closes. While `on_exit` runs the question is put, and the reply that puts it fails at once.
+#[test]
+#[ignore = "reproduces: a call that closes on a lost lease makes the reply with a remote question again without end"]
+fn a_remote_question_after_the_lease_is_lost_makes_no_endless_replies() {
+    use lk_agents_fuzz::fakes::{a2a_peer::PeerScript, remote_tool::REMOTE_TOOL};
+    use lk_agents_fuzz::input::{HookAnswer, ToolArgs};
+    let wait = |ms| Input::Advance { ms: Millis(ms) };
+    let setup = Setup {
+        tts: false,
+        tools: vec![REMOTE_TOOL.into()],
+        remote: Some(PeerScript { progress: 0, work_ms: 4_000, ..PeerScript::default() }),
+        hook_bound_ms: Some(10_000),
+        storage: Some(StorageSetup { outage: Some((8_000, 60_000)), ..StorageSetup::default() }),
+        ..Setup::default()
+    };
+    let inputs = vec![
+        Input::GenerateReply { user_input: None, instructions: None, allow: None },
+        wait(100),
+        Input::LlmToolCall {
+            chat: Ref::new(0),
+            name: REMOTE_TOOL.into(),
+            args: ToolArgs(r#"{"request":"Book a table for two"}"#.into()),
+        },
+        Input::LlmEnd { chat: Ref::new(0) },
+        wait(1_000),
+        // the tools-executed hook, after the agent's `on_enter`
+        Input::HookDone {
+            hook: Ref::new(1),
+            answer: HookAnswer::Returned,
+            text: AgentText(String::new()),
+        },
+        wait(38_000),
+    ];
+    let outcome = run(Case { setup, inputs, ..Case::default() });
+    let endless = outcome.failures.iter().find(|f| f.contract == "virtual_time_advances");
+    assert!(endless.is_none(), "{endless:?}");
 }

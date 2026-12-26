@@ -1,16 +1,18 @@
-use lk_agents_abi::{ChatItem, Role, SpeechEvent, SpeechEventType};
+use std::collections::BTreeSet;
+
+use lk_agents_abi::{ChatItem, Role, SpeechEvent, SpeechEventType, voice::events::Leg};
 use lk_agents_voice::agent_session::machine::activity::scheduling::{SpeechId, SpeechKind};
 use lk_agents_voice::agent::Source;
+use lk_agents_voice::audio_recognition::observation::RecognitionObservation;
 use lk_agents_voice::events::{SessionEvent, SpeechOutcome, UserTranscriptEvent};
 use lk_agents_voice::trace::{
-    GenerationStep, InputStep, InterruptCause, InterruptStep, SpeechStep, Step, TurnStep,
+    GenerationStep, HandoffStep, InputStep, InterruptCause, InterruptStep, SpeechStep, Step,
 };
 
 use crate::{
     authored::Authored,
     check::{Check, Contract, Rule, Subject},
-    input::{Input, Ref, UserText},
-    record::{Kind, Observed, Recording, StorageOperation, StorageStep},
+    record::{Kind, Observed, Recognised, Recording, StorageOperation, StorageStep, SttReport},
 };
 
 pub struct CorrectionReplacesTheWords;
@@ -23,9 +25,13 @@ impl Rule for CorrectionReplacesTheWords {
             corrected_before_the_reply_played,
             corrected_while_the_reply_plays,
             corrected_beside_a_generate_reply,
+            the_next_streams_first_words,
+            handed_off_before_the_final,
         ],
         counterexamples: &[
             correction_dropped,
+            dropped_in_a_later_utterance,
+            dropped_before_the_close,
             empty_final_corrected,
             restarted_after_playback,
             correction_not_saved,
@@ -90,73 +96,83 @@ fn corrected(
     reply_after(r, check, messages, held, at, text);
 }
 
-/// Each non-empty final of an utterance whose interim a turn already committed with yields a
-/// correction with its words, unless the record moved on first: another utterance's words, a
-/// newer turn, a swapped recogniser, a handoff or the close.
+/// A recogniser's stream gives the final of words a turn already took: it corrects them, unless
+/// it says the same, or the record moved on first.
 fn every_late_final_corrects(r: &Recording, check: &mut Check) {
-    let journal = r.journal();
-    let applied: Vec<_> = r.inputs_view().accepted().collect();
-    for (i, late) in applied.iter().enumerate() {
-        let Input::SttFinal { utterance, text: UserText(text), .. } = &late.input else {
-            continue;
-        };
-        if text.trim().is_empty() {
-            continue;
+    // each final with its utterance's interims; the session counts a stream's utterances from 1
+    let mut finals = Vec::new();
+    let streams: BTreeSet<u32> = r.recognition().iter().map(|report| report.stt).collect();
+    for stt in streams {
+        let mut utterance = 0;
+        let mut interims: Vec<(Observed, &str)> = Vec::new();
+        for report in r.recognition().iter().filter(|report| report.stt == stt) {
+            for event in &report.emitted {
+                match event {
+                    Recognised::Start => {
+                        utterance += 1;
+                        interims.clear();
+                    }
+                    Recognised::Interim(text) | Recognised::Preflight(text) => {
+                        interims.push((report.at, text.trim()));
+                    }
+                    Recognised::Final(text) => {
+                        let interims = std::mem::take(&mut interims);
+                        finals.push((utterance, interims, report.at, text.trim()));
+                    }
+                    Recognised::End => {}
+                }
+            }
         }
-        let since = applied[..i].iter().rev().find_map(|a| match &a.input {
-            Input::SttFinal { utterance: u, .. } if u == utterance => Some(a.at.seq),
-            _ => None,
-        });
-        // The session made the utterance's interim final before the provider did.
-        let Some(promoted) = journal.iter().find_map(|(o, s)| match s {
+    }
+    let journal = r.journal();
+    for (utterance, interims, late, text) in finals {
+        // the session made one of the interims final before the provider did
+        let taken = journal.iter().rev().find_map(|(at, step)| match step {
             Step::Emitted(SessionEvent::UserInputTranscribed(t))
-                if t.is_final
-                    && t.ev.utterance == Some(u64::from(utterance.nth))
-                    && since.is_none_or(|since| o.seq > since)
-                    && o.seq < late.at.seq =>
+                if t.is_final && t.ev.utterance == Some(utterance) && *at < late =>
             {
-                Some(*o)
+                let words = t.ev.best_alternative()?.text.trim();
+                interims.iter().any(|(heard, i)| heard < at && *i == words).then_some((*at, words))
             }
             _ => None,
-        }) else {
-            continue;
-        };
-        let between = |o: &Observed| o.seq > promoted.seq && o.seq < late.at.seq;
-        let other_words = applied.iter().any(|a| {
-            between(&a.at)
-                && matches!(&a.input,
-                    Input::SttInterim { utterance: u, .. }
-                    | Input::SttPreflight { utterance: u, .. }
-                    | Input::SttFinal { utterance: u, .. } if u != utterance)
         });
-        let turns = journal
-            .iter()
-            .filter(|(o, s)| {
-                o.seq > promoted.seq && matches!(s, Step::Turn(TurnStep::EndOfTurn { .. }))
-            })
-            .filter(|(o, _)| o.seq < late.at.seq)
-            .count();
-        let moved_on = journal.iter().any(|(o, s)| {
-            o.seq > promoted.seq
-                && matches!(
-                    s,
-                    Step::Input(InputStep::LegItemDiscarded { .. })
-                        | Step::Handoff(_)
-                        | Step::Emitted(SessionEvent::Close { .. })
-                )
-        });
-        if other_words || turns > 1 || moved_on {
+        let Some((taken, words)) = taken else { continue };
+        if text.is_empty() || text == words {
             continue;
         }
-        let corrects = journal.iter().any(|(o, s)| {
-            o.seq > late.at.seq
-                && matches!(s, Step::Emitted(SessionEvent::UserInputCorrected { text: t, .. })
-                    if t == text.trim())
+        let since = || {
+            let steps = journal.iter().filter(|(at, _)| *at > taken && at.at_ms <= late.at_ms);
+            steps.map(|(_, step)| step)
+        };
+        let moved_on = since().any(|step| {
+            matches!(
+                step,
+                Step::Input(InputStep::LegItemDiscarded { leg: Leg::Stt, .. })
+                    | Step::Handoff(
+                        HandoffStep::AgentUpdated { .. }
+                            | HandoffStep::TaskEntered { .. }
+                            | HandoffStep::TaskEnded { .. }
+                    )
+                    | Step::Emitted(SessionEvent::Close { .. })
+            )
+        });
+        // the first is the turn that took them; an empty one moves nothing on
+        let turns = since().filter(|step| {
+            matches!(step, Step::Decided(RecognitionObservation::EndOfTurn(turn))
+                if !turn.new_transcript.is_empty())
+        });
+        if moved_on || turns.count() > 1 {
+            continue;
+        }
+        let corrects = journal.iter().any(|(at, step)| {
+            *at > late
+                && matches!(step, Step::Emitted(SessionEvent::UserInputCorrected { text: t, .. })
+                    if t == text)
         });
         check.expect(
             Subject::Session,
             corrects,
-            format!("the final {text:?} of words a turn took never corrected them"),
+            format!("at {} ms the final {text:?} never corrected {words:?}", late.at_ms),
         );
     }
 }
@@ -333,11 +349,11 @@ fn user_from(id: &str, text: &str, source: Source) -> Step {
     })
 }
 
-/// The session made the interim "hello" of utterance 0 final as its turn committed.
-fn promoted() -> Step {
+/// The session made the interim "hello" of the stream's n-th utterance final as its turn committed.
+fn promoted_of(utterance: u64) -> Step {
     let mut ev = SpeechEvent::new(SpeechEventType::FinalTranscript);
     ev.alternatives = vec![lk_agents_abi::SpeechData::new("en", "hello")];
-    ev.utterance = Some(0);
+    ev.utterance = Some(utterance);
     Step::Emitted(SessionEvent::UserInputTranscribed(Box::new(UserTranscriptEvent {
         ev,
         is_final: true,
@@ -383,20 +399,21 @@ fn requested(speech: u64, ids: &[&str]) -> Step {
     })
 }
 
-fn said(text: &str, final_: bool) -> Input {
-    let (utterance, text) = (Ref::new(0), UserText(text.into()));
-    if final_ {
-        Input::SttFinal { utterance, text, speaker: None }
-    } else {
-        Input::SttInterim { utterance, text, speaker: None }
-    }
+/// The recogniser finishes the sentence of its n-th stream.
+fn finished(authored: Authored, stt: u32, text: &str) -> Authored {
+    let text = text.to_owned();
+    authored.recognised(stt, SttReport::Final(text.clone()), vec![Recognised::Final(text)])
 }
 
 /// The turn committed with the interim "hello", its reply not yet heard.
 fn committed() -> Authored {
     Authored::new()
-        .sent(said("hello", false))
-        .journal(promoted())
+        .recognised(
+            0,
+            SttReport::Interim("hello".into()),
+            vec![Recognised::Start, Recognised::Interim("hello".into())],
+        )
+        .journal(promoted_of(1))
         .journal_at_once(created(1))
         .journal_at_once(user("item_1", "hello"))
 }
@@ -407,8 +424,7 @@ fn corrected_before_the_reply_played() -> Recording {
 }
 
 fn corrected_and_made_again() -> Authored {
-    committed()
-        .sent(said("hello there", true))
+    finished(committed(), 0, "hello there")
         .journal(corrected_event("hello there"))
         .journal_at_once(user("item_1", "hello there"))
         .journal_at_once(interrupted(1))
@@ -434,8 +450,7 @@ fn corrected_beside_a_generate_reply() -> Recording {
 
 /// The reply plays when the final comes: the message is rewritten, the reply plays on.
 fn corrected_while_the_reply_plays() -> Recording {
-    playing()
-        .sent(said("hello there", true))
+    finished(playing(), 0, "hello there")
         .journal(corrected_event("hello there"))
         .journal_at_once(user("item_1", "hello there"))
         .later(5_000)
@@ -472,8 +487,7 @@ fn saved(text: &str) -> StorageStep {
 
 /// The history reads the full words, the saved thread still the words they replaced.
 fn correction_not_saved() -> Recording {
-    playing()
-        .sent(said("hello there", true))
+    finished(playing(), 0, "hello there")
         .journal(corrected_event("hello there"))
         .journal_at_once(user("item_1", "hello there"))
         .later(5_000)
@@ -485,13 +499,62 @@ fn correction_not_saved() -> Recording {
 
 /// The late final never reaches the message.
 fn correction_dropped() -> Recording {
-    playing().sent(said("hello there", true)).later(5_000).done()
+    finished(playing(), 0, "hello there").later(5_000).done()
+}
+
+/// Another stream numbers its first sentence as the corrected one was, and nothing took its words.
+fn the_next_streams_first_words() -> Recording {
+    let next = corrected_and_made_again().journal(requested(2, &["item_1"])).recognised(
+        1,
+        SttReport::Interim("thanks".into()),
+        vec![Recognised::Start, Recognised::Interim("thanks".into())],
+    );
+    finished(next, 1, "thanks a lot").done()
+}
+
+/// The first sentence is corrected, and a turn took the interim of the second.
+fn second_sentence_taken() -> Authored {
+    corrected_and_made_again()
+        .journal(requested(2, &["item_1"]))
+        .recognised(0, SttReport::Ended, vec![Recognised::End])
+        .recognised(
+            0,
+            SttReport::Interim("hello".into()),
+            vec![Recognised::Start, Recognised::Interim("hello".into())],
+        )
+        .journal(promoted_of(2))
+}
+
+fn handed_off_before_the_final() -> Recording {
+    let handed_off = second_sentence_taken().journal(Step::Handoff(HandoffStep::AgentUpdated {
+        agent: "billing".into(),
+        tools: 0,
+        chat_ctx: false,
+        stt_reopened: false,
+        vad_reopened: false,
+        legs: Default::default(),
+    }));
+    finished(handed_off, 0, "hello again").done()
+}
+
+fn dropped_in_a_later_utterance() -> Recording {
+    finished(second_sentence_taken(), 0, "hello again").done()
+}
+
+/// The late final never reaches the message, and the call closes a while later.
+fn dropped_before_the_close() -> Recording {
+    finished(playing(), 0, "hello there")
+        .later(5_000)
+        .journal(Step::Emitted(SessionEvent::Close {
+            reason: lk_agents_abi::voice::events::CloseReason::UserInitiated,
+            error: None,
+        }))
+        .done()
 }
 
 /// An empty final took back the words the turn committed with.
 fn empty_final_corrected() -> Recording {
-    playing()
-        .sent(said("", true))
+    finished(playing(), 0, "")
         .journal(corrected_event(""))
         .journal_at_once(user("item_1", ""))
         .done()
@@ -499,8 +562,7 @@ fn empty_final_corrected() -> Recording {
 
 /// The reply was heard, and the correction cut it to make it again.
 fn restarted_after_playback() -> Recording {
-    playing()
-        .sent(said("hello there", true))
+    finished(playing(), 0, "hello there")
         .journal(corrected_event("hello there"))
         .journal_at_once(user("item_1", "hello there"))
         .journal_at_once(interrupted(1))
