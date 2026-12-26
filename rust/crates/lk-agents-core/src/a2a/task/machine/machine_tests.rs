@@ -706,3 +706,55 @@ fn batch_preserves_endpoint_order_and_selects_the_oldest_destination_for_recover
     assert!(matches!(step(&mut machine, Completion::Inbox(vec![foreign])), Operation::Open { .. }));
     assert_eq!(machine.drain_endpoint.as_deref(), Some("beta"));
 }
+
+#[test]
+fn a_live_watcher_checks_the_lease_after_the_inbox_advanced() {
+    let mut m = machine(Policy::Live);
+    m.phase = Phase::Observe;
+    m.pending = Some(1);
+    for error in [
+        StorageError::Rejected { running_task_id: None },
+        StorageError::Unavailable(Unapplied::local("offline")),
+    ] {
+        assert_eq!(
+            step(&mut m, Completion::Task(Some(row(TaskState::Working)))),
+            Operation::ReadInbox
+        );
+        assert!(matches!(
+            step(&mut m, Completion::Inbox(vec![])),
+            Operation::Open { access: Access::Exclusive(WhenHeld::Reject), .. }
+        ));
+        assert!(at(&mut m, Duration::ZERO, Err(error)).is_empty());
+        let wake = m.wake_at().unwrap();
+        assert!(matches!(operation(m.handle(A2aTaskEvent::Wake, wake)), Operation::ReadTask(_)));
+    }
+    assert_eq!(step(&mut m, Completion::Task(Some(row(TaskState::Working)))), Operation::ReadInbox);
+    assert!(matches!(step(&mut m, Completion::Inbox(vec![])), Operation::Open { .. }));
+    assert_eq!(step(&mut m, opened(false, false)), Operation::ReadWorking);
+    let Operation::FailOrphans { reason, failed } =
+        step(&mut m, Completion::Tasks(vec![row(TaskState::Working)]))
+    else {
+        panic!("recover the orphan")
+    };
+    assert_eq!(reason, TaskReason::WorkerLost);
+    assert_eq!(failed.len(), 1);
+}
+
+#[test]
+fn a_live_watcher_drains_new_work_before_checking_for_orphans() {
+    let mut m = machine(Policy::Live);
+    m.phase = Phase::Observe;
+    m.pending = Some(1);
+    assert_eq!(step(&mut m, Completion::Task(Some(row(TaskState::Working)))), Operation::ReadInbox);
+    let queued = InboxRow {
+        id: 2,
+        partition_key: "partition_key".into(),
+        task_id: "peer".into(),
+        message_id: "peer".into(),
+        message: m.message.to_a2a(),
+        received_at_ms: 0,
+    };
+    assert!(
+        matches!(step(&mut m, Completion::Inbox(vec![queued.into()])), Operation::Open { task_id, .. } if task_id == "peer")
+    );
+}

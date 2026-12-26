@@ -332,6 +332,7 @@ enum Phase {
         wake: PollWake,
     },
     Inbox,
+    WatchWorkingInbox,
     Release,
     Refused,
     /// Failing tasks ([`Failing`]) between two phases.
@@ -717,7 +718,7 @@ impl TaskMachine {
             }
             Phase::Uncertain | Phase::Answer { .. } => self.on_answered(completion),
             Phase::Observe => self.on_observed(completion, now),
-            Phase::Inbox => self.on_inbox(completion, now),
+            Phase::Inbox | Phase::WatchWorkingInbox => self.on_inbox(completion, now),
             Phase::Release => self.on_released(completion),
             Phase::Refused => self.on_refused(completion),
             Phase::New | Phase::Debounce { .. } | Phase::Poll { .. } | Phase::Finished => {
@@ -1019,13 +1020,15 @@ impl TaskMachine {
         let submitted = row.as_ref().is_some_and(|r| r.status == TaskState::Submitted);
         let gone = now + self.debounce + self.wait_timeout + PARTITION_POLL_PAUSE;
         self.waiter_gone_at = submitted.then(|| self.waiter_gone_at.unwrap_or(gone));
+        let working = row.as_ref().is_some_and(|r| r.status == TaskState::Working);
+        if self.policy == Policy::Live && working {
+            self.phase = Phase::WatchWorkingInbox;
+            return Ok(Some(Operation::ReadInbox));
+        }
         if matches!(self.policy, Policy::Batch | Policy::Live) {
             return Ok(Some(self.read_inbox()));
         }
-        if row.as_ref().is_some_and(|r| r.status == TaskState::Working)
-            && self.policy != Policy::Concurrent
-        {
-            // the row's holder may have died: whoever takes the partition fails it
+        if working && self.policy != Policy::Concurrent {
             return Ok(Some(self.recovery_open(Recovery::Orphans)));
         }
         Ok(self.poll(now))

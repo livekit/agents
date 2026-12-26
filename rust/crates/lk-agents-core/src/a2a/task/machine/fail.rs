@@ -149,7 +149,14 @@ impl TaskMachine {
                 self.leased = false;
                 self.observe()
             }
-            (Phase::Observe | Phase::Inbox, StorageError::Unavailable(_)) => {
+            (
+                Phase::Run { path: Path::Recovery(super::Recovery::Orphans), step: RunStep::Open },
+                StorageError::Unavailable(_),
+            ) if self.policy == Policy::Live => return Ok(self.poll(now)),
+            (
+                Phase::Observe | Phase::Inbox | Phase::WatchWorkingInbox,
+                StorageError::Unavailable(_),
+            ) => {
                 // a durable task is watched through a transient failure, not given up on
                 return Ok(self.poll(now));
             }
