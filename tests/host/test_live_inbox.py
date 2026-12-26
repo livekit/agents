@@ -343,6 +343,28 @@ async def test_an_unbound_run_in_a_live_handler_is_not_a_hidden_live_owner(a2a_d
     assert service.effects == [booking.task["id"]]
 
 
+async def test_a_live_turn_that_works_past_the_inbox_poll_completes(a2a_door: Door) -> None:
+    """A tool that works past the owner's inbox poll without reporting completes its task."""
+    agent = Agent(
+        name="desk",
+        instructions="Help.",
+        llm=FakeLLM([tool_call("search"), "Your room is booked."]),
+    )
+
+    @agent.tool
+    async def search(ctx: RunContext) -> str:
+        """Search for a room."""
+        await asyncio.sleep(1.5)
+        return "Room 12"
+
+    async with a2a_door(handler_for(agent), inbox="live") as door:
+        response = await door.post("/v1", json=send("Book a room.", "m-book"))
+
+    task = response.json()["result"]["task"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert task["artifacts"][0]["parts"][0]["text"] == "Your room is booked."
+
+
 async def test_a_live_turns_model_failure_fails_the_task_with_the_providers_error(
     a2a_door: Door,
 ) -> None:
