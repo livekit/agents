@@ -23,6 +23,8 @@ pub struct RemoteSendContext {
     pub transcript: Vec<crate::ChatItem>,
     /// A presentation included for this answer outside the ordinary dialogue window.
     pub answer_context_id: Option<String>,
+    /// A reserved answer can itself come from an upstream agent.
+    pub caller_response: bool,
 }
 
 /// Owner-qualified input occurrence. Local continuation and remote transport remain distinct.

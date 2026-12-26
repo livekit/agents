@@ -245,6 +245,66 @@ fn order_message(id: &str, items: Value) -> crate::a2a::Message {
     crate::a2a::Message::from_a2a(&message, 0.0, None).unwrap()
 }
 
+#[test]
+fn a_forwarded_answer_is_identified_even_without_new_dialogue() {
+    let wire = serde_json::from_value(json!({
+        "messageId":"reply", "taskId":"order", "role":"ROLE_USER",
+        "metadata": {KIND_KEY:"delegation", CALLER_RESPONSE_KEY:true},
+        "parts":[{"text":"Yes, go ahead."}]
+    }))
+    .unwrap();
+    let message = crate::a2a::Message::from_a2a(&wire, 0.0, None).unwrap();
+    let mut saved = Vec::new();
+    let notes = model_context(&[message], &mut saved);
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].1.contains("The following message is the caller's own response"));
+    assert!(!notes[0].1.contains("Yes, go ahead."));
+    assert!(saved.is_empty());
+}
+
+#[test]
+fn a_batch_keeps_the_source_of_each_business_part() {
+    let message = |id: &str, metadata: Value, parts: Value| {
+        let wire = serde_json::from_value(json!({
+            "messageId":id, "role":"ROLE_USER", "metadata":metadata, "parts":parts,
+        }))
+        .unwrap();
+        crate::a2a::Message::from_a2a(&wire, 0.0, None).unwrap()
+    };
+    let batch = [
+        message("direct", json!({}), json!([{"text":"Direct"}])),
+        message(
+            "request",
+            json!({KIND_KEY:"delegation", CALLER_RESPONSE_KEY:false}),
+            json!([{"text":"Buy"}, {"text":"Approved"}]),
+        ),
+        message(
+            "reply",
+            json!({KIND_KEY:"delegation", CALLER_RESPONSE_KEY:true}),
+            json!([{"text":"No"}]),
+        ),
+        message("other", json!({}), json!([{"text":"Other"}])),
+    ];
+    let notes = model_context(&batch, &mut Vec::new());
+    assert_eq!(notes[0].0, 1);
+    assert!(notes[0].1.contains("frontend agent's interpretation"));
+    assert_eq!(notes[1].0, 3);
+    assert!(notes[1].1.contains("caller's own response"));
+    assert_eq!(notes[2].0, 4);
+
+    let row = crate::a2a::batch_to_chat_message(&batch, 0.0, "item".into());
+    let mut item =
+        lk_agents_abi::llm::chat_context::protocol::decode_chat_item(row.payload).unwrap();
+    let stored = item.as_message_mut().unwrap();
+    assert_eq!(stored.raw_text_content().unwrap(), "Direct\nBuy\nApproved\nNo\nOther");
+    assert!(is_frontend_request(stored));
+    label_history(stored);
+    let text = stored.raw_text_content().unwrap();
+    assert!(text.starts_with("Direct\nFrontend request"));
+    assert_eq!(text.matches("Frontend request").count(), 2);
+    assert!(text.ends_with("Caller response\nNo\nOther"));
+}
+
 fn corrected_prompt(saved: &mut Vec<CallerLine>) -> String {
     let message = order_message(
         "follow-up",

@@ -60,11 +60,16 @@ impl Delegation {
     ) -> Result<Option<Owned<Reply>>, AgentClientError> {
         let message = MessageInput::Message(Box::new(message));
         let mut message = lk_agents_net::a2a_client::host::message_to_wire(message)?;
-        if self.request.history.is_some()
-            && self.client.offers_extension()
-            && !context.transcript.is_empty()
-        {
-            message.parts.push(CallerHistory::delegation_part(&context).map_err(protocol)?);
+        if self.request.history.is_some() && self.client.offers_extension() {
+            // A matched answer may be the only new text. Send its source independently
+            // of whether there are preceding lines to share.
+            message.metadata.get_or_insert_default().insert(
+                lk_agents_abi::a2a::metadata::CALLER_RESPONSE_KEY.into(),
+                context.caller_response.into(),
+            );
+            if !context.transcript.is_empty() {
+                message.parts.push(CallerHistory::delegation_part(&context).map_err(protocol)?);
+            }
         }
         // Only a refused continuation may restart. A matched answer belongs to its task.
         let follow_up = message.task_id.is_some() && input_request.is_none();
