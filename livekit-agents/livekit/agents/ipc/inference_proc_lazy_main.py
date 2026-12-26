@@ -107,5 +107,5 @@ class _InferenceProc:
         except Exception as e:
             logger.exception("error running inference")
             await self._client.send(
-                proto.InferenceResponse(request_id=msg.request_id, error=str(e))
+                proto.InferenceResponse(request_id=msg.request_id, error=str(e) or repr(e))
             )

@@ -387,6 +387,29 @@ async def test_run_input():
     await host.aclose()
 
 
+@pytest.mark.asyncio
+async def test_run_input_error_without_message_is_raised():
+    host_transport, client_transport = PairedTransport.create_pair()
+
+    mock_session = _make_mock_session()
+    mock_session.interrupt = AsyncMock()
+    mock_session.run = MagicMock(side_effect=TimeoutError())
+
+    host = SessionHost(host_transport)
+    host.register_session(mock_session)
+    await host.start()
+
+    client = RemoteSession(client_transport)
+    await client.start()
+
+    # str(TimeoutError()) is empty, which reads as a run that succeeded without a reply
+    with pytest.raises(RuntimeError, match=r"run_input failed: TimeoutError\(\)"):
+        await client.run("order a big mac", timeout=5.0)
+
+    await client.aclose()
+    await host.aclose()
+
+
 class _SlowRunResult:
     """A run that completes only once the test releases it."""
 
