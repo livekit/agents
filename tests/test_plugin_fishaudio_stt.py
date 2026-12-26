@@ -1201,6 +1201,45 @@ async def test_the_reply_after_a_slow_tool_counts_as_speech(job: JobContext):
 
 
 @pytest.mark.virtual_time
+async def test_a_quick_tool_does_not_extend_the_wait_for_audio(job: JobContext):
+    @function_tool
+    async def look_up() -> str:
+        await asyncio.sleep(1.4)
+        return "A table is free."
+
+    call = FunctionToolCall(name="look_up", arguments="{}", call_id="1")
+    llm = FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(
+                input="Book a table.", content="", ttft=0.1, duration=0.1, tool_calls=[call]
+            ),
+            FakeLLMResponse(input="A table is free.", content="Done.", ttft=1.5, duration=1.5),
+        ]
+    )
+    session, ws = await _start_llm_session(
+        FishServer(), llm=llm, agent=Agent(instructions="", tools=[look_up])
+    )
+    tools_done = asyncio.Event()
+    session.on("function_tools_executed", lambda _: tools_done.set())
+
+    await _user_says(ws, "Book a table.", turn_index=0, acknowledges=False)
+    await wait_until(lambda: session.agent_state == "thinking")
+    await asyncio.sleep(1.9)
+    assert tools_done.is_set()
+    assert _flags(ws) == [True]
+
+    # nothing has been heard for 2 seconds, although the tool returned in between
+    await asyncio.sleep(0.2)
+    assert session.agent_state == "thinking"
+    assert _flags(ws) == [True, False]
+
+    await wait_until(lambda: session.agent_state == "speaking")
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == [True, False, True]
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
 async def test_agent_speech_is_not_reported_after_a_switch_to_the_vad(job: JobContext):
     server = FishServer()
     session = AgentSession(

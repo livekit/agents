@@ -342,9 +342,15 @@ class STT(stt.STT):
 
     def _on_function_tools_executed(self, ev: FunctionToolsExecutedEvent) -> None:
         # The agent stays "thinking" from the tool call to the reply that uses its result, so
-        # that reply has no state change of its own.
+        # that reply has no state change of its own. A tool that returns during the wait for the
+        # first audio doesn't extend it: the user has heard nothing since it began.
         session = self._agent_session
-        if session is not None and session.agent_state == "thinking" and ev.has_tool_reply:
+        if (
+            session is not None
+            and session.agent_state == "thinking"
+            and not self._agent_replying
+            and ev.has_tool_reply
+        ):
             self._update_agent_state(session, "thinking")
 
     def _update_agent_state(self, session: AgentSession, state: AgentState) -> None:
