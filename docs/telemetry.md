@@ -120,11 +120,51 @@ another's data.
 
 ## LiveKit Cloud
 
-A session in a job connected to LiveKit Cloud records its audio, traces,
-metrics, logs and transcript by default. The session's recording options turn
-parts off. At session end the framework uploads the session report; an
-`rtc_session(on_session_end=)` callback receives the `JobContext` first, and
-`ctx.make_session_report()` builds the same `SessionReport`.
+Cloud recording defaults to on for RTC and A2A. A2A requires a Cloud
+observability endpoint and project API key and secret. Each completed A2A
+run reports its new messages and usage. The report and transcript exclude
+item IDs already in the thread's saved partition history. A new message with
+the same text and a different ID still counts. A direct handler reply uses
+the server defaults. Standalone text runs have no Cloud recording target.
+
+Set `AgentServer(record=...)` for all sessions. Override it with
+`VoiceSession.start(record=...)` or `TextSession(record=...)`. A boolean
+sets all signals. A dictionary changes only the supplied keys. Only the
+primary RTC session can record, and the job must allow recording.
+
+```python
+server = AgentServer(record=False)
+
+await session.start(agent)
+session.update_options(record={"audio": True})  # Upload the whole call at session end.
+session.update_options(record={"audio": False})  # Skip the upload if this stays off.
+```
+
+Both session types accept `update_options(record=...)`. For text, updates
+apply to active and future runs of that session.
+
+For RTC, updates before startup override the server defaults. Explicit settings
+in `start(record=...)` take precedence. If recording is being initialized or
+another recording update is in progress, a new recording update raises an error.
+
+- **RTC captures audio locally even with `record=False`.** Capture starts
+  with the primary session when the job permits recording. Changing `audio`
+  only controls upload. If enabled at session end, the upload includes the
+  entire call, including intervals when upload was off. A2A never captures audio.
+- The final `transcript` setting controls the full transcript and the chat items
+  in the session report. Other report records, such as the summary, can still
+  be sent while any recording signal is on.
+- `logs` controls job logs sent to Cloud through OTLP or hosted collection.
+  Disabling logs stops new records. Re-enabling skips the disabled interval.
+  Earlier records already sent to Cloud or written to the collector's file remain.
+- `traces` applies as each span ends. Disabling traces discards queued spans.
+  It cannot recall requests already in flight or data already uploaded.
+  Metrics follow whether any signal is enabled.
+- Set `redaction` at startup. Redacted audio requires transcript upload.
+  These controls leave worker and prewarm logs and your own OTLP exporter unchanged.
+
+For RTC, `rtc_session(on_session_end=)` receives the `JobContext` before
+upload. Call `ctx.make_session_report()` to build the local report.
 
 ## Product statistics
 
@@ -349,7 +389,8 @@ report uses the Cloud `chat_history` and `evaluations` scopes independently of
 the process log switch. These records never go to the application endpoint.
 
 If a job ends before a session decides whether to record logs, hosted collection
-follows the dispatch recording flag. Worker and prewarm output stays on stdout.
+uses the server defaults only if the dispatch permits recording. Worker and
+prewarm output stays on stdout.
 Thread jobs route Python records by context and native records by the job ID
 captured by Rust. Raw stdout and stderr, including `print`,
 do not pass through the OTLP filter.

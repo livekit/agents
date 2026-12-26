@@ -532,25 +532,28 @@ pub type HostCall = Box<dyn for<'py> FnOnce(Python<'py>) -> PyResult<Invocation<
 pub type Invocation<'py> =
     (Bound<'py, PyAny>, Bound<'py, PyTuple>, Option<Bound<'py, pyo3::types::PyDict>>);
 
-/// A copy of `ctx` with `span` the current OpenTelemetry span and `scope` the current log scope
-/// (a field it leaves unset keeps the copy's own): what a host call runs in, and the stream it
-/// returns is pulled in.
-fn copy_in_span<'py>(
+/// A copy of `ctx` with `cx`'s span the current OpenTelemetry span, its job the recording logs go
+/// to, and `scope` the current log scope (a field left unset keeps the copy's own): what a host
+/// call runs in, and the stream it returns is pulled in. A provider may be shared across live
+/// requests, so the job is the calling request's.
+fn copy_in_context<'py>(
     py: Python<'py>,
     ctx: &Bound<'py, PyAny>,
-    span: Option<telemetry::record::SpanContext>,
+    cx: &telemetry::Cx,
     scope: &LogScope,
 ) -> PyResult<Bound<'py, PyAny>> {
     let ctx = access::Context::copy(ctx)?.call0()?;
-    // A call under no span and no thread (`Cx::NONE`, per item) activates nothing: its copy
+    // A call under no span, job or thread (`Cx::NONE`, per item) activates nothing: its copy
     // keeps the scope it was captured in.
-    if span.is_some() || scope.thread.is_some() || scope.channel.is_some() {
+    let job = cx.job().map(|job| job.0.as_str());
+    if cx.span().is_some() || job.is_some() || scope.thread.is_some() || scope.channel.is_some() {
         let activate = telemetry_hook(py, &ACTIVATE, access::TelemetryModule::_activate)?;
-        let span = span
+        let span = cx
+            .span()
             .map(|span| crate::generated::records::telemetry::span_context_to_py(py, span))
             .transpose()?;
         let fields = (scope.thread.as_deref(), scope.channel.as_deref(), scope.job_id.as_deref());
-        access::Context::run(&ctx)?.call1((activate, span, fields.0, fields.1, fields.2))?;
+        access::Context::run(&ctx)?.call1((activate, span, fields.0, fields.1, fields.2, job))?;
     }
     Ok(ctx)
 }
@@ -578,7 +581,7 @@ impl Called {
             Some(pair) => pair.clone_ref(py),
             None => {
                 let (event_loop, ctx) = captured_pair(py, captured)?;
-                let ctx = copy_in_span(py, &ctx, None, &LogScope::default())?;
+                let ctx = access::Context::copy(&ctx)?.call0()?;
                 pyo3::types::PyTuple::new(py, [event_loop, ctx])?.into_any().unbind()
             }
         };
@@ -644,17 +647,17 @@ where
     py.detach(|| lk_agents_runtime::net::task::starting_in_log_scope(scope, call))
 }
 
-/// Starts `call` in a copy of `context` with `span` and `scope` current; the pair it runs in is
+/// Starts `call` in a copy of `context` with `cx` and `scope` current; the pair it runs in is
 /// returned with its value.
 pub(crate) fn start_call(
     context: &HostRef,
-    span: Option<telemetry::record::SpanContext>,
+    cx: &telemetry::Cx,
     scope: &LogScope,
     call: HostCall,
 ) -> PyResult<(Started, Py<PyAny>)> {
     Python::attach(|py| {
         let (event_loop, ctx) = captured_pair(py, context)?;
-        let ctx = copy_in_span(py, &ctx, span, scope)?;
+        let ctx = copy_in_context(py, &ctx, cx, scope)?;
         let started = start_in(py, &event_loop, &ctx, move |py| {
             let (callable, arguments, keywords) = call(py)?;
             callable.call(arguments, keywords.as_ref())
@@ -681,9 +684,9 @@ impl HostEntry for Entry {
         call: HostCall,
     ) -> BoxFuture<'static, PyResult<Called>> {
         let context = context.clone();
-        let (span, scope) = (cx.span(), activation(cx));
+        let (cx, scope) = (cx.clone(), activation(cx));
         Box::pin(async move {
-            let (mut started, ran_in) = start_call(&context, span, &scope, call)?;
+            let (mut started, ran_in) = start_call(&context, &cx, &scope, call)?;
             let value = started.settled().await?;
             Ok(Called { value, ran_in: Some(ran_in) })
         })
@@ -697,12 +700,12 @@ impl HostEntry for Entry {
         cancel: Arc<dyn lk_agents_abi::invoke::Cancellation>,
     ) -> BoxFuture<'static, PyResult<Called>> {
         let context = context.clone();
-        let (span, scope) = (cx.span(), activation(cx));
+        let (cx, scope) = (cx.clone(), activation(cx));
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(pyo3::exceptions::asyncio::CancelledError::new_err(()));
             }
-            let (mut started, ran_in) = start_call(&context, span, &scope, call)?;
+            let (mut started, ran_in) = start_call(&context, &cx, &scope, call)?;
             let value = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {

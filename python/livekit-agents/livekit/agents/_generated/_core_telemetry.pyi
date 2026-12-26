@@ -13,6 +13,7 @@ from opentelemetry.util.types import AttributeValue
 
 from livekit.agents._core import SpanKind, StatusCode
 
+from .cli import LogRecord
 from .telemetry import EndedSpan, EvaluationRecord, Outcome, ReportTag, SessionReport, SpanContext
 
 class TelemetrySpan:
@@ -77,6 +78,9 @@ def _core_telemetry_export(span: EndedSpan, *, job: str | None = None) -> None:
     """Records a span the application's OpenTelemetry SDK ended (the bridge of an SDK provider),
     counted on `job`'s sessions.
     """
+
+def _core_telemetry_record_log(job: str, record: LogRecord, span: SpanContext | None) -> None:
+    """Forwards a log emitted inside a host call to the recording `job` the call runs under."""
 
 def set_capture_content(enabled: bool) -> None:
     """Whether model request and response messages and judge explanations are recorded."""

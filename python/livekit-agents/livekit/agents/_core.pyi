@@ -187,6 +187,7 @@ from ._generated._core_telemetry import (
     _core_LoopWatch as _core_LoopWatch,
     _core_telemetry_export as _core_telemetry_export,
     _core_telemetry_install as _core_telemetry_install,
+    _core_telemetry_record_log as _core_telemetry_record_log,
     _core_telemetry_shutdown as _core_telemetry_shutdown,
     configure as configure,
     session_report_json as session_report_json,

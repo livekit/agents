@@ -284,6 +284,27 @@ pub fn _core_telemetry_export(
     Ok(())
 }
 
+/// Forwards a log emitted inside a host call to the recording `job` the call runs under.
+#[pyfunction]
+#[pyo3(signature = (job, record, span))]
+pub fn _core_telemetry_record_log(
+    py: Python<'_>,
+    job: ::std::string::String,
+    record: Bound<'_, PyAny>,
+    span: Option<Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    let record = crate::generated::records::cli::log_record_from_py(record.as_any())?;
+    let span = span
+        .map(|v| crate::generated::records::telemetry::span_context_from_py(v.as_any()))
+        .transpose()?;
+    crate::py_calls::detached(py, || {
+        <TelemetryImpl as ::lk_agents_abi::telemetry::host::Telemetry>::_core_telemetry_record_log(
+            job, record, span,
+        )
+    });
+    Ok(())
+}
+
 /// Whether model request and response messages and judge explanations are recorded.
 #[pyfunction]
 #[pyo3(signature = (enabled))]

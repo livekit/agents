@@ -209,6 +209,10 @@ pub trait JobTask: Send + Sync {
 /// runs each step of the job's run, in the context the run captured.
 #[crate::host(proxy(host = "livekit.agents.ipc.child._JobProc", owns))]
 pub trait JobProcess: Send + Sync {
+    /// Switch the hosted collector for subsequent job output.
+    #[host(call, name = "_core_update_hosted_logs")]
+    fn update_hosted_logs(&self, enabled: bool) -> Result<(), HostError>;
+
     /// Answers once its loop ran it: a pong measures the loop's responsiveness.
     #[host(await, name = "_core_ping")]
     fn ping(&self, cx: &crate::telemetry::Cx) -> crate::BoxFuture<'_, Result<(), HostError>>;
@@ -348,6 +352,13 @@ pub enum FrameworkShutdown {
 /// and avatars reach it.
 #[crate::host(native(refused = "expected a native JobRun"))]
 pub trait JobExecution: Any + Send + Sync {
+    /// Apply a primary session's new recording settings before its final report.
+    fn update_recording(
+        &self,
+        _options: crate::telemetry::report::RecordingOptions,
+    ) -> Result<(), String> {
+        Err("this job does not support recording updates".into())
+    }
     /// The job's primary session closed with `reason`: the job ends.
     fn session_closed(&self, reason: String);
     /// `shutdown` runs as the job shuts down, with the application's callbacks and in the
@@ -403,7 +414,13 @@ pub trait JobRun: Send + Sync + Sized + 'static {
     /// Opens the job's root span for the job the parent handed over, before its run starts;
     /// `thread` is the call's resolved thread, its `gen_ai.conversation.id`.
     #[host(call)]
-    fn start_trace(&self, job: StartJob, thread: Option<String>);
+    fn start_trace(
+        &self,
+        job: StartJob,
+        thread: Option<String>,
+        early_logs: bool,
+        early_redaction: bool,
+    );
     /// The application ends the job.
     #[host(call)]
     fn shutdown(&self, reason: String);

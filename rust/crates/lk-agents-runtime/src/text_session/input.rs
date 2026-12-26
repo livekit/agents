@@ -15,7 +15,14 @@ impl Driver {
         let lost_request_id = request_id.clone();
         let delegation = self.delegation.clone();
         let background = self.routing_background.clone();
-        let cx = self.cx.clone();
+        // The classifier's request id is independent of the live turn that supplied the input.
+        let cx = match self.session.live_origin() {
+            Some(origin) => self
+                .live_requests
+                .get(&origin.request_id)
+                .map_or_else(|| self.cx.clone().with_job(None), |request| request.cx.clone()),
+            None => self.cx.clone(),
+        };
         let options = self.request.conn_options;
         let (done, result) = signal::once();
         let task = self.routing_background.tasks.scoped(

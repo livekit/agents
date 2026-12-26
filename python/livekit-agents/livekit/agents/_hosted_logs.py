@@ -100,7 +100,13 @@ class JobOutput(Protocol):
 
     def decide(self, *, logs: bool, redaction: bool) -> None: ...
 
+    def update_logs(self, enabled: bool) -> None: ...
+
     def close(self) -> None: ...
+
+
+def _output_path(path: str, job_id: str, logs: bool) -> str:
+    return os.path.join(os.path.dirname(path), f"job-{job_id}.{_decision(logs=logs).value}.log")
 
 
 def _new_job_file(jobs_dir: str, job_id: str) -> str:
@@ -181,9 +187,7 @@ class _ProcessOutput:
             return
         self._decided = True
         self.redaction = self.redaction or redaction
-        new_path = os.path.join(
-            os.path.dirname(self._path), f"job-{self._job_id}.{_decision(logs=logs).value}.log"
-        )
+        new_path = _output_path(self._path, self._job_id, logs)
         try:
             os.rename(self._path, new_path)
         except OSError:
@@ -192,6 +196,19 @@ class _ProcessOutput:
         self._path = new_path
         if self.on_decided is not None:
             self.on_decided()
+
+    def update_logs(self, enabled: bool) -> None:
+        # Never rename private data into the collector's file on a later opt-in.
+        path = _output_path(self._path, self._job_id, enabled)
+        if path == self._path:
+            return
+        if _dup_onto_std(path):
+            self._path = path
+        elif _dup_onto_std(os.devnull):
+            # Neither destination is active. Retry on the next change.
+            self._path = os.path.join(os.path.dirname(self._path), f"job-{self._job_id}.log")
+        else:
+            raise OSError("failed to redirect hosted job output")
 
     def close(self) -> None:
         pass
@@ -296,6 +313,7 @@ class _ThreadJobOutput:
         self._job_id = job_id
         self._decided = False
         self._closed = False
+        self._other_path: str | None = None
         self._lock = threading.Lock()
         self._held: deque[logging.LogRecord] | None = deque(maxlen=_MAX_HELD_RECORDS)
         self._dropped = 0
@@ -344,6 +362,22 @@ class _ThreadJobOutput:
             self._warn_output_dropped("write")
         _warn_dropped_held_records(self._dropped)
 
+    def update_logs(self, enabled: bool) -> None:
+        with self._lock:
+            path = _output_path(self._path, self._job_id, enabled)
+            if self._closed or path == self._path:
+                return
+            # Keep each interval in its own destination. Reopening appends to that file.
+            self._stream.close()
+            try:
+                self._stream = open(path, "a", encoding="utf-8")
+            except OSError:
+                self._closed = True
+            else:
+                self._other_path, self._path = self._path, path
+                return
+        self._warn_output_dropped("switch")
+
     def close(self) -> None:
         with _outputs_lock:
             if _thread_outputs.get(self._job_id) is self:
@@ -352,6 +386,11 @@ class _ThreadJobOutput:
             if self._closed:
                 return
             renamed = self._rename(f"{os.path.basename(self._path)[: -len('.log')]}.done")
+            if self._other_path:
+                try:
+                    os.rename(self._other_path, self._other_path.removesuffix(".log") + ".done.log")
+                except OSError:
+                    renamed = False
             self._closed = True
             self._held = None
             with contextlib.suppress(OSError):

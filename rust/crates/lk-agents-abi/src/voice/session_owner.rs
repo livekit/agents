@@ -158,7 +158,10 @@ pub trait SessionOwner: Send + Sync + Sized + 'static {
         frame: Option<super::session::UpdateAgentArgs>,
         #[host(kw, default = None)] chat_ctx: Option<Vec<crate::ChatItem>>,
     ) -> Result<(), super::session::AgentRefused>;
-    /// `update_options(..)`: change only the supplied settings. A replaced `stt`, `tts` or `vad`
+    /// ``record`` changes Cloud uploads. Audio and transcript uploads cover the entire
+    /// session, including intervals when upload was disabled. Local audio capture
+    /// continues regardless of this setting. Trace admission changes immediately.
+    /// Change only the supplied settings. A replaced `stt`, `tts` or `vad`
     /// is installed in place on a running session, without restarting the call or interrupting
     /// speech; a setting an `override_options` layer holds takes the new value once the layer is
     /// released. `turn_handling` merges by key over the session's, nested groups included; its
@@ -174,6 +177,7 @@ pub trait SessionOwner: Send + Sync + Sized + 'static {
         min_consecutive_speech_delay: crate::Maybe<f64>,
         expressive: crate::Maybe<super::session_options::Expressive>,
         keyterms: crate::Maybe<Vec<String>>,
+        record: crate::Maybe<crate::telemetry::report::RecordingRequest>,
     ) -> Result<(), OptionsRefused>;
     /// `override_options(..)` entered: a layer over the session's settings and providers, each
     /// taking its value from the topmost layer that sets it, named by the id returned, refused as
@@ -323,7 +327,10 @@ pub trait VoiceSessionFacade {
     /// The configuration the core runs on, current the instant a change is sent.
     #[host(getter, native = resolved_options, bind(legs = "_adapter._legs()"))]
     fn options(&self) -> super::session_options::ResolvedSessionOptions;
-    /// `update_options(..)`: change only the supplied settings. A replaced `stt`, `tts` or `vad`
+    /// ``record`` changes Cloud uploads. Audio and transcript uploads cover the entire
+    /// session, including intervals when upload was disabled. Local audio capture
+    /// continues regardless of this setting. Trace admission changes immediately.
+    /// Change only the supplied settings. A replaced `stt`, `tts` or `vad`
     /// is installed in place on a running session, without restarting the call or interrupting
     /// speech; a setting an `override_options` layer holds takes the new value once the layer is
     /// released. `turn_handling` merges by key over the session's, nested groups included; its
@@ -333,9 +340,11 @@ pub trait VoiceSessionFacade {
             stt = "..stt.STT | str | None",
             tts = "..tts.TTS | str | None",
             vad = ".vad.VAD | None",
+            record = "bool | .recording_options.RecordingOptions",
             expressive = "bool | .expressive.ExpressiveOptions"
         ),
         resolve(
+            record = ".._recording.recording_request",
             stt = "..voice._session_bindings._stt_model",
             tts = "..voice._session_bindings._tts_model"
         )
@@ -350,6 +359,7 @@ pub trait VoiceSessionFacade {
         min_consecutive_speech_delay: crate::Maybe<f64>,
         expressive: crate::Maybe<super::session_options::Expressive>,
         keyterms: crate::Maybe<Vec<String>>,
+        record: crate::Maybe<crate::telemetry::report::RecordingRequest>,
     ) -> Result<(), OptionsRefused>;
 
     /// `generate_reply()`: reply now, with no end of turn behind it. The overrides apply to this

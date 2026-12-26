@@ -32,6 +32,17 @@ SpanContext = _HostSpanContext
 
 
 @dataclass(kw_only=True, slots=True)
+class RecordingRequest:
+    """Capture settings supplied by the server or an individual session."""
+
+    audio: bool | None = None
+    traces: bool | None = None
+    logs: bool | None = None
+    transcript: bool | None = None
+    redaction: bool | None = None
+
+
+@dataclass(kw_only=True, slots=True)
 class RecordingOptions:
     """What the session records to LiveKit Cloud. Every part is on unless the session turns it off.
 

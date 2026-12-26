@@ -55,8 +55,8 @@ struct State {
     tasks: Vec<OwnedTask>,
     /// Whether `init_recording` ran, and the redaction it resolved (the job's until then).
     recording_initialized: bool,
-    /// The dispatch asked for logs if the job ends before a session decides.
-    early_logs: bool,
+    /// Redaction for buffered logs if the job ends before a session decides. None skips export.
+    early_logs: Option<bool>,
     redaction: bool,
     /// What the session records, from `init_recording`.
     recording: Option<telemetry::RecordingOptions>,
@@ -126,6 +126,32 @@ struct Inner {
 }
 
 impl JobExecution for JobRun {
+    fn update_recording(&self, mut options: telemetry::RecordingOptions) -> Result<(), String> {
+        let mut state = self.inner.state.lock();
+        options.redaction = state.redaction;
+        if options.redaction && options.audio && !options.transcript {
+            return Err("audio upload requires transcript upload when redaction is enabled".into());
+        }
+        let changed = state.recording.is_some_and(|previous| previous.logs != options.logs);
+        let hosted = hosted_logs();
+        if changed
+            && hosted
+            && let Some((host, _)) = self.inner.host.get()
+        {
+            drop(state);
+            host.update_hosted_logs(options.logs).map_err(|error| error.to_string())?;
+            state = self.inner.state.lock();
+        }
+        state.recording = Some(options);
+        if self.inner.cloud.is_some()
+            && self.inner.observability_url.is_some()
+            && let (Some(exporter), Some(job)) = (telemetry::exporter(), self.inner.job.get())
+        {
+            exporter.update_job(&job.key, &options, hosted);
+        }
+        Ok(())
+    }
+
     fn session_closed(&self, reason: String) {
         self.inner.end(reason, ShutdownCause::SessionClosed);
     }
@@ -287,6 +313,9 @@ impl Inner {
         let (Some(options), Some(job)) = (self.state.lock().recording, self.job.get()) else {
             return Ok(());
         };
+        if !options.recording_enabled() {
+            return Ok(());
+        }
         let exporter = telemetry::exporter();
         let outputs = telemetry::ReportOutputs {
             exporter: exporter.as_deref(),
@@ -334,7 +363,7 @@ impl Inner {
         if let (Some(exporter), Some(job)) = (telemetry::exporter(), self.job.get()) {
             let early = {
                 let state = self.state.lock();
-                state.early_logs.then_some(state.redaction)
+                state.early_logs
             };
             if let Some(redaction) = early.filter(|_| self.cloud.is_some() && !hosted_logs()) {
                 exporter.register_job(
@@ -684,9 +713,16 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
         self.inner.state.lock().shutdown_callbacks.push(callback);
     }
 
-    fn start_trace(&self, job: StartJob, thread: Option<String>) {
+    fn start_trace(
+        &self,
+        job: StartJob,
+        thread: Option<String>,
+        early_logs: bool,
+        early_redaction: bool,
+    ) {
         let inner = &self.inner;
-        inner.state.lock().early_logs = job.info.job.enable_recording;
+        inner.state.lock().early_logs = (job.info.job.enable_recording && early_logs)
+            .then_some(job.info.job.enable_redaction || early_redaction);
         let telemetry::JobTrace { job, span } =
             telemetry::start_job(&inner.tracer, inner.cloud.as_ref(), &job, thread.as_deref());
         let _ = inner.job.set(job);
@@ -794,7 +830,7 @@ impl lk_agents_abi::worker::ipc_host::JobRun for JobRun {
         let get = |key: &str, default: bool| options.get(key).copied().unwrap_or(default);
         let mut st = self.inner.state.lock();
         // Even a refused option set must not fall back to exporting the early buffer.
-        st.early_logs = false;
+        st.early_logs = None;
         let redaction = st.redaction || get("redaction", false);
         if redaction && get("audio", true) && !get("transcript", true) {
             return Err(WorkerError::Invalid(

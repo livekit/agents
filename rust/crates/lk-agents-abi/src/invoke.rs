@@ -82,10 +82,10 @@ pub trait HostEntry: Send + Sync + 'static {
     type Value: Send + 'static;
     type Error: Send + 'static;
 
-    /// Runs `call` in a copy of `context` with `cx`'s span as its current span, and its thread
-    /// and channel as the copy's (one `cx` leaves unset keeps the context's own): resolves to
-    /// its value, or to what the awaitable it returned resolved to. Dropping the future cancels
-    /// the host side, which still settles.
+    /// Runs `call` in a copy of `context` with `cx`'s span as its current span, its thread and
+    /// channel as the copy's, and its job as the recording the copy's logs go to (one `cx`
+    /// leaves unset keeps the context's own): resolves to its value, or to what the awaitable
+    /// it returned resolved to. Dropping the future cancels the host side, which still settles.
     fn enter(
         &self,
         context: &HostRef,

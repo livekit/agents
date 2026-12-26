@@ -245,12 +245,19 @@ pub struct Runner {
     /// runner, so they live only as long as that request.
     agents: Mutex<Option<BTreeMap<String, TextSessionAgent>>>,
     control: Mutex<Option<Control>>,
+    recording: std::sync::OnceLock<std::sync::Weak<dyn RunRecording>>,
     spawner: fn() -> Result<Arc<dyn Spawner>, lk_agents_net::env::ProcessError>,
     clock: Arc<dyn Clock>,
     tracer: telemetry::Tracer,
 }
 
 impl TextSessionRunner for Runner {
+    fn update_recording(&self, record: lk_agents_abi::telemetry::report::RecordingRequest) {
+        if let Some(recording) = self.recording.get().and_then(std::sync::Weak::upgrade) {
+            recording.update(record);
+        }
+    }
+
     type Updates = Updates;
     type Stream = crate::run_stream::RunStream;
     type Resources = crate::agent_run::resources::RunResources;
@@ -291,6 +298,7 @@ impl TextSessionRunner for Runner {
             delegation,
             agents: resources,
             control,
+            recording: Default::default(),
             spawner,
             clock,
             tracer: env.tracer.clone(),
@@ -414,16 +422,22 @@ impl Runner {
             .transpose()
             .map_err(|error| Invalid(error.to_string()))?
             .flatten();
+        let recording =
+            request.output.as_ref().and_then(|port| port.start_recording(request.record));
         // What the turn's runs record under: a live turn's own, on a session another started.
-        let cx = self.tracer.root().in_request(run);
+        let mut cx = self.tracer.root().in_request(run);
+        if let Some(handle) = &recording {
+            cx = handle.context(cx);
+            let _ = self.recording.set(Arc::downgrade(handle));
+        }
         let (updates, control) = if let Some(active) = active {
             let port =
                 (active.as_ref() as &dyn std::any::Any).downcast_ref::<CommandPort>().ok_or_else(
                     || Invalid("the live binding has a different native execution owner".into()),
                 )?;
-            live::attach(port, request, agents, self.clock.clone(), output, cx)?
+            live::attach(port, request, agents, self.clock.clone(), output, cx, recording)?
         } else {
-            start(self, spawner, agents, request, output, cx)?
+            start(self, spawner, agents, request, output, cx, recording)?
         };
         *current = Some(control);
         Ok(updates)
@@ -437,6 +451,7 @@ fn start(
     request: TextSessionRequest,
     output_target: Option<crate::agent_run::output::Target>,
     cx: crate::telemetry::Cx,
+    mut recording: Option<Arc<dyn RunRecording>>,
 ) -> Result<(Updates, Control), Invalid> {
     let clock = runner.clock.clone();
     let ChatItem::Message(message) = request.message.clone() else {
@@ -526,6 +541,7 @@ fn start(
         sink.bind_commands(Arc::downgrade(&bound_commands))
             .map_err(|error| Invalid(error.to_string()))?;
     }
+
     let live_requests = live_origin
         .as_ref()
         .map(|origin| {
@@ -533,6 +549,7 @@ fn start(
                 origin.request_id.clone(),
                 live::LiveRequest {
                     cx: cx.clone(),
+                    recording: recording.take(),
                     output: output_target.clone(),
                     request: request.clone(),
                     agents: agents.clone(),
@@ -571,6 +588,7 @@ fn start(
         request,
         clock: clock.clone(),
         cx,
+        recording,
         spawner: spawner.clone(),
         events_tx,
         progress: progress.clone(),

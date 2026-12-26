@@ -57,7 +57,7 @@ from .session_owner import SessionJobInfo
 from .session_wire import DefaultModelPlan, ExceededTurnReply
 from .stream_info import StreamInfo
 from .stt import SpeechEvent
-from .telemetry import RecordingOptions, ReportJob, SessionReport, SpanContext
+from .telemetry import RecordingOptions, RecordingRequest, ReportJob, SessionReport, SpanContext
 from .tool_context import RawFunctionDescription
 from .tool_options import ToolSpec
 from .tool_report import ToolReport
@@ -1011,8 +1011,12 @@ class _core_SessionOwner:
         min_consecutive_speech_delay: NotGivenOr[float] = ...,
         expressive: NotGivenOr[bool | ExpressiveOptions | None] = ...,
         keyterms: NotGivenOr[Sequence[str]] = ...,
+        record: NotGivenOr[RecordingRequest] = ...,
     ) -> None:
-        """`update_options(..)`: change only the supplied settings. A replaced `stt`, `tts` or `vad`
+        """``record`` changes Cloud uploads. Audio and transcript uploads cover the entire
+        session, including intervals when upload was disabled. Local audio capture
+        continues regardless of this setting. Trace admission changes immediately.
+        Change only the supplied settings. A replaced `stt`, `tts` or `vad`
         is installed in place on a running session, without restarting the call or interrupting
         speech; a setting an `override_options` layer holds takes the new value once the layer is
         released. `turn_handling` merges by key over the session's, nested groups included; its

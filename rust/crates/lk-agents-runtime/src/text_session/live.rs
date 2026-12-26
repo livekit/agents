@@ -58,6 +58,7 @@ pub(crate) struct LiveControl {
 }
 
 pub(crate) struct LiveInput {
+    recording: Option<Arc<dyn RunRecording>>,
     pub output: Option<crate::agent_run::output::Target>,
     /// The turn's own context: its runs' thread and channel, not the session's first turn's.
     pub cx: telemetry::Cx,
@@ -67,6 +68,7 @@ pub(crate) struct LiveInput {
 }
 
 pub(super) struct LiveRequest {
+    pub recording: Option<Arc<dyn RunRecording>>,
     pub output: Option<crate::agent_run::output::Target>,
     pub cx: telemetry::Cx,
     pub request: TextSessionRequest,
@@ -118,7 +120,7 @@ impl Driver {
         input: LiveInput,
         effects: &mut VecDeque<SessionEffect>,
     ) {
-        let LiveInput { request, agents, updates, output, cx } = input;
+        let LiveInput { request, agents, updates, output, cx, recording } = input;
         let result = (|| {
             let sink = request.session_sink.as_ref().ok_or_else(|| {
                 StorageError::Invalid("a live turn requires its explicit session binding".into())
@@ -150,7 +152,7 @@ impl Driver {
             Ok((origin, next)) => {
                 self.live_requests.insert(
                     origin.request_id,
-                    LiveRequest { request, agents, updates, output, cx },
+                    LiveRequest { request, agents, updates, output, cx, recording },
                 );
                 effects.extend(next);
             }
@@ -200,7 +202,7 @@ impl Driver {
             Err(error) => self.provider_failure(invocation.as_deref(), error),
             Ok(_) => None,
         };
-        let Some(request) = self.live_requests.get(&origin.request_id) else {
+        let Some(request) = self.live_requests.get_mut(&origin.request_id) else {
             return self.session.handle(
                 SessionEvent::PersistenceFailed(StorageError::Invalid(
                     "a live result lost its admitted request owner".into(),
@@ -214,6 +216,9 @@ impl Driver {
             && let Err(error) = sink.stage_voice(turn.state.clone())
         {
             return self.session.handle(SessionEvent::PersistenceFailed(error), self.clock.now());
+        }
+        if working && let (Some(recording), Ok(turn)) = (&request.recording, result.as_ref()) {
+            recording.progress(&turn.result);
         }
         let update = if !working {
             Some(match result.as_ref() {
@@ -246,6 +251,11 @@ impl Driver {
             }
         };
         if let Some(update) = update {
+            if let (Some(recording), TextSessionUpdate::Finished(settled)) =
+                (request.recording.take(), &update)
+            {
+                recording.finish_run(&settled.turn.result);
+            }
             request.updates.send(update).await;
         }
         let (done, receipt) = signal::once();
@@ -269,12 +279,13 @@ pub(super) fn attach(
     clock: Arc<dyn Clock>,
     output: Option<crate::agent_run::output::Target>,
     cx: telemetry::Cx,
+    recording: Option<Arc<dyn RunRecording>>,
 ) -> Result<(runner::Updates, runner::Control), Invalid> {
     let live = port.live.as_ref().ok_or_else(|| {
         Invalid("this active conversation does not accept live endpoint turns".into())
     })?;
     let (updates, receiver) = lk_agents_net::outbox::outbox(UPDATE_QUEUE);
-    port.enqueue_live(LiveInput { request, agents, updates, output, cx })
+    port.enqueue_live(LiveInput { request, agents, updates, output, cx, recording })
         .map_err(|error| Invalid(error.to_string()))?;
     Ok((
         runner::Updates {

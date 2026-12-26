@@ -245,6 +245,18 @@ impl lk_agents_abi::telemetry::host::Telemetry for Telemetry {
         Ok(())
     }
 
+    fn _core_telemetry_record_log(
+        job: String,
+        record: lk_agents_abi::cli::LogRecord,
+        span: Option<SpanContext>,
+    ) {
+        use lk_agents_abi::telemetry::record::{Record, RecordSink as _};
+        if let Some(exporter) = lk_agents_net::export::exporter() {
+            let log = lk_agents_net::export::host::process_log(&JobKey(job), record, span);
+            exporter.record(Record::ProcessLog(log));
+        }
+    }
+
     fn _core_telemetry_export(span: EndedSpan, job: Option<String>) {
         lk_agents_net::export::host::record_ended(PROCESS.tracer.clone(), span, job);
     }

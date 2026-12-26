@@ -31,43 +31,7 @@ pub(crate) use lk_agents_net::export::otlp::CloudRecording;
 pub(crate) use lk_agents_net::export::session_report::{self, ReportOutputs};
 pub(crate) use lk_agents_telemetry::{Cx, ScopedSpan, SpanContext, SpanEnd, end, event, start};
 
-/// Normalize the host record once. Each destination filters its own copy at export.
-pub(crate) fn process_log(
-    job: &JobKey,
-    mut record: lk_agents_abi::cli::LogRecord,
-    span: Option<SpanContext>,
-) -> lk_agents_abi::telemetry::record::LogRecord {
-    use lk_agents_abi::telemetry::{decl::json, record::LogRecord, semconv::otel};
-    let severity_number = match record.level.as_str() {
-        "TRACE" => 1,
-        "DEBUG" => 5,
-        "INFO" => 9,
-        "WARNING" | "WARN" => 13,
-        "ERROR" => 17,
-        "CRITICAL" | "FATAL" => 21,
-        _ => 0,
-    };
-    if let Some(trace) = record.exception {
-        record.fields.insert(otel::EXCEPTION_STACKTRACE.into(), trace.into());
-    }
-    if let Some(pid) = record.process_id {
-        record.fields.insert("process.pid".into(), pid.into());
-    }
-    LogRecord {
-        scope: record.logger.into(),
-        body: record.message.into(),
-        time_unix_nanos: nanos(record.timestamp),
-        severity_number,
-        severity_text: record.level.into(),
-        attributes: record
-            .fields
-            .into_iter()
-            .filter_map(|(k, v)| Some((k.into(), json(&v)?)))
-            .collect(),
-        span: span.and_then(SpanContext::valid),
-        job: Some(job.clone()),
-    }
-}
+pub(crate) use lk_agents_net::export::host::process_log;
 
 /// The job the exporter's registry knows, from its dispatch.
 pub(crate) struct Job {

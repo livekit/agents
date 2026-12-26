@@ -246,6 +246,8 @@ pub struct TextSessionAgent {
 #[derive(Clone)]
 pub struct TextSessionRequest {
     #[host(default = None)]
+    pub record: Option<crate::telemetry::report::RecordingRequest>,
+    #[host(default = None)]
     pub output: Option<Arc<dyn crate::a2a::turn::HandlerPort>>,
     #[host(default = None)]
     pub session_sink: Option<Arc<dyn SessionStateSink>>,
@@ -341,6 +343,10 @@ pub trait TextSessionRunner: Send + Sync + Sized + 'static {
         max_depth: usize,
         #[host(default = None)] delegation: Option<crate::delegation::DelegationOptions>,
     ) -> Result<Self, Invalid>;
+
+    /// Update the current run's Cloud recording settings.
+    #[host(call)]
+    fn update_recording(&self, record: crate::telemetry::report::RecordingRequest);
 
     /// Runs the one request a runner serves; a second is refused.
     #[host(call)]

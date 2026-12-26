@@ -39,7 +39,7 @@ from . import _core, _hosted_logs, telemetry
 from ._generated import semconv
 from ._generated.job_records import JobExecutorType as JobExecutorType
 from ._generated.public_job import *  # noqa: F403
-from ._generated.telemetry import ReportJob, SessionReport as SessionReport
+from ._generated.telemetry import RecordingRequest, ReportJob, SessionReport as SessionReport
 from ._generated.types import ATTRIBUTE_SIMULATOR_DISPATCH
 from .http import client as http_client
 from .log import _add_global_log_fields, _add_log_scope, logger
@@ -174,10 +174,7 @@ class _JobLogHandler(logging.Handler):
             return
 
         try:
-            normalized = cli._log_record(record, self.formatter or logging.Formatter())
-            if record.exc_info and (error := record.exc_info[1]) is not None:
-                normalized.fields["exception.message"] = str(error)
-            normalized.fields.pop("room", None)  # The exporter stamps lk.pii.room_name.
+            normalized = cli._job_log_record(record, self.formatter or logging.Formatter())
             self.ctx._run.record_log(normalized, telemetry._current())
         except Exception:
             self.handleError(record)
@@ -230,10 +227,12 @@ class JobContext:
         room: rtc.Room,
         run: _core.JobRun,
         server_env: dict[str, str],
+        record: RecordingRequest | None = None,
     ) -> None:
         self._proc = proc
         # A job thread reads options given to AgentServer in code only from here.
         self._server_env = server_env
+        self._record = record
         self._info = info
         self._room = room
         self._run = run
@@ -292,11 +291,18 @@ class JobContext:
             if kept is not None:
                 logger.info(f"session recording saved to {Path(kept).resolve()}")
 
+    def _early_log_options(self) -> tuple[bool, bool]:
+        # Only used if the job exits before a primary session chooses its options.
+        return (
+            self.job.enable_recording and (self._record is None or self._record.logs is not False),
+            self.job.enable_redaction
+            or (self._record is not None and self._record.redaction is True),
+        )
+
     def _close_hosted_output(self) -> None:
         if self._hosted_output is not None:
-            self._hosted_output.decide(
-                logs=self.job.enable_recording, redaction=self.job.enable_redaction
-            )
+            logs, redaction = self._early_log_options()
+            self._hosted_output.decide(logs=logs, redaction=redaction)
             self._hosted_output.close()
             self._hosted_output = None
 

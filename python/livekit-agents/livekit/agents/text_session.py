@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import weakref
 from dataclasses import replace
 from typing import Any, Generic
 
@@ -9,7 +10,9 @@ from . import _core, llm, utils
 from ._generated import public_text_session as _public, text_session as records
 from ._generated.delegation import DelegationOptions
 from ._generated.public_text_session import *  # noqa: F403
+from ._generated.recording_options import RecordingOptions
 from ._generated.run_result import Output_T
+from ._recording import recording_request
 from .storage.session_state import BoundContext
 from .types import DEFAULT_API_CONNECT_OPTIONS
 from .voice import Agent, AgentRetries, _BindingContextVar, _LocalAgentTool
@@ -19,16 +22,42 @@ from .voice.run_result import RunResult, RunStream, _Started
 
 
 class TextSession(Generic[Context_T, Output_T]):
+    """A text conversation. In an A2A handler, ``record`` overrides the server's Cloud
+    recording settings for each run. Standalone runs have no Cloud recording target.
+    """
+
     def __init__(
         self,
         *,
         agent: Agent[Context_T, Output_T],
         max_depth: int = 8,
+        record: bool | RecordingOptions | None = None,
         delegation: DelegationOptions | None = None,
     ) -> None:
+        self._record = recording_request(record)
+        self._active: weakref.WeakSet[_TextRun[Any]] = weakref.WeakSet()
         self._agent = agent
         self._max_depth = max_depth
         self._delegation = delegation
+
+    def update_options(self, *, record: bool | RecordingOptions) -> None:
+        """Change Cloud recording for active and future A2A runs.
+
+        The final transcript setting covers the whole turn and its report chat items.
+        Trace changes apply as spans end. Redaction is fixed at startup.
+        """
+        patch = recording_request(record)
+        if patch.redaction is not None:
+            raise ValueError("redaction is fixed at startup")
+        if self._record is None or isinstance(record, bool):
+            self._record = replace(
+                patch, redaction=self._record.redaction if self._record else None
+            )
+        else:
+            self._record = replace(self._record, **record)
+        for run in self._active:
+            if isinstance(run.runner, _core.TextSessionRunner):
+                run.runner.update_recording(patch)
 
     async def run(
         self,
@@ -130,8 +159,10 @@ class TextSession(Generic[Context_T, Output_T]):
                 )
                 for run in runs.values():
                     run.runner = runner
+                self._active.add(frames[0])
                 runner.run_stream(
                     records.TextSessionRequest(
+                        record=self._record,
                         output=hooks.output if hooks is not None else None,
                         session_sink=binding._native if binding is not None else None,
                         session_id=utils.shortuuid("session_"),

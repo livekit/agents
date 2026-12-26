@@ -411,6 +411,7 @@ async fn restart_with_input(
             .unwrap();
     let mut updates = runner
         .run(TextSessionRequest {
+            record: None,
             output: None,
             session_sink: Some(binding.clone()),
             session_id: "conversation".into(),

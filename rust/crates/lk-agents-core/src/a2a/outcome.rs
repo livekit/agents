@@ -228,6 +228,19 @@ pub fn settle(s: Settle<'_>) -> Result<Settlement, StorageError> {
     Ok(settled.completed(answer, output, patch, s.ids.artifact))
 }
 
+/// A transport status or failure is not an assistant reply.
+pub fn direct_reply(
+    output: Option<&Value>,
+    failed: bool,
+    status: bool,
+    interrupted: bool,
+) -> Option<&str> {
+    if failed || status || interrupted {
+        return None;
+    }
+    output.and_then(Value::as_str).filter(|text| !text.is_empty())
+}
+
 /// The runs' new items, else the batch's user message and a text answer no run stored.
 fn history_edits(
     out: &HandlerOutput,
@@ -254,12 +267,12 @@ fn history_edits(
     }
     let user = ItemRow { message_id: Some(last.message_id.clone()), ..user_message };
     let mut edits = vec![HistoryEdit::Add { item: user, message_id: None }];
-    if let Some(text) = out.output.as_ref().and_then(Value::as_str)
-        && !text.is_empty()
-        && out.error.is_none()
-        && out.status.is_none()
-        && !out.interrupted
-    {
+    if let Some(text) = direct_reply(
+        out.output.as_ref(),
+        out.error.is_some(),
+        out.status.is_some(),
+        out.interrupted,
+    ) {
         let at = now + ITEM_ORDER_STEP;
         let item = chat_message(ChatRole::Assistant, vec![text.to_owned()], at, assistant_item);
         edits.push(HistoryEdit::Add { item, message_id: None });

@@ -269,7 +269,7 @@ fn recording_options_decide_the_outputs() {
         (RecordingOptions { transcript: false, ..Default::default() }, true, false, false, true),
         (RecordingOptions { traces: true, ..off }, true, false, false, false),
         (off, false, false, false, false),
-        (RecordingOptions { redaction: true, ..off }, false, false, true, false),
+        (RecordingOptions { redaction: true, ..off }, false, false, false, false),
         (RecordingOptions { redaction: true, ..Default::default() }, true, true, true, true),
     ];
     for (options, summary, items, transcript, audio) in cases {
@@ -295,7 +295,7 @@ fn recording_options_decide_the_outputs() {
 // Catches: a redacted session that records no transcript leaving Cloud nothing to rebuild the
 // transcript (and mute the audio) from.
 #[test]
-fn a_redacted_session_always_uploads_chat_history() {
+fn redacted_audio_requires_chat_history() {
     let options = RecordingOptions { transcript: false, redaction: true, ..Default::default() };
     let upload = upload(&report(), &options, true, &CloudAgent::default()).unwrap();
     let history: Value = serde_json::from_str(upload.chat_history.as_ref().unwrap()).unwrap();

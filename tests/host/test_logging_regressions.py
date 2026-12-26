@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Literal
@@ -236,6 +237,36 @@ def test_only_successful_hosted_handoff_disables_cloud_log_export(
     assert hosted.logs_handed_off() == available
     assert handoff.exists() == available
     assert (os.environ.pop("LIVEKIT_HOSTED_LOGS_HANDED_OFF", None) == "1") == available
+
+
+def test_hosted_process_switches_files_without_exporting_private_intervals(tmp_path: Path) -> None:
+    # Exercise the actual stdout and stderr descriptors outside the pytest process.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from livekit.agents import _hosted_logs as hosted
+
+path = hosted._new_job_file(sys.argv[1], "AJ_test")
+assert hosted._dup_onto_std(path)
+output = hosted._ProcessOutput(path, "AJ_test", {}, redaction=False)
+output.decide(logs=False, redaction=False)
+print("before")
+output.update_logs(True)
+print("first")
+output.update_logs(False)
+print("private", file=sys.stderr)
+output.update_logs(True)
+print("second", file=sys.stderr)
+""",
+            str(tmp_path),
+        ],
+        check=True,
+    )
+    assert (tmp_path / "job-AJ_test.export.log").read_text().splitlines() == ["first", "second"]
+    assert (tmp_path / "job-AJ_test.private.log").read_text().splitlines() == ["before", "private"]
 
 
 @pytest.mark.parametrize(

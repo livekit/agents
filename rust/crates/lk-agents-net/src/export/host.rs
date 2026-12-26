@@ -11,6 +11,44 @@ use serde_json::Value;
 use crate::env::ProcessEnv;
 use lk_agents_telemetry::Tracer;
 
+/// Normalize the host record once. Each destination filters its own copy at export.
+pub fn process_log(
+    job: &JobKey,
+    mut record: lk_agents_abi::cli::LogRecord,
+    span: Option<SpanContext>,
+) -> lk_agents_abi::telemetry::record::LogRecord {
+    use lk_agents_abi::telemetry::{record::LogRecord, semconv::otel};
+    let severity_number = match record.level.as_str() {
+        "TRACE" => 1,
+        "DEBUG" => 5,
+        "INFO" => 9,
+        "WARNING" | "WARN" => 13,
+        "ERROR" => 17,
+        "CRITICAL" | "FATAL" => 21,
+        _ => 0,
+    };
+    if let Some(trace) = record.exception {
+        record.fields.insert(otel::EXCEPTION_STACKTRACE.into(), trace.into());
+    }
+    if let Some(pid) = record.process_id {
+        record.fields.insert("process.pid".into(), pid.into());
+    }
+    LogRecord {
+        scope: record.logger.into(),
+        body: record.message.into(),
+        time_unix_nanos: (record.timestamp * 1e9) as u64,
+        severity_number,
+        severity_text: record.level.into(),
+        attributes: record
+            .fields
+            .into_iter()
+            .filter_map(|(k, v)| Some((k.into(), json(&v)?)))
+            .collect(),
+        span: span.and_then(SpanContext::valid),
+        job: Some(job.clone()),
+    }
+}
+
 pub struct HostSpan {
     tracer: Tracer,
     context: SpanContext,

@@ -15,10 +15,12 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .a2a_card import EndpointDescriptor
     from .storage_options import TurnOptions
+    from .telemetry import RecordingRequest
 
 
 @dataclass(kw_only=True, slots=True)
 class DoorConfig:
+    record: RecordingRequest | None = None
     partition_key: str
     holder: str
     endpoint: EndpointDescriptor

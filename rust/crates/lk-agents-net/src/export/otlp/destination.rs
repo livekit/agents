@@ -200,6 +200,35 @@ impl State {
         job.decision = Decision::Recording(recording);
     }
 
+    /// Disabling a signal discards unsent data. A project refusal remains final.
+    pub fn update_job(
+        &mut self,
+        key: &JobKey,
+        options: &lk_agents_abi::telemetry::report::RecordingOptions,
+        hosted: bool,
+        now: u64,
+    ) {
+        let Some(job) = self.jobs.get_mut(key) else { return };
+        let Decision::Recording(recording) = &mut job.decision else { return };
+        recording.traces = options.traces;
+        recording.logs = options.recording_enabled();
+        recording.process_logs = options.logs && !hosted;
+        recording.metrics = options.recording_enabled();
+        if !recording.traces {
+            for (_, bytes) in job.spans.drain(..) {
+                self.cloud_usage.release(bytes);
+            }
+        }
+        if !recording.process_logs {
+            for (_, bytes) in job.logs.drain(..) {
+                self.cloud_usage.release(bytes);
+            }
+        }
+        if !recording.metrics {
+            job.metrics = Aggregator::new(super::config::Temporality::Delta, now);
+        }
+    }
+
     /// Stops a job's Cloud export after the project refused it.
     pub fn disable_job(&mut self, key: &JobKey) {
         if let Some(job) = self.jobs.get_mut(key) {

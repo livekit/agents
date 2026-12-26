@@ -42,6 +42,25 @@ pub struct Configuration {
 }
 
 impl Configuration {
+    /// A2A has no dispatched job from which to obtain a scoped telemetry token.
+    pub fn text_recording_target(&self) -> Option<(telemetry::CloudEndpoint, String)> {
+        let settings = self.get();
+        if settings.api_key.is_empty() || settings.api_secret.is_empty() {
+            return None;
+        }
+        let configured = std::env::var("LIVEKIT_OBSERVABILITY_URL").ok();
+        let base_url =
+            lk_agents_net::strings::observability_url(&settings.ws_url, configured.as_deref())?;
+        Some((
+            telemetry::CloudEndpoint {
+                base_url,
+                api_key: settings.api_key.clone(),
+                api_secret: settings.api_secret.clone(),
+            },
+            settings.version.clone(),
+        ))
+    }
+
     fn get(&self) -> MutexGuard<'_, ServerSettings> {
         self.settings.lock()
     }

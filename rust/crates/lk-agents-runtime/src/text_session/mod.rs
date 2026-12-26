@@ -26,6 +26,7 @@ use crate::agent_run::RunSetup;
 use crate::agent_run::execution::{Execution, Report, Reporter};
 use crate::session::{CommandPort, SessionCommand};
 use crate::telemetry;
+use lk_agents_abi::a2a::turn::RunRecording;
 
 const UPDATE_QUEUE: usize = 16;
 
@@ -75,6 +76,7 @@ pub(super) struct Driver {
     clock: Arc<dyn Clock>,
     /// Where the invocations' `agent_run` spans open.
     cx: telemetry::Cx,
+    recording: Option<Arc<dyn RunRecording>>,
     spawner: Arc<dyn Spawner>,
     events_tx: mpsc::Sender<(String, Report)>,
     progress: crate::agent_run::Progress,
@@ -588,6 +590,9 @@ impl Driver {
         self.routing.take();
         self.pending.clear();
         self.releases.clear();
+        if let (Some(recording), Ok(turn)) = (self.recording.take(), &result) {
+            recording.finish_run(&turn.result);
+        }
         let update = match result {
             Ok(turn) => TextSessionUpdate::Finished(Box::new(TextSessionSettled {
                 turn,

@@ -78,6 +78,14 @@ def _dispatch(server: AgentServer, args: CliArgs) -> int:
 _RECORD_ATTRIBUTES = frozenset(logging.makeLogRecord({}).__dict__) | {"asctime", "message"}
 
 
+def _job_log_record(record: logging.LogRecord, formatter: logging.Formatter) -> LogRecord:
+    normalized = _log_record(record, formatter)
+    if record.exc_info and (error := record.exc_info[1]) is not None:
+        normalized.fields["exception.message"] = str(error)
+    normalized.fields.pop("room", None)  # The exporter stamps lk.pii.room_name.
+    return normalized
+
+
 def _log_record(record: logging.LogRecord, formatter: logging.Formatter) -> LogRecord:
     fields = {
         key: _lenient(value)

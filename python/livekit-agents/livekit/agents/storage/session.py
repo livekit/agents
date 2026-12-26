@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextvars
 import inspect
+import logging
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from typing import cast
@@ -66,6 +68,28 @@ class A2ASessionContext:
             await self._reports.token(text)
 
         return "".join(parts)
+
+
+class _TurnLogHandler(logging.Handler):
+    """Only forward logs from this context's handler or one of its run callbacks."""
+
+    active = contextvars.ContextVar["_TurnLogHandler | None"]("turn_log_handler", default=None)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return self.active.get() is self and not getattr(record, "telemetry_export", False)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        from .. import cli, telemetry
+        from ..voice.agent_run import _run_hooks
+
+        job = telemetry._recording_job.get()
+        if job is None or _run_hooks.get() is None:
+            return
+        try:
+            normalized = cli._job_log_record(record, self.formatter or logging.Formatter())
+            _core._core_telemetry_record_log(job, normalized, telemetry._current())
+        except Exception:
+            self.handleError(record)
 
 
 class _TurnHost:

@@ -7,6 +7,7 @@ import multiprocessing
 from collections.abc import Awaitable, Callable
 
 from livekit.agents import JobContext, _core
+from livekit.agents._generated.telemetry import RecordingRequest
 from livekit.agents.ipc import JobLauncher, JobRunnerOptions
 from livekit.agents.job import JobAcceptArguments, RunningJobInfo
 from livekit.agents.storage import Storage
@@ -22,11 +23,13 @@ def job_runner(
     env: dict[str, str] | None = None,
     thread: bool = True,
     storage: Storage | None = None,
+    record: RecordingRequest | None = None,
 ) -> _core.JobSupervisor:
     """A runner that hosts one job at a time in a thread (or a process) of its own; ``env`` is
     the server's LiveKit settings the job uses over the process environment."""
     launcher = JobLauncher(
         job_entrypoint_fnc=entrypoint,
+        record=record,
         storage=storage,
         mp_ctx=None if thread else multiprocessing.get_context("spawn"),
         session_end_fnc=session_end,

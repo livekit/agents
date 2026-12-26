@@ -75,6 +75,18 @@ impl TextSessionRunner {
         ::pyo3::PyResult::Ok(TextSessionRunner(::std::sync::Arc::new(out)))
     }
 
+    /// Update the current run's Cloud recording settings.
+    #[pyo3(signature = (record))]
+    fn update_recording(&self, py: Python<'_>, record: Bound<'_, PyAny>) -> PyResult<()> {
+        crate::py_calls::check_pid()?;
+        let record =
+            crate::generated::records::telemetry::recording_request_from_py(record.as_any())?;
+        crate::py_calls::detached(py, || {
+            <TextSessionRunnerImpl as ::lk_agents_abi::text_session::TextSessionRunner>::update_recording(&self.0, record)
+        });
+        Ok(())
+    }
+
     /// Runs the one request a runner serves; a second is refused.
     #[pyo3(signature = (request))]
     fn run(&self, py: Python<'_>, request: Bound<'_, PyAny>) -> PyResult<TextSessionUpdates> {

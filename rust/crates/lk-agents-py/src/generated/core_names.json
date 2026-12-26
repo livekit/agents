@@ -198,6 +198,7 @@
     "_core_room_track_unsubscribed",
     "_core_telemetry_export",
     "_core_telemetry_install",
+    "_core_telemetry_record_log",
     "_core_telemetry_shutdown",
     "_core_token_usage_total",
     "_core_unauthenticated_principal",

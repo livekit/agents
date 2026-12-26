@@ -99,6 +99,7 @@ fn door(store: &Store, host: Arc<dyn TurnHost>) -> Door {
 
 fn config() -> DoorConfig {
     DoorConfig {
+        record: None,
         partition_key: "desk".into(),
         holder: "door-worker".into(),
         endpoint: EndpointDescriptor {
@@ -745,4 +746,30 @@ fn handler_and_payload_capacity_recover_when_operations_finish() {
     drop(second);
     assert_eq!(admission.budget.lock().handlers, 0);
     assert_eq!(admission.budget.lock().bytes, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_for_a_report_past_the_door_cleanup_deadline() {
+    let store = Backend::Sqlite.store(Default::default()).await;
+    let mut door = door(&store, Arc::new(Host));
+    let target = Arc::new(crate::a2a::recording::Target {
+        cloud: lk_agents_net::export::otlp::CloudEndpoint {
+            base_url: "http://localhost".into(),
+            api_key: "test".into(),
+            api_secret: "test".into(),
+        },
+        defaults: None,
+        version: String::new(),
+        tasks: Arc::default(),
+        clock: door.inner.clock.clone(),
+        spawner: door.spawner.clone(),
+    });
+    Arc::get_mut(&mut door.inner).unwrap().recording = Some(target.clone());
+    let slow = lk_agents_abi::HOST_TEARDOWN_TIMEOUT + Duration::from_secs(1);
+    target.tasks.spawn(&*target.spawner, "slow report", async move {
+        tokio::time::sleep(slow).await;
+    });
+    door.aclose().await;
+    assert!(target.tasks.is_empty());
+    store.close().await;
 }

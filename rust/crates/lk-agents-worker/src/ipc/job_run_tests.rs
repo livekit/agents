@@ -82,6 +82,9 @@ impl JobTask for Entrypoint {
 }
 
 impl JobProcess for Host {
+    fn update_hosted_logs(&self, _: bool) -> Result<(), HostError> {
+        Ok(())
+    }
     fn ping(&self, _cx: &lk_agents_abi::telemetry::Cx) -> BoxFuture<'_, Result<(), HostError>> {
         Box::pin(async { Ok(()) })
     }
@@ -376,6 +379,9 @@ impl lk_agents_abi::worker::ipc_host::ChildInitialize for JobThread {
 }
 
 impl JobProcess for JobThread {
+    fn update_hosted_logs(&self, _: bool) -> Result<(), HostError> {
+        Ok(())
+    }
     fn ping(&self, _cx: &lk_agents_abi::telemetry::Cx) -> BoxFuture<'_, Result<(), HostError>> {
         Box::pin(async { Ok(()) })
     }
@@ -630,7 +636,7 @@ async fn a_token_mode_job_waits_for_its_parent_and_a_cancelled_run_removes_its_t
         assigned_at: None,
         launched_at: 0.0,
     };
-    run.start_trace(StartJob { info, traceparent: None }, None);
+    run.start_trace(StartJob { info, traceparent: None }, None, true, false);
     let key = run.job().unwrap();
     let run = Arc::new(run);
     let running = tokio::spawn({

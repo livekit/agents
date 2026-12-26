@@ -795,18 +795,24 @@ impl JobRun {
 
     /// Opens the job's root span for the job the parent handed over, before its run starts;
     /// `thread` is the call's resolved thread, its `gen_ai.conversation.id`.
-    #[pyo3(signature = (job, thread))]
+    #[pyo3(signature = (job, thread, early_logs, early_redaction))]
     fn start_trace(
         &self,
         py: Python<'_>,
         job: Bound<'_, PyAny>,
         thread: ::std::option::Option<::std::string::String>,
+        early_logs: bool,
+        early_redaction: bool,
     ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
         let job = crate::generated::records::worker_ipc::start_job_from_py(job.as_any())?;
         crate::py_calls::detached(py, || {
             <JobRunImpl as ::lk_agents_abi::worker::ipc_host::JobRun>::start_trace(
-                &self.0, job, thread,
+                &self.0,
+                job,
+                thread,
+                early_logs,
+                early_redaction,
             )
         });
         Ok(())
@@ -3008,6 +3014,45 @@ impl JobProcessProxy {
 }
 
 impl ::lk_agents_abi::worker::ipc_host::JobProcess for JobProcessProxy {
+    fn update_hosted_logs(
+        &self,
+        enabled: bool,
+    ) -> ::std::result::Result<(), ::lk_agents_abi::errors::HostError> {
+        let host = ::std::clone::Clone::clone(&self.host);
+        let enabled_arg = enabled;
+        let out = ::lk_agents_runtime::host::call_now(
+            &crate::py_calls::Entry,
+            ::std::boxed::Box::new(move |py| {
+                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 1] =
+                    [::pyo3::IntoPyObjectExt::into_bound_py_any(enabled_arg, py)?];
+                Ok((
+                    host.bind(py)?.getattr("_core_update_hosted_logs")?,
+                    ::pyo3::types::PyTuple::new(py, args)?,
+                    None,
+                ))
+            }),
+        );
+        ::pyo3::Python::attach(|py| {
+            let out = match out {
+                Ok(out) => out,
+                Err(e) => {
+                    return Err(<::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(py, &e));
+                }
+            };
+            let o = out.value.bind(py);
+            let () = ({
+                let _ = o;
+                ::pyo3::PyResult::Ok(())
+            })
+            .map_err(|e| {
+                <::lk_agents_abi::errors::HostError as crate::py_errors::FromHostErr>::from_host(
+                    py, &e,
+                )
+            })?;
+            Ok(())
+        })
+    }
+
     fn ping(
         &self,
         cx: &::lk_agents_abi::telemetry::Cx,

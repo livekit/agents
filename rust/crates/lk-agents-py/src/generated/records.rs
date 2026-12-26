@@ -1256,6 +1256,13 @@ pub mod a2a_door {
             return Err(super::not_a(obj, "DoorConfig"));
         }
         Ok(::lk_agents_abi::a2a::door::DoorConfig {
+            record: crate::py_values::attr_with(obj, "DoorConfig", "record", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (crate::generated::records::telemetry::recording_request_from_py(v)).map(Some)
+                }
+            })?,
             partition_key: crate::py_values::attr_with(obj, "DoorConfig", "partition_key", |v| {
                 v.extract::<::std::string::String>()
             })?,
@@ -1275,9 +1282,21 @@ pub mod a2a_door {
         py: Python<'py>,
         value: ::lk_agents_abi::a2a::door::DoorConfig,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let ::lk_agents_abi::a2a::door::DoorConfig { partition_key, holder, endpoint, options } =
-            value;
+        let ::lk_agents_abi::a2a::door::DoorConfig {
+            record,
+            partition_key,
+            holder,
+            endpoint,
+            options,
+        } = value;
         let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item(
+            "record",
+            match record {
+                None => py.None().into_bound(py),
+                Some(x) => crate::generated::records::telemetry::recording_request_to_py(py, x)?,
+            },
+        )?;
         kwargs.set_item(
             "partition_key",
             ::pyo3::IntoPyObjectExt::into_bound_py_any(partition_key, py)?,
@@ -23587,6 +23606,96 @@ pub mod telemetry {
     }
 
     // Declared in rust/crates/lk-agents-abi/src/telemetry/report/mod.rs.
+    static RECORDING_REQUEST: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
+        ::pyo3::sync::PyOnceLock::new();
+
+    pub fn recording_request_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::telemetry::report::RecordingRequest> {
+        let py = obj.py();
+        if !obj.is_instance(RECORDING_REQUEST.import(
+            py,
+            "livekit.agents._generated.telemetry",
+            "RecordingRequest",
+        )?)? {
+            return Err(super::not_a(obj, "RecordingRequest"));
+        }
+        Ok(::lk_agents_abi::telemetry::report::RecordingRequest {
+            audio: crate::py_values::attr_with(obj, "RecordingRequest", "audio", |v| {
+                if v.is_none() { Ok(None) } else { (v.extract::<bool>()).map(Some) }
+            })?,
+            traces: crate::py_values::attr_with(obj, "RecordingRequest", "traces", |v| {
+                if v.is_none() { Ok(None) } else { (v.extract::<bool>()).map(Some) }
+            })?,
+            logs: crate::py_values::attr_with(obj, "RecordingRequest", "logs", |v| {
+                if v.is_none() { Ok(None) } else { (v.extract::<bool>()).map(Some) }
+            })?,
+            transcript: crate::py_values::attr_with(obj, "RecordingRequest", "transcript", |v| {
+                if v.is_none() { Ok(None) } else { (v.extract::<bool>()).map(Some) }
+            })?,
+            redaction: crate::py_values::attr_with(obj, "RecordingRequest", "redaction", |v| {
+                if v.is_none() { Ok(None) } else { (v.extract::<bool>()).map(Some) }
+            })?,
+        })
+    }
+
+    pub fn recording_request_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::telemetry::report::RecordingRequest,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ::lk_agents_abi::telemetry::report::RecordingRequest {
+            audio,
+            traces,
+            logs,
+            transcript,
+            redaction,
+        } = value;
+        let kwargs = ::pyo3::types::PyDict::new(py);
+        kwargs.set_item(
+            "audio",
+            match audio {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        kwargs.set_item(
+            "traces",
+            match traces {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        kwargs.set_item(
+            "logs",
+            match logs {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        kwargs.set_item(
+            "transcript",
+            match transcript {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        kwargs.set_item(
+            "redaction",
+            match redaction {
+                None => py.None().into_bound(py),
+                Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+            },
+        )?;
+        crate::py_calls::call(
+            RECORDING_REQUEST
+                .import(py, "livekit.agents._generated.telemetry", "RecordingRequest")?
+                .as_any(),
+            (),
+            Some(&kwargs),
+        )
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/telemetry/report/mod.rs.
     static RECORDING_OPTIONS: ::pyo3::sync::PyOnceLock<Py<::pyo3::types::PyType>> =
         ::pyo3::sync::PyOnceLock::new();
 
@@ -24353,6 +24462,13 @@ pub mod text_session {
             return Err(super::not_a(obj, "TextSessionRequest"));
         }
         Ok(::lk_agents_abi::text_session::TextSessionRequest {
+            record: crate::py_values::attr_with(obj, "TextSessionRequest", "record", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (crate::generated::records::telemetry::recording_request_from_py(v)).map(Some)
+                }
+            })?,
             output: crate::py_values::attr_with(obj, "TextSessionRequest", "output", |v| {
                 if v.is_none() {
                     Ok(None)
@@ -29551,6 +29667,26 @@ pub mod voice_session {
             return Err(super::not_a(obj, "VoiceSessionArgs"));
         }
         Ok(::lk_agents_abi::voice::session::VoiceSessionArgs {
+            server_record: crate::py_values::attr_with(
+                obj,
+                "VoiceSessionArgs",
+                "server_record",
+                |v| {
+                    if v.is_none() {
+                        Ok(None)
+                    } else {
+                        (crate::generated::records::telemetry::recording_request_from_py(v))
+                            .map(Some)
+                    }
+                },
+            )?,
+            record: crate::py_values::attr_with(obj, "VoiceSessionArgs", "record", |v| {
+                if v.is_none() {
+                    Ok(None)
+                } else {
+                    (crate::generated::records::telemetry::recording_request_from_py(v)).map(Some)
+                }
+            })?,
             instructions: crate::py_values::attr_with(
                 obj,
                 "VoiceSessionArgs",

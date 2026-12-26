@@ -119,6 +119,14 @@ pub trait Telemetry {
     #[host(function)]
     fn _core_telemetry_export(span: EndedSpan, #[host(kw, default = None)] job: Option<String>);
 
+    /// Forwards a log emitted inside a host call to the recording `job` the call runs under.
+    #[host(function)]
+    fn _core_telemetry_record_log(
+        job: String,
+        record: crate::cli::LogRecord,
+        span: Option<SpanContext>,
+    );
+
     /// Whether model request and response messages and judge explanations are recorded.
     #[host(function, name = "set_capture_content", path = "livekit.agents.telemetry")]
     fn _core_set_capture_content(enabled: bool);

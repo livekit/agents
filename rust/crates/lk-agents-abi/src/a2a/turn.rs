@@ -96,10 +96,25 @@ pub enum TurnEvent {
     },
 }
 
+/// Cloud recording for a single run, including any live continuations.
+pub trait RunRecording: Send + Sync {
+    fn context(&self, root: crate::telemetry::Cx) -> crate::telemetry::Cx;
+    fn update(&self, request: crate::telemetry::report::RecordingRequest);
+    fn progress(&self, result: &crate::agent::run::RunResult);
+    fn finish_run(self: Arc<Self>, result: &crate::agent::run::RunResult);
+}
+
 /// The handler's side of one turn:
 /// what it reports, in the order it awaited each report.
 #[crate::host(native(refused = "expected a native handler turn"))]
 pub trait HandlerPort: std::any::Any + Send + Sync {
+    fn start_recording(
+        &self,
+        _request: Option<crate::telemetry::report::RecordingRequest>,
+    ) -> Option<Arc<dyn RunRecording>> {
+        None
+    }
+
     fn inbox_policy(&self) -> crate::a2a::options::Policy {
         crate::a2a::options::Policy::Queue
     }

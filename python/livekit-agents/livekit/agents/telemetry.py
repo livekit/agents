@@ -84,12 +84,17 @@ _log_scope = contextvars.ContextVar[tuple[str | None, str | None, str | None]](
 )
 _current_log_scope = _log_scope.get
 
+# The job a host call records for. Apart from the scope's job, which is a log field only: an A2A
+# run's logs go to that run's own recording.
+_recording_job = contextvars.ContextVar[str | None]("lk_recording_job", default=None)
+
 
 def _activate(
     span: SpanContext | None,
     thread: str | None = None,
     channel: str | None = None,
     job_id: str | None = None,
+    recording: str | None = None,
 ) -> None:
     # Never detached or reset: the copied context it runs in ends with the host call.
     if span is not None:
@@ -97,6 +102,9 @@ def _activate(
     if thread is not None or channel is not None or job_id is not None:
         current = _log_scope.get()
         _log_scope.set((thread or current[0], channel or current[1], job_id or current[2]))
+    # Stream pulls can carry just a child span. Keep the recording from the stream open.
+    if recording is not None:
+        _recording_job.set(recording)
 
 
 def _current() -> SpanContext:
