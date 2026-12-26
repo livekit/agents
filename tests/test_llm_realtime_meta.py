@@ -1081,6 +1081,21 @@ def test_schema_keeps_shared_fields_for_object_constant_fallback() -> None:
     }
 
 
+def test_schema_uses_first_non_null_type_for_fallback_branch() -> None:
+    schema = {
+        "properties": {"address": {"type": "string"}},
+        "oneOf": [
+            {"type": ["array", "object"], "items": {"type": "string"}},
+            {"type": "integer"},
+        ],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "array",
+        "items": {"type": "string"},
+    }
+
+
 def test_schema_keeps_scalar_branch_when_union_has_sibling_properties() -> None:
     address = {
         "type": "object",

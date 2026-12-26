@@ -201,9 +201,11 @@ def _select_union_branch(schema: dict[str, Any], option: dict[str, Any]) -> dict
     """Use one branch when the variants cannot be merged; keep shared object fields."""
     container_properties = schema.get("properties")
     option_type = option.get("type")
+    option_types = (
+        [t for t in option_type if t != "null"] if isinstance(option_type, list) else [option_type]
+    )
     option_is_object = (
-        option_type == "object"
-        or (isinstance(option_type, list) and "object" in option_type)
+        (bool(option_types) and option_types[0] == "object")
         or isinstance(option.get("properties"), dict)
         or isinstance(option.get("const"), dict)
     )
