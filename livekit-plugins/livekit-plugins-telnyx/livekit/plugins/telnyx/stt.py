@@ -29,6 +29,7 @@ from .common import NUM_CHANNELS, SAMPLE_RATE, STT_ENDPOINT, SessionManager, get
 from .log import logger
 
 TranscriptionEngine = Literal["telnyx", "google", "deepgram", "azure"]
+_NON_SPACED_LANGUAGES = {"zh", "yue", "ja", "th", "km", "lo", "my"}
 
 
 @dataclass
@@ -95,11 +96,21 @@ class STT(stt.STT):
                 stream.push_frame(frame)
             stream.end_input()
 
+            # Each final is a separate utterance and may lack a leading space.
+            use_spaces = resolved_language.language not in _NON_SPACED_LANGUAGES
             final_text = ""
             async for event in stream:
-                if event.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
-                    if event.alternatives:
-                        final_text += event.alternatives[0].text
+                if event.type != stt.SpeechEventType.FINAL_TRANSCRIPT or not event.alternatives:
+                    continue
+                text = event.alternatives[0].text
+                if (
+                    use_spaces
+                    and final_text
+                    and not final_text[-1].isspace()
+                    and text[:1].isalnum()
+                ):
+                    final_text += " "
+                final_text += text
 
             return stt.SpeechEvent(
                 type=stt.SpeechEventType.FINAL_TRANSCRIPT,
