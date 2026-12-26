@@ -449,9 +449,8 @@ async def test_c1_a_change_taken_before_the_tasks_first_result_decides_how_the_t
         # the tool reports nothing: the backend's model is still in it when the change arrives
         await call.say("Make it Saturday", changes=table)
         assert await table.received() == ["Find a table on Friday for six", "Make it Saturday"]
+        # the change overtook the Friday turn: its answer is not heard
         await table.finish("Your table for six on Friday is booked.")
-        assert await call.hear() == "Your table for six on Friday is booked."
-        assert await table.state() == "working"
         await table.finish("Your table for six on Saturday is booked.")
         assert await call.hear() == "Your table for six on Saturday is booked."
         await table.reached("completed")
