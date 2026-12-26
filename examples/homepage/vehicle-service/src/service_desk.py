@@ -361,8 +361,13 @@ def service_label(service: Service, vehicle: Vehicle | None) -> str:
     return MENU[service]["label"]
 
 
+def spoken_time(at: datetime) -> str:
+    # not strftime("%-I"): Windows rejects it with "Invalid format string"
+    return f"{at.hour % 12 or 12}:{at:%M %p}"
+
+
 def spoken(at: datetime) -> str:
-    return f"{at:%A, %B} {at.day} at {at:%-I:%M %p}"
+    return f"{at:%A, %B} {at.day} at {spoken_time(at)}"
 
 
 def business_days(after: date, count: int) -> list[date]:
@@ -1052,9 +1057,9 @@ class ServiceDesk:
     def said(self, at: datetime) -> str:
         """A time the way it's said from today: "today at 5:30 PM", "tomorrow at 10:00 AM"."""
         if at.date() == self.today:
-            return f"today at {at:%-I:%M %p}"
+            return f"today at {spoken_time(at)}"
         if at.date() == self.today + timedelta(days=1):
-            return f"tomorrow at {at:%-I:%M %p}"
+            return f"tomorrow at {spoken_time(at)}"
         return spoken(at)
 
     def pickup_summary(self) -> dict[str, Any]:
