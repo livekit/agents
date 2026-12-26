@@ -1185,6 +1185,7 @@ fn handler_and_payload_capacity_recover_when_operations_finish() {
     assert_eq!(admission.budget.lock().bytes, 0);
 }
 
+static AFTER_QUESTION: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static ASK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static COMPLETE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -1222,11 +1223,6 @@ host!(Overlapping, |ctx, turn| {
         "start" => HandlerOutput { input_required: Some("Where?".into()), ..Default::default() },
         "answer" => {
             turn.live_turn(report(1, true, RunOutcome::NoOutput)).await.unwrap().await.unwrap();
-            let question = RunOutcome::InputRequired(RunQuestion {
-                question: "Which room?".into(),
-                verbatim: false,
-            });
-            turn.live_turn(report(2, true, question)).await.unwrap().await.unwrap();
             let text = lk_agents_abi::ChatMessage::text(
                 "still-running",
                 lk_agents_abi::Role::Assistant,
@@ -1236,6 +1232,21 @@ host!(Overlapping, |ctx, turn| {
             assert!(matches!(turn.say(text).await, SayOutcome::Delivered));
             turn.progress("checking".into()).await;
             ASK.notified().await;
+            let question = RunOutcome::InputRequired(RunQuestion {
+                question: "Which room?".into(),
+                verbatim: false,
+            });
+            turn.live_turn(report(2, true, question)).await.unwrap().await.unwrap();
+            let late = lk_agents_abi::ChatMessage::text(
+                "after-question",
+                lk_agents_abi::Role::Assistant,
+                "Late output",
+                std::time::UNIX_EPOCH,
+            );
+            assert!(matches!(turn.say(late).await, SayOutcome::Failed));
+            turn.progress("late progress".into()).await;
+            AFTER_QUESTION.notify_one();
+
             drop(
                 turn.live_turn(report(
                     3,
@@ -1299,10 +1310,6 @@ async fn live_continuation_can_ask_while_a_peer_streams_on_the_same_door() {
         while start.next().await.unwrap().is_some() {}
         let owner = send(json!({"messageId":"answer","taskId":task["id"],"contextId":task["contextId"],"role":"ROLE_USER","parts":[{"text":"Dublin"}]})).await;
         assert_eq!(frame_of(&owner.next().await.unwrap().unwrap()).1["task"]["id"], task["id"]);
-        assert_eq!(
-            state(&frame_of(&owner.next().await.unwrap().unwrap()).1),
-            Some("TASK_STATE_INPUT_REQUIRED")
-        );
         let exact = frame_of(&owner.next().await.unwrap().unwrap()).1;
         assert_eq!(exact["statusUpdate"]["status"]["message"]["messageId"], "still-running");
         assert_eq!(
@@ -1318,9 +1325,20 @@ async fn live_continuation_can_ask_while_a_peer_streams_on_the_same_door() {
         assert_eq!(exact["statusUpdate"]["taskId"], id);
         assert_eq!(exact["statusUpdate"]["status"]["message"]["messageId"], "ref");
         ASK.notify_one();
-        let question = frame_of(&owner.next().await.unwrap().unwrap()).1;
+        let (cursor, question) = frame_of(&owner.next().await.unwrap().unwrap());
         assert_eq!(state(&question), Some("TASK_STATE_INPUT_REQUIRED"));
+        assert_eq!(
+            question["statusUpdate"]["status"]["message"]["parts"][0]["text"],
+            "Which room?"
+        );
         assert!(owner.next().await.unwrap().is_none());
+        AFTER_QUESTION.notified().await;
+        // The next answer must still be able to claim the question's cursor.
+        let streams = store.namespace.task_streams().await.unwrap().unwrap();
+        let tail =
+            streams.read(task["id"].as_str().unwrap(), &cursor.unwrap(), false).await.unwrap();
+        assert!(!tail.closed);
+        assert!(tail.records.is_empty());
         COMPLETE.notify_one();
         let mut last = None;
         while let Some(frame) = peer.next().await.unwrap() {

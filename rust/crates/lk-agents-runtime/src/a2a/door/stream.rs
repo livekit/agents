@@ -264,15 +264,6 @@ impl Publisher {
         shared.observer.take().or_else(|| shared.unary.take().map(|(sender, _)| sender))
     }
 
-    /// A managed tool still owns this response after asking for input.
-    pub fn question(&self, task: &TaskRow) {
-        let mut shared = self.shared.lock();
-        if !shared.finished {
-            let question = wire::final_status(task, &self.context);
-            self.queue(&mut shared, Queued::event(&task.task_id, question, false));
-        }
-    }
-
     /// The turn's answer and final status; a terminal one closes the task's stream.
     pub fn finish(&self, task: &TaskRow) {
         let mut shared = self.shared.lock();

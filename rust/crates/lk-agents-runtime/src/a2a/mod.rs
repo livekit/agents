@@ -463,13 +463,12 @@ impl Turn {
                 if lease == LeaseAfterCommit::Keep
                     && let Completion::Committed { task: Some(task), .. } = &committed
                     && lk_agents_core::a2a::task::machine::answered(task)
+                    // InputRequired ends the exchange even when a sibling tool still runs.
+                    && (!machine.reporting_progress()
+                        || task.status != lk_agents_abi::storage::TaskState::Working)
                     && let Some(publisher) = &self.publisher
                 {
-                    if task.terminal() || !machine.reporting_progress() {
-                        publisher.finish(task);
-                    } else if task.status == lk_agents_abi::storage::TaskState::InputRequired {
-                        publisher.question(task);
-                    }
+                    publisher.finish(task);
                 }
                 committed
             }
