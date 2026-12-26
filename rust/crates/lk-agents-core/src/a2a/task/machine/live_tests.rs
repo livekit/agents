@@ -19,16 +19,12 @@ fn machine() -> TaskMachine {
 fn admit(machine: &mut TaskMachine, task: &str) -> String {
     let mut wire = a2a::Message::new(a2a::Role::User, vec![a2a::Part::text(task)]);
     wire.message_id = format!("wire_{task}");
-    machine.start_turn(
+    let Operation::Handle(handle) = machine.start_turn(
         vec![Message::from_a2a(&wire, 0.0, None).unwrap()],
         vec![task.into()],
         Path::Main,
         Duration::ZERO,
-    );
-    let Some(Operation::Handle(handle)) = machine
-        .turn_step(Step::Pending { named: false }, Completion::Task(None), Duration::ZERO)
-        .unwrap()
-    else {
+    ) else {
         panic!("a source opens its own handler")
     };
     assert_eq!(
@@ -231,4 +227,19 @@ fn a_live_continuation_is_announced_as_the_task_it_names() {
         machine.on_received(Completion::Received { duplicate: None, leased: false }).unwrap();
 
     assert_eq!(accepted, Some(Operation::Accepted("task_asked".into())));
+}
+
+#[test]
+fn managed_progress_leaves_the_task_open_for_its_live_handler() {
+    let mut machine = machine();
+    let source = admit(&mut machine, "task_A");
+    let mut progress = report(&source);
+    progress.working = true;
+    let Some(Operation::Stage(stage)) = machine.managed_turn(progress, Duration::ZERO).unwrap()
+    else {
+        panic!("managed progress should be staged")
+    };
+    let update = stage.transitions.iter().find(|t| t.task_id == "task_A").unwrap();
+    assert_eq!(update.status, TaskState::Working);
+    assert!(!update.patch.answered);
 }

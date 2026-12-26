@@ -159,6 +159,8 @@ pub struct Settle<'a> {
     pub stop: Option<Stop>,
     /// The answer row was already canceled by a client when the turn yielded.
     pub answer_canceled: bool,
+    /// A progress report leaves the managed handler running.
+    pub managed_working: bool,
     /// The question of the task the message continued ([`PendingAnswer::continued`]).
     pub continued: Option<&'a Ask>,
     /// A question becomes the partition's pending one, the next message's to answer; not under a run
@@ -223,7 +225,7 @@ pub fn settle(s: Settle<'_>) -> Result<Settlement, StorageError> {
     let status_message = text.map(|t| agent_text(&answer, t, s.ids.status_message.clone()));
     let patch = TaskPatch { status_message, metadata, ..base };
     if let Some(status) = out.status {
-        return settled.transport_status(status, answer, patch);
+        return settled.transport_status(status, answer, patch, s.managed_working);
     }
     Ok(settled.completed(answer, output, patch, s.ids.artifact))
 }
@@ -382,6 +384,7 @@ impl Settlement {
         status: TaskState,
         answer: String,
         patch: TaskPatch,
+        managed_working: bool,
     ) -> Result<Self, StorageError> {
         self.outcome = match status {
             TaskState::Rejected => RunOutcome::Rejected,
@@ -392,7 +395,8 @@ impl Settlement {
                 )));
             }
         };
-        let patch = TaskPatch { answered: status == TaskState::Working, ..patch };
+        let patch =
+            TaskPatch { answered: status == TaskState::Working && !managed_working, ..patch };
         self.transitions.push(TaskTransition { task_id: answer, status, patch });
         Ok(self)
     }
@@ -569,6 +573,7 @@ mod tests {
         let batch = [msg("m1", "where"), msg("m2", "are you")];
         let task_ids = ["AST_1".to_owned(), "AST_2".to_owned()];
         settle(Settle {
+            managed_working: false,
             batch: &batch,
             task_ids: &task_ids,
             answer_task: "AST_2",
@@ -718,6 +723,7 @@ mod tests {
         pending.transitions.iter().cloned().for_each(&mut write);
         let batch = [answer.clone()];
         let settled = settle(Settle {
+            managed_working: false,
             batch: &batch,
             task_ids: &["AST_receipt".to_owned()],
             answer_task: &pending.answer_task,

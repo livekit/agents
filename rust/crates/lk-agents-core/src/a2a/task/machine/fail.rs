@@ -149,7 +149,36 @@ impl TaskMachine {
                 self.leased = false;
                 self.observe()
             }
-            (Phase::Observe | Phase::Inbox, StorageError::Unavailable(_)) => {
+            (
+                Phase::Run {
+                    path: Path::Drain | Path::Recovery(super::Recovery::Orphans),
+                    step: RunStep::Open,
+                },
+                StorageError::Unavailable(_),
+            ) if matches!(self.policy, Policy::Batch | Policy::Live) && !self.leased => {
+                return Ok(self.poll(now));
+            }
+            (
+                Phase::Run {
+                    path: Path::Recovery(super::Recovery::Orphans),
+                    step: RunStep::Recover,
+                },
+                StorageError::Unavailable(_),
+            ) if matches!(self.policy, Policy::Batch | Policy::Live) => {
+                self.phase = Phase::RetryRecovery;
+                Operation::Abandon { outcome: RunOutcome::Failed, reason: python_reason(&error) }
+            }
+            (Phase::Closing(super::After::Observe), StorageError::Unavailable(_))
+                if matches!(self.policy, Policy::Batch | Policy::Live) =>
+            {
+                // A failed close has already finished the run. Drop its lease handle.
+                self.phase = Phase::RetryRecovery;
+                Operation::DropUncertain
+            }
+            (
+                Phase::Observe | Phase::Inbox | Phase::WatchWorkingInbox,
+                StorageError::Unavailable(_),
+            ) => {
                 // a durable task is watched through a transient failure, not given up on
                 return Ok(self.poll(now));
             }

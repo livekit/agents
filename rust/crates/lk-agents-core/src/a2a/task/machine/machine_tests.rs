@@ -706,3 +706,102 @@ fn batch_preserves_endpoint_order_and_selects_the_oldest_destination_for_recover
     assert!(matches!(step(&mut machine, Completion::Inbox(vec![foreign])), Operation::Open { .. }));
     assert_eq!(machine.drain_endpoint.as_deref(), Some("beta"));
 }
+
+fn watching_working(policy: Policy) -> TaskMachine {
+    let mut m = machine(policy);
+    m.handle(A2aTaskEvent::Start, Duration::ZERO);
+    assert!(matches!(
+        step(&mut m, Completion::Task(Some(row(TaskState::Working)))),
+        Operation::ReadTask(_)
+    ));
+    m
+}
+
+fn wake_watcher(m: &mut TaskMachine) {
+    let wake = m.wake_at().expect("the watcher must retry");
+    assert!(matches!(operation(m.handle(A2aTaskEvent::Wake, wake)), Operation::ReadTask(_)));
+}
+
+fn open_recovery(m: &mut TaskMachine) {
+    assert_eq!(step(m, Completion::Task(Some(row(TaskState::Working)))), Operation::ReadInbox);
+    assert!(matches!(
+        step(m, Completion::Inbox(vec![])),
+        Operation::Open { access: Access::Exclusive(WhenHeld::Reject), .. }
+    ));
+}
+
+#[test]
+fn a_live_watcher_checks_the_lease_after_the_inbox_advanced() {
+    let mut m = watching_working(Policy::Live);
+    for error in [
+        StorageError::Rejected { running_task_id: None },
+        StorageError::Unavailable(Unapplied::local("offline")),
+    ] {
+        open_recovery(&mut m);
+        assert!(at(&mut m, Duration::ZERO, Err(error)).is_empty());
+        wake_watcher(&mut m);
+    }
+    open_recovery(&mut m);
+    assert_eq!(step(&mut m, opened(false, false)), Operation::ReadWorking);
+    let Operation::FailOrphans { reason, failed } =
+        step(&mut m, Completion::Tasks(vec![row(TaskState::Working)]))
+    else {
+        panic!("recover the orphan")
+    };
+    assert_eq!(reason, TaskReason::WorkerLost);
+    assert_eq!(failed.len(), 1);
+}
+
+#[test]
+fn a_live_watcher_drains_new_work_before_checking_for_orphans() {
+    let mut m = watching_working(Policy::Live);
+    let queued = InboxRow {
+        id: 2,
+        partition_key: "partition_key".into(),
+        task_id: "peer".into(),
+        message_id: "peer".into(),
+        message: m.message.to_a2a(),
+        received_at_ms: 0,
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            step(&mut m, Completion::Task(Some(row(TaskState::Working)))),
+            Operation::ReadInbox
+        );
+        assert!(
+            matches!(step(&mut m, Completion::Inbox(vec![queued.clone().into()])), Operation::Open { task_id, .. } if task_id == "peer")
+        );
+        assert!(
+            at(&mut m, Duration::ZERO, Err(StorageError::Unavailable(Unapplied::local("offline"))))
+                .is_empty()
+        );
+        wake_watcher(&mut m);
+    }
+}
+
+#[test]
+fn unavailable_recovery_releases_its_run_before_polling_again() {
+    for policy in [Policy::Live, Policy::Batch] {
+        let mut m = watching_working(policy);
+        for rows in [None, Some(vec![row(TaskState::Working)]), Some(vec![])] {
+            open_recovery(&mut m);
+            let mut pending = step(&mut m, opened(false, false));
+            assert_eq!(pending, Operation::ReadWorking);
+            if let Some(rows) = rows {
+                pending = step(&mut m, Completion::Tasks(rows));
+            }
+            let error = StorageError::Unavailable(Unapplied::local("offline"));
+            let cleanup = operation(at(&mut m, Duration::ZERO, Err(error)));
+            match pending {
+                Operation::ReadWorking | Operation::FailOrphans { .. } => assert!(matches!(
+                    cleanup,
+                    Operation::Abandon { outcome: RunOutcome::Failed, .. }
+                )),
+                Operation::CloseRun => assert_eq!(cleanup, Operation::DropUncertain),
+                other => panic!("unexpected recovery operation {other:?}"),
+            }
+            assert!(at(&mut m, Duration::ZERO, Ok(Completion::Done)).is_empty());
+            wake_watcher(&mut m);
+        }
+    }
+}

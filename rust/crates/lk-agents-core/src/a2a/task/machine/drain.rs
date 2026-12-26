@@ -54,6 +54,10 @@ impl TaskMachine {
         };
         let rows = self.next_drain(routed);
         if rows.is_empty() && !self.leased {
+            // A live commit can advance the inbox past another, still working task.
+            if self.phase == Phase::WatchWorkingInbox {
+                return Ok(Some(self.recovery_open(super::Recovery::Orphans)));
+            }
             return Ok(self.poll(now));
         }
         if rows.is_empty() {

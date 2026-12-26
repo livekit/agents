@@ -1113,3 +1113,68 @@ mod attachments {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[tokio::test]
+async fn a_batch_resend_recovers_a_task_a_live_owner_drained_before_it_died() {
+    use lk_agents_storage::{CommitOptions, Holder, LeaseAfterCommit};
+    let fx =
+        Backend::Sqlite.fixture(Some((Duration::from_secs(1), Duration::from_millis(300)))).await;
+    let a = fx.thread().await;
+    let partition = a.partition(PARTITION_KEY);
+    let message = user_message("book", "booking", Some("a2a"), None);
+    let data = TaskData { history: vec![message.clone()], ..TaskData::default() };
+    let (_, lease) = partition
+        .receive(
+            &Holder::new("live-owner"),
+            lk_agents_storage::thread::db::ReceiveInput {
+                task_id: "AST_booking",
+                message: &message,
+                data: &data,
+                internal: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut run =
+        partition.resume(RunOptions::new("progress", "AST_booking"), lease.unwrap()).await.unwrap();
+    assert_eq!(partition.pickup("AST_booking").await.unwrap(), Some(TaskState::Submitted));
+    let drained_id = partition.inbox(true).await.unwrap()[0].id;
+    // A live commit advances the cursor while the booking is still running.
+    // Keep the handle without renewing or releasing it, as after a crash.
+    run.commit(CommitOptions {
+        lease: LeaseAfterCommit::Keep,
+        drained_id: Some(drained_id),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(partition.inbox(true).await.unwrap().is_empty());
+
+    let b = fx.thread().await;
+    let host = Fake::new(Behavior::Echo);
+    let opts = TurnOptions {
+        policy: PolicySpec::ByChannel(
+            [("delegation".into(), Policy::Live), ("a2a".into(), Policy::Batch)].into(),
+        ),
+        ..options(None)
+    };
+    let watcher =
+        Turn::new(b.clone(), "watcher", PARTITION_KEY, host.clone(), clock(), spawner(), opts);
+    let result = tokio::time::timeout(Duration::from_secs(10), watcher.run_message(message, None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.task.task_id, "AST_booking");
+    assert_eq!(result.task.status, TaskState::Failed);
+    assert_eq!(
+        json_of(&result.task.data.status_message)["metadata"]
+            [lk_agents_abi::a2a::metadata::REASON_KEY],
+        "worker-lost"
+    );
+    assert!(host.calls().is_empty(), "recovery must not replay the booking");
+    drop(run);
+    fx.cleanup(&[&a, &b]).await;
+}
+
+#[path = "progress_recovery_tests.rs"]
+mod progress_recovery;
