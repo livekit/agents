@@ -561,6 +561,8 @@ class GPTLiveSession(
 
         # session.start opens a connection and carries the config that is immutable after it
         self._session_start_sent = False
+        # the WebRTC connection being opened, so that closing the session can give up on it
+        self._connecting: asyncio.Future[None] | None = None
         # the mute state the app asked for, re-applied to each session a reconnect opens
         self._input_muted = False
         self._session_started_fut: asyncio.Future[None] = asyncio.Future()
@@ -751,13 +753,14 @@ class GPTLiveSession(
         try:
             while not self._msg_ch.closed:
                 try:
-                    ws_conn: _Connection = await (
-                        self._create_webrtc_conn()
-                        if self._opts.transport == "webrtc"
-                        else self._create_ws_conn()
-                    )
+                    ws_conn: _Connection
+                    if self._opts.transport == "webrtc":
+                        ws_conn = await self._create_webrtc_conn(reconnecting)
+                    else:
+                        ws_conn = await self._create_ws_conn()
+                        if reconnecting:
+                            self._reset_for_reconnect()
                     if reconnecting:
-                        self._reset_for_reconnect()
                         self.emit("session_reconnected", llm.RealtimeSessionReconnectedEvent())
                     try:
                         await self._run_ws(ws_conn)
@@ -853,7 +856,7 @@ class GPTLiveSession(
                 f"{self._live_model._provider_label} connection error"
             ) from None
 
-    async def _create_webrtc_conn(self) -> _Connection:
+    async def _create_webrtc_conn(self, reconnecting: bool) -> _Connection:
         # imported here so that only a session on this transport needs aiortc
         from .gpt_live_webrtc import WebRTCConnection
 
@@ -871,14 +874,30 @@ class GPTLiveSession(
         # the request that opens the connection also starts the session, so it waits for the
         # configuration a websocket is sent once it is open
         await self._configured.wait()
-        if not self._closing:
-            try:
-                await conn.connect(
-                    self._session_start_event().session.model_dump(exclude_none=True)
-                )
-            except BaseException:
+        if self._closing:
+            return conn
+        if reconnecting:
+            # the request starts the new session, so what the dropped one was carrying is let go
+            # before it, where a websocket lets go once it has dialed
+            self._reset_for_reconnect()
+        start = self._session_start_event()
+        # as once a websocket has been sent its session.start: what changes from here is an
+        # update for the session to send, no longer part of what it starts with
+        self._session_start_sent = True
+        connecting = self._connecting = asyncio.ensure_future(
+            conn.connect(start.session.model_dump(exclude_none=True))
+        )
+        try:
+            await connecting
+        except BaseException:
+            self._session_start_sent = False
+            if not (self._closing and connecting.cancelled()):
                 await conn.close()
                 raise
+            # closed while its connection was opening: no session exists, and the send loop
+            # closes the connection as it does one closed before its configuration
+        finally:
+            self._connecting = None
         return conn
 
     def _create_ws_response_error(self, error: aiohttp.ClientResponseError) -> APIError:
@@ -1672,6 +1691,8 @@ class GPTLiveSession(
             self._end_backend_response(d_id, error="session_closed")
         if not self._session_started_fut.done():
             self._session_started_fut.cancel()
+        if self._connecting is not None:
+            self._connecting.cancel()
         self._msg_ch.close()
         # the main task sends session.close, then waits for the final usage in session.closed
         return self._main_atask

@@ -3281,12 +3281,17 @@ async def test_a_delegation_keeps_its_span_across_a_handoff_that_reuses_the_sess
 class _FakeDataChannel:
     def __init__(self, label: str) -> None:
         self.label = label
-        self.readyState = "open"
+        self.readyState = "connecting"
         self.sent: list[dict[str, Any]] = []
         self.handlers: dict[str, Callable[..., None]] = {}
 
     def on(self, event: str, handler: Callable[..., None]) -> None:
         self.handlers[event] = handler
+
+    def open(self) -> None:
+        self.readyState = "open"
+        if (handler := self.handlers.get("open")) is not None:
+            handler()
 
     def send(self, data: str) -> None:
         self.sent.append(json.loads(data))
@@ -3296,10 +3301,15 @@ class _FakeDataChannel:
 
 
 class _FakePeerConnection:
-    """A peer connection that negotiates nothing; the service acknowledges once it has an answer."""
+    """A peer connection that negotiates nothing.
 
-    def __init__(self, configuration: Any = None) -> None:
+    Given the answer, the channel opens and the service acknowledges; ``outcome`` stops it short
+    of that.
+    """
+
+    def __init__(self, configuration: Any = None, outcome: str = "started") -> None:
         self.configuration = configuration
+        self.outcome = outcome
         self.connectionState = "new"
         self.channel: _FakeDataChannel | None = None
         self.tracks: list[Any] = []
@@ -3327,19 +3337,29 @@ class _FakePeerConnection:
     async def setRemoteDescription(self, description: Any) -> None:
         self.remoteDescription = description
         assert self.channel is not None
-        self.channel.emit({"type": "session.started", "session": {"id": "live_test"}})
+        if self.outcome == "failed":
+            self.connectionState = "failed"
+            self.handlers["connectionstatechange"]()
+        elif self.outcome != "stalled":
+            self.channel.open()
+            if self.outcome == "started":
+                self.channel.emit({"type": "session.started", "session": {"id": "live_test"}})
 
     async def close(self) -> None:
+        # tearing a peer down takes a few trips round the loop
+        await asyncio.sleep(0.01)
         self.closed = True
 
 
 class _FakeHTTPResponse:
-    def __init__(self, status: int, body: Any) -> None:
+    def __init__(self, status: int, body: Any, delay: float) -> None:
         self.status = status
         self.headers = {"x-request-id": "req_test"}
         self._body = body
+        self._delay = delay
 
     async def __aenter__(self) -> _FakeHTTPResponse:
+        await asyncio.sleep(self._delay)
         return self
 
     async def __aexit__(self, *args: object) -> None:
@@ -3359,17 +3379,21 @@ class _FakeHTTP:
             "transport": {"type": "webrtc", "sdp": "answer-sdp"},
         }
         self.requests: list[dict[str, Any]] = []
+        self.delay = 0.0
+        """Seconds the service takes to answer."""
 
     def post(self, url: str, **kwargs: Any) -> _FakeHTTPResponse:
         self.requests.append({"url": url, **kwargs})
         status = self.failures.pop(0) if self.failures else self.status
-        return _FakeHTTPResponse(status, self.body)
+        return _FakeHTTPResponse(status, self.body, self.delay)
 
 
 @dataclass
 class _WebRTC:
     http: _FakeHTTP
     peers: list[_FakePeerConnection] = field(default_factory=list)
+    outcomes: list[str] = field(default_factory=list)
+    """How the next peers end up, one each, before the rest start normally."""
 
     @property
     def peer(self) -> _FakePeerConnection:
@@ -3389,7 +3413,8 @@ def webrtc(monkeypatch: pytest.MonkeyPatch) -> _WebRTC:
     fake = _WebRTC(http=_FakeHTTP())
 
     def _peer_connection(configuration: Any = None) -> _FakePeerConnection:
-        fake.peers.append(_FakePeerConnection(configuration))
+        outcome = fake.outcomes.pop(0) if fake.outcomes else "started"
+        fake.peers.append(_FakePeerConnection(configuration, outcome))
         return fake.peer
 
     monkeypatch.setattr(gpt_live_webrtc, "RTCPeerConnection", _peer_connection)
@@ -3639,9 +3664,154 @@ async def test_a_refused_webrtc_session_is_not_retried_and_keeps_the_response_pr
         assert len(errors) == 1 and not errors[0].recoverable
         assert private not in repr(errors[0].error)
         assert private not in caplog.text
+        # no session was started, so its configuration is still open to change
+        await session._update_instructions("Be brief.")
     finally:
         with contextlib.suppress(APIError):
             await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.parametrize("outcome", ["stalled", "failed"])
+async def test_a_webrtc_connection_that_does_not_open_is_retried(
+    webrtc: _WebRTC, outcome: str
+) -> None:
+    """Opening covers the peer connection too: an answer is not yet a channel to talk on."""
+    webrtc.outcomes = [outcome]
+    model = GPTLiveModel(
+        api_key="sk-test",
+        transport="webrtc",
+        conn_options=APIConnectOptions(max_retry=3, retry_interval=0, timeout=3),
+    )
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    try:
+        await session._update_session()
+        await asyncio.sleep(0.05)
+        assert len(webrtc.peers) == 1
+        if outcome == "stalled":
+            assert not errors, "gave up before the connection timeout"
+        await asyncio.sleep(3.5)
+
+        assert [peer.closed for peer in webrtc.peers] == [True, False]
+        assert [error.recoverable for error in errors] == [True]
+        assert isinstance(errors[0].error, APIConnectionError)
+        assert session.session_id == "live_test"
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.parametrize("change", ["tools", "tool_choice", "developer_message", "user_message"])
+async def test_a_change_made_while_a_webrtc_session_is_being_created_reaches_it(
+    webrtc: _WebRTC, change: str
+) -> None:
+    """The request carries the configuration as it was; what changes after it is an update."""
+    webrtc.http.delay = 0.05
+    model = GPTLiveModel(api_key="sk-test", transport="webrtc")
+    session = model.session()
+    try:
+        await session._update_session()
+        await asyncio.sleep(0.01)
+        assert len(webrtc.http.requests) == 1 and webrtc.peer.remoteDescription is None
+
+        if change == "tools":
+            await session._update_tools([_get_weather])
+        elif change == "tool_choice":
+            session._update_options(tool_choice="none")
+        else:
+            role = "developer" if change == "developer_message" else "user"
+            await session._append_items(
+                [llm.ChatMessage(role=role, content=["Speak French."], id="late")]  # type: ignore[arg-type]
+            )
+        await asyncio.sleep(0.2)
+
+        (event,) = webrtc.channel.sent
+        if change == "tools":
+            assert event["type"] == "session.update"
+            tools = event["session"]["delegation"]["responses"]["tools"]
+            assert [tool["name"] for tool in tools] == ["_get_weather"]
+        elif change == "tool_choice":
+            assert event["type"] == "session.update"
+            assert event["session"]["delegation"]["responses"]["tool_choice"] == "none"
+        elif change == "developer_message":
+            assert (event["type"], event["content"]) == (
+                "session.instructions.append",
+                "Speak French.",
+            )
+        else:
+            assert (event["type"], event["content"]) == (
+                "session.thinking.append",
+                "user: Speak French.",
+            )
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.parametrize("stage", ["being_created", "opening", "unacknowledged"])
+async def test_closing_a_webrtc_session_before_it_starts_tears_the_peer_down_at_once(
+    webrtc: _WebRTC, stage: str
+) -> None:
+    """However early the close comes, it does not wait for the connection, and leaves none."""
+    webrtc.http.delay = 5.0 if stage == "being_created" else 0.0
+    webrtc.outcomes = ["stalled" if stage == "opening" else "opened"]
+    model = GPTLiveModel(api_key="sk-test", transport="webrtc")
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    loop = asyncio.get_running_loop()
+    try:
+        await session._update_session()
+        await asyncio.sleep(0.01)
+    finally:
+        closing_at = loop.time()
+        await session.aclose()
+        await model.aclose()
+    assert loop.time() - closing_at < 0.5, "the close waited for the connection to open"
+    assert not errors
+    assert [peer.closed for peer in webrtc.peers] == [True]
+    assert len(webrtc.http.requests) == 1
+
+
+async def test_a_tool_result_that_lands_during_a_webrtc_reconnect_is_context_for_the_new_session(
+    webrtc: _WebRTC,
+) -> None:
+    """The new session never issued the call, so it cannot take the result as an answer to it."""
+    model = GPTLiveModel(
+        api_key="sk-test",
+        transport="webrtc",
+        conn_options=APIConnectOptions(max_retry=3, retry_interval=0),
+    )
+    session = model.session()
+    try:
+        await session._update_session(tools=[_get_weather])
+        await asyncio.sleep(0.1)
+        session._handle_event(
+            _response_event("item_d1", {"type": "response.created", "response": {"id": "resp_1"}})
+        )
+        session._handle_event(_response_event("item_d1", _function_call_done("call_1")))
+
+        webrtc.http.delay = 0.2
+        webrtc.peer.connectionState = "failed"
+        webrtc.peer.handlers["connectionstatechange"]()
+        await asyncio.sleep(0.2)  # the first retry waits 0.1 s, so its request is now in flight
+        assert len(webrtc.http.requests) == 2 and webrtc.peer.remoteDescription is None
+        await session._append_items(
+            [
+                llm.FunctionCallOutput(
+                    call_id="call_1", name="_get_weather", output="rainy", is_error=False
+                )
+            ]
+        )
+        await asyncio.sleep(0.5)
+
+        (event,) = webrtc.channel.sent
+        assert event["type"] == "session.thinking.append"
+        assert "rainy" in event["content"]
+    finally:
+        await session.aclose()
         await model.aclose()
 
 

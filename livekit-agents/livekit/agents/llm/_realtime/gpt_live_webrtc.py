@@ -117,7 +117,7 @@ class WebRTCConnection:
             http_session: HTTP session the session-creating request is made on.
             url: HTTP URL of the sessions endpoint.
             headers: Headers of that request, the credentials included.
-            timeout: Seconds the request may take.
+            timeout: Seconds opening the connection may take, from the offer to an open channel.
             provider_label: Name of the provider in error messages.
             on_audio: Called with each frame of the model's audio, 24 kHz mono.
             on_connected: Called with the seconds it took to create the session.
@@ -135,9 +135,11 @@ class WebRTCConnection:
         self._pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         self._input = _InputTrack()
         self._channel: RTCDataChannel | None = None
+        # set once the channel opens, or the peer connection is lost before it could
+        self._opened = asyncio.Event()
         self._incoming = asyncio.Queue[aiohttp.WSMessage]()
         self._output_atask: asyncio.Task[None] | None = None
-        self._closed = False
+        self._close_atask: asyncio.Task[None] | None = None
 
     async def send_str(self, data: str) -> None:
         event: dict[str, Any] = json.loads(data)
@@ -156,28 +158,41 @@ class WebRTCConnection:
         return await self._incoming.get()
 
     async def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._incoming.put_nowait(_CLOSED)
+        # one teardown, shared by every caller and shielded from each: a caller cancelled
+        # while it waits must not leave the peer connection half closed
+        if self._close_atask is None:
+            self._close_atask = asyncio.create_task(self._close(), name="WebRTCConnection._close")
+        await asyncio.shield(self._close_atask)
+
+    async def _close(self) -> None:
         if self._output_atask is not None:
             self._output_atask.cancel()
         self._input.stop()
         await self._pc.close()
+        # only now, so that whoever reads the end of the stream finds the peer gone
+        self._on_disconnected()
 
     async def connect(self, session: dict[str, Any]) -> None:
-        """Create the session: offer, request, answer.
+        """Create the session and wait until its events channel is open.
 
         Args:
             session: The session configuration, as ``session.start`` carries it.
 
         Raises:
             APIStatusError: If the service refuses the request.
-            APIConnectionError: If the request fails or times out.
+            APIConnectionError: If the request fails, the peer connection is lost, or the
+                channel is not open within the timeout.
         """
+        try:
+            await asyncio.wait_for(self._connect(session), self._timeout)
+        except asyncio.TimeoutError:
+            raise APIConnectionError(f"{self._provider_label} connection timed out") from None
+
+    async def _connect(self, session: dict[str, Any]) -> None:
         pc = self._pc
         # the events channel has to be in the offer: the service does not open one
         self._channel = channel = pc.createDataChannel(_DATA_CHANNEL_LABEL)
+        channel.on("open", self._opened.set)
         channel.on("message", self._on_message)
         channel.on("close", self._on_disconnected)
         pc.on("connectionstatechange", self._on_connection_state_change)
@@ -191,12 +206,7 @@ class WebRTCConnection:
             "transport": {"type": "webrtc", "sdp": pc.localDescription.sdp},
         }
         try:
-            async with self._http_session.post(
-                self._url,
-                headers=self._headers,
-                json=body,
-                timeout=aiohttp.ClientTimeout(total=self._timeout),
-            ) as resp:
+            async with self._http_session.post(self._url, headers=self._headers, json=body) as resp:
                 if resp.status >= 400:
                     # the body can repeat the instructions it refuses, so it is not kept
                     raise APIStatusError(
@@ -205,12 +215,16 @@ class WebRTCConnection:
                         request_id=resp.headers.get("x-request-id"),
                     )
                 answer = await resp.json()
-        except (aiohttp.ClientError, asyncio.TimeoutError):
+        except aiohttp.ClientError:
             raise APIConnectionError(f"{self._provider_label} connection error") from None
 
         await pc.setRemoteDescription(
             RTCSessionDescription(sdp=answer["transport"]["sdp"], type="answer")
         )
+        # the answer is not yet a channel to talk on: ICE, DTLS and SCTP come first
+        await self._opened.wait()
+        if channel.readyState != "open":
+            raise APIConnectionError(f"{self._provider_label} connection error")
         self._on_connected(time.perf_counter() - t0)
 
     def _on_message(self, message: str | bytes) -> None:
@@ -226,6 +240,7 @@ class WebRTCConnection:
             self._on_disconnected()
 
     def _on_disconnected(self) -> None:
+        self._opened.set()
         self._incoming.put_nowait(_CLOSED)
 
     def _on_track(self, track: MediaStreamTrack) -> None:
