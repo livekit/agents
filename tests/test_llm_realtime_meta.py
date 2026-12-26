@@ -1049,6 +1049,38 @@ def test_schema_ignores_schema_keywords_inside_defaults() -> None:
     }
 
 
+def test_schema_skips_null_alias_in_unions() -> None:
+    schema = {
+        "$defs": {
+            "NullOr": {"type": "null"},
+            "Address": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+        "oneOf": [{"$ref": "#/$defs/NullOr"}, {"$ref": "#/$defs/Address"}],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+    }
+
+
+def test_schema_keeps_shared_fields_for_object_constant_fallback() -> None:
+    schema = {
+        "properties": {"address": {"type": "string"}},
+        "oneOf": [{"const": {"address": "home"}}, {"type": "integer"}],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "object",
+        "properties": {"address": {"type": "string"}},
+    }
+
+
 def test_schema_keeps_scalar_branch_when_union_has_sibling_properties() -> None:
     address = {
         "type": "object",

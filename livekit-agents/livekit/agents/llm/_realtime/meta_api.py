@@ -200,7 +200,13 @@ def _resolve_property_schema(schema: Any, defs: dict[str, Any], depth: int) -> A
 def _select_union_branch(schema: dict[str, Any], option: dict[str, Any]) -> dict[str, Any]:
     """Use one branch when the variants cannot be merged; keep shared object fields."""
     container_properties = schema.get("properties")
-    option_is_object = option.get("type") == "object" or isinstance(option.get("properties"), dict)
+    option_type = option.get("type")
+    option_is_object = (
+        option_type == "object"
+        or (isinstance(option_type, list) and "object" in option_type)
+        or isinstance(option.get("properties"), dict)
+        or isinstance(option.get("const"), dict)
+    )
     option_is_constraint = option.get("type") is None and not any(
         key in option for key in ("properties", "enum", "const", "items")
     )
@@ -302,10 +308,13 @@ def sanitize_schema(
     if union_key is not None and "type" not in schema:
         options: list[dict[str, Any]] = []
         for option in schema[union_key]:
-            if not isinstance(option, dict) or option.get("type") == "null":
+            if not isinstance(option, dict):
                 continue
             resolved_option = _resolve_ref(option, defs, depth)
-            options.append(resolved_option if resolved_option is not None else option)
+            resolved = resolved_option if resolved_option is not None else option
+            if resolved.get("type") == "null":
+                continue
+            options.append(resolved)
         merged = _merge_union_objects(schema, options, defs, depth) if options else None
         if merged is None:
             if options:
