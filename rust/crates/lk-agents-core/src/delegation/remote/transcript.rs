@@ -1,4 +1,4 @@
-//! Delegation shares recent caller text. The business message and response claim stay intact.
+//! Delegation shares recent dialogue. The business message and response claim stay intact.
 use crate::a2a::caller_history::{CallerHistory, MAX_CHARS, MAX_MESSAGES};
 use lk_agents_abi::delegation::remote::{A2AJournalPayload, A2ARequest, RemoteAgentState};
 use lk_agents_abi::session::{InputRequestRef, RemoteSendContext, snapshot::SessionSnapshot};
@@ -37,7 +37,7 @@ fn delivered(remote: &RemoteAgentState, task: &str) -> BTreeMap<String, String> 
                 }
                 if let Ok(Some(history)) = CallerHistory::from_message(&send.message) {
                     for line in history.to_chat_items().iter().filter_map(ChatItem::as_message) {
-                        if line.role == Role::User
+                        if matches!(line.role, Role::User | Role::Assistant)
                             && let Some(text) = line.raw_text_content()
                         {
                             versions.entry(line.id.clone()).or_insert(text);
@@ -77,9 +77,18 @@ pub fn context(
             if id == remote_id && task == Some(other.as_str()) {
                 continue;
             }
-            elsewhere.extend(
-                saved.input_requests.values().filter_map(|i| i.human_response_id.as_deref()),
-            );
+            for input in saved.input_requests.values() {
+                elsewhere.extend(input.human_response_id.as_deref());
+                elsewhere.extend(input.presented_message_id.as_deref());
+            }
+        }
+    }
+    // A single frontend reply can present questions for more than one task.
+    if let Some(saved) = remote.zip(task).and_then(|(r, t)| r.tasks.get(t)) {
+        for input in saved.input_requests.values() {
+            if let Some(id) = &input.presented_message_id {
+                elsewhere.remove(id.as_str());
+            }
         }
     }
     // The first shared line bounds the task's history. A later acknowledgement
@@ -101,7 +110,9 @@ fn follow_up(
     let mut result = Vec::new();
     let mut remaining = MAX_CHARS;
     for message in history {
-        if message.role != Role::User || elsewhere.contains(message.id.as_str()) {
+        if !matches!(message.role, Role::User | Role::Assistant)
+            || elsewhere.contains(message.id.as_str())
+        {
             continue;
         }
         let Some(text) = message.raw_text_content() else { continue };
@@ -135,11 +146,7 @@ fn recent<'a>(
     let mut in_speech = false;
     let mut result = Vec::new();
     for message in messages {
-        if message.role == Role::Assistant {
-            in_speech = false;
-            continue;
-        }
-        if message.role != Role::User {
+        if !matches!(message.role, Role::User | Role::Assistant) {
             continue;
         }
         let Some(text) = message.raw_text_content().filter(|s| !s.trim().is_empty()) else {
@@ -149,14 +156,17 @@ fn recent<'a>(
             break;
         }
         remaining -= 1;
-        // A voice session can also accept typed input. Group only recognized speech.
-        let speech = message.transcript_confidence.is_some()
-            || message.metrics.started_speaking_at.is_some();
+        // Only adjacent recognition fragments can extend the oldest caller turn.
+        let speech = message.role == Role::User
+            && (message.transcript_confidence.is_some()
+                || message.metrics.started_speaking_at.is_some());
         if !speech || !in_speech {
             if turns == 0 {
                 break;
             }
-            turns -= 1;
+            if message.role == Role::User {
+                turns -= 1;
+            }
         }
         in_speech = speech;
         if !elsewhere.contains(message.id.as_str()) {

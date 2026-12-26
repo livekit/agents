@@ -322,6 +322,7 @@ async def test_reused_provider_call_ids_do_not_recover_an_earlier_business_reque
     shared = next(part["data"]["items"] for part in peer.messages[1]["parts"] if "data" in part)
     assert [(item["role"], item["content"]) for item in shared] == [
         ("user", ["Book flight"]),
+        ("assistant", ["Flight booked."]),
         ("user", ["Book hotel"]),
     ]
 

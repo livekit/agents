@@ -306,31 +306,34 @@ cancellation, busy peer or uncertain delivery cannot trigger this fallback.
 
 ### Caller transcript
 
-By default, `RemoteAgent` sends recent caller text to peers that advertise the LiveKit
-extension. Set `RemoteAgent(target, share_transcript=False)` to disable this per remote.
+By default, `RemoteAgent` sends recent caller and frontend dialogue to peers that
+advertise the LiveKit extension. Set `RemoteAgent(target, share_transcript=False)`
+to disable this per remote.
 Other A2A peers receive the usual business payload.
 
-- New work gets the last two caller turns. Each text input counts as a turn, even
-  if the frontend stays silent. Consecutive speech recognition fragments count as
-  one voice turn.
-- Follow-ups send the task's unsent caller lines in order, oldest first. Each
+- New work gets the last two caller turns with the frontend's replies. Each text
+  input counts as a turn, even if the frontend stays silent. Consecutive speech
+  recognition fragments count as one voice turn.
+- Follow-ups send the task's unsent dialogue in order, oldest first. Each
   acknowledged message ID and text marks that version as delivered. Revised lines
   go again. If a send fails or the window fills, the remaining lines stay eligible
   for the next follow-up while they remain in session history.
 - A matched answer stays the exact message text. The transcript stops before that
-  answer and excludes answers reserved for other tasks.
-- Each send includes at most eight caller messages and 4,096 characters. The
-  framework skips individual lines longer than this limit and never truncates a
-  line. It excludes assistant replies, instructions, tools and media. Caller text
-  can still include unrelated details. Disable sharing for peers that should
-  receive only the request or answer.
+  answer. This lets the backend see how the frontend asked a question while the
+  caller's “Yes” stays separate. The framework excludes questions presented only
+  for other tasks and answers reserved for them.
+- Each send includes at most eight messages and 4,096 characters across both
+  speakers. The framework never truncates a line. It excludes instructions,
+  tool calls, tool results and media. Dialogue can still include unrelated details.
+  Disable sharing for peers that should receive only the request or answer.
 
 The [conversation data part](protocol/a2a.md#conversation-data-part) is available as
 `ctx.caller_history` for the last message in the batch. When the handler runs
-`ctx.message` with its bound session, the model sees each request with its own caller
-text in a separate user message before the request. Each new send takes priority
-over older context, including when it corrects a line by message ID. The model
-sees the correction even if the line then falls outside the task's saved history.
+`ctx.message` with its bound session, the model sees a separate user message
+before each request. This message labels lines as `caller` or `frontend` and marks
+them as context only. Incoming lines take priority over older context. If a peer
+exceeds the limit, a discarded correction removes only the old version of that
+line. Unrelated lines remain eligible within the same limits.
 An open task keeps the most recent lines privately under the same limits. Closing
 the task clears that copy. Stored chat messages and public task history omit the
 transcript.

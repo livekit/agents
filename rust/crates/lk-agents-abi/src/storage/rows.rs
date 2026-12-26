@@ -45,12 +45,15 @@ pub struct Ask {
     pub call_id: Option<String>,
 }
 
-/// Caller text kept only while the receiving task is open.
+/// One line of dialogue kept only while the receiving task is open.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CallerLine {
     pub id: String,
     pub text: String,
+    /// Earlier tasks stored only the caller's words.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub from_frontend: bool,
 }
 
 /// A task's pending question and handler settlement.

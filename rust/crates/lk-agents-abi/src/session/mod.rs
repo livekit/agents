@@ -16,7 +16,7 @@ pub trait SessionCheckpoint: Send + Sync {
     fn commit(&self) -> crate::BoxFuture<'_, Result<Value, crate::storage::StorageError>>;
 }
 
-/// One outbound delegation's address and recent caller text, read from the same snapshot.
+/// One outbound delegation's address and recent dialogue, read from the same snapshot.
 #[derive(Default, Clone)]
 pub struct RemoteSendContext {
     pub default_context: Option<String>,

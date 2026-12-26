@@ -371,7 +371,7 @@ fn in_order<'a>(prior: &'a [CallerLine], current: &'a [CallerLine]) -> Vec<&'a C
 }
 
 /// Drop whole old lines so a retained fragment cannot reverse a confirmation.
-fn keep_recent(lines: &mut Vec<CallerLine>) {
+fn recent_start(lines: &[CallerLine]) -> usize {
     let mut remaining = MAX_CHARS;
     let count = lines
         .iter()
@@ -383,20 +383,20 @@ fn keep_recent(lines: &mut Vec<CallerLine>) {
             true
         })
         .count();
-    lines.drain(..lines.len() - count);
+    lines.len() - count
 }
 
 fn merge_lines(saved: &mut Vec<CallerLine>, incoming: impl IntoIterator<Item = CallerLine>) {
     let current: Vec<_> = incoming.into_iter().collect();
     *saved = in_order(saved, &current).into_iter().cloned().collect();
-    keep_recent(saved);
+    saved.drain(..recent_start(saved));
 }
 
 /// Reserve the current send first. Only earlier context competes for space.
-fn prompt_words<'a>(prior: &'a [CallerLine], current: &'a [CallerLine]) -> Vec<&'a str> {
+fn prompt_lines<'a>(prior: &'a [CallerLine], current: &'a [CallerLine]) -> Vec<&'a CallerLine> {
     let mut slots = MAX_MESSAGES - current.len();
     let mut chars = MAX_CHARS - current.iter().map(|line| line.text.chars().count()).sum::<usize>();
-    let mut words = Vec::new();
+    let mut lines = Vec::new();
     for line in in_order(prior, current).into_iter().rev() {
         if !current.iter().any(|new| new.id == line.id) {
             let len = line.text.chars().count();
@@ -407,10 +407,10 @@ fn prompt_words<'a>(prior: &'a [CallerLine], current: &'a [CallerLine]) -> Vec<&
             slots -= 1;
             chars -= len;
         }
-        words.push(line.text.as_str());
+        lines.push(line);
     }
-    words.reverse();
-    words
+    lines.reverse();
+    lines
 }
 
 /// The model sees each transcript immediately before its own business parts. The
@@ -437,25 +437,38 @@ pub(crate) fn model_context(
         let mut current = Vec::new();
         if let Ok(Some(history)) = CallerHistory::from_message(&message.raw) {
             current.extend(history.items.into_iter().filter_map(|item| {
-                let Item::Message { role: Role::User, id, content, .. } = item else {
-                    return None;
+                let Item::Message { role, id, content, .. } = item else { return None };
+                let from_frontend = match role {
+                    Role::User => false,
+                    Role::Assistant => true,
+                    Role::System | Role::Developer => return None,
                 };
                 let text = content.join("\n");
-                (!text.trim().is_empty()).then_some(CallerLine { id, text })
+                (!text.trim().is_empty()).then_some(CallerLine { id, text, from_frontend })
             }));
-            // A custom peer can exceed the sender's limits. Do not bring back
-            // obsolete versions of lines trimmed from that payload.
-            let count = current.len();
-            keep_recent(&mut current);
-            if current.len() < count {
-                prior.clear();
+            // A custom peer can exceed the budget. A trimmed revision invalidates
+            // only its own earlier version, including one from this batch.
+            for dropped in current.drain(..recent_start(&current)) {
+                prior.retain(|line| line.id != dropped.id);
+                if same_task {
+                    saved.retain(|line| line.id != dropped.id);
+                }
             }
         }
         if (!prior.is_empty() || !current.is_empty()) && !message.parts.is_empty() {
-            let words = prompt_words(&prior, &current);
+            let dialogue: Vec<_> = prompt_lines(&prior, &current)
+                .into_iter()
+                .map(|line| {
+                    if line.from_frontend {
+                        serde_json::json!({"frontend": line.text})
+                    } else {
+                        serde_json::json!({"caller": line.text})
+                    }
+                })
+                .collect();
             notes.push((start, format!(
-                "Recent caller transcript (context only). Use the current message for requests and confirmations. {}\nCurrent message follows.\n",
-                serde_json::json!(words)
+                "Recent dialogue with the frontend agent (context only). Use the current message for requests and confirmations. {}\nCurrent message follows.\n",
+                Value::Array(dialogue)
             )));
             if same_task {
                 if !prior.is_empty() {

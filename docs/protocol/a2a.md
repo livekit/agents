@@ -306,9 +306,9 @@ extension. Other servers receive the business payload alone.
 `data` is the `livekit-agents` chat context JSON: `items`, each with
 `id`, `type` (`message`, `function_call`, `function_call_output`), the fields of that type, and `created_at` in seconds.
 The endpoint keeps the caller's history separate from its own chat messages
-and public task history. An open task can retain bounded caller text privately
+and public task history. An open task can retain bounded dialogue privately
 until it ends. The message's text parts are the turn. The remote delegation tool includes
-a [bounded caller transcript](../delegation.md#caller-transcript) by default, even on
+a [bounded caller and frontend transcript](../delegation.md#caller-transcript) by default, even on
 a shared thread. The receiving partition may lack recent turns on the caller's
 partition. Explicit history supplied to the low-level client still requires a
 separate conversation.

@@ -437,6 +437,6 @@ fn transcript_stops_before_the_matched_answer_and_skips_another_tasks_answer() {
             .map(|item| item.as_message().unwrap().id.clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(context(Some("flight"), Some(&reference)), ["city"]);
+    assert_eq!(context(Some("flight"), Some(&reference)), ["city", "presentation"]);
     assert_eq!(context(Some("hotel"), None), ["later"]);
 }

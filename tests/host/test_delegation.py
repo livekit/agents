@@ -400,9 +400,13 @@ async def test_a_voice_side_question_leaves_the_remote_input_open_until_the_pers
         assert peer.messages[1]["taskId"] == "remote-task"
         answer, transcript = peer.messages[1]["parts"]
         assert answer == {"text": "Friday"}
-        assert [m["content"] for m in transcript["data"]["items"]] == [
-            ["Why do you need the date?"]
+        items = transcript["data"]["items"]
+        assert [(m["role"], m["content"]) for m in items[-3:]] == [
+            ("assistant", ["Which date?"]),
+            ("user", ["Why do you need the date?"]),
+            ("assistant", ["To check which coverage applies."]),
         ]
+        assert all(m["role"] == "assistant" for m in items[:-3])
 
 
 async def test_interrupting_voice_input_routing_keeps_the_remote_request_open(peer: Peer) -> None:

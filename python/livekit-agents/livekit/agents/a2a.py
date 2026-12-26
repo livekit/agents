@@ -53,9 +53,10 @@ class RemoteAgent:
     ``id`` is the stable saved-state and voice eligibility key; it defaults to the canonical URL.
     Give distinct IDs to configurations with different credentials at the same URL.
 
-    LiveKit peers receive recent caller text as separate context. New work gets the last two
-    caller turns. Follow-ups get unsent lines and corrections for that task, oldest first.
-    Each send carries up to eight lines and 4,096 characters. Remaining lines stay
+    LiveKit peers receive recent caller and frontend dialogue as separate context.
+    New work gets the last two caller turns with the frontend's replies. Follow-ups
+    get unsent lines and corrections for that task, oldest first. Each send carries
+    up to eight lines and 4,096 characters across both speakers. Remaining lines stay
     eligible for later follow-ups while they are in the session history.
     Set ``share_transcript=False`` to send only the tool request or matched answer.
     """

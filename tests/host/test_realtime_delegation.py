@@ -114,6 +114,16 @@ async def open_requests(store: ContextStore, peer: Peer) -> list[str]:
     return [request.state for request in task.input_requests.values()]
 
 
+def assert_friday_answer(peer: Peer) -> None:
+    assert len(peer.messages) == 2
+    assert peer.messages[1]["taskId"] == "remote-task"
+    answer, transcript = peer.messages[1]["parts"]
+    assert answer == {"text": "Friday"}
+    items = transcript["data"]["items"]
+    assert all(m["role"] == "assistant" for m in items)
+    assert items[-1]["content"] == ["Which date?"]
+
+
 # Catches: a realtime frontend that never presents the expert's question, or that sends the
 # person's answer as new work instead of continuing the task that asked.
 async def test_a_realtime_call_presents_the_remote_question_and_answers_the_same_task(
@@ -135,9 +145,7 @@ async def test_a_realtime_call_presents_the_remote_question_and_answers_the_same
 
         session.generate_reply(user_input="Friday")
         await until(lambda: said(session, "Result: Confirmed"), "the result was not presented")
-        assert len(peer.messages) == 2
-        assert peer.messages[1]["taskId"] == "remote-task"
-        assert peer.messages[1]["parts"] == [{"text": "Friday"}]
+        assert_friday_answer(peer)
         assert await open_requests(store, peer) == ["responded"]
 
 
@@ -217,9 +225,7 @@ async def test_replacing_the_realtime_agent_keeps_the_pending_remote_question(
 
         session.generate_reply(user_input="Friday")
         await until(lambda: said(session, "Result: Confirmed"), "the result was not presented")
-        assert len(peer.messages) == 2
-        assert peer.messages[1]["taskId"] == "remote-task"
-        assert peer.messages[1]["parts"] == [{"text": "Friday"}]
+        assert_friday_answer(peer)
 
 
 # Catches: switching to an agent on another realtime model, and back, dropping the expert's
@@ -265,9 +271,7 @@ async def test_switching_realtime_models_keeps_the_pending_remote_question(peer:
 
         session.generate_reply(user_input="Friday")
         await until(lambda: said(session, "Result: Confirmed"), "the result was not presented")
-        assert len(peer.messages) == 2
-        assert peer.messages[1]["taskId"] == "remote-task"
-        assert peer.messages[1]["parts"] == [{"text": "Friday"}]
+        assert_friday_answer(peer)
 
 
 # Catches: closing a realtime call leaving a host awaiting a reply forever, or cancelling the

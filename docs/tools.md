@@ -263,7 +263,7 @@ keeps its own partition in the caller's thread. Each call reads the endpoint's c
 `capabilities.extensions`, which is only a capability hint and grants no access. Other A2A endpoints
 retain their own remote context.
 
-Peers with the LiveKit extension also receive [recent caller text](delegation.md#caller-transcript).
+Peers with the LiveKit extension also receive [recent caller and frontend dialogue](delegation.md#caller-transcript).
 Set `RemoteAgent(target, share_transcript=False)` to omit it.
 
 See [A2A](protocol/a2a.md) for the wire protocol and authentication rules.
