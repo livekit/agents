@@ -562,9 +562,10 @@ under `on_duplicate="replace"`.
 - **A block belongs to the task that enters it.** In a task the tool started, a cancel stops that
   task and not the tool's other work; the tool decides what a stopped task means.
 
-A closing voice session, and an endpoint turn that is lost, stop a tool anywhere. They can
-still cut the booking above, so a step that must not be half done needs its own recovery. Each
-task is cancelled once: a tool that catches `CancelledError` and goes on is not stopped again.
+A closing voice session, and an endpoint turn that is lost, stop a tool anywhere, also one that
+runs on after a cancel. They can still cut the booking above, so a step that must not be half
+done needs its own recovery. Each task is cancelled once: a tool that catches `CancelledError`
+and goes on is not stopped again.
 
 MCP tools, remote agents and agent tools can be cancelled while they wait. A cancelled agent
 tool only asks the tools its child runs: outside a block they run on.

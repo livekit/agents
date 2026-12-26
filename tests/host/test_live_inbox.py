@@ -471,19 +471,31 @@ def steal_lease(tmp_path: Path) -> None:
     subprocess.run([sys.executable, "-c", STEAL_LEASE, thread], check=True)
 
 
+@pytest.mark.parametrize("asked", [False, True])
 @pytest.mark.parametrize("inbox", ["queue", "live"])
 async def test_a_lost_turn_stops_a_tool_outside_a_block(
-    a2a_door: Door, tmp_path: Path, inbox: str
+    a2a_door: Door, tmp_path: Path, inbox: str, asked: bool
 ) -> None:
-    """A turn whose lease another worker took stops its tool where it waits."""
-    started, stopped = asyncio.Event(), asyncio.Event()
+    """A turn whose lease another worker took stops its tool where it waits, also after a cancel
+    that only asked it to."""
+    started, heard, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
     agent = Agent(name="booking", instructions="Help.", llm=FakeLLM([tool_call("book")]))
 
     @agent.tool
     async def book(ctx: RunContext) -> str:
         """Book a table."""
+
+        async def listen() -> None:
+            try:
+                async with ctx.allow_cancellation():
+                    await asyncio.Future[None]()
+            finally:
+                heard.set()
+
+        listener = asyncio.create_task(listen())
         started.set()
         try:
+            await asyncio.wait([listener])
             await asyncio.Future[None]()
         finally:
             stopped.set()
@@ -494,8 +506,55 @@ async def test_a_lost_turn_stops_a_tool_outside_a_block(
         streaming(door, send("Book Friday", "start")) as stream,
     ):
         await until(lambda: started.is_set() and stream.events, "the tool did not start")
+        if asked:
+            await cancel_task(door, stream.task["id"], stream.task["contextId"])
+            await asyncio.wait_for(heard.wait(), timeout=10)
+            assert not stopped.is_set()
         steal_lease(tmp_path)
         await asyncio.wait_for(stopped.wait(), timeout=10)
+
+
+async def test_a_lost_turn_leaves_a_canceled_tools_cleanup_running(
+    a2a_door: Door, tmp_path: Path
+) -> None:
+    """A tool that a cancel already stopped ends its cleanup when its turn is lost too."""
+    cleaning, release, cleaned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    lost = asyncio.Event()
+    model = FakeLLM([[tool_call("find", call_id="c1"), tool_call("pay", call_id="c2")]])
+    agent = Agent(name="booking", instructions="Help.", llm=model)
+
+    @agent.tool
+    async def find(ctx: RunContext) -> str:
+        """Find a table."""
+        try:
+            async with ctx.allow_cancellation():
+                await asyncio.Future[None]()
+        finally:
+            cleaning.set()
+            await release.wait()
+            cleaned.set()
+        return "unreachable"
+
+    @agent.tool
+    async def pay(ctx: RunContext) -> str:
+        """Pay for it."""
+        try:
+            await asyncio.Future[None]()
+        finally:
+            lost.set()
+        return "unreachable"
+
+    async with (
+        a2a_door(handler_for(agent), inbox="queue") as door,
+        streaming(door, send("Book Friday", "start")) as stream,
+    ):
+        await until(lambda: model.requests and stream.events, "the tools did not start")
+        await cancel_task(door, stream.task["id"], stream.task["contextId"])
+        await asyncio.wait_for(cleaning.wait(), timeout=10)
+        steal_lease(tmp_path)
+        await asyncio.wait_for(lost.wait(), timeout=10)
+        release.set()
+        await asyncio.wait_for(cleaned.wait(), timeout=10)
 
 
 async def test_only_an_explicit_task_id_continues_a_task_on_a_live_endpoint(

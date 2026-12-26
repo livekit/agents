@@ -6,6 +6,7 @@ use lk_agents_net::task::Cancellation;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{mpsc, oneshot};
 
 // The turn reads reports in order and sees the handler's output only once every report it
@@ -31,11 +32,22 @@ pub(super) struct ManagedOwner {
     checkpoint: Option<Arc<super::checkpoint::Port>>,
     /// Told to the handlers opened so far once their turn ends without an answer to give.
     closing: Mutex<Arc<Cancellation>>,
+    answered: AtomicBool,
+}
+
+impl Drop for ManagedOwner {
+    fn drop(&mut self) {
+        if !self.answered.load(Ordering::Relaxed) {
+            self.cut();
+        }
+    }
 }
 
 impl ManagedOwner {
     pub(super) fn with_checkpoint(checkpoint: Arc<super::checkpoint::Port>) -> Self {
-        Self { checkpoint: Some(checkpoint), ..Default::default() }
+        let mut owner = Self::default();
+        owner.checkpoint = Some(checkpoint);
+        owner
     }
 
     pub(super) fn commands(&self) -> Option<crate::session::CommandPort> {
@@ -54,6 +66,8 @@ impl ManagedOwner {
     pub(super) async fn settled(&self, cancel: bool) -> bool {
         if cancel {
             self.cut();
+        } else {
+            self.answered.store(true, Ordering::Relaxed);
         }
         let task = self.execution.lock().take();
         let Some(task) = task else { return true };

@@ -671,24 +671,40 @@ impl lk_agents_abi::a2a::turn::HandlerPort for ClosingTurn {
     }
 }
 
-// Catches: a lost endpoint turn whose run only asks its tool to stop.
+// Catches: a lost endpoint turn whose run only asks its tool to stop, or an earlier ask
+// swallowing the turn's own cancel.
 #[tokio::test(start_paused = true)]
 async fn a_closing_turn_forces_its_runs_tool_cancel() {
-    let turn = ClosingTurn::default();
-    lk_agents_net::task::Cancellation::cancel(&turn.0);
-    let mut s = setup_in(
-        Some(output::Target::Handler(Arc::new(turn))),
-        vec![Reply::Call("find_slot", json!({"day": "Monday"}))],
-        Body::UntilCancelled,
-        OutputSpec::Text { validated: false },
-        Arc::new(Registry::default()),
-    );
-    while !s.host.seen.lock().iter().any(|(c, _)| *c == "run") {
-        tokio::task::yield_now().await;
+    for asked_first in [false, true] {
+        let turn = ClosingTurn::default();
+        let closing = turn.0.clone();
+        let s = setup_in(
+            Some(output::Target::Handler(Arc::new(turn))),
+            vec![Reply::Call("find_slot", json!({"day": "Monday"}))],
+            Body::Stuck,
+            OutputSpec::Text { validated: false },
+            Arc::new(Registry::default()),
+        );
+        let cancelled = || s.host.cancelled.lock().iter().map(|(_, f)| *f).collect::<Vec<_>>();
+        while !s.host.seen.lock().iter().any(|(c, _)| *c == "run") {
+            tokio::task::yield_now().await;
+        }
+        if asked_first {
+            s.handle.cancel();
+            while cancelled().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        }
+        lk_agents_net::task::Cancellation::cancel(&closing);
+        s.handle.cancel();
+        let forced = async {
+            while cancelled().last() != Some(&true) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), forced).await.expect("the tool runs on");
+        assert_eq!(cancelled().len(), 1 + usize::from(asked_first));
     }
-    s.handle.cancel();
-    drain(&mut s.updates).await;
-    assert!(matches!(s.host.cancelled.lock().as_slice(), [(_, true)]));
 }
 
 // Catches: a body that never settles holding the run forever, or the deadline

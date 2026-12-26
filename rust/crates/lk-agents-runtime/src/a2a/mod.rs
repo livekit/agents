@@ -332,6 +332,7 @@ impl Turn {
                 Some(A2aTaskEffect::Execute { id, operation }) => {
                     let result = self.execute(&mut call, &machine, operation).await;
                     if result.is_err() {
+                        call.managed.cut();
                         self.close_handler(&mut call).await;
                     }
                     effects = machine.handle(

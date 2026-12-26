@@ -113,8 +113,11 @@ impl Execution {
         };
         receipt.finish(Ok(outcome));
     }
-    /// Both the host invoker and exact subwork report death to their existing driver.
+    /// Both the host invoker and exact subwork report death to their existing driver. A closing
+    /// turn cuts the callbacks that were only asked to stop.
     pub(crate) async fn settled(&mut self) -> Option<AgentRunEvent> {
+        let closing = self.output.as_ref().and_then(Target::closing);
+        let closing = closing.filter(|_| !self.asked.is_empty());
         tokio::select! {
             biased;
             (output, outcome) = delivered(&self.tool_outputs) => {
@@ -122,6 +125,17 @@ impl Execution {
                 let Pending::Delivering { receipt, task, .. } = pending else { unreachable!("selected delivering output") };
                 self.tool_outputs.insert(output, Pending::Delivered { receipt, _task: task });
                 Some(AgentRunEvent::ToolOutputDelivered { output, outcome })
+            }
+            () = async {
+                match &closing {
+                    Some(closing) => closing.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                for work in std::mem::take(&mut self.asked) {
+                    self.cancel(work);
+                }
+                None
             }
             _ = self.invoker.settled() => None,
         }

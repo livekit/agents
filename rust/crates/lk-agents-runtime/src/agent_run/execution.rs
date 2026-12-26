@@ -54,7 +54,7 @@ pub(crate) enum Report {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Work {
+pub(super) enum Work {
     Checkpoint(CheckpointId),
     Call(CallId),
     Render(RenderId),
@@ -103,6 +103,8 @@ pub(crate) struct Execution {
     /// Each model request in flight; a request dropped from here stops too.
     pub requests: BTreeMap<RequestId, Request>,
     operations: BTreeMap<Work, u64>,
+    /// Work asked to stop while its turn was open.
+    pub(super) asked: Vec<Work>,
     calls: BTreeMap<CallId, FunctionCall>,
     prepared: BTreeMap<ResourceId, HostRef>,
     /// The last model request's tool descriptions, by name, for its calls' `function_tool`.
@@ -134,6 +136,7 @@ impl Execution {
             events_tx,
             requests: BTreeMap::new(),
             operations: BTreeMap::new(),
+            asked: Vec::new(),
             calls: BTreeMap::new(),
             prepared: BTreeMap::new(),
             descriptions: BTreeMap::new(),
@@ -502,11 +505,14 @@ impl Execution {
     }
 
     /// Cancels the work's callback through the host; the callback still settles.
-    fn cancel(&mut self, work: Work) {
+    pub(super) fn cancel(&mut self, work: Work) {
         if let Some(invocation) = self.operations.get(&work).and_then(|op| self.invoker.live(*op)) {
             let closing = self.output.as_ref().and_then(super::output::Target::closing);
             let forced = closing.is_some_and(|closing| closing.is_cancelled());
             self.setup.host.cancel(invocation, forced);
+            if !forced {
+                self.asked.push(work);
+            }
         }
     }
 
