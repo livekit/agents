@@ -250,8 +250,7 @@ impl TaskMachine {
         &mut self,
         mut rows: Vec<lk_agents_abi::storage::thread::RoutedInbox>,
     ) -> Result<Option<Operation>, Finish> {
-        // Until the first commit, storage still returns the rows this run picked up.
-        // Picking up a working row again would fail our own task as worker-lost.
+        // the saved cursor moves only at a commit, so rows already handed to a turn come back
         if let Some(last) = self.rows.last() {
             rows.retain(|entry| entry.row.id > last.id);
         }
