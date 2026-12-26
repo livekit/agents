@@ -50,7 +50,15 @@ front_desk = AgentHandler()  # Groups the voice and text entry points.
 @front_desk.rtc_session()  # Voice uses DEFAULT_PARTITION_KEY; text has its own partition.
 async def phone(ctx: JobContext) -> None:
     binding = ctx.store.bind()
-    session = VoiceSession(llm=openai.realtime.RealtimeModel(), context=binding)
+    routing = inference.LLM("google/gemma-4-31b-it")
+    ctx.add_shutdown_callback(routing.aclose)
+    session = VoiceSession(
+        llm=openai.realtime.RealtimeModel(),
+        # Approval questions must be spoken exactly as the back office wrote them.
+        tts=inference.TTS(model="fishaudio/s2.1-pro", voice="51b44863613e405a896f7f4294c6e6d0"),
+        delegation=DelegationOptions(routing_model=routing),
+        context=binding,
+    )
     await session.start(agent=voice, room=ctx.room)
     if not session.history.items:
         await session.generate_reply(instructions="Greet the guest in one sentence.")
