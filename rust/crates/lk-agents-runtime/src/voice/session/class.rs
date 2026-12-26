@@ -786,9 +786,11 @@ impl lk_agents_abi::voice::session::VoiceSession for VoiceSession {
     fn wait_for_idle(
         &self,
         hold: Option<u64>,
+        origin: Option<VoiceCommandOrigin>,
     ) -> Result<BoxFuture<'static, Result<(), IdleRefused>>, SessionRefused> {
-        let rx = self.ask(VoiceCommandOrigin::Host, Answer::idle, |call| {
-            SpeechCommand::WaitForIdle { hold: hold.map(HoldId), call: Some(call) }
+        let rx = self.ask(origin_of(origin), Answer::idle, |call| SpeechCommand::WaitForIdle {
+            hold: hold.map(HoldId),
+            call: Some(call),
         })?;
         Ok(Box::pin(async move { rx.await.unwrap_or(Err(IdleRefused::Closing)) }))
     }

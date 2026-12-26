@@ -305,6 +305,7 @@ async def test_corrected_reply_keeps_hook_history_and_direct_calls(case: str) ->
     "case",
     [
         "foreground",
+        "idle",
         "cancel",
         "interrupt",
         "protected",
@@ -343,6 +344,11 @@ async def test_corrected_turn_waits_for_direct_tools(case: str) -> None:
         """Mark the request received."""
         calls.append("mark")
         await release.wait()
+        if case == "idle":
+            assert ctx.live_session is session
+            await ctx.live_session.wait_for_idle()
+            await ctx.live_session.say("Received.")
+            return "Marked."
         if case == "foreground":
             async with ctx.foreground() as live:
                 await live.say("Received.")
@@ -371,8 +377,8 @@ async def test_corrected_turn_waits_for_direct_tools(case: str) -> None:
             provider.reports.put_nowait(stt.Transcript("mark it", EN, final=True))
             await until(lambda: len(speeches) == 2, "no replacement speech")
             corrected = speeches[1]
-            if case == "foreground":
-                # Ask for idle before the tool requests the floor. The tool must pass first.
+            if case in ("foreground", "idle"):
+                # The host asks first, but only the tool can pass before the correction finishes.
                 asyncio.get_running_loop().call_soon(release.set)
                 async with asyncio.timeout(3):
                     await session.wait_for_idle()
@@ -396,6 +402,7 @@ async def test_corrected_turn_waits_for_direct_tools(case: str) -> None:
     assert checker.inputs == (["mark"] if interrupted else ["mark", "mark it"])
     expected = {
         "foreground": ["Received.", "Answer."],
+        "idle": ["Received.", "Answer."],
         "protected": ["Answer."],
         "forced": ["Answer."],
     }.get(case, [])

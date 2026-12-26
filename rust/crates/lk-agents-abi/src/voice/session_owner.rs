@@ -419,7 +419,7 @@ pub trait VoiceSessionFacade {
     async fn drain(&self) -> Option<super::session::DrainRefused>;
 
     /// `VoiceSession.wait_for_idle()`: answers when the session is idle (no hold but `hold`).
-    #[host(via = Running)]
+    #[host(via = Running, origin = "..voice._session_callbacks._origin")]
     async fn wait_for_idle(&self) -> Result<(), super::session::IdleRefused>;
 
     /// Internal turn commit: flush, wait for the final, commit, answer with the

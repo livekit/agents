@@ -908,6 +908,7 @@ pub trait VoiceSession: Send + Sync + Sized + 'static {
     fn wait_for_idle(
         &self,
         #[host(kw, default = None)] hold: Option<u64>,
+        #[host(kw, default = None)] origin: Option<VoiceCommandOrigin>,
     ) -> Result<BoxFuture<'static, Result<(), IdleRefused>>, SessionRefused>;
 
     /// `RunContext.foreground()`: wait for idle, then hold the floor until `release_idle_hold`.

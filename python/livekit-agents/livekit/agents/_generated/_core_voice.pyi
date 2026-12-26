@@ -861,7 +861,12 @@ class VoiceSession:
         """`VoiceSession.drain()`: the driving agent's `on_exit`, then scheduling paused until no
         speech is left. Answers `None`, or why it was refused.
         """
-    async def wait_for_idle(self, *, hold: int | None = None) -> None:
+    async def wait_for_idle(
+        self,
+        *,
+        hold: int | None = None,
+        origin: VoiceCommandOrigin | None = None,
+    ) -> None:
         """`VoiceSession.wait_for_idle()`: answers when the session is idle (no hold but `hold`)."""
     async def wait_for_idle_and_hold(self, *, origin: VoiceCommandOrigin | None = None) -> int:
         """`RunContext.foreground()`: wait for idle, then hold the floor until `release_idle_hold`.

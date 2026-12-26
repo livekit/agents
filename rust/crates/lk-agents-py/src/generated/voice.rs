@@ -4378,15 +4378,21 @@ impl VoiceSession {
     }
 
     /// `VoiceSession.wait_for_idle()`: answers when the session is idle (no hold but `hold`).
-    #[pyo3(signature = (*, hold = None))]
+    #[pyo3(signature = (*, hold = None, origin = None))]
     fn wait_for_idle<'py>(
         &self,
         py: Python<'py>,
         #[pyo3(from_py_with = _extract_voice_session_wait_for_idle_hold)]
         hold: VoiceSessionWaitForIdleHoldInput,
+        origin: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::wait_for_idle(&self.0, hold)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
+        let origin = origin
+            .map(|v| {
+                crate::generated::records::voice_session::voice_command_origin_from_py(v.as_any())
+            })
+            .transpose()?;
+        let call = crate::py_calls::detach_in_entry(py, || <VoiceSessionImpl as ::lk_agents_abi::voice::session::VoiceSession>::wait_for_idle(&self.0, hold, origin)).map_err(|e: ::lk_agents_abi::voice::session::SessionRefused| <::lk_agents_abi::voice::session::SessionRefused as crate::py_errors::HostException>::to_py_err(&e))?;
         crate::py_calls::future_into_py(py, async move {
             let () = call.await.map_err(|e: ::lk_agents_abi::voice::session::IdleRefused| <::lk_agents_abi::voice::session::IdleRefused as crate::py_errors::HostException>::to_py_err(&e))?;
             Python::attach(|py| ::pyo3::IntoPyObjectExt::into_py_any((), py))
