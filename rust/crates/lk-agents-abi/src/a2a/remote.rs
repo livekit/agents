@@ -193,6 +193,11 @@ pub trait RemoteInteraction: Send + Sync + Sized + 'static {
     #[host(call)]
     fn set_partition_chain(&self, chain: Vec<DelegationPartition>) -> Result<(), AgentClientError>;
 
+    /// Attach the caller's last `count` user turns, verbatim, to a request that starts new
+    /// work on an endpoint that speaks the LiveKit extension. `0` attaches none.
+    #[host(call)]
+    fn set_caller_turns(&self, count: u32) -> Result<(), AgentClientError>;
+
     /// The call's message; `thread_id` shares the caller's thread under `token`'s grant for it.
     #[host(call)]
     fn message(

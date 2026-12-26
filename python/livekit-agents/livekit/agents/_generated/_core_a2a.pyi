@@ -80,6 +80,11 @@ def _core_a2a_message_text(message: Message) -> str:
 def _core_a2a_message_data(message: Message) -> dict[str, object] | None:
     """The first object data part of a generated A2A message."""
 
+def _core_a2a_caller_turns(message: Message) -> list[str] | None:
+    """The caller's own recent turns a delegating frontend attached to the message, oldest
+    first; `None` when it attached none.
+    """
+
 class Reply:
     @property
     def task_id(self) -> str: ...
@@ -154,6 +159,10 @@ class _core_RemoteInteraction:
         """
     def set_partition_chain(self, chain: Sequence[DelegationPartition]) -> None:
         """Caller identities carried to the receiving endpoint for partition re-entry checks."""
+    def set_caller_turns(self, count: int) -> None:
+        """Attach the caller's last `count` user turns, verbatim, to a request that starts new
+        work on an endpoint that speaks the LiveKit extension. `0` attaches none.
+        """
     def message(
         self,
         arguments: object,

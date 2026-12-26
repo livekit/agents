@@ -277,6 +277,8 @@ pub fn _core_a2a_agent_card(
 // Declared in rust/crates/lk-agents-abi/src/a2a/client.rs.
 type MessageContentImpl =
     <crate::generated::implementations::Selected as super::Implementations>::MessageContent;
+type MessageContentCoreA2aCallerTurnsOutput =
+    ::std::option::Option<::std::vec::Vec<::std::string::String>>;
 
 /// The text parts of a generated A2A message, joined by newlines.
 #[pyfunction]
@@ -311,6 +313,20 @@ pub fn _core_a2a_message_data<'py>(
     });
     out.map(|value| ::pyo3::PyResult::Ok(crate::py_values::extra_to_py(py, &value)?.into_any()))
         .transpose()
+}
+
+/// The caller's own recent turns a delegating frontend attached to the message, oldest
+/// first; `None` when it attached none.
+#[pyfunction]
+#[pyo3(signature = (message))]
+pub fn _core_a2a_caller_turns(
+    py: Python<'_>,
+    message: Bound<'_, PyAny>,
+) -> PyResult<MessageContentCoreA2aCallerTurnsOutput> {
+    crate::py_calls::check_pid()?;
+    let message = crate::generated::records::a2a_client::message_from_py(message.as_any())?;
+    let out = py.detach(|| <MessageContentImpl as ::lk_agents_abi::a2a::client::MessageContent>::_core_a2a_caller_turns(message));
+    ::pyo3::PyResult::Ok(out)
 }
 
 // Declared in rust/crates/lk-agents-abi/src/a2a/client.rs.
@@ -659,6 +675,13 @@ inventory::submit! {
 type CoreRemoteInteractionImpl =
     <crate::generated::implementations::Selected as super::Implementations>::RemoteInteraction;
 
+fn _extract_remote_interaction_set_caller_turns_count(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<RemoteInteractionSetCallerTurnsCountInput> {
+    crate::py_values::number_from_py::<u32>(obj.as_any(), "count")
+}
+type RemoteInteractionSetCallerTurnsCountInput = u32;
+
 /// One delegation of a tool call to a remote agent.
 #[pyclass(frozen, name = "_core_RemoteInteraction", module = "livekit.agents._core")]
 pub struct CoreRemoteInteraction(pub(crate) ::std::sync::Arc<CoreRemoteInteractionImpl>);
@@ -700,6 +723,20 @@ impl CoreRemoteInteraction {
                 .collect::<PyResult<Vec<_>>>()
         })?;
         crate::py_calls::detached(py, || <CoreRemoteInteractionImpl as ::lk_agents_abi::a2a::remote::RemoteInteraction>::set_partition_chain(&self.0, chain)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
+        Ok(())
+    }
+
+    /// Attach the caller's last `count` user turns, verbatim, to a request that starts new
+    /// work on an endpoint that speaks the LiveKit extension. `0` attaches none.
+    #[pyo3(signature = (count))]
+    fn set_caller_turns(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = _extract_remote_interaction_set_caller_turns_count)]
+        count: RemoteInteractionSetCallerTurnsCountInput,
+    ) -> PyResult<()> {
+        crate::py_calls::check_pid()?;
+        py.detach(|| <CoreRemoteInteractionImpl as ::lk_agents_abi::a2a::remote::RemoteInteraction>::set_caller_turns(&self.0, count)).map_err(|e: ::lk_agents_abi::a2a::client::AgentClientError| <::lk_agents_abi::a2a::client::AgentClientError as crate::py_errors::HostException>::to_py_err(&e))?;
         Ok(())
     }
 

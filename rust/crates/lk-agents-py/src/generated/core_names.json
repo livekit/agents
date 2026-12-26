@@ -156,6 +156,7 @@
     "_core_ToolsetScopes",
     "_core_VoiceStore",
     "_core_a2a_agent_card",
+    "_core_a2a_caller_turns",
     "_core_a2a_message_data",
     "_core_a2a_message_text",
     "_core_auth_grant_allows",

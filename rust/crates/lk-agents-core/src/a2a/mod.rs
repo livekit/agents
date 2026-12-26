@@ -2,6 +2,7 @@ use lk_agents_abi::a2a_protocol as a2a;
 pub mod attachments;
 pub mod auth;
 pub mod caller_history;
+pub mod caller_turns;
 pub mod card;
 pub mod client;
 pub mod handler;

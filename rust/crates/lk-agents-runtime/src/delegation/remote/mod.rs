@@ -15,6 +15,7 @@ use lk_agents_abi::invoke::{CallContext, Cancellation as _};
 use lk_agents_abi::llm::tool_executor::ToolOutcome;
 use lk_agents_abi::{ApiConnectOptions, ChatItem, FunctionCall, HOST_TEARDOWN_TIMEOUT};
 use lk_agents_core::a2a::caller_history::{CallerHistory, HistorySharing};
+use lk_agents_core::a2a::caller_turns;
 use lk_agents_core::delegation::remote::{
     DelegationUpdate, InteractionId, RemoteInteraction as Policy, retained,
 };
@@ -65,6 +66,8 @@ struct State {
     project: Project,
     partition_chain: Vec<lk_agents_abi::a2a::remote::DelegationPartition>,
     control_scope: Option<lk_agents_abi::delegation::remote::RemoteControlScope>,
+    /// How many of the caller's last turns a request for new work carries; `0` is none.
+    caller_turns: usize,
 }
 
 #[derive(Deserialize)]
@@ -101,6 +104,7 @@ impl Port for RemoteInteraction {
             project,
             partition_chain: Vec::new(),
             control_scope: None,
+            caller_turns: 0,
         };
         Ok(Self { inner: Interaction(Arc::new(Mutex::new(state))), running: Mutex::new(None) })
     }
@@ -117,6 +121,11 @@ impl Port for RemoteInteraction {
         );
         let chain = lk_agents_core::delegation::remote::partition_chain(&metadata)?;
         self.inner.0.lock().partition_chain = chain;
+        Ok(())
+    }
+
+    fn set_caller_turns(&self, count: u32) -> Result<(), AgentClientError> {
+        self.inner.0.lock().caller_turns = count as usize;
         Ok(())
     }
 
@@ -901,7 +910,9 @@ impl Interaction {
                 .map_err(|error| AgentClientError::InvalidInput(error.to_string()))?
                 .request
         };
-        let original_call = state.policy.snapshot().id.parent_call_id;
+        let snapshot = state.policy.snapshot();
+        let original_call = snapshot.id.parent_call_id;
+        let new_work = snapshot.pending_task_id.is_none() && snapshot.input_request.is_none();
         let caller_history = offers_extension
             .then(|| {
                 CallerHistory::from_chat_items(
@@ -927,6 +938,15 @@ impl Interaction {
             .map_err(protocol)?;
         if structured {
             message.parts[0] = a2a::Part::data(arguments);
+        }
+        // The person's own words beside the model's summary of them, for new work only: an
+        // answer already carries the admitted human words, and a stock endpoint gets text only.
+        let livekit = offers_extension || authority.is_some();
+        if state.caller_turns > 0 && new_work && livekit {
+            let turns = caller_turns::select(history, state.caller_turns);
+            if !turns.is_empty() {
+                message.parts.push(caller_turns::to_part(&turns));
+            }
         }
         if offers_extension && !state.partition_chain.is_empty() {
             message.metadata.get_or_insert_default().insert(
@@ -1072,6 +1092,15 @@ impl lk_agents_abi::a2a::client::MessageContent for RemoteInteraction {
     fn _core_a2a_message_data(message: Message) -> Option<Map<String, Value>> {
         message.parts.into_iter().find_map(|part| match part {
             MessagePart::DataPart { data: Value::Object(data), .. } => Some(data),
+            _ => None,
+        })
+    }
+
+    fn _core_a2a_caller_turns(message: Message) -> Option<Vec<String>> {
+        message.parts.iter().find_map(|part| match part {
+            MessagePart::DataPart { data, metadata } => {
+                caller_turns::from_data(data, metadata.as_ref())
+            }
             _ => None,
         })
     }

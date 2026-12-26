@@ -78,6 +78,13 @@ class Message:
 
         return _core._core_a2a_message_data(self)
 
+    @property
+    def caller_turns(self) -> list[str] | None:
+        """The caller's own recent turns a delegating frontend attached, oldest first."""
+        from .. import _core
+
+        return _core._core_a2a_caller_turns(self)
+
 
 @dataclass(kw_only=True, slots=True)
 class Artifact:
