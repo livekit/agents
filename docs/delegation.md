@@ -94,52 +94,54 @@ authentication is refused. Saved IDs and addresses do not restore credentials or
 ## Conversation flow
 
 ```text
-+----------+   questions / progress / results   +---------------------+
-| Backends | --------------------------------> | Framework state     |
-+----------+                                   | Questions + identity|
-     ^                                         | required / verbatim |
-     |                                         | Answers + delivery  |
-     |                                         +---------------------+
++----------+   questions / progress / results   +----------------------+
+| Backends | --------------------------------> | Framework state      |
++----------+                                   | Tasks and questions  |
+     ^                                         | Answers and delivery |
+     |                                         +----------------------+
      |                                                   |
-     |                                       Eligible pending content
+     |                                    One presentation at a time
      |                                                   v
-     |                                         +---------------------+
-     |                                         | Frontend            |
-     |                                         | Group at presentation|
-     |                                         | Low cognitive load  |
-     |                                         +---------------------+
+     |                                         +----------------------+
+     |                                         | Frontend             |
+     |                                         | Words it for the     |
+     |                                         | person               |
+     |                                         +----------------------+
      |                                                   |
-     |                                            Text / audio
+     |                                             Text / audio
      |                                                   v
      |                                                 Person
      |                                                   |
-     |                                     Reply / canonical transcript
+     |                                                 Reply
+     |                                                   v
+     |                                         +----------------------+
+     |                                         | Response recognition |
+     |                                         | (routing model, when |
+     |                                         | questions are open)  |
+     |                                         +----------------------+
      |                                                   |
-     |                         +-------------------------+----------+
-     |                         |                                    |
-     |                         v                                    v
-     |               Answer recognition                         Frontend
-     |                 (when needed)                     Grounded reply / tool call
-     |                         |                                    |
-     |                         +----------------+-------------------+
-     |                                          v
-     |                             +-----------------------------+
-     |                             | Delegation admission        |
-     |                             | Reuse routing decision, or   |
-     |                             | answer intent + one question |
-     |                             | -> model-free destination    |
-     |                             | Validate, reserve, checkpoint |
-     |                             +-----------------------------+
-     |                                          |
-     +--------- Dispatch to original task ------+
-     |
-Backend validates answer, continues work, asks a new question or returns a result
+     |                                                   v
+     |                                         +----------------------+
+     |                                         | Frontend             |
+     |                                         | Reply and tool calls |
+     |                                         +----------------------+
+     |                                                   |
+     |                                                   v
+     |                                         +----------------------+
+     |                                         | Call admission       |
+     |                                         | (routing model, when |
+     |                                         | tasks are open)      |
+     |                                         | Validate, reserve    |
+     |                                         +----------------------+
+     |                                                   |
+     +------------- New or existing task ---------------+
 ```
 
-The frontend may speak while routing runs, but outcome claims require observed outcomes.
-Ambiguous routing requires clarification without answer dispatch; unanswered questions stay
-pending. Ended tasks cannot receive answers; the frontend explains when an answer could not
-be applied.
+With `routing_model=None`, neither routing step calls a model. The frontend's `task_id` alone
+selects the destination.
+
+Ambiguous routing sends nothing; the frontend is told to clarify, and unanswered questions stay
+pending. Ended tasks cannot receive answers.
 
 ## A natural conversation
 
@@ -154,60 +156,42 @@ Results remain grounded in the remote's actual observations and the application 
 
 ### Moving the conversation forward
 
-The frontend proactively asks the questions needed to advance the person's tasks. Pending
-questions live in framework state; the person does not need to request an update to hear them.
+In voice, the framework presents pending questions; the person does not need to ask for an update.
+It reconsiders the queue when a remote event arrives and when the conversational floor becomes
+free. The next question needs an active agent with the relevant remote tool, no running VoiceTask
+and a free floor. [Question order and limits](#q1-several-tasks-ask-together) then apply.
 
-The framework reconsiders pending questions after a human turn, a backend question or result,
-and whenever the conversational floor becomes available. It supplies eligible questions to the
-frontend, which selects and words the next prompt under the [presentation rules](#q1-several-tasks-ask-together).
-Eligibility depends on task state, tool access, VoiceTask ownership, passing and follow-up priority.
+While a heard question waits for the person's next turn, routine progress waits too. Results and
+exact output do not.
 
-The frontend handles what the person just said, then asks the next eligible question at a
-natural turn boundary. It does not speak over the person. A deferred question is reconsidered
-when its blocking condition ends, without another human message. An explicit request to return
-later follows the application's deferral policy. Routine progress and repeated acknowledgements
-cannot indefinitely postpone eligible questions.
-
-Already-presented questions follow the [passing and reminder rules](#q2-the-person-passes-a-question);
-proactivity does not mean asking the same question every turn.
-
-**Example:** A party-size question waits while the person asks about parking. After answering,
-the frontend asks "How many people for Friday?" at the next eligible prompt rather than ending
-with "Anything else?". If that question was already passed, its reminder follows Q2.
+**Example:** A party-size question arrives while the person asks about parking. The frontend
+answers about parking. When the floor is free, it asks "How many people for Friday?".
 
 ### Pacing and history
 
-Related questions can be grouped when answering them together has low cognitive load. Unanswered
-parts remain pending; a question or result cannot silently replace them. A reply can combine
-a brief answer or result with a related pending question when cognitive load stays low:
-"Friday is confirmed. How many people for Saturday?". Question limits still apply. Exact output
-and verbatim material keep their separate delivery and ordering guarantees.
+A question prompt only asks: the framework presents progress and results separately from it, and
+presents exact output and verbatim material on their own.
 
-Acknowledgements are optional and use the person's vocabulary. The frontend does not narrate
-routing, reservations or message delivery. It explains uncertainty or failure when that affects
-the person's request, and claims completion only when supported by the backend's result.
+Acknowledgements are optional and use the person's vocabulary. The frontend should not narrate
+routing, reservations or message delivery, and should claim completion only when the backend's
+result supports it.
 
 History records what was delivered, including interrupted prefixes. Receiving or generating
 text alone is not evidence that the person heard it.
 
 ### Responsiveness
 
-No extra model call or debounce is added for grouping. Routing, frontend generation and speech
-output still contribute to response latency. Track human-turn completion to first meaningful
-text/audio, question arrival to presentation, and floor-wait time separately. For questions
-waiting on the floor, also track eligibility to presentation. A filler or progress phrase does
-not count as delivering the pending answer or question. Input and interruption remain responsive
-throughout routing and generation.
-
-**Unspecified:** numerical budgets for these latency measurements.
+Grouping adds no model call or debounce. With a routing model, response recognition adds a request
+when presented questions are open. In text and pipeline voice, the frontend's reply waits for it.
+A realtime model can speak meanwhile; only its remote tool calls wait. Call admission adds another
+request when the called remote has open tasks. Input and interruption remain responsive throughout
+routing and generation.
 
 ## Responding to questions
 
-Text, pipeline voice and realtime voice share the same delegation admission rules. The
-frontend can generate a grounded conversational reply or propose a tool call while response
-recognition runs. Relevant tool execution waits for the required routing decision, validation
-and reservation. Speech claiming delivery or completion waits for the corresponding observed
-outcome; a tool proposal alone establishes neither.
+Text, pipeline voice and realtime voice share the same delegation admission rules. Remote tool
+execution waits for the required routing decision, validation and reservation. A tool proposal
+alone establishes neither delivery nor completion.
 
 Response recognition considers canonical human input, presented unresolved requests and the
 person's delivered conversation. It does not inspect another agent's private model history
@@ -236,9 +220,13 @@ The routing model identifies which questions a reply addresses. The framework va
 selection and tracks reservation and delivery. Each backend decides whether the information
 is sufficient or valid for its work.
 
-Acknowledgements reflect the observed state: recognizing an answer does not mean it reached
-the backend, and delivering it does not mean the business task completed. If the task ended
-before the answer could be applied, the frontend explains that instead of saying "Done".
+Recognizing an answer does not mean it reached the backend, and delivering it does not mean the
+business task completed. Recognition reserves the person's message and tells the frontend to
+forward it with the remote tool. When that call is admitted as the answer, the backend receives
+the person's exact words, not the `request` text the frontend wrote.
+
+With `routing_model=None`, there is no recognition or reservation. The frontend forwards the
+answer itself with the task's `task_id`, and the backend receives its `request` text.
 
 A backend needing more information asks a new follow-up or clarification question on the same
 task. The frontend presents it under the pacing rules; it does not independently reject the
@@ -298,24 +286,17 @@ inheriting a task ID. A response or clarification keeps the selected task's own 
 Configure distinct stable remote IDs when the application needs independent remote
 conversations; each ID retains its own default context.
 
-### Single-question fast path
+### When the routing model runs
 
-When a tool call is established as answering a question and the called remote has exactly one
-eligible pending question, the framework selects that destination without routing inference.
-The count is scoped to that remote's identity, not all backends or all tasks in the conversation.
-The question must be presented, unresolved and attached to a nonterminal task the caller can
-access. Native validation, reservation and checkpointing still apply before dispatch.
+| Step | Runs when | Decides |
+| --- | --- | --- |
+| Response recognition | The person sends a message while presented questions are unanswered | Which questions the message answers: none, one, several or unclear |
+| Call admission | The frontend calls a remote that has open tasks in this conversation, or an answer from this turn that may be a duplicate | New work, continue a task, forward the reserved answer or unclear |
 
-Answer intent must be established independently of the question count. Calling a remote tool,
-or supplying a `task_id`, does not by itself mean answering its question: the call can clarify
-existing work or start unrelated work. If intent or destination requires interpretation, the
-configured router is used; any existing valid routing decision is reused rather than repeated.
-Model-free selection does not validate the answer's business content or grant approval.
-
-**Example:** The restaurant tool has one eligible question, "How many people?". A call known
-to forward "Six people" uses that question without another routing-model call. "Does it have
-parking?" does not consume the question merely because it is the only one. Questions waiting
-on the taxi tool do not affect the restaurant tool's fast path.
+A call to a remote without such tasks starts new work without a routing request. The routing model
+also runs when only one question is open, and when the frontend supplied `task_id`. In that case it
+can select only that task. If the destination is unclear or routing fails, the call returns a tool
+error, sends nothing and asks the frontend to clarify.
 
 ### Targeting a remote task
 
@@ -500,55 +481,41 @@ person says only "Six" and either dinner is plausible, the frontend asks which o
 
 #### Q1. Several tasks ask together
 
-At presentation time, the framework offers eligible pending questions. The frontend starts
-with the next question in arrival order, subject to passing and follow-up priority. It can
-merge a related question, including from another task or backend, when answering together has
-**low cognitive load**: no topic switching, unrelated details to remember or unclear destinations.
-Unrelated questions wait. In voice, at most two underlying questions are asked before the
-person's next turn; verbatim questions are asked alone.
+In voice, waiting questions are asked in arrival order, subject to passing and follow-up priority.
+Other waiting questions from the **same remote** join the prompt, up to two questions in total.
+Questions from another remote wait for a later prompt. The person hears at most two questions
+before their next turn, and a verbatim question is asked alone.
 
-Grouping uses the normal frontend presentation generation, with no background grouping,
-debounce or separate model round trip. Questions arriving while the floor is occupied can
-be grouped at the next opportunity. Those arriving after selection wait for a later prompt,
-including during streamed text. Answered or withdrawn questions are excluded; if a selected
-question becomes ineligible before delivery, it is withdrawn.
+The framework groups by remote, not by topic; the frontend words the group as one sentence.
+Grouping uses the normal presentation generation. Questions arriving after a prompt was selected
+wait. If only one question was asked, a late second question from the same remote can still follow
+before the person's turn.
 
-The [routing model identifies the answered questions](#answer-routing-and-backend-validation);
-the framework retains unanswered ones. The frontend follows up on missing or ambiguous parts
-under the passing and pacing rules. Grouping never makes a partial answer resolve the whole group.
+[Response recognition](#answer-routing-and-backend-validation) identifies the answered questions;
+the framework retains the others. A partial answer never resolves the whole group.
 
-Grouping follows the [responsiveness requirements](#responsiveness); it does not add a wait
-for another question to arrive.
+In text, a run ends on one question. Other input requests stay pending in the bound conversation.
 
-**Example:** "How many people for Friday's dinner and for Saturday's?" can collect both
-answers. "Six Friday, four Saturday" answers both; "Six for Friday" leaves Saturday pending.
-"Six" requires clarification about which dinner or whether the person means both.
+**Example:** One restaurant backend asks "How many people?" for Friday and for Saturday. The
+frontend asks both together. "Six for Friday" leaves Saturday pending; "Six" alone requires
+clarification. A taxi backend's question waits for a later prompt.
 
 #### Q2. The person passes a question
 
-A side question does not answer or close a pending question. Other waiting questions can
-proceed, and the person can answer the passed question later.
+A side question does not answer or close a pending question. A question is passed when the person
+takes a turn without answering it. It stays open, and the person can answer it later.
 
-The application defines whether and when the frontend revisits a passed question, how many
-reminders are appropriate, and how to handle an explicit refusal. The framework retains the
-question and its destination and applies that policy at presentation time. It does not impose
-a fixed reminder limit or require the frontend to offer pausing or cancellation.
+In voice, the framework puts a passed question back in line behind the questions already waiting.
+It asks it again **once**, and only after another question prompt was asked. If no other question is
+asked, it does not repeat the passed one. After a second pass, the question stays open without
+another reminder. Applications cannot configure this rule; the frontend's instructions can still
+lead it to return to the subject in an ordinary reply.
 
-A brief diversion and an explicit deferral are different: after a side question, the frontend
-can return to pending work; after "Let's leave that until later", it respects that request under
-the application's policy instead of immediately asking again. Required questions remain pending
-but do not override an explicit deferral.
+Passing a question does not cancel the task, start a timeout or supply consent.
 
-The backend communicates its need for an answer through the
-[question's `required` attribute](#question-requirements). Passing a question does not itself
-cancel the task, start a timeout or supply consent.
-A clear refusal is a response the backend can handle; the resulting business behavior belongs
-to the application.
-
-**Example:** After "How many people for Friday?", the person asks about parking. Friday's
-question stays open. One application can ask it again after answering about parking; another
-can move to Saturday's question and return to Friday later. "Six for Friday" still reaches
-the original task. Neither policy automatically cancels Friday's booking.
+**Example:** After "How many people for Friday?", the person asks about parking. Friday's question
+stays open. The frontend asks a waiting taxi question next, then Friday's question once more. "Six
+for Friday" reaches the original task at any point while that task still waits.
 
 #### Q3. Which question receives an answer?
 
@@ -558,7 +525,7 @@ dispatch. The framework forwards the person's actual words to each selected dest
 Recognition does not grant business approval.
 
 A bare "yes" or "no" applies only to a presented question with a clear destination.
-Information supplied before presentation follows the [confirmation rule](#q4-the-answer-arrives-before-the-question-is-shown).
+Information supplied before presentation is [not matched to the question](#q4-the-answer-arrives-before-the-question-is-shown).
 An unheard read-back cannot be approved by a bare confirmation.
 
 **Example:** With Friday's and Saturday's party-size questions open, "Six" requires "For
@@ -567,38 +534,29 @@ does not confirm Saturday's unheard one.
 
 #### Q4. The answer arrives before the question is shown
 
-Information supplied before a question arrives or is presented remains part of the person's
-request. When a pending question asks for that information, the frontend offers the known
-value for confirmation instead of asking from scratch or silently resolving the question.
-This applies to information from the initial request as well as later input.
+Recognition considers only presented questions. Information supplied earlier stays in the
+conversation history, but the framework does not match it to a later question, offer it for
+confirmation or answer the question with it. The question is presented as usual.
 
-Confirm an unchanged detail once within its request's scope. If the backend asks for that
-same detail again, reuse the confirmed information without another confirmation turn. Changed
-values, conflicting information or a different request can require confirmation again. Reusing
-a fact does not reuse an old question reservation or approve a separate business operation.
+The backend receives what the frontend put in `request`. To avoid repeated questions, the frontend
+should include every relevant detail the person gave, and send later details to the running task.
 
-Confirmation stays tied to the question, task and human-supplied value. A correction supplies
-the revised value to that task; ambiguous confirmation requires clarification.
-
-**Example:** "Book a table Friday" is followed by "For six" before "How many people?" is
-heard. The frontend asks "Six people for Friday, right?". "Yes" confirms six for Friday;
-"Actually seven" supplies seven instead. Repeating Friday's party-size question does not
-require another confirmation of the unchanged value. Saturday remains unaffected.
+**Example:** "Book a table Friday" is followed by "For six" before "How many people?" is heard.
+If the frontend does not send "for six" to the task, the question is still presented.
 
 #### Q5. The answered task asks a follow-up
 
-In voice, an answered task's follow-up can lead the next prompt if it is ready when that
-prompt is selected. Priority lasts at most three seconds after answer delivery and ends when
-the person speaks or the backend reports progress or a final outcome. A follow-up received in
-that window can take priority once per answer, never twice consecutively. Related questions may
-still be grouped under Q1.
+In voice, after an answer is sent, other tasks' questions wait for the answered task to respond.
+The wait ends when that task reports anything, when the person speaks or after three seconds.
+Results and exact output are not held.
 
-The window does not reserve silence: another eligible question can proceed immediately. A late
-follow-up joins the pending questions without interrupting an already selected prompt.
+A follow-up question received during the wait goes ahead of the questions already waiting. This
+happens once per answer and never twice in a row for one task. A later follow-up joins the end of
+the line.
 
-**Example:** After "Six for Friday", "Inside or outside?" arrives before the next prompt is
-selected and can lead it. If only Saturday's party-size question is ready, the frontend asks
-that instead of waiting for Friday.
+**Example:** After "Six for Friday", Saturday's question waits for up to three seconds. If Friday's
+task asks "Inside or outside?" in that time, the frontend asks it first. If not, the frontend asks
+Saturday's question.
 
 #### Q6. A question no longer applies
 
@@ -622,20 +580,17 @@ was canceled, so I couldn't change it to four." It does not say both bookings ar
 
 #### Q7. A question is interrupted
 
-Presentation is tracked per question using delivered words. A question counts as presented
-when those words make the requested information and its destination clear. An unheard or
-incomplete question stays pending. In text, the same rule uses content actually delivered to
-the person, not generated tokens.
+A question counts as presented only when the reply that asks it finishes without interruption. If
+that reply is interrupted, every question in it remains unpresented and is offered again when the
+floor is free. This includes a grouped question the person already heard, because presentation is
+not tracked per sentence. In text, the same rule uses the content delivered to the person.
 
-After handling the interruption, the frontend asks only the missing question or clarification
-at the next eligible opportunity. It does not restart an entire grouped prompt or repeat a
-question already answered. Verbatim questions retain their exact-wording guarantee. Reminder
-and deferral policy still apply.
+An answer spoken over an unfinished question is not matched to it by response recognition. The
+frontend can still send it to the task with `task_id`. Verbatim questions keep their exact wording
+when asked again.
 
-**Example:** "How many people for Friday? And for Saturday?" is interrupted after the first
-question. "Six for Friday" answers Friday. Saturday stays pending; the frontend can later ask
-"And for Saturday?" without repeating Friday. If only "How many..." was heard, the question
-has not been presented clearly and can be asked again.
+**Example:** "How many people for Friday, and for Saturday?" is interrupted after "Friday". Both
+questions remain unpresented and can be asked again.
 
 ### Changing a request
 
@@ -645,16 +600,21 @@ to information already sent.
 
 #### C1. The person changes or repeats a running request
 
-The frontend identifies affected work and preserves unchanged constraints. An earlier result
-cannot satisfy a revised request. Repetition alone does not authorize another business action.
-An explicit `task_id` continues known work; continuation does not undo committed effects.
+The frontend calls the remote tool again. With a `task_id`, the call continues that task. Without
+one, the routing model chooses between continuing an open task and starting new work; with routing
+disabled, the call starts new work. The framework does not replace or cancel the earlier task by
+itself. Continuation does not undo committed effects.
 
-**Unspecified:** whether automatic routing continues or replaces changed/repeated work, how
-replacement links old and new tasks, and what happens if cancellation or replacement fails.
+The framework does not deduplicate requests. Two calls with the same `request` and no `task_id` can
+start two tasks, so the frontend must recognize that its earlier request is still running.
 
-**Example:** "Find a table Friday for six" becomes "Make it Saturday". Six remains the party
-size, and a Friday result cannot be presented as Saturday's booking. Continuing versus
-replacing the task is unspecified.
+The backend's [inbox policy](server.md#a-message-while-a-turn-is-running) decides whether a running
+task can accept the message. A refusal returns to the frontend as a tool error, and the original
+work continues.
+
+**Example:** "Find a table Friday for six" becomes "Make it Saturday". A continued task receives
+"Saturday" and still has the original party size. If the call starts new work instead, Friday's
+search continues until it finishes or the frontend cancels it.
 
 #### C2. A change answers an open question
 
@@ -667,18 +627,17 @@ those words and can search Saturday or ask which time.
 #### C3. The person corrects an answer
 
 A correction can replace a reserved answer before dispatch. Once the earlier answer may
-have been sent, the framework retains its identity and reconciles admission. Corrections do
-not undo committed effects. Continuation versus replacement after dispatch is unspecified
-as described in C1.
+have been sent, the framework retains it unchanged. The correction is then a new message to the task, as described
+in C1. Corrections do not undo committed effects.
 
 **Example:** "Six" is followed by "Sorry, seven". If six definitely has not left, only seven
-is sent. Otherwise, the framework reconciles the earlier send and handles seven as a correction.
+is sent. Otherwise, the task receives six, and the frontend can send seven to it as a correction.
 
 #### C4. Several tasks are running when a change arrives
 
 Only identified tasks receive the change; unrelated work continues unchanged. An ambiguous
-destination requires clarification. This also applies to tasks on one backend. Continuation
-versus replacement follows the unspecified rule in C1.
+destination requires clarification. This also applies to tasks on one backend. C1 describes how a
+change continues a task or starts new work.
 
 **Example:** "Seven people for Friday" changes Friday only; "Seven for both" changes both
 dinner bookings. "Seven" requires clarification if either booking is plausible.
@@ -778,11 +737,11 @@ same effective request when they refer to the same work.
 
 The frontend does not wait through a debounce period to discover whether more text is coming.
 Endpoint queue, batch and live policies govern admission. They do not by themselves establish
-that an earlier task was canceled. Automatic continuation or replacement follows the
-unspecified rule in C1.
+that an earlier task was canceled. C1 describes how a later message continues a task or starts new
+work.
 
 **Example:** The person sends "Book dinner Friday", "seven people" and "at eight" as
-three messages before a reply. The effective request retains Friday, seven people and 8 pm.
+three messages before a reply. All three messages stay in the conversation.
 The first message does not wait for a typing pause before it can be processed.
 
 #### T2. Answer across channels
