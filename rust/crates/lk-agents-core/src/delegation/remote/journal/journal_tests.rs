@@ -567,6 +567,71 @@ fn direct_contextless_messages_and_several_tasks_are_independent_exchanges() {
     assert_eq!(state.default_context_id.as_deref(), Some("shared"));
 }
 
+fn booking_history(message_id: &str, parts: serde_json::Value) -> RemoteInput {
+    let task = json!({
+        "id":"booking", "contextId":"trip", "status":{"state":"TASK_STATE_WORKING"},
+        "history":[{"messageId":message_id, "role":"ROLE_USER", "parts":parts}]
+    });
+    RemoteInput::Response {
+        request_id: "start".into(),
+        response: Box::new(A2AResponse::Stream(a2a::StreamResponse::Task(
+            serde_json::from_value(task).unwrap(),
+        ))),
+    }
+}
+
+fn caller_context() -> a2a::Part {
+    crate::a2a::caller_history::CallerHistory::decode(json!({"items":[]}))
+        .unwrap()
+        .to_part()
+        .unwrap()
+}
+
+fn booking_send(id: &str) -> RemoteInput {
+    let mut input = send(id, "Book a seat", None);
+    let RemoteInput::Prepare { request: A2ARequest::Send(send), .. } = &mut input else {
+        unreachable!()
+    };
+    send.message.parts.push(caller_context());
+    input
+}
+
+#[test]
+fn task_history_cannot_strip_context_from_an_undispatched_send() {
+    let mut state = RemoteAgentState::new("https://booking.test".into());
+    dispatched(&mut state, "start", send("start", "Hello", None));
+    apply(&mut state, booking_send("pending")).unwrap();
+    let result =
+        apply(&mut state, booking_history("message_pending", json!([{"text":"Book a seat"}])));
+    assert_eq!(result.unwrap_err(), conflict("message_pending"));
+}
+
+#[test]
+fn task_history_can_omit_caller_history_but_cannot_change_the_turn() {
+    let mut state = RemoteAgentState::new("https://booking.test".into());
+    dispatched(&mut state, "start", booking_send("start"));
+    apply(&mut state, booking_history("message_start", json!([{"text":"Book a seat"}]))).unwrap();
+    assert_eq!(state.messages["message_start"].parts.len(), 2);
+    assert_eq!(state.messages["message_start"].task_id.as_deref(), Some("booking"));
+    assert!(
+        apply(&mut state, booking_history("message_start", json!([{"text":"Cancel the seat"}])))
+            .is_err()
+    );
+}
+
+#[test]
+fn task_history_cannot_strip_context_from_a_message_only_seen_from_the_peer() {
+    let mut state = RemoteAgentState::new("https://booking.test".into());
+    dispatched(&mut state, "start", send("start", "Hello", None));
+    apply(
+        &mut state,
+        booking_history("peer_only", json!([{"text":"Book a seat"}, caller_context()])),
+    )
+    .unwrap();
+    let result = apply(&mut state, booking_history("peer_only", json!([{"text":"Book a seat"}])));
+    assert_eq!(result.unwrap_err(), conflict("peer_only"));
+}
+
 #[test]
 fn conflicting_peer_content_is_journaled_without_overwriting_accepted_messages() {
     let mut state = RemoteAgentState::new("https://booking.test".into());
