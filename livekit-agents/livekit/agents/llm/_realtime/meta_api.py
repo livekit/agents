@@ -119,8 +119,9 @@ def _merge_property_schemas(first: Any, second: Any) -> Any:
         return first
 
     def literal_values(schema: dict[str, Any]) -> list[Any] | None:
-        if isinstance(schema.get("enum"), list):
-            return schema["enum"]
+        enum = schema.get("enum")
+        if isinstance(enum, list):
+            return enum
         if "const" in schema:
             return [schema["const"]]
         return None
