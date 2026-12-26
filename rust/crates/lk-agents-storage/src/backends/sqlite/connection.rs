@@ -248,7 +248,54 @@ pub(super) fn connect(
     conn.pragma_update(None, "journal_mode", "WAL").map_err(sqlite_error)?;
     conn.pragma_update(None, "synchronous", "NORMAL").map_err(sqlite_error)?;
     unixepoch(&conn, clock.clone())?;
+    vector_functions(&conn)?;
     Ok(conn)
+}
+
+/// sqlite-vec's scalar functions, as AgentDB serves them: without the `vec0` and `vec_each`
+/// modules `sqlite3_vec_init` registers beside them, which AgentDB does not serve.
+fn vector_functions(conn: &rusqlite::Connection) -> Result<(), StorageError> {
+    use rusqlite::ffi;
+    use std::ffi::{c_char, c_int};
+    type Init = unsafe extern "C" fn(
+        *mut ffi::sqlite3,
+        *mut *mut c_char,
+        *const ffi::sqlite3_api_routines,
+    ) -> c_int;
+    let failed = |rc| sqlite_error(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None));
+    // SAFETY: the crate declares `sqlite3_vec_init` without parameters; its C definition is
+    // `Init`, compiled with SQLITE_CORE, so it calls SQLite directly and ignores the API table.
+    let init = unsafe {
+        std::mem::transmute::<*const (), Init>(sqlite_vec::sqlite3_vec_init as *const ())
+    };
+    // SAFETY: the handle is `conn`'s, open for this call, and used on this thread only.
+    let db = unsafe { conn.handle() };
+    let mut message = std::ptr::null_mut();
+    // SAFETY: `db` is open; SQLite allocates `message` on failure, and freeing null is a no-op.
+    let rc = unsafe {
+        let rc = init(db, &mut message, std::ptr::null());
+        ffi::sqlite3_free(message.cast());
+        rc
+    };
+    if rc != ffi::SQLITE_OK {
+        return Err(failed(rc));
+    }
+    for module in [c"vec0", c"vec_each"] {
+        // SAFETY: `db` is open; a null module drops the one registered under the name.
+        let rc = unsafe {
+            ffi::sqlite3_create_module_v2(
+                db,
+                module.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if rc != ffi::SQLITE_OK {
+            return Err(failed(rc));
+        }
+    }
+    Ok(())
 }
 
 /// `unixepoch()` and `unixepoch('subsec')`, the forms the schema uses, read from `clock`.
@@ -340,6 +387,12 @@ fn run(
     }
     conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
         AuthAction::Transaction { .. } => Authorization::Deny,
+        // AgentDB refuses a vec0 vector index by name, before its missing module.
+        AuthAction::CreateVtable { module_name, .. }
+            if module_name.eq_ignore_ascii_case("vec0") =>
+        {
+            Authorization::Deny
+        }
         _ => Authorization::Allow,
     }));
     let _admission = Admission(conn);
@@ -437,6 +490,56 @@ mod tests {
         let closed = conn.query(Statement::raw("SELECT 1")).await;
         assert!(matches!(closed, Err(StorageError::Unavailable(_))), "{closed:?}");
     }
+    /// Every local connection serves sqlite-vec's scalar functions, as AgentDB does; a `vec0`
+    /// index and `vec_each` are refused, as there.
+    #[tokio::test]
+    async fn vector_functions_are_served_without_vec0() {
+        let dir = crate::testing::TempDir::new("vec_");
+        let conn = FileConnection::open(dir.0.join("db.sqlite"), true, crate::testing::threads())
+            .await
+            .unwrap();
+        conn.batch(vec![
+            Statement::raw("CREATE TABLE memories (id INTEGER PRIMARY KEY, embedding BLOB)"),
+            Statement::raw(
+                "INSERT INTO memories VALUES (1, vec_f32('[1, 0]')), (2, vec_f32('[0.6, 0.8]')), \
+                 (3, vec_f32('[0, 1]'))",
+            ),
+        ])
+        .await
+        .unwrap();
+        let nearest = Statement::raw(
+            "SELECT id FROM memories ORDER BY vec_distance_cosine(embedding, vec_f32(?1)) LIMIT 2",
+        )
+        .with(vec![SqlValue::Text("[0.1, 1]".into())]);
+        assert_eq!(
+            conn.query(nearest).await.unwrap(),
+            vec![vec![SqlValue::Int(3)], vec![SqlValue::Int(2)]]
+        );
+        let measured = Statement::raw(
+            "SELECT vec_distance_l2(vec_f32('[0, 0]'), vec_f32('[3, 4]')), vec_length(embedding) \
+             FROM memories WHERE id = 1",
+        );
+        assert_eq!(
+            conn.query(measured).await.unwrap(),
+            vec![vec![SqlValue::Double(5.0), SqlValue::Int(2)]]
+        );
+
+        let index = conn
+            .batch(vec![Statement::raw("CREATE VIRTUAL TABLE near USING vec0(embedding float[2])")])
+            .await;
+        assert!(
+            matches!(&index, Err(StorageError::Invalid(e)) if e.contains("not authorized")),
+            "{index:?}"
+        );
+        let each =
+            conn.query(Statement::raw("SELECT value FROM vec_each(vec_f32('[1, 2]'))")).await;
+        assert!(
+            matches!(&each, Err(StorageError::Invalid(e)) if e.contains("no such table: vec_each")),
+            "{each:?}"
+        );
+        conn.close().await;
+    }
+
     #[test]
     fn corrupt_or_forbidden_databases_are_not_retryable() {
         for code in [

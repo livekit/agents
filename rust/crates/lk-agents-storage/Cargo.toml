@@ -47,6 +47,9 @@ http-body-util = "0.1"
 percent-encoding = "2"
 # Local storage: thread files and the registry; `unixepoch()` reads the injected clock.
 rusqlite = { version = "0.32.1", features = ["bundled", "hooks", "functions"] }
+# Vector functions on every local connection (`vec_distance_cosine`, `vec_f32`, ...), as AgentDB
+# serves them: the same sqlite-vec release, compiled into the binary against rusqlite's SQLite.
+sqlite-vec = "=0.1.9"
 # The seed of each retry's jitter.
 rand = "0.9"
 # AgentDB supports compressed responses and optional request compression.
