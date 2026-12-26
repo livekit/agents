@@ -690,7 +690,17 @@ async def test_voice_reply_handles_keep_their_own_gemini_responses(gemini_live: 
             handles = []
             for index in range(2):
                 handle = session.generate_reply(instructions=f"request {index}")
-                await gemini_live.wait_sent("clientContent", count=index + 1)
+                # Instruction updates also send clientContent, but leave the turn open.
+                await until(
+                    lambda count=index + 1: (
+                        gemini_live.received
+                        and sum(
+                            t.get("turnComplete") is True for t in gemini_live.sent("clientContent")
+                        )
+                        >= count
+                    ),
+                    "Gemini receives the reply request",
+                )
                 await gemini_live.send(
                     serverContent={
                         **gemini_live.AUDIO,

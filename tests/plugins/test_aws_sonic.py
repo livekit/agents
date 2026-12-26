@@ -21,6 +21,7 @@ from aws_sdk_bedrock_runtime.models import (
     ValidationException,
 )
 from botocore.credentials import RefreshableCredentials
+from pydantic import BaseModel
 from smithy_aws_event_stream.exceptions import InvalidEventBytes
 
 from livekit import rtc
@@ -230,20 +231,19 @@ async def lookup(city: str) -> str:
     return city
 
 
+class Address(BaseModel):
+    city: str
+
+
 async def test_tool_schema_with_nested_parameters_reaches_prompt_start(
     session: sonic.RealtimeSession, bedrock: Bedrock
 ) -> None:
     """Tool parameters, nested models included, reach the promptStart tool spec; https://github.com/livekit/agents/pull/4177 https://github.com/livekit/agents/pull/2910"""
-    from pydantic import BaseModel
-
-    class Address(BaseModel):
-        city: str
 
     async def find(address: Address, unit: str) -> str:
         """Find an address."""
         return address.city
 
-    find.__annotations__.update(address=Address, unit=str)
     duplex = await start(session, bedrock, tools=[llm.function_tool(find)])
     spec = duplex.sent[1]["promptStart"]["toolConfiguration"]["tools"][0]["toolSpec"]
     schema = json.loads(spec["inputSchema"]["json"])
