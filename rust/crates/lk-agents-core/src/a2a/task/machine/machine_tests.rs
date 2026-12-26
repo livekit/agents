@@ -731,6 +731,35 @@ fn open_recovery(m: &mut TaskMachine) {
 }
 
 #[test]
+fn a_resent_live_answer_watches_the_task_its_receipt_continues() {
+    let mut receipt = row(TaskState::Completed);
+    receipt.data.metadata.insert(MERGED_INTO_KEY.into(), serde_json::json!("booking"));
+    let mut m = continuing(Policy::Live, Some("booking"));
+    m.handle(A2aTaskEvent::Start, Duration::ZERO);
+    assert_eq!(
+        step(&mut m, Completion::Task(Some(receipt.clone()))),
+        Operation::ReadTask("booking".into())
+    );
+    let booking = TaskRow { task_id: "booking".into(), ..row(TaskState::Working) };
+    assert_eq!(step(&mut m, Completion::Task(Some(booking))), Operation::ReadInbox);
+    assert!(matches!(
+        step(&mut m, Completion::Inbox(vec![])),
+        Operation::Open { access: Access::Exclusive(WhenHeld::Reject), .. }
+    ));
+
+    for (policy, target) in
+        [(Policy::Batch, Some("booking")), (Policy::Live, None), (Policy::Live, Some("other"))]
+    {
+        let mut m = continuing(policy, target);
+        m.handle(A2aTaskEvent::Start, Duration::ZERO);
+        let effects = at(&mut m, Duration::ZERO, Ok(Completion::Task(Some(receipt.clone()))));
+        assert!(
+            matches!(effects.as_slice(), [A2aTaskEffect::Finished(Ok(answer))] if answer.task_id == "receipt")
+        );
+    }
+}
+
+#[test]
 fn a_live_watcher_checks_the_lease_after_the_inbox_advanced() {
     let mut m = watching_working(Policy::Live);
     for error in [

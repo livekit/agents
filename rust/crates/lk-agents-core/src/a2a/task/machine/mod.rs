@@ -635,6 +635,14 @@ impl TaskMachine {
                 == self.message.task_id.as_deref()
     }
 
+    fn observe_continuation(&mut self, receipt: &TaskRow) -> Operation {
+        self.task_id = receipt.data.metadata[MERGED_INTO_KEY]
+            .as_str()
+            .expect("a checked continuation target")
+            .to_owned();
+        self.observe()
+    }
+
     fn observe(&mut self) -> Operation {
         self.phase = Phase::Observe;
         Operation::ReadTask(self.task_id.clone())
@@ -746,6 +754,10 @@ impl TaskMachine {
         match completion {
             Completion::Task(Some(row)) => {
                 self.task_id = row.task_id.clone();
+                // A completed continuation receipt can point to work that still needs recovery.
+                if self.continued_elsewhere(&row) {
+                    return Ok(Some(self.observe_continuation(&row)));
+                }
                 if answered(&row) {
                     let answer = Answer::row(row.task_id.clone(), Some(row), None);
                     return Err(Finish::Answer(Box::new(answer)));
@@ -1002,13 +1014,7 @@ impl TaskMachine {
     ) -> Result<Option<Operation>, Finish> {
         let row = match completion {
             Completion::Task(Some(row)) if self.continued_elsewhere(&row) => {
-                // Under live the response to a continuation is the task it names, once that
-                // task settles; its own receipt only points there.
-                self.task_id = row.data.metadata[MERGED_INTO_KEY]
-                    .as_str()
-                    .expect("a checked continuation target")
-                    .to_owned();
-                return Ok(Some(self.observe()));
+                return Ok(Some(self.observe_continuation(&row)));
             }
             Completion::Task(Some(row)) if answered(&row) => {
                 let answer =
