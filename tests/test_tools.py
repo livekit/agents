@@ -2882,3 +2882,598 @@ class TestToolCallEvents:
         assert len(scheduled) == 1
         assert scheduled[0].status == "scheduled"
         assert set(scheduled[0].update_ids) == {"a_final", "b_final"}
+
+
+class TestToolSchemaCaching:
+    def test_function_arguments_model_reuses_compiled_model_across_calls(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from livekit.agents.llm import utils as llm_utils
+
+        @function_tool
+        async def cached_tool(name: str, retries: int = 2) -> str:
+            """Cached tool.
+
+            Args:
+                name: Target name.
+                retries: Retry count.
+            """
+            return f"{name}:{retries}"
+
+        calls = 0
+        orig_create_model = llm_utils.create_model
+
+        def counting_create_model(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            return orig_create_model(*args, **kwargs)
+
+        monkeypatch.setattr(llm_utils, "create_model", counting_create_model)
+
+        first = function_arguments_to_pydantic_model(cached_tool)
+        second = function_arguments_to_pydantic_model(cached_tool)
+
+        assert first is second, "expected identical cached Pydantic model class"
+        assert calls == 1, f"expected create_model once, got {calls}"
+
+    def test_bound_agent_tool_reuses_model_across_instances_without_retaining_agent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import gc
+        import weakref
+
+        from livekit.agents.llm import utils as llm_utils
+
+        create_calls = 0
+        strict_calls = 0
+        orig_create_model = llm_utils.create_model
+        orig_to_strict = llm_utils._strict.to_strict_json_schema
+
+        def counting_create_model(*args: Any, **kwargs: Any) -> Any:
+            nonlocal create_calls
+            create_calls += 1
+            return orig_create_model(*args, **kwargs)
+
+        def counting_to_strict(*args: Any, **kwargs: Any) -> Any:
+            nonlocal strict_calls
+            strict_calls += 1
+            return orig_to_strict(*args, **kwargs)
+
+        monkeypatch.setattr(llm_utils, "create_model", counting_create_model)
+        monkeypatch.setattr(llm_utils._strict, "to_strict_json_schema", counting_to_strict)
+
+        class LocalAgent(Agent):
+            def __init__(self) -> None:
+                super().__init__(instructions="local")
+
+            @function_tool
+            async def lookup(self, query: str, limit: int = 5) -> str:
+                """Look up records.
+
+                Args:
+                    query: Search query.
+                    limit: Max records.
+                """
+                return f"{query}:{limit}"
+
+        first_agent: LocalAgent | None = LocalAgent()
+        agent_ref = weakref.ref(first_agent)
+        first_schema = build_strict_openai_schema(first_agent.lookup)
+        first_args, first_kwargs = prepare_function_arguments(
+            fnc=first_agent.lookup, json_arguments='{"query": "abc", "limit": null}'
+        )
+        first_agent = None
+        gc.collect()
+
+        second_agent = LocalAgent()
+        second_schema = build_strict_openai_schema(second_agent.lookup)
+        second_args, second_kwargs = prepare_function_arguments(
+            fnc=second_agent.lookup, json_arguments='{"query": "xyz", "limit": 3}'
+        )
+
+        assert agent_ref() is None, "cache must not retain bound Agent instances"
+        assert first_schema == second_schema
+        assert (first_args, first_kwargs) == (("abc", 5), {})
+        assert (second_args, second_kwargs) == (("xyz", 3), {})
+        assert create_calls == 1, f"expected create_model once across instances, got {create_calls}"
+        assert strict_calls == 1, (
+            f"expected to_strict_json_schema once across instances, got {strict_calls}"
+        )
+
+    def test_ephemeral_function_tool_is_garbage_collected(self) -> None:
+        import gc
+        import weakref
+
+        def build_ephemeral() -> tuple[weakref.ReferenceType[Any], weakref.ReferenceType[Any]]:
+            @function_tool
+            async def temp_tool(item: str, count: int = 1) -> str:
+                """Temporary tool."""
+                return f"{item}:{count}"
+
+            build_strict_openai_schema(temp_tool)
+            build_legacy_openai_schema(temp_tool)
+            prepare_function_arguments(fnc=temp_tool, json_arguments='{"item": "a"}')
+            return weakref.ref(temp_tool), weakref.ref(temp_tool._func)
+
+        tool_ref, func_ref = build_ephemeral()
+        gc.collect()
+
+        assert tool_ref() is None, "cache must not retain ephemeral FunctionTool wrappers"
+        assert func_ref() is None, "cache must not retain ephemeral underlying functions"
+
+    def test_handoff_agent_return_annotations_do_not_leak_in_tool_cache(self) -> None:
+        import gc
+        import weakref
+
+        def run_local_handoffs() -> list[weakref.ReferenceType[Any]]:
+            class LocalHandoffAgent(Agent):
+                def __init__(self) -> None:
+                    super().__init__(instructions="handoff")
+
+                @function_tool
+                async def transfer(self, reason: str) -> Any:
+                    """Transfer to self."""
+                    return self
+
+            # Attach live non-stringified return annotations (as produced in modules
+            # without PEP 563 stringification) before caching.
+            LocalHandoffAgent.transfer._func.__annotations__["return"] = LocalHandoffAgent
+            LocalHandoffAgent.transfer.__annotations__["return"] = LocalHandoffAgent
+
+            class LocalTupleAgent(Agent):
+                def __init__(self) -> None:
+                    super().__init__(instructions="tuple handoff")
+
+                @function_tool
+                async def transfer(self, reason: str) -> Any:
+                    """Transfer with message."""
+                    return self, reason
+
+            LocalTupleAgent.transfer._func.__annotations__["return"] = tuple[LocalTupleAgent, str]
+            LocalTupleAgent.transfer.__annotations__["return"] = tuple[LocalTupleAgent, str]
+
+            class MutualAgentA(Agent):
+                def __init__(self) -> None:
+                    super().__init__(instructions="a")
+
+                @function_tool
+                async def to_b(self, reason: str) -> Any:
+                    """Hand off to B."""
+                    return MutualAgentB()
+
+            class MutualAgentB(Agent):
+                def __init__(self) -> None:
+                    super().__init__(instructions="b")
+
+                @function_tool
+                async def to_a(self, reason: str) -> Any:
+                    """Hand off to A."""
+                    return MutualAgentA()
+
+            MutualAgentA.to_b._func.__annotations__["return"] = MutualAgentB
+            MutualAgentA.to_b.__annotations__["return"] = MutualAgentB
+            MutualAgentB.to_a._func.__annotations__["return"] = MutualAgentA
+            MutualAgentB.to_a.__annotations__["return"] = MutualAgentA
+
+            agents = [LocalHandoffAgent(), LocalTupleAgent(), MutualAgentA(), MutualAgentB()]
+            tools = [agents[0].transfer, agents[1].transfer, agents[2].to_b, agents[3].to_a]
+            for tool in tools:
+                build_strict_openai_schema(tool)
+                build_legacy_openai_schema(tool)
+                prepare_function_arguments(fnc=tool, json_arguments='{"reason": "done"}')
+
+            return [
+                weakref.ref(LocalHandoffAgent),
+                weakref.ref(LocalTupleAgent),
+                weakref.ref(MutualAgentA),
+                weakref.ref(MutualAgentB),
+                *(weakref.ref(ag) for ag in agents),
+            ]
+
+        refs = run_local_handoffs()
+        gc.collect()
+        assert all(ref() is None for ref in refs), (
+            "tool cache must not retain Agent classes or instances via return annotations"
+        )
+
+    def test_custom_signature_bound_tool_does_not_thrash_shared_cache(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import inspect
+
+        from livekit.agents.llm import utils as llm_utils
+
+        class LocalBoundAgent(Agent):
+            def __init__(self) -> None:
+                super().__init__(instructions="bound")
+
+            @function_tool
+            async def query(self, term: str, limit: int = 10) -> str:
+                """Query items."""
+                return f"{term}:{limit}"
+
+        create_calls = 0
+        orig_create_model = llm_utils.create_model
+
+        def counting_create_model(*args: Any, **kwargs: Any) -> Any:
+            nonlocal create_calls
+            create_calls += 1
+            return orig_create_model(*args, **kwargs)
+
+        monkeypatch.setattr(llm_utils, "create_model", counting_create_model)
+
+        custom_bound = LocalBoundAgent().query
+        sig = inspect.signature(custom_bound)
+        custom_bound.__signature__ = sig.replace(  # type: ignore[attr-defined]
+            parameters=[sig.parameters["term"]]
+        )
+        standard_bound = LocalBoundAgent().query
+
+        for _ in range(5):
+            custom_schema = build_strict_openai_schema(custom_bound)
+            standard_schema = build_strict_openai_schema(standard_bound)
+            assert set(custom_schema["function"]["parameters"]["properties"]) == {"term"}
+            assert set(standard_schema["function"]["parameters"]["properties"]) == {
+                "term",
+                "limit",
+            }
+            assert prepare_function_arguments(fnc=custom_bound, json_arguments='{"term": "a"}') == (
+                ("a",),
+                {},
+            )
+            assert prepare_function_arguments(
+                fnc=standard_bound, json_arguments='{"term": "a", "limit": null}'
+            ) == (("a", 10), {})
+
+        assert create_calls == 2, (
+            f"expected create_model once for custom and once for standard bound tool, got {create_calls}"
+        )
+
+    @pytest.mark.parametrize("internally_tagged", [False, True])
+    def test_build_schemas_isolate_caller_mutations_and_reuse_cache(
+        self, monkeypatch: pytest.MonkeyPatch, internally_tagged: bool
+    ) -> None:
+        import copy
+
+        from livekit.agents.llm import utils as llm_utils
+
+        @function_tool
+        async def search(
+            query: Annotated[str, Field(json_schema_extra=lambda s: s.__setitem__("meta", (1, 2)))],
+            option: MockOption = MockOption.A,
+            tags: list[str] | None = None,
+        ) -> str:
+            """Search items.
+
+            Args:
+                query: Search query.
+                option: Search mode.
+                tags: Optional tags.
+            """
+            return f"{query}:{option.value}"
+
+        create_calls = 0
+        strict_calls = 0
+        orig_create_model = llm_utils.create_model
+        orig_to_strict = llm_utils._strict.to_strict_json_schema
+
+        def counting_create_model(*args: Any, **kwargs: Any) -> Any:
+            nonlocal create_calls
+            create_calls += 1
+            return orig_create_model(*args, **kwargs)
+
+        def counting_to_strict(*args: Any, **kwargs: Any) -> Any:
+            nonlocal strict_calls
+            strict_calls += 1
+            return orig_to_strict(*args, **kwargs)
+
+        monkeypatch.setattr(llm_utils, "create_model", counting_create_model)
+        monkeypatch.setattr(llm_utils._strict, "to_strict_json_schema", counting_to_strict)
+
+        strict_first = build_strict_openai_schema(search)
+        strict_expected = copy.deepcopy(strict_first)
+        strict_first["function"]["parameters"]["properties"]["query"]["type"] = "mutated"
+        strict_first["function"]["parameters"]["required"].append("injected")
+
+        legacy_first = build_legacy_openai_schema(search, internally_tagged=internally_tagged)
+        legacy_expected = copy.deepcopy(legacy_first)
+        legacy_params = (
+            legacy_first["parameters"]
+            if internally_tagged
+            else legacy_first["function"]["parameters"]
+        )
+        legacy_params["properties"]["query"]["type"] = "mutated"
+        legacy_params["required"].append("injected")
+
+        strict_second = build_strict_openai_schema(search)
+        legacy_second = build_legacy_openai_schema(search, internally_tagged=internally_tagged)
+
+        assert strict_second == strict_expected
+        assert legacy_second == legacy_expected
+        assert create_calls == 1, f"expected create_model once, got {create_calls}"
+        assert strict_calls == 1, f"expected to_strict_json_schema once, got {strict_calls}"
+
+        search.info.description = "Updated description"
+        strict_updated = build_strict_openai_schema(search)
+        assert strict_updated["function"]["description"] == "Updated description"
+        assert create_calls == 1
+        assert strict_calls == 1
+
+    def test_prepare_function_arguments_reuses_model_and_signature_across_calls(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from livekit.agents.llm import utils as llm_utils
+        from livekit.agents.llm.utils import validated_arguments
+        from livekit.agents.voice.events import RunContext
+
+        class NestedPrefs(BaseModel):
+            color: str = "blue"
+
+        @function_tool
+        async def update_prefs(
+            ctx: RunContext,
+            user_id: str,
+            prefs: NestedPrefs,
+            notify: bool = True,
+        ) -> str:
+            """Update preferences."""
+            return user_id
+
+        @function_tool(
+            raw_schema={
+                "name": "raw_with_ctx",
+                "description": "Raw tool",
+                "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}},
+            }
+        )
+        async def raw_with_ctx(ctx: RunContext, raw_arguments: dict[str, object]) -> str:
+            return str(raw_arguments)
+
+        create_calls = 0
+        sig_calls = 0
+        hint_calls = 0
+        orig_create_model = llm_utils.create_model
+        orig_signature = llm_utils.inspect.signature
+        orig_get_type_hints = llm_utils.get_type_hints
+
+        def counting_create_model(*args: Any, **kwargs: Any) -> Any:
+            nonlocal create_calls
+            create_calls += 1
+            return orig_create_model(*args, **kwargs)
+
+        def counting_signature(*args: Any, **kwargs: Any) -> Any:
+            nonlocal sig_calls
+            sig_calls += 1
+            return orig_signature(*args, **kwargs)
+
+        def counting_get_type_hints(*args: Any, **kwargs: Any) -> Any:
+            nonlocal hint_calls
+            hint_calls += 1
+            return orig_get_type_hints(*args, **kwargs)
+
+        monkeypatch.setattr(llm_utils, "create_model", counting_create_model)
+        monkeypatch.setattr(llm_utils.inspect, "signature", counting_signature)
+        monkeypatch.setattr(llm_utils, "get_type_hints", counting_get_type_hints)
+
+        fake_ctx = MagicMock(spec=RunContext)
+        args, kwargs = prepare_function_arguments(
+            fnc=update_prefs,
+            json_arguments='{"user_id": "u1", "prefs": {"color": null}, "notify": null}',
+            call_ctx=fake_ctx,
+        )
+        assert args == (fake_ctx, "u1", NestedPrefs(color="blue"), True)
+        assert kwargs == {}
+        sig_calls_after_first = sig_calls
+
+        args, kwargs = prepare_function_arguments(
+            fnc=update_prefs,
+            json_arguments='{"user_id": "u2", "prefs": {"color": "green"}, "notify": false}',
+            call_ctx=fake_ctx,
+        )
+        assert args == (fake_ctx, "u2", NestedPrefs(color="green"), False)
+        assert kwargs == {}
+
+        validated = validated_arguments(
+            update_prefs, {"user_id": "u3", "prefs": {"color": None}, "notify": None}
+        )
+        assert validated == {
+            "user_id": "u3",
+            "prefs": NestedPrefs(color="blue"),
+            "notify": True,
+        }
+        assert create_calls == 1, f"expected create_model once, got {create_calls}"
+        assert sig_calls == sig_calls_after_first, (
+            f"expected no extra inspect.signature calls after first prepare, got {sig_calls}"
+        )
+        assert hint_calls == 1, f"expected get_type_hints once for FunctionTool, got {hint_calls}"
+
+        raw_sig_before = sig_calls
+        for raw_payload in ('{"x": 1}', '{"x": 2}'):
+            args, kwargs = prepare_function_arguments(
+                fnc=raw_with_ctx, json_arguments=raw_payload, call_ctx=fake_ctx
+            )
+            assert args == (fake_ctx, json.loads(raw_payload))
+            assert kwargs == {}
+
+        assert create_calls == 1, "RawFunctionTool must not compile a Pydantic model"
+        assert sig_calls == raw_sig_before + 1, (
+            f"expected inspect.signature once for RawFunctionTool, got {sig_calls - raw_sig_before}"
+        )
+        assert hint_calls == 2, f"expected get_type_hints once per tool, got {hint_calls}"
+
+    def test_tool_cache_invalidates_when_function_metadata_changes(self) -> None:
+        import inspect
+
+        async def mutable_fn(x: str = "a", *, flag: bool = False) -> str:
+            """Original doc.
+
+            Args:
+                x: Original description.
+            """
+            return x
+
+        model_initial = function_arguments_to_pydantic_model(mutable_fn)
+        assert model_initial.__name__ == "MutableFnArgs"
+        assert model_initial.model_json_schema()["properties"]["x"]["description"] == (
+            "Original description."
+        )
+        assert model_initial().x == "a"
+        assert model_initial().flag is False
+
+        mutable_fn.__doc__ = "Updated doc.\n\nArgs:\n    x: New description."
+        model_doc = function_arguments_to_pydantic_model(mutable_fn)
+        assert model_doc is not model_initial
+        assert model_doc.model_json_schema()["properties"]["x"]["description"] == (
+            "New description."
+        )
+
+        mutable_fn.__defaults__ = ("b",)
+        model_defaults = function_arguments_to_pydantic_model(mutable_fn)
+        assert model_defaults().x == "b"
+
+        assert mutable_fn.__kwdefaults__ is not None
+        mutable_fn.__kwdefaults__["flag"] = True
+        model_kwdefaults = function_arguments_to_pydantic_model(mutable_fn)
+        assert model_kwdefaults().flag is True
+
+        mutable_fn.__annotations__["x"] = int
+        mutable_fn.__defaults__ = (7,)
+        model_annotations = function_arguments_to_pydantic_model(mutable_fn)
+        assert model_annotations.model_json_schema()["properties"]["x"]["type"] == "integer"
+        assert model_annotations().x == 7
+
+        mutable_fn.__name__ = "renamed_fn"
+        model_renamed = function_arguments_to_pydantic_model(mutable_fn)
+        assert model_renamed.__name__ == "RenamedFnArgs"
+
+        # Mutating __doc__ or __signature__ on one bound FunctionTool does not poison another.
+        agent_one = DummyAgent()
+        agent_two = DummyAgent()
+        bound_one = agent_one.mock_tool_in_agent
+        bound_two = agent_two.mock_tool_in_agent
+        _ = function_arguments_to_pydantic_model(bound_two)
+
+        bound_doc = DummyAgent().mock_tool_in_agent
+        bound_doc.__doc__ = "Custom doc.\n\nArgs:\n    arg1: Overridden arg1 doc."
+        assert (
+            function_arguments_to_pydantic_model(bound_doc).model_json_schema()["properties"][
+                "arg1"
+            ]["description"]
+            == "Overridden arg1 doc."
+        )
+        assert (
+            function_arguments_to_pydantic_model(bound_two).model_json_schema()["properties"][
+                "arg1"
+            ]["description"]
+            == "The first argument"
+        )
+
+        sig_one = inspect.signature(bound_one)
+        bound_one.__signature__ = sig_one.replace(  # type: ignore[attr-defined]
+            parameters=[sig_one.parameters["arg1"]]
+        )
+        assert set(function_arguments_to_pydantic_model(bound_one).model_fields) == {"arg1"}
+        assert set(function_arguments_to_pydantic_model(bound_two).model_fields) == {
+            "arg1",
+            "opt_arg2",
+        }
+
+    def test_tool_cache_handles_non_weakrefable_and_custom_callables(self) -> None:
+        import functools
+
+        class _BrokenEq:
+            def __eq__(self, other: object) -> bool:
+                raise ValueError("ambiguous equality")
+
+        class _SlottedCallable:
+            __slots__ = ()
+            __name__ = "slotted_call"
+            __doc__ = "Slotted callable."
+            __annotations__ = {"value": int}
+
+            def __call__(self, value: int) -> str:
+                return str(value)
+
+        class _PlainHelper:
+            async def run(self, text: str, count: int = 2) -> str:
+                """Run helper."""
+                return text * count
+
+        def base_fn(prefix: str, item: str) -> str:
+            """Base function."""
+            return f"{prefix}:{item}"
+
+        sentinel = _BrokenEq()
+
+        def eq_error_default(tag: str = "ok", marker: Any = sentinel) -> str:
+            """Function with non-comparable default."""
+            return tag
+
+        helper = _PlainHelper()
+        wrapped_method = function_tool(helper.run)
+        partial_fn = functools.partial(base_fn, "pre")
+        partial_fn.__name__ = "partial_base"  # type: ignore[attr-defined]
+        partial_fn.__annotations__ = base_fn.__annotations__  # type: ignore[attr-defined]
+
+        slotted_model = function_arguments_to_pydantic_model(_SlottedCallable())
+        assert set(slotted_model.model_fields) == {"value"}
+
+        wrapped_slotted = function_tool(_SlottedCallable())
+        assert set(
+            build_strict_openai_schema(wrapped_slotted)["function"]["parameters"]["properties"]
+        ) == {"value"}
+        assert set(
+            build_legacy_openai_schema(wrapped_slotted)["function"]["parameters"]["properties"]
+        ) == {"value"}
+        assert prepare_function_arguments(fnc=wrapped_slotted, json_arguments='{"value": 7}') == (
+            (7,),
+            {},
+        )
+
+        partial_model = function_arguments_to_pydantic_model(partial_fn)
+        assert set(partial_model.model_fields) == {"item"}
+
+        method_model_a = function_arguments_to_pydantic_model(helper.run)
+        method_model_b = function_arguments_to_pydantic_model(_PlainHelper().run)
+        assert method_model_a is method_model_b
+        assert set(method_model_a.model_fields) == {"text", "count"}
+
+        wrapped_schema = build_strict_openai_schema(wrapped_method)
+        assert set(wrapped_schema["function"]["parameters"]["properties"]) == {"text", "count"}
+
+        eq_model = function_arguments_to_pydantic_model(eq_error_default)
+        assert eq_model().tag == "ok"
+        eq_error_default.__defaults__ = ("ok", _BrokenEq())
+        eq_model_rebuilt = function_arguments_to_pydantic_model(eq_error_default)
+        assert eq_model_rebuilt is not eq_model
+        assert eq_model_rebuilt().tag == "ok"
+
+        from livekit.agents.voice.events import RunContext
+
+        class _SubRunContext(RunContext):
+            pass
+
+        @function_tool
+        async def needs_sub_ctx(ctx: _SubRunContext, value: str) -> str:
+            """Tool requiring RunContext subclass."""
+            return value
+
+        with pytest.raises(ToolError, match="missing a required argument"):
+            prepare_function_arguments(
+                fnc=needs_sub_ctx,
+                json_arguments='{"value": "hi"}',
+                call_ctx=MagicMock(spec=RunContext),
+            )
+
+        @function_tool(on_duplicate="confirm")
+        async def confirm_tool(order_id: str) -> str:
+            """Confirm tool."""
+            return order_id
+
+        confirm_schema_a = build_strict_openai_schema(confirm_tool)
+        confirm_schema_b = build_strict_openai_schema(confirm_tool)
+        assert confirm_schema_a == confirm_schema_b
+        assert (
+            "lk_agents_confirm_duplicate"
+            in confirm_schema_a["function"]["parameters"]["properties"]
+        )

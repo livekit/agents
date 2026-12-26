@@ -7,12 +7,16 @@ import copy
 import inspect
 import json
 import re
+import threading
+import types
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Any,
     cast,
+    get_args,
     get_origin,
     get_type_hints,
 )
@@ -31,7 +35,7 @@ from ..log import logger
 from ..utils import images
 from . import _strict
 from .chat_context import ChatContext, ImageContent
-from .tool_context import FunctionTool, RawFunctionTool, ToolError
+from .tool_context import FunctionTool, RawFunctionTool, ToolError, _BaseFunctionTool
 
 if TYPE_CHECKING:
     from ..voice.events import RunContext
@@ -246,14 +250,383 @@ def serialize_image(image: ImageContent, *, use_cache: bool = True) -> Serialize
     return serialized_image
 
 
+_JSON_SCALAR_TYPES = (str, int, float, bool, type(None))
+
+
+def _copy_schema(value: Any) -> Any:
+    """Return a mutation-isolated copy of a JSON-schema value."""
+    value_type = type(value)
+    if value_type is dict:
+        return {k: _copy_schema(v) for k, v in value.items()}
+    if value_type is list:
+        return [_copy_schema(v) for v in value]
+    if value_type in _JSON_SCALAR_TYPES:
+        return value
+    return copy.deepcopy(value)
+
+
+def _safe_eq(a: Any, b: Any) -> bool:
+    if a is b:
+        return True
+    try:
+        return bool(a == b)
+    except Exception:
+        return False
+
+
+@dataclass(frozen=True)
+class _FuncFingerprint:
+    name: str
+    doc: str | None
+    code: types.CodeType
+    annotations: dict[str, Any] | None
+    annotate_id: int | None
+    defaults: tuple[Any, ...] | None
+    kwdefaults: dict[str, Any] | None
+    signature_override: inspect.Signature | None
+
+
+@dataclass
+class _ToolCacheEntry:
+    fingerprint: _FuncFingerprint
+    signature: inspect.Signature | None = None
+    context_params: tuple[tuple[str, Any], ...] | None = None
+    model: type[BaseModel] | None = None
+    json_schema: dict[str, Any] | None = None
+    strict_json_schema: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class _ResponseFormatSchemaEntry:
+    name: str
+    annotations: dict[str, Any] | None
+    annotate_id: int | None
+    core_schema_id: int | None
+    validator_id: int | None
+    strict_schema: dict[str, Any]
+
+
+_SCHEMA_CACHE_LOCK = threading.RLock()
+_TOOL_CACHE: weakref.WeakKeyDictionary[Any, dict[bool, _ToolCacheEntry]] = (
+    weakref.WeakKeyDictionary()
+)
+_RESPONSE_FORMAT_SCHEMA_CACHE: weakref.WeakKeyDictionary[type[Any], _ResponseFormatSchemaEntry] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _param_annotations(func: Callable[..., Any]) -> dict[str, Any] | None:
+    annotations = getattr(func, "__annotations__", None)
+    return (
+        {k: v for k, v in annotations.items() if k != "return"}
+        if isinstance(annotations, dict)
+        else annotations
+    )
+
+
+def _strip_return_annotation(sig: inspect.Signature | None) -> inspect.Signature | None:
+    if sig is None or sig.return_annotation is inspect.Signature.empty:
+        return sig
+    return sig.replace(return_annotation=inspect.Signature.empty)
+
+
+def _standard_bound_signature(underlying: types.FunctionType) -> inspect.Signature:
+    sig = inspect.signature(underlying)
+    params = list(sig.parameters.values())[1:]
+    return sig.replace(parameters=params, return_annotation=inspect.Signature.empty)
+
+
+def _references_target(obj: Any, target: Any, seen: set[int] | None = None) -> bool:
+    if obj is target:
+        return True
+    if type(obj) in _JSON_SCALAR_TYPES:
+        return False
+    if seen is None:
+        seen = set()
+    obj_id = id(obj)
+    if obj_id in seen:
+        return False
+    seen.add(obj_id)
+
+    if isinstance(obj, dict):
+        return any(
+            _references_target(k, target, seen) or _references_target(v, target, seen)
+            for k, v in obj.items()
+        )
+    if isinstance(obj, (tuple, list, set, frozenset)):
+        return any(_references_target(item, target, seen) for item in obj)
+
+    origin = get_origin(obj)
+    if origin is not None:
+        return _references_target(origin, target, seen) or any(
+            _references_target(arg, target, seen) for arg in get_args(obj)
+        )
+
+    if is_typed_dict(obj):
+        return _references_target(getattr(obj, "__annotations__", None), target, seen)
+
+    return False
+
+
+def _make_func_fingerprint(
+    func: Callable[..., Any], underlying: types.FunctionType
+) -> _FuncFingerprint:
+    annotate = getattr(func, "__annotate__", None)
+    kwdefaults = underlying.__kwdefaults__
+    return _FuncFingerprint(
+        name=func.__name__,
+        doc=func.__doc__,
+        code=underlying.__code__,
+        annotations=_param_annotations(func),
+        annotate_id=id(annotate) if annotate is not None else None,
+        defaults=underlying.__defaults__,
+        kwdefaults=dict(kwdefaults) if isinstance(kwdefaults, dict) else kwdefaults,
+        signature_override=_strip_return_annotation(getattr(func, "__signature__", None)),
+    )
+
+
+def _fingerprint_matches(
+    fp: _FuncFingerprint,
+    func: Callable[..., Any],
+    underlying: types.FunctionType,
+) -> bool:
+    annotate = getattr(func, "__annotate__", None)
+    sig_override = _strip_return_annotation(getattr(func, "__signature__", None))
+    return (
+        func.__name__ == fp.name
+        and func.__doc__ == fp.doc
+        and underlying.__code__ is fp.code
+        and (id(annotate) if annotate is not None else None) == fp.annotate_id
+        and _safe_eq(_param_annotations(func), fp.annotations)
+        and _safe_eq(underlying.__defaults__, fp.defaults)
+        and _safe_eq(underlying.__kwdefaults__, fp.kwdefaults)
+        and _safe_eq(sig_override, fp.signature_override)
+    )
+
+
+def _has_standard_wrapper_metadata(
+    func: _BaseFunctionTool[Any, Any, Any],
+    underlying: types.FunctionType,
+    *,
+    is_bound: bool,
+) -> bool:
+    return (
+        getattr(func, "__name__", None) == underlying.__name__
+        and func.__doc__ == underlying.__doc__
+        and getattr(func, "__annotate__", None) is getattr(underlying, "__annotate__", None)
+        and _safe_eq(_param_annotations(func), _param_annotations(underlying))
+        and (
+            is_bound
+            or _strip_return_annotation(getattr(func, "__signature__", None))
+            == _strip_return_annotation(getattr(underlying, "__signature__", None))
+        )
+    )
+
+
+def _resolve_tool_cache_target(
+    func: Callable[..., Any],
+) -> tuple[Any, bool, types.FunctionType] | None:
+    if isinstance(func, _BaseFunctionTool):
+        wrapped = func._func
+        if isinstance(wrapped, types.FunctionType):
+            underlying = wrapped
+            is_bound = func._instance is not None
+        elif (
+            func._instance is None
+            and isinstance(wrapped, types.MethodType)
+            and isinstance(wrapped.__func__, types.FunctionType)
+        ):
+            underlying = wrapped.__func__
+            is_bound = True
+        else:
+            return None
+        if _has_standard_wrapper_metadata(func, underlying, is_bound=is_bound):
+            return underlying, is_bound, underlying
+        return func, False, underlying
+    if isinstance(func, types.FunctionType):
+        return func, False, func
+    if isinstance(func, types.MethodType) and isinstance(func.__func__, types.FunctionType):
+        return func.__func__, True, func.__func__
+    return None
+
+
+def _get_or_create_slot_entry(
+    owner: Any,
+    slot: bool,
+    func: Callable[..., Any],
+    underlying: types.FunctionType,
+) -> _ToolCacheEntry:
+    slots = _TOOL_CACHE.get(owner)
+    if slots is not None:
+        entry = slots.get(slot)
+        if entry is not None and _fingerprint_matches(entry.fingerprint, func, underlying):
+            return entry
+    entry = _ToolCacheEntry(fingerprint=_make_func_fingerprint(func, underlying))
+    if slots is None:
+        _TOOL_CACHE[owner] = {slot: entry}
+    else:
+        slots[slot] = entry
+    return entry
+
+
+def _get_tool_cache_entry(func: Callable[..., Any]) -> _ToolCacheEntry | None:
+    target = _resolve_tool_cache_target(func)
+    if target is None:
+        return None
+    owner, slot, underlying = target
+    with _SCHEMA_CACHE_LOCK:
+        slots = _TOOL_CACHE.get(owner)
+        if slots is not None:
+            entry = slots.get(slot)
+            if entry is not None and _fingerprint_matches(entry.fingerprint, func, underlying):
+                return entry
+
+        # Bound _BaseFunctionTool wrappers carry a per-instance __signature__; if a
+        # caller replaced it with a custom signature, isolate that wrapper on its own
+        # cache slot so it does not evict the shared (underlying, True) entry.
+        if slot and owner is underlying and isinstance(func, _BaseFunctionTool):
+            sig_override = _strip_return_annotation(getattr(func, "__signature__", None))
+            expected_sig = (
+                _standard_bound_signature(underlying)
+                if func._instance is not None
+                else _strip_return_annotation(getattr(underlying, "__signature__", None))
+            )
+            if not _safe_eq(sig_override, expected_sig):
+                return _get_or_create_slot_entry(func, False, func, underlying)
+
+        return _get_or_create_slot_entry(owner, slot, func, underlying)
+
+
+def _inspect_tool_signature(
+    func: Callable[..., Any],
+) -> tuple[inspect.Signature, dict[str, Any], tuple[tuple[str, Any], ...]]:
+    signature = inspect.signature(func)
+    type_hints = get_type_hints(func, include_extras=True)
+    context_params = tuple(
+        (param_name, get_origin(type_hint) or type_hint)
+        for param_name in signature.parameters
+        if is_context_type((type_hint := type_hints[param_name]), allow_subclasses=True)
+    )
+    return signature, type_hints, context_params
+
+
+def _build_pydantic_model_from_parts(
+    func: Callable[..., Any],
+    signature: inspect.Signature,
+    type_hints: dict[str, Any],
+) -> type[BaseModel]:
+    from docstring_parser import parse_from_object
+
+    fnc_names = func.__name__.split("_")
+    fnc_name = "".join(x.capitalize() for x in fnc_names)
+    model_name = fnc_name + "Args"
+
+    docstring = parse_from_object(func)
+    param_docs = {p.arg_name: p.description for p in docstring.params}
+
+    # field_name -> (type, FieldInfo or default)
+    fields: dict[str, Any] = {}
+
+    for param_name, param in signature.parameters.items():
+        type_hint = type_hints[param_name]
+
+        if is_context_type(type_hint, allow_subclasses=True):
+            continue
+
+        default_value = param.default if param.default is not param.empty else ...
+        field_info = FieldInfo.from_annotation(type_hint)
+
+        if default_value is not ... and field_info.default is PydanticUndefined:
+            field_info.default = default_value
+
+        if field_info.description is None:
+            field_info.description = param_docs.get(param_name)
+
+        fields[param_name] = (field_info.annotation, field_info)
+
+    return create_model(model_name, **fields)
+
+
+def _get_or_build_tool_model(
+    func: Callable[..., Any], entry: _ToolCacheEntry | None
+) -> type[BaseModel]:
+    if entry is not None and entry.model is not None:
+        return entry.model
+
+    signature, type_hints, context_params = _inspect_tool_signature(func)
+    model = _build_pydantic_model_from_parts(func, signature, type_hints)
+    if entry is not None:
+        stripped_sig = _strip_return_annotation(signature)
+        with _SCHEMA_CACHE_LOCK:
+            if entry.model is None:
+                entry.signature = stripped_sig
+                entry.context_params = context_params
+                entry.model = model
+            return entry.model
+    return model
+
+
+def _get_tool_signature_and_context(
+    func: Callable[..., Any], entry: _ToolCacheEntry | None = None
+) -> tuple[inspect.Signature, tuple[tuple[str, Any], ...]]:
+    if entry is None:
+        entry = _get_tool_cache_entry(func)
+    if entry is not None and entry.signature is not None and entry.context_params is not None:
+        return entry.signature, entry.context_params
+
+    signature, _, context_params = _inspect_tool_signature(func)
+    stripped_sig = _strip_return_annotation(signature)
+    assert stripped_sig is not None
+    if entry is not None:
+        with _SCHEMA_CACHE_LOCK:
+            if entry.signature is None or entry.context_params is None:
+                entry.signature = stripped_sig
+                entry.context_params = context_params
+            return entry.signature, entry.context_params
+    return stripped_sig, context_params
+
+
+def _get_tool_model_and_schema(
+    func: Callable[..., Any], entry: _ToolCacheEntry | None = None
+) -> tuple[type[BaseModel], dict[str, Any]]:
+    if entry is None:
+        entry = _get_tool_cache_entry(func)
+    if entry is not None and entry.model is not None and entry.json_schema is not None:
+        return entry.model, entry.json_schema
+
+    model = _get_or_build_tool_model(func, entry)
+    schema = model.model_json_schema()
+    if entry is not None:
+        with _SCHEMA_CACHE_LOCK:
+            if entry.json_schema is None:
+                entry.json_schema = schema
+            return model, entry.json_schema
+    return model, schema
+
+
+def _get_tool_strict_schema(func: Callable[..., Any]) -> dict[str, Any]:
+    entry = _get_tool_cache_entry(func)
+    if entry is not None and entry.strict_json_schema is not None:
+        return entry.strict_json_schema
+
+    model = _get_or_build_tool_model(func, entry)
+    schema = _strict.to_strict_json_schema(model, null_sentinel_for_defaults=True)
+    if entry is not None:
+        with _SCHEMA_CACHE_LOCK:
+            if entry.strict_json_schema is None:
+                entry.strict_json_schema = schema
+            return entry.strict_json_schema
+    return schema
+
+
 def build_legacy_openai_schema(
     function_tool: FunctionTool, *, internally_tagged: bool = False
 ) -> dict[str, Any]:
     """non-strict mode tool description
     see https://serde.rs/enum-representations.html for the internally tagged representation"""
-    model = function_arguments_to_pydantic_model(function_tool)
+    _, cached_schema = _get_tool_model_and_schema(function_tool)
+    schema = _copy_schema(cached_schema)
     info = function_tool.info
-    schema = model.model_json_schema()
 
     if internally_tagged:
         return {
@@ -277,9 +650,8 @@ def build_strict_openai_schema(
     function_tool: FunctionTool,
 ) -> dict[str, Any]:
     """strict mode tool description"""
-    model = function_arguments_to_pydantic_model(function_tool)
+    schema = _copy_schema(_get_tool_strict_schema(function_tool))
     info = function_tool.info
-    schema = _strict.to_strict_json_schema(model, null_sentinel_for_defaults=True)
 
     return {
         "type": "function",
@@ -336,9 +708,39 @@ def to_response_format_param(
     return name, json_schema_type
 
 
+def _response_format_cache_matches(
+    entry: _ResponseFormatSchemaEntry, response_format: type[Any]
+) -> bool:
+    if response_format.__name__ != entry.name:
+        return False
+    if entry.annotations is not None:
+        annotate = getattr(response_format, "__annotate__", None)
+        return (id(annotate) if annotate is not None else None) == entry.annotate_id and _safe_eq(
+            getattr(response_format, "__annotations__", None), entry.annotations
+        )
+    core_schema = getattr(response_format, "__pydantic_core_schema__", None)
+    validator = getattr(response_format, "__pydantic_validator__", None)
+    return (id(core_schema) if core_schema is not None else None) == entry.core_schema_id and (
+        id(validator) if validator is not None else None
+    ) == entry.validator_id
+
+
 def to_openai_response_format(response_format: type | dict[str, Any]) -> dict[str, Any]:
     if isinstance(response_format, dict):
         return response_format
+
+    if inspect.isclass(response_format):
+        with _SCHEMA_CACHE_LOCK:
+            cached = _RESPONSE_FORMAT_SCHEMA_CACHE.get(response_format)
+        if cached is not None and _response_format_cache_matches(cached, response_format):
+            return {
+                "type": "json_schema",
+                "json_schema": {
+                    "schema": _copy_schema(cached.strict_schema),
+                    "name": cached.name,
+                    "strict": True,
+                },
+            }
 
     name, json_schema_type = to_response_format_param(response_format)
 
@@ -346,6 +748,36 @@ def to_openai_response_format(response_format: type | dict[str, Any]) -> dict[st
     # the raw payload themselves), so the schema must be exactly what validation
     # accepts. Defaulted fields stay required; the model produces their values.
     schema = _strict.to_strict_json_schema(json_schema_type)
+
+    if inspect.isclass(response_format) and getattr(response_format, "__pydantic_complete__", True):
+        if is_typed_dict(response_format):
+            ann = dict(response_format.__annotations__)
+            if not _references_target(ann, response_format):
+                annotate = getattr(response_format, "__annotate__", None)
+                entry = _ResponseFormatSchemaEntry(
+                    name=name,
+                    annotations=ann,
+                    annotate_id=id(annotate) if annotate is not None else None,
+                    core_schema_id=None,
+                    validator_id=None,
+                    strict_schema=_copy_schema(schema),
+                )
+                with _SCHEMA_CACHE_LOCK:
+                    _RESPONSE_FORMAT_SCHEMA_CACHE[response_format] = entry
+        else:
+            core_schema = getattr(response_format, "__pydantic_core_schema__", None)
+            validator = getattr(response_format, "__pydantic_validator__", None)
+            entry = _ResponseFormatSchemaEntry(
+                name=name,
+                annotations=None,
+                annotate_id=None,
+                core_schema_id=id(core_schema) if core_schema is not None else None,
+                validator_id=id(validator) if validator is not None else None,
+                strict_schema=_copy_schema(schema),
+            )
+            with _SCHEMA_CACHE_LOCK:
+                _RESPONSE_FORMAT_SCHEMA_CACHE[response_format] = entry
+
     return {
         "type": "json_schema",
         "json_schema": {
@@ -534,40 +966,7 @@ def _json_type_matches(value: Any, typ: str) -> bool:
 
 def function_arguments_to_pydantic_model(func: Callable[..., Any]) -> type[BaseModel]:
     """Create a Pydantic model from a function's signature. (excluding context types)"""
-
-    from docstring_parser import parse_from_object
-
-    fnc_names = func.__name__.split("_")
-    fnc_name = "".join(x.capitalize() for x in fnc_names)
-    model_name = fnc_name + "Args"
-
-    docstring = parse_from_object(func)
-    param_docs = {p.arg_name: p.description for p in docstring.params}
-
-    signature = inspect.signature(func)
-    type_hints = get_type_hints(func, include_extras=True)
-
-    # field_name -> (type, FieldInfo or default)
-    fields: dict[str, Any] = {}
-
-    for param_name, param in signature.parameters.items():
-        type_hint = type_hints[param_name]
-
-        if is_context_type(type_hint, allow_subclasses=True):
-            continue
-
-        default_value = param.default if param.default is not param.empty else ...
-        field_info = FieldInfo.from_annotation(type_hint)
-
-        if default_value is not ... and field_info.default is PydanticUndefined:
-            field_info.default = default_value
-
-        if field_info.description is None:
-            field_info.description = param_docs.get(param_name)
-
-        fields[param_name] = (field_info.annotation, field_info)
-
-    return create_model(model_name, **fields)
+    return _get_or_build_tool_model(func, _get_tool_cache_entry(func))
 
 
 # Patterns for chat-template tokens that sometimes leak into tool-call arguments
@@ -729,6 +1128,20 @@ def prepare_function_arguments(
         raise
 
 
+def _validate_function_arguments(
+    fnc: FunctionTool, args_dict: dict[str, Any], entry: _ToolCacheEntry | None
+) -> dict[str, Any]:
+    model_type, schema = _get_tool_model_and_schema(fnc, entry)
+
+    # Strict LLM schemas represent defaulted fields as nullable (see
+    # _ensure_strict_json_schema): null means "use the default". Resolve
+    # the sentinel, including in nested models, before validation.
+    args_dict = _inject_schema_defaults(args_dict, schema=schema, root=schema)
+
+    model = model_type.model_validate(args_dict)  # can raise ValidationError
+    return _shallow_model_dump(model)
+
+
 def validated_arguments(
     fnc: FunctionTool | RawFunctionTool, args_dict: dict[str, Any]
 ) -> dict[str, Any]:
@@ -746,16 +1159,7 @@ def validated_arguments(
     if isinstance(fnc, RawFunctionTool):
         return args_dict
 
-    model_type = function_arguments_to_pydantic_model(fnc)
-
-    # Strict LLM schemas represent defaulted fields as nullable (see
-    # _ensure_strict_json_schema): null means "use the default". Resolve
-    # the sentinel, including in nested models, before validation.
-    schema = model_type.model_json_schema()
-    args_dict = _inject_schema_defaults(args_dict, schema=schema, root=schema)
-
-    model = model_type.model_validate(args_dict)  # can raise ValidationError
-    return _shallow_model_dump(model)
+    return _validate_function_arguments(fnc, args_dict, _get_tool_cache_entry(fnc))
 
 
 def _prepare_function_arguments(
@@ -764,12 +1168,12 @@ def _prepare_function_arguments(
     args_dict: dict[str, Any],
     call_ctx: RunContext[Any] | None,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-    signature = inspect.signature(fnc)
-    type_hints = get_type_hints(fnc, include_extras=True)
-
     if isinstance(fnc, FunctionTool):
-        raw_fields = validated_arguments(fnc, args_dict)
+        entry = _get_tool_cache_entry(fnc)
+        raw_fields = _validate_function_arguments(fnc, args_dict, entry)
+        signature, context_params = _get_tool_signature_and_context(fnc, entry)
     elif isinstance(fnc, RawFunctionTool):
+        signature, context_params = _get_tool_signature_and_context(fnc)
         # e.g async def open_gate(self, raw_arguments: dict[str, object]):
         # raw_arguments is required when using raw function tools
         raw_fields = {
@@ -779,24 +1183,20 @@ def _prepare_function_arguments(
         raise ValueError(f"Unsupported function tool type: {type(fnc)}")
 
     # inject RunContext (or subclasses) if needed
-    context_dict = {}
-    for param_name, _ in signature.parameters.items():
-        type_hint = type_hints[param_name]
-        if not is_context_type(type_hint, allow_subclasses=True) or call_ctx is None:
-            continue
-
-        expected_type = get_origin(type_hint) or type_hint
-        if isinstance(call_ctx, expected_type):
-            context_dict[param_name] = call_ctx
-        else:
-            logger.error(
-                "tool context parameter type did not match",
-                extra={
-                    "parameter": param_name,
-                    "expected_type": expected_type.__name__,
-                    "actual_type": type(call_ctx).__name__,
-                },
-            )
+    context_dict: dict[str, Any] = {}
+    if call_ctx is not None:
+        for param_name, expected_type in context_params:
+            if isinstance(call_ctx, expected_type):
+                context_dict[param_name] = call_ctx
+            else:
+                logger.error(
+                    "tool context parameter type did not match",
+                    extra={
+                        "parameter": param_name,
+                        "expected_type": expected_type.__name__,
+                        "actual_type": type(call_ctx).__name__,
+                    },
+                )
 
     bound = signature.bind(**{**raw_fields, **context_dict})
     bound.apply_defaults()
