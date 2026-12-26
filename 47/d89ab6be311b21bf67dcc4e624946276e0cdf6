@@ -1,0 +1,25 @@
+tests/plugins/test_microsoft_ai.py
+  s_61ae96d19b0c86::t_fe36020866e0ff 61-62,308
+  s_61ae96d19b0c86::t_0799ca809e1f33 45,60,76-78,311-312,320
+tests/plugins/test_meta.py
+  s_61ae96d19b0c86::t_fe36020866e0ff 119
+  s_61ae96d19b0c86::t_0799ca809e1f33 35,72,120-123,131
+docs/models.md
+  s_61ae96d19b0c86::t_944d8f83b146eb 389-393
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "47d89ab6be311b21bf67dcc4e624946276e0cdf6",
+  "prompts": {},
+  "sessions": {
+    "s_61ae96d19b0c86": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28ee9-ce34-7c33-9df2-9e2493fcdd7b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
