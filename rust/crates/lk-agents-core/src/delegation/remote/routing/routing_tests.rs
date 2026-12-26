@@ -279,9 +279,11 @@ fn a_forwarded_answer_is_recognized_once_while_the_same_turn_can_still_start_new
 fn a_spoken_correction_is_not_offered_the_answer_an_earlier_turn_already_sent() {
     let (mut state, reference) = reserved();
     apply(&mut state, send("answer", "Friday. Also find a hotel.", Some(reference.clone())));
-    apply(&mut state, RemoteInput::DispatchStarted { request_id: "answer".into() });
     // A preemptive voice reply plans against words not yet committed to the snapshot.
     let correction = message("correction", Role::User, "Actually make it Saturday");
+    assert!(offered_to(&state, &correction).is_empty(), "preparation owns the answer");
+    assert_eq!(offered(&state)[0].reference, reference);
+    apply(&mut state, RemoteInput::DispatchStarted { request_id: "answer".into() });
     assert!(
         offered(&state).iter().any(|candidate| candidate.reference == reference),
         "the snapshot's latest turn still recognizes its own forwarded answer"

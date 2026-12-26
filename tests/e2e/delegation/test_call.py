@@ -493,8 +493,9 @@ async def test_c2_a_change_that_answers_an_open_question_continues_its_task(
         assert list(restaurant.tasks.values()) == [table]
 
 
+@pytest.mark.parametrize("wait_for_update", [False, True], ids=["immediate", "after-progress"])
 async def test_c3_a_correction_after_the_answer_was_sent_reaches_its_task(
-    delegation: Delegation,
+    delegation: Delegation, wait_for_update: bool
 ) -> None:
     restaurant = delegation.backend("restaurant", inbox="live")
     async with delegation.call() as call:
@@ -504,8 +505,9 @@ async def test_c3_a_correction_after_the_answer_was_sent_reaches_its_task(
         assert await call.hear() == "How many people?"
         await call.say("Six", answers=table)
         assert await table.received() == ["Find a table on Friday", "Six"]
-        await table.update("Looking for a table for six.")
-        assert await call.hear() == "Looking for a table for six."
+        if wait_for_update:
+            await table.update("Looking for a table for six.")
+            assert await call.hear() == "Looking for a table for six."
 
         await call.say("Sorry, seven", changes=table)
         assert await table.received() == ["Find a table on Friday", "Six", "Sorry, seven"]

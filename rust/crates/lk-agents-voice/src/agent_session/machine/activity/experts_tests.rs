@@ -2,7 +2,9 @@ use super::*;
 use crate::agent::{Source, Visibility};
 use crate::agent_session::Now;
 use crate::agent_session::effects::VoiceEffect;
+use crate::agent_session::machine::activity::scheduling::SpeechKind;
 use crate::agent_session::machine::activity::tools::tests::running;
+use crate::generation::ReplySource;
 use crate::generation::{GenEvent, TurnOutcome};
 use crate::tool_executor::{AgentFrame, Rendering, Toolset};
 use lk_agents_abi::agent::{
