@@ -41,6 +41,18 @@ DuplicateScope: TypeAlias = Literal["name", "name_and_args"]
 """
 
 
+ToolRole: TypeAlias = Literal["identity", "read", "write", "handoff"]
+"""What a tool does for the conversation, declared with ``role=``.
+
+``"identity"``  finds who the person is (a lookup by email, user ID, account number).
+``"read"``      reads data without changing it.
+``"write"``     changes data.
+``"handoff"``   transfers the person to another agent or a human.
+
+Metadata, except that a failed ``"identity"`` lookup names the other identity lookups.
+"""
+
+
 class RawFunctionDescription(TypedDict):
     """Represents the raw function schema format used in LLM function calling APIs.
 

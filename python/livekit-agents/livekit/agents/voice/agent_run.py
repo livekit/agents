@@ -75,6 +75,7 @@ from ..llm.tool_context import (
     Tool,
     ToolError,
     Toolset,
+    identity_lookup_hint,
     tools_for_run,
 )
 from ..llm.utils import (
@@ -170,6 +171,8 @@ class _TextRun(Generic[Context_T]):
         self.frame_id: FrameId | None = None
         # the agent tools this run is a delegate of
         self.depth = 0
+        # the hints this run gave the model; shared by its operations' shallow copies
+        self.hints_given: set[str] = set()
 
     @property
     def usage(self) -> Usage:
@@ -463,7 +466,10 @@ class AgentCallbacks:
                 report = ToolReport(outcome=ToolOutcomeCancelled())
                 return _completion(prepared.ctx, report)
             except Exception as e:
-                return _completion(prepared.ctx, _classified(prepared.ctx.function_call, None, e))
+                report = _classified(prepared.ctx.function_call, None, e)
+                if isinstance(e, ToolError):
+                    report = _with_identity_hint(binding, prepared.tool, report)
+                return _completion(prepared.ctx, report)
             finally:
                 self._bodies.pop(key, None)
             report = _classified(prepared.ctx.function_call, output, None)
@@ -681,6 +687,30 @@ def _template_tools(agent: Agent[Any, Any], binding: object) -> list[Tool | Tool
     if isinstance(binding, _TextRun):
         return list(binding.agent_tools)
     return list(agent.tools)
+
+
+def _with_identity_hint(
+    binding: _TextRun[Any] | _VoiceBinding,
+    tool: FunctionTool | RawFunctionTool,
+    report: ToolReport,
+) -> ToolReport:
+    """A failed ``role="identity"`` lookup's error, with ``IDENTITY_LOOKUP_HINT`` naming the
+    other identity lookups: once per voice session, or per run off a call."""
+    outcome = report.outcome
+    if tool.info.role != "identity" or not isinstance(outcome, ToolOutcomeToolError):
+        return report
+    if isinstance(binding, _VoiceBinding):
+        tools, given = _voice_tools(binding), binding.session._hints_given
+    else:
+        tools, given = binding.tools, binding.hints_given
+    if "identity" in given:
+        return report
+    hint = identity_lookup_hint(tools, tool.info.name)
+    if hint is None:
+        return report
+    given.add("identity")
+    message = f"{outcome.message} {hint}" if outcome.message else hint
+    return dataclasses.replace(report, outcome=ToolOutcomeToolError(message=message))
 
 
 def _completion(ctx: RunContext[Any], report: ToolReport) -> ToolCompletion:

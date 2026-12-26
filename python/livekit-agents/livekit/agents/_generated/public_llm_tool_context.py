@@ -12,6 +12,7 @@ from .tool_context import (
     DuplicateMode as DuplicateMode,
     DuplicateScope as DuplicateScope,
     RawFunctionDescription as RawFunctionDescription,
+    ToolRole as ToolRole,
 )
 from .tool_errors import (
     ModelRetry as ModelRetry,
@@ -37,6 +38,7 @@ from .tool_templates import (
 __all__: list[str] = [
     "DuplicateMode",
     "DuplicateScope",
+    "ToolRole",
     "RawFunctionDescription",
     "Failed",
     "Rejected",

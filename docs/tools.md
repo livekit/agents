@@ -62,6 +62,52 @@ async def find_slot(ctx: RunContext[PatientContext], day: str) -> str:
     return slots[0].label
 ```
 
+## Tool roles
+
+`role=` declares what a tool does for the conversation. `"identity"` finds
+who the person is. `"read"` reads data. `"write"` changes data. `"handoff"`
+transfers the person. `@agent.tool`, `@function_tool` and raw-schema tools
+take `role=`. `tool.info.role` reads it, and is `None` when undeclared.
+
+Roles are metadata, with one exception: a failed identity lookup. An
+`"identity"` tool can raise `ToolError`. Then the error the model reads names
+the other identity lookups that take exactly one argument. The model can then
+try the identifier the person gave before it asks them to spell it:
+
+```python
+@support.tool(role="identity")
+async def find_user_id_by_email(ctx: RunContext, email: str) -> str:
+    """Find a user's ID by email."""
+    if (user := await ctx.context.users.by_email(email)) is None:
+        raise ToolError("No record matched.")
+    return user.id
+
+@support.tool(role="identity")
+async def get_user_details(ctx: RunContext, user_id: str) -> str:
+    """Get a user's details by user ID."""
+    ...
+```
+
+If `find_user_id_by_email` fails, the model reads:
+
+```text
+No record matched. If the person gave a value in the form of an identifier, such as a username
+or an account number, try it exactly as they gave it with get_user_details(user_id=...) before
+asking them to spell anything.
+```
+
+- The hint comes once per voice session, and once per run in `agent.run()`
+  and `TextSession`. Later identity failures read the bare message.
+- If no other identity tool takes exactly one argument, no hint is added.
+- A tool that returns an error string gets no hint. Only a raised
+  `ToolError` does.
+- A tool with another role gets no hint.
+- `llm.tool_context.IDENTITY_LOOKUP_HINT` holds the wording. Set it to `""`
+  to turn the hint off.
+
+`"write"` does not yet imply [approval](#approval). `"handoff"` does not yet
+use the transfer check. Both are planned.
+
 ## Tasks as tools (proposed)
 
 Declare tracked background work with `@task` and expose it to a model with `.as_tool()`.

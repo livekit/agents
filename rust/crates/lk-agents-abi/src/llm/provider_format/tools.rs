@@ -112,6 +112,33 @@ pub enum DuplicateScope {
     NameAndArgs,
 }
 
+/// What a tool does for the conversation, declared with ``role=``.
+///
+/// ``"identity"``  finds who the person is (a lookup by email, user ID, account number).
+/// ``"read"``      reads data without changing it.
+/// ``"write"``     changes data.
+/// ``"handoff"``   transfers the person to another agent or a human.
+///
+/// Metadata, except that a failed ``"identity"`` lookup names the other identity lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[crate::host(record(
+    module = "tool_context",
+    path = "livekit.agents.llm.tool_context",
+    emit,
+    extract
+))]
+#[crate::host(wire_strs(msg = format!("unknown tool role {s:?}")))]
+pub enum ToolRole {
+    #[host(rename = "identity")]
+    Identity,
+    #[host(rename = "read")]
+    Read,
+    #[host(rename = "write")]
+    Write,
+    #[host(rename = "handoff")]
+    Handoff,
+}
+
 #[allow(rustdoc::bare_urls, reason = "the docstring is Python's and writes the URL bare")]
 /// Represents the raw function schema format used in LLM function calling APIs.
 ///
@@ -294,6 +321,9 @@ pub struct FunctionToolInfo {
     /// ``retries=``: this tool's retry budget in place of the agent's ``retries['tools']``.
     #[host(default = None)]
     pub retries: Option<i64>,
+    /// ``role=``: what the tool does for the conversation.
+    #[host(default = None)]
+    pub role: Option<ToolRole>,
 }
 
 #[crate::host(record(
@@ -314,4 +344,6 @@ pub struct RawFunctionToolInfo {
     pub duplicate_scope: DuplicateScope,
     #[host(default = None)]
     pub retries: Option<i64>,
+    #[host(default = None)]
+    pub role: Option<ToolRole>,
 }

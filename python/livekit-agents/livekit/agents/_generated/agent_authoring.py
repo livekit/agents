@@ -15,7 +15,7 @@ from livekit.agents.llm.tool_context import ToolChoice
 
 from ..llm.tool_context import ReadBack
 from ..types import NOT_GIVEN, NotGivenOr
-from .tool_context import DuplicateMode, DuplicateScope, RawFunctionDescription
+from .tool_context import DuplicateMode, DuplicateScope, RawFunctionDescription, ToolRole
 from .tool_flags import ToolFlag
 
 if TYPE_CHECKING:
@@ -58,6 +58,8 @@ class ToolOptions:
     """Consecutive retries the model gets for this tool; the agent's `retries['tools']` when
     `None`.
     """
+    role: NotGivenOr[ToolRole | None] = NOT_GIVEN
+    """What the tool does for the conversation (tools.md "Tool roles")."""
 
 
 class ToolOptionsKwargs(TypedDict, total=False):
@@ -80,6 +82,8 @@ class ToolOptionsKwargs(TypedDict, total=False):
     """Consecutive retries the model gets for this tool; the agent's `retries['tools']` when
     `None`.
     """
+    role: ToolRole | None
+    """What the tool does for the conversation (tools.md "Tool roles")."""
 
 
 @unique

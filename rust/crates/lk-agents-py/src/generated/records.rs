@@ -1771,6 +1771,18 @@ pub mod agent_authoring {
                     .map(::lk_agents_abi::Maybe::Given)
                 }
             })?,
+            role: crate::py_values::attr_with(obj, "ToolOptions", "role", |v| {
+                if crate::py_values::is_not_given(v)? {
+                    Ok(::lk_agents_abi::Maybe::NotGiven)
+                } else {
+                    (if v.is_none() {
+                        Ok(None)
+                    } else {
+                        (crate::generated::records::tool_context::tool_role_from_py(v)).map(Some)
+                    })
+                    .map(::lk_agents_abi::Maybe::Given)
+                }
+            })?,
         })
     }
 
@@ -24885,6 +24897,36 @@ pub mod tool_context {
         let value = match value {
             ::lk_agents_abi::llm::mcp::DuplicateScope::Name => "name",
             ::lk_agents_abi::llm::mcp::DuplicateScope::NameAndArgs => "name_and_args",
+        };
+        ::pyo3::PyResult::Ok(::pyo3::types::PyString::new(py, value).into_any())
+    }
+
+    // Declared in rust/crates/lk-agents-abi/src/llm/provider_format/tools.rs.
+
+    pub fn tool_role_from_py(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::lk_agents_abi::llm::provider_format::tools::ToolRole> {
+        let value = obj.extract::<::pyo3::pybacked::PyBackedStr>()?;
+        match &*value {
+            "identity" => Ok(::lk_agents_abi::llm::provider_format::tools::ToolRole::Identity),
+            "read" => Ok(::lk_agents_abi::llm::provider_format::tools::ToolRole::Read),
+            "write" => Ok(::lk_agents_abi::llm::provider_format::tools::ToolRole::Write),
+            "handoff" => Ok(::lk_agents_abi::llm::provider_format::tools::ToolRole::Handoff),
+            other => Err(::pyo3::exceptions::PyValueError::new_err(format!(
+                "ToolRole: {other:?} is not one of 'identity', 'read', 'write', 'handoff'"
+            ))),
+        }
+    }
+
+    pub fn tool_role_to_py<'py>(
+        py: Python<'py>,
+        value: ::lk_agents_abi::llm::provider_format::tools::ToolRole,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let value = match value {
+            ::lk_agents_abi::llm::provider_format::tools::ToolRole::Identity => "identity",
+            ::lk_agents_abi::llm::provider_format::tools::ToolRole::Read => "read",
+            ::lk_agents_abi::llm::provider_format::tools::ToolRole::Write => "write",
+            ::lk_agents_abi::llm::provider_format::tools::ToolRole::Handoff => "handoff",
         };
         ::pyo3::PyResult::Ok(::pyo3::types::PyString::new(py, value).into_any())
     }

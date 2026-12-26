@@ -214,6 +214,7 @@ def function_tool(
     on_duplicate: DuplicateMode = "allow",
     duplicate_scope: DuplicateScope = "name",
     retries: int | None = None,
+    role: ToolRole | None = None,
 ) -> RawFunctionTool[_P, _R]: ...
 
 
@@ -226,6 +227,7 @@ def function_tool(
     on_duplicate: DuplicateMode = "allow",
     duplicate_scope: DuplicateScope = "name",
     retries: int | None = None,
+    role: ToolRole | None = None,
 ) -> _RawToolDecorator: ...
 
 
@@ -240,6 +242,7 @@ def function_tool(
     duplicate_scope: DuplicateScope = "name",
     needs_approval: bool | ReadBack = False,
     retries: int | None = None,
+    role: ToolRole | None = None,
 ) -> FunctionTool[_P, _R]: ...
 
 
@@ -254,6 +257,7 @@ def function_tool(
     duplicate_scope: DuplicateScope = "name",
     needs_approval: bool | ReadBack = False,
     retries: int | None = None,
+    role: ToolRole | None = None,
 ) -> _FunctionToolDecorator: ...
 
 
@@ -274,6 +278,7 @@ def function_tool(
     duplicate_scope: DuplicateScope = "name",
     needs_approval: bool | ReadBack = False,
     retries: int | None = None,
+    role: ToolRole | None = None,
 ) -> (
     FunctionTool[..., object]
     | RawFunctionTool[..., object]
@@ -289,6 +294,9 @@ def function_tool(
             only.
         retries: Consecutive retries the model gets for this tool (invalid arguments,
             ``ModelRetry``) before the run fails; the agent's ``retries['tools']`` when ``None``.
+        role: What the tool does for the conversation (``ToolRole``). Metadata, except that a
+            ``ToolError`` from an ``"identity"`` tool names the other identity lookups to the
+            model (``IDENTITY_LOOKUP_HINT``).
     """
 
     if retries is not None and (isinstance(retries, bool) or retries < 0):
@@ -319,6 +327,7 @@ def function_tool(
             on_duplicate=on_duplicate,
             duplicate_scope=duplicate_scope,
             retries=retries,
+            role=role,
         )
         return RawFunctionTool(func, info)
 
@@ -341,6 +350,7 @@ def function_tool(
             needs_approval=bool(needs_approval),
             read_back=needs_approval if callable(needs_approval) else None,
             retries=retries,
+            role=role,
         )
         return FunctionTool(wrapped, info)
 
@@ -382,6 +392,32 @@ def _wrap_with_confirm_duplicate(func: Callable[..., object]) -> Callable[..., o
     wrapper.__annotations__ = new_annotations
     wrapper.__annotate__ = lambda _format=1: dict(new_annotations)  # type: ignore[attr-defined]
     return wrapper
+
+
+IDENTITY_LOOKUP_HINT = (
+    "If the person gave a value in the form of an identifier, such as a username or an account "
+    "number, try it exactly as they gave it with {tools} before asking them to spell anything."
+)
+"""Appended to the ``ToolError`` of a tool declared ``role="identity"``; ``{tools}`` names the
+other identity lookups that take one argument, as ``name(argument=...)``. Set it to ``""`` to
+turn the hint off."""
+
+
+def identity_lookup_hint(tools: ToolContext, failed: str) -> str | None:
+    """The sentence a failed identity lookup ``failed`` adds to its error: the other
+    ``role="identity"`` tools in ``tools`` with exactly one required argument, or ``None``."""
+    from .utils import tool_schema
+
+    lookups: list[str] = []
+    for name, tool in tools.function_tools.items():
+        if name == failed or tool.info.role != "identity":
+            continue
+        required = tool_schema(tool)[2].get("required")
+        if isinstance(required, list) and len(required) == 1:
+            lookups.append(f"{name}({required[0]}=...)")
+    if not lookups or not IDENTITY_LOOKUP_HINT:
+        return None
+    return IDENTITY_LOOKUP_HINT.format(tools=" or ".join(lookups))
 
 
 def is_function_tool(f: object) -> TypeGuard[FunctionTool]:
