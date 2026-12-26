@@ -30,12 +30,8 @@ from livekit.agents.utils import AudioBuffer, is_given
 from livekit.agents.utils.aio.websocket import WebSocketCloseError
 from livekit.agents.voice import SpeechHandle
 from livekit.agents.voice.agent_session import AgentSession
-from livekit.agents.voice.events import (
-    AgentState,
-    AgentStateChangedEvent,
-    ConversationItemAddedEvent,
-    FunctionToolsExecutedEvent,
-)
+from livekit.agents.voice.audio_recognition import _STTPipelineContextVar
+from livekit.agents.voice.events import ConversationItemAddedEvent
 from livekit.agents.voice.io import TimedString
 
 from .log import logger
@@ -95,6 +91,13 @@ class _Turn:
     draft: str = ""
 
 
+@dataclass
+class _AgentSpeaking:
+    """Placed between audio frames where the agent starts or stops speaking."""
+
+    speaking: bool
+
+
 class STT(stt.STT):
     def __init__(
         self,
@@ -124,10 +127,10 @@ class STT(stt.STT):
         With ``turn_detection="stt"``, Fish Audio is also told when the agent is speaking, so a
         short acknowledgement such as "mm-hm" doesn't end the reply. The agent counts as
         speaking from the moment it starts on a reply, except while the reply takes more than
-        2 seconds to be heard. This follows the job's primary session, the first one started,
-        and only while no other session or stream uses this STT: give each session its own.
+        2 seconds to be heard. This covers the job's primary session, the first one started.
         Pass ``vad=None`` to the session as well, or its VAD pauses the agent for a few seconds
-        when it hears an acknowledgement of 0.5 seconds or more.
+        when it hears an acknowledgement of 0.5 seconds or more. If the session's audio output
+        can't pause, the VAD ends the reply instead.
 
         Fish Audio detects the language from the transcript; ``stream(language=...)`` has no
         effect.
@@ -203,15 +206,6 @@ class STT(stt.STT):
         self._agent_history: deque[dict[str, str]] = deque(maxlen=_MAX_HISTORY_ITEMS)
         self._session = http_session
         self._streams = weakref.WeakSet[SpeechStream]()
-        # the session whose agent the user talks to, once found
-        self._agent_session: AgentSession | None = None
-        self._agent_replying = False
-        # what Fish Audio was told
-        self._agent_speaking = False
-        # the reply that left the "speaking" state without being done, see _update_agent_state
-        self._held_speech: SpeechHandle | None = None
-        # ends the wait for the first audio of a slow reply
-        self._reply_wait_timer: asyncio.TimerHandle | None = None
 
     @property
     def model(self) -> str:
@@ -251,7 +245,6 @@ class STT(stt.STT):
             http_session=self._ensure_session(),
         )
         self._streams.add(stream)
-        self._follow_agent()
         return stream
 
     def update_options(
@@ -292,14 +285,6 @@ class STT(stt.STT):
             stream._update_options(keyterms=new_keyterms)
 
     async def aclose(self) -> None:
-        if self._agent_session is not None:
-            self._agent_session.off("agent_state_changed", self._on_agent_state_changed)
-            self._agent_session.off("function_tools_executed", self._on_function_tools_executed)
-            self._agent_session = None
-            self._agent_replying = False
-            self._agent_speaking = False
-            self._held_speech = None
-            self._cancel_reply_wait()
         for stream in list(self._streams):
             await stream.aclose()
         self._streams.clear()
@@ -323,104 +308,6 @@ class STT(stt.STT):
         for stream in self._streams:
             stream._add_context(context_item)
 
-    def _follow_agent(self) -> None:
-        """Follow when the agent speaks, if the job's session uses this STT."""
-        if self._agent_session is not None:
-            self._send_agent_speaking()
-            return
-        session = _primary_session()
-        if session is None or not _uses_stt(session, self):
-            return
-        self._agent_session = session
-        session.on("agent_state_changed", self._on_agent_state_changed)
-        session.on("function_tools_executed", self._on_function_tools_executed)
-        self._update_agent_state(session, session.agent_state)
-
-    def _on_agent_state_changed(self, ev: AgentStateChangedEvent) -> None:
-        if self._agent_session is not None:
-            self._update_agent_state(self._agent_session, ev.new_state)
-
-    def _on_function_tools_executed(self, ev: FunctionToolsExecutedEvent) -> None:
-        # The agent stays "thinking" from the tool call to the reply that uses its result, so
-        # that reply has no state change of its own. A tool that returns during the wait for the
-        # first audio doesn't extend it: the user has heard nothing since it began.
-        session = self._agent_session
-        if (
-            session is not None
-            and session.agent_state == "thinking"
-            and not self._agent_replying
-            and ev.has_tool_reply
-        ):
-            self._update_agent_state(session, "thinking")
-
-    def _update_agent_state(self, session: AgentSession, state: AgentState) -> None:
-        self._held_speech = None
-        self._cancel_reply_wait()
-
-        if state == "thinking":
-            # The agent has committed to a reply, or continues one after a tool call. A reply
-            # prepared before the user's turn ended isn't "thinking" until the turn has ended.
-            self._reply_wait_timer = asyncio.get_running_loop().call_later(
-                _MAX_REPLY_WAIT, self._set_agent_replying, False
-            )
-            self._set_agent_replying(True)
-            return
-
-        speech = session.current_speech
-        if (
-            state == "listening"
-            and self._agent_replying
-            and speech is not None
-            and not speech.done()
-            and not speech.interrupted
-        ):
-            # The session pauses a reply while its VAD hears the user, and plays on if that was
-            # no interruption. Fish Audio is still judging the user's speech, so the reply stays
-            # in progress until it is done or interrupted. A reply that has just ended is not
-            # done yet either.
-            self._held_speech = speech
-            speech.add_done_callback(self._on_held_speech_done)
-            return
-
-        self._set_agent_replying(state == "speaking")
-
-    def _cancel_reply_wait(self) -> None:
-        if self._reply_wait_timer is not None:
-            self._reply_wait_timer.cancel()
-            self._reply_wait_timer = None
-
-    def _on_held_speech_done(self, speech: SpeechHandle) -> None:
-        if speech is self._held_speech:
-            self._held_speech = None
-            self._set_agent_replying(False)
-
-    def _set_agent_replying(self, replying: bool) -> None:
-        self._agent_replying = replying
-        self._send_agent_speaking()
-
-    def _send_agent_speaking(self) -> None:
-        """Tell Fish Audio whether the agent is speaking, if that changed."""
-        streams = [stream for stream in self._streams if not stream._event_ch.closed]
-        speaking = False
-        session = self._agent_session
-        # With more than one stream open, another session or caller shares this STT, and which
-        # stream hears the user of this agent isn't known. Then nobody's agent is speaking.
-        # The same goes for a session whose agent now listens through another STT.
-        if (
-            self._agent_replying
-            and session is not None
-            and len(streams) == 1
-            and _uses_stt(session, self)
-        ):
-            # a reply that is only text has the same states, but nobody acknowledges it aloud
-            audible = session.output.audio is not None and session.output.audio_enabled
-            speaking = audible and _stt_ends_turns(session)
-        if speaking == self._agent_speaking:
-            return
-        self._agent_speaking = speaking
-        for stream in streams:
-            stream._send_control(_agent_speaking_message(speaking))
-
 
 class SpeechStream(stt.SpeechStream):
     def __init__(
@@ -433,7 +320,6 @@ class SpeechStream(stt.SpeechStream):
         http_session: aiohttp.ClientSession,
     ) -> None:
         super().__init__(stt=stt, conn_options=conn_options, sample_rate=opts.sample_rate)
-        self._fish_stt = stt
         self._opts = opts
         self._api_key = api_key
         self._session = http_session
@@ -449,6 +335,88 @@ class SpeechStream(stt.SpeechStream):
         self._turn: _Turn | None = None
         self._made_progress = False
         self._unreported_audio_duration = 0.0
+        # the pipeline of the session that reads this stream, None outside a session
+        self._pipeline = _STTPipelineContextVar.get(None)
+        # whether the agent speaks, for the audio pushed last and for the audio sent last
+        self._agent_speaks = False
+        self._sent_agent_speaks = False
+        # the agent's reply, its last step, and since when the user has waited for its audio
+        self._reply: SpeechHandle | None = None
+        self._reply_step = 0
+        self._waiting_since: float | None = None
+
+    def push_frame(self, frame: rtc.AudioFrame) -> None:
+        self._check_input_not_ended()
+        self._check_not_closed()
+        speaks = self._agent_is_speaking()
+        if speaks != self._agent_speaks:
+            # queued with the audio, so it applies from this frame on whenever that is sent
+            self._agent_speaks = speaks
+            self._input_ch.send_nowait(_AgentSpeaking(speaks))  # type: ignore[arg-type]
+        super().push_frame(frame)
+
+    def _agent_is_speaking(self) -> bool:
+        """Whether the agent that this stream's user talks to is speaking now.
+
+        This is worked out from the session for each frame, and not kept from its events: replies
+        queue up, get paused and call tools, and the settings can change.
+        """
+        session = _primary_session()
+        audio = session.output.audio if session is not None else None
+        if (
+            session is None
+            or not self._ends_turns_of(session)
+            # nobody acknowledges a reply that is only text aloud
+            or audio is None
+            or not session.output.audio_enabled
+        ):
+            self._waiting_since = None
+            return False
+
+        # A reply that was prepared before the user's turn ended isn't current until then. While
+        # a tool runs there is no current reply, but the last one isn't done.
+        last_reply, last_step = self._reply, self._reply_step
+        reply = session.current_speech or last_reply
+        if reply is None or reply.done() or reply.interrupted:
+            self._reply = self._waiting_since = None
+            return False
+        self._reply, self._reply_step = reply, reply.num_steps
+
+        # Not the "speaking" state: the session leaves it when its VAD pauses the reply, although
+        # Fish Audio is still judging what the user says, and when another reply queues up.
+        if audio._pending_playback_count > 0:
+            self._waiting_since = None
+            return True
+
+        # The reply isn't heard yet, or it has a gap. Another reply starts a new wait. The next
+        # step of the same one, after a tool call, does so only if the last wait is over: the
+        # user has heard nothing in between.
+        now = asyncio.get_running_loop().time()
+        if (
+            self._waiting_since is None
+            or reply is not last_reply
+            or (reply.num_steps != last_step and now - self._waiting_since >= _MAX_REPLY_WAIT)
+        ):
+            self._waiting_since = now
+        return now - self._waiting_since < _MAX_REPLY_WAIT
+
+    def _ends_turns_of(self, session: AgentSession) -> bool:
+        """Whether this stream hears the user of ``session`` and decides when a turn ends.
+
+        An STT can have streams in several sessions, or be an unused fallback. Only the pipeline
+        tells which session a stream belongs to. If something else ends the turns, that includes
+        a turn that only acknowledges the agent, and Fish Audio would hold back the interim
+        transcripts of that turn for nothing.
+        """
+        # not current_agent: during a handoff that is the next agent, while this one still speaks
+        activity = session._activity
+        if self._pipeline is None or activity is None or activity._audio_recognition is None:
+            return False
+        return (
+            activity._audio_recognition._stt_pipeline is self._pipeline
+            # the mode in use; the settings of the agent and the session can differ from it
+            and activity._turn_detection == "stt"
+        )
 
     async def _run(self) -> None:
         while True:
@@ -513,7 +481,7 @@ class SpeechStream(stt.SpeechStream):
             if not await write(self._config()):
                 return
             # not part of the config; a new session assumes that the agent is silent
-            if self._fish_stt._agent_speaking and not await write(_agent_speaking_message(True)):
+            if self._sent_agent_speaks and not await write(_agent_speaking_message(True)):
                 return
             configured.set()
 
@@ -531,6 +499,10 @@ class SpeechStream(stt.SpeechStream):
 
                 if isinstance(data, self._FlushSentinel):
                     if not await write({"type": "finalize"}):
+                        return
+                elif isinstance(data, _AgentSpeaking):
+                    self._sent_agent_speaks = data.speaking
+                    if not await write(_agent_speaking_message(data.speaking)):
                         return
 
             # the server commits the open turn, sends session_done, then closes with 1000
@@ -998,34 +970,6 @@ def _primary_session() -> AgentSession | None:
         return job_ctx.primary_session
     except RuntimeError:
         return None
-
-
-def _uses_stt(session: AgentSession, instance: STT) -> bool:
-    """Whether the session's agent listens through ``instance``.
-
-    A job can run more sessions than its primary one, and their agents speak at other times.
-    """
-    # not current_agent: during a handoff that is the next agent, while this one still speaks
-    activity = session._activity
-    if activity is None:
-        # the session is still starting
-        return False
-    active = activity.stt
-    if isinstance(active, stt.FallbackAdapter):
-        return any(candidate is instance for candidate in active._stt_instances)
-    return active is instance
-
-
-def _stt_ends_turns(session: AgentSession) -> bool:
-    """Whether the session leaves the end of the user's turn to its STT.
-
-    Otherwise the session ends every turn itself, also one that only acknowledges the agent.
-    Fish Audio would then hold back the interim transcripts of that turn for nothing.
-    """
-    # The settings of the agent and the session can differ from the mode in use: update_options()
-    # overrides the agent's, and a realtime model ignores "stt".
-    activity = session._activity
-    return activity is not None and activity._turn_detection == "stt"
 
 
 def _agent_speaking_message(speaking: bool) -> dict[str, Any]:

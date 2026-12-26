@@ -23,7 +23,6 @@ from livekit.agents.llm import ChatMessage, FunctionToolCall
 from livekit.agents.stt import FallbackAdapter, SpeechEvent, SpeechEventType
 from livekit.agents.testing import fake_job_context
 from livekit.agents.utils.aio.channel import ChanEmpty
-from livekit.agents.voice.agent_activity import AgentActivity
 from livekit.agents.voice.events import ConversationItemAddedEvent
 from livekit.plugins.fishaudio import STT
 from livekit.plugins.fishaudio.stt import SpeechStream, _close_code_to_status
@@ -31,7 +30,7 @@ from livekit.plugins.fishaudio.stt import SpeechStream, _close_code_to_status
 from .fake_io import FakeAudioInput, FakeAudioOutput
 from .fake_llm import FakeLLM, FakeLLMResponse
 from .fake_stt import FakeSTT, FakeUserSpeech
-from .fake_tts import FakeTTS
+from .fake_tts import FakeTTS, FakeTTSResponse
 from .fake_vad import FakeVAD
 from .stt_reconnect import FakeWebSocket, wait_until
 
@@ -744,55 +743,65 @@ def job() -> Iterator[JobContext]:
         yield job_ctx
 
 
-def _agent_session(job: JobContext, stt, *, agent: Agent | None = None) -> AgentSession:
-    """The job's session, with an agent that can be heard, but not started."""
-    session = AgentSession(stt=stt, turn_handling=TurnHandlingOptions(turn_detection="stt"))
-    session._agent = agent or Agent(instructions="")
-    session._activity = AgentActivity(session._agent, session)
-    session.output.audio = FakeAudioOutput()
-    job._primary_agent_session = session
+class Microphone(FakeAudioInput):
+    """Sends audio all the time, as a real one does."""
+
+    async def __anext__(self) -> rtc.AudioFrame:
+        await asyncio.sleep(0.02)
+        return _silence(20)
+
+
+async def _start_session(
+    stt, *, agent: Agent | None = None, can_pause: bool = False, **options
+) -> AgentSession:
+    session = AgentSession(
+        stt=stt,
+        **{
+            "tts": FakeTTS(fake_audio_duration=1.0),
+            "vad": None,
+            "turn_handling": TurnHandlingOptions(turn_detection="stt"),
+            "aec_warmup_duration": None,
+            **options,
+        },
+    )
+    session.input.audio = Microphone()
+    session.output.audio = FakeAudioOutput(can_pause=can_pause)
+    await session.start(agent or Agent(instructions=""), record=False)
     return session
 
 
-def _sent(stream: SpeechStream) -> list[dict]:
-    messages = []
-    while not stream._control_queue.empty():
-        messages.append(stream._control_queue.get_nowait())
-    return messages
+async def _connected(server: FishServer, count: int = 1) -> FishSocket:
+    await wait_until(lambda: len(server.sockets) == count and "audio" in server.sockets[-1].types())
+    return server.sockets[-1]
 
 
-_SPEAKING = {"type": "agent_speaking", "speaking": True}
-_SILENT = {"type": "agent_speaking", "speaking": False}
-
-
-@pytest.mark.virtual_time
-async def test_a_session_reports_the_playback_of_a_reply(job: JobContext):
+async def _start_fish_session(**options) -> tuple[AgentSession, FishSocket]:
     server = FishServer()
-    session = AgentSession(
-        stt=STT(api_key="test-key", http_session=server),
-        tts=FakeTTS(fake_audio_duration=1.0),
-        vad=None,
-        turn_handling=TurnHandlingOptions(turn_detection="stt"),
+    session = await _start_session(STT(api_key="test-key", http_session=server), **options)
+    return session, await _connected(server)
+
+
+def _llm(ttft: float, *, reply: str = "Sure.") -> FakeLLM:
+    return FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(input="Book a table.", content=reply, ttft=ttft, duration=ttft)
+        ]
     )
-    session.input.audio = FakeAudioInput()
-    session.output.audio = FakeAudioOutput()
-    await session.start(Agent(instructions=""), record=False)
-    await wait_until(lambda: len(server.sockets) == 1 and server.sockets[0].sent)
-    ws = server.sockets[0]
-
-    speech = session.say("Once upon a time.")
-    await wait_until(lambda: session.agent_state == "speaking")
-    await wait_until(lambda: "agent_speaking" in ws.types())
-    assert ws.messages()[-1] == _SPEAKING
-
-    await speech
-    await wait_until(lambda: ws.messages()[-1] == _SILENT)
-    assert ws.types().count("agent_speaking") == 2
-    await session.aclose()
 
 
 def _flags(ws: FishSocket) -> list[bool]:
     return [msg["speaking"] for msg in ws.messages() if msg["type"] == "agent_speaking"]
+
+
+def _flag_positions(ws: FishSocket) -> list[int]:
+    """How many ms of audio the server had received at each change."""
+    positions, audio_ms = [], 0
+    for msg in ws.messages():
+        if msg["type"] == "audio":
+            audio_ms += len(msg["data"]) // 32
+        elif msg["type"] == "agent_speaking":
+            positions.append(audio_ms)
+    return positions
 
 
 async def _user_says(ws: FishSocket, text: str, *, turn_index: int, acknowledges: bool) -> None:
@@ -823,28 +832,102 @@ async def _user_says(ws: FishSocket, text: str, *, turn_index: int, acknowledges
 
 
 @pytest.mark.virtual_time
+async def test_a_reply_is_reported_while_it_plays(job: JobContext):
+    session, ws = await _start_fish_session()
+    assert _flags(ws) == []
+
+    speech = session.say("Once upon a time.")
+    await wait_until(lambda: session.agent_state == "speaking")
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == [True]
+
+    await speech
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == [True, False]
+    start, end = _flag_positions(ws)
+    assert end - start == pytest.approx(1000, abs=60)
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_speech_ends_when_the_agent_is_interrupted(job: JobContext):
+    class RemoteOutput(FakeAudioOutput):
+        """Confirms late that it stopped, as an avatar does."""
+
+        def clear_buffer(self) -> None:
+            asyncio.get_running_loop().call_later(0.5, super().clear_buffer)
+
+    session, ws = await _start_fish_session(tts=FakeTTS(fake_audio_duration=5.0))
+    session.output.audio = RemoteOutput()
+
+    session.say("Once upon a time.")
+    await asyncio.sleep(1.0)
+    session.interrupt()
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == [True, False]
+    await asyncio.sleep(1.0)
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_audio_queued_while_connecting_keeps_its_place(job: JobContext):
+    connected = asyncio.Event()
+
+    class SlowServer(FishServer):
+        def ws_connect(self, *args, **kwargs):
+            async def connect():
+                await connected.wait()
+                return await super(SlowServer, self).ws_connect(*args, **kwargs)
+
+            return connect()
+
+    server = SlowServer()
+    session = await _start_session(STT(api_key="test-key", http_session=server))
+    await asyncio.sleep(0.5)
+    session.say("Once upon a time.")
+    await asyncio.sleep(0.5)
+    connected.set()
+
+    # the agent was silent during the first half of the queued audio
+    ws = await _connected(server)
+    await asyncio.sleep(0.1)
+    assert ws.types()[0] == "config"
+    assert _flags(ws) == [True]
+    assert _flag_positions(ws) == [pytest.approx(500, abs=60)]
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_a_reply_queued_behind_another_does_not_end_its_speech(job: JobContext):
+    session, ws = await _start_fish_session(llm=_llm(0.3), tts=FakeTTS(fake_audio_duration=6.0))
+
+    announcement = session.say("This call is recorded.")
+    await asyncio.sleep(0.3)
+    session.generate_reply(user_input="Book a table.")
+    await asyncio.sleep(3.0)
+    assert session.agent_state == "thinking"
+    assert _flags(ws) == [True]
+
+    await _user_says(ws, "Mm-hm.", turn_index=0, acknowledges=True)
+    await announcement
+    assert not announcement.interrupted
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
 @pytest.mark.parametrize("acknowledges", [True, False])
 async def test_a_reply_paused_by_the_vad_is_still_in_progress(job: JobContext, acknowledges: bool):
     # the VAD hears 0.6 s of speech, more than the 0.5 s after which the session pauses the reply
     user_speech = FakeUserSpeech(start_time=1.0, end_time=1.6, transcript="", stt_delay=0.0)
-    server = FishServer()
-    session = AgentSession(
-        stt=STT(api_key="test-key", http_session=server),
+    session, ws = await _start_fish_session(
         tts=FakeTTS(fake_audio_duration=3.0),
         vad=FakeVAD(fake_user_speeches=[user_speech]),
-        turn_handling=TurnHandlingOptions(turn_detection="stt"),
-        aec_warmup_duration=None,
+        can_pause=True,
     )
     states: list[str] = []
     session.on("agent_state_changed", lambda ev: states.append(ev.new_state))
-    session.input.audio = FakeAudioInput()
-    session.output.audio = FakeAudioOutput(can_pause=True)
-    await session.start(Agent(instructions=""), record=False)
-    await wait_until(lambda: len(server.sockets) == 1 and server.sockets[0].sent)
-    ws = server.sockets[0]
 
     speech = session.say("Once upon a time.")
-    session.input.audio.push(0.1)
     await asyncio.sleep(1.7)
     assert states[-2:] == ["speaking", "listening"]
     assert _flags(ws) == [True]
@@ -853,62 +936,72 @@ async def test_a_reply_paused_by_the_vad_is_still_in_progress(job: JobContext, a
     await _user_says(ws, text, turn_index=0, acknowledges=acknowledges)
     await speech
     assert speech.interrupted is not acknowledges
-    await wait_until(lambda: _flags(ws)[-1] is False)
+    await asyncio.sleep(0.1)
     assert _flags(ws) == [True, False]
     await session.aclose()
 
 
-async def _start_llm_session(
-    server: FishServer,
-    *,
-    ttft: float = 0.5,
-    reply: str = "Sure.",
-    llm: FakeLLM | None = None,
-    agent: Agent | None = None,
-    **stt_options,
-) -> tuple[AgentSession, FishSocket]:
-    llm = llm or FakeLLM(
-        fake_responses=[
-            FakeLLMResponse(input="Book a table.", content=reply, ttft=ttft, duration=ttft)
-        ]
+@pytest.mark.virtual_time
+async def test_a_pause_does_not_extend_the_wait_for_audio(job: JobContext):
+    user_speech = FakeUserSpeech(start_time=0.6, end_time=1.3, transcript="", stt_delay=0.0)
+    session, ws = await _start_fish_session(
+        llm=_llm(7.0), vad=FakeVAD(fake_user_speeches=[user_speech]), can_pause=True
     )
-    session = AgentSession(
-        stt=STT(api_key="test-key", http_session=server, **stt_options),
-        llm=llm,
-        tts=FakeTTS(fake_audio_duration=1.0),
-        vad=None,
-        turn_handling=TurnHandlingOptions(turn_detection="stt"),
-        aec_warmup_duration=None,
-    )
-    session.input.audio = FakeAudioInput()
-    session.output.audio = FakeAudioOutput()
-    await session.start(agent or Agent(instructions=""), record=False)
-    await wait_until(lambda: len(server.sockets) == 1 and server.sockets[0].sent)
-    return session, server.sockets[0]
+    states: list[str] = []
+    session.on("agent_state_changed", lambda ev: states.append(ev.new_state))
+
+    reply = session.generate_reply(user_input="Book a table.")
+    await asyncio.sleep(1.4)
+    await _user_says(ws, "Mm-hm.", turn_index=0, acknowledges=True)
+    await asyncio.sleep(2.9)
+    assert states == ["thinking", "listening", "thinking"]
+    assert _flags(ws) == [True, False]
+    start, end = _flag_positions(ws)
+    assert end - start == pytest.approx(2000, abs=60)
+
+    # nothing has been heard, so a short answer is the user's turn
+    transcripts: list[str] = []
+    session.on("user_input_transcribed", lambda ev: transcripts.append(ev.transcript))
+    await _user_says(ws, "Yeah.", turn_index=1, acknowledges=True)
+    await asyncio.sleep(0.5)
+    assert transcripts == ["Yeah."]
+    assert reply.interrupted
+    await session.aclose()
 
 
 @pytest.mark.virtual_time
-async def test_an_acknowledgement_before_the_first_audio_keeps_the_reply(job: JobContext):
-    session, ws = await _start_llm_session(FishServer(), ttft=1.5)
+@pytest.mark.parametrize("source", ["generate_reply", "say"])
+async def test_an_acknowledgement_before_the_first_audio_keeps_the_reply(
+    job: JobContext, source: str
+):
+    slow = FakeTTSResponse(input="One moment.", audio_duration=1.0, ttfb=1.5, duration=1.6)
+    session, ws = await _start_fish_session(
+        llm=_llm(1.5), tts=FakeTTS(fake_audio_duration=1.0, fake_responses=[slow])
+    )
     replies = []
     session.on("speech_created", lambda ev: replies.append(ev.speech_handle))
 
-    await _user_says(ws, "Book a table.", turn_index=0, acknowledges=False)
-    await wait_until(lambda: session.agent_state == "thinking")
+    if source == "say":
+        session.say("One moment.")
+    else:
+        await _user_says(ws, "Book a table.", turn_index=0, acknowledges=False)
+        await wait_until(lambda: session.agent_state == "thinking")
     await asyncio.sleep(0.5)
+    assert session.agent_state != "speaking"
     assert _flags(ws) == [True]
 
     await _user_says(ws, "Mm-hm.", turn_index=1, acknowledges=True)
     await wait_until(lambda: session.agent_state == "speaking")
     await replies[0]
     assert len(replies) == 1 and not replies[0].interrupted
-    await wait_until(lambda: _flags(ws) == [True, False])
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == [True, False]
     await session.aclose()
 
 
 @pytest.mark.virtual_time
 async def test_a_slow_reply_stops_counting_as_speech_until_it_plays(job: JobContext):
-    session, ws = await _start_llm_session(FishServer(), ttft=3.5)
+    session, ws = await _start_fish_session(llm=_llm(3.5))
 
     await _user_says(ws, "Book a table.", turn_index=0, acknowledges=False)
     await wait_until(lambda: session.agent_state == "thinking")
@@ -924,8 +1017,22 @@ async def test_a_slow_reply_stops_counting_as_speech_until_it_plays(job: JobCont
 
 
 @pytest.mark.virtual_time
+async def test_the_next_reply_has_its_own_wait(job: JobContext):
+    session, ws = await _start_fish_session(llm=_llm(7.0))
+    first = session.generate_reply(user_input="Book a table.")
+    session.generate_reply(user_input="Book a table.")
+    await asyncio.sleep(1.5)
+    first.interrupt()
+    await asyncio.sleep(3.0)
+    assert _flags(ws) == [True, False]
+    start, end = _flag_positions(ws)
+    assert end - start == pytest.approx(3500, abs=80)
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
 async def test_an_empty_reply_ends_the_wait_for_its_audio(job: JobContext):
-    session, ws = await _start_llm_session(FishServer(), ttft=0.5, reply="")
+    session, ws = await _start_fish_session(llm=_llm(0.5, reply=""))
 
     await _user_says(ws, "Book a table.", turn_index=0, acknowledges=False)
     await wait_until(lambda: session.agent_state == "thinking")
@@ -937,7 +1044,7 @@ async def test_an_empty_reply_ends_the_wait_for_its_audio(job: JobContext):
 
 @pytest.mark.virtual_time
 async def test_a_reply_prepared_on_a_prediction_is_not_speech(job: JobContext):
-    session, ws = await _start_llm_session(FishServer(), ttft=0.2, eager_eot=True)
+    session, ws = await _start_fish_session(llm=_llm(0.2))
     replies = []
     session.on("speech_created", lambda ev: replies.append(ev.speech_handle))
 
@@ -954,23 +1061,82 @@ async def test_a_reply_prepared_on_a_prediction_is_not_speech(job: JobContext):
     await session.aclose()
 
 
-async def test_speech_ends_when_the_agent_is_interrupted(job: JobContext):
-    stt = STT(api_key="test-key", http_session=MagicMock())
-    session = _agent_session(job, stt)
-    stream = _make_stream(stt)
-    stream._ws = MagicMock()
+@pytest.mark.virtual_time
+@pytest.mark.parametrize(("preamble", "tool_duration"), [("", 1.4), ("Let me look.", 4.0)])
+async def test_a_tool_result_starts_a_new_wait_only_after_the_last(
+    job: JobContext, preamble: str, tool_duration: float
+):
+    @function_tool
+    async def look_up() -> str:
+        await asyncio.sleep(tool_duration)
+        return "A table is free."
 
-    session._update_agent_state("listening")
-    assert _sent(stream) == []
+    call = FunctionToolCall(name="look_up", arguments="{}", call_id="1")
+    llm = FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(
+                input="Book a table.", content=preamble, ttft=0.1, duration=0.1, tool_calls=[call]
+            ),
+            FakeLLMResponse(input="A table is free.", content="Done.", ttft=1.5, duration=1.5),
+        ]
+    )
+    session, ws = await _start_fish_session(llm=llm, agent=Agent(instructions="", tools=[look_up]))
+    replies = []
+    session.on("speech_created", lambda ev: replies.append(ev.speech_handle))
+    tools_done = asyncio.Event()
+    session.on("function_tools_executed", lambda _: tools_done.set())
 
-    session._update_agent_state("thinking")
-    session._update_agent_state("speaking")
-    assert _sent(stream) == [_SPEAKING]
+    await _user_says(ws, "Book a table.", turn_index=0, acknowledges=False)
+    await tools_done.wait()
+    await asyncio.sleep(0.8)
+    assert session.agent_state == "thinking"
+    if tool_duration < 2.0:
+        # nothing has been heard for 2 seconds, although the tool returned in between
+        assert _flags(ws) == [True, False]
+    else:
+        # the agent has the result and prepares the second part of its reply
+        assert _flags(ws) == [True, False, True]
+        # the first wait began when the preamble of 1 second had played
+        start, end, _ = _flag_positions(ws)
+        assert end - start == pytest.approx(3100, abs=80)
+        await _user_says(ws, "Mm-hm.", turn_index=1, acknowledges=True)
 
-    session._update_agent_state("listening")
-    assert _sent(stream) == [_SILENT]
+    await replies[0]
+    await asyncio.sleep(0.1)
+    assert len(replies) == 1 and not replies[0].interrupted
+    assert _flags(ws) == [True, False, True, False]
+    await session.aclose()
 
 
+@pytest.mark.virtual_time
+async def test_a_running_tool_does_not_extend_the_reply_to_another_turn(job: JobContext):
+    @function_tool
+    async def look_up() -> str:
+        await asyncio.sleep(10.0)
+        return "A table is free."
+
+    call = FunctionToolCall(name="look_up", arguments="{}", call_id="1")
+    llm = FakeLLM(
+        fake_responses=[
+            FakeLLMResponse(
+                input="Book a table.", content="", ttft=0.1, duration=0.1, tool_calls=[call]
+            ),
+            FakeLLMResponse(input="Are you open?", content="Yes. For two?", ttft=0.1, duration=0.1),
+        ]
+    )
+    session, ws = await _start_fish_session(llm=llm, agent=Agent(instructions="", tools=[look_up]))
+
+    session.generate_reply(user_input="Book a table.")
+    await asyncio.sleep(3.0)
+    await session.generate_reply(user_input="Are you open?")
+    await asyncio.sleep(0.1)
+    # the agent has asked something and waits, although the tool is still running
+    assert session.agent_state == "thinking"
+    assert _flags(ws) == [True, False, True, False]
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
 @pytest.mark.parametrize(
     ("session_mode", "agent_mode", "told"),
     [
@@ -987,161 +1153,164 @@ async def test_agent_speech_is_reported_only_if_the_stt_ends_turns(
     def turn_handling(mode: str | None) -> TurnHandlingOptions:
         return TurnHandlingOptions(turn_detection=mode) if mode else TurnHandlingOptions()
 
-    stt = STT(api_key="test-key", http_session=MagicMock())
-    session = AgentSession(stt=stt, turn_handling=turn_handling(session_mode))
-    session._agent = Agent(instructions="", turn_handling=turn_handling(agent_mode))
-    session._activity = AgentActivity(session._agent, session)
-    session.output.audio = FakeAudioOutput()
-    job._primary_agent_session = session
-    stream = _make_stream(stt)
-    stream._ws = MagicMock()
-
-    session._update_agent_state("thinking")
-    session._update_agent_state("speaking")
-    session._update_agent_state("listening")
-    assert _sent(stream) == ([_SPEAKING, _SILENT] if told else [])
-
-
-async def test_a_text_reply_does_not_count_as_speaking(job: JobContext):
-    stt = STT(api_key="test-key", http_session=MagicMock())
-    session = _agent_session(job, stt)
-    stream = _make_stream(stt)
-    stream._ws = MagicMock()
-
-    session.output.set_audio_enabled(False)
-    session._update_agent_state("thinking")
-    session._update_agent_state("speaking")
-    session._update_agent_state("listening")
-    assert _sent(stream) == []
-
-
-async def test_a_new_connection_is_told_that_the_agent_is_speaking(job: JobContext):
-    server = FishServer()
-    stt = STT(api_key="test-key", http_session=server)
-    session = _agent_session(job, stt)
-    stream = stt.stream()
-    await wait_until(lambda: len(server.sockets) == 1)
-
-    session._update_agent_state("speaking")
-    await wait_until(lambda: server.sockets[0].messages()[-1] == _SPEAKING)
-    server.sockets[0].server_close(4413)
-
-    await wait_until(lambda: len(server.sockets) == 2)
-    await wait_until(lambda: len(server.sockets[1].sent) >= 2)
-    assert server.sockets[1].types()[0] == "config"
-    assert server.sockets[1].messages()[1] == _SPEAKING
-    await stream.aclose()
-
-
-@pytest.mark.parametrize("setup", ["session", "agent", "fallback"])
-async def test_the_stt_is_found_where_the_session_uses_it(job: JobContext, setup: str):
-    stt = STT(api_key="test-key", http_session=MagicMock())
-    if setup == "session":
-        session = _agent_session(job, stt)
-    elif setup == "agent":
-        session = _agent_session(job, FakeSTT(), agent=Agent(instructions="", stt=stt))
-    else:
-        session = _agent_session(job, FallbackAdapter([FakeSTT(), stt]))
-    stream = _make_stream(stt)
-    stream._ws = MagicMock()
-
-    session._update_agent_state("speaking")
-    assert _sent(stream) == [_SPEAKING]
-
-
-async def test_a_session_with_another_stt_is_not_followed(job: JobContext):
-    stt = STT(api_key="test-key", http_session=MagicMock())
-    session = _agent_session(job, FakeSTT())
-    stream = _make_stream(stt)
-    stream._ws = MagicMock()
-
-    session._update_agent_state("speaking")
-    assert _sent(stream) == []
+    session, ws = await _start_fish_session(
+        vad=FakeVAD(fake_user_speeches=[]),
+        turn_handling=turn_handling(session_mode),
+        agent=Agent(instructions="", turn_handling=turn_handling(agent_mode)),
+    )
+    await session.say("Hello.")
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == ([True, False] if told else [])
+    await session.aclose()
 
 
 @pytest.mark.virtual_time
-async def test_sessions_sharing_an_stt_are_not_told_of_each_others_agents(job: JobContext):
+async def test_agent_speech_follows_the_turn_detection_in_use(job: JobContext):
+    server = FishServer()
+    session = await _start_session(
+        STT(api_key="test-key", http_session=server),
+        tts=FakeTTS(fake_audio_duration=5.0),
+        vad=FakeVAD(fake_user_speeches=[]),
+    )
+    ws = await _connected(server)
+
+    # all during one reply
+    speech = session.say("Once upon a time.")
+    flags: list[bool] = []
+    for mode, speaking in (("stt", True), ("vad", False), ("stt", True), ("manual", False)):
+        session.update_options(turn_detection=mode)
+        await asyncio.sleep(0.5)
+        flags.append(speaking)
+        assert _flags(ws) == flags
+
+    # a new connection is told of the mode in use, not of an earlier one
+    ws.server_close(4413)
+    ws = await _connected(server, 2)
+    assert not speech.done()
+    assert _flags(ws) == []
+    session.update_options(turn_detection="stt")
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == [True]
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_a_text_reply_does_not_count_as_speaking(job: JobContext):
+    session, ws = await _start_fish_session(llm=_llm(0.5))
+    session.output.set_audio_enabled(False)
+    await session.generate_reply(user_input="Book a table.")
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == []
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_a_new_connection_is_told_that_the_agent_is_speaking(job: JobContext):
+    server = FishServer()
+    session = await _start_session(
+        STT(api_key="test-key", http_session=server), tts=FakeTTS(fake_audio_duration=3.0)
+    )
+    ws = await _connected(server)
+    session.say("Once upon a time.")
+    await asyncio.sleep(0.5)
+    ws.server_close(4413)
+
+    ws = await _connected(server, 2)
+    assert ws.types()[:3] == ["config", "agent_speaking", "audio"]
+    assert _flags(ws) == [True]
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_a_new_stream_is_told_that_the_agent_is_speaking(job: JobContext):
+    server = FishServer()
+    session = await _start_session(
+        STT(api_key="test-key", http_session=server), tts=FakeTTS(fake_audio_duration=3.0)
+    )
+    await _connected(server)
+    session.say("Once upon a time.")
+    await asyncio.sleep(0.5)
+
+    # the session opens the new stream before it closes the old one
+    session.clear_user_turn()
+    ws = await _connected(server, 2)
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == [True]
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("setup", ["session", "agent", "fallback"])
+async def test_the_stt_is_found_where_the_session_uses_it(job: JobContext, setup: str):
     server = FishServer()
     stt = STT(api_key="test-key", http_session=server)
-    sessions = []
-    for _ in range(2):
-        session = AgentSession(
-            stt=stt,
-            tts=FakeTTS(fake_audio_duration=1.0),
-            vad=None,
-            turn_handling=TurnHandlingOptions(turn_detection="stt"),
-        )
-        session.input.audio = FakeAudioInput()
-        session.output.audio = FakeAudioOutput()
-        await session.start(Agent(instructions=""), record=False)
-        sessions.append(session)
-    await wait_until(lambda: len(server.sockets) == 2 and bool(server.sockets[1].sent))
-    primary, other = sessions
+    if setup == "session":
+        session = await _start_session(stt)
+    elif setup == "agent":
+        session = await _start_session(FakeSTT(), agent=Agent(instructions="", stt=stt))
+    else:
+        session = await _start_session(FallbackAdapter([stt, FakeSTT()], vad=None))
+    ws = await _connected(server)
+
+    await session.say("Hello.")
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == [True, False]
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("primary_uses", ["the same stt", "a fallback", "another stt"])
+async def test_a_stream_is_not_told_of_another_sessions_agent(job: JobContext, primary_uses: str):
+    server = FishServer()
+    stt = STT(api_key="test-key", http_session=server)
+    primary = await _start_session(
+        {
+            "the same stt": stt,
+            # the first one works, so the primary session has no stream with Fish Audio
+            "a fallback": FallbackAdapter([FakeSTT(), stt], vad=None),
+            "another stt": FakeSTT(),
+        }[primary_uses]
+    )
+    await asyncio.sleep(0.1)
+    shared = primary_uses == "the same stt"
+    other = await _start_session(stt)
+    ws = await _connected(server, 2 if shared else 1)
     assert job.primary_session is primary
 
+    await primary.say("Hello.")
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == []
+    if shared:
+        assert _flags(server.sockets[0]) == [True, False]
+
+    # only the primary session is followed
     await other.say("Hello.")
-    await primary.say("Hello.")
-    assert [_flags(ws) for ws in server.sockets] == [[], []]
-
-    # alone again, the primary session is told
-    await other.aclose()
-    await primary.say("Hello.")
-    await wait_until(lambda: _flags(server.sockets[0]) == [True, False])
-    assert _flags(server.sockets[1]) == []
+    await asyncio.sleep(0.1)
+    assert _flags(ws) == []
     await primary.aclose()
-
-
-async def test_the_stt_works_without_a_session(job: JobContext):
-    stt = STT(api_key="test-key", http_session=MagicMock())
-    _make_stream(stt)
-    # a session that is still starting has no agent yet
-    job._primary_agent_session = AgentSession(stt=stt)
-    _make_stream(stt)
-    assert stt._agent_session is None
-
-
-async def test_a_closed_stt_stops_following_the_agent(job: JobContext):
-    stt = STT(api_key="test-key", http_session=FishServer())
-    session = _agent_session(job, stt)
-    stt.stream()
-    await stt.aclose()
-
-    session._update_agent_state("speaking")
-    assert not stt._agent_speaking
+    await other.aclose()
 
 
 @pytest.mark.virtual_time
 async def test_an_agent_that_left_the_stt_is_not_reported_to_another_session(job: JobContext):
     server = FishServer()
     stt = STT(api_key="test-key", http_session=server)
-    sessions = []
-    for _ in range(2):
-        session = AgentSession(
-            stt=stt,
-            tts=FakeTTS(fake_audio_duration=1.0),
-            vad=None,
-            turn_handling=TurnHandlingOptions(turn_detection="stt"),
-        )
-        session.input.audio = FakeAudioInput()
-        session.output.audio = FakeAudioOutput()
-        await session.start(Agent(instructions=""), record=False)
-        sessions.append(session)
-    await wait_until(lambda: len(server.sockets) == 2 and bool(server.sockets[1].sent))
-    primary, other = sessions
+    primary = await _start_session(stt)
+    other = await _start_session(stt)
+    await _connected(server, 2)
 
     primary.update_agent(Agent(instructions="", stt=FakeSTT()))
     await wait_until(lambda: server.sockets[0].closed)
     await primary.say("Hello.")
     await asyncio.sleep(0.1)
     assert [_flags(ws) for ws in server.sockets] == [[], []]
-
     await primary.aclose()
     await other.aclose()
 
 
 @pytest.mark.virtual_time
 async def test_the_last_words_before_a_handoff_to_another_stt_are_speech(job: JobContext):
-    session, ws = await _start_llm_session(FishServer(), ttft=0.5)
+    session, ws = await _start_fish_session()
 
     # the old agent says this before the handoff, when the new one is already the current agent
     goodbye = session.say("I'll put you through.")
@@ -1154,117 +1323,68 @@ async def test_the_last_words_before_a_handoff_to_another_stt_are_speech(job: Jo
 
 
 @pytest.mark.virtual_time
-async def test_the_reply_after_a_slow_tool_counts_as_speech(job: JobContext):
-    @function_tool
-    async def look_up() -> str:
-        await asyncio.sleep(4.0)
-        flags_during_tool.extend(_flags(ws))
-        return "A table is free."
+async def test_a_handoff_that_keeps_the_stt_keeps_reporting(job: JobContext):
+    class Greeter(Agent):
+        async def on_enter(self) -> None:
+            self.session.say("Hello again.")
 
-    flags_during_tool: list[bool] = []
-
-    call = FunctionToolCall(name="look_up", arguments="{}", call_id="1")
-    llm = FakeLLM(
-        fake_responses=[
-            FakeLLMResponse(
-                input="Book a table.",
-                content="Let me look.",
-                ttft=0.1,
-                duration=0.1,
-                tool_calls=[call],
-            ),
-            FakeLLMResponse(input="A table is free.", content="Done.", ttft=1.0, duration=1.0),
-        ]
-    )
-    session, ws = await _start_llm_session(
-        FishServer(), llm=llm, agent=Agent(instructions="", tools=[look_up])
-    )
-    tools_done = asyncio.Event()
-    session.on("function_tools_executed", lambda _: tools_done.set())
-    replies = []
-    session.on("speech_created", lambda ev: replies.append(ev.speech_handle))
-
-    await _user_says(ws, "Book a table.", turn_index=0, acknowledges=False)
-    await tools_done.wait()
-    assert flags_during_tool == [True, False]
-
-    # the agent has the result and prepares the second part of its reply
-    await asyncio.sleep(0.3)
-    assert session.agent_state == "thinking"
-    assert _flags(ws) == [True, False, True]
-
-    await _user_says(ws, "Mm-hm.", turn_index=1, acknowledges=True)
-    await replies[0]
-    assert len(replies) == 1 and not replies[0].interrupted
-    await wait_until(lambda: _flags(ws) == [True, False, True, False])
-    await session.aclose()
-
-
-@pytest.mark.virtual_time
-async def test_a_quick_tool_does_not_extend_the_wait_for_audio(job: JobContext):
-    @function_tool
-    async def look_up() -> str:
-        await asyncio.sleep(1.4)
-        return "A table is free."
-
-    call = FunctionToolCall(name="look_up", arguments="{}", call_id="1")
-    llm = FakeLLM(
-        fake_responses=[
-            FakeLLMResponse(
-                input="Book a table.", content="", ttft=0.1, duration=0.1, tool_calls=[call]
-            ),
-            FakeLLMResponse(input="A table is free.", content="Done.", ttft=1.5, duration=1.5),
-        ]
-    )
-    session, ws = await _start_llm_session(
-        FishServer(), llm=llm, agent=Agent(instructions="", tools=[look_up])
-    )
-    tools_done = asyncio.Event()
-    session.on("function_tools_executed", lambda _: tools_done.set())
-
-    await _user_says(ws, "Book a table.", turn_index=0, acknowledges=False)
-    await wait_until(lambda: session.agent_state == "thinking")
-    await asyncio.sleep(1.9)
-    assert tools_done.is_set()
-    assert _flags(ws) == [True]
-
-    # nothing has been heard for 2 seconds, although the tool returned in between
-    await asyncio.sleep(0.2)
-    assert session.agent_state == "thinking"
-    assert _flags(ws) == [True, False]
-
+    session, ws = await _start_fish_session()
+    await session.say("One moment.")
+    await asyncio.sleep(0.1)
+    session.update_agent(Greeter(instructions=""))
     await wait_until(lambda: session.agent_state == "speaking")
-    await asyncio.sleep(0.1)
-    assert _flags(ws) == [True, False, True]
+    await asyncio.sleep(1.2)
+    assert not ws.closed
+    assert _flags(ws) == [True, False, True, False]
     await session.aclose()
 
 
 @pytest.mark.virtual_time
-async def test_agent_speech_is_not_reported_after_a_switch_to_the_vad(job: JobContext):
+async def test_the_stt_leaves_nothing_on_the_session(job: JobContext):
     server = FishServer()
-    session = AgentSession(
-        stt=STT(api_key="test-key", http_session=server),
-        tts=FakeTTS(fake_audio_duration=1.0),
-        vad=FakeVAD(fake_user_speeches=[]),
-    )
-    session.input.audio = FakeAudioInput()
-    session.output.audio = FakeAudioOutput()
-    agent = Agent(instructions="", turn_handling=TurnHandlingOptions(turn_detection="stt"))
-    await session.start(agent, record=False)
-    await wait_until(lambda: len(server.sockets) == 1 and server.sockets[0].sent)
-    ws = server.sockets[0]
+    session = await _start_session(STT(api_key="test-key", http_session=server))
+    await _connected(server)
+    events = ("agent_state_changed", "function_tools_executed")
 
-    await session.say("Hello.")
-    await wait_until(lambda: _flags(ws) == [True, False])
+    def listeners() -> list[int]:
+        return [len(session._events.get(event, ())) for event in events]
 
-    # the agent keeps the setting it was created with
-    session.update_options(turn_detection="vad")
-    assert agent.turn_detection == "stt"
+    before = listeners()
+    for count in range(2, 5):
+        stt = STT(api_key="test-key", http_session=server)
+        session.current_agent.update_options(stt=stt)
+        await _connected(server, count)
+    assert listeners() == before == [0, 0]
+
     await session.say("Hello.")
     await asyncio.sleep(0.1)
-    assert _flags(ws) == [True, False]
-
-    session.update_options(turn_detection="stt")
-    await session.say("Hello.")
-    await wait_until(lambda: _flags(ws) == [True, False, True, False])
+    assert [_flags(ws) for ws in server.sockets] == [[], [], [], [True, False]]
     await session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_an_stt_can_be_used_in_a_second_job():
+    server = FishServer()
+    stt = STT(api_key="test-key", http_session=server)
+    for count in (1, 2):
+        room = MagicMock()
+        room.name = "fake-room"
+        with fake_job_context(room=room):
+            session = await _start_session(stt)
+            ws = await _connected(server, count)
+            await session.say("Hello.")
+            await asyncio.sleep(0.1)
+            assert _flags(ws) == [True, False]
+            await session.aclose()
+
+
+async def test_the_stt_works_without_a_session(job: JobContext):
+    server = FishServer()
+    stream = STT(api_key="test-key", http_session=server).stream()
+    stream.push_frame(_silence(20))
+    # a session that is still starting has no agent yet
+    job._primary_agent_session = AgentSession(stt=FakeSTT())
+    stream.push_frame(_silence(20))
+    ws = await _connected(server)
+    assert _flags(ws) == []
+    await stream.aclose()
