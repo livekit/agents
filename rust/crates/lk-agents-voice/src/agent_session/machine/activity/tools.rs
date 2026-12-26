@@ -1,6 +1,7 @@
 use crate::agent::{Source, Visibility};
 use crate::agent_session::closing::SESSION_CLOSING;
 use crate::agent_session::effects::{Timer, VoiceEffect};
+use crate::agent_session::machine::activity::experts::JSON_IS_DATA;
 use crate::agent_session::machine::activity::realtime::{RealtimeReplyRole, Request};
 use crate::agent_session::machine::activity::scheduling::{
     SpeechId, SpeechKind, VoiceRunParticipation,
@@ -9,6 +10,7 @@ use crate::agent_session::machine::activity::speech::SpeechSpec;
 use crate::agent_session::{Answer, RequestId, VoiceCommandOrigin};
 use crate::agent_session::{FillerSource, FillerStart, HookCall, HookId, ToolUpdate, VoiceDriver};
 use crate::events::{DiagnosticEvent, SessionEvent, ToolEndStatus, ToolLifecycle, ToolReplyStatus};
+use crate::experts::Floor;
 use crate::filler_scheduler::{FillerAction, FillerId, FillerScheduler};
 use crate::generation::ReplySource;
 use crate::tool_executor::{
@@ -23,6 +25,7 @@ use lk_agents_abi::voice::session::VoiceTaskEnded;
 use lk_agents_abi::{ChatItem, FunctionCall, Ts};
 use lk_agents_core::agent_run::AgentRunEvent;
 use lk_agents_core::tool_calls::{Admission, admit};
+use serde_json::json;
 
 const FILLER_STOPPED: &str =
     "filler stopped on an error, no further filler will play for this tool call";
@@ -605,7 +608,10 @@ impl VoiceDriver {
             let agent = self.activity.agent.clone();
             let mut hosted = running.hosted.clone();
             hosted.invocation.operation = self.activity.tools.mint_operation();
-            self.activity.tools.pending.push(Pending { agent, items, update_id: id, hosted });
+            let output_id = running.output_id.clone();
+            let tail = items.last().map(|item| item.id().to_owned());
+            let pending = Pending { agent, output_id, items, tail, update_id: id, hosted };
+            self.activity.tools.pending.push(pending);
         }
     }
 
@@ -709,6 +715,13 @@ impl VoiceDriver {
         Some(speech)
     }
 
+    /// A pending update can be told: a delegation's by an agent that has its tool.
+    fn offers(&self, pending: &Pending) -> bool {
+        let tools = self.activity.expert_tools();
+        let floor = Floor { tools: &tools, free: true, task: self.activity.voice_tasks.running() };
+        self.session.experts.offers(&pending.output_id, floor)
+    }
+
     /// One reply for every pending update, at the first idle instant with no current speech. Runs
     /// before idle waiters are answered, so a `foreground()` waits behind it.
     pub(crate) fn try_deliver_tool_reply(&mut self) {
@@ -719,9 +732,13 @@ impl VoiceDriver {
         if self.session.closing_past_edge() || self.session.idle.held() || !self.is_idle() {
             return;
         }
-        let batch = Batch(std::mem::take(&mut self.activity.tools.pending));
+        let (ready, waiting) = std::mem::take(&mut self.activity.tools.pending)
+            .into_iter()
+            .partition(|pending| self.offers(pending));
+        self.activity.tools.pending = waiting;
+        let batch = Batch(ready);
         // An update still at the tail means the agent hasn't spoken since.
-        let last_pending = batch.last_item_id();
+        let last_pending = batch.0.last().and_then(|pending| pending.tail.clone());
         let last_record = self.session.chat_ctx.last_agent_item_id().map(str::to_owned);
         let at_tail = last_pending.is_some() && last_pending == last_record;
         // The instructions are the templates of the latest update's call.
@@ -757,7 +774,11 @@ impl VoiceDriver {
         else {
             return;
         };
-        if self.session.closing_past_edge() || self.session.idle.held() || !self.is_idle() {
+        if self.session.closing_past_edge()
+            || self.session.idle.held()
+            || !self.is_idle()
+            || !batch.0.iter().all(|pending| self.offers(pending))
+        {
             self.activity.tools.pending.splice(0..0, batch.0);
             return;
         }
@@ -765,8 +786,22 @@ impl VoiceDriver {
         self.schedule_tool_reply(now, batch, at_tail, text);
     }
 
-    fn schedule_tool_reply(&mut self, now: Ts, batch: Batch, at_tail: bool, text: String) {
+    fn schedule_tool_reply(&mut self, now: Ts, batch: Batch, at_tail: bool, mut text: String) {
         let update_ids = batch.update_ids();
+        // A realtime server may not hold a result, or may keep the output its call first had.
+        if self.activity.realtime().is_some() {
+            let results: Vec<_> = batch
+                .0
+                .iter()
+                .filter_map(|pending| match pending.items.last() {
+                    Some(ChatItem::FunctionCallOutput(o)) => Some(json!({
+                        "tool": o.name, "call_id": o.call_id, "is_error": o.is_error, "output": o.output,
+                    })),
+                    _ => None,
+                })
+                .collect();
+            text = format!("{text}\n{JSON_IS_DATA}{}", json!(results));
+        }
         // A previous agent's updates are re-inserted for this request only.
         let foreign = batch.foreign_items(&self.activity.agent);
         let chat_ctx = (!foreign.is_empty()).then(|| {

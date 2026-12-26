@@ -21,8 +21,7 @@ ASK = "Ask the person this, in your own words"
 ASK_TOGETHER = "Ask the person these questions together"
 PROGRESS = "Tell the person how their request is going"
 PROGRESS_TOGETHER = "Tell the person how their requests are going"
-OUTCOME = "Present this remote tool outcome to the person"
-OUTCOMES_TOGETHER = "Present these remote tool outcomes to the person"
+RESULTS = "New results arrived from background tool calls"
 # Notes that leave the model to handle the person's latest message.
 NOTES = (
     "Continue the recognized human responses reserved for your remote tools",
@@ -82,10 +81,19 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
         return [instruction.split(": ", 1)[1]]
     if instruction.startswith(PROGRESS_TOGETHER):
         return [" ".join(update["update"] for update in _data(instruction))]
-    if instruction.startswith(OUTCOME):
-        return [str(_data(instruction)["output"])]
-    if instruction.startswith(OUTCOMES_TOGETHER):
-        return [" ".join(str(outcome["output"]) for outcome in _data(instruction))]
+    if instruction.startswith(RESULTS):
+        said = [
+            item.text_content or ""
+            for item in chat_ctx.items
+            if isinstance(item, ChatMessage) and item.role == "assistant"
+        ]
+        results = [
+            item.output
+            for item in chat_ctx.items
+            if item.type == "function_call_output" and repr(item.call_id) in instruction
+        ]
+        unsaid = [result for result in results if not any(result in text for text in said)]
+        return [" ".join(unsaid)] if unsaid else []
     if instruction and not instruction.startswith(NOTES):
         raise PolicyFailure(f"no reply to the instruction {instruction[:200]!r}")
     if last.type == "function_call_output" and _answered(chat_ctx):

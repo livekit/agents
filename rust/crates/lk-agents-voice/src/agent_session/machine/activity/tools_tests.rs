@@ -326,11 +326,7 @@ fn an_experts_question_keeps_the_exact_body_live_for_answer_progress_and_outcome
         ToolUpdate::Final { report: ToolOutcome::Nothing.into() },
     );
     assert!(driver.activity.tools.running.is_empty());
-    assert!(matches!(
-        driver.session.experts.next(floor()),
-        Some(Presentation::Outcomes(resolved))
-            if matches!(resolved.as_slice(), [r] if r.outcome == ToolOutcome::Nothing)
-    ));
+    assert_eq!(driver.session.experts.next(floor()), None, "a silent end is not told");
 }
 
 #[test]

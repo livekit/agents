@@ -644,7 +644,7 @@ impl VoiceDriver {
         let commit = self.session.chat_ctx.commit(item, source, visibility, &agent);
         self.perform_commit(commit, presents);
         if let Some(id) = expert {
-            self.refresh_expert_output(&id);
+            self.record_expert_output(&id);
         }
         if let Some((turn, message)) = user_turn {
             self.user_turn_message_added(turn, &message);

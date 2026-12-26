@@ -660,7 +660,8 @@ class FakeRealtime(llm.RealtimeModel):
     tool call the framework read in ``calls_read``, and its sessions, each ``configured`` once
     the session sent it its tools (the end of its frame) and ``closed`` once closed. With
     ``dies="at_open"`` each session it opens fails at once with an unrecoverable error; with
-    ``dies="at_reply"`` it fails instead of answering its first reply request."""
+    ``dies="at_reply"`` it fails instead of answering its first reply request. With
+    ``append_only`` its sessions keep each item as first given."""
 
     def __init__(
         self,
@@ -669,6 +670,7 @@ class FakeRealtime(llm.RealtimeModel):
         ),
         *,
         dies: Literal["at_open", "at_reply"] | None = None,
+        append_only: bool = False,
     ) -> None:
         super().__init__(
             capabilities=llm.RealtimeCapabilities(
@@ -682,6 +684,7 @@ class FakeRealtime(llm.RealtimeModel):
         )
         self.reply = reply
         self.dies = dies
+        self.append_only = append_only
         self.sessions: list[FakeRealtimeSession] = []
         self.requests: list[tuple[llm.ChatContext, str | None]] = []
         self.calls_read: list[llm.FunctionCall] = []
@@ -733,6 +736,9 @@ class FakeRealtimeSession(llm.RealtimeSession):
         pass
 
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
+        if self._model.append_only:
+            new = [item for item in chat_ctx.items if self._chat_ctx.get_by_id(item.id) is None]
+            chat_ctx = llm.ChatContext([*self._chat_ctx.items, *new])
         self._chat_ctx = chat_ctx
 
     async def update_tools(self, tools: list[llm.Tool]) -> None:
