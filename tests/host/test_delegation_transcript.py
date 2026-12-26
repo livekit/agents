@@ -1,4 +1,4 @@
-"""A remote task sees the missing caller turns without changing the reserved answer."""
+"""A remote task sees the recent dialogue without changing the reserved answer."""
 
 from __future__ import annotations
 
@@ -30,18 +30,20 @@ from .test_live_inbox import get_task, handler_for, send, streaming
 
 
 @pytest.mark.parametrize("share", [True, False])
-async def test_recent_caller_text_reaches_the_model_separately_from_the_request(
+async def test_recent_dialogue_reaches_the_model_separately_from_the_request(
     a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]], share: bool
 ) -> None:
     model = FakeLLM(["Searching."])
     backend = Agent(name="travel", instructions="Help with travel.", llm=model)
     received: list[str | None] = []
-    transcripts: list[list[str | None]] = []
+    transcripts: list[list[tuple[str, str | None]]] = []
 
     async def travel(ctx: A2ASessionContext) -> RunResult[str]:
         received.append(ctx.message.text_content)
         transcripts.append(
-            [m.text_content for m in ctx.caller_history.messages()] if ctx.caller_history else []
+            [(m.role, m.text_content) for m in ctx.caller_history.messages()]
+            if ctx.caller_history
+            else []
         )
         return await TextSession(agent=backend).run(ctx.message, context=ctx.store.bind())
 
@@ -72,15 +74,22 @@ async def test_recent_caller_text_reaches_the_model_separately_from_the_request(
 
     assert received == ["Find flights"]
     assert model.requests[0].messages()[-1].text_content == "Find flights"
-    assert transcripts == [["I need flights", "Round trip from New York"] if share else []]
+    expected = [
+        ("user", "I need flights"),
+        ("assistant", "Where from?"),
+        ("user", "Round trip from New York"),
+    ]
+    assert transcripts == [expected if share else []]
     prompt = str(model.requests[0].to_dict())
-    assert ("Round trip from New York" in prompt) is share
+    assert ('"caller":"Round trip from New York"' in prompt) is share
+    assert ('"frontend":"Where from?"' in prompt) is share
+    assert "Anything else?" not in prompt
     assert "Earlier private topic" not in prompt
     assert "Private desk policy" not in prompt
 
 
 @pytest.mark.parametrize("share", [True, False])
-async def test_a_live_task_gets_intervening_caller_words(peer: Peer, share: bool) -> None:
+async def test_a_live_task_gets_intervening_dialogue(peer: Peer, share: bool) -> None:
     peer.question = "Where to?"
 
     def desk(history: ChatContext) -> str | FunctionToolCall:
@@ -113,7 +122,12 @@ async def test_a_live_task_gets_intervening_caller_words(peer: Peer, share: bool
         return
     request, transcript = seen[1]["parts"]
     assert request == {"text": "West Coast"}
-    assert [m["content"] for m in transcript["data"]["items"]] == [["From Newark"], ["West Coast"]]
+    items = transcript["data"]["items"]
+    assert [m["content"] for m in items if m["role"] == "user"] == [["From Newark"], ["West Coast"]]
+    assert [(m["role"], m["content"]) for m in items[-2:]] == [
+        ("assistant", ["Where to?"]),
+        ("user", ["West Coast"]),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -155,10 +169,15 @@ async def test_only_finished_task_starts_fresh_with_two_turns(
     assert "taskId" not in follow_up
     request, transcript = follow_up["parts"]
     assert request == {"text": "Find hotels"}
-    assert [m["content"] for m in transcript["data"]["items"]] == [
+    items = transcript["data"]["items"]
+    assert [m["content"] for m in items if m["role"] == "user"] == [
         ["Flights to Seattle"],
         ["And a hotel there"],
     ]
+    # On refusal the reply presented a question for the previous task.
+    assert [m["content"] for m in items if m["role"] == "assistant"] == (
+        [] if refusal else [["Done."]]
+    )
 
 
 @pytest.mark.parametrize("early", [True, False])
@@ -210,21 +229,107 @@ async def test_resuming_a_remote_question_gives_the_model_the_missing_departure(
     assert str(model.requests[-1].to_dict()).count("From Newark") == 1
 
 
-def add_city(body: dict[str, object], text: str) -> None:
+async def test_a_matched_yes_keeps_the_frontends_question_separate(
+    a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]],
+) -> None:
+    model = FakeLLM([tool_call("ask"), "Booked."])
+    backend = Agent(name="travel", instructions="Help.", llm=model)
+
+    @backend.tool
+    async def ask() -> InputRequired:
+        """Confirm the booking."""
+        return InputRequired("Confirm the reservation?")
+
+    question = "Should I go ahead and book the May 19 return?"
+    async with a2a_door(handler_for(backend), inbox="queue") as door:
+        remote = RemoteAgent(str(door.base_url).rstrip("/"), name="travel", token="t")
+        desk = Agent(
+            name="desk",
+            instructions="Help.",
+            tools=[remote.as_tool()],
+            llm=FakeLLM(
+                [
+                    "Where to?",
+                    tool_call("travel", request="Find flights"),
+                    question,
+                    tool_call("travel", request="Please book it."),
+                    "Done.",
+                ]
+            ),
+        )
+
+        def route(history: ChatContext) -> FunctionToolCall:
+            proposal = routing_input(history)
+            if "proposed_call" in proposal:
+                return call_route(proposal, "respond", proposal["candidates"][0]["task_id"])
+            return tool_call("route_input_response", candidates=[0], unclear=False)
+
+        session = TextSession(
+            agent=desk, delegation=DelegationOptions(routing_model=FakeLLM(route))
+        )
+        store = ContextStore()
+        await session.run("Find flights", context=store.bind())
+        await session.run("Seattle", context=store.bind())
+        await session.run("Yes", context=store.bind())
+
+    _, resumed = model.requests
+    messages = resumed.messages()
+    assert messages[-1].text_content == "Yes"
+    [note] = [m for m in messages if question in (m.text_content or "")]
+    assert note.role == "user"
+    assert note.text_content and f'"frontend":"{question}"' in note.text_content
+    assert '"frontend":"Where to?"' in note.text_content
+    assert "Yes" not in note.text_content
+
+
+def add_transcript(body: dict[str, object], *lines: tuple[str, str]) -> None:
     history = {
         "items": [
             {
-                "id": "city",
+                "id": line_id,
                 "type": "message",
                 "role": "user",
                 "content": [text],
                 "created_at": 1791322277.0,
             }
+            for line_id, text in lines
         ]
     }
     body["params"]["message"]["parts"].append(  # type: ignore[index]
         {"metadata": {KIND: "chat_ctx"}, "data": history}
     )
+
+
+async def test_an_oversized_correction_preserves_unrelated_lines_on_later_turns(
+    a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]],
+) -> None:
+    model = FakeLLM([tool_call("ask"), tool_call("ask", call_id="again"), "Done."])
+    agent = Agent(name="delivery", instructions="Help.", llm=model)
+
+    @agent.tool
+    async def ask() -> InputRequired:
+        """Ask for a delivery time."""
+        return InputRequired("When?")
+
+    async with a2a_door(handler_for(agent), inbox="queue") as door:
+        first = send("Place my order", "first", kind="delegation")
+        add_transcript(first, ("card", "Use the gift card"), ("address", "12 Main St"))
+        task = (await door.post("/v1", json=first)).json()["result"]["task"]
+        target = {"context_id": task["contextId"], "task_id": task["id"]}
+        update = send("Change payment", "update", kind="delegation", **target)
+        # Only the note fits. The old card instruction is now stale.
+        add_transcript(update, ("card", "x" * 4000), ("note", "y" * 200))
+        await door.post("/v1", json=update)
+        follow_up = send("Tomorrow", "follow-up", kind="delegation", **target)
+        await door.post("/v1", json=follow_up)
+
+    initial, updated, resumed = [str(req.to_dict()) for req in model.requests]
+    assert "Use the gift card" in initial
+    for prompt in (updated, resumed):
+        assert "Use the gift card" not in prompt
+        assert "x" * 4000 not in prompt
+        assert "y" * 200 in prompt
+        assert "12 Main St" in prompt
 
 
 async def test_revised_caller_text_stays_private_to_the_task(
@@ -240,13 +345,13 @@ async def test_revised_caller_text_stays_private_to_the_task(
 
     async with a2a_door(handler_for(agent), inbox="live") as door:
         first = send("Find flights", "first", kind="delegation")
-        add_city(first, "From New")
+        add_transcript(first, ("city", "From New"))
         task = (await door.post("/v1", json=first)).json()["result"]["task"]
         thread = task["contextId"]
         reply = send(
             "West Coast", "answer", kind="delegation", context_id=thread, task_id=task["id"]
         )
-        add_city(reply, "From New York")
+        add_transcript(reply, ("city", "From New York"))
         await door.post("/v1", json=reply)
         saved = await get_task(door, task["id"], thread)
         assert "From New" not in str(saved)
@@ -273,7 +378,7 @@ async def test_batch_pairs_caller_text_with_its_request(
         return await TextSession(agent=agent).run(ctx.message, context=ctx.store.bind())
 
     first = send("Find flights", "first", kind="delegation")
-    add_city(first, "From Newark")
+    add_transcript(first, ("city", "From Newark"))
     async with a2a_door(handler, inbox="batch", debounce=timedelta(milliseconds=300)) as door:
         async with streaming(door, first) as one:
             await until(lambda: one.events, "first request was not admitted")
@@ -281,7 +386,7 @@ async def test_batch_pairs_caller_text_with_its_request(
             assert isinstance(thread, str)
             second = send("Find hotels", "second", context_id=thread, kind="delegation")
             if second_has_context:
-                add_city(second, "In Seattle")
+                add_transcript(second, ("city", "In Seattle"))
             async with streaming(door, second) as two:
                 await one.reader
                 await two.reader
@@ -373,7 +478,8 @@ async def test_router_selected_follow_up_restarts_once_on_terminal_refusal(
     assert "taskId" not in fresh and fresh["contextId"] == "trip"
     assert fresh["messageId"] != refused["messageId"]
     assert fresh["parts"][0] == refused["parts"][0] == {"text": "Check the flight status"}
-    assert [m["content"] for m in fresh["parts"][1]["data"]["items"]] == [
+    items = fresh["parts"][1]["data"]["items"]
+    assert [m["content"] for m in items if m["role"] == "user"] == [
         ["Find flights"],
         ["Any news?"],
     ]
@@ -411,7 +517,7 @@ async def test_a_refused_answer_cannot_start_a_new_task(peer: Peer) -> None:
     assert answer["parts"][0] == {"text": "Friday"}
 
 
-async def test_follow_ups_drain_unsent_caller_lines_in_order(peer: Peer) -> None:
+async def test_follow_ups_drain_unsent_dialogue_in_order(peer: Peer) -> None:
     peer.events = waiting_task
     lines = ["May 20 to May 25", "Use the smaller gift card first"] + [
         f"Detail {n}" for n in range(7)
@@ -431,14 +537,26 @@ async def test_follow_ups_drain_unsent_caller_lines_in_order(peer: Peer) -> None
                 "Working.",
                 tool_call("travel", request="Update", task_id="booking-42"),
                 "Checking.",
+                tool_call("travel", request="More", task_id="booking-42"),
+                "Done.",
             ]
         ),
     )
     session = TextSession(agent=agent, delegation=DelegationOptions(routing_model=None))
     store = ContextStore()
-    for text in ["Unrelated", "Flights", "West Coast", *lines, "Continue", "Update"]:
+    for text in ["Unrelated", "Flights", "West Coast", *lines, "Continue", "Update", "More"]:
         await session.run(text, context=store.bind())
     batches = [
         [m["content"][0] for m in request["parts"][1]["data"]["items"]] for request in peer.messages
     ]
-    assert batches == [["Flights", "West Coast"], lines[:8], [*lines[8:], "Continue", "Update"]]
+    assert batches[0] == ["Flights", "Where to?", "West Coast"]
+    assert [len(batch) for batch in batches[1:]] == [8, 8, 8]
+    assert [word for batch in batches[1:] for word in batch] == [
+        "Which date?",
+        *(word for line in lines for word in (line, "Okay.")),
+        "Continue",
+        "Working.",
+        "Update",
+        "Checking.",
+        "More",
+    ]

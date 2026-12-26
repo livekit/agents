@@ -627,7 +627,11 @@ mod tests {
 
     #[test]
     fn only_an_open_task_keeps_its_private_caller_transcript() {
-        let lines = vec![crate::storage::CallerLine { id: "m".into(), text: "Newark".into() }];
+        let lines = vec![crate::storage::CallerLine {
+            id: "m".into(),
+            text: "Which airport?".into(),
+            from_frontend: true,
+        }];
         let patch = TaskPatch { caller_transcript: Some(lines.clone()), ..TaskPatch::default() };
         let task = merge_write("flight", None, TaskState::InputRequired, patch).unwrap();
         let resumed =
