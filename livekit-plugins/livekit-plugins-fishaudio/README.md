@@ -62,6 +62,10 @@ session = AgentSession(
 )
 ```
 
+With `turn_detection="stt"`, Fish Audio is also told when the agent is speaking. A short "mm-hm" or "yeah" from the user then doesn't end the agent's reply. If the user wants to take over, as with "wait, stop", the agent stops. Fish Audio [tells the caller's voice from other voices](https://docs.fish.audio/developer-guide/sdk-guide/cookbook/realtime-voice-agent), so someone else saying "stop" may not stop the agent. Fish Audio tells an "mm-hm" from an interruption only with `STT(turn_detection_mode="auto")`, the default. How soon the agent stops depends on the session's interruption settings and its echo cancellation warm-up. This needs no setup, but covers only the first session started in a job.
+
+`AgentSession` uses a VAD unless you turn it off, and the VAD pauses the agent after 0.5 seconds of user speech. The agent then goes quiet for 2 to 3 seconds after a longer "mm-hm" and continues where it stopped. If the session's audio output can't pause, the reply ends instead. To let the agent talk on without that pause, pass `vad=None`. It then stops for a real interruption when its first words are transcribed, or all of them with `interim_results=False`. That is a little later than with the VAD.
+
 ### Converse (Duplex API)
 
 `fishaudio.realtime.ConverseModel` runs a conversation on Fish Audio's [Duplex API](https://docs.fish.audio/features/duplex-api) with the Live 3 model. Fish Audio listens, detects turns and interruptions, and speaks. The `llm` you pass writes the replies, so instructions, chat context and tools work as with any LLM:
