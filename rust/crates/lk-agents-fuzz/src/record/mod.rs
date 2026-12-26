@@ -20,7 +20,7 @@ use lk_agents_voice::{
 use crate::input::Input;
 
 mod person;
-pub use person::PersonView;
+pub use person::{Line, LineEnd, PersonView, REPORT_ALLOWANCE_MS, VoicedStretch};
 mod probes;
 pub use probes::{Fault, Probe, Site, Wait};
 mod recognition;
@@ -223,6 +223,8 @@ pub enum Detail {
     Output {
         audio: bool,
     },
+    /// The key the session's playback reports name this segment by.
+    Segment(lk_agents_abi::voice::io::PlaybackSegment),
     /// Which stream a `say` opened, and whether the case feeds it audio rather than text.
     Stream {
         audio: bool,

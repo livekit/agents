@@ -63,7 +63,7 @@ use tokio::{
 };
 
 use crate::{
-    check::{Failure, Subject, check_all},
+    check::{Failure, Subject, judge_all},
     fakes::{self, Control, Record, Registry, SAMPLE_RATE, SAMPLES_PER_CHUNK, Slot},
     input::{
         AgentText, AmdInput, Confidence, ConsoleAsk, Count, DtmfInput, HookAnswer, Input, IvrInput,

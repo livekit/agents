@@ -8,8 +8,8 @@ use lk_agents_abi::SpawnerExt as _;
 use lk_agents_abi::utils::video::FakeFrame;
 use lk_agents_abi::voice::io;
 use lk_agents_abi::voice::io::{
-    AudioInput, AudioOutput, AudioOutputCapabilities, PlaybackFinished, PlaybackTracker,
-    TranscriptionOutput, VideoInput,
+    AudioInput, AudioOutput, AudioOutputCapabilities, PlaybackFinished, PlaybackSegment,
+    PlaybackTracker, TranscriptionOutput, VideoInput,
 };
 use lk_agents_abi::{AudioFrame, Ts};
 
@@ -155,7 +155,7 @@ struct PlayoutState {
     /// Audio captured since the last flush.
     duration: Duration,
     open: Option<u32>,
-    keys: BTreeMap<u32, lk_agents_abi::voice::io::PlaybackSegment>,
+    keys: BTreeMap<u32, PlaybackSegment>,
     /// Segments flushed and not yet reported or cleared, with the position each reports.
     flushed: BTreeMap<u32, Duration>,
     /// Segments that began, and when, later by the time the output was held paused since.
@@ -214,8 +214,7 @@ impl Playout {
         }
     }
 
-    fn opened(&self, segment: u32) {
-        let key = self.tracker.current_segment().expect("a captured frame has a segment key");
+    fn opened(&self, segment: u32, key: PlaybackSegment) {
         let mut state = self.state.lock().unwrap();
         state.open = Some(segment);
         state.keys.insert(segment, key);
@@ -338,7 +337,7 @@ impl Playout {
     /// played it to, as a real output does on a clear; an output that leaves a clear unreported
     /// reports it late or never.
     fn cleared(&self, clear: bool) -> Vec<u32> {
-        let cut: Vec<(u32, lk_agents_abi::voice::io::PlaybackSegment, Duration)> = {
+        let cut: Vec<(u32, PlaybackSegment, Duration)> = {
             let mut state = self.state.lock().unwrap();
             type OutstandingGeneration = (u32, Vec<(Option<u32>, Duration)>);
             let mut outstanding: Vec<OutstandingGeneration> = std::mem::take(&mut state.flushed)
@@ -539,8 +538,11 @@ impl AudioOutput for FakeAudioOutput {
             });
             if self.playout.captured(Duration::from_secs_f64(frame.duration()), generation) {
                 let control = Control::Segment(self.playout.clone());
-                let segment = self.registry.register(Kind::Segment, Detail::None, control).nth;
-                self.playout.opened(segment);
+                let key = self.playout.tracker.current_segment();
+                let key = key.expect("a captured frame has a segment key");
+                let detail = Detail::Segment(key);
+                let segment = self.registry.register(Kind::Segment, detail, control).nth;
+                self.playout.opened(segment, key);
                 self.registry.attach_segment(segment, self.id);
             }
             let mut tags: Vec<Tag> = Vec::new();
