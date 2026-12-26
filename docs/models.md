@@ -386,8 +386,11 @@ enforces `conn_options` itself.
   `APIConnectionError` whose `__cause__` is the last attempt's error.
 - **Delivered output is final.** After an LLM chunk with content or a tool
   call reached the reader, or TTS audio was pushed, a failure is not retried: the caller already
-  has partial output. A recognition retries regardless; transcripts already
-  sent stay delivered.
+  has partial output.
+- **Streaming recognition.** When you call a plugin's `STT.stream()` directly,
+  the stream can retry after delivering transcripts. Calling `end_input()` closes
+  the input queue. Once the plugin drains the closed queue, a retry would have
+  no audio to send. The stream then raises any connection error without retrying.
 - **Errors as events.** Each failed attempt that is retried is emitted as the
   provider's `error` event with `recoverable=True`; the error that ends the
   stream is emitted with `recoverable=False`: the very exception the stream
