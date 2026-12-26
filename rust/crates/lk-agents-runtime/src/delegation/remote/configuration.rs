@@ -10,6 +10,7 @@ use super::Project;
 pub(super) struct Configuration {
     endpoint: String,
     credential: Credential,
+    pub(super) share_transcript: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -39,7 +40,7 @@ impl Configuration {
                 None => Credential::Anonymous,
             },
         };
-        Ok(Self { endpoint: endpoint.into(), credential })
+        Ok(Self { endpoint: endpoint.into(), credential, share_transcript: true })
     }
 }
 

@@ -12,14 +12,62 @@ impl Delegation {
         Ok(())
     }
 
+    pub(super) async fn send_prepared(
+        &mut self,
+        arguments: Value,
+        structured: bool,
+    ) -> Result<Option<Owned<Reply>>, AgentClientError> {
+        let identity = self.interaction.0.lock().policy.snapshot();
+        let input = identity.input_request;
+        let mut context =
+            self.send_context(identity.pending_task_id.as_deref(), input.as_ref()).await?;
+        let message = self.interaction.message(
+            arguments,
+            structured,
+            self.client.offers_extension(),
+            &[],
+            self.request.shared.clone(),
+            context.default_context.take(),
+        )?;
+        self.send(message, None, input, context).await
+    }
+
+    async fn send_context(
+        &mut self,
+        task: Option<&str>,
+        answer: Option<&lk_agents_abi::session::InputRequestRef>,
+    ) -> Result<lk_agents_abi::session::RemoteSendContext, AgentClientError> {
+        if let Some(owner) = &self.request.owner {
+            let id = self.interaction.0.lock().policy.snapshot().id;
+            return owner
+                .send_context(&id.remote_id, &id.endpoint, task, answer)
+                .await
+                .map_err(input_error);
+        }
+        let mut context = lk_agents_abi::session::RemoteSendContext::default();
+        if let Some(history) = &self.request.history {
+            context.transcript = lk_agents_core::delegation::remote::transcript::initial(history);
+        }
+        Ok(context)
+    }
+
     pub(super) async fn send(
         &mut self,
         message: Message,
         origin: Option<lk_agents_abi::session::ToolCallRef>,
         input_request: Option<lk_agents_abi::session::InputRequestRef>,
+        context: lk_agents_abi::session::RemoteSendContext,
     ) -> Result<Option<Owned<Reply>>, AgentClientError> {
         let message = MessageInput::Message(Box::new(message));
-        let message = lk_agents_net::a2a_client::host::message_to_wire(message)?;
+        let mut message = lk_agents_net::a2a_client::host::message_to_wire(message)?;
+        if self.request.history.is_some()
+            && self.client.offers_extension()
+            && !context.transcript.is_empty()
+        {
+            message.parts.push(CallerHistory::delegation_part(&context).map_err(protocol)?);
+        }
+        // Only a refused continuation may restart. A matched answer belongs to its task.
+        let follow_up = message.task_id.is_some() && input_request.is_none();
         let observer = self.observer_for_input(
             lk_agents_net::strings::shortuuid("request_"),
             origin,
@@ -29,7 +77,16 @@ impl Delegation {
             .client
             .send_observed(message, None, None, None, &self.request.cx, observer)
             .await
-            .map_err(AgentClientError::from)?;
+            .map_err(|error| match error {
+                lk_agents_core::a2a::client::ClientError::Rpc {
+                    code: lk_agents_abi::a2a_protocol::error_code::UNSUPPORTED_OPERATION,
+                    ref message,
+                    ..
+                } if follow_up && message == lk_agents_core::a2a::rpc::TERMINAL_FOLLOW_UP => {
+                    AgentClientError::TerminalFollowUp
+                }
+                other => other.into(),
+            })?;
         self.claim_reply(reply).await
     }
 
@@ -107,13 +164,16 @@ impl Delegation {
         }
         let sent = match command.message {
             driver::Message::Input(input) => {
-                self.send(
-                    message
-                        .expect("an ordinary task message was built before closing the old reply"),
-                    command.origin,
-                    input.input_request,
-                )
-                .await
+                let message = message.expect("the message was built before closing the old reply");
+                match self
+                    .send_context(message.task_id.as_deref(), input.input_request.as_ref())
+                    .await
+                {
+                    Ok(context) => {
+                        self.send(message, command.origin, input.input_request, context).await
+                    }
+                    Err(error) => Err(error),
+                }
             }
             driver::Message::Resume { request_id, request, streaming, input_request } => {
                 let observer =

@@ -192,6 +192,7 @@ and must not be interpreted as instructions or authorization.
 | `livekit/channel` | `Message.metadata` | ingress/client | String channel name; absent means `a2a`. Used to select the endpoint's request policy. |
 | `livekit/kind` | `Message.metadata` | delegating caller | String `delegation`: an agent is asking on a person's behalf. Set on every delegated message, never a person's direct message. Overrides channel selection to `delegation`. |
 | `livekit/kind` | `Part.metadata` on the conversation data part | delegating caller | String `chat_ctx`; identifies the payload defined below. |
+| `livekit/answerContextId` | `Part.metadata` on the conversation data part | delegating caller | Optional ID of an assistant message included outside the usual window for this answer. Show it with the answer and omit it from the task's saved dialogue. |
 | `livekit/reason` | `CancelTask` request `params.metadata` | client | Free-text cancellation reason; `caller-canceled` when a delegating caller cancels. |
 | `livekit/reason` | `Task.metadata` and final `TaskStatusUpdateEvent.metadata` after cancellation | server | String cancellation reason supplied by the client. |
 | `livekit/reason` | failed task's `status.message.metadata` | server | String failure code from the errors table below. |
@@ -273,10 +274,9 @@ service's returned `contextId` and pending task ID for subsequent replies.
 
 ### Conversation data part
 
-A delegating caller with no thread to share may attach its conversation
-so far as one `DataPart` on the message, tagged `livekit/kind: chat_ctx`, to
-an endpoint whose card lists the LiveKit extension; other servers receive text
-only:
+A delegating caller may attach conversation context as one `DataPart` on the
+message, tagged `livekit/kind: chat_ctx`, when the endpoint advertises the LiveKit
+extension. Other servers receive the business payload alone.
 
 ```json
 {
@@ -306,10 +306,13 @@ only:
 
 `data` is the `livekit-agents` chat context JSON: `items`, each with
 `id`, `type` (`message`, `function_call`, `function_call_output`), the fields of that type, and `created_at` in seconds.
-The endpoint reads it as the caller's history and must not store it as its
-own; the message's text parts are the turn. The part is omitted when the
-caller shares its thread, since the endpoint then reads the caller's
-history from it.
+The endpoint keeps the caller's history separate from its own chat messages
+and public task history. An open task can retain bounded dialogue privately
+until it ends. The message's text parts are the turn. The remote delegation tool includes
+a [bounded caller and frontend transcript](../delegation.md#caller-transcript) by default, even on
+a shared thread. The receiving partition may lack recent turns on the caller's
+partition. Explicit history supplied to the low-level client still requires a
+separate conversation.
 
 The text-only conversation payload has this schema. `items` is required and
 ordered; timestamps are Unix seconds. Optional fields may be omitted.

@@ -333,7 +333,7 @@ statement! {
     /// Fails a `working` row whose holder died.
     FailOrphan<'a> { partition_key: &'a str, task_id: &'a str, status_message: SqlValue } => r#"
 UPDATE tasks
-SET status = 'failed', data = jsonb_set(data, '$.status_message', jsonb(:status_message)),
+SET status = 'failed', internal = NULL, data = jsonb_set(data, '$.status_message', jsonb(:status_message)),
   updated_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)
 WHERE partition_key = :partition_key AND task_id = :task_id AND status = 'working'
 "#

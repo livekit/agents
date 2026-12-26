@@ -278,8 +278,8 @@ The remote tool has an optional `task_id` argument:
 {"request": "Why do you need the date?", "task_id": "booking-42"}
 ```
 
-The task must be known on that configured remote and nonterminal. Its saved state supplies
-`contextId`. Selecting a task can clarify or correct work; it does not by itself answer the
+The task must be known on that configured remote. An open task supplies its saved
+`contextId`. Selecting a task can clarify or correct work. It cannot by itself answer the
 task's question. Input-occurrence IDs remain framework correlation and do not appear in the
 model's arguments.
 
@@ -289,7 +289,7 @@ work. One human turn can answer a flight question and start an independent hotel
 An earlier forwarding decision does not disable the remote tool for the rest of the turn.
 
 `DelegationOptions(routing_model=None)` explicitly disables automatic routing. An explicit
-`task_id` then continues known work; omitting it starts new work. Unknown, foreign and terminal
+`task_id` then continues open work. Omitting it starts new work. Unknown and foreign
 IDs return tool feedback before dispatch. A card schema cannot declare a business field named
 `task_id`; the framework strips that reserved argument before sending business data.
 
@@ -297,6 +297,49 @@ New work reuses that remote's saved default A2A context for this conversation, w
 inheriting a task ID. A response or clarification keeps the selected task's own context.
 Configure distinct stable remote IDs when the application needs independent remote
 conversations; each ID retains its own default context.
+
+When a follow-up names a task already known to have finished, the framework starts
+new work with the original request and no task ID. If the peer rejects a continuation
+because the task ended, the framework makes one fresh request. This applies whether
+the tool supplied the ID or the router selected the task. A reserved answer,
+cancellation, busy peer or uncertain delivery cannot trigger this fallback.
+
+### Caller transcript
+
+By default, `RemoteAgent` sends recent caller and frontend dialogue to peers that
+advertise the LiveKit extension. Set `RemoteAgent(target, share_transcript=False)`
+to disable this per remote.
+Other A2A peers receive the usual business payload.
+
+- New work gets the last two caller turns with the frontend's replies. Each text
+  input counts as a turn, even if the frontend stays silent. Consecutive speech
+  recognition fragments count as one voice turn.
+- Follow-ups send the task's unsent dialogue in order, oldest first. Each
+  acknowledged message ID and text marks that version as delivered. Revised lines
+  go again. If a send fails or the window fills, the remaining lines stay eligible
+  for the next follow-up while they remain in session history.
+- A matched answer stays the exact message text. The transcript stops before that
+  answer. The frontend question it answers takes priority if it fits as a whole.
+  If the question arrives ahead of older dialogue, the backend shows it with this
+  answer only. The deferred lines remain eligible for the next follow-up.
+  The framework excludes questions presented only for other tasks and answers
+  reserved for them.
+- Each send includes at most eight messages and 4,096 characters across both
+  speakers. The framework never truncates a line. A frontend reply longer than
+  the entire limit separates speech turns but uses no space. The framework excludes
+  instructions, tool calls, tool results and media. Dialogue can still include unrelated details.
+  Disable sharing for peers that should receive only the request or answer.
+
+The [conversation data part](protocol/a2a.md#conversation-data-part) is available as
+`ctx.caller_history` for the last message in the batch. When the handler runs
+`ctx.message` with its bound session, the model sees a separate user message
+before each request. This message labels lines as `caller` or `frontend` and marks
+them as context only. Incoming lines take priority over older context. If a peer
+exceeds the limit, a discarded correction removes only the old version of that
+line. Unrelated lines remain eligible within the same limits.
+An open task keeps the most recent lines privately under the same limits. Closing
+the task clears that copy. Stored chat messages and public task history omit the
+transcript.
 
 ### Single-question fast path
 
@@ -923,8 +966,9 @@ a nonrefundable deposit. The earlier "yes" does not approve the changed operatio
 
 #### A11. A task ID is unknown, terminal or belongs elsewhere
 
-Validation rejects the call before dispatch. Saved references grant no authority; access
-requires the configured remote, conversation and current credentials. Distinct remote
+Validation rejects unknown and foreign IDs before dispatch. An explicit follow-up to
+finished work starts a new task as described above. Saved references grant no authority.
+Access requires the configured remote, conversation and current credentials. Distinct remote
 identities at one URL remain separate.
 
 **Example:** The frontend calls the restaurant tool with a task ID belonging to the taxi

@@ -16,6 +16,15 @@ pub trait SessionCheckpoint: Send + Sync {
     fn commit(&self) -> crate::BoxFuture<'_, Result<Value, crate::storage::StorageError>>;
 }
 
+/// One outbound delegation's address and recent dialogue, read from the same snapshot.
+#[derive(Default, Clone)]
+pub struct RemoteSendContext {
+    pub default_context: Option<String>,
+    pub transcript: Vec<crate::ChatItem>,
+    /// A presentation included for this answer outside the ordinary dialogue window.
+    pub answer_context_id: Option<String>,
+}
+
 /// Owner-qualified input occurrence. Local continuation and remote transport remain distinct.
 #[crate::host(record(module = "session_input", emit, extract))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -229,11 +238,13 @@ pub trait SessionCommands: std::any::Any + Send + Sync {
         Result<Option<crate::delegation::remote::RemoteRecovery>, crate::storage::StorageError>,
     >;
 
-    fn default_context<'a>(
+    fn send_context<'a>(
         &'a self,
         remote_id: &'a str,
         endpoint: &'a str,
-    ) -> crate::BoxFuture<'a, Result<Option<String>, crate::storage::StorageError>>;
+        task_id: Option<&'a str>,
+        answer: Option<&'a InputRequestRef>,
+    ) -> crate::BoxFuture<'a, Result<RemoteSendContext, crate::storage::StorageError>>;
 
     /// Returns an open input observation's exact occurrence only after its checkpoint.
     fn remote<'a>(

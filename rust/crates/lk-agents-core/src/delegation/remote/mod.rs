@@ -5,6 +5,7 @@ pub mod journal;
 mod result;
 pub mod retained;
 pub mod routing;
+pub mod transcript;
 
 use a2a::{Message, Part, Role, TaskState};
 use lk_agents_abi::a2a::metadata::KIND_KEY;

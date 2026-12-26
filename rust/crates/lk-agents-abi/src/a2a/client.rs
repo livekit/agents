@@ -155,6 +155,8 @@ pub enum AgentClientError {
     InvalidInput(String),
     #[error("{0}")]
     Protocol(String),
+    #[error("the peer refused a follow-up to a terminal task")]
+    TerminalFollowUp,
     #[error("another pull of this reply is still in flight")]
     #[host(kind = "livekit.agents._bindings.StreamStateError")]
     Overlap,

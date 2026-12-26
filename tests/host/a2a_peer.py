@@ -26,6 +26,7 @@ class Peer:
         self.fail: str | None = None
         self.auth_required = False
         self.question: str | None = None
+        self.follow_up_error: str | None = None
         self.direct_reply: Json | None = None
         self.task_snapshot: Json | None = None
         self.new_task_id = "remote-task"
@@ -134,6 +135,11 @@ class Peer:
         message = params["message"]
         self.messages.append(message)
         self.received.set()
+        if "taskId" in message and self.follow_up_error:
+            error = {"code": -32004, "message": self.follow_up_error}
+            body = json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "error": error})
+            await self._respond(writer, "application/json", body.encode())
+            return
         if self.events is not None:
             scripted = list(self.events(message))
             if self.response_gate is not None:

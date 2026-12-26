@@ -5,8 +5,46 @@ use lk_agents_abi::agent::run::{RunInputRequirement, RunOutcome, RunResult};
 use lk_agents_abi::agent::{FunctionToolInfo, OutputCandidate, ToolArgumentError, ToolTemplate};
 use lk_agents_abi::errors::{ApiError, HostError};
 use lk_agents_abi::llm::tool_executor::ToolOutcome;
-use lk_agents_abi::{ChatContext, SpawnerExt, ToolSpec};
+use lk_agents_abi::{ChatContext, ChatItem, ChatMessage, Role, SpawnerExt, ToolSpec};
 use serde_json::{Map, Value};
+
+/// Only the model copy gets caller context. Keep it at user priority and leave
+/// the current message intact so an answer cannot include earlier caller words.
+fn add_caller_context(items: &mut Vec<ChatItem>, port: &dyn lk_agents_abi::a2a::turn::HandlerPort) {
+    for index in (0..items.len()).rev() {
+        let Some(message) = items[index].as_message_mut() else { continue };
+        let notes = port.caller_transcript(&message.id);
+        if message.role != Role::User || notes.is_empty() {
+            continue;
+        }
+        let id = &message.id;
+        let time = message.created_at;
+        let mut before = Vec::new();
+        let mut start = 0;
+        for &(offset, ref text) in notes {
+            if offset >= message.content.len() {
+                continue;
+            }
+            // A batch may have another request before this one.
+            if start < offset {
+                let parts = message.content[start..offset].to_vec();
+                let request =
+                    ChatMessage::new(format!("{id}/request/{start}"), Role::User, parts, time);
+                before.push(request.into());
+            }
+            let note = ChatMessage::text(format!("{id}/caller/{offset}"), Role::User, text, time);
+            before.push(note.into());
+            start = offset;
+        }
+        message.content.drain(..start);
+        // Keep turn-specific instructions (including approval notices) next to
+        // the answer, and keep leading agent instructions at the front.
+        let at =
+            items[..index].iter().rposition(|item| !item.is_instruction()).map_or(index, |i| i + 1);
+        items.splice(at..at, before);
+        return;
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Reporter {
@@ -253,6 +291,10 @@ impl Execution {
     ) {
         let cancelled = CancellationToken::new();
         self.descriptions = tools.iter().map(|t| (t.name.clone(), t.description.clone())).collect();
+        let mut chat_ctx = chat_ctx;
+        if let Some(super::output::Target::Handler(port)) = &self.output {
+            add_caller_context(&mut chat_ctx.items, port.as_ref());
+        }
         let req = ChatRequest {
             tools_host: self.setup.tools_host.clone(),
             chat_ctx,

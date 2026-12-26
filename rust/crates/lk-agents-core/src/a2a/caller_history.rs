@@ -1,8 +1,9 @@
 use lk_agents_abi::a2a_protocol as a2a;
+use lk_agents_abi::storage::CallerLine;
 use lk_agents_abi::{unix_secs, wall_from_secs};
 use std::collections::{BTreeMap, BTreeSet};
 
-use lk_agents_abi::a2a::metadata::KIND_KEY;
+use lk_agents_abi::a2a::metadata::{ANSWER_CONTEXT_ID_KEY, KIND_KEY};
 use lk_agents_abi::llm::chat_context::{
     ChatContent, ChatItem, ChatMessage, FunctionCall, FunctionCallOutput, Role,
 };
@@ -10,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 // Deliberately narrower than a stored chat context, in both directions; decoding never stores it.
+
+pub(crate) const MAX_MESSAGES: usize = 8;
+pub(crate) const MAX_CHARS: usize = 4096;
 
 /// Explicit application selection; no internal or provider extra is shared by default.
 #[derive(Debug, Default)]
@@ -229,6 +233,20 @@ impl CallerHistory {
         Ok(part)
     }
 
+    /// A presentation sent ahead of the backlog belongs only to this answer.
+    pub fn delegation_part(
+        context: &lk_agents_abi::session::RemoteSendContext,
+    ) -> Result<a2a::Part, HistoryError> {
+        let history = Self::from_chat_items(&context.transcript, None, &HistorySharing::default())?;
+        let mut part = history.to_part()?;
+        if let Some(id) = &context.answer_context_id {
+            part.metadata
+                .get_or_insert_default()
+                .insert(ANSWER_CONTEXT_ID_KEY.into(), id.clone().into());
+        }
+        Ok(part)
+    }
+
     /// Fresh model-history values; the caller decides where to use them, never persistence.
     pub fn to_chat_items(&self) -> Vec<ChatItem> {
         self.items
@@ -347,6 +365,147 @@ impl CallerHistory {
         }
         Ok(())
     }
+}
+
+/// Caller histories have unique IDs. Keep the incoming order, inserting older
+/// context between the lines that were revised. A revision can also arrive
+/// after its original has already fallen out of the retained window.
+fn in_order<'a>(prior: &'a [CallerLine], current: &'a [CallerLine]) -> Vec<&'a CallerLine> {
+    let mut lines: Vec<_> = current.iter().collect();
+    let mut at = 0;
+    for old in prior {
+        if let Some(i) = lines.iter().position(|line| line.id == old.id) {
+            at = i + 1;
+        } else {
+            lines.insert(at, old);
+            at += 1;
+        }
+    }
+    lines
+}
+
+/// Drop whole old lines so a retained fragment cannot reverse a confirmation.
+fn recent_start(lines: &[CallerLine]) -> usize {
+    let mut remaining = MAX_CHARS;
+    let count = lines
+        .iter()
+        .rev()
+        .take(MAX_MESSAGES)
+        .take_while(|line| {
+            let Some(left) = remaining.checked_sub(line.text.chars().count()) else { return false };
+            remaining = left;
+            true
+        })
+        .count();
+    lines.len() - count
+}
+
+fn merge_lines(saved: &mut Vec<CallerLine>, incoming: impl IntoIterator<Item = CallerLine>) {
+    let current: Vec<_> = incoming.into_iter().collect();
+    *saved = in_order(saved, &current).into_iter().cloned().collect();
+    saved.drain(..recent_start(saved));
+}
+
+/// Reserve the current send first. Only earlier context competes for space.
+fn prompt_lines<'a>(prior: &'a [CallerLine], current: &'a [CallerLine]) -> Vec<&'a CallerLine> {
+    let mut slots = MAX_MESSAGES - current.len();
+    let mut chars = MAX_CHARS - current.iter().map(|line| line.text.chars().count()).sum::<usize>();
+    let mut lines = Vec::new();
+    for line in in_order(prior, current).into_iter().rev() {
+        if !current.iter().any(|new| new.id == line.id) {
+            let len = line.text.chars().count();
+            if slots == 0 || len > chars {
+                slots = 0;
+                continue;
+            }
+            slots -= 1;
+            chars -= len;
+        }
+        lines.push(line);
+    }
+    lines.reverse();
+    lines
+}
+
+/// The model sees each transcript immediately before its own business parts. The
+/// canonical batch stays unchanged. Only a resumed task inherits its previous
+/// lines, even if another task shares the same partition.
+pub(crate) fn model_context(
+    batch: &[super::Message],
+    saved: &mut Vec<CallerLine>,
+) -> Vec<(usize, String)> {
+    let mut notes = Vec::new();
+    let mut offset = 0;
+    let target = batch.last().and_then(|m| m.task_id.as_deref());
+    let mut previous = std::mem::take(saved);
+    for message in batch {
+        let start = offset;
+        offset += message.parts.len();
+        if message.channel != super::DELEGATION_CHANNEL {
+            continue;
+        }
+        // The last envelope owns the resulting task. Keep other destinations' context
+        // local to their envelope, and show a resumed task's prior lines only once.
+        let same_task = message.task_id.as_deref() == target;
+        let mut prior = if same_task { std::mem::take(&mut previous) } else { Vec::new() };
+        let mut current = Vec::new();
+        if let Ok(Some(history)) = CallerHistory::from_message(&message.raw) {
+            current.extend(history.items.into_iter().filter_map(|item| {
+                let Item::Message { role, id, content, .. } = item else { return None };
+                let from_frontend = match role {
+                    Role::User => false,
+                    Role::Assistant => true,
+                    Role::System | Role::Developer => return None,
+                };
+                let text = content.join("\n");
+                (!text.trim().is_empty()).then_some(CallerLine { id, text, from_frontend })
+            }));
+            // A custom peer can exceed the budget. A trimmed revision invalidates
+            // only its own earlier version, including one from this batch.
+            for dropped in current.drain(..recent_start(&current)) {
+                prior.retain(|line| line.id != dropped.id);
+                if same_task {
+                    saved.retain(|line| line.id != dropped.id);
+                }
+            }
+        }
+        if (!prior.is_empty() || !current.is_empty()) && !message.parts.is_empty() {
+            let dialogue: Vec<_> = prompt_lines(&prior, &current)
+                .into_iter()
+                .map(|line| {
+                    if line.from_frontend {
+                        serde_json::json!({"frontend": line.text})
+                    } else {
+                        serde_json::json!({"caller": line.text})
+                    }
+                })
+                .collect();
+            notes.push((start, format!(
+                "Recent dialogue with the frontend agent (context only). Use the current message for requests and confirmations. {}\nCurrent message follows.\n",
+                Value::Array(dialogue)
+            )));
+            if same_task {
+                if !prior.is_empty() {
+                    *saved = prior;
+                }
+                // Do not save an early question ahead of older, still-undelivered lines.
+                let transient =
+                    message.raw.parts.iter().find(|part| super::is_chat_ctx_part(part)).and_then(
+                        |part| part.metadata.as_ref()?.get(ANSWER_CONTEXT_ID_KEY)?.as_str(),
+                    );
+                if let Some(id) = transient
+                    && let Some(index) =
+                        current.iter().position(|line| line.from_frontend && line.id == id)
+                {
+                    let question = current.remove(index);
+                    // This turn can still supersede wording saved earlier, even in this batch.
+                    saved.retain(|line| line.id != id || line == &question);
+                }
+                merge_lines(saved, current);
+            }
+        }
+    }
+    notes
 }
 
 fn selected_extra(extra: &Map<String, Value>, sharing: &HistorySharing) -> Map<String, Value> {

@@ -215,3 +215,160 @@ fn caller_history_shares_only_selected_public_extra_and_never_internal_nested_da
         assert!(CallerHistory::decode(incoming).is_err());
     }
 }
+
+fn line(id: impl ToString, text: impl Into<String>) -> CallerLine {
+    CallerLine { id: id.to_string(), text: text.into(), from_frontend: false }
+}
+
+#[test]
+fn retained_caller_text_is_bounded_and_revisions_replace_lines_in_place() {
+    let mut saved = Vec::new();
+    merge_lines(&mut saved, (0..MAX_MESSAGES + 1).map(|i| line(i, "a")));
+    assert_eq!(saved.len(), MAX_MESSAGES);
+    assert_eq!(saved[0], line(1, "a"));
+    merge_lines(&mut saved, [line(1, "revised")]);
+    assert_eq!(saved[0], line(1, "revised"));
+    assert_eq!(saved.len(), MAX_MESSAGES);
+    let full = line(MAX_MESSAGES + 1, "é".repeat(MAX_CHARS));
+    merge_lines(&mut saved, [full.clone()]);
+    assert_eq!(saved, [full]);
+}
+
+fn order_message(id: &str, items: Value) -> crate::a2a::Message {
+    let history = json!({"items": items});
+    let message = serde_json::from_value(json!({
+        "messageId":id, "taskId":"order", "role":"ROLE_USER",
+        "metadata": {KIND_KEY: "delegation"},
+        "parts":[{"text":"Update my order"}, {"data":history, "metadata":{KIND_KEY:"chat_ctx"}}]
+    }))
+    .unwrap();
+    crate::a2a::Message::from_a2a(&message, 0.0, None).unwrap()
+}
+
+fn corrected_prompt(saved: &mut Vec<CallerLine>) -> String {
+    let message = order_message(
+        "follow-up",
+        json!([
+            {"type":"message", "id":"card", "role":"user", "content":["Do not charge it"], "created_at":1},
+            {"type":"message", "id":"delivery", "role":"user", "content":["Ship today"], "created_at":10}
+        ]),
+    );
+    model_context(&[message], saved).pop().unwrap().1
+}
+
+#[test]
+fn an_answer_only_revision_cannot_leave_the_old_question_in_saved_dialogue() {
+    for batched in [false, true] {
+        let initial = order_message(
+            "first",
+            json!([
+                {"type":"message","id":"city","role":"user","content":["Seattle"],"created_at":1},
+                {"type":"message","id":"date","role":"assistant","content":["Return May 18?"],"created_at":2}
+            ]),
+        );
+        let mut answer = order_message(
+            "answer",
+            json!([
+                {"type":"message","id":"date","role":"assistant","content":["Return May 19?"],"created_at":2}
+            ]),
+        );
+        answer.raw.parts[1]
+            .metadata
+            .as_mut()
+            .unwrap()
+            .insert(ANSWER_CONTEXT_ID_KEY.into(), "date".into());
+        let mut saved = Vec::new();
+        let notes = if batched {
+            model_context(&[initial, answer], &mut saved)
+        } else {
+            model_context(&[initial], &mut saved);
+            model_context(&[answer], &mut saved)
+        };
+        let prompt = &notes.last().unwrap().1;
+        assert!(prompt.contains("May 19") && !prompt.contains("May 18"));
+        let next = model_context(&[order_message("next", json!([]))], &mut saved);
+        assert!(next[0].1.contains("Seattle"));
+        assert!(!next[0].1.contains("Return May"));
+    }
+}
+
+#[test]
+fn a_trimmed_revision_invalidates_an_earlier_line_in_the_same_batch() {
+    let first = order_message(
+        "first",
+        json!([
+            {"type":"message", "id":"card", "role":"user", "content":["Charge it"], "created_at":1},
+            {"type":"message", "id":"delivery", "role":"assistant", "content":["Ship today?"], "created_at":2}
+        ]),
+    );
+    let second = order_message(
+        "second",
+        json!([
+            {"type":"message", "id":"card", "role":"user", "content":["x".repeat(MAX_CHARS + 1)], "created_at":1}
+        ]),
+    );
+    let mut saved = Vec::new();
+    model_context(&[first, second], &mut saved);
+    assert_eq!(saved, [CallerLine { from_frontend: true, ..line("delivery", "Ship today?") }]);
+}
+
+#[test]
+fn a_full_task_shows_the_correction_before_retiring_the_oldest_line() {
+    let mut saved = vec![line("card", "Charge it")];
+    saved.extend((1..MAX_MESSAGES).map(|i| line(i, format!("detail {i}"))));
+    let prompt = corrected_prompt(&mut saved);
+    let expected = [
+        "Do not charge it",
+        "detail 2",
+        "detail 3",
+        "detail 4",
+        "detail 5",
+        "detail 6",
+        "detail 7",
+        "Ship today",
+    ]
+    .map(|text| json!({"caller": text}));
+    assert!(prompt.contains(&json!(expected).to_string()));
+    assert_eq!(saved.len(), MAX_MESSAGES);
+    assert_eq!(saved[0].id, "1");
+    assert_eq!(saved.last().unwrap().id, "delivery");
+}
+
+#[test]
+fn a_long_retained_line_cannot_crowd_a_correction_out_of_the_prompt() {
+    let mut saved = vec![line("card", "Charge it"), line("other", "é".repeat(MAX_CHARS - 10))];
+    let prompt = corrected_prompt(&mut saved);
+    assert!(
+        prompt
+            .contains(&json!([{"caller":"Do not charge it"}, {"caller":"Ship today"}]).to_string())
+    );
+    assert_eq!(saved[0].id, "other");
+    assert_eq!(saved[1].id, "delivery");
+}
+
+#[test]
+fn every_subset_of_a_full_window_can_be_revised_in_one_send() {
+    let prior: Vec<_> = (0..MAX_MESSAGES).map(|i| line(i, format!("old {i}"))).collect();
+    for mask in 0..(1 << MAX_MESSAGES) {
+        let mut current: Vec<_> = (0..MAX_MESSAGES)
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| line(i, format!("revised {i}")))
+            .collect();
+        if current.len() < MAX_MESSAGES {
+            current.push(line("new", "next"));
+        }
+        let lines = prompt_lines(&prior, &current);
+        assert_eq!(lines.len(), MAX_MESSAGES);
+        for line in &current {
+            assert_eq!(lines.iter().filter(|item| **item == line).count(), 1);
+            assert!(!lines.iter().any(|item| item.text == format!("old {}", line.id)));
+        }
+    }
+}
+
+#[test]
+fn revisions_stay_in_send_order_even_after_an_earlier_line_left_the_window() {
+    let prior = [line("b", "old b")];
+    let current = [line("a", "new a"), line("b", "new b")];
+    assert_eq!(prompt_lines(&prior, &current), [&current[0], &current[1]]);
+}

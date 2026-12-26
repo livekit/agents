@@ -45,6 +45,17 @@ pub struct Ask {
     pub call_id: Option<String>,
 }
 
+/// One line of dialogue kept only while the receiving task is open.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CallerLine {
+    pub id: String,
+    pub text: String,
+    /// Earlier tasks stored only the caller's words.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub from_frontend: bool,
+}
+
 /// A task's pending question and handler settlement.
 #[crate::host(record(module = "storage_class", emit))]
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -56,6 +67,10 @@ pub struct TaskInternal {
     /// A turn answered the task `working` (its handler's `Working` outcome): no run holds it.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "std::ops::Not::not"))]
     pub answered: bool,
+    /// Private model context. Excluded from task listings and public history.
+    #[host(skip)]
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
+    pub caller_transcript: Vec<CallerLine>,
 }
 
 /// One history item of a partition.

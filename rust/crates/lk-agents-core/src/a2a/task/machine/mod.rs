@@ -182,6 +182,8 @@ pub struct Handle {
     /// The batch as one user chat message.
     pub message: ItemRow,
     pub batch: Vec<Message>,
+    /// Model-only transcript notes indexed by the first business part of each request.
+    pub caller_transcript: Vec<(usize, String)>,
     /// The task that carries the reply.
     pub task_id: String,
     /// Without the partition's lease (`concurrent`) context fields are not written.

@@ -104,6 +104,7 @@ pub struct HandlerTurn {
     origin: lk_agents_abi::text_session::LiveTurnOrigin,
     managed: Weak<ManagedOwner>,
     initial_history: Vec<lk_agents_abi::storage::ItemRow>,
+    caller_transcript: Vec<(usize, String)>,
     /// Admission work belongs to the handler, not its optional Python receipt reader.
     outputs: Weak<lk_agents_net::task::TaskSet>,
     spawner: Arc<dyn lk_agents_abi::Spawner>,
@@ -122,6 +123,10 @@ impl HandlerTurn {
 }
 
 impl HandlerPort for HandlerTurn {
+    fn caller_transcript(&self, message_id: &str) -> &[(usize, String)] {
+        if self.origin.request_id == message_id { &self.caller_transcript } else { &[] }
+    }
+
     fn inbox_policy(&self) -> lk_agents_abi::a2a::options::Policy {
         self.policy
     }
@@ -333,6 +338,7 @@ impl Handler {
             lk_agents_abi::a2a::options::Policy::Queue,
             Arc::new(ManagedOwner::default()),
             spawner,
+            Vec::new(),
         )
     }
 
@@ -343,6 +349,7 @@ impl Handler {
         policy: lk_agents_abi::a2a::options::Policy,
         managed: Arc<ManagedOwner>,
         spawner: Arc<dyn lk_agents_abi::Spawner>,
+        caller_transcript: Vec<(usize, String)>,
     ) -> Self {
         let (reports, unread) = outbox(REPORT_QUEUE);
         let outputs = Arc::new(lk_agents_net::task::TaskSet::default());
@@ -352,6 +359,7 @@ impl Handler {
             policy,
             managed: Arc::downgrade(&managed),
             initial_history: ctx.history.clone(),
+            caller_transcript,
             outputs: Arc::downgrade(&outputs),
             spawner,
             output_tail: Mutex::new(None),

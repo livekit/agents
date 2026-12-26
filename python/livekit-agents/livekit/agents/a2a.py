@@ -52,6 +52,13 @@ class RemoteAgent:
     them, and the tool's input schema, from the remote card when a run first sets the tool up.
     ``id`` is the stable saved-state and voice eligibility key; it defaults to the canonical URL.
     Give distinct IDs to configurations with different credentials at the same URL.
+
+    LiveKit peers receive recent caller and frontend dialogue as separate context.
+    New work gets the last two caller turns with the frontend's replies. Follow-ups
+    get unsent lines and corrections for that task, oldest first. Each send carries
+    up to eight lines and 4,096 characters across both speakers. Remaining lines stay
+    eligible for later follow-ups while they are in the session history.
+    Set ``share_transcript=False`` to send only the tool request or matched answer.
     """
 
     def __init__(
@@ -59,6 +66,7 @@ class RemoteAgent:
         target: A2AEndpoint | str,
         *,
         id: str | None = None,
+        share_transcript: bool = True,
         name: str | None = None,
         description: str | None = None,
         token: str | None = None,
@@ -67,6 +75,7 @@ class RemoteAgent:
         if id is not None and not id.strip():
             raise ValueError("a remote agent id must be nonempty")
         self._id = id
+        self._share_transcript = share_transcript
         self._token = token
         self._conn_options = conn_options
         self._name = name
@@ -169,11 +178,12 @@ class _RemoteTool(Toolset):
         agent = self._agent
         assert agent._card is not None and self._tool is not None
         url = agent._url()
-        if ctx._session is not None:
-            history = ctx._session.history
-        else:
-            assert ctx._run is not None
-            history = ctx._run.chat_ctx
+        owner = _owner(ctx)
+        # Bound conversations select from their current snapshot at dispatch, including
+        # live answers that bypass this tool. Only unbound runs need a history copy.
+        history = None
+        if agent._share_transcript:
+            history = [] if owner is not None or ctx._run is None else ctx._run.chat_ctx.items
         project = _server_credentials()
         interaction = _core._core_RemoteInteraction(
             url,
@@ -203,12 +213,12 @@ class _RemoteTool(Toolset):
                 _Delegation(ctx),
                 raw_arguments,
                 agent._card.structured_input,
-                history.items,
+                history,
                 agent._token,
                 thread_id,
                 agent._conn_options,
                 ctx._session is not None,
-                _owner(ctx),
+                owner,
                 ToolCallRef(agent_id=ctx._run.frame_id.value, call_id=ctx.function_call.id)
                 if ctx._run is not None and ctx._run.frame_id is not None
                 else None,

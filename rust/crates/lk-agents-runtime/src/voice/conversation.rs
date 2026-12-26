@@ -417,9 +417,16 @@ impl VoiceRuntime {
                 done.resolve(crate::session::cancel_outcome(&state, &target));
                 return;
             }
-            SessionCommand::DefaultContext { remote_id, endpoint, done } => {
-                let result = remote::state(&state, &remote_id, &endpoint)
-                    .map(|remote| remote.and_then(|remote| remote.default_context_id.clone()));
+            SessionCommand::SendContext { remote_id, endpoint, task_id, answer, done } => {
+                let result = remote::state(&state, &remote_id, &endpoint).map(|remote| {
+                    lk_agents_core::delegation::remote::transcript::context(
+                        &state,
+                        &remote_id,
+                        remote,
+                        task_id.as_deref(),
+                        answer.as_ref(),
+                    )
+                });
                 done.resolve(result);
                 return;
             }
