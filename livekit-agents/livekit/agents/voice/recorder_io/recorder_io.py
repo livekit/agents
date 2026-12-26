@@ -17,6 +17,7 @@ from livekit import rtc
 
 from ... import utils
 from ...log import logger
+from ...types import USERDATA_SYNTHETIC_SILENCE
 from .. import io
 
 if TYPE_CHECKING:
@@ -318,12 +319,13 @@ class RecorderIO:
 
         while True:
             await asyncio.sleep(WRITE_INTERVAL)
-            # a blocked event loop holds up the source too: let in what it captured meanwhile
-            blocked = True
-            while blocked:
+            # a blocked event loop holds up the source too: let in what it captured meanwhile,
+            # but not forever, as nothing is written until then
+            for _ in range(5):
                 due = self._loop.time() + WRITE_INTERVAL / 25
                 await asyncio.sleep(WRITE_INTERVAL / 25)
-                blocked = self._loop.time() - due > RESYNC_TOLERANCE
+                if self._loop.time() - due <= RESYNC_TOLERANCE:
+                    break
 
             # a source gone quiet would hold the writer forever, so it is only waited on so long
             settled = max(self._input_settled, time.time() - INPUT_STALL_TIMEOUT)
@@ -439,7 +441,7 @@ class RecorderAudioInput(io.AudioInput):
     async def __anext__(self) -> rtc.AudioFrame:
         frame = await self.__audio_input.__anext__()
 
-        if self.__recording_io.recording:
+        if self.__recording_io.recording and USERDATA_SYNTHETIC_SILENCE not in frame.userdata:
             # frames carry no capture timestamp, so arrival is the clock
             self.__on_frame(time.time() - frame.duration, frame)
 
