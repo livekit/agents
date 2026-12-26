@@ -17,6 +17,7 @@ from livekit import rtc
 
 from ... import utils
 from ...log import logger
+from ...types import USERDATA_SYNTHETIC_SILENCE
 from .. import io
 
 if TYPE_CHECKING:
@@ -82,6 +83,10 @@ class _Track:
         self._source_rate: int | None = None
         self._run_start: float | None = None
         self._run_samples = 0
+        # a new run may be a backlog, held up until now, as long as it outpaces real time
+        self._catching_up = False
+        self._last_arrival = 0.0
+        self._last_run_end = 0
         self.dropped_samples = 0
 
     def _resample(self, frame: rtc.AudioFrame) -> list[rtc.AudioFrame]:
@@ -105,11 +110,29 @@ class _Track:
             if self._run_start is None
             else self._run_start + self._run_samples / self._sample_rate
         )
-        if expected is None or abs(started_at - expected) > RESYNC_TOLERANCE:
-            self.end_run()
-            self._run_start, self._run_samples = started_at, 0
+        arrived_at = started_at + frame.duration
+        outpaces = arrived_at - self._last_arrival < frame.duration
+        self._last_arrival = arrived_at
+
+        if expected is None or not (self._catching_up and outpaces):
+            self._catching_up = expected is None or abs(started_at - expected) > RESYNC_TOLERANCE
+            if self._catching_up:
+                self.end_run()
+                self._run_start, self._run_samples = started_at, 0
+        elif expected > started_at:
+            self._backdate_run(expected - started_at)
 
         self._place(self._resample(frame))
+
+    def _backdate_run(self, seconds: float) -> None:
+        """Move the open run back, along with what is placed but not written yet."""
+        assert self._run_start is not None
+        moved_from = self._position(self._run_start)
+        self._run_start -= seconds
+        shift = moved_from - self._position(self._run_start)
+        self._placed = [
+            (pos - shift if pos >= moved_from else pos, samples) for pos, samples in self._placed
+        ]
 
     def end_run(self) -> None:
         """Place the resampler tail while its run can still be written."""
@@ -117,15 +140,28 @@ class _Track:
             self._place(self._resampler.flush())
             self._resampler = None
             self._source_rate = None
+        if self._run_start is not None:
+            self._last_run_end = self._position(self._run_start) + self._run_samples
         self._run_start = None
         self._run_samples = 0
+
+    def _position(self, at: float) -> int:
+        return round((at - self._t0) * self._sample_rate)
 
     @property
     def placed_through(self) -> int | None:
         """How far the open run reaches, or None when the resampler holds nothing back."""
         if self._resampler is None or self._run_start is None:
             return None
-        return round((self._run_start - self._t0) * self._sample_rate) + self._run_samples
+        return self._position(self._run_start) + self._run_samples
+
+    def settled_through(self, until: float) -> int:
+        """How far the channel stays put, up to ``until``."""
+        through = self._position(until)
+        if self._catching_up and until <= self._last_arrival:
+            # the run may still move back, as far as the end of the one before it
+            through = min(through, self._last_run_end)
+        return through
 
     def _place(self, frames: list[rtc.AudioFrame]) -> None:
         if not frames:
@@ -134,7 +170,7 @@ class _Track:
         assert self._run_start is not None
         joined = np.concatenate([np.frombuffer(f.data, dtype=np.int16) for f in frames])
         samples = joined.astype(np.float32) / 32768.0
-        start = round((self._run_start - self._t0) * self._sample_rate) + self._run_samples
+        start = self._position(self._run_start) + self._run_samples
         self._placed.append((start, samples))
         self._run_samples += len(samples)
 
@@ -145,7 +181,8 @@ class _Track:
         for pos, samples in self._placed:
             stop = pos + len(samples)
             if stop <= start:
-                self.dropped_samples += len(samples)
+                if stop > 0:  # audio from before the recording was never part of it
+                    self.dropped_samples += len(samples)
                 continue
             if pos >= end:
                 keep.append((pos, samples))
@@ -293,6 +330,8 @@ class RecorderIO:
 
         while True:
             await asyncio.sleep(WRITE_INTERVAL)
+            # a blocked event loop holds up the source too: let in what it captured meanwhile
+            await asyncio.sleep(WRITE_INTERVAL / 25)
 
             # a source gone quiet would hold the writer forever, so it is only waited on so long
             settled = max(self._input_settled, time.time() - INPUT_STALL_TIMEOUT)
@@ -346,7 +385,7 @@ class RecorderIO:
                         tracks[item.channel].end_run()
                         continue
 
-                    end = round((item.until - self._t0) * self._sample_rate)
+                    end = min(track.settled_through(item.until) for track in tracks)
                     held = end - round(MAX_RESAMPLER_LAG * self._sample_rate)
                     for track in tracks:
                         if (through := track.placed_through) is None:
@@ -408,7 +447,7 @@ class RecorderAudioInput(io.AudioInput):
     async def __anext__(self) -> rtc.AudioFrame:
         frame = await self.__audio_input.__anext__()
 
-        if self.__recording_io.recording:
+        if self.__recording_io.recording and USERDATA_SYNTHETIC_SILENCE not in frame.userdata:
             # frames carry no capture timestamp, so arrival is the clock
             self.__on_frame(time.time() - frame.duration, frame)
 

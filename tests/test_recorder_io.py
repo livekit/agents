@@ -7,6 +7,7 @@ whatever nothing was written over stays silent.
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +16,8 @@ import numpy as np
 import pytest
 
 from livekit import rtc
+from livekit.agents.types import USERDATA_SYNTHETIC_SILENCE
+from livekit.agents.utils.audio import silence_frame_like
 from livekit.agents.voice import io
 from livekit.agents.voice.recorder_io import recorder_io as recorder_module
 from livekit.agents.voice.recorder_io.recorder_io import (
@@ -351,6 +354,56 @@ def test_a_run_is_re_anchored_when_its_clock_drifts() -> None:
     assert [pos for pos, _ in track._placed] == [0, 100, 5000]
 
 
+@pytest.mark.parametrize("source_rate", [48000, 24000])
+def test_a_backlog_is_placed_when_it_was_captured(source_rate: int) -> None:
+    """Frames held up by a blocked event loop all arrive at once, behind the audio before them."""
+
+    def frame(level: int) -> rtc.AudioFrame:
+        n = round(0.05 * source_rate)
+        return rtc.AudioFrame(np.full(n, level, dtype=np.int16).tobytes(), source_rate, 1, n)
+
+    track = _Track(sample_rate=48000, t0=0.0)
+    for i in range(4):  # 200ms on time
+        track.push(i * 0.05, frame(1000 * (i + 1)))
+    for i in range(4, 16):  # 600ms captured during the block, delivered at 0.83s
+        track.push(0.83 - 0.05, frame(1000 * (i + 1)))
+    for i in range(16, 20):  # on time again
+        track.push(i * 0.05, frame(1000 * (i + 1)))
+    track.end_run()
+
+    centers = track.take(0, 48000)[1200::2400]  # the middle of every 50ms
+    assert np.round(centers * 32768 / 1000).tolist() == list(range(1, 21))
+
+
+def test_a_backlog_from_before_the_recording_is_cut_at_its_start() -> None:
+    """A client can send the seconds it captured before the agent joined in one go."""
+    track = _Track(sample_rate=1000, t0=0.0)
+    for level in range(1, 11):  # one second of audio, delivered 0.3s into the recording
+        data = np.full(100, 1000 * level, dtype=np.int16)
+        track.push(0.2, rtc.AudioFrame(data.tobytes(), 1000, 1, 100))
+    track.push(0.3, _loud(100))
+
+    centers = track.take(0, 400)[50::100]
+    assert np.round(centers * 32768 / 1000).tolist() == [8, 9, 10, 1]
+    assert track.dropped_samples == 0  # it was never part of the recording
+
+
+def test_a_run_that_is_catching_up_is_not_settled_yet() -> None:
+    track = _Track(sample_rate=1000, t0=0.0)
+    for i in range(10):
+        track.push(i * 0.1, _loud(100))
+    assert track.settled_through(1.0) == 1000
+
+    for _ in range(3):
+        track.push(1.9, _loud(100))  # held up until 2.0s, and there may be more
+    assert track.settled_through(2.0) == 1000
+    assert track.settled_through(0.9) == 900
+    assert track.settled_through(2.5) == 2500  # the source went quiet instead
+
+    track.push(2.0, _loud(100))  # back to real time
+    assert track.settled_through(2.1) == 2100
+
+
 def test_a_source_below_the_recording_rate_is_resampled_in_place() -> None:
     track = _Track(sample_rate=48000, t0=0.0)
     track.push(1.0, _loud(2400, sample_rate=24000))  # 100ms at 24kHz
@@ -560,6 +613,127 @@ async def test_a_recording_matches_when_each_channel_happened(tmp_path: Path) ->
         True,
         True,
     ]
+
+
+class _LiveSource(io.AudioInput):
+    """A microphone in a room: each frame is there once its audio was captured, however late it
+    is read, after passing through ``hops`` tasks, and RoomIO ends the track with silence."""
+
+    def __init__(self, frames: list[rtc.AudioFrame], *, hops: int) -> None:
+        super().__init__(label="test")
+        self._frames = iter(frames)
+        self._hops = hops
+        self._captured_at = time.time()
+        self._closed = False
+
+    async def __anext__(self) -> rtc.AudioFrame:
+        if (frame := next(self._frames, None)) is not None:
+            self._captured_at += frame.duration
+            await asyncio.sleep(max(0.0, self._captured_at - time.time()))
+            for _ in range(self._hops):
+                await asyncio.sleep(0)
+            return frame
+
+        if self._closed:
+            raise StopAsyncIteration
+        self._closed = True
+        silence = silence_frame_like(_tone(0.5))
+        silence.userdata[USERDATA_SYNTHETIC_SILENCE] = True
+        return silence
+
+
+def _block_event_loop(seconds: float) -> None:
+    asyncio.get_running_loop()._virtual_clock.advance(seconds)  # type: ignore[attr-defined]
+
+
+TONES = [400 + 200 * i for i in range(16)]  # another one every 250ms
+
+
+def _tones(rate: int = 24000) -> list[rtc.AudioFrame]:
+    t = np.arange(rate // 4) / rate
+    pcm = np.concatenate([8000 * np.sin(2 * np.pi * hz * t) for hz in TONES]).astype(np.int16)
+    return [
+        rtc.AudioFrame(chunk.tobytes(), rate, 1, len(chunk))
+        for chunk in pcm.reshape(-1, rate // 20)
+    ]
+
+
+def _tones_heard(path: Path) -> list[int]:
+    """The tone in the middle of every 250ms of the caller's channel."""
+    decoded, rate = _decode(path)
+    window = rate // 10
+    heard = []
+    for i in range(len(TONES)):
+        middle = round((i + 0.5) * 0.25 * rate)
+        spectrum = np.abs(np.fft.rfft(decoded[0][middle - window // 2 : middle + window // 2]))
+        heard.append(round(float(np.argmax(spectrum)) * rate / window))
+    return heard
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("hops", [0, 5])  # the writer wakes up amid the held-up audio or before it
+@pytest.mark.parametrize(
+    ("blocked_for", "blocked_until"),
+    [(0.6, 1.5), (0.6, 2.55), (2.0, 2.55), (0.6, 3.15), (0.6, 4.02)],
+)
+async def test_a_blocked_event_loop_leaves_the_recording_in_place(
+    tmp_path: Path,
+    blocked_for: float,
+    blocked_until: float,
+    hops: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A sync call holds up the microphone and the writer alike; neither may lose the audio."""
+    path = tmp_path / "session.ogg"
+    recorder = RecorderIO(agent_session=MagicMock(), sample_rate=RATE)
+    audio_in = recorder.record_input(_LiveSource(_tones(), hops=hops))
+    recorder.record_output(_Sink())
+    await recorder.start(output_path=path)
+
+    async def listen() -> None:
+        async for _ in audio_in:
+            pass
+
+    listening = asyncio.create_task(listen())
+    # the writer is due at 2.5s, away from the block, during it or right before it, and the
+    # caller leaves at 4s
+    await asyncio.sleep(blocked_until - blocked_for)
+    _block_event_loop(blocked_for)
+    await listening
+    await recorder.aclose()
+
+    assert _tones_heard(path) == TONES
+    assert not caplog.records
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("hops", [0, 5])
+async def test_a_constantly_blocked_event_loop_still_writes(
+    tmp_path: Path, hops: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The writer can't wait for a quiet moment, nor write past audio still on its way."""
+    path = tmp_path / "session.ogg"
+    recorder = RecorderIO(agent_session=MagicMock(), sample_rate=RATE)
+    audio_in = recorder.record_input(_LiveSource(_tones(), hops=hops))
+    recorder.record_output(_Sink())
+
+    async def block() -> None:
+        while True:
+            await asyncio.sleep(0.01)
+            _block_event_loop(0.25)
+
+    with patch.object(_Track, "take", autospec=True, side_effect=_Track.take) as take:
+        await recorder.start(output_path=path)
+        blocking = asyncio.create_task(block())
+        async for _ in audio_in:
+            pass
+        blocking.cancel()
+        await recorder.aclose()
+        assert take.call_count > 2  # closing writes both channels once
+
+    # the batches fit together to within a frame, which can blur a tone by one 10 Hz bin
+    assert _tones_heard(path) == pytest.approx(TONES, abs=10)
+    assert not caplog.records
 
 
 async def test_the_writer_waits_on_the_agent_but_not_on_a_quiet_source() -> None:

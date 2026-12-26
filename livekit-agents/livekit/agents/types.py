@@ -105,6 +105,12 @@ sent to the TTS provider, attached to the audio frame userdata. Used to compute 
 without attributing upstream (e.g. LLM streaming) latency to the TTS.
 """
 
+USERDATA_SYNTHETIC_SILENCE = "lk.synthetic_silence"
+"""
+The key marking silence that no participant sent, such as the one RoomIO ends a track with,
+in the audio frame userdata.
+"""
+
 
 _T = TypeVar("_T")
 
