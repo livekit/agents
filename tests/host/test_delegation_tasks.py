@@ -973,6 +973,62 @@ async def test_a_working_task_correction_keeps_the_original_call_as_the_only_res
     assert peer.cancelled == []
 
 
+@contextlib.asynccontextmanager
+async def travel_desk(peer: Peer, action: str, task_id: str) -> AsyncIterator[VoiceSession]:
+    """A desk that hands each of the person's messages to the travel agent once. The routing
+    model answers `action` for the ones after the first."""
+
+    def frontend(history: ChatContext) -> str | FunctionToolCall:
+        latest = latest_human(history)
+        calls = [item for item in history.items if item.type == "function_call"]
+        if any(json.loads(call.arguments)["request"] == latest for call in calls):
+            return "I'm on it."
+        return tool_call("travel", request=latest)
+
+    routing = FakeLLM(lambda history: call_route(routing_input(history), action, task_id))
+    async with VoiceSession(
+        vad=None, delegation=DelegationOptions(routing_model=routing)
+    ) as session:
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help with travel.",
+                tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+                llm=FakeLLM(frontend),
+            )
+        )
+        await session.generate_reply(user_input="Book Friday")
+        await until(lambda: len(call_outputs(session)) == 1, "the task never started")
+        yield session
+
+
+def call_outputs(session: VoiceSession) -> list[FunctionCallOutput]:
+    return [item for item in session.history.items if item.type == "function_call_output"]
+
+
+async def test_a_call_that_running_work_covers_sends_nothing(peer: Peer) -> None:
+    """A skipped call ends at once, and the result still resolves the original call."""
+    release = asyncio.Event()
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        [ended] = travel_task(message, "friday", "Booked for Friday", completed=True)
+        working = {"task": {**ended["task"], "status": {"state": "TASK_STATE_WORKING"}}}
+        return [working, release, ended]
+
+    peer.events = events
+    async with travel_desk(peer, "skip", "friday") as session:
+        await session.generate_reply(user_input="Is it booked?")
+        await until(lambda: len(call_outputs(session)) == 2, "the covered call never ended")
+        release.set()
+        await until(
+            lambda: "Booked for Friday" in call_outputs(session)[0].output,
+            "the result never arrived",
+        )
+        covered = call_outputs(session)[1]
+        assert not covered.is_error and "already tracked" in covered.output
+        assert peer.methods == ["SendStreamingMessage"]
+
+
 async def test_a_forwarded_voice_answer_is_not_reasked_when_the_agent_returns(peer: Peer) -> None:
     """Native answer forwarding clears presentation even while the remote task keeps working."""
     peer.question = "Which date?"

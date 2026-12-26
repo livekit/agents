@@ -455,7 +455,9 @@ impl Delegation {
                     serde_json::json!({"request": message.raw_text_content().unwrap_or_default()});
                 (Some(target), Some(request), false)
             }
-            CallAdmission::AlreadyForwarded { .. } => return Ok(Some(Prepared::Forwarded)),
+            CallAdmission::Skip(_) | CallAdmission::AlreadyForwarded { .. } => {
+                return Ok(Some(Prepared::Forwarded));
+            }
         };
         if let Some(driver) = admitted.driver
             && !Arc::ptr_eq(&driver, &candidate)

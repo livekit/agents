@@ -206,6 +206,12 @@ pub fn admit(
     let remote = crate::session::remote::state(state, &request.remote_id, &request.endpoint)?;
     match verdict {
         Some(Ok(CallRoute::New)) if request.selected_task.is_none() => Ok(CallAdmission::New),
+        // nothing is sent, so the task may have ended while the model judged
+        Some(Ok(CallRoute::Skip(task)))
+            if request.candidates.iter().any(|candidate| candidate.task == task) =>
+        {
+            Ok(CallAdmission::Skip(task))
+        }
         Some(Ok(CallRoute::Continue(task))) => {
             validate_task(remote, request, &task)?;
             Ok(CallAdmission::Continue(task))
