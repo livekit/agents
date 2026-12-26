@@ -1032,6 +1032,38 @@ async def test_the_next_reply_has_its_own_wait(job: JobContext):
 
 
 @pytest.mark.virtual_time
+@pytest.mark.parametrize("reset_after", [1.0, 3.0])
+async def test_a_new_stream_does_not_restart_the_wait(job: JobContext, reset_after: float):
+    server = FishServer()
+    session = await _start_session(STT(api_key="test-key", http_session=server), llm=_llm(7.0))
+    await _connected(server)
+    session.generate_reply(user_input="Book a table.")
+    await asyncio.sleep(reset_after)
+    session.clear_user_turn()
+    ws = await _connected(server, 2)
+    await asyncio.sleep(2.5)
+    if reset_after < 2.0:
+        assert _flags(ws) == [True, False]
+        start, end = _flag_positions(ws)
+        assert end - start == pytest.approx(1000, abs=80)
+    else:
+        assert _flags(ws) == []
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
+async def test_a_microphone_turned_on_late_does_not_restart_the_wait(job: JobContext):
+    session, ws = await _start_fish_session(llm=_llm(7.0))
+    session.input.set_audio_enabled(False)
+    session.generate_reply(user_input="Book a table.")
+    await asyncio.sleep(3.0)
+    session.input.set_audio_enabled(True)
+    await asyncio.sleep(1.0)
+    assert _flags(ws) == []
+    await session.aclose()
+
+
+@pytest.mark.virtual_time
 async def test_an_empty_reply_ends_the_wait_for_its_audio(job: JobContext):
     session, ws = await _start_fish_session(llm=_llm(0.5, reply=""))
 
@@ -1262,6 +1294,37 @@ async def test_a_new_connection_is_told_that_the_agent_is_speaking(job: JobConte
     assert ws.types()[:3] == ["config", "agent_speaking", "audio"]
     assert _flags(ws) == [True]
     await session.aclose()
+
+
+@pytest.mark.parametrize("speaking", [True, False])
+@pytest.mark.parametrize("blocked", ["audio", "agent_speaking"])
+async def test_a_change_survives_a_disconnect_while_it_is_sent(speaking: bool, blocked: str):
+    class BlockingSocket(FishSocket):
+        blocked: str | None = None
+
+        async def send_bytes(self, data: bytes) -> None:
+            if msgpack.unpackb(data)["type"] == self.blocked:
+                await asyncio.Event().wait()
+            await super().send_bytes(data)
+
+    server = FishServer(BlockingSocket)
+    stream = STT(api_key="test-key", http_session=server).stream()
+    with patch.object(stream, "_agent_is_speaking", return_value=not speaking) as state:
+        # the last 10 ms are less than a chunk, so they are sent only when the change is
+        stream.push_frame(_silence(30))
+        ws = await _connected(server)
+        assert _flags(ws) == ([] if speaking else [True])
+
+        ws.blocked = blocked
+        state.return_value = speaking
+        stream.push_frame(_silence(20))
+        await asyncio.sleep(0.01)
+        ws.server_close(4413)
+        stream.push_frame(_silence(20))
+        ws = await _connected(server, 2)
+    assert ws.types()[:2] == ["config", "agent_speaking" if speaking else "audio"]
+    assert _flags(ws) == ([True] if speaking else [])
+    await stream.aclose()
 
 
 @pytest.mark.virtual_time

@@ -125,9 +125,11 @@ class STT(stt.STT):
         ``AgentSession(turn_handling=TurnHandlingOptions(turn_detection="stt"))``.
 
         With ``turn_detection="stt"``, Fish Audio is also told when the agent is speaking, so a
-        short acknowledgement such as "mm-hm" doesn't end the reply. The agent counts as
-        speaking from the moment it starts on a reply, except while the reply takes more than
-        2 seconds to be heard. This covers the job's primary session, the first one started.
+        short acknowledgement such as "mm-hm" doesn't end the reply. This needs the default
+        ``turn_detection_mode``, ``"auto"``. How soon a real interruption stops the agent
+        depends on the session's interruption settings. The agent counts as speaking from the
+        moment it starts on a reply, except while the reply takes more than 2 seconds to be
+        heard. This covers the job's primary session, the first one started.
         Pass ``vad=None`` to the session as well, or its VAD pauses the agent for a few seconds
         when it hears an acknowledgement of 0.5 seconds or more. If the session's audio output
         can't pause, the VAD ends the reply instead.
@@ -337,7 +339,7 @@ class SpeechStream(stt.SpeechStream):
         self._unreported_audio_duration = 0.0
         # the pipeline of the session that reads this stream, None outside a session
         self._pipeline = _STTPipelineContextVar.get(None)
-        # whether the agent speaks, for the audio pushed last and for the audio sent last
+        # whether the agent speaks, for the audio pushed last and at the sender's place in it
         self._agent_speaks = False
         self._sent_agent_speaks = False
         # the agent's reply, its last step, and since when the user has waited for its audio
@@ -391,8 +393,11 @@ class SpeechStream(stt.SpeechStream):
         # The reply isn't heard yet, or it has a gap. Another reply starts a new wait. The next
         # step of the same one, after a tool call, does so only if the last wait is over: the
         # user has heard nothing in between.
-        now = asyncio.get_running_loop().time()
-        if (
+        now = time.perf_counter()
+        if reply is not last_reply and reply.num_steps == 1:
+            # not the first frame: the stream can be newer than the reply, or had no audio
+            self._waiting_since = reply._authorized_at or now
+        elif (
             self._waiting_since is None
             or reply is not last_reply
             or (reply.num_steps != last_step and now - self._waiting_since >= _MAX_REPLY_WAIT)
@@ -486,6 +491,10 @@ class SpeechStream(stt.SpeechStream):
             configured.set()
 
             async for data in self._input_ch:
+                if isinstance(data, _AgentSpeaking):
+                    # before any write: a lost connection would lose the change with it
+                    self._sent_agent_speaks = data.speaking
+
                 frames: list[rtc.AudioFrame] = []
                 if isinstance(data, rtc.AudioFrame):
                     frames.extend(audio_bstream.write(data.data.tobytes()))
@@ -501,7 +510,6 @@ class SpeechStream(stt.SpeechStream):
                     if not await write({"type": "finalize"}):
                         return
                 elif isinstance(data, _AgentSpeaking):
-                    self._sent_agent_speaks = data.speaking
                     if not await write(_agent_speaking_message(data.speaking)):
                         return
 
