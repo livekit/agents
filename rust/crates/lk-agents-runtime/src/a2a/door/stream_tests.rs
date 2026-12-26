@@ -411,13 +411,19 @@ async fn routed_output_before_acceptance_and_early_finish_are_kept_once() {
     let mut row = TaskRow { task_id: task_id.clone(), ..task() };
     peer.for_receipt(&task_id).unwrap().exact(&task_id, &exact()).await.unwrap();
     publisher.accepted(&row).await;
-    row.status = TaskState::Completed;
+    row.status = TaskState::InputRequired;
+    row.data.status_message =
+        Some(lk_agents_abi::storage::thread::agent_message(vec![], &task_id, "question".into()));
     publisher.finish(&row);
+    publisher.committed(&row).await;
+    row.status = TaskState::Completed;
+    row.data.status_message = None;
+    publisher.committed(&row).await;
     publisher.finish(&row);
     publisher.flush().await;
     let kept = streams.read(&task_id, lk_agents_storage::streams::START, false).await.unwrap();
     assert!(kept.closed);
-    assert_eq!(kept.records.len(), 3);
+    assert_eq!(kept.records.len(), 4);
     assert_eq!(kept.records[0].1["task"]["id"], task_id);
     let StreamResponse::StatusUpdate(update) =
         StreamResponse::deserialize(&kept.records[1].1).unwrap()
@@ -425,7 +431,8 @@ async fn routed_output_before_acceptance_and_early_finish_are_kept_once() {
         panic!("missing exact output");
     };
     assert_eq!(update.status.message.unwrap().message_id, exact().id);
-    assert!(matches!(last_of(&kept.records[2].1), super::super::Last::Terminal));
+    assert!(matches!(last_of(&kept.records[2].1), super::super::Last::Question(_)));
+    assert!(matches!(last_of(&kept.records[3].1), super::super::Last::Terminal));
     drop(publisher);
     store.close().await;
 }
@@ -459,4 +466,30 @@ async fn a_running_target_is_announced_consistently_even_if_its_receipt_reports_
         assert!(receiver.is_empty());
         assert!(!publisher.shared.lock().kept);
     }
+}
+
+#[tokio::test]
+async fn a_late_settlement_cannot_close_a_stream_claimed_by_an_answer() {
+    let store = lk_agents_storage::testing::Backend::streaming_store().await;
+    let streams = store.namespace.task_streams().await.unwrap().unwrap();
+    let mut original = TaskStream::Ready(streams.clone(), None);
+    let clock = Watched::default();
+    let id = "AST_booking";
+    let context = "AT_trip";
+    let mut row = TaskRow { task_id: id.into(), status: TaskState::InputRequired, ..task() };
+    let question = Queued::event(id, wire::final_status(&row, context), false);
+    let cursors = persist(&mut original, context, &[question], false, &clock).await;
+    let cursor = cursors[0].as_deref().unwrap();
+
+    let mut answer = streams.writer(id, context, "prd_answer".into());
+    let event = serde_json::to_value(wire::submitted(id, context, 1)).unwrap();
+    let claimed = answer.append_after(cursor, &[event], false).await.unwrap().unwrap();
+
+    row.status = TaskState::Completed;
+    let late = Queued::event(id, wire::final_status(&row, context), true);
+    assert_eq!(persist(&mut original, context, &[late], true, &clock).await, [None]);
+    let tail = streams.read(id, &claimed[0], false).await.unwrap();
+    assert!(tail.records.is_empty());
+    assert!(!tail.closed);
+    store.close().await;
 }

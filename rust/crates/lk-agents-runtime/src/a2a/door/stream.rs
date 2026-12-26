@@ -76,6 +76,7 @@ struct Shared {
     /// only to their observer.
     kept: bool,
     finished: bool,
+    last_question: Option<String>,
 }
 
 impl Shared {
@@ -120,7 +121,7 @@ enum TaskStream {
     /// question it answers) appends only right after that question: one that lost a write it
     /// could not close has a gap no reader may cross.
     Ready(TaskStreams, Option<Option<String>>),
-    /// Its writer; for a continuation, until its first append, the question's cursor it claims.
+    /// The next append must claim this cursor after asking or continuing a question.
     Open(TaskStreams, Box<StreamWriter>, Option<String>),
     /// Closed with the task's terminal status: nothing follows.
     Closed,
@@ -177,6 +178,7 @@ impl Publisher {
             unary: None,
             kept: false,
             finished: false,
+            last_question: None,
         }));
         let message_id = keeping.as_ref().map(|keeping| keeping.message_id.clone());
         let places = Arc::new(tokio::sync::Semaphore::new(BACKLOG));
@@ -264,19 +266,48 @@ impl Publisher {
         shared.observer.take().or_else(|| shared.unary.take().map(|(sender, _)| sender))
     }
 
-    /// The turn's answer and final status; a terminal one closes the task's stream.
+    /// The returned answer can repeat a settlement already published at commit.
     pub fn finish(&self, task: &TaskRow) {
         let mut shared = self.shared.lock();
-        if shared.finished {
-            return;
+        if !shared.finished {
+            self.publish(&mut shared, task);
         }
-        shared.finished = true;
+    }
+
+    /// Sibling tools can settle the same task after a question ended this response.
+    pub async fn committed(&self, task: &TaskRow) {
+        self.announce_registered(&task.task_id).await;
+        let mut shared = self.shared.lock();
+        if shared.finished {
+            // The peer can observe this same row by polling before the commit returns.
+            let Some(previous) = &shared.last_question else { return };
+            if !shared.kept
+                || self.writer.is_none()
+                || (task.status == lk_agents_abi::storage::TaskState::InputRequired
+                    && task.data.status_message.as_ref().is_some_and(|m| &m.message_id == previous))
+            {
+                return;
+            }
+        }
+        self.publish(&mut shared, task);
+    }
+
+    fn publish(&self, shared: &mut Shared, task: &TaskRow) {
+        shared.last_question = if task.status == lk_agents_abi::storage::TaskState::InputRequired {
+            task.data.status_message.as_ref().map(|m| m.message_id.clone())
+        } else {
+            None
+        };
         let events = shared.publication.finish_task(task, &self.context, unix_now_ms());
         let count = events.len();
         for (index, event) in events.into_iter().enumerate() {
             let close = task.status.is_terminal() && index + 1 == count;
-            self.queue(&mut shared, Queued::event(&task.task_id, event, close));
+            self.queue(shared, Queued::event(&task.task_id, event, close));
         }
+        if shared.finished {
+            return;
+        }
+        shared.finished = true;
         let reply = shared.unary.take().map(|(sender, history)| {
             (sender, super::rpc::sent(self.request_id.clone(), task, &self.context, history))
         });
@@ -433,18 +464,22 @@ async fn write(
     places: Arc<tokio::sync::Semaphore>,
     clock: Arc<dyn Clock>,
 ) {
-    let mut jobs = Vec::with_capacity(BATCH);
     let mut batch = Vec::with_capacity(BATCH);
     let mut flushes = Vec::new();
     // Since when its observer has had no room at once.
     let mut behind = None;
-    while queue.recv_many(&mut jobs, BATCH).await > 0 {
+    while let Some(first) = queue.recv().await {
         let mut finish = None;
-        for job in jobs.drain(..) {
+        let ready = std::iter::from_fn(|| queue.try_recv().ok());
+        for job in std::iter::once(first).chain(ready).take(BATCH) {
             match job {
                 Job::Event(queued) => batch.push(*queued),
                 Job::Flush(done) => flushes.push(done),
-                Job::Finish(reply) => finish = Some(reply),
+                Job::Finish(reply) => {
+                    // Later settlements go only to storage, after detaching this observer.
+                    finish = Some(reply);
+                    break;
+                }
             }
         }
         places.add_permits(batch.len());
@@ -553,7 +588,7 @@ async fn persist(
                 // across this one's events.
                 Question::Missing => {
                     log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id; "A2A task stream does not hold the task's question; the continuation's events are not kept");
-                    close_at_gap(streams, task_id, context).await;
+                    close_at_gap(streams, task_id, context, None).await;
                     *stream = TaskStream::Failed;
                     return kept_none;
                 }
@@ -568,11 +603,12 @@ async fn persist(
     }
     let records: Result<Vec<_>, _> =
         run.iter().map(|queued| serde_json::to_value(&queued.event)).collect();
-    let appended = match (records, claim.take()) {
+    let after = claim.take();
+    let appended = match (records, after.as_deref()) {
         (Ok(records), None) => writer.append(&records, close).await.map(Some),
         // Of the answers continuing one question, only the first to append after it keeps its
         // events there.
-        (Ok(records), Some(at)) => writer.append_after(&at, &records, close).await,
+        (Ok(records), Some(at)) => writer.append_after(at, &records, close).await,
         (Err(error), _) => Err(lk_agents_storage::StorageError::NotSerializable(
             "A2A event".into(),
             error.to_string(),
@@ -587,12 +623,18 @@ async fn persist(
         Ok(Some(cursors)) => {
             if close {
                 *stream = TaskStream::Closed;
+            } else if let Some(Queued { event: StreamResponse::StatusUpdate(update), .. }) =
+                run.last()
+                && update.status.state == a2a::TaskState::InputRequired
+            {
+                // A new answer and this handler's next settlement race for the same cursor.
+                *claim = cursors.last().cloned();
             }
             cursors.into_iter().map(Some).collect()
         }
         Err(error) => {
             log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream write failed; its later events are not kept");
-            close_at_gap(streams, task_id, context).await;
+            close_at_gap(streams, task_id, context, after.as_deref()).await;
             *stream = TaskStream::Failed;
             kept_none
         }
@@ -601,9 +643,14 @@ async fn persist(
 
 /// Closes `task_id`'s stream after a gap, so no reader resumes across it. A new producer: a
 /// failed one's sequence may or may not have advanced.
-async fn close_at_gap(streams: &TaskStreams, task_id: &str, context: &str) {
+async fn close_at_gap(streams: &TaskStreams, task_id: &str, context: &str, after: Option<&str>) {
     let mut closer = streams.writer(task_id, context, shortuuid("prd_"));
-    if let Err(error) = closer.append(&[], true).await {
+    // A failed conditional append must never close a newer writer's stream.
+    let closed = match after {
+        Some(cursor) => closer.append_after(cursor, &[], true).await.map(drop),
+        None => closer.append(&[], true).await.map(drop),
+    };
+    if let Err(error) = closed {
         log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id, error:% = error; "A2A task stream not closed after a gap");
     }
 }

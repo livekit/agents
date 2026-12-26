@@ -87,6 +87,10 @@ async fn cancel_unanswered(partition_key: Partition, task_id: String) {
 }
 
 impl Call {
+    fn publisher(&self, request_id: &str) -> Option<&door::stream::Publisher> {
+        self.handlers.get(request_id)?.publisher.as_deref()
+    }
+
     fn run(&mut self) -> Result<&mut Run, StorageError> {
         self.run.as_mut().ok_or_else(|| StorageError::Invalid("no A2A run is open".into()))
     }
@@ -466,9 +470,14 @@ impl Turn {
                     // InputRequired ends the exchange even when a sibling tool still runs.
                     && (!machine.reporting_progress()
                         || task.status != lk_agents_abi::storage::TaskState::Working)
-                    && let Some(publisher) = &self.publisher
                 {
-                    publisher.finish(task);
+                    let publisher = match machine.reporting_request() {
+                        Some(id) => call.publisher(id),
+                        None => self.publisher.as_deref(),
+                    };
+                    if let Some(publisher) = publisher {
+                        publisher.committed(task).await;
+                    }
                 }
                 committed
             }

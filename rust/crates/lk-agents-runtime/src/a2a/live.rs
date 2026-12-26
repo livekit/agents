@@ -141,19 +141,16 @@ impl Turn {
                 result?;
             }
             Some(Read::Exact(output)) => {
-                let result =
-                    match call.handlers.get(&id).and_then(|handler| handler.publisher.as_ref()) {
-                        Some(publisher) => publisher.exact(&output.task_id, &output.message).await,
-                        None => Err(lk_agents_abi::errors::HostError::new(
-                            "exact output requires a live A2A observer",
-                        )),
-                    };
+                let result = match call.publisher(&id) {
+                    Some(publisher) => publisher.exact(&output.task_id, &output.message).await,
+                    None => Err(lk_agents_abi::errors::HostError::new(
+                        "exact output requires a live A2A observer",
+                    )),
+                };
                 output.delivered.resolve(result);
             }
             Some(Read::Event(event)) => {
-                if let Some(publisher) =
-                    call.handlers.get(&id).and_then(|handler| handler.publisher.as_ref())
-                {
+                if let Some(publisher) = call.publisher(&id) {
                     publisher.event(&event).await;
                 }
             }
