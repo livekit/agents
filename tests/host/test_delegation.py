@@ -273,9 +273,9 @@ async def test_a_voice_side_question_leaves_the_remote_input_open_until_the_pers
         if latest == "Why do you need the date?":
             return "To check which coverage applies."
         if latest == "Friday":
-            # Even a frontend that repeats the tool call must continue the one remote task,
-            # including when the original body finished before the repeated invocation.
-            if (
+            # After a handoff the desk makes no further call. Otherwise deliberately
+            # repeat the answer to check that it reaches the original task only once.
+            if not change_agent and (
                 sum(
                     item.type == "function_call" and "Friday" in item.arguments
                     for item in history.items
@@ -397,6 +397,15 @@ async def test_a_voice_side_question_leaves_the_remote_input_open_until_the_pers
         assert len(peer.messages) == 2
         assert peer.messages[1]["taskId"] == "remote-task"
         assert peer.messages[1]["parts"] == [{"text": "Friday"}]
+        assert (
+            sum(
+                item.type == "message"
+                and item.role == "assistant"
+                and item.text_content == "Which date?"
+                for item in session.history.items
+            )
+            == 1
+        )
 
 
 async def test_interrupting_voice_input_routing_keeps_the_remote_request_open(peer: Peer) -> None:

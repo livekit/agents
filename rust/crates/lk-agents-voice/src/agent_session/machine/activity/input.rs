@@ -201,7 +201,14 @@ impl VoiceDriver {
     /// Admission belongs to the conversation. Later replies and agent changes must retain
     /// its destination, even after the assistant reply awaiting the detector was interrupted.
     pub(crate) fn input_reserved(&mut self, message: ChatMessage, admission: InputAdmission) {
-        if let InputObservation::Note(note) = admission.observation {
+        // Live forwarding gets a turn instruction alongside the tool filter below.
+        // Its manual forwarding instruction must never enter the conversation history.
+        if let InputObservation::Note(note) = admission.observation
+            && !admission
+                .requests
+                .iter()
+                .any(|r| r.remote().is_some() && self.session.experts.owns_request(r))
+        {
             let observation = ChatMessage::text(
                 format!("input_route/{}", message.id),
                 Role::System,
@@ -306,7 +313,43 @@ impl VoiceDriver {
             self.answer(Some(call), Answer::ReplyPlan(None));
             return;
         }
+        // The live task gets the entire caller message, including any extra request.
+        // Keep this reply from starting a second task with the same remote.
+        let mut omitted = Vec::new();
+        if let Some(Ok(admission)) = &result
+            && let Some(reply) = self.activity.tools.replies.get_mut(&speech)
+        {
+            for request in &admission.requests {
+                if let Some((remote, _, _)) = request.remote()
+                    && self.session.experts.owns_request(request)
+                {
+                    omitted.extend(reply.omit_remote_tools(remote));
+                }
+            }
+        }
+        if !omitted.is_empty() {
+            plan.spec.tools.retain(|tool| !omitted.contains(&tool.name));
+            if matches!(&plan.tool_choice, Some(lk_agents_abi::ToolChoice::Named(name)) if omitted.contains(name))
+                || plan.spec.tools.is_empty()
+            {
+                plan.tool_choice = Some(lk_agents_abi::ToolChoice::Forbidden);
+            }
+        }
+        // A retry can be part of the plan before the router accepts the preceding prompt.
+        if !plan.spec.pending_outputs.is_empty()
+            && let Some(presentation) = self.session.experts.follow_up_presentation(speech)
+        {
+            plan.spec.pending_outputs = presentation.output_ids();
+            plan.spec.turn_instructions =
+                Self::presentation_instructions(&self.session.chat_ctx, presentation, false);
+        }
         let observation = match result {
+            Some(Ok(_)) if !omitted.is_empty() => format!(
+                "The session is already forwarding the caller's entire message, including any additional request, \
+                 to the existing task. Do not call {} or resend any part of the message. \
+                 Wait for the result before saying the work is complete.",
+                omitted.join(" or "),
+            ),
             // Disabled routing leaves the decision to this reply. Its tool filter and
             // context override need not match the session's history or the next reply.
             Some(Ok(admission)) if admission.observation == InputObservation::Unrouted => {

@@ -39,6 +39,11 @@ pub enum VoiceEffect {
     },
     /// An eligible local owner can consume a held response under the serialized checkpoint.
     CheckpointLocalInputs,
+    /// A checkpointed answer for an eligible live remote task.
+    ForwardRemoteResponse {
+        request: lk_agents_abi::session::InputRequestRef,
+        message: lk_agents_abi::ChatMessage,
+    },
     /// Classify committed human input before planning its frontend reply.
     RouteInput {
         speech: SpeechId,

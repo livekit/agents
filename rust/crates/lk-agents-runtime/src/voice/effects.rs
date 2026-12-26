@@ -124,6 +124,9 @@ impl VoiceRuntime {
             }
             E::CloseLocalInputs { requests } => self.close_local_inputs(requests),
             E::CheckpointLocalInputs => self.local_inputs_checkpoint_pending = true,
+            E::ForwardRemoteResponse { request, message } => {
+                self.forward_remote_response(request, message)
+            }
             E::RouteInput { speech, request_id, message } => {
                 self.route_input(speech, request_id, message)
             }

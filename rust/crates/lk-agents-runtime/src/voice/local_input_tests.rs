@@ -149,7 +149,8 @@ async fn held_local_response(revise: bool) {
     )
     .unwrap();
     runtime.session_sink.as_ref().unwrap().stage_voice(state.clone()).unwrap();
-    let request = input::routing_request(&state, "route".into(), response.clone()).unwrap();
+    let request =
+        input::routing_request(&state, "route".into(), response.clone(), Vec::new()).unwrap();
     let (entered, writing) = signal::signal(false);
     let (release, released) = signal::signal(false);
     let (done, receipt) = signal::once();

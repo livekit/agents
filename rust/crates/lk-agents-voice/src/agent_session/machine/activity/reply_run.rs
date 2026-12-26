@@ -64,6 +64,12 @@ impl std::fmt::Debug for ReplyRun {
 }
 
 impl ReplyRun {
+    pub(super) fn omit_remote_tools(&mut self, remote_id: &str) -> Vec<String> {
+        let names = self.run.omit_remote_tools(remote_id);
+        self.plan.tools.retain(|tool| !names.contains(&tool.name));
+        names
+    }
+
     pub(crate) fn input_offers(&mut self, offered: Vec<lk_agents_abi::session::InputCandidate>) {
         self.run.set_input_offers(offered);
     }

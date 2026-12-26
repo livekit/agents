@@ -351,7 +351,7 @@ fn a_corrected_turn_is_classified_again_before_the_frontend_answers_it() {
 }
 
 #[test]
-fn recognition_retains_the_response_until_the_remote_tool_claims_it() {
+fn an_unprepared_response_can_be_claimed_on_the_next_reply() {
     response_handoff(false);
 }
 
@@ -494,15 +494,27 @@ fn response_handoff(reused_call_ids: bool) {
             held.remote_agents[REMOTE].tasks["booking"].input_requests["date-request"].state,
             InputRequestState::Responding
         );
+        // This fixture has no live transport to prepare a send. The answering reply
+        // omits travel, but the next reply can still claim the held response.
+        assert!(requests.lock().last().unwrap().tools.is_empty());
+        for input in [
+            Input::LlmEnd { chat: Ref::new(3) },
+            Input::Advance { ms: Millis(500) },
+            Input::GenerateReply { user_input: None, instructions: None, allow: None },
+            Input::Advance { ms: Millis(100) },
+        ] {
+            run.apply(&input).await;
+        }
+        assert!(requests.lock().last().unwrap().tools.iter().any(|tool| tool.name == "travel"));
         // The frontend now calls the same public remote tool. Its rewritten arguments must not
         // replace the original human message, and a repeated call must not send another answer.
         for input in [
             Input::LlmToolCall {
-                chat: Ref::new(3),
+                chat: Ref::new(4),
                 name: "travel".into(),
                 args: ToolArgs(r#"{"label":"the model rewrote Friday"}"#.into()),
             },
-            Input::LlmEnd { chat: Ref::new(3) },
+            Input::LlmEnd { chat: Ref::new(4) },
             Input::Advance { ms: Millis(100) },
         ] {
             run.apply(&input).await;
@@ -664,7 +676,7 @@ fn response_handoff(reused_call_ids: bool) {
         assert_eq!(send.message.text(), Some("Friday"));
         assert_eq!(
             requests.lock().len(),
-            3,
+            4,
             "the pending foreground tool already owns a planning turn; do not wake another"
         );
         assert!(
@@ -681,8 +693,8 @@ fn response_handoff(reused_call_ids: bool) {
                 text: AgentText(acknowledgement.into()),
             },
             Input::Advance { ms: Millis(100) },
-            Input::LlmText { chat: Ref::new(4), text: AgentText("I will let you know.".into()) },
-            Input::LlmEnd { chat: Ref::new(4) },
+            Input::LlmText { chat: Ref::new(5), text: AgentText("I will let you know.".into()) },
+            Input::LlmEnd { chat: Ref::new(5) },
             Input::Advance { ms: Millis(500) },
         ] {
             run.apply(&input).await;

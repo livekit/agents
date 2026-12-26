@@ -177,6 +177,12 @@ struct Asked {
     request_id: String,
     question: String,
     verbatim: bool,
+    // A turn may cut off a speech before its playout receipt arrives. Keep the link to the
+    // occurrence while it waits for a retry. Only committed words can go to the router.
+    #[serde(skip)]
+    speech: Option<SpeechId>,
+    #[serde(skip)]
+    spoken: Option<Box<lk_agents_abi::ChatMessage>>,
     /// Unheard, or the active agent lost this tool or a task took the interaction. Re-offering
     /// the prompt does not invalidate its earlier native delivery or a recognized response.
     suspended: bool,
@@ -242,9 +248,6 @@ pub struct Experts {
     /// Admitted human responses awaiting an eligible live continuation; never persisted here.
     #[serde(skip)]
     responses: BTreeMap<InputRequestRef, lk_agents_abi::ChatMessage>,
-    /// Wake the frontend once per held occurrence, including after its tool becomes eligible.
-    #[serde(skip)]
-    prompted_responses: BTreeSet<InputRequestRef>,
 }
 
 impl Experts {
@@ -448,7 +451,6 @@ impl Experts {
                 !delegation.requests.values().any(|known| known.as_ref() == Some(reference))
                     || Some(reference) == current
             });
-            self.prompted_responses.retain(|reference| self.responses.contains_key(reference));
         }
         self.asked.remove(output_id);
         self.queue.retain(|q| {
@@ -722,12 +724,15 @@ impl Experts {
                 queued.output_id != q.output_id
                     || !matches!(queued.event, ExpertInboxEvent::Question { .. })
             });
+            let previous = self.asked.remove(&q.output_id);
             let asked = Asked {
                 request_id: q.request_id.clone(),
                 question: q.question.clone(),
                 verbatim: q.verbatim,
+                speech: None,
+                retry_at: previous.as_ref().and_then(|a| a.retry_at),
+                spoken: previous.and_then(|a| a.spoken),
                 suspended: false,
-                retry_at: self.asked.get(&q.output_id).and_then(|a| a.retry_at),
                 turn,
                 passed: false,
                 repeated,
@@ -900,7 +905,6 @@ impl Experts {
         delegation.waiting = None;
         if let Some(Some(reference)) = delegation.requests.get(&request.request_id) {
             self.responses.remove(reference);
-            self.prompted_responses.remove(reference);
         }
         self.queue.retain(|queued| {
             queued.output_id != request.output_id
@@ -936,6 +940,13 @@ impl Experts {
         })
     }
 
+    /// A response can be queued before the frontend receives its admission.
+    pub(crate) fn owns_request(&self, reference: &InputRequestRef) -> bool {
+        self.delegations.values().any(|delegation| {
+            delegation.requests.values().any(|request| request.as_ref() == Some(reference))
+        })
+    }
+
     pub fn waits_for(&self, reference: &InputRequestRef) -> bool {
         self.waiting_output(reference).is_some()
     }
@@ -958,16 +969,11 @@ impl Experts {
     }
 
     pub fn reserve(&mut self, reference: InputRequestRef, message: lk_agents_abi::ChatMessage) {
-        if self.delegations.values().any(|delegation| {
-            !delegation.settled
-                && delegation
-                    .waiting
-                    .as_ref()
-                    .and_then(|id| delegation.requests.get(id))
-                    .and_then(Option::as_ref)
-                    == Some(&reference)
-        }) {
-            self.prompted_responses.remove(&reference);
+        if reference.remote().is_some()
+            && let Some(output_id) = self.waiting_output(&reference).map(str::to_owned)
+        {
+            // A handoff can leave a reminder queued. Stop asking while the response is held.
+            self.withdraw(&output_id);
             self.responses.insert(reference, message);
         }
     }
@@ -995,42 +1001,34 @@ impl Experts {
                 .expect("the exact waiting occurrence was checked in this transition");
         }
         self.responses.remove(reference);
-        self.prompted_responses.remove(reference);
         waiting
     }
 
-    /// An eligible agent gets one normal planning turn for responses retained while it was away.
-    pub fn prompt_responses(&mut self, floor: Floor<'_>) -> bool {
-        if !floor.free {
-            return false;
+    /// Hand each reservation to its original task once, when the active agent can reach it.
+    /// Only the checkpointed outgoing operation retires the question.
+    pub fn take_responses(
+        &mut self,
+        floor: Floor<'_>,
+    ) -> Vec<(InputRequestRef, lk_agents_abi::ChatMessage)> {
+        let mut ready = Vec::new();
+        if self.responses.is_empty() {
+            return ready;
         }
-        let mut prompt = false;
-        for (request, _) in self.responses(floor) {
-            if let Some(reference) = self.reference(&request).cloned() {
-                prompt |= self.prompted_responses.insert(reference);
+        for (output_id, delegation) in &self.delegations {
+            if delegation.settled || !floor.reaches(&delegation.tool) {
+                continue;
+            }
+            if let Some(id) = &delegation.waiting
+                && let Some(Some(reference)) = delegation.requests.get(id)
+                && let Some(message) = self.responses.remove(reference)
+            {
+                // The reply can end before the send is checkpointed. Start pacing
+                // now, but keep the question open until response_queued.
+                self.answered.insert(output_id.clone());
+                ready.push((reference.clone(), message));
             }
         }
-        prompt
-    }
-
-    /// Recognition is independent of the speaking agent; delivery still requires its tool.
-    pub fn responses(&self, floor: Floor<'_>) -> Vec<(PendingRequest, lk_agents_abi::ChatMessage)> {
-        self.delegations
-            .iter()
-            .filter_map(|(output_id, delegation)| {
-                if delegation.settled || !floor.reaches(&delegation.tool) {
-                    return None;
-                }
-                let request_id = delegation.waiting.as_ref()?;
-                let reference = delegation.requests.get(request_id)?.as_ref()?;
-                reference.remote()?;
-                let message = self.responses.get(reference)?.clone();
-                Some((
-                    PendingRequest { output_id: output_id.clone(), request_id: request_id.clone() },
-                    message,
-                ))
-            })
-            .collect()
+        ready
     }
 
     /// Speculation cannot authorize a response to an existing remote input occurrence.
@@ -1046,9 +1044,46 @@ impl Experts {
     }
 
     pub(crate) fn presenting(&mut self, speech: SpeechId, pending: PendingPresentation) {
+        for q in &pending.questions {
+            if let Some(asked) = self.asked.get_mut(&q.output_id)
+                && asked.request_id == q.request_id
+            {
+                asked.speech = Some(speech);
+            }
+        }
         if !pending.is_empty() {
             self.presentations.insert(speech, pending);
         }
+    }
+
+    pub(crate) fn spoken_prompt(&mut self, speech: SpeechId, message: &lk_agents_abi::ChatMessage) {
+        for asked in self.asked.values_mut().filter(|a| a.speech == Some(speech)) {
+            // Give the person who interrupted the read-back a turn to answer it before
+            // replaying. A late receipt must not defer it by another human turn.
+            if asked.verbatim && message.interrupted {
+                asked.retry_at = Some(asked.turn + 1);
+            }
+            asked.spoken = Some(Box::new(message.clone()));
+        }
+    }
+
+    /// A prefix or paraphrase is evidence for the router, not a delivery receipt. A
+    /// successful match checkpoints only the question the person actually answered.
+    pub(crate) fn remote_prompts(&self) -> Vec<lk_agents_abi::session::InputCandidate> {
+        self.asked
+            .iter()
+            .filter_map(|(id, asked)| {
+                let presentation = asked.spoken.as_deref()?;
+                let reference = self.delegations[id].requests.get(&asked.request_id)?.as_ref()?;
+                reference.remote()?;
+                Some(lk_agents_abi::session::InputCandidate {
+                    reference: reference.clone(),
+                    question: asked.question.clone(),
+                    presentation: presentation.clone(),
+                    response: None,
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn presenting_speeches(&self) -> impl Iterator<Item = SpeechId> + '_ {
@@ -1071,6 +1106,8 @@ impl Experts {
     pub(crate) fn delivered(&mut self, speech: SpeechId, words: &str) -> Vec<PendingRequest> {
         let questions = self.presentations.remove(&speech).unwrap_or_default().questions;
         let mut heard = Vec::new();
+        // Let the person respond to a reworded group before retrying a missed question.
+        let asked_something = questions.len() > 1 && question_sentences(words).next().is_some();
         for q in &questions {
             if q.verbatim
                 || words.contains(q.question.trim())
@@ -1085,7 +1122,7 @@ impl Experts {
             {
                 asked.suspended = true;
                 let retried = asked.retry_at == Some(self.turns);
-                asked.retry_at = Some(self.turns + u64::from(retried));
+                asked.retry_at = Some(self.turns + u64::from(retried || asked_something));
             }
         }
         heard

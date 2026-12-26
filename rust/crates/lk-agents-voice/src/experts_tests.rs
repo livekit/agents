@@ -72,6 +72,9 @@ fn an_answered_queued_question_is_withdrawn_without_losing_another_question() {
             std::time::UNIX_EPOCH,
         ),
     );
+    assert_eq!(experts.take_responses(floor(&tools)).len(), 1);
+    assert!(experts.waits_for(&reference), "dispatch is not a delivery receipt");
+    assert_eq!(experts.next(floor(&tools)), None, "a second question overtook the send");
     assert_eq!(experts.response_queued(&reference), [pending("r1")]);
     // The answered expert acknowledges with a silent working update.
     experts.progress("call_1", 1, String::new());
@@ -129,13 +132,17 @@ fn an_admitted_response_waits_for_its_remote_tool_and_cannot_answer_a_newer_requ
     experts.next(floor(&[refunds()]));
     experts.observe(floor(&[]));
     experts.reserve(reference("input_1"), message.clone());
-    assert!(experts.responses(floor(&[])).is_empty());
-    assert_eq!(experts.responses(floor(&[refunds()])), [(pending("r1"), message.clone())]);
+    assert!(experts.take_responses(floor(&[])).is_empty());
+    assert_eq!(
+        experts.take_responses(floor(&[refunds()])),
+        [(reference("input_1"), message.clone())]
+    );
+    assert!(experts.take_responses(floor(&[refunds()])).is_empty());
     experts.answer(&pending("r1")).unwrap();
-    assert!(experts.responses(floor(&[refunds()])).is_empty());
+    assert!(experts.take_responses(floor(&[refunds()])).is_empty());
     experts.ask("call_1", "r2", "Which address?".into(), false, Some(reference("input_2")));
     experts.reserve(reference("input_1"), message);
-    assert!(experts.responses(floor(&[refunds()])).is_empty());
+    assert!(experts.take_responses(floor(&[refunds()])).is_empty());
     assert!(experts.answer(&pending("r1")).is_err());
 }
 

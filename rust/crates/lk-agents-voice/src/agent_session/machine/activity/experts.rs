@@ -36,9 +36,6 @@ const ASK: &str = " The work waits for the person's answer to these questions, s
 /// How long other tasks' questions wait for an answered task to follow up. Past it they go
 /// ahead, so a silent task leaves no dead air.
 const FOLLOW_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-const RESUME_RESPONSES: &str = "Continue the recognized human responses reserved for your remote \
-     tools, using those tools to forward them through their existing requests. Handle any \
-     remaining human intent. Do not repeat a reserved response as new work.";
 
 impl VoiceDriver {
     /// This admitted call detached: its output item identifies its expert delegation.
@@ -140,6 +137,11 @@ impl VoiceDriver {
         }
     }
 
+    /// Include the words actually played for a live remote prompt, even after an interruption.
+    pub fn remote_prompt_candidates(&self) -> Vec<lk_agents_abi::session::InputCandidate> {
+        self.session.experts.remote_prompts()
+    }
+
     /// A checkpointed response consumed its expert question: the task's follow-up window opens.
     pub(crate) fn expert_response_queued(
         &mut self,
@@ -158,10 +160,14 @@ impl VoiceDriver {
             }
         }
         if !consumed.is_empty() {
-            let at = self.step.now.saturating_add(FOLLOW_UP_WAIT);
-            self.set_deadline(crate::agent_session::effects::Timer::ExpertFollowUp, at);
+            self.wait_for_expert_follow_up();
         }
         !consumed.is_empty()
+    }
+
+    fn wait_for_expert_follow_up(&mut self) {
+        let at = self.step.now.saturating_add(FOLLOW_UP_WAIT);
+        self.set_deadline(crate::agent_session::effects::Timer::ExpertFollowUp, at);
     }
 
     /// The answered task stayed silent: other tasks' questions no longer wait for it.
@@ -182,6 +188,18 @@ impl VoiceDriver {
     pub(crate) fn try_present_experts(&mut self, now: Ts) {
         self.check_local_responses();
         let tools = self.activity.expert_tools();
+        let task = self.activity.voice_tasks.running();
+        // A response needs the right tool, but need not wait for the conversational floor.
+        if self.session.closing.is_none() {
+            let responses =
+                self.session.experts.take_responses(Floor { tools: &tools, free: false, task });
+            if !responses.is_empty() {
+                self.wait_for_expert_follow_up();
+            }
+            for (request, message) in responses {
+                self.record_effect(VoiceEffect::ForwardRemoteResponse { request, message });
+            }
+        }
         let outside = VoiceRunParticipation::Outside;
         loop {
             let free = self.activity.tools.reply.is_none()
@@ -189,11 +207,7 @@ impl VoiceDriver {
                 && !self.session.closing_past_edge()
                 && !self.session.idle.held()
                 && self.is_idle();
-            let floor = Floor { tools: &tools, free, task: self.activity.voice_tasks.running() };
-            if self.session.experts.prompt_responses(floor) {
-                self.reply_to_held_responses(now);
-                return;
-            }
+            let floor = Floor { tools: &tools, free, task };
             let Some(presentation) = self.session.experts.next(floor) else {
                 return;
             };
@@ -423,22 +437,6 @@ impl VoiceDriver {
         }));
         execution.output.id = output_id.to_owned();
         self.replace_expert_output(execution.output);
-    }
-
-    fn reply_to_held_responses(&mut self, now: Ts) {
-        if self.activity.realtime().is_some() {
-            let role =
-                crate::agent_session::machine::activity::realtime::RealtimeReplyRole::Internal;
-            self.realtime_reply(now, None, Some(RESUME_RESPONSES.into()), None, None, None, role);
-            return;
-        }
-        let interruptible = self.session.config.effective.turn.interruption.enabled();
-        let spec = SpeechSpec {
-            voice_run: VoiceRunParticipation::Outside,
-            turn_instructions: Some(RESUME_RESPONSES.into()),
-            ..SpeechSpec::new(SpeechKind::GenerateReply, ReplySource::Llm, interruptible)
-        };
-        self.start_speech(now, spec);
     }
 
     /// Only a checkpointed response to this body's exact occurrence reaches its live await.

@@ -21,7 +21,9 @@ ASK = "Ask the person this, in your own words"
 PROGRESS = "Tell the person how their request is going"
 PROGRESS_TOGETHER = "Tell the person how their requests are going"
 # Notes that leave the model to handle the person's latest message.
+FORWARDING = "The session is already forwarding the caller's entire message"
 NOTES = (
+    FORWARDING,
     "Continue the recognized human responses reserved for your remote tools",
     "This human message responds to these presented input requests",
     "This human message answers a question that no longer applies",
@@ -118,18 +120,30 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
     if isinstance(last, ChatMessage) and last.role == "assistant" and _answered(chat_ctx):
         return []  # asked again after its own reply, with nothing new to answer
     utterance = _latest_utterance(director, chat_ctx)
+    forwarded: set[str] = set()
+    # A pending question can precede the forwarding note in the same instruction.
+    if note := instruction.partition(FORWARDING)[2]:
+        names = note.partition("Do not call ")[2].partition(" or resend")[0]
+        forwarded.update(names.split(" or "))
+        if forwarded.intersection(tools):
+            raise PolicyFailure(f"the session is forwarding to a tool it still offers: {tools}")
     calls = [
         _by_id(task, utterance.text, chat_ctx, tools)
         for task in utterance.answers + utterance.changes
+        if not any(parent.backend.name in forwarded for parent in task.lineage)
     ]
     calls += [_by_id(task, None, chat_ctx, tools) for task in utterance.cancels]
     for backend in utterance.starts:
+        if backend.name in forwarded:
+            continue
         _offered(backend.name, tools)
         calls.append({"call": backend.name, "arguments": {"request": utterance.text}})
     if calls:
         return calls
     if utterance.reply is not None or pending:
         return [" ".join(filter(None, [utterance.reply, *pending]))]
+    if forwarded:
+        return [ACKNOWLEDGEMENT]
     raise PolicyFailure(f"the test gave no intent for {utterance}")
 
 
