@@ -47,5 +47,7 @@ from livekit.agents.llm._realtime.gpt_live_types import (
     SpeechEagerness as SpeechEagerness,
     ThinkingAppendEvent as ThinkingAppendEvent,
     TranscriptDeltaEvent as TranscriptDeltaEvent,
+    Transport as Transport,
     Usage as Usage,
+    WakePolicy as WakePolicy,
 )

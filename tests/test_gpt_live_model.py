@@ -3273,3 +3273,463 @@ async def test_a_delegation_keeps_its_span_across_a_handoff_that_reuses_the_sess
     assert all(r.parent and r.parent.span_id == delegation.context.span_id for r in requests)
     assert delegation.attributes[trace_types.ATTR_ERROR_TYPE] == "session_closed"
     assert_trace_well_formed(spans)
+
+
+# the WebRTC transport
+
+
+class _FakeDataChannel:
+    def __init__(self, label: str) -> None:
+        self.label = label
+        self.readyState = "open"
+        self.sent: list[dict[str, Any]] = []
+        self.handlers: dict[str, Callable[..., None]] = {}
+
+    def on(self, event: str, handler: Callable[..., None]) -> None:
+        self.handlers[event] = handler
+
+    def send(self, data: str) -> None:
+        self.sent.append(json.loads(data))
+
+    def emit(self, event: dict[str, Any]) -> None:
+        self.handlers["message"](json.dumps(event))
+
+
+class _FakePeerConnection:
+    """A peer connection that negotiates nothing; the service acknowledges once it has an answer."""
+
+    def __init__(self, configuration: Any = None) -> None:
+        self.configuration = configuration
+        self.connectionState = "new"
+        self.channel: _FakeDataChannel | None = None
+        self.tracks: list[Any] = []
+        self.localDescription: Any = None
+        self.remoteDescription: Any = None
+        self.handlers: dict[str, Callable[..., None]] = {}
+        self.closed = False
+
+    def createDataChannel(self, label: str) -> _FakeDataChannel:
+        self.channel = _FakeDataChannel(label)
+        return self.channel
+
+    def on(self, event: str, handler: Callable[..., None]) -> None:
+        self.handlers[event] = handler
+
+    def addTrack(self, track: Any) -> None:
+        self.tracks.append(track)
+
+    async def createOffer(self) -> SimpleNamespace:
+        return SimpleNamespace(sdp="offer-sdp", type="offer")
+
+    async def setLocalDescription(self, description: Any) -> None:
+        self.localDescription = description
+
+    async def setRemoteDescription(self, description: Any) -> None:
+        self.remoteDescription = description
+        assert self.channel is not None
+        self.channel.emit({"type": "session.started", "session": {"id": "live_test"}})
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeHTTPResponse:
+    def __init__(self, status: int, body: Any) -> None:
+        self.status = status
+        self.headers = {"x-request-id": "req_test"}
+        self._body = body
+
+    async def __aenter__(self) -> _FakeHTTPResponse:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        pass
+
+    async def json(self) -> Any:
+        return self._body
+
+
+class _FakeHTTP:
+    def __init__(self) -> None:
+        self.status = 201
+        self.failures: list[int] = []
+        """Statuses answered first, one request each, before ``status``."""
+        self.body: Any = {
+            "session": {"id": "live_test"},
+            "transport": {"type": "webrtc", "sdp": "answer-sdp"},
+        }
+        self.requests: list[dict[str, Any]] = []
+
+    def post(self, url: str, **kwargs: Any) -> _FakeHTTPResponse:
+        self.requests.append({"url": url, **kwargs})
+        status = self.failures.pop(0) if self.failures else self.status
+        return _FakeHTTPResponse(status, self.body)
+
+
+@dataclass
+class _WebRTC:
+    http: _FakeHTTP
+    peers: list[_FakePeerConnection] = field(default_factory=list)
+
+    @property
+    def peer(self) -> _FakePeerConnection:
+        return self.peers[-1]
+
+    @property
+    def channel(self) -> _FakeDataChannel:
+        assert self.peer.channel is not None
+        return self.peer.channel
+
+
+@pytest.fixture
+def webrtc(monkeypatch: pytest.MonkeyPatch) -> _WebRTC:
+    """Replace the peer connection and the HTTP session, so nothing can reach the network."""
+    from livekit.agents.llm._realtime import gpt_live_webrtc
+
+    fake = _WebRTC(http=_FakeHTTP())
+
+    def _peer_connection(configuration: Any = None) -> _FakePeerConnection:
+        fake.peers.append(_FakePeerConnection(configuration))
+        return fake.peer
+
+    monkeypatch.setattr(gpt_live_webrtc, "RTCPeerConnection", _peer_connection)
+    monkeypatch.setattr(GPTLiveModel, "_ensure_http_session", lambda self: fake.http)
+    return fake
+
+
+def test_standby_needs_the_webrtc_transport_and_a_wake_policy() -> None:
+    with pytest.raises(ValueError, match="wake_policy requires transport='webrtc'"):
+        GPTLiveModel(api_key="sk-test", wake_policy={"type": "speech"})
+    with pytest.raises(ValueError, match="idle_timeout requires wake_policy"):
+        GPTLiveModel(api_key="sk-test", transport="webrtc", idle_timeout=30)
+    for seconds in (4, 61):
+        with pytest.raises(ValueError, match="between 5 and 60 seconds"):
+            GPTLiveModel(
+                api_key="sk-test",
+                transport="webrtc",
+                wake_policy={"type": "speech"},
+                idle_timeout=seconds,
+            )
+
+
+def test_azure_refuses_the_webrtc_transport() -> None:
+    with pytest.raises(ValueError, match="not supported on Azure"):
+        GPTLiveModel(
+            azure_deployment="gpt-live-1",
+            api_key="azure-key",
+            base_url="https://resource.openai.azure.com",
+            responses_options={"model": "backend"},
+            transport="webrtc",
+        )
+
+
+async def test_a_webrtc_session_is_created_by_a_request_carrying_the_offer(
+    webrtc: _WebRTC,
+) -> None:
+    model = GPTLiveModel(
+        api_key="sk-test",
+        transport="webrtc",
+        service_tier="priority",
+        wake_policy={"type": "speech", "vad_threshold": 0.6},
+        idle_timeout=30,
+    )
+    session = model.session()
+    acquired: list[RealtimeModelMetrics] = []
+    session.on("metrics_collected", acquired.append)
+    try:
+        await session._update_session(instructions="Be concise.", chat_ctx=_chat_ctx())
+        await asyncio.sleep(0.1)
+
+        (request,) = webrtc.http.requests
+        assert request["url"] == "https://api.openai.com/v1/live/sessions"
+        assert request["headers"]["Authorization"] == "Bearer sk-test"
+        assert request["headers"]["OpenAI-Service-Tier"] == "priority"
+        assert request["json"]["transport"] == {"type": "webrtc", "sdp": "offer-sdp"}
+        config = request["json"]["session"]
+        assert config["model"] == "gpt-live-1"
+        assert config["instructions"] == "Be concise."
+        # the media transport negotiates the format, so the session does not name one
+        assert config["audio"] == {"output": {"voice": "marin"}}
+        assert config["wake_policy"] == {"type": "speech", "vad_threshold": 0.6}
+        assert config["idle_timeout_s"] == 30
+        assert config["input"][0]["content"] == [{"type": "input_text", "text": "a prior turn"}]
+
+        peer = webrtc.peer
+        assert peer.configuration.iceServers == []
+        assert webrtc.channel.label == "oai-events"
+        assert len(peer.tracks) == 1
+        assert (peer.remoteDescription.type, peer.remoteDescription.sdp) == ("answer", "answer-sdp")
+        # the request started the session; no session.start follows it on the channel
+        assert webrtc.channel.sent == []
+        assert session.session_id == "live_test"
+        assert len(acquired) == 1
+    finally:
+        await session.aclose()
+        await model.aclose()
+    assert webrtc.channel.sent == [{"type": "session.close"}]
+    assert webrtc.peer.closed
+
+
+async def test_a_websocket_session_sends_no_standby_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = _connect_hook(monkeypatch)
+    model = GPTLiveModel(api_key="sk-test")
+    session = model.session()
+    try:
+        await session._update_session()
+        await asyncio.sleep(0.1)
+        assert ws.sent[0]["session"].keys() == {"model", "audio", "delegation"}
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+async def test_webrtc_commands_go_on_the_data_channel_and_audio_on_the_track(
+    webrtc: _WebRTC,
+) -> None:
+    model = GPTLiveModel(api_key="sk-test", transport="webrtc")
+    session = model.session()
+    try:
+        await session._update_session()
+        await asyncio.sleep(0.1)
+
+        session.mute_input()
+        samples = np.arange(1, 481, dtype=np.int16)
+        session.push_audio(
+            rtc.AudioFrame(
+                data=samples.tobytes(), sample_rate=24000, num_channels=1, samples_per_channel=480
+            )
+        )
+        await asyncio.sleep(0.01)
+
+        assert [e["type"] for e in webrtc.channel.sent] == ["session.input_audio.mute"]
+        frame = await webrtc.peer.tracks[0].recv()
+        assert (frame.sample_rate, frame.samples, frame.layout.name) == (24000, 480, "stereo")
+        # both channels carry the caller, sample for sample
+        assert np.array_equal(frame.to_ndarray().reshape(-1, 2), np.column_stack([samples] * 2))
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+async def test_a_webrtc_input_track_keeps_real_time() -> None:
+    """A track plays out a frame per frame duration: silence when starved, the newest when behind."""
+    from livekit.agents.llm._realtime.gpt_live_webrtc import _InputTrack
+
+    track = _InputTrack()
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    first, second = await track.recv(), await track.recv()
+    assert not first.to_ndarray().any()
+    assert (first.pts, second.pts) == (0, 480)
+    assert loop.time() - t0 == pytest.approx(0.02)
+
+    # a second of audio at once: only the newest 200 ms is still worth sending
+    track.push(np.arange(24000, dtype=np.int16).tobytes())
+    newest = await track.recv()
+    assert newest.to_ndarray()[0, 0] == np.int16(24000 - 10 * 480)
+
+
+class _FakeRemoteTrack:
+    """A remote audio track that delivers its frames, then nothing more until it ends."""
+
+    kind = "audio"
+
+    def __init__(self, frames: list[Any]) -> None:
+        self._frames = frames
+        self.ended = asyncio.Event()
+
+    async def recv(self) -> Any:
+        if self._frames:
+            return self._frames.pop(0)
+        await self.ended.wait()
+        from aiortc.mediastreams import MediaStreamError
+
+        raise MediaStreamError
+
+
+def _opus_frame(level: int) -> Any:
+    """20 ms as an Opus decoder hands it over: 48 kHz stereo."""
+    import av
+
+    frame = av.AudioFrame(format="s16", layout="stereo", samples=960)
+    frame.planes[0].update(np.full(960 * 2, level, dtype=np.int16).tobytes())
+    frame.sample_rate = 48000
+    return frame
+
+
+async def test_webrtc_output_audio_joins_the_stream_at_the_sessions_rate(
+    webrtc: _WebRTC,
+) -> None:
+    model = GPTLiveModel(api_key="sk-test", transport="webrtc")
+    session = model.session()
+    try:
+        await session._update_session()
+        await asyncio.sleep(0.1)
+
+        track = _FakeRemoteTrack([_opus_frame(1000) for _ in range(5)])
+        webrtc.peer.handlers["track"](track)
+        await asyncio.sleep(0.01)
+        track.ended.set()
+        await asyncio.sleep(0)
+        session._audio_ch.close()
+        frames = [f.frame async for f in session.audio_stream]
+
+        assert all(f.sample_rate == 24000 and f.num_channels == 1 for f in frames)
+        assert sum(f.duration for f in frames) == pytest.approx(0.1, abs=0.01)
+        # the tail still inside the resampler is all that is short of the level sent
+        assert int(np.frombuffer(frames[0].data, dtype=np.int16).max()) == 1000
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+async def test_a_webrtc_reply_reaches_the_framework_and_ends_when_its_audio_stops(
+    webrtc: _WebRTC,
+) -> None:
+    """A track may stop sending when the model is quiet; the adapter reads that as its silence."""
+    model = GPTLiveModel(api_key="sk-test", transport="webrtc")
+    adapted = llm.DuplexRealtimeAdapter(model).session()
+    generations: list[llm.GenerationCreatedEvent] = []
+    errors: list[llm.RealtimeModelError] = []
+    adapted.on("generation_created", generations.append)
+    adapted.on("error", errors.append)
+    try:
+        await adapted._update_session()
+        await asyncio.sleep(0.1)
+
+        webrtc.channel.emit(_transcript("assistant", "What is your order number?", 0))
+        track = _FakeRemoteTrack([_opus_frame(8000) for _ in range(25)])
+        webrtc.peer.handlers["track"](track)
+        await asyncio.sleep(0.05)
+
+        assert len(generations) == 1
+        message = await anext(generations[0].message_stream.__aiter__())
+        heard = [frame async for frame in message.audio_stream]
+        assert sum(frame.duration for frame in heard) == pytest.approx(0.5, abs=0.02)
+        assert "".join([text async for text in message.text_stream]) == "What is your order number?"
+        assert not errors
+    finally:
+        await adapted.aclose()
+        await model.aclose()
+
+
+async def test_a_refused_webrtc_session_is_not_retried_and_keeps_the_response_private(
+    webrtc: _WebRTC, caplog: pytest.LogCaptureFixture
+) -> None:
+    private = "private-instructions-in-the-refusal"
+    webrtc.http.status = 401
+    webrtc.http.body = {"error": {"message": private}}
+    model = GPTLiveModel(
+        api_key="sk-test",
+        transport="webrtc",
+        conn_options=APIConnectOptions(max_retry=3, retry_interval=0),
+    )
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    try:
+        await session._update_session()
+        with pytest.raises(APIStatusError) as refused:
+            await asyncio.wait_for(asyncio.shield(session._main_atask), timeout=1)
+        assert refused.value.status_code == 401
+        assert refused.value.request_id == "req_test"
+        assert len(webrtc.http.requests) == 1
+        assert len(errors) == 1 and not errors[0].recoverable
+        assert private not in repr(errors[0].error)
+        assert private not in caplog.text
+    finally:
+        with contextlib.suppress(APIError):
+            await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.parametrize("ending", ["connection_failed", "session_closed"])
+async def test_a_webrtc_session_that_ends_is_replaced_by_a_new_one(
+    webrtc: _WebRTC, ending: str
+) -> None:
+    """A failed peer connection is retried; an ended session leaves its connection to the client."""
+    model = GPTLiveModel(
+        api_key="sk-test",
+        transport="webrtc",
+        conn_options=APIConnectOptions(max_retry=3, retry_interval=0),
+    )
+    session = model.session()
+    reconnected: list[Any] = []
+    session.on("session_reconnected", reconnected.append)
+    try:
+        await session._update_session()
+        await asyncio.sleep(0.1)
+        first = webrtc.peer
+        if ending == "connection_failed":
+            first.connectionState = "failed"
+            first.handlers["connectionstatechange"]()
+        else:
+            webrtc.channel.emit(
+                {"type": "session.closed", "reason": "expired", "usage": {"seconds": 7200}}
+            )
+        await asyncio.sleep(0.3)  # the first retry waits 0.1 s
+
+        assert first.closed
+        assert len(webrtc.peers) == 2 and len(webrtc.http.requests) == 2
+        assert len(reconnected) == 1
+        assert session.session_id == "live_test"
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+async def test_a_webrtc_reconnect_is_announced_once_however_many_requests_it_takes(
+    webrtc: _WebRTC,
+) -> None:
+    """As on a websocket, a session is new once it is connected, not each time it is tried."""
+    model = GPTLiveModel(
+        api_key="sk-test",
+        transport="webrtc",
+        conn_options=APIConnectOptions(max_retry=3, retry_interval=0),
+    )
+    session = model.session()
+    reconnected: list[Any] = []
+    session.on("session_reconnected", reconnected.append)
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    try:
+        await session._update_session()
+        await asyncio.sleep(0.1)
+        webrtc.http.failures = [503, 503]
+        webrtc.peer.connectionState = "failed"
+        webrtc.peer.handlers["connectionstatechange"]()
+        await asyncio.sleep(0.5)
+
+        assert len(webrtc.http.requests) == 4
+        assert [error.recoverable for error in errors] == [True, True, True]
+        assert len(reconnected) == 1
+        assert [peer.closed for peer in webrtc.peers] == [True, True, True, False]
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+async def test_standby_events_are_surfaced_and_change_nothing(webrtc: _WebRTC) -> None:
+    model = GPTLiveModel(
+        api_key="sk-test", transport="webrtc", wake_policy={"type": "speech"}, idle_timeout=5
+    )
+    session = model.session()
+    seen: list[str] = []
+    session.on("openai_server_event_received", lambda event: seen.append(event["type"]))
+    errors: list[llm.RealtimeModelError] = []
+    session.on("error", errors.append)
+    try:
+        await session._update_session()
+        await asyncio.sleep(0.1)
+        webrtc.channel.emit({"type": "session.resumed", "event_id": "event_1"})
+        webrtc.channel.emit({"type": "session.paused", "event_id": "event_2"})
+        await asyncio.sleep(0.01)
+
+        assert seen[-2:] == ["session.resumed", "session.paused"]
+        assert not errors
+        assert len(webrtc.peers) == 1
+    finally:
+        await session.aclose()
+        await model.aclose()
