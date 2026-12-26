@@ -127,7 +127,7 @@ impl Gate {
     }
 
     fn set(&self) {
-        let _ = self.0.send(true);
+        self.0.send_replace(true);
     }
 
     async fn wait(&self) {
