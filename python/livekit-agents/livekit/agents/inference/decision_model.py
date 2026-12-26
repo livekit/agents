@@ -1,22 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Literal, cast
 
-from livekit import rtc
-from livekit.agents import http
-
 from .. import _core
-from .._bindings import create_api_error_from_http
-from .._generated.decision_gateway import DecisionHttpError
-from .._generated.decision_request import DecisionBatch
-from ..llm.decisions import (
-    Decision,
-    DecisionCapabilities,
-    DecisionModel as BaseDecisionModel,
-    DecisionResponse,
-)
-from ..types import NOT_GIVEN, APIConnectOptions, NotGivenOr
+from ..llm.decisions import DecisionModel as BaseDecisionModel
+from ..metrics import DecisionMetrics
+from ..types import NOT_GIVEN, NotGivenOr
 from ..utils import is_given
 
 RegionRestriction = Literal["us", "eu", "india"]
@@ -43,7 +33,7 @@ DecisionModels = Literal[
 ]
 
 
-class DecisionModel(BaseDecisionModel):
+class DecisionModel(_core.DecisionGateway, BaseDecisionModel):
     """Decision models served through LiveKit Inference (``POST /v1/decisions``).
 
     Unlike the BYOK plugins, this calls the inference gateway with LiveKit
@@ -72,7 +62,6 @@ class DecisionModel(BaseDecisionModel):
         base_url: NotGivenOr[str] = NOT_GIVEN,
         api_key: NotGivenOr[str] = NOT_GIVEN,
         api_secret: NotGivenOr[str] = NOT_GIVEN,
-        http_session: http.HttpSession | None = None,
     ) -> None:
         """
         Args:
@@ -92,14 +81,10 @@ class DecisionModel(BaseDecisionModel):
                 gateway (see ``get_default_inference_url``).
             api_key: Gateway API key (see the class docstring for resolution).
             api_secret: Gateway API secret (see the class docstring).
-            http_session: Optional caller-owned session. Otherwise uses the job's
-                HTTP session. Outside a job, use ``async with http.open()``.
         """
-        super().__init__(
-            capabilities=DecisionCapabilities(decision_kinds=["probability", "choice", "score"])
-        )
         alternatives = [fallback] if isinstance(fallback, str) else fallback
-        self._gateway = _core.DecisionGateway(
+        _core.DecisionGateway.__init__(
+            self,
             model if is_given(model) else None,
             alternatives if is_given(alternatives) else None,
             _resolve_region_restrictions(region_restrictions),
@@ -107,40 +92,14 @@ class DecisionModel(BaseDecisionModel):
             api_key if is_given(api_key) else None,
             api_secret if is_given(api_secret) else None,
         )
-        self._session = http_session
-
-    @property
-    def model(self) -> str:
-        return self._gateway.model
+        BaseDecisionModel.__init__(self, capabilities=self._core_gateway_capabilities)
 
     @property
     def provider(self) -> str:
         return "livekit"
 
-    async def _evaluate_impl(
-        self,
-        *,
-        input: str,
-        decisions: Mapping[str, Decision],
-        conn_options: APIConnectOptions,
-        extra_headers: Mapping[str, str],
-        audio: rtc.AudioFrame | None = None,
-    ) -> DecisionResponse:
-        post = self._gateway.request(
-            DecisionBatch(input, dict(decisions), audio, dict(extra_headers))
-        )
-        session = self._session or http.http_session()
-        async with session.post(
-            post.url, headers=dict(post.headers), json=post.body, conn_options=conn_options
-        ) as response:
-            reply = self._gateway.reply(
-                response.status, list(response.headers.items()), await response.text()
-            )
-            if isinstance(reply, DecisionHttpError):
-                raise create_api_error_from_http(
-                    reply.message,
-                    status=response.status,
-                    request_id=reply.request_id,
-                    body=reply.body,
-                )
-            return reply
+    def _core_gateway_metrics(self, metrics: DecisionMetrics) -> None:
+        self.emit("metrics_collected", metrics)
+
+    # The request resolves this model to its Rust provider, which implements the attempt.
+    _evaluate_impl = BaseDecisionModel.evaluate

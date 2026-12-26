@@ -1,29 +1,8 @@
-use crate::errors::{ApiError, Invalid};
-use crate::llm::decisions::{DecisionBatch, DecisionResponse};
-use crate::{Extra, Headers};
+use std::sync::Arc;
 
-#[crate::host(file(module = "decision_gateway"))]
-const _: () = ();
-
-#[crate::host(record(module = "decision_gateway", dataclass, emit))]
-pub struct DecisionPost {
-    pub url: String,
-    pub headers: Headers,
-    pub body: Extra,
-}
-
-#[crate::host(record(module = "decision_gateway", dataclass, emit))]
-pub struct DecisionHttpError {
-    pub message: String,
-    pub request_id: Option<String>,
-    pub body: serde_json::Value,
-}
-
-#[crate::host(record(module = "decision_gateway", transparent, emit))]
-pub enum DecisionReply {
-    Success(DecisionResponse),
-    Failure(DecisionHttpError),
-}
+use crate::errors::Invalid;
+use crate::llm::decisions::DecisionCapabilities;
+use crate::metrics::base::DecisionMetrics;
 
 #[crate::host(functions)]
 pub trait DecisionRegions {
@@ -34,11 +13,25 @@ pub trait DecisionRegions {
     ) -> Result<Option<String>, Invalid>;
 }
 
-/// Gateway protocol over the caller's HTTP session. Each attempt signs a new token.
-#[crate::host(class(name = "DecisionGateway"))]
+/// A native gateway reports usage to its host model without retaining it.
+#[crate::host(proxy(host = "livekit.agents.inference.DecisionModel", self_events))]
+pub trait DecisionEvents: Send + Sync {
+    #[host(notify, name = "_core_gateway_metrics")]
+    fn collected(&self, metrics: DecisionMetrics);
+}
+
+/// LiveKit Inference decision provider. Each attempt signs a new token.
+#[crate::host(class(name = "DecisionGateway", native = crate::llm::decisions::DecisionModel))]
 pub trait DecisionGateway: Send + Sync + Sized + 'static {
-    #[host(new)]
+    #[host(env)]
+    type Env;
+
+    #[host(init)]
+    #[allow(clippy::too_many_arguments, reason = "mirrors the model constructor")]
     fn new(
+        env: &Self::Env,
+        #[host(label)] label: String,
+        events: Arc<dyn DecisionEvents>,
         model: Option<String>,
         fallback: Option<Vec<String>>,
         region: Option<String>,
@@ -50,17 +43,9 @@ pub trait DecisionGateway: Send + Sync + Sized + 'static {
     #[host(getter)]
     fn model(&self) -> String;
 
-    #[host(getter)]
-    fn credentials(&self) -> super::GatewayCredentials;
+    #[host(getter, name = "_core_base_url")]
+    fn base_url(&self) -> String;
 
-    #[host(call)]
-    fn request(
-        &self,
-        cx: crate::telemetry::Cx,
-        batch: DecisionBatch,
-    ) -> Result<DecisionPost, ApiError>;
-
-    #[host(call)]
-    fn reply(&self, status: i64, headers: Headers, text: String)
-    -> Result<DecisionReply, ApiError>;
+    #[host(getter, name = "_core_gateway_capabilities")]
+    fn capabilities(&self) -> DecisionCapabilities;
 }

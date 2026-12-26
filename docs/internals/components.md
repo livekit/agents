@@ -579,12 +579,12 @@ A binding converts its chat and audio objects to ABI records. Use
 `core::llm::decisions` for transcript projection, fallback capabilities, System One
 questions and answers, and validation. `inference::decisions::DecisionRequest`
 owns the batch deadline, provider attempts, trace and usage. The provider receives
-one attempt at a time. `inference::decision_gateway::DecisionGateway` builds and
-authenticates each gateway request and interprets its reply. The binding lends the
-HTTP session. Client fallback runs on the shared inference chain. Guardrails
-and recovery probes call the same Rust executor directly. Each provider attempt
-acknowledges cancellation through the host call before the chain finishes cleanup,
-subject to the host teardown deadline.
+one attempt at a time. `inference::decision_gateway::DecisionGateway` is a native
+decision provider. It signs each attempt, sends it through the process HTTP pool,
+and decodes the reply. Client fallback runs on the shared inference chain. Guardrails
+and recovery probes call the same Rust executor directly. On cancellation the
+native gateway drops its HTTP exchange. For host providers, the chain waits for
+the host call to acknowledge cancellation up to the host teardown deadline.
 
 `voice::guardrail` determines the input to check, which speculative results can be
 reused, sentence boundaries and how verdicts combine. The runtime owns the

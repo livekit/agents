@@ -7,6 +7,7 @@ the request id header, and error mapping for the gateway's error body.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from typing import Any
 
@@ -14,15 +15,17 @@ import jwt
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from multidict import CIMultiDict
 
-from livekit.agents import APIError, APIStatusError, http as agents_http
+from livekit.agents import APIError, APIStatusError, APITimeoutError, _core
 from livekit.agents.inference import DecisionModel
 from livekit.agents.llm import ChatContext, decisions
+from livekit.agents.metrics import DecisionMetrics
 from livekit.agents.types import APIConnectOptions
 
 HEADER_CLIENT_FEATURE = "X-LiveKit-Client-Feature"
 HEADER_USER_AGENT = "User-Agent"
-QUESTIONS = {
+QUESTIONS: dict[str, decisions.Decision] = {
     "human": decisions.Probability("The caller wants a human."),
     "intent": decisions.Choice("Intent?", options={"booking": "Reservation", "other": "Other"}),
     "frustration": decisions.Score("Frustration?", levels=["Calm", "Annoyed", "Angry"]),
@@ -58,20 +61,17 @@ async def _gateway(handler):  # type: ignore[no-untyped-def]
     app.router.add_post("/v1/decisions", handler)
     server = TestServer(app)
     await server.start_server()
-    session = agents_http.HttpSession()
     try:
-        yield str(server.make_url("/v1")), session
+        yield str(server.make_url("/v1"))
     finally:
-        await session.aclose()
         await server.close()
 
 
-def _model(base_url: str, session: agents_http.HttpSession, **kwargs: Any) -> DecisionModel:
+def _model(base_url: str, **kwargs: Any) -> DecisionModel:
     defaults: dict[str, Any] = {
         "api_key": "test-key",
         "api_secret": "test-secret-for-inference-decisions",
         "base_url": base_url,
-        "http_session": session,
     }
     defaults.update(kwargs)
     return DecisionModel(**defaults)
@@ -80,7 +80,7 @@ def _model(base_url: str, session: agents_http.HttpSession, **kwargs: Any) -> De
 def _json_handler(body: dict[str, Any], status: int = 200, captured: dict[str, Any] | None = None):  # type: ignore[no-untyped-def]
     async def handler(request: web.Request) -> web.Response:
         if captured is not None:
-            captured["headers"] = dict(request.headers)
+            captured["headers"] = request.headers.copy()
             captured["body"] = await request.json()
             captured["calls"] = captured.get("calls", 0) + 1
         return web.json_response(body, status=status, headers={"X-LiveKit-Request-Id": "req-1"})
@@ -89,14 +89,17 @@ def _json_handler(body: dict[str, Any], status: int = 200, captured: dict[str, A
 
 
 class TestCredentials:
-    def test_env_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_env_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("LIVEKIT_INFERENCE_API_KEY", raising=False)
         monkeypatch.delenv("LIVEKIT_INFERENCE_API_SECRET", raising=False)
         monkeypatch.setenv("LIVEKIT_API_KEY", "env-key")
-        monkeypatch.setenv("LIVEKIT_API_SECRET", "env-secret")
-        model = DecisionModel(base_url="https://x/v1")
-        assert model._gateway.credentials.api_key == "env-key"
-        assert model._gateway.credentials.api_secret == "env-secret"
+        secret = "test-environment-secret-for-inference-decisions"
+        monkeypatch.setenv("LIVEKIT_API_SECRET", secret)
+        captured: dict[str, Any] = {}
+        async with _gateway(_json_handler(response_body(), captured=captured)) as url:
+            await DecisionModel(base_url=url).evaluate(input="hi", decisions=QUESTIONS)
+        token = captured["headers"]["Authorization"].removeprefix("Bearer ")
+        assert jwt.decode(token, secret, algorithms=["HS256"])["iss"] == "env-key"
 
     def test_missing_key_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
         for var in (
@@ -118,8 +121,8 @@ class TestCredentials:
 
 async def test_request_targets_gateway_with_minted_token() -> None:
     captured: dict[str, Any] = {}
-    async with _gateway(_json_handler(response_body(), captured=captured)) as (url, session):
-        model = _model(url, session)
+    async with _gateway(_json_handler(response_body(), captured=captured)) as url:
+        model = _model(url)
         context = ChatContext.empty()
         context.add_message(role="user", content="Please book a table.")
         response = await model.evaluate(input=context, decisions=QUESTIONS)
@@ -168,14 +171,14 @@ async def test_request_targets_gateway_with_minted_token() -> None:
 
 
 async def test_extra_headers_go_out_below_the_sdk_headers_on_that_call_only() -> None:
-    headers: list[dict[str, str]] = []
+    headers: list[CIMultiDict[str]] = []
 
     async def handler(request: web.Request) -> web.Response:
-        headers.append(dict(request.headers))
+        headers.append(request.headers.copy())
         return web.json_response(response_body())
 
-    async with _gateway(handler) as (url, session):
-        model = _model(url, session)
+    async with _gateway(handler) as url:
+        model = _model(url)
         await model.evaluate(
             input="",
             decisions=QUESTIONS,
@@ -191,14 +194,14 @@ async def test_extra_headers_go_out_below_the_sdk_headers_on_that_call_only() ->
     assert tagged[HEADER_CLIENT_FEATURE] == "AMD"
     assert tagged[HEADER_USER_AGENT].startswith("LiveKit Agents/")
     assert tagged["Authorization"].startswith("Bearer ")
-    assert "authorization" not in tagged
+    assert len(tagged.getall("authorization")) == 1
     assert HEADER_CLIENT_FEATURE not in untagged
 
 
 async def test_region_restriction_is_sent_with_the_request() -> None:
     captured: dict[str, Any] = {}
-    async with _gateway(_json_handler(response_body(), captured=captured)) as (url, session):
-        await _model(url, session, region_restrictions="eu").evaluate(input="", decisions=QUESTIONS)
+    async with _gateway(_json_handler(response_body(), captured=captured)) as url:
+        await _model(url, region_restrictions="eu").evaluate(input="", decisions=QUESTIONS)
 
     assert captured["headers"]["X-LiveKit-Deployment-Tags"] == "eu"
 
@@ -224,16 +227,16 @@ def test_region_without_a_default_model_needs_one_named() -> None:
 
 
 async def test_request_id_comes_from_gateway_header() -> None:
-    async with _gateway(_json_handler(response_body())) as (url, session):
-        response = await _model(url, session).evaluate(input="", decisions=QUESTIONS)
+    async with _gateway(_json_handler(response_body())) as url:
+        response = await _model(url).evaluate(input="", decisions=QUESTIONS)
     assert response.request_id == "req-1"
 
 
 async def test_model_falls_back_to_configured_model() -> None:
     body = response_body()
     del body["model"]
-    async with _gateway(_json_handler(body)) as (url, session):
-        model = _model(url, session, model="livekit/clef-omni")
+    async with _gateway(_json_handler(body)) as url:
+        model = _model(url, model="livekit/clef-omni")
         response = await model.evaluate(input="", decisions=QUESTIONS)
     assert response.model == "livekit/clef-omni"
 
@@ -253,8 +256,8 @@ async def test_fallback_models_are_sent_to_the_gateway(
     fallback: str | list[str], sent: list[dict[str, str]]
 ) -> None:
     captured: dict[str, Any] = {}
-    async with _gateway(_json_handler(response_body(), captured=captured)) as (url, session):
-        await _model(url, session, fallback=fallback).evaluate(input="", decisions=QUESTIONS)
+    async with _gateway(_json_handler(response_body(), captured=captured)) as url:
+        await _model(url, fallback=fallback).evaluate(input="", decisions=QUESTIONS)
     assert captured["body"]["fallback"] == {"models": sent}
 
 
@@ -273,8 +276,8 @@ async def test_response_names_the_fallback_model_that_answered(
             body, headers={"X-Livekit-Inference-Decisions-Model-Fallback": "typesafe/jev"}
         )
 
-    async with _gateway(handler) as (url, session):
-        response = await _model(url, session).evaluate(input="", decisions=QUESTIONS)
+    async with _gateway(handler) as url:
+        response = await _model(url).evaluate(input="", decisions=QUESTIONS)
     assert response.model == reported
 
 
@@ -282,26 +285,28 @@ async def test_positional_legend_is_accepted() -> None:
     # The gateway's OpenAI adapter sends the legend as an array, not keyed by index.
     body = response_body()
     body["answers"]["frustration"]["legend"] = ["Calm", "Annoyed", "Angry"]
-    async with _gateway(_json_handler(body)) as (url, session):
-        response = await _model(url, session).evaluate(input="", decisions=QUESTIONS)
+    async with _gateway(_json_handler(body)) as url:
+        response = await _model(url).evaluate(input="", decisions=QUESTIONS)
     assert response.errors == {}
-    assert response.results["frustration"].levels == ["Calm", "Annoyed", "Angry"]
+    score = response.results["frustration"]
+    assert score.kind == "score"
+    assert score.levels == ["Calm", "Annoyed", "Angry"]
 
 
 @pytest.mark.parametrize("legend", [["Calm", "Annoyed"], ["Angry", "Annoyed", "Calm"]])
 async def test_positional_legend_must_match_levels(legend: list[str]) -> None:
     body = response_body()
     body["answers"]["frustration"]["legend"] = legend
-    async with _gateway(_json_handler(body)) as (url, session):
-        response = await _model(url, session).evaluate(input="", decisions=QUESTIONS)
+    async with _gateway(_json_handler(body)) as url:
+        response = await _model(url).evaluate(input="", decisions=QUESTIONS)
     assert set(response.errors) == {"frustration"}
 
 
 async def test_refusal_is_a_per_decision_error() -> None:
     body = response_body()
     body["answers"]["intent"] = {"type": "refusal"}
-    async with _gateway(_json_handler(body)) as (url, session):
-        response = await _model(url, session).evaluate(input="", decisions=QUESTIONS)
+    async with _gateway(_json_handler(body)) as url:
+        response = await _model(url).evaluate(input="", decisions=QUESTIONS)
     assert set(response.results) == {"human", "frustration"}
     assert "declined" in response.errors["intent"]
 
@@ -318,8 +323,8 @@ async def test_invalid_answer_is_reported_without_dropping_the_batch(failure: st
     else:
         body["answers"]["intent"]["choice"] = "invented"
     captured: dict[str, Any] = {}
-    async with _gateway(_json_handler(body, captured=captured)) as (url, session):
-        response = await _model(url, session).evaluate(input="", decisions=QUESTIONS)
+    async with _gateway(_json_handler(body, captured=captured)) as url:
+        response = await _model(url).evaluate(input="", decisions=QUESTIONS)
     assert set(response.results) == {"human", "frustration"}
     assert set(response.errors) == {"intent"}
     assert captured["calls"] == 1
@@ -332,9 +337,9 @@ async def test_gateway_error_body_is_surfaced_and_not_retried() -> None:
         "hint": "",
     }
     captured: dict[str, Any] = {}
-    async with _gateway(_json_handler(body, status=403, captured=captured)) as (url, session):
+    async with _gateway(_json_handler(body, status=403, captured=captured)) as url:
         with pytest.raises(APIStatusError) as error:
-            await _model(url, session).evaluate(
+            await _model(url).evaluate(
                 input="",
                 decisions=QUESTIONS,
                 conn_options=APIConnectOptions(max_retry=2, retry_interval=0),
@@ -349,9 +354,9 @@ async def test_gateway_error_body_is_surfaced_and_not_retried() -> None:
 async def test_capacity_error_is_retried() -> None:
     body = {"type": "provider_capacity", "error": "shared capacity", "hint": "retry later"}
     captured: dict[str, Any] = {}
-    async with _gateway(_json_handler(body, status=503, captured=captured)) as (url, session):
+    async with _gateway(_json_handler(body, status=503, captured=captured)) as url:
         with pytest.raises(APIStatusError) as error:
-            await _model(url, session).evaluate(
+            await _model(url).evaluate(
                 input="",
                 decisions=QUESTIONS,
                 conn_options=APIConnectOptions(max_retry=1, retry_interval=0),
@@ -367,9 +372,9 @@ async def test_non_json_success_response_is_not_retried() -> None:
         calls["n"] += 1
         return web.Response(text="<html>", content_type="text/html")
 
-    async with _gateway(handler) as (url, session):
+    async with _gateway(handler) as url:
         with pytest.raises(APIError) as error:
-            await _model(url, session).evaluate(
+            await _model(url).evaluate(
                 input="",
                 decisions=QUESTIONS,
                 conn_options=APIConnectOptions(max_retry=2, retry_interval=0),
@@ -381,9 +386,9 @@ async def test_non_json_success_response_is_not_retried() -> None:
 async def test_unknown_answer_rejects_the_batch() -> None:
     body = response_body()
     body["answers"]["unexpected"] = {"type": "noul", "noul": 0.5}
-    async with _gateway(_json_handler(body)) as (url, session):
+    async with _gateway(_json_handler(body)) as url:
         with pytest.raises(APIError):
-            await _model(url, session).evaluate(input="", decisions=QUESTIONS)
+            await _model(url).evaluate(input="", decisions=QUESTIONS)
 
 
 @pytest.mark.parametrize("regions", [[], ["us", "eu"], "unknown", ""])
@@ -403,36 +408,90 @@ def test_regional_gateway_and_explicit_overrides(
             region_restrictions=["eu", "eu"], api_key="k", api_secret="s", **options
         )
 
-    assert model()._gateway.credentials.base_url == "https://eu.agent-gateway.livekit.cloud/v1"
+    assert model()._core_base_url == "https://eu.agent-gateway.livekit.cloud/v1"
     monkeypatch.setenv("LIVEKIT_URL", "wss://test.staging.livekit.cloud")
     with pytest.raises(ValueError, match="staging"):
         model()
     monkeypatch.setenv("LIVEKIT_INFERENCE_URL", "https://override/v1")
-    assert model()._gateway.credentials.base_url == "https://override/v1"
+    assert model()._core_base_url == "https://override/v1"
     assert "LIVEKIT_INFERENCE_URL" in caplog.text
     assert "eu" in caplog.text
     caplog.clear()
-    assert (
-        model(base_url="https://explicit/v1")._gateway.credentials.base_url == "https://explicit/v1"
-    )
+    assert model(base_url="https://explicit/v1")._core_base_url == "https://explicit/v1"
     monkeypatch.setenv("LIVEKIT_INFERENCE_URL", "https://eu.agent-gateway.livekit.cloud/v1")
-    assert model()._gateway.credentials.base_url == "https://eu.agent-gateway.livekit.cloud/v1"
+    assert model()._core_base_url == "https://eu.agent-gateway.livekit.cloud/v1"
     assert "LIVEKIT_INFERENCE_URL" not in caplog.text
 
 
-async def test_borrowed_http_context_survives_native_fallback() -> None:
+async def test_gateway_uses_native_transport_and_emits_metrics_through_fallback() -> None:
     from livekit.agents.llm import DecisionModelFallbackAdapter
 
-    async with _gateway(_json_handler(response_body())) as (url, _), agents_http.open() as session:
-        model = DecisionModel(
-            base_url=url, api_key="key", api_secret="test-secret-for-inference-decisions"
-        )
+    async with _gateway(_json_handler(response_body())) as url:
+        model = _model(url)
         adapter = DecisionModelFallbackAdapter([model])
+        metrics: list[DecisionMetrics] = []
+        adapter.on("metrics_collected", metrics.append)
         try:
             response = await adapter.evaluate(input="hello", decisions=QUESTIONS)
             assert response.request_id == "req-1"
+            [usage] = metrics
+            assert usage.request_id == "req-1"
+            assert usage.label == model.label
+            assert usage.input_tokens == 50
         finally:
             await adapter.aclose()
             await model.aclose()
-        assert not session.closed
-    assert session.closed
+
+
+async def test_guardrail_uses_gateway_without_a_host_http_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from livekit.agents import Agent, VoiceSession
+    from livekit.agents.beta import BlockResponse, DecisionGuardrail, GuardrailDecisionEvent
+    from tests.fakes import FakeLLM
+
+    captured: dict[str, Any] = {}
+    async with _gateway(_json_handler(response_body(), captured=captured)) as url:
+        monkeypatch.setenv("LIVEKIT_INFERENCE_URL", url)
+        monkeypatch.setenv("LIVEKIT_INFERENCE_API_KEY", "test-key")
+        monkeypatch.setenv("LIVEKIT_INFERENCE_API_SECRET", "test-secret-for-inference-decisions")
+        session = VoiceSession(llm=FakeLLM(["Unchecked."]))
+        guard = DecisionGuardrail(session, model="openai/gpt-6-luna-decisions")
+
+        @guard.on_user_turn(decisions=QUESTIONS, eager=False)
+        def check(ev: GuardrailDecisionEvent) -> BlockResponse | None:
+            return BlockResponse("Booking.") if ev.get("intent") == "booking" else None
+
+        async with session:
+            await session.start(Agent(instructions="Help."))
+            await session.generate_reply(user_input="Book a table.")
+
+    assert captured["calls"] == 1
+    assert captured["body"]["state"] == "Book a table."
+    assert [m.text_content for m in session.history.messages()] == ["Book a table.", "Booking."]
+
+
+async def test_slow_gateway_obeys_the_decision_deadline() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(request: web.Request) -> web.Response:
+        started.set()
+        await release.wait()
+        return web.json_response(response_body())
+
+    async with _gateway(handler) as url:
+        task = asyncio.create_task(
+            _model(url).evaluate(
+                input="hi",
+                decisions=QUESTIONS,
+                conn_options=APIConnectOptions(max_retry=0, read_timeout=10),
+            )
+        )
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            _core.skip_host_time(10)
+            with pytest.raises(APITimeoutError):
+                await asyncio.wait_for(task, timeout=2)
+        finally:
+            release.set()

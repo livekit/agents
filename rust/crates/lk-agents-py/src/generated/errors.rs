@@ -178,6 +178,17 @@ impl crate::py_errors::HostException for ::lk_agents_abi::errors::ApiError {
                                     Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
                                 },
                             )?;
+                            ::pyo3::types::PyDictMethods::set_item(
+                                kwargs,
+                                "body",
+                                match ::std::clone::Clone::clone(&self.body) {
+                                    None => py.None().into_bound(py),
+                                    Some(x) => {
+                                        let value = *x;
+                                        crate::py_values::value_to_py(py, &value)?
+                                    }
+                                },
+                            )?;
                             ::std::result::Result::Ok(())
                         },
                     )
@@ -211,6 +222,17 @@ impl crate::py_errors::HostException for ::lk_agents_abi::errors::ApiError {
                                 match ::std::clone::Clone::clone(&self.request_id) {
                                     None => py.None().into_bound(py),
                                     Some(x) => ::pyo3::IntoPyObjectExt::into_bound_py_any(x, py)?,
+                                },
+                            )?;
+                            ::pyo3::types::PyDictMethods::set_item(
+                                kwargs,
+                                "body",
+                                match ::std::clone::Clone::clone(&self.body) {
+                                    None => py.None().into_bound(py),
+                                    Some(x) => {
+                                        let value = *x;
+                                        crate::py_values::value_to_py(py, &value)?
+                                    }
                                 },
                             )?;
                             ::std::result::Result::Ok(())

@@ -10,8 +10,7 @@ from typing import Self
 
 from .._core import TtsOptionsCell
 from .connect import APIConnectOptions
-from .decision_gateway import DecisionPost, DecisionReply
-from .decision_request import DecisionBatch
+from .decisions import DecisionCapabilities
 from .inference_credentials import Credentials
 from .inference_models import EotSelection
 from .inference_tts import FallbackModels
@@ -163,22 +162,22 @@ class InferenceAvatar:
 def decision_region(regions: Sequence[str] | None, duplex_decisions: bool) -> str | None: ...
 
 class DecisionGateway:
-    """Gateway protocol over the caller's HTTP session. Each attempt signs a new token."""
-    def __new__(
-        cls,
+    """LiveKit Inference decision provider. Each attempt signs a new token."""
+    def __init__(
+        self,
         model: str | None,
         fallback: Sequence[str] | None,
         region: str | None,
         base_url: str | None,
         api_key: str | None,
         api_secret: str | None,
-    ) -> Self: ...
+    ) -> None: ...
     @property
     def model(self) -> str: ...
     @property
-    def credentials(self) -> Credentials: ...
-    def request(self, batch: DecisionBatch) -> DecisionPost: ...
-    def reply(self, status: int, headers: list[tuple[str, str]], text: str) -> DecisionReply: ...
+    def _core_base_url(self) -> str: ...
+    @property
+    def _core_gateway_capabilities(self) -> DecisionCapabilities: ...
 
 class InferenceTts:
     """`inference/tts.py`'s WebSocket, over `lk-agents-inference::tts::GatewayTts`. One instance

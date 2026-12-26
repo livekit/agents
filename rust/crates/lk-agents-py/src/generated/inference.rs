@@ -534,22 +534,24 @@ pub fn decision_region(
 type DecisionGatewayImpl =
     <crate::generated::implementations::Selected as super::Implementations>::DecisionGateway;
 
-fn _extract_decision_gateway_reply_status(
-    obj: &Bound<'_, PyAny>,
-) -> PyResult<DecisionGatewayReplyStatusInput> {
-    crate::py_values::number_from_py::<i64>(obj.as_any(), "status")
-}
-type DecisionGatewayReplyStatusInput = i64;
-
-/// Gateway protocol over the caller's HTTP session. Each attempt signs a new token.
-#[pyclass(frozen, name = "DecisionGateway", module = "livekit.agents._core")]
-pub struct DecisionGateway(pub(crate) ::std::sync::Arc<DecisionGatewayImpl>);
+/// LiveKit Inference decision provider. Each attempt signs a new token.
+#[pyclass(frozen, weakref, subclass, name = "DecisionGateway", module = "livekit.agents._core")]
+pub struct DecisionGateway(pub(crate) ::std::sync::OnceLock<::std::sync::Arc<DecisionGatewayImpl>>);
 
 #[pymethods]
 impl DecisionGateway {
     #[new]
-    #[pyo3(signature = (model, fallback, region, base_url, api_key, api_secret))]
+    #[pyo3(signature = (*_args, **_kwargs))]
     fn new(
+        _args: &Bound<'_, ::pyo3::types::PyTuple>,
+        _kwargs: Option<&Bound<'_, ::pyo3::types::PyDict>>,
+    ) -> Self {
+        Self(::std::sync::OnceLock::new())
+    }
+
+    #[pyo3(signature = (model, fallback, region, base_url, api_key, api_secret))]
+    fn __init__(
+        slf: &Bound<'_, Self>,
         py: Python<'_>,
         model: ::std::option::Option<::std::string::String>,
         fallback: ::std::option::Option<::std::vec::Vec<::std::string::String>>,
@@ -557,103 +559,80 @@ impl DecisionGateway {
         base_url: ::std::option::Option<::std::string::String>,
         api_key: ::std::option::Option<::std::string::String>,
         api_secret: ::std::option::Option<::std::string::String>,
-    ) -> PyResult<DecisionGateway> {
+    ) -> PyResult<()> {
         crate::py_calls::check_pid()?;
+        let once =
+            || ::pyo3::exceptions::PyRuntimeError::new_err("DecisionGateway.__init__ runs once");
+        if slf.get().0.get().is_some() {
+            return Err(once());
+        }
+        let env = crate::process::env();
+        let label = crate::py_objects::class_label(slf.as_any())?;
+        let events = crate::generated::inference::DecisionEventsProxy::weak(slf.as_any())?;
         let out = crate::py_calls::detached(py, || {
             <DecisionGatewayImpl as ::lk_agents_abi::inference::decisions::DecisionGateway>::new(
-                model, fallback, region, base_url, api_key, api_secret,
+                &env, label, events, model, fallback, region, base_url, api_key, api_secret,
             )
         })
         .map_err(|e: ::lk_agents_abi::errors::Invalid| {
             <::lk_agents_abi::errors::Invalid as crate::py_errors::HostException>::to_py_err(&e)
         })?;
-        ::pyo3::PyResult::Ok(DecisionGateway(::std::sync::Arc::new(out)))
+        slf.get().0.set(::std::sync::Arc::new(out)).map_err(|_| once())
     }
 
     #[getter]
     fn model(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
+        let engine = self.engine()?;
         let out = crate::py_calls::detached(py, || {
             <DecisionGatewayImpl as ::lk_agents_abi::inference::decisions::DecisionGateway>::model(
-                &self.0,
+                engine,
             )
         });
         ::pyo3::PyResult::Ok(out)
     }
 
     #[getter]
-    fn credentials<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(name = "_core_base_url")]
+    fn base_url(&self, py: Python<'_>) -> PyResult<::std::string::String> {
         crate::py_calls::check_pid()?;
+        let engine = self.engine()?;
         let out = crate::py_calls::detached(py, || {
-            <DecisionGatewayImpl as ::lk_agents_abi::inference::decisions::DecisionGateway>::credentials(&self.0)
+            <DecisionGatewayImpl as ::lk_agents_abi::inference::decisions::DecisionGateway>::base_url(engine)
         });
-        crate::generated::records::inference_credentials::credentials_to_py(py, out)
+        ::pyo3::PyResult::Ok(out)
     }
 
-    #[pyo3(signature = (batch))]
-    fn request<'py>(
-        &self,
-        py: Python<'py>,
-        batch: Bound<'_, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
+    #[getter]
+    #[pyo3(name = "_core_gateway_capabilities")]
+    fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         crate::py_calls::check_pid()?;
-        let cx = crate::py_calls::entry_cx()?;
-        let batch =
-            crate::generated::records::decision_request::decision_batch_from_py(batch.as_any())?;
-        let out = crate::py_calls::detached(py, || <DecisionGatewayImpl as ::lk_agents_abi::inference::decisions::DecisionGateway>::request(&self.0, cx, batch)).map_err(|e: ::lk_agents_abi::errors::ApiError| <::lk_agents_abi::errors::ApiError as crate::py_errors::HostException>::to_py_err(&e))?;
-        crate::generated::records::decision_gateway::decision_post_to_py(py, out)
-    }
-
-    #[pyo3(signature = (status, headers, text))]
-    fn reply<'py>(
-        &self,
-        py: Python<'py>,
-        #[pyo3(from_py_with = _extract_decision_gateway_reply_status)]
-        status: DecisionGatewayReplyStatusInput,
-        headers: Bound<'_, PyAny>,
-        text: ::std::string::String,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        crate::py_calls::check_pid()?;
-        let headers = crate::generated::records::from_representation::<
-            ::lk_agents_abi::Headers,
-            ::std::vec::Vec<(::std::string::String, ::std::string::String)>,
-        >(if headers.as_any().is_instance_of::<::pyo3::types::PyList>()
-            || headers.as_any().is_instance_of::<::pyo3::types::PyTuple>()
-        {
-            headers
-                .as_any()
-                .try_iter()?
-                .map(|item| {
-                    let item = &item?;
-                    (|| -> ::pyo3::PyResult<_> {
-                        let tuple = item.cast::<::pyo3::types::PyTuple>()?;
-                        if tuple.len() != 2 {
-                            return Err(::pyo3::exceptions::PyTypeError::new_err(format!(
-                                "{}: expected a tuple of 2 items",
-                                "headers"
-                            )));
-                        }
-                        let item_0 = tuple.get_item(0)?;
-                        let item_1 = tuple.get_item(1)?;
-                        Ok((
-                            (item_0.extract::<::std::string::String>())?,
-                            (item_1.extract::<::std::string::String>())?,
-                        ))
-                    })()
-                })
-                .collect::<PyResult<Vec<_>>>()
-        } else {
-            Err(::pyo3::exceptions::PyTypeError::new_err("headers: expected a list or tuple"))
-        }?)?;
+        let engine = self.engine()?;
         let out = crate::py_calls::detached(py, || {
-            <DecisionGatewayImpl as ::lk_agents_abi::inference::decisions::DecisionGateway>::reply(
-                &self.0, status, headers, text,
-            )
-        })
-        .map_err(|e: ::lk_agents_abi::errors::ApiError| {
-            <::lk_agents_abi::errors::ApiError as crate::py_errors::HostException>::to_py_err(&e)
-        })?;
-        crate::generated::records::decision_gateway::decision_reply_to_py(py, out)
+            <DecisionGatewayImpl as ::lk_agents_abi::inference::decisions::DecisionGateway>::capabilities(engine)
+        });
+        crate::generated::records::decisions::decision_capabilities_to_py(py, out)
+    }
+}
+
+impl DecisionGateway {
+    /// The implementation its `__init__` built.
+    pub(crate) fn engine(&self) -> PyResult<&::std::sync::Arc<DecisionGatewayImpl>> {
+        self.0.get().ok_or_else(|| crate::py_objects::unbuilt("DecisionGateway"))
+    }
+}
+
+// Wherever the host passes a `::lk_agents_abi::llm::decisions::DecisionModel`, an instance of this class is itself once built.
+inventory::submit! {
+    crate::py_objects::HostNative {
+        trait_id: || ::std::any::TypeId::of::<dyn ::lk_agents_abi::llm::decisions::DecisionModel>(),
+        read: |obj| match obj.cast::<DecisionGateway>() {
+            Ok(this) => {
+                let engine = this.get().0.get().cloned().map(|engine| -> ::std::sync::Arc<dyn ::lk_agents_abi::llm::decisions::DecisionModel> { engine });
+                crate::py_objects::built(obj, engine, "DecisionGateway")
+            }
+            Err(_) => Ok(crate::py_objects::Taken::Other),
+        },
     }
 }
 
@@ -909,6 +888,70 @@ inventory::submit! {
             }
             Err(_) => Ok(crate::py_objects::Taken::Other),
         },
+    }
+}
+
+// Declared in rust/crates/lk-agents-abi/src/inference/decisions.rs.
+
+/// [`::lk_agents_abi::inference::decisions::DecisionEvents`] over a host `livekit.agents.inference.DecisionModel`.
+#[derive(Clone)]
+pub struct DecisionEventsProxy {
+    host: crate::py_objects::HostObject,
+    /// The host's running loop and a copy of its context, captured when it was taken;
+    /// none when taken with no running loop: each call then runs in its driving operation's.
+    context: ::std::option::Option<::lk_agents_abi::utils::host_ref::HostRef>,
+    /// The `notify` calls, delivered in order.
+    notifier: crate::py_calls::Notifier,
+}
+
+impl DecisionEventsProxy {
+    /// The events of `obj`, which they do not keep alive.
+    pub fn weak(
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<::std::sync::Arc<dyn ::lk_agents_abi::inference::decisions::DecisionEvents>> {
+        Ok(::std::sync::Arc::new(Self::take(obj, None, false)?))
+    }
+
+    fn take(
+        obj: &Bound<'_, PyAny>,
+        context: ::std::option::Option<&::lk_agents_abi::utils::host_ref::HostRef>,
+        owned: bool,
+    ) -> PyResult<Self> {
+        let host = match owned {
+            true => crate::py_objects::HostObject::owned(obj),
+            false => crate::py_objects::HostObject::weak(obj)?,
+        };
+        let context = match context {
+            Some(context) => Some(::std::clone::Clone::clone(context)),
+            None => crate::py_calls::proxy_context(obj.py()),
+        };
+        Ok(DecisionEventsProxy { host, context, notifier: ::std::default::Default::default() })
+    }
+}
+
+impl ::lk_agents_abi::inference::decisions::DecisionEvents for DecisionEventsProxy {
+    fn collected(&self, metrics: ::lk_agents_abi::metrics::base::DecisionMetrics) {
+        if self.host.gone() {
+            return;
+        }
+        let host = ::std::clone::Clone::clone(&self.host);
+        let metrics_arg = metrics;
+        ::lk_agents_runtime::host::notify(
+            &self.notifier,
+            "DecisionEvents._core_gateway_metrics",
+            &crate::py_calls::calling_context(&self.context),
+            &[],
+            false,
+            ::std::boxed::Box::new(move |py| {
+                let args: [::pyo3::Bound<'_, ::pyo3::PyAny>; 1] =
+                    [crate::generated::records::metrics::decision_metrics_to_py(py, metrics_arg)?];
+                Ok((
+                    host.bind(py)?.getattr("_core_gateway_metrics")?,
+                    ::pyo3::types::PyTuple::new(py, args)?,
+                    None,
+                ))
+            }),
+        );
     }
 }
 
