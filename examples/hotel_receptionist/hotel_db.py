@@ -85,6 +85,12 @@ def speak_time(t: time) -> str:
     return f"{hour} {suffix}" if t.minute == 0 else f"{hour}:{t.minute:02d} {suffix}"
 
 
+def speak_date(d: date) -> str:
+    """A date as natural speech, e.g. 'Saturday, December 26'."""
+    # not strftime("%-d"): Windows rejects it with "Invalid format string"
+    return f"{d:%A, %B} {d.day}"
+
+
 DisputeCategory = Literal[
     "minibar",
     "room_service_restaurant",

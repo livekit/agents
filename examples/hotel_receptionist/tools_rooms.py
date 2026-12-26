@@ -23,6 +23,7 @@ from hotel_db import (
     RoomBooking,
     Unavailable,
     describe_room_options,
+    speak_date,
     speak_usd,
 )
 from modify_booking import ModifyBookingTask
@@ -126,7 +127,7 @@ class RoomToolsMixin:
         return (
             f"no room in the house fits (every room was checked) - walk arranged at "
             f"{r.walk_partner} (two blocks away, room and taxi both on us), guest's room back "
-            f"here {r.walk_return_date.strftime('%A, %B %-d')} | deliver this per the guest_walks "
+            f"here {speak_date(r.walk_return_date)} | deliver this per the guest_walks "
             "policy: own the overbooking and explain plainly why it happened, then the plan above, "
             "all at no extra cost to them. The guest is angry and will interrupt - give it in short "
             "pieces and make sure every piece lands before the call ends, resuming any that got "
@@ -283,14 +284,14 @@ class RoomToolsMixin:
         smoking = "smoking-permitted" if b.smoking else "non-smoking"
         info = (
             f"Booking for {b.first_name} {b.last_name}, {b.room_type.replace('_', ' ')} ({smoking}), "
-            f"checking in {b.check_in.strftime('%A %B %-d')} and out {b.check_out.strftime('%A %B %-d')} "
+            f"checking in {b.check_in:%A %B} {b.check_in.day} and out {b.check_out:%A %B} {b.check_out.day} "
             f"({nights} night{'s' if nights != 1 else ''}, {b.guests} guest{'s' if b.guests != 1 else ''}), "
             f"extras: {extras}. Total {speak_usd(b.total)} on card ending in {b.card_last4}."
         )
         if conflict := await ctx.userdata.db.room_conflict(booking_code=b.code):
             info += (
-                f" | WARNING: the room is double-booked {conflict[0].strftime('%B %-d')} to "
-                f"{conflict[1].strftime('%B %-d')} - no room is assigned to this booking for that "
+                f" | WARNING: the room is double-booked {conflict[0]:%B} {conflict[0].day} to "
+                f"{conflict[1]:%B} {conflict[1].day} - no room is assigned to this booking for that "
                 "period. Break the news with ownership and an apology, then run "
                 'resolve_room_conflict to fix it (procedure: lookup_policy topic "guest_walks"). '
                 "Don't pretend the booking is fine."
@@ -371,8 +372,8 @@ class RoomToolsMixin:
         ctx.userdata.verified_booking = None
         return (
             f"Reinstated. Booking {_speak_code(booking.code)} is active again - "
-            f"{booking.check_in.strftime('%A, %B %-d')} to "
-            f"{booking.check_out.strftime('%A, %B %-d')}, total {speak_usd(booking.total)} "
+            f"{speak_date(booking.check_in)} to "
+            f"{speak_date(booking.check_out)}, total {speak_usd(booking.total)} "
             f"on the card ending {booking.card_last4}. | relay this and move on; nothing "
             "further to call."
         )

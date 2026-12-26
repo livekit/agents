@@ -15,6 +15,7 @@ from hotel_db import (
     MAX_PARTY_SIZE,
     TODAY,
     Unavailable,
+    speak_date,
     speak_time,
 )
 from pydantic import Field
@@ -43,7 +44,7 @@ class RestaurantToolsMixin:
         )
         open_slots = [s for s in slots if s.available_table_ids]
         if not open_slots:
-            return f"fully booked on {on_date.strftime('%A, %B %-d')}"
+            return f"fully booked on {speak_date(on_date)}"
         return ", ".join(speak_time(s.time) for s in open_slots)
 
     @function_tool
@@ -54,7 +55,7 @@ class RestaurantToolsMixin:
         )
         return (
             f"You're set for {speak_time(reservation.time)} on "
-            f"{reservation.date.strftime('%A, %B %-d')} for "
+            f"{speak_date(reservation.date)} for "
             f"{reservation.party_size} guest{'s' if reservation.party_size != 1 else ''}. "
             f"Confirmation code: {_speak_code(reservation.code)}. "
             "| reservation complete - relay this to the caller; no further tool call is needed."
@@ -85,7 +86,7 @@ class RestaurantToolsMixin:
         notes_part = f", note: {reservation.notes}" if reservation.notes else ""
         return (
             f"Reservation for {reservation.first_name} {reservation.last_name}, "
-            f"{speak_time(reservation.time)} on {reservation.date.strftime('%A, %B %-d')}, "
+            f"{speak_time(reservation.time)} on {speak_date(reservation.date)}, "
             f"party of {reservation.party_size}{notes_part}."
         )
 
@@ -111,7 +112,7 @@ class RestaurantToolsMixin:
         await ctx.userdata.db.cancel_restaurant_reservation(reservation.code)
         return (
             f"Reservation for {speak_time(reservation.time)} on "
-            f"{reservation.date.strftime('%A, %B %-d')} cancelled."
+            f"{speak_date(reservation.date)} cancelled."
         )
 
     @function_tool
@@ -159,11 +160,11 @@ class RestaurantToolsMixin:
         except Unavailable:
             raise ToolError(
                 f"No table for a party of {new_party_size or reservation.party_size} "
-                f"at {speak_time(at_time)} on {new_date.strftime('%A, %B %-d')}."
+                f"at {speak_time(at_time)} on {speak_date(new_date)}."
             ) from None
         return (
             f"Done - your reservation is now {speak_time(updated.time)} on "
-            f"{updated.date.strftime('%A, %B %-d')} for "
+            f"{speak_date(updated.date)} for "
             f"{updated.party_size} guest{'s' if updated.party_size != 1 else ''}, "
             f"under confirmation code {_speak_code(updated.code)}. "
             "| confirm the new date, time, AND the party size above to the caller - if the "

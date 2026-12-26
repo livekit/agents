@@ -53,7 +53,8 @@ async def test_slot_scheduling() -> None:
         tomorrow = today + timedelta(days=1)
         expected_tomorrow_slots = [slot for slot in slots if slot.start_time.date() == tomorrow]
         expected_times_text = ", ".join(
-            slot.start_time.strftime("%-I:%M %p") for slot in expected_tomorrow_slots
+            f"{slot.start_time.hour % 12 or 12}:{slot.start_time:%M %p}"
+            for slot in expected_tomorrow_slots
         )
 
         await (
@@ -63,7 +64,8 @@ async def test_slot_scheduling() -> None:
                 llm,
                 intent=(
                     "must suggest one or more available appointment time slots for tomorrow "
-                    f"({today + timedelta(days=1):%B %-d, %Y}). For reference, today is {today:%B %-d, %Y}"
+                    f"({tomorrow:%B} {tomorrow.day}, {tomorrow.year}). "
+                    f"For reference, today is {today:%B} {today.day}, {today.year}"
                     f"Must only suggest times that are present in the calendar slots for tomorrow, "
                     f"which are: {expected_times_text}."
                 ),

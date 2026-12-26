@@ -194,11 +194,18 @@ class Clinic:
     def _require_open(self, starts_at: datetime) -> None:
         if not self.is_open(starts_at):
             raise ClinicError(
-                f"{starts_at:%a %b %-d %-I:%M %p} isn't open. Check availability again."
+                f"{starts_at:%a %b} {starts_at.day} {spoken_time(starts_at)} "
+                "isn't open. Check availability again."
             )
 
     async def _publish_appointments(self) -> None:
         await self.publish("appointments", [a.to_json() for a in self.appointments])
+
+
+def spoken_time(at: datetime) -> str:
+    """A clock time as it's said, e.g. "2:05 PM"."""
+    # not strftime("%-I"): Windows rejects it with "Invalid format string"
+    return f"{at.hour % 12 or 12}:{at:%M %p}"
 
 
 def _at(day: date, t: time) -> datetime:
