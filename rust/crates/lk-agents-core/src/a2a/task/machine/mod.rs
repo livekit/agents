@@ -388,6 +388,8 @@ enum RunStep {
     Orphan,
     /// A dead holder's `working` rows were failed: the turn follows.
     Recover,
+    /// A follow-up's wait ran out: the task it continues decides whether it waits again.
+    Target,
     Commit,
 }
 
@@ -646,7 +648,8 @@ impl TaskMachine {
     /// Waits for the task. A `batch` receipt is never abandoned: the inbox drains it. A
     /// `concurrent` task has no partition to tell a live run from a dead one: once the wait ran out the
     /// request answers the task as it stands. Any other task still unanswered once the partition could
-    /// have taken it is a dead waiter's (`stale`).
+    /// have taken it is taken for a dead waiter's (`stale`), though a follow-up's waiter outlives
+    /// that while the task it continues is open.
     fn poll(&mut self, now: Duration) -> Option<Operation> {
         let poll = self.poll.get_or_insert_with(|| Backoff::new(now, self.wait_timeout));
         let (at, wake) = match poll.next(now) {
@@ -663,6 +666,12 @@ impl TaskMachine {
             }
         };
         self.phase = Phase::Poll { at, wake };
+        None
+    }
+
+    /// Opens this message's run again once a partition-poll pause has passed.
+    fn open_after_pause(&mut self, now: Duration) -> Option<Operation> {
+        self.phase = Phase::Debounce { at: now + PARTITION_POLL_PAUSE, next: Next::Open };
         None
     }
 
@@ -874,6 +883,18 @@ impl TaskMachine {
                 return self.on_drain_picked(was);
             }
             (path, RunStep::Recover, Completion::Done) => self.on_recovered(path, now),
+            (Path::Main, RunStep::Target, Completion::Task(target)) => {
+                if target.is_some_and(|row| !row.terminal()) {
+                    if self.wait_timeout < PARTITION_POLL_PAUSE {
+                        // a wait too short to pause in would try the partition again at once
+                        return Ok(self.open_after_pause(now));
+                    }
+                    self.next(Next::Open)
+                } else {
+                    let then = Phase::Answer { reason: Some(TaskReason::LeaseTimeout) };
+                    self.fail_task(self.task_id.clone(), TaskReason::LeaseTimeout, then)
+                }
+            }
             (Path::Main, RunStep::Commit, Completion::Committed { task, run_id }) => {
                 // A newer message already owns the next turn of this task. Wait for
                 // its answer after releasing the lease, without publishing stale output.

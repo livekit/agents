@@ -8,6 +8,7 @@ import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import timedelta
 
 import httpx
 import pytest
@@ -253,6 +254,38 @@ async def test_an_admitted_correction_keeps_the_original_task_open(
         assert saved["artifacts"][0]["parts"][0]["text"] == "Saturday"
         late = send("Actually Sunday", "late", context_id=thread, task_id=task)
         assert "error" in (await door.post("/v1", json=late)).json()
+        assert calls == [task, task]
+
+
+async def test_a_correction_waits_for_a_turn_longer_than_the_wait_timeout(
+    a2a_door: Door,
+) -> None:
+    """A `queue` correction to a working task waits as long as that task works."""
+    release = asyncio.Event()
+    calls: list[str] = []
+
+    async def book(ctx: A2ASessionContext) -> str:
+        calls.append(ctx.task_id)
+        if len(calls) == 1:
+            await release.wait()
+            return "Friday"
+        return "Saturday"
+
+    async with (
+        a2a_door(book, inbox="queue", wait_timeout=timedelta(seconds=0.2)) as door,
+        streaming(door, send("Book Friday", "start")) as first,
+    ):
+        await until(lambda: calls and first.events, "the booking did not start")
+        task, thread = first.task["id"], first.task["contextId"]
+        correction = send("Actually Saturday", "change", context_id=thread, task_id=task)
+        async with streaming(door, correction) as second:
+            await until(lambda: second.events, "the correction was not admitted")
+            await asyncio.sleep(1)
+            release.set()
+            await asyncio.wait_for(asyncio.gather(first.reader, second.reader), timeout=5)
+            for stream in (first, second):
+                assert stream.final()["taskId"] == task
+                assert stream.answer() == ["Saturday"]
         assert calls == [task, task]
 
 

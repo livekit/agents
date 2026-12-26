@@ -257,6 +257,38 @@ fn recovery_fails_exactly_the_orphans_and_never_an_ended_task() {
 }
 
 #[test]
+fn a_follow_up_waits_again_while_its_task_is_open() {
+    let rejected = || Err(StorageError::Rejected { running_task_id: None });
+    let mut m = continuing(Policy::Queue, Some("first"));
+    m.phase = Phase::Run { path: Path::Main, step: RunStep::Open };
+    m.pending = Some(1);
+    for (target, then_fails) in [(TaskState::Working, false), (TaskState::Completed, true)] {
+        let read = operation(at(&mut m, Duration::ZERO, rejected()));
+        assert!(matches!(&read, Operation::ReadTask(t) if t == "first"), "{read:?}");
+        let next = step(&mut m, Completion::Task(Some(row(target))));
+        assert_eq!(matches!(next, Operation::Pickup(t) if t == "receipt"), then_fails);
+    }
+}
+
+#[test]
+fn a_follow_up_pauses_before_it_opens_again_after_no_wait_or_a_failed_read() {
+    let unavailable = || Err(StorageError::Unavailable(Unapplied::local("down")));
+    for (wait, read) in [
+        (Duration::ZERO, Ok(Completion::Task(Some(row(TaskState::Working))))),
+        (Duration::from_secs(2), unavailable()),
+    ] {
+        let mut m = continuing(Policy::Queue, Some("first"));
+        m.wait_timeout = wait;
+        m.phase = Phase::Run { path: Path::Main, step: RunStep::Target };
+        m.pending = Some(1);
+        assert!(at(&mut m, Duration::ZERO, read).is_empty(), "{wait:?}");
+        assert_eq!(m.wake_at(), Some(PARTITION_POLL_PAUSE));
+        let open = operation(m.handle(A2aTaskEvent::Wake, PARTITION_POLL_PAUSE));
+        assert!(matches!(open, Operation::Open { .. }), "{open:?}");
+    }
+}
+
+#[test]
 fn a_commit_uncertain_at_its_deadline_is_dropped_and_never_answered_failed() {
     let mut m = machine(Policy::Queue);
     let commit = turn(&mut m, None, answered("hi"));
