@@ -125,8 +125,8 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
     if note := instruction.partition(FORWARDING)[2]:
         names = note.partition("Do not call ")[2].partition(" or resend")[0]
         forwarded.update(names.split(" or "))
-        if forwarded.intersection(tools):
-            raise PolicyFailure(f"the session is forwarding to a tool it still offers: {tools}")
+        if not forwarded.issubset(tools):
+            raise PolicyFailure(f"forwarding to {forwarded} changed the offered tools: {tools}")
     calls = [
         _by_id(task, utterance.text, chat_ctx, tools)
         for task in utterance.answers + utterance.changes

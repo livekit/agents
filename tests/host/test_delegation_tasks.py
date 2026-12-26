@@ -1011,7 +1011,7 @@ async def test_a_matched_confirmation_reaches_the_original_task_without_a_fronte
             try:
                 await until(lambda: len(received) > 1, "forwarding waited for the frontend")
                 offered = [tool.id for tool in model.tools[-1]]
-                assert "travel" not in offered
+                assert "travel" in offered, "the tool list must not change between turns"
                 assert "hotel" in offered
                 instructions = " ".join(
                     m.text_content or ""

@@ -456,14 +456,13 @@ impl AgentRun {
         self.input_offers = FrozenInputOffers::Captured(offered);
     }
 
-    /// Remove a remote from this invocation's tool admission as well as future model steps.
-    pub fn omit_remote_tools(&mut self, remote_id: &str) -> Vec<String> {
-        let names: Vec<_> = self
-            .agent
-            .tools
-            .extract_if(.., |tool| tool.remote.as_deref() == Some(remote_id))
-            .map(|tool| tool.spec.name)
-            .collect();
+    /// The session forwards this message to a remote itself, so this invocation acknowledges a
+    /// call to its tool and does not send it. The tool stays listed: the start of the request
+    /// must not change from one turn to the next.
+    pub fn forwarding_remote(&mut self, remote_id: &str) -> Vec<String> {
+        let tools = self.agent.tools.iter();
+        let forwarding = tools.filter(|tool| tool.remote.as_deref() == Some(remote_id));
+        let names: Vec<_> = forwarding.map(|tool| tool.spec.name.clone()).collect();
         self.forwarded_tools.extend(names.iter().cloned());
         names
     }
