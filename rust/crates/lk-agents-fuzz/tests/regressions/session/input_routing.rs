@@ -495,9 +495,9 @@ fn response_handoff(reused_call_ids: bool) {
             held.remote_agents[REMOTE].tasks["booking"].input_requests["date-request"].state,
             InputRequestState::Responding
         );
-        // This fixture has no live transport to prepare a send. The answering reply
-        // omits travel, but the next reply can still claim the held response.
-        assert!(requests.lock().last().unwrap().tools.is_empty());
+        // This fixture has no live transport to prepare a send. The answering reply only
+        // acknowledges a call to travel, but the next reply can still claim the held response.
+        assert!(requests.lock().last().unwrap().tools.iter().any(|tool| tool.name == "travel"));
         for input in [
             Input::LlmEnd { chat: Ref::new(3) },
             Input::Advance { ms: Millis(500) },
@@ -720,7 +720,7 @@ fn response_handoff(reused_call_ids: bool) {
                 item,
                 lk_agents_abi::ChatItem::FunctionCallOutput(output)
                     if output.id == original_output_id
-                        && output.output == "[To present] Booked for Friday."
+                        && output.output == "Booked for Friday."
             )),
             "the presentation lost the result behind a newer handoff acknowledgement"
         );

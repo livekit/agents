@@ -12,8 +12,8 @@ use crate::trace::{GenerationStep, ToolStep as TraceToolStep};
 use lk_agents_abi::agent::run::{Output, RunError, RunOutcome, RunResult, ValidationId};
 use lk_agents_abi::agent::{AgentDefinition, FunctionToolInfo, OutputSpec, Retries};
 use lk_agents_abi::{
-    ChatItem, ChoiceDelta, FunctionCall, HostRef, LlmChunk, MetricsReport, Modality, Role,
-    ToolChoice, ToolSpec,
+    ChatItem, ChoiceDelta, FunctionCall, HostRef, LlmChunk, MetricsReport, Role, ToolChoice,
+    ToolSpec,
 };
 use lk_agents_core::agent_run::{
     AgentRun, AgentRunContinuation, AgentRunEffect, AgentRunEvent, Opening, OutputVerdict,
@@ -34,7 +34,7 @@ pub struct ReplyRun {
     /// The agent hosting the reply's callbacks.
     pub(super) agent: Option<Arc<dyn AgentFrame>>,
     /// What the reply's next steps are planned with.
-    plan: PlanSpec,
+    pub(super) plan: PlanSpec,
     /// A realtime reply: its server plans each step.
     pub(super) realtime: bool,
     /// The model request of the step in flight, until its words are in.
@@ -64,10 +64,8 @@ impl std::fmt::Debug for ReplyRun {
 }
 
 impl ReplyRun {
-    pub(super) fn omit_remote_tools(&mut self, remote_id: &str) -> Vec<String> {
-        let names = self.run.omit_remote_tools(remote_id);
-        self.plan.tools.retain(|tool| !names.contains(&tool.name));
-        names
+    pub(super) fn forwarding_remote(&mut self, remote_id: &str) -> Vec<String> {
+        self.run.forwarding_remote(remote_id)
     }
 
     pub(crate) fn input_offers(&mut self, offered: Vec<lk_agents_abi::session::InputCandidate>) {
@@ -538,6 +536,15 @@ impl VoiceDriver {
         let request = reply.request?;
         let call_id = call.call_id.clone();
         reply.acting = true;
+        if let Some(agent) = &reply.agent
+            && agent
+                .definition()
+                .tools
+                .iter()
+                .any(|t| t.spec.name == call.name && t.remote.is_some())
+        {
+            reply.plan.unsent = false;
+        }
         let fx = reply.run.handle_with_running_tools(
             AgentRunEvent::CallMade { request, call },
             self.step.now,
@@ -780,7 +787,6 @@ impl VoiceDriver {
         let cut = (self.activity.speech_scheduler.speech(speech))
             .is_none_or(|s| s.interrupted() || s.done());
         let record = self.session.chat_ctx.agent_chat_ctx();
-        let instructions = self.activity.instructions.render(Some(Modality::Audio));
         let Some(reply) = self.activity.tools.replies.get_mut(&speech) else { return };
         reply.request = Some(request);
         reply.acting = false;
@@ -797,26 +803,20 @@ impl VoiceDriver {
             .filter(|i| !matches!(i, ChatItem::Message(m) if m.role == Role::Assistant))
             .cloned()
             .collect();
-        let mut plan = reply.plan.clone();
+        let (mut plan, realtime) = (reply.plan.clone(), reply.realtime);
         if !plan.pending_outputs.is_empty()
             && let Some(presentation) = self.session.experts.follow_up_presentation(speech)
         {
             plan.pending_outputs = presentation.output_ids();
-            plan.turn_instructions = Self::presentation_instructions(
-                &self.session.chat_ctx,
-                presentation,
-                reply.realtime,
-            );
+            plan.turn_instructions = self.presentation_instructions(&presentation, realtime);
         }
         let added: Vec<ToolSpec> =
             tools.into_iter().filter(|t| plan.tools.iter().all(|o| o.name != t.name)).collect();
         plan.tools.extend(added);
-        let wall = self.step.wall();
+        let request = self.plan_reply(&plan, Some(&tool_choice), &pending);
+        let Some(reply) = self.activity.tools.replies.get_mut(&speech) else { return };
         let next = NextReply {
-            planned: PlannedReply {
-                request: plan.plan_pending(&record, &instructions, &pending, wall),
-                tool_choice: Some(tool_choice),
-            },
+            planned: PlannedReply { request, tool_choice: Some(tool_choice) },
             message_id,
             previous_user_metrics: reply.previous_user_metrics.take(),
         };

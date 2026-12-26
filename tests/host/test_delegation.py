@@ -32,6 +32,7 @@ from tests.fakes import (
     FakeVAD,
     Hang,
     last_input,
+    to_present,
     tool_call,
     until,
 )
@@ -289,10 +290,7 @@ async def test_a_voice_side_question_leaves_the_remote_input_open_until_the_pers
             ):
                 return tool_call("coverage_expert", request="Friday, please.")
             return "I'll pass that on."
-        if any(
-            item.type == "function_call_output" and "Which date?" in item.output
-            for item in history.items
-        ):
+        if any(task.get("question") == "Which date?" for task in to_present(history)):
             return "Which date?"
         if any(item.type == "function_call" for item in history.items):
             return "I'm checking."
@@ -419,10 +417,7 @@ async def test_interrupting_voice_input_routing_keeps_the_remote_request_open(pe
     detector = Hang()
 
     def reply(history: ChatContext) -> str | FunctionToolCall:
-        if any(
-            item.type == "function_call_output" and "Which date?" in item.output
-            for item in history.items
-        ):
+        if any(task.get("question") == "Which date?" for task in to_present(history)):
             return "Which date?"
         if any(item.type == "function_call" for item in history.items):
             return "I'm checking."
@@ -506,10 +501,7 @@ async def test_a_voice_task_keeps_its_answer_out_of_an_earlier_remote_question(p
             return "I'll call on Friday."
         if human == "Call me":
             return tool_call("arrange_callback")
-        if any(
-            item.type == "function_call_output" and "Which date?" in item.output
-            for item in history.items
-        ):
+        if any(task.get("question") == "Which date?" for task in to_present(history)):
             return "Which date?"
         if any(item.type == "function_call" for item in history.items):
             return "I'm checking."

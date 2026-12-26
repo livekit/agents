@@ -15,7 +15,16 @@ from livekit.agents.llm import ChatContext, FunctionToolCall
 from livekit.agents.storage import ContextStore, SQLiteStorage, Thread
 from livekit.agents.storage.session_state import RemoteAgentState, RemoteContextState, RemoteTask
 from livekit.agents.voice.events import CloseEvent
-from tests.fakes import FakeAudioOutput, FakeLLM, FakeTTS, Hang, Reply, tool_call, until
+from tests.fakes import (
+    FakeAudioOutput,
+    FakeLLM,
+    FakeTTS,
+    Hang,
+    Reply,
+    to_present,
+    tool_call,
+    until,
+)
 from tests.host.a2a_peer import Peer
 
 pytest_plugins = ["tests.host.a2a_peer"]
@@ -84,12 +93,7 @@ async def test_a_voice_question_is_presented_only_after_its_audio_reaches_the_pe
 
     def frontend(history: ChatContext) -> Reply:
         nonlocal questions
-        if any(
-            item.type == "function_call_output"
-            and item.output.startswith("[To present] ")
-            and "Which date?" in item.output
-            for item in history.items
-        ):
+        if any(task.get("question") == "Which date?" for task in to_present(history)):
             questions += 1
             return "Which date?" if questions == 1 else [retry, "Which date?"]
         if any(item.type == "function_call" for item in history.items):

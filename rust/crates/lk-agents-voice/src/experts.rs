@@ -20,7 +20,7 @@ pub struct ExpertTool {
     key: ExpertKey,
     /// A saved remote ID cannot restore the authority of a live tool.
     #[serde(skip)]
-    remote_scope: Option<u64>,
+    pub(crate) remote_scope: Option<u64>,
     /// Used to select a newly detached call from the current installed model tools.
     pub name: String,
 }
@@ -50,14 +50,18 @@ pub struct Floor<'a> {
     pub task: bool,
 }
 
-impl Floor<'_> {
+impl<'a> Floor<'a> {
     fn reaches(&self, tool: &ExpertTool) -> bool {
+        self.installed(tool).is_some()
+    }
+
+    /// The active agent's tool for the work `tool` started: its name can differ.
+    pub(crate) fn installed(&self, tool: &ExpertTool) -> Option<&'a ExpertTool> {
         // Restored events can still be presented by ID. Only live scopes can send a reply.
-        !self.task
-            && self.tools.iter().any(|candidate| {
-                candidate.key == tool.key
-                    && (tool.remote_scope.is_none() || candidate.remote_scope == tool.remote_scope)
-            })
+        self.tools.iter().filter(|_| !self.task).find(|candidate| {
+            candidate.key == tool.key
+                && (tool.remote_scope.is_none() || candidate.remote_scope == tool.remote_scope)
+        })
     }
 }
 
@@ -83,6 +87,18 @@ pub struct Question {
 pub struct Resolution {
     pub output_id: String,
     pub outcome: ToolOutcome,
+}
+
+/// A delegation that has not ended, as the frontend's next request reads it.
+#[derive(Debug, PartialEq)]
+pub(crate) struct OpenTask<'a> {
+    pub tool: &'a ExpertTool,
+    /// Known here once the task has asked something.
+    pub task_id: Option<&'a str>,
+    /// What the work waits for, and whether the person was asked. `None` while it runs.
+    pub question: Option<(&'a str, bool)>,
+    /// The message that put the question to the person.
+    pub spoken: Option<&'a str>,
 }
 
 /// The most questions the person hears before their next turn: five waiting questions are not
@@ -146,7 +162,7 @@ struct Delegation {
     requests: BTreeMap<String, Option<InputRequestRef>>,
     /// The latest live input occurrence. Older requests retain only receipt provenance.
     waiting: Option<String>,
-    /// The originating call's pending output is on the record: its outcome can replace it.
+    /// The call's pending output, not a placeholder, is on the record: its outcome can replace it.
     recorded: bool,
     /// Preserve the original running fact while a question occupies the output.
     #[serde(default)]
@@ -320,6 +336,30 @@ impl Experts {
     /// The call's delegation is open and unresolved.
     pub fn owns(&self, output_id: &str) -> bool {
         self.delegations.get(output_id).is_some_and(|d| !d.settled)
+    }
+
+    /// The open delegation behind this output, if the active agent can reach it. A question
+    /// whose answer is held or on its way is no longer open, although it still waits natively.
+    pub(crate) fn open_task(&self, output_id: &str, floor: Floor<'_>) -> Option<OpenTask<'_>> {
+        let d = self.delegations.get(output_id).filter(|d| !d.settled && floor.reaches(&d.tool))?;
+        let asked = self.asked.get(output_id);
+        let spoken = asked.and_then(|a| a.spoken.as_deref()).map(|message| message.id.as_str());
+        let asked = asked.map(|a| (a.question.as_str(), !a.suspended || spoken.is_some()));
+        let queued = || {
+            self.queue.iter().find_map(|q| match &q.event {
+                ExpertInboxEvent::Question { question, .. } if q.output_id == output_id => {
+                    Some((question.as_str(), false))
+                }
+                _ => None,
+            })
+        };
+        let task_id = d.requests.values().flatten().find_map(InputRequestRef::remote);
+        Some(OpenTask {
+            tool: &d.tool,
+            spoken,
+            task_id: task_id.map(|(_, task, _)| task.task_id.as_str()),
+            question: asked.or_else(queued),
+        })
     }
 
     /// The remote task that asked this question, as its native occurrence names it.
@@ -540,21 +580,20 @@ impl Experts {
         self.pass();
         let awaiting = self.awaiting_person();
         let reaches = |output_id: &str| floor.reaches(&self.delegations[output_id].tool);
+        let recorded = |q: &Queued| self.delegations[&q.output_id].recorded;
+        let can_retry = |q: &Queued| self.can_retry_audio(&q.output_id);
         let eligible = |q: &Queued| {
             reaches(&q.output_id)
                 && match &q.event {
-                    ExpertInboxEvent::Outcome(_) => {
-                        self.delegations[&q.output_id].recorded
-                            && self.can_retry_audio(&q.output_id)
-                    }
-                    ExpertInboxEvent::Exact { .. } => self.delegations[&q.output_id].recorded,
+                    ExpertInboxEvent::Outcome(_) => recorded(q) && can_retry(q),
+                    ExpertInboxEvent::Exact { .. } => recorded(q),
                     ExpertInboxEvent::Question { passed, verbatim, .. } => {
-                        (*verbatim || self.delegations[&q.output_id].recorded)
-                            && self.can_retry_audio(&q.output_id)
+                        (*verbatim || recorded(q))
+                            && can_retry(q)
                             && self.due(*passed)
                             && self.can_ask(&q.output_id, *verbatim, &awaiting)
                     }
-                    ExpertInboxEvent::Progress(_) => awaiting.is_empty(),
+                    ExpertInboxEvent::Progress(_) => recorded(q) && awaiting.is_empty(),
                 }
         };
         let reoffer = awaiting.is_empty()
@@ -826,6 +865,7 @@ impl Experts {
             match queued.event {
                 ExpertInboxEvent::Progress(text)
                     if !behind.contains(&queued.output_id)
+                        && self.delegations[&queued.output_id].recorded
                         && floor.reaches(&self.delegations[&queued.output_id].tool) =>
                 {
                     updates.push(Update { output_id: queued.output_id, text });
@@ -1110,12 +1150,12 @@ impl Experts {
     pub(crate) fn follow_up_presentation(
         &mut self,
         speech: SpeechId,
-    ) -> Option<&PendingPresentation> {
+    ) -> Option<PendingPresentation> {
         let pending = self.presentations.get_mut(&speech)?;
         pending
             .questions
             .retain(|q| self.asked.get(&q.output_id).is_some_and(|a| a.request_id == q.request_id));
-        Some(pending)
+        Some(pending.clone())
     }
 
     /// A completed status update is not evidence that the person heard a question.
