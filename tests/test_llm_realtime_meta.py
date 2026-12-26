@@ -16,6 +16,7 @@ from typing import Annotated, Any, Literal, cast
 from urllib.parse import parse_qs, urlparse
 
 import aiohttp
+import jsonschema
 import pytest
 from multidict import CIMultiDict, CIMultiDictProxy
 from pydantic import BaseModel, Field
@@ -771,19 +772,44 @@ def test_schema_flattens_one_of_discriminated_unions() -> None:
     params = tools[0]["parameters"]
     assert "oneOf" in params["properties"]["pet"]
 
-    assert proto.sanitize_schema(params) == {
+    advertised = proto.sanitize_schema(params)
+    assert advertised == {
         "type": "object",
         "properties": {
             "pet": {
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["cat"]},
+                    "kind": {"type": "string", "enum": ["cat", "dog"]},
                     "lives": {"type": "integer"},
+                    "barks": {"type": "integer"},
                 },
-                "required": ["kind", "lives"],
+                "required": ["kind"],
             },
         },
         "required": ["pet"],
+    }
+    jsonschema.validate({"pet": {"kind": "cat", "lives": 9}}, advertised)
+    jsonschema.validate({"pet": {"kind": "dog", "barks": 3}}, advertised)
+
+
+def test_schema_preserves_shared_properties_with_one_of_required_constraints() -> None:
+    schema = {
+        "properties": {
+            "email": {"type": "string"},
+            "phone": {"type": "string"},
+        },
+        "oneOf": [
+            {"required": ["email"]},
+            {"required": ["phone"]},
+        ],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "object",
+        "properties": {
+            "email": {"type": "string"},
+            "phone": {"type": "string"},
+        },
     }
 
 

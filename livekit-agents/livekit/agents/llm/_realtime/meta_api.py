@@ -113,15 +113,77 @@ def _resolve_ref(schema: dict[str, Any], defs: dict[str, Any], depth: int) -> di
     return None
 
 
+def _merge_property_schemas(first: Any, second: Any) -> Any:
+    """Combine one property's schema from two object variants of a union."""
+    if not isinstance(first, dict) or not isinstance(second, dict):
+        return first
+
+    def literal_values(schema: dict[str, Any]) -> list[Any] | None:
+        if isinstance(schema.get("enum"), list):
+            return schema["enum"]
+        if "const" in schema:
+            return [schema["const"]]
+        return None
+
+    first_values, second_values = literal_values(first), literal_values(second)
+    if (
+        first_values is not None
+        and second_values is not None
+        and first.get("type") == second.get("type")
+    ):
+        merged = dict(first)
+        merged.pop("const", None)
+        merged["enum"] = list(dict.fromkeys([*first_values, *second_values]))
+        return merged
+    return first
+
+
+def _merge_union_objects(
+    schema: dict[str, Any], options: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Merge object variants into one schema the server accepts.
+
+    Per-variant requirements stay with Pydantic validation; only fields every variant
+    requires are promoted to the merged schema.
+    """
+    object_options = [
+        o for o in options if o.get("type") == "object" or isinstance(o.get("properties"), dict)
+    ]
+    if not object_options and not isinstance(schema.get("properties"), dict):
+        return None
+
+    properties: dict[str, Any] = dict(schema.get("properties") or {})
+    required_sets: list[set[str]] = []
+    for option in options:
+        required = option.get("required")
+        required_sets.append(set(required) if isinstance(required, list) else set())
+        for name, prop_schema in (option.get("properties") or {}).items():
+            if name in properties:
+                properties[name] = _merge_property_schemas(properties[name], prop_schema)
+            else:
+                properties[name] = prop_schema
+
+    merged: dict[str, Any] = {"type": "object"}
+    if isinstance(schema.get("description"), str):
+        merged["description"] = schema["description"]
+    merged["properties"] = properties
+    required = set.intersection(*required_sets) if required_sets else set()
+    if isinstance(schema.get("required"), list):
+        required.update(schema["required"])
+    if required:
+        merged["required"] = [name for name in properties if name in required]
+    return merged
+
+
 def sanitize_schema(
     schema: dict[str, Any] | None, depth: int = 0, defs: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """Reduce a JSON Schema to the subset the server accepts.
 
     Framework schemas carry keys such as ``title``, ``default``, ``additionalProperties`` and
-    ``anyOf``/``oneOf`` (for ``Optional[...]`` and unions) that would fail the handshake. Local
-    ``$ref``s, which pydantic uses for nested models and enums, are inlined from the root's
-    ``$defs``.
+    ``anyOf``/``oneOf`` (for ``Optional[...]`` and object unions) that would fail the
+    handshake. Local ``$ref``s, which pydantic uses for nested models and enums, are inlined
+    from the root's ``$defs``.
     """
     schema = dict(schema or {"type": "object"})
     if defs is None:
@@ -131,14 +193,27 @@ def sanitize_schema(
                 defs.update(schema[key])
     if (resolved := _resolve_ref(schema, defs, depth)) is not None:
         schema = resolved
-    union = schema.get("anyOf", schema.get("oneOf"))
-    if isinstance(union, list) and "type" not in schema:
-        options = [o for o in union if isinstance(o, dict) and o.get("type") != "null"]
-        merged = dict(options[0]) if options else {"type": "string"}
-        if (resolved := _resolve_ref(merged, defs, depth)) is not None:
-            merged = resolved
-        if "description" in schema:
-            merged.setdefault("description", schema["description"])
+    union_key = (
+        "anyOf"
+        if isinstance(schema.get("anyOf"), list)
+        else "oneOf"
+        if isinstance(schema.get("oneOf"), list)
+        else None
+    )
+    if union_key is not None and "type" not in schema:
+        options: list[dict[str, Any]] = []
+        for option in schema[union_key]:
+            if not isinstance(option, dict) or option.get("type") == "null":
+                continue
+            resolved_option = _resolve_ref(option, defs, depth)
+            options.append(resolved_option if resolved_option is not None else option)
+        merged = _merge_union_objects(schema, options) if options else None
+        if merged is None:
+            merged = dict(options[0]) if options else {"type": "string"}
+            if (resolved := _resolve_ref(merged, defs, depth)) is not None:
+                merged = resolved
+            if "description" in schema:
+                merged.setdefault("description", schema["description"])
         schema = merged
     schema_type = schema.get("type")
     if isinstance(schema_type, list):
