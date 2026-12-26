@@ -163,18 +163,13 @@ impl Turn {
                 return Ok(Some(Completion::Event(HandlerEvent::Managed(Box::new(report)))));
             }
             Some(Read::Output(output)) => {
-                let event = match *output {
-                    Ok(output) => self.handler_output(output)?,
-                    Err(error) => HandlerEvent::Output(Box::new(
-                        lk_agents_core::a2a::live_handler_error(error)?,
-                    )),
-                };
-                let HandlerEvent::Output(output) = event else {
-                    unreachable!("handler_output returns its classified output")
+                let output = match *output {
+                    Ok(output) => HandlerOutput::try_from(output)?,
+                    Err(error) => lk_agents_core::a2a::live_handler_error(error)?,
                 };
                 return Ok(Some(Completion::Event(HandlerEvent::LiveOutput {
                     request_id: id,
-                    output,
+                    output: Box::new(output),
                 })));
             }
             None => {

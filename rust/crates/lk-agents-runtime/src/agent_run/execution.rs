@@ -159,6 +159,13 @@ impl Execution {
         }
         (event, serialized)
     }
+    /// A shared text driver can run several requests. Its task's log scope belongs to the
+    /// opener, while each effect and the tasks it starts belong to the invocation.
+    pub(crate) async fn execute_scoped(&mut self, effect: AgentRunEffect) -> Option<RunUpdate> {
+        let scope = crate::net::task::LogScope::of(&self.cx);
+        crate::net::task::in_log_scope(scope, self.execute(effect)).await
+    }
+
     pub(crate) async fn execute(&mut self, effect: AgentRunEffect) -> Option<RunUpdate> {
         match effect {
             // A direct run opens on its message: it plans and decides its own steps.

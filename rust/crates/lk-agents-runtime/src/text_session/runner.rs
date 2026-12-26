@@ -298,7 +298,7 @@ impl TextSessionRunner for Runner {
     }
 
     fn run(&self, request: TextSessionRequest) -> Result<Updates, Invalid> {
-        self.run_with_output(request, None, None)
+        self.run_with_output(request, None, &crate::telemetry::Cx::NONE)
     }
 
     fn run_stream(
@@ -308,13 +308,13 @@ impl TextSessionRunner for Runner {
         resources: Arc<Self::Resources>,
         cx: crate::telemetry::Cx,
     ) -> Result<(), Invalid> {
-        // The run's entry: its thread is decided here, and its log scope mirrors it.
-        let thread = resources.run_thread(&cx);
-        let scope = crate::net::task::LogScope::new(thread.as_deref(), None);
+        // The run's entry: its thread and channel are decided here, and its log scope mirrors
+        // them.
+        let run = resources.run_cx(&cx);
+        let scope = crate::net::task::LogScope::of(&run);
         crate::net::task::starting_in_log_scope(scope, || {
             stream.bind(resources, || {
-                let updates =
-                    self.run_with_output(request, Some(stream.output()), thread.as_deref())?;
+                let updates = self.run_with_output(request, Some(stream.output()), &run)?;
                 let control =
                     self.control.lock().as_ref().cloned().expect("started session owns control");
                 Ok(Box::new(crate::run_stream::input::Session {
@@ -398,7 +398,7 @@ impl Runner {
         &self,
         request: TextSessionRequest,
         fallback: Option<crate::agent_run::output::Target>,
-        thread: Option<&str>,
+        run: &crate::telemetry::Cx,
     ) -> Result<Updates, Invalid> {
         let output =
             request.output.clone().map(crate::agent_run::output::Target::Handler).or(fallback);
@@ -414,14 +414,16 @@ impl Runner {
             .transpose()
             .map_err(|error| Invalid(error.to_string()))?
             .flatten();
+        // What the turn's runs record under: a live turn's own, on a session another started.
+        let cx = self.tracer.root().in_request(run);
         let (updates, control) = if let Some(active) = active {
             let port =
                 (active.as_ref() as &dyn std::any::Any).downcast_ref::<CommandPort>().ok_or_else(
                     || Invalid("the live binding has a different native execution owner".into()),
                 )?;
-            live::attach(port, request, agents, self.clock.clone(), output)?
+            live::attach(port, request, agents, self.clock.clone(), output, cx)?
         } else {
-            start(self, spawner, agents, request, output, thread)?
+            start(self, spawner, agents, request, output, cx)?
         };
         *current = Some(control);
         Ok(updates)
@@ -434,7 +436,7 @@ fn start(
     agents: BTreeMap<String, TextSessionAgent>,
     request: TextSessionRequest,
     output_target: Option<crate::agent_run::output::Target>,
-    thread: Option<&str>,
+    cx: crate::telemetry::Cx,
 ) -> Result<(Updates, Control), Invalid> {
     let clock = runner.clock.clone();
     let ChatItem::Message(message) = request.message.clone() else {
@@ -530,6 +532,7 @@ fn start(
             (
                 origin.request_id.clone(),
                 live::LiveRequest {
+                    cx: cx.clone(),
                     output: output_target.clone(),
                     request: request.clone(),
                     agents: agents.clone(),
@@ -567,7 +570,7 @@ fn start(
         agents,
         request,
         clock: clock.clone(),
-        cx: runner.tracer.root().with_thread(thread),
+        cx,
         spawner: spawner.clone(),
         events_tx,
         progress: progress.clone(),

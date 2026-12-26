@@ -544,22 +544,22 @@ fn copy_in_span<'py>(
     let ctx = access::Context::copy(ctx)?.call0()?;
     // A call under no span and no thread (`Cx::NONE`, per item) activates nothing: its copy
     // keeps the scope it was captured in.
-    if span.is_some() || scope.thread.is_some() {
+    if span.is_some() || scope.thread.is_some() || scope.channel.is_some() {
         let activate = telemetry_hook(py, &ACTIVATE, access::TelemetryModule::_activate)?;
         let span = span
             .map(|span| crate::generated::records::telemetry::span_context_to_py(py, span))
             .transpose()?;
-        let (thread, job_id) = (scope.thread.as_deref(), scope.job_id.as_deref());
-        access::Context::run(&ctx)?.call1((activate, span, thread, job_id))?;
+        let fields = (scope.thread.as_deref(), scope.channel.as_deref(), scope.job_id.as_deref());
+        access::Context::run(&ctx)?.call1((activate, span, fields.0, fields.1, fields.2))?;
     }
     Ok(ctx)
 }
 
-/// What a host call made under a `Cx` in `thread` activates: that thread, and the job the
-/// calling task logs for.
-pub(crate) fn activation(thread: Option<&str>) -> LogScope {
+/// What a host call made under `cx` activates: its thread and channel, and the job the calling
+/// task logs for.
+pub(crate) fn activation(cx: &telemetry::Cx) -> LogScope {
     let job_id = lk_agents_runtime::net::task::log_scope().and_then(|scope| scope.job_id);
-    LogScope { thread: thread.map(Arc::from), job_id }
+    LogScope { job_id, ..LogScope::of(cx) }
 }
 
 /// What an entered host call returned, and the `(loop, contextvars.Context)` it ran in.
@@ -624,10 +624,13 @@ fn current_log_scope(py: Python<'_>) -> LogScope {
     let read = || {
         let current =
             telemetry_hook(py, &CURRENT_LOG_SCOPE, access::TelemetryModule::_current_log_scope)?;
-        current.call0()?.extract::<(Option<String>, Option<String>)>()
+        current.call0()?.extract::<(Option<String>, Option<String>, Option<String>)>()
     };
-    let (thread, job_id) = read().unwrap_or_default();
-    LogScope::new(thread.as_deref(), job_id.as_deref())
+    let (thread, channel, job_id) = read().unwrap_or_default();
+    LogScope {
+        channel: channel.map(Arc::from),
+        ..LogScope::new(thread.as_deref(), job_id.as_deref())
+    }
 }
 
 /// A synchronous `_core` call, run without the GIL in its caller's log scope: a task it spawns
@@ -674,12 +677,11 @@ impl HostEntry for Entry {
     fn enter(
         &self,
         context: &HostRef,
-        span: Option<telemetry::record::SpanContext>,
-        thread: Option<&str>,
+        cx: &telemetry::Cx,
         call: HostCall,
     ) -> BoxFuture<'static, PyResult<Called>> {
         let context = context.clone();
-        let scope = activation(thread);
+        let (span, scope) = (cx.span(), activation(cx));
         Box::pin(async move {
             let (mut started, ran_in) = start_call(&context, span, &scope, call)?;
             let value = started.settled().await?;
@@ -690,13 +692,12 @@ impl HostEntry for Entry {
     fn enter_cancellable(
         &self,
         context: &HostRef,
-        span: Option<telemetry::record::SpanContext>,
-        thread: Option<&str>,
+        cx: &telemetry::Cx,
         call: HostCall,
         cancel: Arc<dyn lk_agents_abi::invoke::Cancellation>,
     ) -> BoxFuture<'static, PyResult<Called>> {
         let context = context.clone();
-        let scope = activation(thread);
+        let (span, scope) = (cx.span(), activation(cx));
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(pyo3::exceptions::asyncio::CancelledError::new_err(()));
@@ -742,7 +743,7 @@ pub fn entry_cx() -> PyResult<telemetry::Cx> {
     })?;
     // The scope's job is a log field: only a started job's own run records for it.
     let cx = lk_agents_runtime::telemetry::tracer().root().continuing(caller).with_job(job);
-    Ok(cx.with_thread(scope.thread.as_deref()))
+    Ok(cx.with_thread(scope.thread.as_deref()).with_channel(scope.channel.as_deref()))
 }
 
 /// The job of the calling context: its `JobContext`'s run, once that run started its trace.

@@ -283,7 +283,10 @@ impl Turn {
         task_id: Option<String>,
     ) -> Result<TurnResult, StorageError> {
         // The turn's entry: its thread is its own, over any its caller runs in.
-        let scope = crate::net::task::LogScope::new(Some(self.thread.id()), None);
+        // Its channel is its message's: a delegation's, the one the message names, else `a2a`.
+        let channel = lk_agents_core::a2a::policy::channel_of(&message);
+        let turn = telemetry::Cx::NONE.with_thread(Some(self.thread.id()));
+        let scope = crate::net::task::LogScope::of(&turn.with_channel(Some(&channel)));
         crate::net::task::in_log_scope(scope, self.run_turn(message, task_id)).await
     }
 
@@ -598,6 +601,8 @@ impl Turn {
             .flatten();
         let run = call.run()?;
         let lease = run.lease().cloned();
+        // A batch's handler is on its last message's channel, a live handler on its own's.
+        let channel = handle.batch.last().map(|message| message.channel.clone());
         let ctx = TurnContext {
             thread_id: self.thread.id().to_owned(),
             context_scope_id: handle.context_scope_id,
@@ -618,6 +623,7 @@ impl Turn {
             lease.check()?;
         }
         let cx = telemetry::Cx::NONE.continuing(self.span).with_thread(Some(self.thread.id()));
+        let cx = cx.with_channel(channel.as_deref());
         let policy = handle.policy;
         let id = host_ctx.message.id().to_owned();
         call.handlers.insert(
@@ -719,24 +725,14 @@ impl Turn {
                     }
                 }
                 Some(Read::Output(output)) => {
-                    return self.handler_output((*output).map_err(host_error)?);
+                    let out = HandlerOutput::try_from((*output).map_err(host_error)?)?;
+                    return Ok(HandlerEvent::Output(Box::new(out)));
                 }
                 None => {
                     return Err(StorageError::Invalid("the handler already returned".into()));
                 }
             }
         }
-    }
-
-    fn handler_output(
-        &self,
-        output: lk_agents_abi::a2a::turn::HandlerOutput,
-    ) -> Result<HandlerEvent, StorageError> {
-        let out = HandlerOutput::try_from(output)?;
-        if let Some(err) = &out.error {
-            log::error!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(); "the a2a_session handler raised; the task fails: {err}");
-        }
-        Ok(HandlerEvent::Output(Box::new(out)))
     }
 
     /// Closes the handler, if one is open: a running one is cancelled and its cleanup awaited

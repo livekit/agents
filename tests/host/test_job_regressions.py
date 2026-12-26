@@ -59,7 +59,9 @@ async def test_job_logs_carry_only_the_resolved_thread(
 
     async def entrypoint(ctx: JobContext) -> None:
         logging.getLogger("app").warning("plain")
-        logging.getLogger("app").warning("inside job", extra={"lk.thread_id": "AT_requested"})
+        logging.getLogger("app").warning(
+            "inside job", extra={"lk.thread_id": "AT_requested", "lk.channel": "stale"}
+        )
         ctx.shutdown("done")
 
     job = agent.Job(id="AJ_logs", room=models.Room(name="logs"), thread_id=thread_id)
@@ -75,11 +77,13 @@ async def test_job_logs_carry_only_the_resolved_thread(
     [logged] = [json.loads(line) for line in output.getvalue().splitlines() if "plain" in line]
     assert "thread_id" not in logged
     assert logged.get("lk.thread_id") == (thread_id if resolved else None)
+    assert logged["lk.channel"] == "voice"
     plain, inside, outside = [r for r in caplog.records if r.name == "app"]
     assert getattr(plain, "lk.thread_id", None) == (thread_id if resolved else None)
     # The SDK owns the key once it has a thread; without one it leaves a caller's value alone.
     assert getattr(inside, "lk.thread_id") == (thread_id if resolved else "AT_requested")
-    assert not hasattr(outside, "lk.thread_id")
+    assert getattr(inside, "lk.channel") == "voice"
+    assert not hasattr(outside, "lk.thread_id") and not hasattr(outside, "lk.channel")
 
 
 async def test_an_unresolved_call_thread_warns_with_the_requested_id(
@@ -572,7 +576,9 @@ async def test_a_process_jobs_log_lines_and_spans_carry_its_thread_and_job(
         [logged] = [line for line in lines if message in line.get("message", "")]
         assert logged.get("job_id") == "AJ_process", message
         assert logged.get("lk.thread_id") == thread_id, message
+        assert logged.get("lk.channel") == "voice", message
     [session] = [span for span in spans if span["name"] == "agent_session"]
     fields = {a["key"]: a["value"] for a in session["attributes"]}  # type: ignore[union-attr]
     assert fields["job_id"] == {"stringValue": "AJ_process"}
     assert fields["lk.thread_id"] == {"stringValue": thread_id}
+    assert fields["lk.channel"] == {"stringValue": "voice"}

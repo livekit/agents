@@ -132,19 +132,41 @@ pub fn with_host_context<R>(context: HostRef, f: impl FnOnce() -> R) -> R {
 pub struct LogScope {
     /// `lk.thread_id`: the conversation thread the operation's entry resolved.
     pub thread: Option<Arc<str>>,
+    /// `lk.channel`: the channel the operation's request arrived on.
+    pub channel: Option<Arc<str>>,
     /// `job_id`: the job the operation runs in.
     pub job_id: Option<Arc<str>>,
 }
 
 impl LogScope {
     pub fn new(thread: Option<&str>, job_id: Option<&str>) -> Self {
-        LogScope { thread: thread.map(Arc::from), job_id: job_id.map(Arc::from) }
+        LogScope { thread: thread.map(Arc::from), channel: None, job_id: job_id.map(Arc::from) }
+    }
+
+    /// Mirror the thread and channel of `cx`. Resource opening inherits the caller’s log
+    /// scope, and shared toolset hooks use that scope without retaining the caller’s span.
+    pub fn of(cx: &lk_agents_abi::telemetry::Cx) -> Self {
+        LogScope {
+            thread: cx.thread().map(Arc::from),
+            channel: cx.channel().map(Arc::from),
+            job_id: None,
+        }
+    }
+
+    /// The same scope, logging for the job `job_id`.
+    pub fn with_job(mut self, job_id: Option<&str>) -> Self {
+        self.job_id = job_id.map(Arc::from);
+        self
     }
 
     /// This scope inside the current task's: a field it leaves unset keeps the outer value.
     fn nested(self) -> LogScope {
         let outer = log_scope().unwrap_or_default();
-        LogScope { thread: self.thread.or(outer.thread), job_id: self.job_id.or(outer.job_id) }
+        LogScope {
+            thread: self.thread.or(outer.thread),
+            channel: self.channel.or(outer.channel),
+            job_id: self.job_id.or(outer.job_id),
+        }
     }
 }
 
@@ -655,6 +677,17 @@ mod tests {
             in_log_scope(LogScope::new(Some("AT_store"), None), async { log_scope() }).await
         });
         assert_eq!(run.await, Some(LogScope::new(Some("AT_store"), Some("AJ_1"))));
+
+        // A scope mirrors its `Cx`; one that names only a channel keeps the outer thread.
+        let cx = lk_agents_abi::telemetry::Cx::NONE.with_channel(Some("sms"));
+        let turn = in_log_scope(LogScope::new(Some("AT_turn"), None), async move {
+            in_log_scope(LogScope::of(&cx), async { log_scope() }).await
+        });
+        let turn = turn.await.unwrap();
+        assert_eq!(
+            (turn.thread.as_deref(), turn.channel.as_deref()),
+            (Some("AT_turn"), Some("sms"))
+        );
 
         let call = LogScope::new(Some("AT_call"), None);
         let from_call =

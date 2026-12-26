@@ -42,7 +42,7 @@ from ._generated.public_job import *  # noqa: F403
 from ._generated.telemetry import ReportJob, SessionReport as SessionReport
 from ._generated.types import ATTRIBUTE_SIMULATOR_DISPATCH
 from .http import client as http_client
-from .log import _add_thread, logger
+from .log import _add_log_scope, logger
 from .types import NotGivenOr
 from .utils import is_given, wait_for_participant
 from .version import __version__
@@ -164,9 +164,13 @@ class _ContextLogFieldsFilter(logging.Filter):
                 if ctx != self.job_ctx:
                     return True
 
-        # The job's thread also covers the core's lines, which its own thread forwards.
+        # The job's thread and channel also cover the core's lines, which its own thread forwards.
         thread = self.job_ctx._thread
-        _add_thread(record, thread.id if thread is not None else None)
+        _add_log_scope(
+            record,
+            fallback_thread=thread.id if thread is not None else None,
+            fallback_channel=self.job_ctx._channel,
+        )
 
         for key, value in self.job_ctx._log_fields.items():
             if not hasattr(record, key):
@@ -206,6 +210,8 @@ class JobContext:
         self._handlers_with_filter: list[logging.Handler] = []
 
         self._thread: Thread | None = None
+        # The channel the core decided for the job as it started: its dispatch's, else `voice`.
+        self._channel: str | None = None
         self._store: ContextStore | None = None
 
         self._simulation_end_fnc: Callable[[SimulationContext], Any] | None = None
