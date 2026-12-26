@@ -1,0 +1,50 @@
+rust/crates/lk-agents-runtime/src/a2a/door/stream.rs
+  s_61ae96d19b0c86::t_e6108a1d8487ea 14,45-47,49,54-55,72,78,86-87,133-140,142-144,147-154,162-163,177,179,198-207,257,265,273-274,277,280-281,288,294,301,308-318,320-328,330,332,344,352,386-388,390,394-396,398-399,507
+  s_61ae96d19b0c86::t_2d00ed521c8848 79,111-116,261-263,286-287,319,397
+  s_61ae96d19b0c86::t_13da2c4a0ee813 44,80-85,95-96,145-146,155-161,220,255-256,258-260,264,266-272,275,278-279,282-285,289-293,295-300,329,331,389,391-393,451,456,505-506
+rust/crates/lk-agents-core/src/a2a/task/machine/live.rs
+  s_61ae96d19b0c86::t_e6108a1d8487ea 309-312,317,320
+  s_61ae96d19b0c86::t_ee084fa5eea96d 313-316
+rust/crates/lk-agents-core/src/a2a/wire.rs
+  s_61ae96d19b0c86::t_e6108a1d8487ea 292-301,306-308,313-318,322
+rust/crates/lk-agents-runtime/src/a2a/door/stream_tests.rs
+  s_61ae96d19b0c86::t_2d00ed521c8848 432-462
+  s_61ae96d19b0c86::t_e6108a1d8487ea 323-328,331-335,337,339,341-342,345,348-355,358-396,399-409,411,413-431
+  s_61ae96d19b0c86::t_d52ff56e9ee558 329-330,336,338,340,343-344,346-347,356-357,397-398,410,412
+rust/crates/lk-agents-runtime/src/a2a/door/mod.rs
+  s_61ae96d19b0c86::t_e6108a1d8487ea 68,111,229,231-232,292,297,311,316,323,604,662-665,669,678-682,702
+  s_61ae96d19b0c86::t_f6bb3e3e420b53 683,706-708,713
+rust/crates/lk-agents-runtime/src/a2a/mod.rs
+  s_61ae96d19b0c86::t_e6108a1d8487ea 461-464,466-476
+  s_61ae96d19b0c86::t_68c29927d0da0c 465,629-635,637-641
+rust/crates/lk-agents-core/src/a2a/outcome.rs
+  s_61ae96d19b0c86::t_18512b464c8a30 162-163,228,387,398-399,576,726
+rust/crates/lk-agents-core/src/a2a/task/machine/live_tests.rs
+  s_61ae96d19b0c86::t_239f696b0e98a3 22,27,231-245
+rust/crates/lk-agents-core/src/a2a/task/machine/mod.rs
+  s_61ae96d19b0c86::t_6b96459f5583b7 185-186,1081
+rust/crates/lk-agents-core/src/a2a/task/machine/turn.rs
+  s_61ae96d19b0c86::t_7ec59f351641cf 39,258,282,298
+rust/crates/lk-agents-runtime/src/a2a/door/door_tests.rs
+  s_61ae96d19b0c86::t_3aa1f2ac4bb0c6 1187-1335
+rust/crates/lk-agents-runtime/src/a2a/handler.rs
+  s_61ae96d19b0c86::t_ecfd160d1f5b5d 300,319-322,380
+rust/crates/lk-agents-runtime/src/a2a/live.rs
+  s_61ae96d19b0c86::t_87f7014ad9f801 144-150,154-156
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0a37637e33b748919f42acccfe5a3752e0d11761",
+  "prompts": {},
+  "sessions": {
+    "s_61ae96d19b0c86": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28ee9-ce34-7c33-9df2-9e2493fcdd7b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Chenghao Mou <chenghao.mou@livekit.io>"
+    }
+  }
+}
