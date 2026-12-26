@@ -365,7 +365,7 @@ fn tts(ws: Arc<FakeWs>) -> GatewayTts {
     tts_on(ws, Arc::new(lk_agents_net::clock::RealClock::new()))
 }
 
-fn tts_on(ws: Arc<FakeWs>, clock: Arc<dyn lk_agents_abi::Clock>) -> GatewayTts {
+fn tts_on(ws: Arc<dyn WsTransport>, clock: Arc<dyn lk_agents_abi::Clock>) -> GatewayTts {
     let spawner = Arc::new(TokioSpawner::new(tokio::runtime::Handle::current()));
     GatewayTts::new(opts(), ws, spawner, clock)
 }
@@ -894,6 +894,133 @@ async fn a_synthesis_stopped_while_opening_closes_its_pooled_connection() {
     assert_eq!(ws.connect_count(), 1);
 }
 
+fn delayed_gateway() -> (GatewayTts, Arc<Shared>) {
+    let shared = Arc::new(Shared {
+        rng: Mutex::new(fastrand::Rng::with_seed(0)),
+        connects: AtomicU32::new(0),
+        first_audio: Mutex::new(Duration::ZERO),
+    });
+    let voice = tts_on(Arc::new(Gateway(shared.clone())), Arc::new(SimClock::new()));
+    (voice, shared)
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_prewarms_and_the_first_synthesis_share_one_handshake() {
+    let (voice, shared) = delayed_gateway();
+    let cx = &lk_agents_abi::telemetry::Cx::NONE;
+    voice.prewarm(cx);
+    voice.prewarm(cx);
+    let mut source = voice.synthesize(cx, &chunk("Hello.")).await.unwrap();
+    assert!(source.next().await.unwrap().unwrap().connection.unwrap().reused);
+    while source.next().await.unwrap().is_some() {}
+    assert!(voice.tasks.wait_empty(&*voice.clock, None).await);
+
+    voice.prewarm(cx);
+    assert!(voice.tasks.wait_empty(&*voice.clock, None).await);
+    assert_eq!(shared.connects.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_waiter_leaves_the_prewarm_for_the_next_synthesis() {
+    let (voice, shared) = delayed_gateway();
+    let cx = &lk_agents_abi::telemetry::Cx::NONE;
+    voice.prewarm(cx);
+    let cancelled = voice.synthesize(cx, &chunk("Cancelled.")).await.unwrap();
+    tokio::time::sleep(CONNECT / 4).await;
+    let deadline = voice.clock.now().saturating_add(CONNECT / 4);
+    assert_eq!(cancelled.close(deadline).await, lk_agents_abi::Closed::Clean);
+    assert_eq!(shared.connects.load(Ordering::SeqCst), 0);
+
+    let mut next = voice.synthesize(cx, &chunk("Next.")).await.unwrap();
+    assert!(next.next().await.unwrap().unwrap().connection.unwrap().reused);
+    while next.next().await.unwrap().is_some() {}
+    assert!(voice.tasks.wait_empty(&*voice.clock, None).await);
+    assert_eq!(shared.connects.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_session_cancels_a_pending_prewarm() {
+    let ws = Arc::new(FakeWs::hanging());
+    let voice = tts_on(ws.clone(), Arc::new(SimClock::new()));
+    let lease = voice.session_lease().unwrap();
+    voice.prewarm(&lk_agents_abi::telemetry::Cx::NONE);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(ws.connect_count(), 1);
+    drop(lease);
+    let deadline = voice.clock.now().saturating_add(Duration::from_millis(100));
+    assert!(voice.tasks.wait_empty(&*voice.clock, Some(deadline)).await);
+}
+
+#[tokio::test]
+async fn a_shared_pool_shrinks_as_sessions_leave() {
+    let ws = Arc::new(FakeWs::new(vec![]).keep_open());
+    let voice = tts(ws.clone());
+    let first = voice.session_lease().unwrap();
+    let second = voice.session_lease().unwrap();
+    let cx = &lk_agents_abi::telemetry::Cx::NONE;
+    let mut a = voice.synthesize(cx, &chunk("One.")).await.unwrap();
+    let mut b = voice.synthesize(cx, &chunk("Two.")).await.unwrap();
+    assert_eq!(until_sent(&ws, 6).await.len(), 6);
+    for _ in 0..2 {
+        ws.feed(text(json!({"type": "output_audio", "audio": pcm(4)})));
+        ws.feed(text(json!({"type": "done"})));
+    }
+    while a.next().await.unwrap().is_some() {}
+    while b.next().await.unwrap().is_some() {}
+    assert!(voice.tasks.wait_empty(&*voice.clock, None).await);
+    assert_eq!((ws.connect_count(), ws.close_count()), (2, 0));
+    drop(first);
+    assert!(voice.tasks.wait_empty(&*voice.clock, None).await);
+    assert_eq!(ws.close_count(), 1);
+    drop(second);
+    assert!(voice.tasks.wait_empty(&*voice.clock, None).await);
+    assert_eq!(ws.close_count(), 2);
+}
+
+#[tokio::test]
+async fn releasing_a_session_lets_an_active_synthesis_finish_without_repooling() {
+    let ws = Arc::new(FakeWs::new(vec![]).keep_open());
+    let voice = tts(ws.clone());
+    let lease = voice.session_lease().unwrap();
+    let mut source =
+        voice.synthesize(&lk_agents_abi::telemetry::Cx::NONE, &chunk("Hi.")).await.unwrap();
+    assert_eq!(until_sent(&ws, 3).await.len(), 3);
+    drop(lease);
+    assert_eq!(ws.close_count(), 0);
+    ws.feed(text(json!({"type": "output_audio", "audio": pcm(4)})));
+    ws.feed(text(json!({"type": "done"})));
+    assert!(source.next().await.unwrap().is_some());
+    while source.next().await.unwrap().is_some() {}
+    assert!(voice.tasks.wait_empty(&*voice.clock, None).await);
+    assert_eq!(ws.close_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_synthesis_cannot_warm_the_next_sessions_pool() {
+    let ws = Arc::new(FakeWs::new(vec![]).keep_open());
+    let voice = tts_on(ws.clone(), Arc::new(SimClock::new()));
+    let cx = &lk_agents_abi::telemetry::Cx::NONE;
+    let first = voice.session_lease().unwrap();
+    let mut old = voice.synthesize(cx, &chunk("First.")).await.unwrap();
+    assert_eq!(until_sent(&ws, 3).await.len(), 3);
+    drop(first);
+    let second = voice.session_lease().unwrap();
+
+    // Leave room in the new pool so its idle limit cannot hide a stale return.
+    ws.feed(text(json!({"type": "output_audio", "audio": pcm(4)})));
+    ws.feed(text(json!({"type": "done"})));
+    assert!(old.next().await.unwrap().is_some());
+    while old.next().await.unwrap().is_some() {}
+    assert_eq!(ws.close_count(), 1);
+
+    voice.prewarm(cx);
+    assert!(voice.tasks.wait_empty(&*voice.clock, None).await);
+    assert_eq!((ws.connect_count(), ws.close_count()), (2, 1));
+    drop(second);
+    assert!(voice.tasks.wait_empty(&*voice.clock, None).await);
+    assert_eq!(ws.close_count(), 2);
+}
+
 /// Refuses its first connection, then serves `inner`.
 struct RefusesFirst {
     attempts: AtomicU32,
@@ -908,32 +1035,57 @@ impl WsTransport for RefusesFirst {
         headers: Headers,
     ) -> Result<(Arc<dyn WsSender>, Box<dyn WsReceiver>), TransportError> {
         if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            tokio::time::sleep(CONNECT).await;
             return Err(TransportError::Connect("gateway unreachable".into()));
         }
         self.inner.connect(url, headers).await
     }
 }
 
-/// After a failed prewarm, the next one still pools the socket the first synthesis reuses.
-/// https://github.com/livekit/agents/pull/6969
-#[tokio::test]
-async fn a_prewarm_after_a_failed_one_pools_the_socket_the_first_synthesis_reuses() {
+fn refuses_first() -> (GatewayTts, Arc<RefusesFirst>) {
     let gateway = Arc::new(RefusesFirst {
         attempts: AtomicU32::new(0),
         inner: FakeWs::new(vec![]).keep_open(),
     });
-    let spawner = Arc::new(TokioSpawner::new(tokio::runtime::Handle::current()));
-    let tts = GatewayTts::new(
-        opts(),
-        gateway.clone(),
-        spawner,
-        Arc::new(lk_agents_net::clock::RealClock::new()),
-    );
+    (tts_on(gateway.clone(), Arc::new(SimClock::new())), gateway)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_prewarm_releases_both_waiting_syntheses() {
+    let (voice, gateway) = refuses_first();
+    let cx = &lk_agents_abi::telemetry::Cx::NONE;
+    let lease = voice.session_lease().unwrap();
+    voice.prewarm(cx);
+    let mut a = voice.synthesize(cx, &chunk("One.")).await.unwrap();
+    let mut b = voice.synthesize(cx, &chunk("Two.")).await.unwrap();
+    tokio::time::sleep(CONNECT / 2).await;
+    assert_eq!(gateway.attempts.load(Ordering::SeqCst), 1);
+    tokio::time::advance(CONNECT).await;
+    let ws = &gateway.inner;
+    assert_eq!(until_sent(ws, 6).await.len(), 6);
+    for _ in 0..2 {
+        ws.feed(text(json!({"type": "output_audio", "audio": pcm(4)})));
+        ws.feed(text(json!({"type": "done"})));
+    }
+    for source in [&mut a, &mut b] {
+        assert!(source.next().await.unwrap().is_some());
+        while source.next().await.unwrap().is_some() {}
+    }
+    assert!(voice.tasks.wait_empty(&*voice.clock, None).await);
+    assert_eq!((ws.connect_count(), ws.close_count()), (2, 1));
+    drop(lease);
+    assert!(voice.tasks.wait_empty(&*voice.clock, None).await);
+    assert_eq!(ws.close_count(), 2);
+}
+
+/// After a failed prewarm, the next one still pools the socket the first synthesis reuses.
+/// https://github.com/livekit/agents/pull/6969
+#[tokio::test(start_paused = true)]
+async fn a_prewarm_after_a_failed_one_pools_the_socket_the_first_synthesis_reuses() {
+    let (tts, gateway) = refuses_first();
     for _ in 0..2 {
         tts.prewarm(&lk_agents_abi::telemetry::Cx::NONE);
-        for _ in 0..64 {
-            tokio::task::yield_now().await;
-        }
+        assert!(tts.tasks.wait_empty(&*tts.clock, None).await);
     }
     gateway.inner.feed(text(json!({"type": "output_audio", "audio": pcm(4)})));
     gateway.inner.feed(text(json!({"type": "done"})));

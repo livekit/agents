@@ -356,6 +356,12 @@ impl DriverBuilder {
             by_channel: std::collections::BTreeMap::new(),
             forwarder: AudioInputRouter::new(PIPELINE_SAMPLE_RATE),
         };
+        // Register before prewarming so a cancelled startup also releases the pool.
+        let tts = self.tts.take().map(|t| {
+            let registered = self.resources.register_tts(t.clone());
+            t.prewarm(&self.trace);
+            registered
+        });
         // The STT pump runs under the first agent's activity.
         let opening = self.opening();
         let activity = opening.activity.map_or(opening.start.context, |activity| activity.context);
@@ -371,7 +377,6 @@ impl DriverBuilder {
             self.audio_in.clone().map(|input| self.resources.register_audio_input(input));
         let resources = &self.resources;
         let llm = self.llm.clone().map(|l| resources.register_llm(l));
-        let tts = self.tts.clone().map(|t| resources.register_tts(t));
         let stt = self.stt.clone().map(|s| resources.register_stt(s));
         let vad = self.vad.clone().map(|v| resources.register_vad(v));
         let outputs = lk_agents_voice::agent_session::Outputs::new(
@@ -675,9 +680,6 @@ pub(super) fn prepare_opening_legs(
         builder.conn.tts.or_else(|| builder.tts.as_ref().and_then(|t| t.conn_options()));
     let conn = builder.conn.tts;
     builder.tts = builder.tts.take().map(|tts| nodes.tts(tts_leg(tts, tts_adapter, clock, conn)));
-    if let Some(tts) = &builder.tts {
-        tts.prewarm(&builder.trace);
-    }
     Ok(())
 }
 

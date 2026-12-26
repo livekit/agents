@@ -68,6 +68,10 @@ impl StreamAdapter {
 }
 
 impl Tts for StreamAdapter {
+    fn session_lease(&self) -> Option<lk_agents_abi::tts::types::TtsSessionLease> {
+        self.tts.session_lease()
+    }
+
     fn label(&self) -> String {
         match &self.host {
             Some((label, _)) => label.clone(),

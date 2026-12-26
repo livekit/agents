@@ -287,10 +287,21 @@ impl Pump {
                 .map(|timeout| self.accepted_at.saturating_add(Duration::from_secs_f64(timeout))),
         );
         let configuration = connection_configuration(&self.create_frame, &self.headers);
-        let reused = self.reuse_connection(&configuration).await;
+        let warming = self.connections.lock().warming.clone().filter(|w| !w.is_cancelled());
+        let reused =
+            if warming.is_none() { self.reuse_connection(&configuration).await } else { None };
         let total_deadline = synthesis.total_deadline;
         let opening = async {
             synthesis.check(self.clock.now())?;
+            let reused = if let Some(warming) = warming {
+                let deadline = self.opts.conn_options.pool_deadline(self.accepted_at);
+                lk_agents_abi::before(&*self.clock, deadline, warming.cancelled())
+                    .await
+                    .map_err(|_| ApiError::timed_out(Timeout::Pool))?;
+                self.reuse_connection(&configuration).await
+            } else {
+                reused
+            };
             let Some(reused) = reused else {
                 let acquiring = self.clock.now();
                 let (sender, receiver) = open_ws(
@@ -305,7 +316,10 @@ impl Pump {
                 .await?;
                 let now = self.clock.now();
                 let id = self.connections.lock().opened(now.as_secs_f64());
-                let checkout = self.checkout(id, Connection { sender, receiver, configuration });
+                let checkout = self.checkout(
+                    id,
+                    Connection { sender, receiver, configuration, generation: self.generation },
+                );
                 let acquire_time = now.saturating_duration_since(acquiring).as_secs_f64();
                 return Ok((checkout, ConnectionAcquired { acquire_time, reused: false }));
             };

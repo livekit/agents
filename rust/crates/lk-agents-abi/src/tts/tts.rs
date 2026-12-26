@@ -272,6 +272,9 @@ pub type TtsSource = Box<dyn ProviderStream<SynthesizedAudio>>;
 //
 // A host `tts.TTS` is this trait through its generated proxy (`TtsProxy`), calling the `_core_*`
 // methods of its hand-written base class (`tts.py`).
+/// Keeps a provider's pooled connections warm while a voice session uses it.
+pub type TtsSessionLease = std::sync::Arc<dyn Send + Sync>;
+
 /// A text-to-speech provider.
 ///
 /// Plugins implement `synthesize()` for one-shot synthesis, and override `stream()` when the
@@ -313,6 +316,12 @@ pub trait Tts: Send + Sync {
     /// nothing to warm ignores it.
     #[host(notify, name = "_core_prewarm")]
     fn prewarm(&self, _cx: &crate::telemetry::Cx) {}
+
+    /// Held by each voice registration, including during handoff. A shared native provider
+    /// releases idle connections when its last registration retires.
+    fn session_lease(&self) -> Option<TtsSessionLease> {
+        None
+    }
 
     /// The rate of the audio the provider produces now, which the framework resamples from.
     // Read when asked: `update_options(sample_rate=..)` changes it. Each frame carries its own

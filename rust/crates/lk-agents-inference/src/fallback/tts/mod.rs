@@ -575,6 +575,12 @@ impl FallbackTts {
 }
 
 impl Tts for FallbackTts {
+    fn session_lease(&self) -> Option<lk_agents_abi::tts::types::TtsSessionLease> {
+        let leases: Vec<_> =
+            self.chain.entries().iter().filter_map(|t| t.inner().session_lease()).collect();
+        Some(Arc::new(leases))
+    }
+
     /// The chain retries and falls back on its own.
     fn retries_itself(&self) -> bool {
         true
