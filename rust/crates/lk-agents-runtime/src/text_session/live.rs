@@ -6,8 +6,9 @@ use lk_agents_net::task::ScopedTask;
 
 pub(super) struct CommitWork {
     turn: u64,
-    pub request_id: String,
-    pub working: bool,
+    pub origin: LiveTurnOrigin,
+    /// The task's outcome; `None` while the task has other open work.
+    pub outcome: Option<TextSessionUpdate>,
     _task: ScopedTask,
     result: signal::Cell<Option<SessionEvent>>,
 }
@@ -69,6 +70,8 @@ pub(super) struct LiveRequest {
     pub request: TextSessionRequest,
     pub agents: BTreeMap<String, TextSessionAgent>,
     pub updates: lk_agents_net::outbox::Outbox<TextSessionUpdate>,
+    /// The tasks whose outcome ends this request, once its own turn ended without one.
+    pub awaits: Option<Vec<String>>,
 }
 
 impl Driver {
@@ -145,8 +148,8 @@ impl Driver {
         })();
         match result {
             Ok((origin, next)) => {
-                self.live_requests
-                    .insert(origin.request_id, LiveRequest { request, agents, updates, output });
+                let request = LiveRequest { request, agents, updates, output, awaits: None };
+                self.live_requests.insert(origin.request_id, request);
                 effects.extend(next);
             }
             Err(error) => {
@@ -226,7 +229,7 @@ impl Driver {
             drop(self.output.take());
             None
         };
-        let request_id = origin.request_id.clone();
+        let source = origin.clone();
         // Admission captures this source's authority and queues its native report before the
         // handler can observe Finished, close its binding, or return an older state snapshot.
         let committed = match sink
@@ -240,8 +243,8 @@ impl Driver {
                     .handle(SessionEvent::PersistenceFailed(error), self.clock.now());
             }
         };
-        if let Some(update) = update {
-            request.updates.send(update).await;
+        if let Some(update) = &update {
+            request.updates.send(update.clone()).await;
         }
         let (done, receipt) = signal::once();
         let task = self.routing_background.tasks.scoped(
@@ -251,9 +254,43 @@ impl Driver {
                 done.resolve(SessionEvent::LiveTurnCommitted { turn, result: committed.await });
             },
         );
-        self.live_commit =
-            Some(CommitWork { turn, request_id, working, _task: task, result: receipt });
+        self.live_commit = Some(CommitWork {
+            turn,
+            origin: source,
+            outcome: update,
+            _task: task,
+            result: receipt,
+        });
         Vec::new()
+    }
+
+    /// The turn that ends a task ends every request whose own turn ended while the task was open.
+    pub(super) async fn live_committed(&mut self, event: &SessionEvent) {
+        let Some(CommitWork { origin, outcome, .. }) = self.live_commit.take() else {
+            return;
+        };
+        let Some(mut outcome) = outcome else {
+            if let Some(request) = self.live_requests.get_mut(&origin.request_id) {
+                request.awaits = Some(origin.task_ids);
+            }
+            return;
+        };
+        self.live_requests.remove(&origin.request_id);
+        if !matches!(event, SessionEvent::LiveTurnCommitted { result: Ok(()), .. }) {
+            return;
+        }
+
+        let ended: Vec<_> = self
+            .live_requests
+            .extract_if(.., |_, request| request.awaits.as_ref() == Some(&origin.task_ids))
+            .collect();
+        // the usage counts once, for the request whose turn made the outcome
+        if let TextSessionUpdate::Finished(settled) = &mut outcome {
+            settled.turn.result.usage = Usage::default();
+        }
+        for (_, request) in ended {
+            request.updates.send(outcome.clone()).await;
+        }
     }
 }
 

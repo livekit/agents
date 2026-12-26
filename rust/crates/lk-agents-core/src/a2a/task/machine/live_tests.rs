@@ -307,3 +307,55 @@ fn a_drain_with_nothing_to_run_keeps_the_open_live_turn() {
         Some(Operation::LiveWait { .. })
     ));
 }
+
+#[test]
+fn a_return_after_the_tasks_outcome_stages_only_its_saves_and_sql() {
+    let mut machine = machine();
+    let first = admit(&mut machine, "task_A");
+    let change = admit(&mut machine, "task_A");
+    for (source, working) in [(&first, true), (&change, false)] {
+        machine.live.report = Some(LiveTurnReport { working, ..report(source) });
+        machine.live_step(LiveStep::Acknowledged, Completion::Done, Duration::ZERO).unwrap();
+    }
+
+    let write = lk_agents_abi::storage::context::AppStatement {
+        sql: "UPDATE bookings SET nights = 2".into(),
+        params: Vec::new(),
+    };
+    let returned = HandlerOutput {
+        output: Some("accepted A".into()),
+        app_writes: vec![write.clone()],
+        ..Default::default()
+    };
+    let Some(Operation::Stage(stage)) =
+        machine.live_output(first.clone(), Box::new(returned), Duration::ZERO).unwrap()
+    else {
+        panic!("the stored outcome is not recorded again")
+    };
+
+    assert!(stage.edits.is_empty() && stage.transitions.is_empty());
+    assert_eq!(stage.end.unwrap().app_writes, [write]);
+    assert!(!machine.live.turns.contains_key(&first));
+}
+
+#[test]
+fn a_handler_that_raises_after_the_tasks_outcome_ends_its_run_failed() {
+    let mut machine = machine();
+    let source = admit(&mut machine, "task_A");
+    machine.live.turns.get_mut(&source).unwrap().settles = Settles::Writes;
+    let raised = HandlerOutput { error: Some("ValueError: late".into()), ..Default::default() };
+
+    let Some(Operation::Stage(stage)) =
+        machine.live_output(source, Box::new(raised), Duration::ZERO).unwrap()
+    else {
+        panic!("the handler's end is journaled")
+    };
+
+    assert!(stage.transitions.is_empty());
+    assert_eq!(stage.events, [JournalEvent::Error { error: "ValueError: late".into() }]);
+    let end = stage.end.unwrap();
+    assert_eq!(
+        (end.outcome, end.reason.as_deref()),
+        (lk_agents_abi::storage::thread::RunOutcome::Failed, Some("ValueError: late"))
+    );
+}

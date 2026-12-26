@@ -345,6 +345,13 @@ impl Run {
     pub fn context_scopes(&self) -> &[ContextScope] {
         &self.context_scopes
     }
+    /// The first write whose scope was saved again since it was loaded.
+    pub fn conflict<'a>(&self, writes: &'a [ContextScopeWrite]) -> Option<&'a ContextScopeWrite> {
+        writes.iter().find(|write| {
+            let saved = self.context_scopes.iter().find(|s| s.scope_id == write.scope.scope_id);
+            saved.map_or(0, |scope| scope.revision) != write.expected_revision
+        })
+    }
     pub fn stage_scopes(&mut self, writes: Vec<ContextScopeWrite>) {
         self.scope_writes = writes;
     }

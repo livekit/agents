@@ -27,7 +27,7 @@ use live::{LiveSchedule, LiveStep};
 use lk_agents_abi::storage::context::{AppStatement, ContextScopeWrite};
 use lk_agents_abi::storage::thread::ItemRow;
 use lk_agents_abi::storage::thread::{LeaseAfterCommit, TaskPickup, WhenHeld};
-use turn::{Step, Turning};
+use turn::{Settles, Step, Turning};
 
 // Storage owns atomic admission and fencing; this machine only picks the next operation.
 
@@ -169,6 +169,8 @@ pub struct RunEnd {
     pub state: Option<Value>,
     pub scope_writes: Vec<ContextScopeWrite>,
     pub app_writes: Vec<AppStatement>,
+    /// The task's outcome was stored first: a stale save drops the handler's writes, not the owner.
+    pub after_outcome: bool,
     pub usage: lk_agents_abi::usage::Usage,
 }
 

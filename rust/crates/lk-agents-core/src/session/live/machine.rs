@@ -179,6 +179,17 @@ impl Live {
             .collect()
     }
 
+    /// Whether a message of the current turn's task waits for its own turn.
+    pub(in crate::session) fn overtaken(&self) -> bool {
+        self.origin().is_some_and(|current| {
+            self.queue.iter().any(|next| {
+                next.origin.task_ids == current.task_ids
+                    && matches!(next.input, TurnInput::Human(_))
+            })
+        })
+    }
+
+    /// Takes the running turn to its commit; it is working while a body of its task is held.
     pub(in crate::session) fn commit_started(&mut self) -> Option<(u64, LiveTurnOrigin, bool)> {
         let old = std::mem::replace(&mut self.foreground, Foreground::Idle);
         let Foreground::Running(turn) = old else {

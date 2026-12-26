@@ -1,6 +1,7 @@
 use super::*;
 use lk_agents_abi::agent::run::{Output, RunOutcome as AgentOutcome};
 use lk_agents_abi::llm::chat_context::protocol::encode_chat_item;
+use lk_agents_abi::storage::journal::JournalEvent;
 use lk_agents_abi::text_session::LiveTurnReport;
 
 #[derive(Debug, Default)]
@@ -169,6 +170,33 @@ impl TaskMachine {
         let mut turn = self.live.turns.remove(&request_id).ok_or_else(|| {
             Finish::Error(StorageError::Invalid("a live result lost its original handler".into()))
         })?;
+        if turn.settles == Settles::Writes {
+            let HandlerOutput { mut scope_writes, mut app_writes, error, interrupted, .. } =
+                *output;
+            let outcome = match &error {
+                Some(_) => RunOutcome::Failed,
+                None if interrupted => RunOutcome::Canceled,
+                None => RunOutcome::Completed,
+            };
+            if error.is_some() {
+                scope_writes.clear();
+                app_writes.clear();
+            }
+            self.phase = Phase::Turn(Step::Settle);
+            return Ok(Some(Operation::Stage(Box::new(Stage {
+                events: error.iter().cloned().map(|error| JournalEvent::Error { error }).collect(),
+                end: Some(RunEnd {
+                    outcome,
+                    reason: error,
+                    state: None,
+                    scope_writes,
+                    app_writes,
+                    after_outcome: true,
+                    usage: Default::default(),
+                }),
+                ..Stage::default()
+            }))));
+        }
         if self.live.managed {
             output.state = None;
         }
@@ -383,10 +411,21 @@ impl TaskMachine {
                 }
             }
             (LiveStep::Acknowledged, Completion::Done) => {
-                if let Some(report) = self.live.report.take()
-                    && !report.working
-                {
-                    self.live.turns.remove(&report.origin.request_id);
+                if let Some(LiveTurnReport { origin, working, .. }) = self.live.report.take() {
+                    if working {
+                        if let Some(turn) = self.live.turns.get_mut(&origin.request_id) {
+                            turn.settles = Settles::Awaiting;
+                        }
+                    } else {
+                        self.live.turns.remove(&origin.request_id);
+                        for turn in self.live.turns.values_mut() {
+                            if turn.settles == Settles::Awaiting
+                                && origin.task_ids == [turn.answer_task.clone()]
+                            {
+                                turn.settles = Settles::Writes;
+                            }
+                        }
+                    }
                 }
                 self.open_live_run()
             }

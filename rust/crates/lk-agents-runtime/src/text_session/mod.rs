@@ -199,11 +199,7 @@ impl Driver {
                     Some(*event)
                 }
                 DriverEvent::Committed(event) => {
-                    if let Some(work) = self.live_commit.take()
-                        && !work.working
-                    {
-                        self.live_requests.remove(&work.request_id);
-                    }
+                    self.live_committed(&event).await;
                     Some(*event)
                 }
             };

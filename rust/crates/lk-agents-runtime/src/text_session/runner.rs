@@ -534,6 +534,7 @@ fn start(
                     request: request.clone(),
                     agents: agents.clone(),
                     updates: updates.clone(),
+                    awaits: None,
                 },
             )
         })

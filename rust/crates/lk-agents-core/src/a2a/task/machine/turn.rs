@@ -31,6 +31,17 @@ pub(super) enum Step {
     Settle,
 }
 
+/// What a live handler's return still settles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Settles {
+    /// Its own result: no managed turn of its message ended yet.
+    Result,
+    /// The same, after its managed turn ended with other work of the task open.
+    Awaiting,
+    /// Only its application writes: the task's outcome is stored.
+    Writes,
+}
+
 /// One turn's inputs and what it learned so far.
 #[derive(Debug, Clone)]
 pub(super) struct Turning {
@@ -49,6 +60,7 @@ pub(super) struct Turning {
     pub(super) user_message: Option<ItemRow>,
     pub(super) stop: Option<Stop>,
     pub(super) output: Option<HandlerOutput>,
+    pub(super) settles: Settles,
 }
 
 impl TaskMachine {
@@ -81,6 +93,7 @@ impl TaskMachine {
             user_message: None,
             stop: None,
             output: None,
+            settles: Settles::Result,
         });
         if self.policy == Policy::Concurrent || (self.policy == Policy::Live && named.is_none()) {
             return self.prepare(None);
@@ -325,6 +338,7 @@ impl TaskMachine {
                 state,
                 scope_writes,
                 app_writes,
+                after_outcome: false,
                 usage,
             }),
         });

@@ -9,7 +9,8 @@ use crate::telemetry;
 use handler::{Handler, Read};
 use lk_agents_abi::a2a::metadata::REASON_KEY;
 use lk_agents_abi::a2a::turn::Turn as TurnContract;
-use lk_agents_abi::storage::thread::{TaskReason, TaskWrite};
+use lk_agents_abi::storage::context::ContextScope;
+use lk_agents_abi::storage::thread::{AbandonReason, RunOutcome, TaskReason, TaskWrite};
 use lk_agents_abi::{Clock, HOST_TEARDOWN_TIMEOUT, Spawner};
 use lk_agents_core::a2a::task::{
     A2aTaskEffect, A2aTaskEvent, Access, Completion, Handle, HandlerEvent, Operation, PartitionRun,
@@ -167,7 +168,22 @@ impl Call {
 }
 
 /// What a settled turn leaves for the commit; a `None` state keeps the loaded one.
-fn end_run(run: &mut Run, end: RunEnd) {
+fn end_run(run: &mut Run, mut end: RunEnd) {
+    if end.after_outcome {
+        end.scope_writes.retain(|write| {
+            let saved = run.context_scopes().iter().find(|s| s.scope_id == write.scope.scope_id);
+            saved.is_none_or(|saved| {
+                *saved != ContextScope { revision: saved.revision, ..write.scope.clone() }
+            })
+        });
+        if let Some(stale) = run.conflict(&end.scope_writes) {
+            log::warn!(target: lk_agents_abi::LOG_TARGET, scope_id = stale.scope.scope_id.as_str(); "a handler that returned after its task's outcome saved a context that changed since it was loaded: none of its writes are kept");
+            end.scope_writes.clear();
+            end.app_writes.clear();
+            end.outcome = RunOutcome::Failed;
+            end.reason = Some(AbandonReason::ContextVersionConflict.as_str().into());
+        }
+    }
     if let Some(state) = end.state {
         run.set_state(state);
     }

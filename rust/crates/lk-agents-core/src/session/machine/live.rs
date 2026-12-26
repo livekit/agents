@@ -296,17 +296,22 @@ impl Session {
     /// A retained accepted child needs no new model decision while other body deliveries
     /// remain. This report commits only the current delivery; its business task stays Working.
     fn finish_live_pending(&mut self, effects: &mut Vec<SessionEffect>) {
-        let result = lk_agents_abi::agent::run::RunResult {
-            outcome: lk_agents_abi::agent::run::RunOutcome::NoOutput,
+        let turn = self.turn_without_output(self.usage.snapshot());
+        self.finish(Ok(turn), effects);
+    }
+
+    fn turn_without_output(&self, usage: Usage) -> TextSessionTurn {
+        let result = RunResult {
+            outcome: RunOutcome::NoOutput,
             interrupted: false,
             new_messages: Vec::new(),
             all_messages: self.state.frames[&self.state.active_frame_id].history.clone(),
-            usage: self.usage.snapshot(),
+            usage,
             verbatim: None,
             pending_call: None,
             input_requirements: Vec::new(),
         };
-        self.finish(Ok(TextSessionTurn { result, state: self.state.clone() }), effects);
+        TextSessionTurn { result, state: self.state.clone() }
     }
 
     pub(super) fn finish_live(
@@ -316,16 +321,31 @@ impl Session {
     ) {
         self.end_invocation();
         self.phase = Phase::NotStarted;
-        let Some((turn, origin, working)) =
-            self.live.as_mut().and_then(|live| live.commit_started())
+        let overtaken = self.live.as_ref().is_some_and(|live| live.overtaken());
+        let Some((turn, origin, held)) = self.live.as_mut().and_then(|live| live.commit_started())
         else {
             return;
+        };
+        // the waiting message's turn makes the task's outcome, so this one reports none
+        let result = match result {
+            result if !overtaken => result,
+            Ok(turn) => Ok(TextSessionTurn {
+                result: RunResult {
+                    new_messages: turn.result.new_messages,
+                    ..self.turn_without_output(turn.result.usage).result
+                },
+                state: turn.state,
+            }),
+            Err(error) => {
+                log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = origin.task_ids.join(",").as_str(); "a turn failed while a message of its task waited: {error}");
+                Ok(self.turn_without_output(Usage::default()))
+            }
         };
         effects.push(SessionEffect::LiveTurnFinished {
             turn,
             origin,
             result: Box::new(result),
-            working,
+            working: held || overtaken,
         });
     }
 }
