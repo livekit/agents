@@ -261,8 +261,11 @@ async def test_tts_synthesize() -> None:
         return FakeResponse(chunks=[pcm[i : i + 333] for i in range(0, len(pcm), 333)])
 
     tts = TTS(
-        api_key="key", voice="voice-id", base_url=BASE, http_session=FakeSession(on_post=server)
-    )  # type: ignore[arg-type]
+        api_key="key",
+        voice="voice-id",
+        base_url=BASE,
+        http_session=FakeSession(on_post=server),  # type: ignore[arg-type]
+    )
     frames = [ev.frame async for ev in tts.synthesize("Hello there.")]
 
     # Every sample arrives despite odd chunk boundaries (the emitter may pad trailing silence).
