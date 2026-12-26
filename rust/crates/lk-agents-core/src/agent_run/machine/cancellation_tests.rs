@@ -277,7 +277,10 @@ fn the_cleanup_deadline_decides_between_a_late_receipt_and_incomplete_cleanup() 
             assert_eq!(receipt, [cancelled]);
         } else {
             let pending = vec![format!("llm request {}", request.0)];
-            assert_eq!(woke, [AgentRunEffect::IncompleteCleanup { pending }, cancelled]);
+            assert_eq!(
+                woke,
+                [AgentRunEffect::IncompleteCleanup { pending, tools_only: false }, cancelled]
+            );
             assert!(receipt.is_empty(), "a receipt processed after settlement is inert");
         }
         assert!(d.run.wake_at().is_none());
@@ -330,7 +333,7 @@ fn a_refusal_renderer_missing_its_cleanup_deadline_is_reported_incomplete() {
     assert!(matches!(
         effects.as_slice(),
         [
-            AgentRunEffect::IncompleteCleanup { pending },
+            AgentRunEffect::IncompleteCleanup { pending, tools_only: true },
             AgentRunEffect::Finished { .. },
         ]
             if pending == &vec![format!("tool call {}", call.0)]

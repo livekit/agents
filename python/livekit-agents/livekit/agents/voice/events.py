@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable
+import contextlib
+from collections.abc import AsyncIterator, Awaitable
 
 # the generated event models resolve their string annotations in this module's namespace
 from datetime import timedelta as timedelta
@@ -46,6 +47,11 @@ __all__ += _public.__all__
 _AGENT_EVENT: TypeAdapter[AgentEvent] = TypeAdapter(AgentEvent)
 
 
+def _cancel_once(task: asyncio.Task[Any]) -> bool:
+    """Cancel a task that no cancel has reached: a second one would cut its cleanup."""
+    return not task.cancelling() and task.cancel()
+
+
 def event_dict(event: AgentEvent, *, json: bool = False) -> dict[str, Any]:
     out: dict[str, Any] = _AGENT_EVENT.dump_python(event, mode="json" if json else "python")
     return out
@@ -81,6 +87,10 @@ class RunContext(_facades.RunContext[Context_T]):
         self._expert_answer: asyncio.Future[DelegationInput] | None = None
         # what an agent tool's child, run in process for this call, consumed
         self._delegate_usage: Usage | None = None
+        # the task of the tool's body, and the tasks inside an `allow_cancellation` block
+        self._body_task: asyncio.Task[Any] | None = None
+        self._cancellable: list[asyncio.Task[Any]] = []
+        self._cancel_requested = False
 
     @property
     def live_session(self) -> VoiceSession[Context_T] | None:
@@ -177,6 +187,37 @@ class RunContext(_facades.RunContext[Context_T]):
             RuntimeError: If the SpeechHandle is already interrupted.
         """
         self.speech_handle.allow_interruptions = False
+
+    def _request_cancel(self, forced: bool) -> None:
+        """Stop the tasks inside a block; when `forced`, the whole call."""
+        self._cancel_requested = True
+        tasks = set(self._cancellable)
+        if forced:
+            assert self._body_task is not None, "a running call has its task"
+            tasks.add(self._body_task)
+        for task in tasks:
+            _cancel_once(task)
+
+    @contextlib.asynccontextmanager
+    async def allow_cancellation(self) -> AsyncIterator[None]:
+        """Let a cancel of this tool call stop the task that is inside the block.
+
+        Outside a block a canceled tool runs on, until it returns or enters its next block. A
+        closing session and a lost turn stop it anywhere.
+
+        Raises:
+            RuntimeError: outside a tool.
+        """
+        _ = self.function_call
+        task = asyncio.current_task()
+        assert task is not None, "an async context manager is entered in a task"
+        if self._cancel_requested and _cancel_once(task):
+            await asyncio.sleep(0)
+        self._cancellable.append(task)
+        try:
+            yield
+        finally:
+            self._cancellable.remove(task)
 
     async def wait_for_playout(self) -> None:
         """Wait for the speech spoken before this tool ran, not the whole turn."""

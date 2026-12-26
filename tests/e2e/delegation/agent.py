@@ -226,7 +226,8 @@ def serve_backend(
         async def work(run: RunContext, request: str) -> str | InputRequired | Failed:
             """Work on the person's request, or on their answer to this backend's question; the
             output may hand a request to a nested backend or propose an action."""
-            return await steps(run)
+            async with run.allow_cancellation():
+                return await steps(run)
 
         async def read_back(run: RunContext, action: str) -> str:
             question = f"{action}?"
@@ -237,7 +238,8 @@ def serve_backend(
         async def act(run: RunContext, action: str) -> str | InputRequired | Failed:
             """Carry out an action work proposed, once the person approved it."""
             await ask("/acted", {"backend": name, "task_id": task_id, "action": action})
-            return await steps(run)
+            async with run.allow_cancellation():
+                return await steps(run)
 
         result = await TextSession(
             agent=agent, delegation=DelegationOptions(routing_model=DirectedLLM(name, "router"))

@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
+from pathlib import Path
 
 import httpx
 import pytest
@@ -452,6 +455,47 @@ async def test_a_follow_up_is_refused_while_its_canceled_turn_still_works(a2a_do
     assert calls == ["Book Friday"]
     assert second.error is not None and second.error == late["error"]
     assert second.error["message"] == "a follow-up to a terminal task must start a new task"
+
+
+STEAL_LEASE = """
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE partitions SET lease_holder = 'other', lease_token = 'taken'")
+"""
+
+
+def steal_lease(tmp_path: Path) -> None:
+    """Gives the only thread's lease to another worker."""
+    (thread,) = (tmp_path / "storage").rglob("AT_*.sqlite")
+    # its own process: a second SQLite in this one drops the file locks of the first
+    subprocess.run([sys.executable, "-c", STEAL_LEASE, thread], check=True)
+
+
+@pytest.mark.parametrize("inbox", ["queue", "live"])
+async def test_a_lost_turn_stops_a_tool_outside_a_block(
+    a2a_door: Door, tmp_path: Path, inbox: str
+) -> None:
+    """A turn whose lease another worker took stops its tool where it waits."""
+    started, stopped = asyncio.Event(), asyncio.Event()
+    agent = Agent(name="booking", instructions="Help.", llm=FakeLLM([tool_call("book")]))
+
+    @agent.tool
+    async def book(ctx: RunContext) -> str:
+        """Book a table."""
+        started.set()
+        try:
+            await asyncio.Future[None]()
+        finally:
+            stopped.set()
+        return "unreachable"
+
+    async with (
+        a2a_door(handler_for(agent), inbox=inbox) as door,
+        streaming(door, send("Book Friday", "start")) as stream,
+    ):
+        await until(lambda: started.is_set() and stream.events, "the tool did not start")
+        steal_lease(tmp_path)
+        await asyncio.wait_for(stopped.wait(), timeout=10)
 
 
 async def test_only_an_explicit_task_id_continues_a_task_on_a_live_endpoint(

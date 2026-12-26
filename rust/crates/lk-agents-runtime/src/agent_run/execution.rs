@@ -223,8 +223,13 @@ impl Execution {
             AgentRunEffect::ArgumentsRepaired { call_id, error, repaired } => {
                 log_repaired_arguments(&call_id, &error, repaired)
             }
-            AgentRunEffect::IncompleteCleanup { pending } => {
-                log::error!(target: lk_agents_abi::LOG_TARGET, "agent run cleanup missed its deadline: {}", pending.join(", "));
+            AgentRunEffect::IncompleteCleanup { pending, tools_only } => {
+                let left = pending.join(", ");
+                if tools_only {
+                    log::info!(target: lk_agents_abi::LOG_TARGET, "a cancelled agent run ended while its tools run on: {left}");
+                } else {
+                    log::error!(target: lk_agents_abi::LOG_TARGET, "agent run cleanup missed its deadline: {left}");
+                }
                 return Some(RunUpdate::IncompleteCleanup(pending));
             }
             AgentRunEffect::Finished { result, input_requirements } => {

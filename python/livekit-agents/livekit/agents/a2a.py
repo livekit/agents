@@ -199,20 +199,21 @@ class _RemoteTool(Toolset):
             interaction.set_partition_chain(chain)
         thread_id = thread.id if agent._token is None and thread is not None else None
         try:
-            event = await interaction.run(
-                _Delegation(ctx),
-                raw_arguments,
-                agent._card.structured_input,
-                history.items,
-                agent._token,
-                thread_id,
-                agent._conn_options,
-                ctx._session is not None,
-                _owner(ctx),
-                ToolCallRef(agent_id=ctx._run.frame_id.value, call_id=ctx.function_call.id)
-                if ctx._run is not None and ctx._run.frame_id is not None
-                else None,
-            )
+            async with ctx.allow_cancellation():
+                event = await interaction.run(
+                    _Delegation(ctx),
+                    raw_arguments,
+                    agent._card.structured_input,
+                    history.items,
+                    agent._token,
+                    thread_id,
+                    agent._conn_options,
+                    ctx._session is not None,
+                    _owner(ctx),
+                    ToolCallRef(agent_id=ctx._run.frame_id.value, call_id=ctx.function_call.id)
+                    if ctx._run is not None and ctx._run.frame_id is not None
+                    else None,
+                )
         except APIStatusError as e:
             if e.status_code != 403 or agent._token is not None or thread is not None:
                 raise

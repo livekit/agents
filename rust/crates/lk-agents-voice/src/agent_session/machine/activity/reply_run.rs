@@ -475,11 +475,14 @@ impl VoiceDriver {
                     self.reply_finished(speech, *result);
                 }
                 // As a text run reports it: the work is still owned and named, the reply goes on.
-                AgentRunEffect::IncompleteCleanup { pending } => log::error!(
-                    target: lk_agents_abi::LOG_TARGET,
-                    "a reply's cleanup missed its deadline: {}",
-                    pending.join(", ")
-                ),
+                AgentRunEffect::IncompleteCleanup { pending, tools_only } => {
+                    let left = pending.join(", ");
+                    if tools_only {
+                        log::info!(target: lk_agents_abi::LOG_TARGET, "a cancelled reply ended while its tools run on: {left}");
+                    } else {
+                        log::error!(target: lk_agents_abi::LOG_TARGET, "a reply's cleanup missed its deadline: {left}");
+                    }
+                }
                 // Handled elsewhere in the voice lifecycle.
                 AgentRunEffect::DeliverToolOutput { .. }
                 | AgentRunEffect::ToolOutputSettled { .. }

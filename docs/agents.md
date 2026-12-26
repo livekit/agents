@@ -221,6 +221,7 @@ through any parameter annotated with it; the parameter is optional:
 | `ctx.usage` | latest immutable usage snapshot of the owning execution scope; see [usage](usage.md#scope-and-delegation) |
 | `ctx.function_call` | the call being executed, inside a tool |
 | `ctx.update(message, *, silent=False)` | immediately enqueue progress; await admission; the frontend may word or batch it |
+| `async with ctx.allow_cancellation()` | inside a tool, lets a cancel stop it within the block; see [cancellation](tools.md#cancellation) |
 | `ctx.say(text)` | immediately enqueue exact text; await its `"delivered"`, `"interrupted"` or `"failed"` outcome at the local text delivery or audio playout boundary; see [delivery guarantees](delegation.md#progress-and-exact-output) |
 
 On a call the context also carries the speech: `ctx.speech_handle`,
@@ -642,7 +643,8 @@ explicit task cancellation to request that the peer stop its task. A remote effe
 already have completed.
 
 After cancellation, active iteration and `result()` raise
-`asyncio.CancelledError` once cancellation and cleanup settle. There is no
+`asyncio.CancelledError` once cancellation and cleanup settle, or after 5 seconds: a tool
+outside a [cancellation block](tools.md#cancellation) then runs on. There is no
 completed `RunResult`, no successful session envelope, and no implicit save of
 application fields. Cancellation after successful settlement is a no-op and
 does not replace the cached result. Normal completion and cancellation are
