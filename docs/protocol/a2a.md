@@ -180,7 +180,8 @@ Under the `queue` request policy, a message to a working task is that task's nex
 running turn's answer, question or failure is not published, and both requests end with the
 next turn's outcome on the one task. A message with `taskId` on a terminal task is
 rejected; create new work in the same context, optionally using `referenceTaskIds`, rather
-than reopening it.
+than reopening it. A message whose task ends while it waits, such as by a cancel, gets the
+same error, and its handler never runs.
 
 ## Metadata keys
 
@@ -198,7 +199,7 @@ and must not be interpreted as instructions or authorization.
 | `livekit/kind` | `Part.metadata` on the conversation data part | delegating caller | String `chat_ctx`; identifies the payload defined below. |
 | `livekit/reason` | `CancelTask` request `params.metadata` | client | Free-text cancellation reason; `caller-canceled` when a delegating caller cancels. |
 | `livekit/reason` | `Task.metadata` and final `TaskStatusUpdateEvent.metadata` after cancellation | server | String cancellation reason supplied by the client. |
-| `livekit/reason` | failed task's `status.message.metadata` | server | String failure code from the errors table below. |
+| `livekit/reason` | failed or rejected task's `status.message.metadata` | server | String failure code from the errors table below. |
 | `livekit/interrupted` | `Task.metadata` and final canceled `TaskStatusUpdateEvent.metadata` | server | Boolean `true` when the handler reports an interrupted result. Absent on ordinary cancellation. |
 | `livekit/mergedInto` | `Task.metadata` and final completed `TaskStatusUpdateEvent.metadata` | legacy server records | Previous per-message/batch task correlation; read for compatibility, not a replacement for durable task identity. |
 | `livekit/progress` | Working `status.message.metadata`, `Task.metadata` or `TaskStatusUpdateEvent.metadata` | server | Boolean `true` explicitly offers the text for conversational progress. `ctx.update()` sets it. |
@@ -373,6 +374,7 @@ record a failure with `livekit/reason` on its status message. Existing reason ca
 | `worker-lost` | an execution attempt lost its worker; the task owner reconciles saved state before retrying |
 | `lease-timeout` | queued request could not acquire its partition within the configured budget |
 | `storage-unavailable` | storage did not confirm the operation; reconcile receipts before deciding to execute again |
+| `ended-task` | the message named a task that ended before its turn; the message is `rejected` and its request answers `UnsupportedOperationError` |
 
 Do not treat an unconfirmed save as proof of rollback. Reconcile its request receipt,
 execution attempt and optional task record. A task can remain working during reconciliation;

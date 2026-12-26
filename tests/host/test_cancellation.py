@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import gc
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 
 import pytest
 from opentelemetry import trace
@@ -29,7 +30,16 @@ from livekit.agents.storage import ContextStore
 from livekit.agents.types import FlushSentinel
 from livekit.agents.utils import aio
 from livekit.agents.voice.run_result import StreamEvent
-from tests.fakes import FakeAudioOutput, FakeLLM, FakeTTS, Hang, audio_frame, tool_call, until
+from tests.fakes import (
+    FakeAudioOutput,
+    FakeLLM,
+    FakeTTS,
+    Hang,
+    audio_frame,
+    last_input,
+    tool_call,
+    until,
+)
 
 from .a2a_peer import Peer
 
@@ -77,9 +87,10 @@ async def _cancelled_during_tool(*, return_late_result: bool) -> list[StreamEven
     @agent.tool
     async def wait(ctx: RunContext) -> str:
         """Wait for the service."""
-        entered.set()
         try:
-            await asyncio.Future[None]()
+            async with ctx.allow_cancellation():
+                entered.set()
+                await asyncio.Future[None]()
         except asyncio.CancelledError:
             if return_late_result:
                 return "late result"
@@ -142,9 +153,10 @@ async def test_leaving_run_stream_with_its_iterator_unread_cancels_the_run() -> 
     @agent.tool
     async def wait(ctx: RunContext) -> str:
         """Wait for the application."""
-        entered.set()
         try:
-            await asyncio.Future[None]()
+            async with ctx.allow_cancellation():
+                entered.set()
+                await asyncio.Future[None]()
         finally:
             cancelled.set()
         return "unreachable"
@@ -264,8 +276,9 @@ async def test_canceling_a_run_with_queued_progress_settles_the_producing_tool(b
     async def work(ctx: RunContext) -> str:
         """Report progress while working."""
         try:
-            for index in range(1000):
-                await ctx.update(f"Step {index}")
+            async with ctx.allow_cancellation():
+                for index in range(1000):
+                    await ctx.update(f"Step {index}")
             completed.append(True)
             return "finished"
         finally:
@@ -286,6 +299,240 @@ async def test_canceling_a_run_with_queued_progress_settles_the_producing_tool(b
 
     assert cleaned.is_set(), "the producing tool settled before the run returned"
     assert not completed, "queued progress did not let the unfinished tool escape cancellation"
+
+
+# -- a tool chooses where a cancel stops it
+
+
+@dataclass
+class Booking:
+    """A tool that pays, then searches inside `allow_cancellation`, and the steps it took."""
+
+    paying: asyncio.Event = field(default_factory=asyncio.Event)
+    paid: asyncio.Event = field(default_factory=asyncio.Event)
+    searching: asyncio.Event = field(default_factory=asyncio.Event)
+    steps: list[str] = field(default_factory=list)
+
+    def agent(self) -> Agent:
+        agent = Agent(instructions="Help.", llm=FakeLLM([tool_call("book")]))
+
+        @agent.tool
+        async def book(ctx: RunContext) -> str:
+            """Pay for a table, then look for a better one."""
+            self.paying.set()
+            try:
+                await self.paid.wait()
+                self.steps.append("paid")
+                async with ctx.allow_cancellation():
+                    self.steps.append("searching")
+                    self.searching.set()
+                    await asyncio.Future[None]()
+            except asyncio.CancelledError:
+                self.steps.append("stopped")
+                raise
+            return "unreachable"
+
+        return agent
+
+
+async def test_a_cancel_waits_for_the_tools_next_block() -> None:
+    """A cancel outside `allow_cancellation` lets the tool finish its step, and stops it where it
+    would enter the block."""
+    booking = Booking()
+    run = asyncio.create_task(booking.agent().run("Book"))
+    await booking.paying.wait()
+
+    run.cancel()
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(asyncio.shield(run), 0.05)  # held by the tool's step
+    booking.paid.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert booking.steps == ["paid", "stopped"]
+
+
+async def test_a_cancel_inside_a_block_stops_the_tool_and_runs_its_cleanup() -> None:
+    """A cancel inside `allow_cancellation` stops the tool where it waits."""
+    booking = Booking()
+    booking.paid.set()
+    run = asyncio.create_task(booking.agent().run("Book"))
+    await booking.searching.wait()
+
+    run.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert booking.steps == ["paid", "searching", "stopped"]
+
+
+async def test_a_cancel_stops_only_the_tasks_inside_a_block() -> None:
+    """A block belongs to the task that entered it: a cancel stops the tool's search, not its
+    payment, and a search started after the cancel does not begin."""
+    paying, paid = asyncio.Event(), asyncio.Event()
+    steps: list[str] = []
+    agent = Agent(instructions="Help.", llm=FakeLLM([tool_call("book")]))
+
+    @agent.tool
+    async def book(ctx: RunContext) -> str:
+        """Pay for a table while looking for a better one."""
+
+        async def search(name: str) -> None:
+            async with ctx.allow_cancellation():
+                steps.append(f"{name} search")
+                paying.set()
+                await asyncio.Future[None]()
+
+        first = asyncio.create_task(search("first"))
+        await asyncio.wait([first])
+        steps.append("first stopped" if first.cancelled() else "first ended")
+        await paid.wait()
+        await asyncio.wait([asyncio.create_task(search("second"))])
+        steps.append("paid")
+        return "booked"
+
+    run = asyncio.create_task(agent.run("Book"))
+    await paying.wait()
+    run.cancel()
+    await until(lambda: "first stopped" in steps, "the search was not stopped")
+    paid.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert steps == ["first search", "first stopped", "paid"]
+
+
+async def test_a_cancel_inside_a_block_leaves_the_tools_other_tasks_running() -> None:
+    """A task the tool started outside every block is not stopped with the tool."""
+    waiting, sent = asyncio.Event(), asyncio.Event()
+    steps: list[str] = []
+    agent = Agent(instructions="Help.", llm=FakeLLM([tool_call("book")]))
+
+    @agent.tool
+    async def book(ctx: RunContext) -> str:
+        """Send the booking, then wait for its confirmation."""
+
+        async def send() -> None:
+            await sent.wait()
+            steps.append("sent")
+
+        sending = asyncio.create_task(send())
+        try:
+            async with ctx.allow_cancellation():
+                waiting.set()
+                await asyncio.Future[None]()
+        finally:
+            steps.append("stopped")
+            sent.set()
+            await sending
+        return "unreachable"
+
+    run = asyncio.create_task(agent.run("Book"))
+    await waiting.wait()
+    run.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert steps == ["stopped", "sent"]
+
+
+@pytest.mark.parametrize("asked", [False, True])
+async def test_a_session_close_stops_the_tool_of_an_agent_tools_child(asked: bool) -> None:
+    """Closing the call stops a child's tool outside every block, also after a replacing call only
+    asked it to."""
+    started: list[str] = []
+    heard: list[str] = []
+    stopped: list[str] = []
+    model = FakeLLM([tool_call("book", call_id="c1"), tool_call("book", call_id="c2")])
+    child = Agent(name="booking", instructions="Book.", output_type=str, llm=model)
+
+    @child.tool
+    async def book(ctx: RunContext) -> str:
+        """Book a table."""
+        call_id = ctx.function_call.call_id
+
+        async def listen() -> None:
+            try:
+                async with ctx.allow_cancellation():
+                    await asyncio.Future[None]()
+            finally:
+                heard.append(call_id)
+
+        listener = asyncio.create_task(listen())
+        started.append(call_id)
+        try:
+            await asyncio.wait([listener])
+            await asyncio.Future[None]()
+        finally:
+            stopped.append(call_id)
+        return "unreachable"
+
+    booking_tool = child.as_tool()
+    calls = {
+        "Book": tool_call("booking", call_id="p1"),
+        "Again": tool_call("booking", call_id="p2"),
+    }
+    # any other request speaks the update
+    replies = FakeLLM(lambda chat_ctx: calls.get(last_input(chat_ctx) or "", "One moment."))
+    desk = Agent(instructions="Help.", llm=replies)
+
+    @desk.tool(on_duplicate="replace")
+    async def booking(ctx: RunContext) -> object:
+        """Book through the booking agent."""
+        await ctx.update("Checking.")
+        return await booking_tool(ctx)
+
+    session = VoiceSession(vad=None, tts=FakeTTS(), turn_handling={"turn_detection": None})
+    session.output.audio = FakeAudioOutput()
+    async with session:
+        await session.start(desk)
+        session.generate_reply(user_input="Book")
+        await until(lambda: started == ["c1"], "the child's tool did not start")
+        if asked:
+            session.generate_reply(user_input="Again")
+            await until(lambda: started == ["c1", "c2"], "the call was not replaced")
+            assert heard == ["c1"] and not stopped
+
+    assert sorted(stopped) == started
+
+
+@pytest.mark.parametrize("on_a_call", [False, True])
+async def test_a_replaced_tool_outside_a_block_runs_on_without_answering(on_a_call: bool) -> None:
+    """The step does not wait for a replaced call, whose late result nobody reads."""
+    release, ended = asyncio.Event(), asyncio.Event()
+    calls = [tool_call("find", call_id=day, day=day) for day in ("Friday", "Saturday")]
+    model = FakeLLM([calls, "Done", "Bye"])
+    agent = Agent(instructions="Help.", llm=model)
+
+    @agent.tool(on_duplicate="replace")
+    async def find(ctx: RunContext, day: str) -> str:
+        """Find a table."""
+        if day == "Friday":
+            await release.wait()
+            ended.set()
+        return day
+
+    async def replaced() -> None:
+        try:
+            await until(lambda: len(model.requests) == 2, "the step waits for the replaced call")
+            assert not ended.is_set()
+        finally:
+            release.set()
+        await asyncio.wait_for(ended.wait(), timeout=5)
+
+    if on_a_call:
+        async with VoiceSession(vad=None, turn_handling={"turn_detection": None}) as session:
+            await session.start(agent)
+            await session.generate_reply(user_input="Book")
+            await replaced()
+            await session.generate_reply(user_input="Bye")
+    else:
+        async with agent.run_stream("Book") as stream:
+            await replaced()
+            await stream.result()
+
+    outputs = [i for i in model.requests[-1].items if i.type == "function_call_output"]
+    assert [(i.call_id, i.output) for i in outputs] == [("Friday", ""), ("Saturday", "Saturday")]
 
 
 async def test_cancelling_a_toolset_setup_waits_for_its_cleanup() -> None:
@@ -375,8 +622,9 @@ async def test_the_callers_span_is_restored_after_a_cancelled_run() -> None:
     @agent.tool
     async def lookup(ctx: RunContext) -> str:
         """Look up the customer's record."""
-        entered.set()
-        await asyncio.Future[None]()
+        async with ctx.allow_cancellation():
+            entered.set()
+            await asyncio.Future[None]()
         return "unreachable"
 
     caller = trace.NonRecordingSpan(

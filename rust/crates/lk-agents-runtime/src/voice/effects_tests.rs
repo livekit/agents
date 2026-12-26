@@ -127,7 +127,7 @@ impl AgentCallbacks for PendingHost {
         self.work()
     }
 
-    fn cancel(&self, _: &Invocation) {
+    fn cancel(&self, _: &Invocation, _: bool) {
         self.cancellations.fetch_add(1, Ordering::SeqCst);
     }
 }

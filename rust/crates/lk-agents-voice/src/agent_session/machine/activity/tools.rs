@@ -239,6 +239,7 @@ impl VoiceDriver {
             step,
             updates: 0,
             early: Vec::new(),
+            cancelled: false,
             hosted: running,
         });
         if self.clear_deadline_if_set(Timer::InterruptionTimeout(speech)) {
@@ -401,8 +402,9 @@ impl VoiceDriver {
         let mut pairs = Vec::with_capacity(live.len());
         for r in live {
             let (call_id, hosted) = (r.call.call_id.clone(), r.hosted.clone());
-            self.record_effect(VoiceEffect::CancelTool { call_id, hosted });
-            let (outcome, status) = if self.session.closing.is_some() {
+            let forced = self.session.closing.is_some();
+            self.record_effect(VoiceEffect::CancelTool { call_id, hosted, forced });
+            let (outcome, status) = if forced {
                 (ToolOutcome::ToolError(SESSION_CLOSING.to_owned()), ToolEndStatus::Error)
             } else {
                 (ToolOutcome::Cancelled, ToolEndStatus::Cancelled)
@@ -461,6 +463,7 @@ impl VoiceDriver {
             self.record_effect(VoiceEffect::CancelTool {
                 call_id: call_id.clone(),
                 hosted: r.hosted,
+                forced: true,
             });
             let closing = self.session.closing_past_edge();
             {
@@ -481,8 +484,9 @@ impl VoiceDriver {
     ) {
         // Runtime delivery may be queued while this call settles and its ID is reused.
         // Resolve the authoritative owner once; no call-ID-only fallback is allowed.
-        let Some(running) = self.activity.tools.update_owner(&invocation_id, operation, &call_id)
-        else {
+        let is_final = matches!(update, ToolUpdate::Final { .. });
+        let owner = self.activity.tools.update_owner(&invocation_id, operation, &call_id);
+        let Some(running) = owner.filter(|running| is_final || !running.cancelled) else {
             self.record_trace(TraceToolStep::UpdateRefused { call_id });
             if let ToolUpdate::Exact { call, .. } = update {
                 self.fail_waiter(

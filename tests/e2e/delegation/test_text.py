@@ -17,7 +17,10 @@ HOTEL_BOOKED = "Your hotel in Lisbon is booked."
 SEARCHING = "Searching flights to Lisbon."
 DEPART = "Which day do you fly out?"
 BREAKFAST = "Breakfast is included."
-CANCELLED = "The task is cancelled; it has stopped."
+CANCELLED = (
+    "The task is cancelled. Work that cannot be stopped may still finish; "
+    "its result will not arrive."
+)
 
 
 async def flight_request(chat: Chat, flights: Backend) -> Task:

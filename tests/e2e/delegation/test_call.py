@@ -14,7 +14,10 @@ FRIDAY = "How many people for Friday?"
 SATURDAY = "How many people for Saturday?"
 FRIDAY_BOOKED = "Your table on Friday is booked."
 SATURDAY_BOOKED = "Your table on Saturday is booked."
-CANCELLED = "The task is cancelled; it has stopped."
+CANCELLED = (
+    "The task is cancelled. Work that cannot be stopped may still finish; "
+    "its result will not arrive."
+)
 GROUPED = pytest.mark.choice(
     "Q1: the frontend can merge related questions into one prompt; asking them one at a time is "
     "also allowed"
@@ -663,11 +666,49 @@ async def test_s2_canceling_one_task_leaves_the_other_running(delegation: Delega
         await call.say("Forget Saturday", cancels=saturday)
         assert await call.hear() == CANCELLED
         await saturday.reached("canceled")
-        # the canceled task's business step returns; its turn then ends and frees the backend
-        await saturday.finish("Saturday's table is booked.")
+        # the canceled task's tool stops where it waits; its turn then ends and frees the backend
+        await saturday.cancelled()
         await call.say("Six", answers=friday)
         assert await friday.received() == ["Book dinner on Friday", "Six"]
         assert await friday.state() != "canceled"
+
+
+async def test_s2_a_canceled_tasks_tool_stops_and_frees_its_queue_backend(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.backend("flights")
+    async with delegation.call() as call:
+        await call.say("Book a flight to Lisbon", starts=flights)
+        lisbon = await flights.task()
+        await lisbon.work(0.5)
+
+        await call.say("Forget the flight", cancels=lisbon)
+        await lisbon.reached("canceled")
+        await lisbon.cancelled()
+        # Lisbon's tool never booked: the backend takes Porto without its result
+        await call.say("Book a flight to Porto", starts=flights)
+        porto = await flights.task()
+        assert await porto.received() == ["Book a flight to Porto"]
+
+
+async def test_s2_a_tool_that_ignores_its_cancel_holds_a_queue_backend(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.backend("flights", finishes_when_cancelled=True)
+    async with delegation.call() as call:
+        await call.say("Book a flight to Lisbon", starts=flights)
+        lisbon = await flights.task()
+        await lisbon.work(0.5)
+
+        await call.say("Forget the flight", cancels=lisbon)
+        await lisbon.cancelled()
+        await call.say("Book a flight to Porto", starts=flights)
+        # longer than the 5 s a canceled run waits for its tool
+        await asyncio.sleep(6.0)
+        assert len(flights.tasks) == 1
+        await lisbon.finish("Your flight to Lisbon is booked.")
+        porto = await flights.task()
+        assert await porto.received() == ["Book a flight to Porto"]
 
 
 async def test_s2_a_result_after_a_confirmed_cancel_is_not_presented(

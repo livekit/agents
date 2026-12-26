@@ -527,6 +527,50 @@ not replace the active voice agent with a partially initialized one.
 Runtime clients in application context are supplied per run; see
 [context.md](context.md).
 
+## Cancellation
+
+A cancel does not stop a running tool unless the tool is inside
+`async with ctx.allow_cancellation():`. Put the steps that may be dropped inside the block,
+and a step that must finish outside it:
+
+```python
+@agent.tool
+async def book_table(ctx: RunContext, day: str) -> str:
+    """Find a free table and book it."""
+    async with ctx.allow_cancellation():
+        table = await restaurant.search(day)
+    return await restaurant.book(table)
+```
+
+A cancel is a client's cancel of the task, a run whose caller stops awaiting it, or a newer call
+under `on_duplicate="replace"`.
+
+- **Inside a block** the tool sees `asyncio.CancelledError` where it waits, and its cleanup
+  (`finally`, `async with`) runs.
+- **Outside a block** the tool runs on. Entering its next block raises `CancelledError` at the
+  entry; a tool that enters none runs until it returns. A tool that has not started does not
+  start.
+- **A late result is dropped.** The model reads an empty output for the cancelled call, and
+  nobody is told that the step finished: above, the table may be booked. Record such a step in
+  your own system, or undo it.
+- **A call goes on at once.** On a voice session the reply does not wait for the cancelled tool
+  or its cleanup, and a later `ctx.update()` of that tool is dropped without an error.
+- **The caller waits at most 5 seconds.** `agent.run()` then raises `CancelledError` while the
+  tool runs on. An [endpoint turn](server.md) waits until the tool has returned.
+- **Blocks nest, and a tool can open several.** The tool can be cancelled until the outermost
+  block ends.
+- **A block belongs to the task that enters it.** In a task the tool started, a cancel stops that
+  task and not the tool's other work; the tool decides what a stopped task means.
+
+A closing voice session, and an endpoint turn that is lost, stop a tool anywhere, also one that
+runs on after a cancel. They can still cut the booking above, so a step that must not be half
+done needs its own recovery. Each task is cancelled once: a tool that catches `CancelledError`
+and goes on is not stopped again.
+
+MCP tools, remote agents and agent tools can be cancelled while they wait. A cancelled agent
+tool passes the cancel to the tools its child runs, under the same rules, and ends when they
+have returned.
+
 ## On a call
 
 Tools that run while the agent speaks have options that only matter on a
@@ -535,7 +579,9 @@ generated inside the agent's `on_enter`, and `on_duplicate=` with
 `duplicate_scope=` for a call made while the same tool is still running
 (`"allow"`, `"reject"`, `"replace"`, or `"confirm"`, which asks the model to
 call again to confirm). The `DuplicateScope` is `"name"` (any running call of the
-tool) or `"name_and_args"` (one with the same arguments). See
+tool) or `"name_and_args"` (one with the same arguments). `"replace"` starts the new call at
+once and [cancels](#cancellation) the running one, whose result the model never reads; outside
+a cancellation block the old call runs beside the new one. See
 [voice-session.md](voice-session.md).
 
 What the model reads around these calls comes from templates set with

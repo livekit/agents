@@ -5,7 +5,7 @@ import contextvars
 import functools
 import hashlib
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Generic, Self, TypeAlias
 
 from pydantic import JsonValue
@@ -263,26 +263,20 @@ def _function_tool(
 ) -> RawFunctionTool:
     name = tool.name
 
-    async def call(arguments: dict[str, JsonValue], progress: RunContext[Context_T] | None) -> str:
-        await _refresh(server)
-        result = await server._native.call_tool(
-            name,
-            arguments,
-            options["timeout"],
-            progress,
-            (asyncio.get_running_loop(), contextvars.copy_context()),
-        )
+    async def call(ctx: RunContext[Context_T], raw_arguments: dict[str, JsonValue]) -> str:
+        async with ctx.allow_cancellation():
+            await _refresh(server)
+            result = await server._native.call_tool(
+                name,
+                raw_arguments,
+                options["timeout"],
+                ctx if options["report_progress"] else None,
+                (asyncio.get_running_loop(), contextvars.copy_context()),
+            )
         return _core.mcp_render_result(name, result)
 
-    async def reporting(ctx: RunContext[Context_T], raw_arguments: dict[str, JsonValue]) -> str:
-        return await call(raw_arguments, ctx)
-
-    async def silent(raw_arguments: dict[str, JsonValue]) -> str:
-        return await call(raw_arguments, None)
-
-    impl: Callable[..., Awaitable[str]] = reporting if options["report_progress"] else silent
     return function_tool(
-        impl,
+        call,
         raw_schema=_core.mcp_raw_schema(tool),
         flags=options["flags"],
         on_duplicate=options["on_duplicate"],

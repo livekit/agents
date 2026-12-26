@@ -23,7 +23,7 @@ pub fn interrupted_metadata() -> Map<String, Value> {
     m
 }
 
-/// Why a turn yields at a checkpoint.
+/// Why a turn stops before its handler finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
     /// A client canceled the task with `tasks/cancel`.
@@ -431,7 +431,11 @@ pub fn agent_text(task_id: &str, text: &str, message_id: String) -> a2a::Message
 /// The status message `message_id` of a row the worker failed without a run, with
 /// `livekit/reason`.
 pub fn failed_message(task_id: &str, reason: TaskReason, message_id: String) -> a2a::Message {
-    let mut msg = agent_text(task_id, &format!("the task failed: {reason}"), message_id);
+    let text = match reason {
+        TaskReason::EndedTask => StorageError::EndedTask.to_string(),
+        reason => format!("the task failed: {reason}"),
+    };
+    let mut msg = agent_text(task_id, &text, message_id);
     msg.metadata =
         Some([(REASON_KEY.to_owned(), Value::String(reason.as_str().to_owned()))].into());
     msg

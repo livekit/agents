@@ -6,6 +6,7 @@ use lk_agents_net::task::Cancellation;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{mpsc, oneshot};
 
 // The turn reads reports in order and sees the handler's output only once every report it
@@ -29,11 +30,24 @@ pub(super) struct ManagedOwner {
     commands: Mutex<Option<Weak<dyn lk_agents_abi::session::SessionCommands>>>,
     execution: Mutex<Option<lk_agents_abi::OwnedTask>>,
     checkpoint: Option<Arc<super::checkpoint::Port>>,
+    /// Told to the handlers opened so far once their turn ends without an answer to give.
+    closing: Mutex<Arc<Cancellation>>,
+    answered: AtomicBool,
+}
+
+impl Drop for ManagedOwner {
+    fn drop(&mut self) {
+        if !self.answered.load(Ordering::Relaxed) {
+            self.cut();
+        }
+    }
 }
 
 impl ManagedOwner {
     pub(super) fn with_checkpoint(checkpoint: Arc<super::checkpoint::Port>) -> Self {
-        Self { checkpoint: Some(checkpoint), ..Default::default() }
+        let mut owner = Self::default();
+        owner.checkpoint = Some(checkpoint);
+        owner
     }
 
     pub(super) fn commands(&self) -> Option<crate::session::CommandPort> {
@@ -44,7 +58,17 @@ impl ManagedOwner {
         })
     }
 
+    /// Stops what the handlers opened so far still run; one opened later starts unmarked.
+    pub(super) fn cut(&self) {
+        std::mem::take(&mut *self.closing.lock()).cancel();
+    }
+
     pub(super) async fn settled(&self, cancel: bool) -> bool {
+        if cancel {
+            self.cut();
+        } else {
+            self.answered.store(true, Ordering::Relaxed);
+        }
         let task = self.execution.lock().take();
         let Some(task) = task else { return true };
         let commands = self.commands.lock().clone().and_then(|commands| commands.upgrade());
@@ -103,9 +127,11 @@ pub struct HandlerTurn {
     policy: lk_agents_abi::a2a::options::Policy,
     origin: lk_agents_abi::text_session::LiveTurnOrigin,
     managed: Weak<ManagedOwner>,
+    closing: Arc<Cancellation>,
     initial_history: Vec<lk_agents_abi::storage::ItemRow>,
     /// Admission work belongs to the handler, not its optional Python receipt reader.
     outputs: Weak<lk_agents_net::task::TaskSet>,
+    runs: Weak<lk_agents_net::task::TaskSet>,
     spawner: Arc<dyn lk_agents_abi::Spawner>,
     /// The last ordered admission, including ones waiting for bounded report capacity.
     output_tail: Mutex<Option<lk_agents_net::signal::Cell<Option<()>>>>,
@@ -124,6 +150,10 @@ impl HandlerTurn {
 impl HandlerPort for HandlerTurn {
     fn inbox_policy(&self) -> lk_agents_abi::a2a::options::Policy {
         self.policy
+    }
+
+    fn closing(&self) -> Option<Arc<dyn lk_agents_abi::invoke::Cancellation>> {
+        Some(self.closing.clone())
     }
 
     fn live_origin(&self) -> Option<lk_agents_abi::text_session::LiveTurnOrigin> {
@@ -192,6 +222,12 @@ impl HandlerPort for HandlerTurn {
         drop(execution);
         drop(previous);
         Ok(())
+    }
+
+    fn retain_run(&self, run: lk_agents_abi::OwnedTask) {
+        if let Some(runs) = self.runs.upgrade() {
+            runs.try_spawn(&*self.spawner, "A2A handler run", async move { run.settled().await });
+        }
     }
 
     fn live_turn(
@@ -302,14 +338,25 @@ pub struct Handler {
     output: Option<Result<HandlerOutput, ProviderError>>,
     reports: mpsc::Receiver<Report>,
     pending: PendingReplies,
-    cancel: Arc<Cancellation>,
-    _managed: Arc<ManagedOwner>,
+    pub(super) cancel: Arc<Cancellation>,
+    managed: Arc<ManagedOwner>,
     outputs: Arc<lk_agents_net::task::TaskSet>,
+    /// The runs its call started; a canceled turn waits for them.
+    pub(super) runs: Arc<lk_agents_net::task::TaskSet>,
 }
 
 impl Handler {
     pub(super) fn cancel(&mut self) {
         self.cancel.cancel();
+    }
+
+    /// Ends every unread report and its receipt, so no work waits for an answer.
+    pub(super) fn drop_reports(&mut self) {
+        self.reports.close();
+        while let Ok(report) = self.reports.try_recv() {
+            drop(report);
+        }
+        self.pending = PendingReplies::None;
     }
 
     pub(super) fn returned(&self) -> bool {
@@ -346,13 +393,16 @@ impl Handler {
     ) -> Self {
         let (reports, unread) = outbox(REPORT_QUEUE);
         let outputs = Arc::new(lk_agents_net::task::TaskSet::default());
+        let runs = Arc::new(lk_agents_net::task::TaskSet::default());
         let turn = Arc::new(HandlerTurn {
             task_id: ctx.task_id.clone(),
             reports,
             policy,
             managed: Arc::downgrade(&managed),
+            closing: managed.closing.lock().clone(),
             initial_history: ctx.history.clone(),
             outputs: Arc::downgrade(&outputs),
+            runs: Arc::downgrade(&runs),
             spawner,
             output_tail: Mutex::new(None),
             origin: lk_agents_abi::text_session::LiveTurnOrigin {
@@ -377,8 +427,9 @@ impl Handler {
             reports: unread,
             pending: PendingReplies::None,
             cancel,
-            _managed: managed,
+            managed,
             outputs,
+            runs,
         }
     }
 
@@ -481,24 +532,21 @@ impl Handler {
         }
     }
 
-    /// Cancels a running handler and waits for its cleanup until `deadline`; `false` when it
-    /// was still running then.
+    /// Cancels a running handler and waits for its cleanup and its runs until `deadline`; `false`
+    /// when it was still running then. The runs of one that returned end on their own.
     pub async fn close(mut self, clock: &dyn Clock, deadline: Ts) -> bool {
         self.outputs.close();
-        self.reports.close();
         // Receipts in unread reports must end before waiting for the host that may await one.
-        while let Ok(report) = self.reports.try_recv() {
-            drop(report);
-        }
-        self.pending = PendingReplies::None;
+        self.drop_reports();
         let outputs_settled = self.outputs.wait_empty(clock, Some(deadline)).await;
         let Some(call) = self.call.take() else {
             return outputs_settled;
         };
+        self.managed.cut();
         self.cancel.cancel();
         tokio::select! {
             biased;
-            _ = call => outputs_settled,
+            _ = call => self.runs.wait_empty(clock, Some(deadline)).await && outputs_settled,
             () = clock.wait_until(deadline) => false,
         }
     }

@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use super::*;
-use crate::a2a::{DebounceSpec, PolicySpec};
+use crate::a2a::{DebounceSpec, PolicySpec, agent_text};
 use lk_agents_abi::storage::TaskInternal;
 use lk_agents_abi::storage::Unapplied;
 
@@ -42,7 +42,7 @@ fn turn(m: &mut TaskMachine, pending: Option<TaskRow>, output: HandlerOutput) ->
             Operation::ReadPending(_) => step(m, Completion::Task(pending.clone())),
             Operation::Stage(staged) if staged.end.is_some() => return step(m, Completion::Done),
             Operation::Stage(_) | Operation::Handle(_) => step(m, Completion::Done),
-            Operation::Next(_) => {
+            Operation::Next { .. } => {
                 step(m, Completion::Event(HandlerEvent::Output(Box::new(output.clone()))))
             }
             other => panic!("unexpected {other:?}"),
@@ -161,7 +161,7 @@ fn storage_failure_in_the_turn_fails_the_receipt_before_releasing_the_lane() {
     assert!(matches!(&pickup, Operation::Pickup(t) if t == "receipt"), "{pickup:?}");
     assert!(matches!(
         step(&mut m, Completion::Picked(Some(TaskState::Working))),
-        Operation::FailOrphans { reason: TaskReason::StorageUnavailable, failed }
+        Operation::FailOrphans { reason: TaskReason::StorageUnavailable, failed, .. }
             if failed.len() == 1 && failed[0].0 == "receipt"
     ));
     let abandon = step(&mut m, Completion::Done);
@@ -192,7 +192,7 @@ fn a_refused_save_in_the_handler_fails_the_receipt() {
         assert!(matches!(&pickup, Operation::Pickup(t) if t == "receipt"), "{class}: {pickup:?}");
         assert!(matches!(
             step(&mut m, Completion::Picked(Some(TaskState::Working))),
-            Operation::FailOrphans { reason: TaskReason::StorageUnavailable, failed }
+            Operation::FailOrphans { reason: TaskReason::StorageUnavailable, failed, .. }
                 if failed.len() == 1 && failed[0].0 == "receipt"
         ));
         let abandon = step(&mut m, Completion::Done);
@@ -240,7 +240,7 @@ fn recovery_fails_exactly_the_orphans_and_never_an_ended_task() {
     let rows = vec![working("receipt"), working("dead"), answered];
     let fail = step(&mut m, Completion::Tasks(rows));
     assert!(
-        matches!(&fail, Operation::FailOrphans { reason: TaskReason::WorkerLost, failed }
+        matches!(&fail, Operation::FailOrphans { reason: TaskReason::WorkerLost, failed, .. }
             if failed.iter().map(|f| f.0.as_str()).eq(["dead"])),
         "{fail:?}"
     );
@@ -268,6 +268,29 @@ fn a_follow_up_waits_again_while_its_task_is_open() {
         let next = step(&mut m, Completion::Task(Some(row(target))));
         assert_eq!(matches!(next, Operation::Pickup(t) if t == "receipt"), then_fails);
     }
+}
+
+/// A follow-up that never got the partition fails `lease-timeout` when its task ends meanwhile.
+/// It is refused as one that got its turn is.
+#[test]
+fn a_follow_up_whose_task_ended_is_refused_without_the_partition() {
+    let mut m = continuing(Policy::Queue, Some("first"));
+    m.phase = Phase::Run { path: Path::Main, step: RunStep::Target };
+    m.pending = Some(1);
+    let pickup = step(&mut m, Completion::Task(Some(row(TaskState::Canceled))));
+    assert_eq!(pickup, Operation::Pickup("receipt".into()));
+    let ended = step(&mut m, Completion::Picked(Some(TaskState::Submitted)));
+    let Operation::FailOrphans { status: TaskState::Rejected, failed, .. } = ended else {
+        panic!("the follow-up is refused, got {ended:?}")
+    };
+    assert_eq!(step(&mut m, Completion::Done), Operation::ReadTask("receipt".into()));
+    let mut row = row(TaskState::Rejected);
+    row.data.status_message = Some(failed[0].1.clone());
+    let effects = at(&mut m, Duration::ZERO, Ok(Completion::Task(Some(row))));
+    assert!(
+        matches!(effects[..], [A2aTaskEffect::Finished(Err(StorageError::EndedTask))]),
+        "{effects:?}"
+    );
 }
 
 #[test]
@@ -560,7 +583,7 @@ fn a_refused_drain_commit_fails_the_rows_it_picked_up() {
     let refused = StorageError::Unavailable(Unapplied::local("sqlite: disk I/O error"));
     let fail = operation(at(&mut m, Duration::ZERO, Err(refused)));
     assert!(
-        matches!(&fail, Operation::FailOrphans { reason: TaskReason::StorageUnavailable, failed }
+        matches!(&fail, Operation::FailOrphans { reason: TaskReason::StorageUnavailable, failed, .. }
             if failed.len() == 1 && failed[0].0 == "drained"),
         "{fail:?}"
     );
@@ -581,7 +604,7 @@ fn a_refused_close_fails_the_task_storage_unavailable() {
     assert!(matches!(&pickup, Operation::Pickup(t) if t == "receipt"), "{pickup:?}");
     assert!(matches!(
         step(&mut m, Completion::Picked(Some(TaskState::Submitted))),
-        Operation::FailOrphans { reason: TaskReason::StorageUnavailable, failed }
+        Operation::FailOrphans { reason: TaskReason::StorageUnavailable, failed, .. }
             if failed.len() == 1 && failed[0].0 == "receipt"
     ));
     assert!(matches!(step(&mut m, Completion::Done), Operation::ReadTask(t) if t == "receipt"));
@@ -611,25 +634,55 @@ fn a_refused_commit_of_an_unwritten_receipt_answers_the_error() {
     );
 }
 
-/// A2A_SEED=68 88 130 (one_question_pending, Partition): a reply naming a question that a turn ahead
-/// already merged found no pending question and asked its own beside the newer one still waiting.
-/// Task correlation uses the waiting row, while the owner still classifies the human input.
+/// A follow-up whose task ended while it waited ran as new work, or answered another question.
+/// It is refused as the door refuses it, and the questions of other tasks still wait.
 #[test]
-fn a_reply_to_a_merged_question_answers_the_one_waiting_now() {
-    let mut m = continuing(Policy::Queue, Some("merged"));
-    m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
+fn a_follow_up_whose_task_ended_is_refused() {
+    for policy in [Policy::Queue, Policy::Concurrent] {
+        let mut m = continuing(policy, Some("waiting"));
+        let ended = TaskRow { status: TaskState::Canceled, ..question() };
+        m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
+        m.pending = Some(1);
+        assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(Some("waiting".into())));
+        let Operation::Stage(staged) = step(&mut m, Completion::Task(Some(ended))) else {
+            panic!("the follow-up is refused")
+        };
+        assert_eq!(staged.transitions[0].status, TaskState::Rejected);
+        let commit = step(&mut m, Completion::Done);
+        assert!(matches!(commit, Operation::Commit { answer_task: Some(t), .. } if t == "receipt"));
+        let mut row = row(TaskState::Rejected);
+        let mut status = agent_text("receipt", "any wording", "msg".into());
+        status.metadata = Some([(REASON_KEY.to_owned(), "ended-task".into())].into());
+        row.data.status_message = Some(status);
+        let committed = Completion::Committed { task: Some(row), run_id: "run".into() };
+        let effects = at(&mut m, Duration::ZERO, Ok(committed));
+        assert!(
+            matches!(effects[..], [A2aTaskEffect::Finished(Err(StorageError::EndedTask))]),
+            "{effects:?}"
+        );
+    }
+}
+
+/// A refused follow-up leaves the messages it was batched with their turn.
+#[test]
+fn a_refused_follow_up_leaves_its_batch_the_turn() {
+    let mut m = continuing(Policy::Batch, Some("gone"));
+    let batch = vec![machine(Policy::Batch).message, m.message.clone()];
+    let named =
+        m.start_turn(batch, vec!["other".into(), "receipt".into()], Path::Drain, Duration::ZERO);
+    assert_eq!(named, Operation::ReadPending(Some("gone".into())));
     m.pending = Some(1);
-    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(Some("merged".into())));
-    assert_eq!(step(&mut m, Completion::Task(None)), Operation::ReadPending(None));
-    let Operation::Stage(staged) = step(&mut m, Completion::Task(Some(question()))) else {
-        panic!("the waiting question is settled before the handler")
+    let Operation::Stage(staged) = step(&mut m, Completion::Task(None)) else {
+        panic!("the follow-up is refused")
     };
-    let waiting = staged.transitions.iter().find(|t| t.task_id == "waiting").expect("settled");
-    assert_eq!(waiting.status, TaskState::Completed);
-    assert!(staged.edits.is_empty(), "transport admission cannot rewrite a tool result");
-    let Operation::Handle(_) = step(&mut m, Completion::Done) else {
-        panic!("the handler receives the whole message")
+    assert_eq!(staged.transitions[0].task_id, "receipt");
+    assert_eq!(staged.transitions[0].status, TaskState::Rejected);
+    assert!(staged.end.is_none());
+    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(None));
+    let Operation::Handle(handle) = step(&mut m, Completion::Task(None)) else {
+        panic!("the rest of the batch runs")
     };
+    assert_eq!(handle.task_id, "other");
 }
 
 /// A2A_SEED=181 350 616 (commit_is_what_the_run_staged, Concurrent): overlapping concurrent turns
@@ -641,8 +694,9 @@ fn a_concurrent_turn_leaves_a_pending_question_alone() {
     let mut m = continuing(Policy::Concurrent, Some("waiting"));
     m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
     m.pending = Some(1);
-    let Operation::Handle(handle) = step(&mut m, Completion::Done) else {
-        panic!("a concurrent turn reads no pending question")
+    assert_eq!(step(&mut m, Completion::Done), Operation::ReadPending(Some("waiting".into())));
+    let Operation::Handle(handle) = step(&mut m, Completion::Task(Some(question()))) else {
+        panic!("the message runs on its own task")
     };
     assert_eq!(handle.task_id, "receipt");
 }
@@ -658,6 +712,40 @@ fn a_watched_task_that_asks_a_question_is_answered() {
         at(&mut m, Duration::ZERO, Ok(Completion::Task(Some(row(TaskState::InputRequired)))));
     let [A2aTaskEffect::Finished(Ok(answer))] = effects.as_slice() else { panic!("{effects:?}") };
     assert_eq!(answer.task.as_ref().map(|t| t.status), Some(TaskState::InputRequired));
+}
+
+/// A client cancel read while the handler runs cancels it; its turn keeps only the message.
+#[test]
+fn a_client_cancel_cancels_the_running_handler() {
+    let mut m = machine(Policy::Queue);
+    m.phase = Phase::Run { path: Path::Main, step: RunStep::Recover };
+    m.pending = Some(1);
+    step(&mut m, Completion::Done);
+    let Operation::Handle(handle) = step(&mut m, Completion::Task(None)) else {
+        panic!("the turn opens its handler")
+    };
+    let read = step(&mut m, Completion::Done);
+    let watch = CancelWatch { task_ids: vec!["receipt".into()], pause: PARTITION_POLL_PAUSE };
+    assert_eq!(read, Operation::Next { should_yield: None, watch: Some(watch) });
+
+    let canceled = Completion::Event(HandlerEvent::Canceled);
+    assert_eq!(step(&mut m, canceled), Operation::CancelSource(handle.message.id.clone()));
+    let read = step(&mut m, Completion::Done);
+    assert_eq!(read, Operation::Next { should_yield: None, watch: None });
+
+    let interrupted = HandlerOutput { interrupted: true, ..HandlerOutput::default() };
+    step(&mut m, Completion::Event(HandlerEvent::Output(Box::new(interrupted))));
+    let Operation::Stage(staged) = step(&mut m, Completion::Task(Some(row(TaskState::Canceled))))
+    else {
+        panic!("the turn settles")
+    };
+    let [HistoryEdit::Add { item, .. }] = staged.edits.as_slice() else {
+        panic!("{:?}", staged.edits)
+    };
+    assert_eq!(item.id, handle.message.id);
+    assert!(staged.transitions.is_empty(), "the client wrote the row");
+    let end = staged.end.unwrap();
+    assert_eq!((end.outcome, end.state), (RunOutcome::Canceled, None));
 }
 
 /// A run that raises writes only its `run_ended`;
@@ -685,7 +773,7 @@ fn a_raised_handler_commits_none_of_its_staged_writes() {
             Operation::ReadPending(_) => step(&mut m, Completion::Task(None)),
             Operation::Stage(staged) if staged.end.is_some() => break staged.end.unwrap(),
             Operation::Stage(_) | Operation::Handle(_) => step(&mut m, Completion::Done),
-            Operation::Next(_) => {
+            Operation::Next { .. } => {
                 step(&mut m, Completion::Event(HandlerEvent::Output(Box::new(raised.clone()))))
             }
             other => panic!("unexpected {other:?}"),

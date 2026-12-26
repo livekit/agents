@@ -546,6 +546,7 @@ fn start(
         .transpose()
         .map_err(|error| Invalid(error.to_string()))?
         .flatten();
+    let retained = output_target.clone();
     let driver = Driver {
         checkpoint_port,
         owner_close: if live_origin.is_some() {
@@ -605,6 +606,9 @@ fn start(
             .map_err(|error| Invalid(error.to_string()))?;
         None
     } else {
+        if let Some(target) = &retained {
+            target.retain(driving.clone(), &spawner, clock.clone());
+        }
         Some(driving)
     };
     Ok((

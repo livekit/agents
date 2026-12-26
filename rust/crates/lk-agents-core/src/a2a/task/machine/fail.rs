@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use lk_agents_abi::storage::StorageError;
 use lk_agents_abi::storage::thread::{RunOutcome, TaskReason};
+use lk_agents_abi::storage::{StorageError, TaskState};
 
 use super::{
     AfterAbandon, Answer, Completion, Finish, Operation, Path, Phase, RUNS_FOR_REJECT, RunStep,
@@ -78,7 +78,11 @@ impl TaskMachine {
                 (task_id, message)
             })
             .collect();
-        Operation::FailOrphans { reason, failed }
+        let status = match reason {
+            TaskReason::EndedTask => TaskState::Rejected,
+            _ => TaskState::Failed,
+        };
+        Operation::FailOrphans { reason, status, failed }
     }
 
     pub(super) fn failing_step(

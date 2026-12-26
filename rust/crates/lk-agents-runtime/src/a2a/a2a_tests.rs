@@ -14,7 +14,7 @@ use lk_agents_abi::a2a::turn::HandlerPort;
 use lk_agents_abi::a2a::turn::TurnContext;
 use lk_agents_abi::errors::{HostError, HostErrorKind, ProviderError};
 use lk_agents_abi::llm::chat_context::protocol::{decode_chat_item, encode_chat_item};
-use lk_agents_abi::{Clock, Spawner};
+use lk_agents_abi::{Clock, Spawner, SpawnerExt as _};
 use lk_agents_core::a2a::{
     DebounceSpec, HandlerOutput, PendingCall, Policy, PolicySpec, TurnHost, TurnOptions, TurnResult,
 };
@@ -127,7 +127,7 @@ impl Gate {
     }
 
     fn set(&self) {
-        let _ = self.0.send(true);
+        self.0.send_replace(true);
     }
 
     async fn wait(&self) {
@@ -155,6 +155,19 @@ enum Behavior {
         entered: Gate,
         gate: Gate,
         output: &'static str,
+    },
+    /// Sets `entered`, sets `cancelled` once cancelled, then still waits for `gate`: in the
+    /// handler, or in a run that goes on reporting after the handler `returns`.
+    Shielded {
+        entered: Gate,
+        cancelled: Gate,
+        gate: Gate,
+        returns: bool,
+    },
+    /// Sets `entered`, saves the session and waits for its cancel; its update is whether the turn
+    /// was closing then.
+    Saver {
+        entered: Gate,
     },
     /// Opens `gate`, returns the text.
     Opener {
@@ -206,11 +219,37 @@ impl TurnHost for Fake {
         &'a self,
         _cx: &lk_agents_abi::telemetry::Cx,
         ctx: &'a TurnContext,
-        _turn: Arc<dyn HandlerPort>,
+        turn: Arc<dyn HandlerPort>,
         cancel: Arc<dyn lk_agents_abi::invoke::Cancellation>,
     ) -> lk_agents_abi::BoxFuture<'a, Result<lk_agents_abi::a2a::turn::HandlerOutput, ProviderError>>
     {
         Box::pin(async move {
+            if let Behavior::Shielded { entered, cancelled, gate, returns } = &self.behavior {
+                entered.set();
+                cancel.cancelled().await;
+                cancelled.set();
+                if *returns {
+                    let (port, gate) = (turn.clone(), gate.clone());
+                    turn.retain_run(spawner()().unwrap().spawn(async move {
+                        gate.wait().await;
+                        for _ in 0..=crate::a2a::handler::REPORT_QUEUE {
+                            port.progress("working".into()).await;
+                        }
+                    }));
+                    let cancelled = HostErrorKind::Cancelled;
+                    return Err(HostError { kind: cancelled, ..HostError::new("") }.into());
+                }
+                gate.wait().await;
+                return Ok(host_output(text("done")));
+            }
+            if let Behavior::Saver { entered } = &self.behavior {
+                entered.set();
+                turn.save_session(json!({}), Vec::new()).await.expect("the save is written");
+                cancel.cancelled().await;
+                let closing = turn.closing().is_some_and(|closing| closing.is_cancelled());
+                self.updates.lock().push((ctx.task_id.clone(), format!("closing: {closing}")));
+                return Ok(host_output(text("done")));
+            }
             // cancelled as the host cancels its task: the run stops where it waits
             tokio::select! {
                 biased;
@@ -301,6 +340,9 @@ impl Fake {
                 self.updates.lock().push((ctx.task_id.clone(), "working on it".into()));
                 gate.wait().await;
                 Ok(text(output))
+            }
+            Behavior::Shielded { .. } | Behavior::Saver { .. } => {
+                unreachable!("handled with its cancellation")
             }
             Behavior::Opener { gate, output } => {
                 gate.set();
@@ -976,6 +1018,78 @@ async fn an_uncertain_commit_answers_working_and_the_applied_commit_stands() {
     fx.cleanup(&[&s, &reader]).await;
 }
 
+/// A client cancel stops the handler where it waits, and the partition takes its next message.
+#[tokio::test]
+async fn a_client_cancel_stops_the_running_handler() {
+    for policy in [Policy::Queue, Policy::Batch, Policy::Concurrent, Policy::Reject] {
+        let fx = Backend::Sqlite.fixture(None).await;
+        let s = fx.thread().await;
+        let entered = Gate::new();
+        let host = Fake::new(Behavior::Slow {
+            entered: entered.clone(),
+            gate: Gate::new(),
+            output: "booked",
+        });
+        let running = turn(&s, host, Some(policy));
+        let running = tokio::spawn(async move {
+            running.run(a2a("book", "m1", None, None), Some("AST_1".into())).await
+        });
+        entered.wait().await;
+        s.partition(PARTITION_KEY).cancel_task("AST_1", Default::default()).await.unwrap();
+        let canceled = tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .unwrap_or_else(|_| panic!("{policy}: the handler still runs"));
+        assert_eq!(canceled.unwrap().unwrap().task.status, TaskState::Canceled, "{policy}");
+
+        run_turn(&s, a2a("next", "m2", None, None), Some(policy), Fake::new(Behavior::Echo))
+            .await
+            .unwrap();
+        assert_eq!(history_texts(&s).await, vec!["book", "next", "reply to: next"], "{policy}");
+        fx.cleanup(&[&s]).await;
+    }
+}
+
+/// Work that goes on after a client cancel keeps the partition until it ends, in the handler or
+/// in a run the handler left.
+#[tokio::test]
+async fn work_that_ignores_a_client_cancel_keeps_the_partition() {
+    for returns in [false, true] {
+        let fx = Backend::Sqlite.fixture(None).await;
+        let s = fx.thread().await;
+        let [entered, cancelled, gate] = [Gate::new(), Gate::new(), Gate::new()];
+        let host = Fake::new(Behavior::Shielded {
+            entered: entered.clone(),
+            cancelled: cancelled.clone(),
+            gate: gate.clone(),
+            returns,
+        });
+        let running = turn(&s, host, Some(Policy::Queue));
+        let running = tokio::spawn(async move {
+            running.run(a2a("book", "m1", None, None), Some("AST_1".into())).await
+        });
+        entered.wait().await;
+        s.partition(PARTITION_KEY).cancel_task("AST_1", Default::default()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), cancelled.wait())
+            .await
+            .expect("the handler sees the cancel");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let next = |id| {
+            let host = Fake::new(Behavior::Echo);
+            run_turn(&s, a2a("next", id, None, None), Some(Policy::Reject), host)
+        };
+        let held = next("m2").await;
+        assert!(matches!(held, Err(StorageError::Rejected { .. })), "returns: {returns}");
+        gate.set();
+        let canceled = tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .expect("the turn ends with the work");
+        assert_eq!(canceled.unwrap().unwrap().task.status, TaskState::Canceled);
+        next("m3").await.expect("the partition is free");
+        fx.cleanup(&[&s]).await;
+    }
+}
+
 /// I-8: the message's `submitted` row is durable before the debounce, not after it.
 #[tokio::test]
 async fn the_submitted_row_is_durable_before_the_debounce() {
@@ -1010,6 +1124,9 @@ async fn the_submitted_row_is_durable_before_the_debounce() {
     assert_eq!(done.task.status, TaskState::Completed);
     fx.cleanup(&[&s]).await;
 }
+
+#[path = "cancel_tests.rs"]
+mod cancel;
 
 mod attachments {
     // Attachments cross the managed turn as application references, never inline upload bytes.

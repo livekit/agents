@@ -127,9 +127,15 @@ fn duplicate_calls_follow_the_tool_policy() {
     let (calls, executed, cancelled, mut d) =
         run(DuplicateMode::Replace, DuplicateScope::Name, same.clone());
     assert_eq!((executed, cancelled), (calls.clone(), vec![calls[0]]));
-    d.send(AgentRunEvent::ToolSettled { call: calls[0], report: (ToolOutcome::Cancelled).into() });
-    d.send(AgentRunEvent::ToolSettled { call: calls[1], report: (value("found")).into() });
-    assert_eq!(d.requests(), 2, "the replaced original settles before the step continues");
+    // Catches: the step waiting for a replaced body, or that body still answering the model.
+    d.send(AgentRunEvent::ToolSettled { call: calls[1], report: (value("new")).into() });
+    assert_eq!(d.requests(), 2, "the step waits for the replaced body");
+    assert!(
+        d.send(AgentRunEvent::ToolSettled { call: calls[0], report: (value("old")).into() })
+            .is_empty()
+    );
+    let (_, ctx, _) = d.request();
+    assert_eq!(transcript(&ctx.items).last().unwrap().1, "new");
 
     let (calls, executed, ..) = run(DuplicateMode::Confirm, DuplicateScope::Name, same.clone());
     assert_eq!(executed, [calls[0]]);
@@ -271,7 +277,10 @@ fn the_cleanup_deadline_decides_between_a_late_receipt_and_incomplete_cleanup() 
             assert_eq!(receipt, [cancelled]);
         } else {
             let pending = vec![format!("llm request {}", request.0)];
-            assert_eq!(woke, [AgentRunEffect::IncompleteCleanup { pending }, cancelled]);
+            assert_eq!(
+                woke,
+                [AgentRunEffect::IncompleteCleanup { pending, tools_only: false }, cancelled]
+            );
             assert!(receipt.is_empty(), "a receipt processed after settlement is inert");
         }
         assert!(d.run.wake_at().is_none());
@@ -323,7 +332,10 @@ fn a_refusal_renderer_missing_its_cleanup_deadline_is_reported_incomplete() {
     let effects = driver.send(AgentRunEvent::Wake);
     assert!(matches!(
         effects.as_slice(),
-        [AgentRunEffect::IncompleteCleanup { pending }, AgentRunEffect::Finished { .. }]
+        [
+            AgentRunEffect::IncompleteCleanup { pending, tools_only: true },
+            AgentRunEffect::Finished { .. },
+        ]
             if pending == &vec![format!("tool call {}", call.0)]
     ));
     assert!(matches!(driver.finished(), Some(Err(RunError::Cancelled))));

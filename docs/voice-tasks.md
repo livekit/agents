@@ -87,8 +87,9 @@ async def decline(ctx: RunContext[object], reason: str) -> Failed:
 ```
 
 Only the tools of the task's own agent end it this way; a `Failed` from the
-caller's tools has its ordinary meaning. Cancellation and session closure
-still cancel the caller's await (`asyncio.CancelledError`).
+caller's tools has its ordinary meaning. Session closure, and a cancel inside
+[`ctx.allow_cancellation()`](tools.md#cancellation), still cancel the caller's
+await (`asyncio.CancelledError`).
 
 ```python
 from pydantic import BaseModel, EmailStr

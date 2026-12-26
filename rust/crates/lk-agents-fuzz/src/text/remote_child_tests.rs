@@ -277,8 +277,8 @@ impl AgentCallbacks for Host {
     ) -> BoxFuture<'a, Result<ValidatedOutput, HostError>> {
         self.base.validate_output(cx, invocation, candidate)
     }
-    fn cancel(&self, invocation: &Invocation) {
-        self.base.cancel(invocation);
+    fn cancel(&self, invocation: &Invocation, forced: bool) {
+        self.base.cancel(invocation, forced);
     }
 }
 

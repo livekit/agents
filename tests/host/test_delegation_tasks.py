@@ -975,7 +975,9 @@ async def test_a_working_task_correction_keeps_the_original_call_as_the_only_res
 
 
 @contextlib.asynccontextmanager
-async def travel_desk(peer: Peer, action: str, task_id: str) -> AsyncIterator[VoiceSession]:
+async def travel_desk(
+    remote: RemoteAgent, action: str, task_id: Callable[[], str]
+) -> AsyncIterator[VoiceSession]:
     """A desk that hands each of the person's messages to the travel agent once. The routing
     model answers `action` for the ones after the first."""
 
@@ -986,7 +988,7 @@ async def travel_desk(peer: Peer, action: str, task_id: str) -> AsyncIterator[Vo
             return "I'm on it."
         return tool_call("travel", request=latest)
 
-    routing = FakeLLM(lambda history: call_route(routing_input(history), action, task_id))
+    routing = FakeLLM(lambda history: call_route(routing_input(history), action, task_id()))
     async with VoiceSession(
         vad=None, delegation=DelegationOptions(routing_model=routing)
     ) as session:
@@ -994,7 +996,7 @@ async def travel_desk(peer: Peer, action: str, task_id: str) -> AsyncIterator[Vo
             Agent(
                 name="desk",
                 instructions="Help with travel.",
-                tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+                tools=[remote.as_tool()],
                 llm=FakeLLM(frontend),
             )
         )
@@ -1017,7 +1019,8 @@ async def test_a_call_that_running_work_covers_sends_nothing(peer: Peer) -> None
         return [working, release, ended]
 
     peer.events = events
-    async with travel_desk(peer, "skip", "friday") as session:
+    travel = RemoteAgent(peer.url, name="travel")
+    async with travel_desk(travel, "skip", lambda: "friday") as session:
         await session.generate_reply(user_input="Is it booked?")
         await until(lambda: len(call_outputs(session)) == 2, "the covered call never ended")
         release.set()
@@ -1036,7 +1039,8 @@ async def test_a_follow_up_refused_because_its_task_just_ended_says_so(
     """The refused follow-up is sent once, and the original call reads the task's result."""
     peer.hold = True
     peer.refuses = lambda message: "taskId" in message
-    async with travel_desk(peer, "continue", "remote-task") as session:
+    travel = RemoteAgent(peer.url, name="travel")
+    async with travel_desk(travel, "continue", lambda: "remote-task") as session:
         first = {"contextId": "remote-context"}
         [ended] = travel_task(first, "remote-task", "Booked for Friday", completed=True)
         peer.task_snapshot = ended["task"]
@@ -1050,6 +1054,35 @@ async def test_a_follow_up_refused_because_its_task_just_ended_says_so(
         assert refusal.is_error
         assert "the task has ended; start new work without task_id" in refusal.output
         assert peer.methods == ["SendStreamingMessage", "SendStreamingMessage", "GetTask"]
+
+
+async def test_a_waiting_follow_up_of_a_canceled_task_stays_answered_as_forwarded(
+    a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]],
+) -> None:
+    """Another client cancels the task: the original call ends without the backend's result."""
+    received: list[dict[str, str]] = []
+
+    async def travel(ctx: agents_a2a.A2ASessionContext) -> str:
+        received.append({"id": ctx.task_id, "contextId": ctx.thread.id})
+        if len(received) == 1:
+            await asyncio.Future[None]()
+        return "Changed to Saturday"
+
+    async with a2a_door(travel, inbox="queue") as door:
+        remote = RemoteAgent(str(door.base_url).rstrip("/"), name="travel", token="t")
+        async with travel_desk(remote, "continue", lambda: received[0]["id"]) as session:
+            await session.generate_reply(user_input="Actually Saturday")
+            await until(lambda: len(call_outputs(session)) == 2, "the follow-up was not forwarded")
+            cancel = {"jsonrpc": "2.0", "id": 1, "method": "tasks/cancel", "params": received[0]}
+            canceled = (await door.post("/v1", json=cancel)).json()
+            assert canceled["result"]["status"]["state"] == "TASK_STATE_CANCELED"
+            await until(
+                lambda: "is running" not in call_outputs(session)[0].output,
+                "the original call never ended",
+            )
+            original, follow_up = call_outputs(session)
+            assert "Saturday" not in original.output
+            assert follow_up.output == "Follow-up forwarded to the existing task."
 
 
 async def test_a_forwarded_voice_answer_is_not_reasked_when_the_agent_returns(peer: Peer) -> None:
@@ -1772,7 +1805,10 @@ async def test_an_answered_tasks_follow_up_is_asked_before_another_tasks_waiting
         assert prompts() == order
 
 
-CANCELLED = "The task is cancelled; it has stopped."
+CANCELLED = (
+    "The task is cancelled. Work that cannot be stopped may still finish; "
+    "its result will not arrive."
+)
 REFUSED = "That task could not be cancelled."
 UNCONFIRMED = "Cancelling the task was requested, but it is not confirmed yet whether it stopped."
 

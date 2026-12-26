@@ -352,7 +352,7 @@ a plain fact for the frontend to relay:
 
 | Observed | The model reads |
 | --- | --- |
-| The task's state is canceled | The task is cancelled; it has stopped. |
+| The task's state is canceled | The task is cancelled. Work that cannot be stopped may still finish; its result will not arrive. |
 | The peer definitely refused the control | That task could not be cancelled. |
 | A lost reply, or reconciliation showing work still running | Cancelling the task was requested, but it is not confirmed yet whether it stopped. |
 
@@ -661,6 +661,10 @@ result; otherwise the call is sent. Routing never cancels or replaces a task. Th
 | Its message went to an existing task | `Follow-up forwarded to the existing task.` |
 | It sent nothing, because running work already covers it | `This request is already tracked by the existing remote task; ...` |
 | Its message reached a task that had just ended | `the task has ended; start new work without task_id` |
+
+A follow-up that a `queue` backend admitted has already been answered as forwarded. When its task
+is canceled before its turn, the backend never runs it: the original call ends without a result,
+and nothing tells the model that the change was not applied.
 
 **Example:** "Find a table Friday for six" becomes "Make it Saturday". Six remains the party
 size, and a Friday result cannot be presented as Saturday's booking. The same task receives

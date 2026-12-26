@@ -92,7 +92,7 @@ class _core_LocalInteraction:
     def cancelled(self) -> None:
         """The tool call was cancelled: the running child is cancelled; `settled()` waits for it."""
     async def settled(self) -> None:
-        """After `cancelled()`: the child's settlement, bounded by the teardown limit."""
+        """After `cancelled()`: the child's settlement, once every tool it runs returned."""
     @property
     def extra(self) -> dict[str, object]:
         """The call's retained state: the child's own history while it waits on the person."""

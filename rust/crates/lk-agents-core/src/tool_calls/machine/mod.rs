@@ -748,8 +748,9 @@ impl ToolCalls {
             DuplicateMode::Confirm => None,
             DuplicateMode::Replace => {
                 for &i in &running {
-                    self.calls[i].cancellation_requested = true;
+                    // answered here: its body may run on, and its result is not read
                     fx.push(ToolCallEffect::Cancel { call: self.calls[i].id }.into());
+                    settle(&mut self.calls[i], ToolOutcome::Cancelled, false, fx);
                 }
                 for body in &outside {
                     fx.push(ToolCallEffect::CancelExecution { execution: body.execution }.into());

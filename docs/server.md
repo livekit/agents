@@ -136,11 +136,18 @@ reaches, crosses to the turn in the order the handler awaited it:
   forwarding wait until the turn reads, so a handler never runs ahead of its turn.
 - **Checkpoints.** A run's checkpoint (before a model request or a result delivery,
   and `stream()` before its first chunk) waits for the turn's verdict. It yields once
-  the client cancels the task; the run then stops and the task ends `canceled`.
-- **Cancellation.** A turn that loses its lease or fails a step cancels the handler.
-  The handler sees `CancelledError` where it waits. Its cleanup (`finally`, `async with`)
-  completes before the turn closes, up to the host teardown limit. A cancelled
-  handler commits nothing.
+  the client cancels the task; the run then stops, its finished steps stay in the history
+  and the task ends `canceled`.
+- **Cancellation.** A client cancel of the running task cancels its handler within about a
+  second; under `live` it cancels that task's own work. A turn that loses its lease or fails
+  a step cancels the handler too. The handler sees `CancelledError` where it waits, and its
+  cleanup (`finally`, `async with`) runs. After a client cancel its running tool stops only
+  inside [`ctx.allow_cancellation()`](tools.md#cancellation), and the turn keeps the partition
+  until the handler and its tools have ended, with no time limit, then saves the user's
+  message; work already done is not undone. A tool that opens no block holds the partition
+  until it returns, and under `queue` a new message that waits behind it fails `lease-timeout`
+  after `wait_timeout`. A lost lease or a failed step stops the tool anywhere; the turn then
+  waits up to the host teardown limit and commits nothing.
 - **A departed client.** A client that disconnects or stops reading does not stop the
   turn. The handler keeps running, its reports are dropped from that client's stream
   (`update()` texts still reach the journal), and the answer is committed and

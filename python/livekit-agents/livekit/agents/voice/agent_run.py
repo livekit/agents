@@ -87,7 +87,7 @@ from ..llm.utils import (
 from ..log import logger
 from ..types import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 from . import _BindingContextVar, _VoiceBinding
-from .events import Context_T, RunContext
+from .events import Context_T, RunContext, _cancel_once
 from .io import SpeechHandle
 from .run_result import RunResult, _tool_body
 
@@ -130,6 +130,9 @@ def door_hooks() -> RunHooks | None:
     return None if isinstance(_BindingContextVar.get(None), _TextRun) else _run_hooks.get()
 
 
+# how long a cancel is kept for an operation that has not started here
+_EARLY_CANCEL_SECONDS = 5.0
+
 _HooksToken = tuple[contextvars.Token[RunHooks | None], contextvars.Token[Any]]
 
 
@@ -170,6 +173,8 @@ class _TextRun(Generic[Context_T]):
         self.frame_id: FrameId | None = None
         # the agent tools this run is a delegate of
         self.depth = 0
+        # the tool call this run is the child of
+        self.caller: RunContext[Any] | None = None
 
     @property
     def usage(self) -> Usage:
@@ -397,8 +402,10 @@ class AgentCallbacks:
         self._output = OutputContract.of(agent)
         # for `cancel`; on a voice session a tool body outlives its callback after `ctx.update()`
         self._running: dict[tuple[str, int], asyncio.Task[Any]] = {}
-        # running tool bodies, for `answer_expert`
+        # running tool bodies, for `answer_expert` and `cancel`
         self._bodies: dict[tuple[str, int], RunContext[Any]] = {}
+        # operations canceled before they started here
+        self._early_cancels: set[tuple[str, int]] = set()
 
     async def render_instructions(self, invocation: Invocation) -> str:
         async with self._operation(invocation):
@@ -449,7 +456,13 @@ class AgentCallbacks:
             prepared.ctx._invocation = invocation
             key = _operation_key(invocation)
             self._bodies[key] = prepared.ctx
+            caller = binding.caller if isinstance(binding, _TextRun) else None
+            if caller is not None:
+                caller._child_calls.add(prepared.ctx)
+            prepared.ctx._body_task = asyncio.current_task()
             try:
+                if key in self._early_cancels:
+                    raise asyncio.CancelledError
                 body = _tool_body(
                     self._agent,
                     prepared.ctx.function_call.name,
@@ -466,6 +479,9 @@ class AgentCallbacks:
                 return _completion(prepared.ctx, _classified(prepared.ctx.function_call, None, e))
             finally:
                 self._bodies.pop(key, None)
+                if caller is not None:
+                    caller._child_calls.discard(prepared.ctx)
+                prepared.ctx._body_task = None
             report = _classified(prepared.ctx.function_call, output, None)
             if isinstance(output, Completed):
                 report = dataclasses.replace(report, transition=output.value)
@@ -537,10 +553,19 @@ class AgentCallbacks:
             dataclasses.asdict(template),
         )
 
-    def cancel(self, invocation: Invocation) -> None:
-        task = self._running.get(_operation_key(invocation))
-        if task is not None:
-            task.cancel()
+    def cancel(self, invocation: Invocation, forced: bool) -> None:
+        key = _operation_key(invocation)
+        body = self._bodies.get(key)
+        if body is not None:
+            caller = body._run.caller if body._run is not None else None
+            body._request_cancel(forced or (caller is not None and caller._cancel_forced))
+        elif (task := self._running.get(key)) is not None:
+            _cancel_once(task)
+        else:
+            # the operation has not started, or its end is on the way: the second is forgotten
+            self._early_cancels.add(key)
+            loop = asyncio.get_running_loop()
+            loop.call_later(_EARLY_CANCEL_SECONDS, self._early_cancels.discard, key)
 
     def answer_expert(self, invocation: Invocation, answer: DelegationInput) -> None:
         ctx = self._bodies.get(_operation_key(invocation))
@@ -708,6 +733,7 @@ async def run_agent_tool(
         history, thread, store = list(session.history.items), session.thread, session._store
         conn_options = DEFAULT_API_CONNECT_OPTIONS
     run = _TextRun(agent, history=[], context=ctx.context, hooks=None, conn_options=conn_options)
+    run.caller = ctx
     run.depth = (parent.depth if parent is not None else 0) + 1
     resources = run_resources(agent, None, [run])
     try:
@@ -734,9 +760,10 @@ async def run_agent_tool(
         )
         run.runner = interaction
         try:
-            outcome = await interaction.run(
-                _Delegation(ctx), arguments, history, session is not None, conn_options
-            )
+            async with ctx.allow_cancellation():
+                outcome = await interaction.run(
+                    _Delegation(ctx), arguments, history, session is not None, conn_options
+                )
         except asyncio.CancelledError:
             interaction.cancelled()
             await interaction.settled()
