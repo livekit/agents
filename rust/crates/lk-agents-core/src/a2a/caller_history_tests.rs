@@ -305,6 +305,29 @@ fn a_batch_keeps_the_source_of_each_business_part() {
     assert!(text.ends_with("Caller response\nNo\nOther"));
 }
 
+#[test]
+fn agent_requests_separate_speech_without_spending_the_transcript_budget() {
+    let speech = |id: &str| {
+        let mut message = ChatMessage::text(id, Role::User, id, UNIX_EPOCH);
+        message.transcript_confidence = Some(0.9);
+        ChatItem::Message(message)
+    };
+    let mut history = vec![
+        ChatItem::Message(ChatMessage::text("old", Role::User, "Earlier topic", UNIX_EPOCH)),
+        speech("Under $650"),
+    ];
+    for i in 0..MAX_MESSAGES {
+        let mut request = ChatMessage::text(i.to_string(), Role::User, "Check fares", UNIX_EPOCH);
+        request.extra.insert(SOURCES_KEY.into(), json!([FRONTEND]));
+        history.push(ChatItem::Message(request));
+    }
+    history.push(speech("Friday works"));
+    assert_eq!(
+        crate::delegation::remote::transcript::initial(&history),
+        [speech("Under $650"), speech("Friday works")]
+    );
+}
+
 fn corrected_prompt(saved: &mut Vec<CallerLine>) -> String {
     let message = order_message(
         "follow-up",

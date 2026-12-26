@@ -194,6 +194,11 @@ fn recent<'a>(
     let mut in_speech = false;
     let mut result = Vec::new();
     for message in messages {
+        if is_frontend_request(message) {
+            // An upstream request separates speech fragments without using a caller turn.
+            in_speech = false;
+            continue;
+        }
         if !matches!(message.role, Role::User | Role::Assistant) {
             continue;
         }
@@ -223,7 +228,7 @@ fn recent<'a>(
             }
         }
         in_speech = speech;
-        if !elsewhere.contains(message.id.as_str()) && !is_frontend_request(message) {
+        if !elsewhere.contains(message.id.as_str()) {
             let Some(left) = chars.checked_sub(len) else { break };
             chars = left;
             result.push(ChatItem::Message(message.clone()));
