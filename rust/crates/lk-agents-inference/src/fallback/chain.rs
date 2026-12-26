@@ -75,6 +75,12 @@ pub(crate) struct ChainCall {
 
 pub enum Attempt<T> {
     Served(T),
+    /// A live stream failed with input still arriving: the next attempt takes the input from here,
+    /// replaying nothing. `progressed` restarts the entry's retries.
+    Disconnected {
+        error: ProviderError,
+        progressed: bool,
+    },
     Failed {
         error: ProviderError,
         /// Whether anything reached the consumer before the failure; prevents replay.
@@ -559,16 +565,25 @@ impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T
         };
         let clock = self.chain.clock.as_ref();
         let observation = active.observe(clock, self.deadline, &self.cancel).await;
+        let mut disconnected = false;
         let event = match observation {
             AttemptObservation::Interrupted(event) => event,
             AttemptObservation::Completed(outcome, updated_state) => {
                 if let Some(updated_state) = updated_state {
                     *state = updated_state;
                 }
+                disconnected = matches!(outcome, Attempt::Disconnected { .. });
                 match outcome {
                     Attempt::Served(value) => self.served(&active, value),
+                    Attempt::Disconnected { error, progressed } => {
+                        if progressed {
+                            self.request.reset_retries();
+                        }
+                        ChainEvent::Failed { attempt: active.id, error, produced_output: false }
+                    }
                     Attempt::Failed { error, produced_output } => {
-                        self.failed(&active, error, produced_output)
+                        self.entry_failed(active.index, &error, !produced_output);
+                        ChainEvent::Failed { attempt: active.id, error, produced_output }
                     }
                 }
             }
@@ -596,6 +611,11 @@ impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T
                 .effects
                 .iter()
                 .any(|effect| matches!(effect, FallbackChainEffect::Finished(Err(_))));
+            // A probe beside the retry would send the live audio to the provider twice, and one of a
+            // stream that gave up would hear none.
+            if disconnected && !self.request.retrying() {
+                self.entry_failed(index, &error, !gave_up);
+            }
             self.chain.entries[index].failed(error, !gave_up);
         }
     }
@@ -610,24 +630,18 @@ impl<B: Backend, T: Send + 'static, S: Clone + Send + 'static> ChainRun<'_, B, T
     }
 
     /// A timeout at the request's own deadline is not the entry's fault; any other failure marks
-    /// it down and, unless output already reached the consumer, starts its recovery probe.
-    fn failed(
-        &self,
-        active: &RunningAttempt<T, S>,
-        error: ProviderError,
-        produced_output: bool,
-    ) -> ChainEvent {
-        let (chain, index) = (self.chain, active.index);
+    /// it down and, when `probe`, starts its recovery probe.
+    fn entry_failed(&self, index: usize, error: &ProviderError, probe: bool) {
+        let chain = self.chain;
         let failed = !(error.api_kind() == Some(ApiErrorKind::Timeout)
             && self.deadline.is_some_and(|at| chain.clock.now() >= at))
-            && chain.observe_result(index, Err(&error));
+            && chain.observe_result(index, Err(error));
         if failed {
             chain.select(index, 0);
         }
-        if failed && !produced_output && !self.cancel.is_cancelled() {
+        if failed && probe && !self.cancel.is_cancelled() {
             chain.try_recovery(index, self.slot, self.req, &self.recover_conn, self.deadline);
         }
-        ChainEvent::Failed { attempt: active.id, error, produced_output }
     }
 
     fn finish(&mut self, result: Result<(), ProviderError>) -> Result<T, ProviderError> {
