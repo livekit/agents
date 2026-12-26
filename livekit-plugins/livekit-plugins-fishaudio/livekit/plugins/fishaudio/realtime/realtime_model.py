@@ -23,6 +23,7 @@ from livekit.agents.utils import is_given
 from livekit.plugins import openai
 
 from ..models import RealtimeClock, RealtimeModels
+from ..tts import USER_AGENT
 
 FISH_REALTIME_BASE_URL = "wss://api.fish.audio/v1/realtime"
 
@@ -150,6 +151,11 @@ class RealtimeSession(_impl.FishRealtimeSession):
             language=realtime_model._language,
             turn_detection_disabled=turn_detection_disabled,
         )
+
+    def _create_ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
+        url, headers = super()._create_ws_url_and_headers()
+        headers["User-Agent"] = USER_AGENT
+        return url, headers
 
     async def _create_ws_conn(self) -> aiohttp.ClientWebSocketResponse:
         try:

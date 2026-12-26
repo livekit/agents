@@ -26,6 +26,7 @@ from yarl import URL
 
 from livekit.agents import APIConnectOptions, APIError, APIStatusError, llm
 from livekit.agents.utils.aio.channel import ChanEmpty
+from livekit.plugins.fishaudio import __version__
 from livekit.plugins.fishaudio.realtime import RealtimeModel, RealtimeSession
 
 pytestmark = pytest.mark.unit
@@ -152,6 +153,12 @@ async def test_azure_settings_in_the_environment_are_ignored(
     assert url == "wss://api.fish.audio/v1/realtime?model=realtime-1-mini"
     assert headers["Authorization"] == "Bearer fake"
     assert "api-key" not in headers
+
+
+async def test_connection_names_the_plugin_in_the_user_agent(open_session: Any) -> None:
+    _, headers = open_session()._create_ws_url_and_headers()
+
+    assert headers["User-Agent"] == f"livekit-plugins-fishaudio/{__version__}"
 
 
 def test_turn_detection_the_caller_set_is_not_turned_off() -> None:

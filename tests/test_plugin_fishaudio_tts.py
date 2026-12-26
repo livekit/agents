@@ -9,8 +9,10 @@ from collections.abc import Callable
 import aiohttp
 import msgpack
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
-from livekit.agents import APIStatusError
+from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError
 from livekit.agents.types import NOT_GIVEN
 
 from .stt_reconnect import FakeWebSocket
@@ -506,6 +508,43 @@ async def test_other_error_events_are_retried(frame, then_closes, message):
         assert [(e.error.message, e.error.retryable, e.recoverable) for e in errors] == [
             (message, True, True)
         ]
+
+
+@pytest.mark.real_time
+@pytest.mark.parametrize("caller_agent", [None, "my-app/2.0"])
+async def test_http_request_names_the_plugin_in_the_user_agent(caller_agent):
+    """A User-Agent the caller set on their session follows the plugin's."""
+    from livekit.plugins.fishaudio import TTS, __version__
+
+    received: list[str] = []
+
+    async def refuse(request: web.Request) -> web.Response:
+        received.extend(request.headers.getall("User-Agent"))
+        return web.Response(status=403)
+
+    app = web.Application()
+    app.router.add_post("/v1/tts", refuse)
+    session_headers = {"User-Agent": caller_agent} if caller_agent else None
+    async with TestServer(app) as server, aiohttp.ClientSession(headers=session_headers) as session:
+        tts = TTS(api_key="test-key", base_url=str(server.make_url("")), http_session=session)
+        with pytest.raises(APIStatusError):
+            await tts.synthesize("hi", conn_options=APIConnectOptions(max_retry=0)).collect()
+
+    plugin_agent = f"livekit-plugins-fishaudio/{__version__}"
+    assert received == [f"{plugin_agent} {caller_agent}" if caller_agent else plugin_agent]
+
+
+async def test_http_request_without_a_session_is_a_connection_error():
+    """Outside a job, with no http_session, synthesize() fails with an API error and reports it."""
+    from livekit.plugins.fishaudio import TTS
+
+    tts = TTS(api_key="test-key")
+    errors = []
+    tts.on("error", errors.append)
+    with pytest.raises(APIConnectionError, match="outside of a job context") as exc_info:
+        await tts.synthesize("hi", conn_options=APIConnectOptions(max_retry=0)).collect()
+
+    assert [(e.error, e.recoverable) for e in errors] == [(exc_info.value, False)]
 
 
 def TTS_opts(**overrides):
