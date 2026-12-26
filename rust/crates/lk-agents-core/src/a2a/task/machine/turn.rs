@@ -278,6 +278,7 @@ impl TaskMachine {
         };
         let partition_question = self.policy != Policy::Concurrent;
         let live = self.policy == Policy::Live;
+        let managed_working = self.live.report.as_ref().is_some_and(|report| report.working);
         let own_task = self.task_id.clone();
         let turn = self.turning();
         let out = turn.output.take().unwrap_or_default();
@@ -293,6 +294,7 @@ impl TaskMachine {
             out: &out,
             stop: turn.stop,
             answer_canceled,
+            managed_working,
             continued: turn.continued.as_ref(),
             partition_question,
             now: turn.at,

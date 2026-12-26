@@ -1175,3 +1175,6 @@ async fn a_batch_resend_recovers_a_task_a_live_owner_drained_before_it_died() {
     drop(run);
     fx.cleanup(&[&a, &b]).await;
 }
+
+#[path = "progress_recovery_tests.rs"]
+mod progress_recovery;
