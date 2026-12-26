@@ -106,8 +106,8 @@ A plain string handed to the chain (by a node or a custom output) never went thr
 reading, so its markup, any provider's tags, is taken out where it enters and its delivery kept.
 
 A voice that times its words (Cartesia, Inworld and ElevenLabs send their word timings, and
-LiveKit Inference asks for them by default; a voice behind `StreamAdapter` is timed sentence by
-sentence) paces the transcript by those timings, and the transcript keeps its own text: each timed word is matched to the next spoken word, silent text
+LiveKit Inference asks for them by default) paces the transcript by those timings, and the
+transcript keeps its own text: each timed word is matched to the next spoken word, silent text
 shows at the timing of the word after it, and a word the voice rewrote keeps its place. A voice
 that reads `$5` as "five dollars" times `$5` across both of its words; one that matches nothing
 nearby is mapped by position after four words, so the transcript never drifts far.

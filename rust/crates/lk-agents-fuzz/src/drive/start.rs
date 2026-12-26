@@ -466,11 +466,9 @@ impl Run {
         run.record.set_conn(setup.conn.unwrap_or(ConnSetup::DEFAULT), setup.chunked_tts);
         run.record.set_transcript(TranscriptSetup {
             synchronized: setup.sync_transcription,
-            aligned: setup.tts_alignment != TtsAlignment::None || setup.chunked_tts,
-            // A chunked voice's adapter stamps sentence by sentence and is not held to it (seed
-            // 31412 came back with no stamp).
+            // A chunked voice goes through the stream adapter, which claims no word timings.
+            aligned: setup.tts_alignment != TtsAlignment::None && !setup.chunked_tts,
             stamps: setup.tts_alignment == TtsAlignment::Words && !setup.chunked_tts,
-            adapted: setup.chunked_tts,
             late_reports: setup.avatar,
         });
         if let Some((nth, cli)) = console_mic {

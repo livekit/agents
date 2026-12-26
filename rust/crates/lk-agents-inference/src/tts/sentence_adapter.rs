@@ -95,9 +95,10 @@ impl Tts for StreamAdapter {
         }
     }
 
-    /// Verbatim from `stream_adapter.py:33`.
+    /// No word timings: the adapter only knows when each chunk's audio starts, and the timings of
+    /// the TTS it wraps start at 0 in every chunk.
     fn capabilities(&self) -> TtsCapabilities {
-        TtsCapabilities { streaming: true, aligned_transcript: true, ..self.tts.capabilities() }
+        TtsCapabilities { streaming: true, aligned_transcript: false, ..self.tts.capabilities() }
     }
 
     fn sample_rate(&self) -> Result<u32, lk_agents_abi::errors::HostError> {
