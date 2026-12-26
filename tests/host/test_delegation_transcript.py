@@ -470,6 +470,39 @@ async def test_redelegation_does_not_turn_a_request_into_caller_speech(
     assert downstream["metadata"][CALLER_RESPONSE] is False
 
 
+async def test_redelegation_keeps_the_last_five_caller_turns(
+    a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]], peer: Peer
+) -> None:
+    turns = ["From Newark.", "To Phoenix.", "Two seats.", "Keep it under $650.", "Friday works."]
+    agent = Agent(
+        name="travel",
+        instructions="Help with travel.",
+        tools=[RemoteAgent(peer.url, name="ticketing").as_tool()],
+        llm=FakeLLM(
+            [
+                "OK.",
+                *("Noted." for _ in turns),
+                tool_call("ticketing", request="Check fare"),
+                "Checking.",
+            ]
+        ),
+    )
+    async with a2a_door(handler_for(agent), inbox="queue") as door:
+        first = await door.post("/v1", json=send("Earlier topic", "first"))
+        thread = first.json()["result"]["task"]["contextId"]
+        for i, text in enumerate(turns):
+            await door.post("/v1", json=send(text, f"turn-{i}", context_id=thread))
+        request = send("Check flights", "agent", kind="delegation", context_id=thread)
+        await door.post("/v1", json=request)
+
+    [downstream] = peer.messages
+    request_part, transcript = downstream["parts"]
+    assert request_part == {"text": "Check fare"}
+    assert [m["content"] for m in transcript["data"]["items"]] == [
+        [text] for turn in turns for text in (turn, "Noted.")
+    ]
+
+
 @pytest.mark.parametrize("second_has_context", [False, True])
 async def test_batch_pairs_caller_text_with_its_request(
     a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]],
