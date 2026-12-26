@@ -322,6 +322,7 @@ fn a_turn_that_leaves_its_tool_running_does_not_answer_the_task() {
     let [progress] = stage.transitions.as_slice() else { panic!("{:?}", stage.transitions) };
     assert_eq!(progress.status, TaskState::Working);
     assert!(progress.patch.status_message.is_some());
+    assert!(progress.patch.history.is_none(), "the receive stored the task's messages");
     assert!(!progress.patch.answered, "a request that watches the task keeps waiting");
 }
 

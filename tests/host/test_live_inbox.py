@@ -277,6 +277,8 @@ async def test_a_follow_up_to_a_live_agent_is_a_turn_beside_its_running_tool(
                 assert "Booked reservation R1." in "".join(stream.answer())
         assert requests["m-booking"] > 0
         assert requests["m-change"] == 0, "the outcome's usage counts for one request"
+        saved = await get_task(door, task, thread)
+        assert [m["messageId"] for m in saved["history"]] == ["m-booking", "m-change"]  # type: ignore[attr-defined]
     assert service.started == [task]
 
 

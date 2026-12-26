@@ -203,7 +203,8 @@ pub fn settle(s: Settle<'_>) -> Result<Settlement, StorageError> {
     let base = match received {
         true => TaskPatch {
             message_id: Some(last.message_id.clone()),
-            history: Some(s.batch.iter().map(Message::to_a2a).collect()),
+            // the receive stored a lone message, and a continuation appends to it
+            history: (s.batch.len() > 1).then(|| s.batch.iter().map(Message::to_a2a).collect()),
             ..TaskPatch::default()
         },
         false => TaskPatch::default(),
@@ -587,6 +588,33 @@ mod tests {
 
     fn statuses(s: &Settlement) -> Vec<(&str, TaskState)> {
         s.transitions.iter().map(|t| (t.task_id.as_str(), t.status)).collect()
+    }
+
+    /// The receive stored a lone message, and a continuation may have appended to it since.
+    #[test]
+    fn only_a_batch_of_several_messages_writes_its_tasks_history() {
+        let batch = [msg("m1", "where"), msg("m2", "are you")];
+        let task_ids = ["AST_1".to_owned(), "AST_2".to_owned()];
+        let history = |n: usize| {
+            let settled = settle(Settle {
+                batch: &batch[..n],
+                task_ids: &task_ids[..n],
+                answer_task: &task_ids[n - 1],
+                user_message: crate::a2a::batch_to_chat_message(&batch[..n], 2.0, "item".into()),
+                out: &HandlerOutput { output: Some(json!("here")), ..HandlerOutput::default() },
+                stop: None,
+                answer_canceled: false,
+                continued: None,
+                partition_question: true,
+                now: 2.0,
+                ids: ids(),
+            });
+            let answer = settled.unwrap().transitions.pop().unwrap();
+            let messages = answer.patch.history?;
+            Some(messages.into_iter().map(|m| m.message_id).collect::<Vec<_>>())
+        };
+        assert_eq!(history(1), None);
+        assert_eq!(history(2), Some(vec!["m1".to_owned(), "m2".to_owned()]));
     }
 
     /// A handler's `Rejected` and `Working` set those task states with their text as the status message; neither completes with an artifact.
