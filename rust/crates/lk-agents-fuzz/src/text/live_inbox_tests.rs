@@ -269,11 +269,29 @@ impl TurnHost for ManagedHandler {
                 booking || human == "When is check-in?",
                 "the story admits only its booking and its side questions"
             );
+            let store = ContextStore::turn(
+                self.database.backend.clone(),
+                ctx.thread_id.clone(),
+                ctx.partition_key.clone(),
+                ctx.context_scopes.clone(),
+                ctx.state.clone(),
+                ctx.read_only,
+                self.env.tracer.root(),
+            )
+            .await
+            .unwrap();
+            // The booking and the first side question load the same absent scope.
+            let scope = store.load("root:desk".into(), "desk".into(), vec![]).await.unwrap();
+            store
+                .save("root:desk".into(), "desk".into(), scope.revision, vec![], None)
+                .await
+                .unwrap();
             if !booking && self.opaque_side {
                 return Ok(HandlerOutput {
                     output: Some(Value::String("Check-in is at 3pm.".into())),
                     // This older handler view cannot replace the active native owner.
                     state: ctx.state.clone(),
+                    scope_writes: store.writes(),
                     ..Default::default()
                 });
             }
@@ -300,17 +318,6 @@ impl TurnHost for ManagedHandler {
                 },
                 Vec::new(),
             );
-            let store = ContextStore::turn(
-                self.database.backend.clone(),
-                ctx.thread_id.clone(),
-                ctx.partition_key.clone(),
-                ctx.context_scopes.clone(),
-                ctx.state.clone(),
-                ctx.read_only,
-                self.env.tracer.root(),
-            )
-            .await
-            .unwrap();
             store.set_session_sink(port.clone()).unwrap();
             let view = SessionState::new(None).unwrap();
             let binding = Arc::new(SessionBinding::new(store.clone(), view).unwrap());
@@ -672,6 +679,9 @@ async fn live_story(opaque_side: bool, cancel_original: bool, sides: usize) {
         assert!(service.cancellations.lock().is_empty(), "observer loss is not task cancellation");
     }
     assert_eq!(service.starts.lock().len(), 1);
+    let scopes = observed.context_scopes(PARTITION_KEY).await.unwrap();
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(scopes[0].revision, sides as i64, "only fresh side saves advance the scope");
     let history = partition.history().await.unwrap();
     assert_eq!(history.iter().filter(|item| item.id == started.call_id).count(), 1);
     let outputs: Vec<_> = history.iter().filter(|item| item.id == started.output_id).collect();
