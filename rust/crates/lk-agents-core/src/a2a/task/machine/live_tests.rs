@@ -309,6 +309,23 @@ fn a_drain_with_nothing_to_run_keeps_the_open_live_turn() {
 }
 
 #[test]
+fn a_turn_that_leaves_its_tool_running_does_not_answer_the_task() {
+    let mut machine = machine();
+    let source = admit(&mut machine, "task_A");
+    let working = LiveTurnReport { working: true, ..report(&source) };
+
+    let Some(Operation::Stage(stage)) = machine.managed_turn(working, Duration::ZERO).unwrap()
+    else {
+        panic!("the reply is staged as the task's progress")
+    };
+
+    let [progress] = stage.transitions.as_slice() else { panic!("{:?}", stage.transitions) };
+    assert_eq!(progress.status, TaskState::Working);
+    assert!(progress.patch.status_message.is_some());
+    assert!(!progress.patch.answered, "a request that watches the task keeps waiting");
+}
+
+#[test]
 fn a_return_after_the_tasks_outcome_stages_only_its_saves_and_sql() {
     let mut machine = machine();
     let first = admit(&mut machine, "task_A");
