@@ -117,9 +117,8 @@ impl Queued {
 
 /// Where a publisher's events are kept for a resubscribing reader.
 enum TaskStream {
-    /// Opened by the first event, for its task. A continuation's (`Some`, with the id of the
-    /// question it answers) appends only right after that question: one that lost a write it
-    /// could not close has a gap no reader may cross.
+    /// The first event opens the stream. A continuation can follow consecutive questions
+    /// but must stop at any intervening event.
     Ready(TaskStreams, Option<Option<String>>),
     /// The next append must claim this cursor after asking or continuing a question.
     Open(TaskStreams, Box<StreamWriter>, Option<String>),
@@ -603,12 +602,31 @@ async fn persist(
     }
     let records: Result<Vec<_>, _> =
         run.iter().map(|queued| serde_json::to_value(&queued.event)).collect();
-    let after = claim.take();
-    let appended = match (records, after.as_deref()) {
+    let mut after = claim.take();
+    let appended = match (records, &mut after) {
         (Ok(records), None) => writer.append(&records, close).await.map(Some),
-        // Of the answers continuing one question, only the first to append after it keeps its
-        // events there.
-        (Ok(records), Some(at)) => writer.append_after(at, &records, close).await,
+        (Ok(records), Some(at)) => loop {
+            // Only a new answer may follow a sibling question that won the claim after
+            // lookup. A late settlement must stop at its original cursor.
+            match writer.append_after(at, &records, close).await {
+                Ok(None) if matches!(run[0].event, StreamResponse::Task(_)) => {}
+                result => break result,
+            }
+            let batch = match streams.read(task_id, at, false).await {
+                Ok(batch) => batch,
+                Err(error) => break Err(error),
+            };
+            let Some((next, _)) = batch.records.last() else { break Ok(None) };
+            if batch.closed
+                || !batch
+                    .records
+                    .iter()
+                    .all(|(_, record)| matches!(last_of(record), super::Last::Question(_)))
+            {
+                break Ok(None);
+            }
+            at.clone_from(next);
+        },
         (Err(error), _) => Err(lk_agents_storage::StorageError::NotSerializable(
             "A2A event".into(),
             error.to_string(),
@@ -667,9 +685,9 @@ enum Question {
     Missing,
 }
 
-/// The cursor of the question `asked` (its status message's id; without one, the stream's last
-/// question) in `task_id`'s stream. The turn that asked it keeps it after the task's row, so it
-/// is waited for, up to [`SETTLE`](super::SETTLE).
+/// Finds the last consecutive question starting at the status message ID `asked`.
+/// Without an ID, finds the last question in the stream. The task row can appear before
+/// the question reaches the stream, so wait up to [`SETTLE`](super::SETTLE).
 async fn question(
     streams: &TaskStreams,
     task_id: &str,
@@ -719,9 +737,12 @@ async fn question(
             return Question::Closed;
         }
         for (cursor, record) in &batch.records {
+            // Consecutive questions belong to one response. A submitted answer or any
+            // other intervening event ends that run, even if a later turn asks again.
             let this = matches!(
                 last_of(record),
-                super::Last::Question(id) if asked.is_none_or(|asked| id.as_deref() == Some(asked))
+                super::Last::Question(id) if (found.is_some() && !taken)
+                    || asked.is_none_or(|asked| id.as_deref() == Some(asked))
             );
             if this {
                 found = Some(cursor.clone());

@@ -493,3 +493,51 @@ async fn a_late_settlement_cannot_close_a_stream_claimed_by_an_answer() {
     assert!(!tail.closed);
     store.close().await;
 }
+
+#[tokio::test]
+async fn an_answer_follows_sibling_questions_but_never_another_answer() {
+    let store = lk_agents_storage::testing::Backend::streaming_store().await;
+    let streams = store.namespace.task_streams().await.unwrap().unwrap();
+    let clock = Watched::default();
+    let context = "AT_trip";
+    for raced in [false, true] {
+        let id = if raced { "AST_raced" } else { "AST_already_kept" };
+        let mut original = TaskStream::Ready(streams.clone(), None);
+        let ask = |message: &str| {
+            let mut row =
+                TaskRow { task_id: id.into(), status: TaskState::InputRequired, ..task() };
+            row.data.status_message =
+                Some(lk_agents_abi::storage::thread::agent_message(vec![], id, message.into()));
+            Queued::event(id, wire::final_status(&row, context), false)
+        };
+        let first = persist(&mut original, context, &[ask("q1")], false, &clock).await;
+        let mut answer = if raced {
+            // The writer found q1, but has not claimed it yet.
+            TaskStream::Open(
+                streams.clone(),
+                Box::new(streams.writer(id, context, "answer".into())),
+                first[0].clone(),
+            )
+        } else {
+            TaskStream::Ready(streams.clone(), Some(Some("q1".into())))
+        };
+        let second = persist(&mut original, context, &[ask("q2")], false, &clock).await;
+        let submit = || Queued::event(id, wire::submitted(id, context, 1), false);
+        let kept = persist(&mut answer, context, &[submit(), ask("q3")], false, &clock).await;
+        assert!(kept.iter().all(Option::is_some), "raced={raced}");
+        let mut late = TaskStream::Ready(streams.clone(), Some(Some("q1".into())));
+        assert_eq!(persist(&mut late, context, &[submit()], false, &clock).await, [None]);
+        let mut competing = TaskStream::Open(
+            streams.clone(),
+            Box::new(streams.writer(id, context, "competing".into())),
+            second[0].clone(),
+        );
+        assert_eq!(persist(&mut competing, context, &[submit()], false, &clock).await, [None]);
+        let replay = streams.read(id, second[0].as_deref().unwrap(), false).await.unwrap();
+        assert_eq!(replay.records.len(), 2);
+        assert_eq!(replay.records[0].0, kept[0].clone().unwrap());
+        assert_eq!(replay.records[1].0, kept[1].clone().unwrap());
+        assert!(!replay.closed);
+    }
+    store.close().await;
+}
