@@ -18,11 +18,8 @@ if TYPE_CHECKING:
 
 # The framework's turn instructions the frontend answers.
 ASK = "Ask the person this, in your own words"
-ASK_TOGETHER = "Ask the person these questions together"
 PROGRESS = "Tell the person how their request is going"
 PROGRESS_TOGETHER = "Tell the person how their requests are going"
-OUTCOME = "Present this remote tool outcome to the person"
-OUTCOMES_TOGETHER = "Present these remote tool outcomes to the person"
 # Notes that leave the model to handle the person's latest message.
 NOTES = (
     "Continue the recognized human responses reserved for your remote tools",
@@ -42,7 +39,7 @@ UPDATED = re.compile(
 RUNNING = (
     "Remote task ",
     "The remote request (",
-    "This request is already tracked by the existing remote task",
+    "Follow-up forwarded to the existing task.",
 )
 # What a backend's tool returns to have its model hand a request to a nested backend.
 HAND_OVER = "Hand this request to the {} backend: "
@@ -74,19 +71,32 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
         if isinstance(last, ChatMessage) and last.role in ("system", "developer")
         else ""
     )
+    # Text sessions still ask through a turn instruction.
     if instruction.startswith(ASK):
         return [instruction.split(": ", 1)[1]]
-    if instruction.startswith(ASK_TOGETHER):
-        return [" ".join(asked["question"] for asked in _data(instruction))]
+    pending = [
+        item.output.removeprefix("[To present] ")
+        .removeprefix(WAITING)
+        .partition("\nAsked by remote task ")[0]
+        for item in chat_ctx.items
+        if item.type == "function_call_output" and item.output.startswith("[To present] ")
+    ]
+    # Resume a cut-off result after a sentence the person already heard.
+    if pending:
+        previous = next((m for m in reversed(chat_ctx.messages()) if m.role == "assistant"), None)
+        if previous and previous.interrupted:
+            heard = previous.text_content or ""
+            for index, result in enumerate(pending):
+                first, separator, rest = result.partition(". ")
+                if separator and heard.startswith(first + "."):
+                    pending[index] = rest
+    if pending and _answered(chat_ctx):
+        return [" ".join(pending)]
     if instruction.startswith(PROGRESS):
         return [instruction.split(": ", 1)[1]]
     if instruction.startswith(PROGRESS_TOGETHER):
         return [" ".join(update["update"] for update in _data(instruction))]
-    if instruction.startswith(OUTCOME):
-        return [str(_data(instruction)["output"])]
-    if instruction.startswith(OUTCOMES_TOGETHER):
-        return [" ".join(str(outcome["output"]) for outcome in _data(instruction))]
-    if instruction and not instruction.startswith(NOTES):
+    if instruction and not pending and not instruction.startswith(NOTES):
         raise PolicyFailure(f"no reply to the instruction {instruction[:200]!r}")
     if last.type == "function_call_output" and _answered(chat_ctx):
         # new work under way is acknowledged, a continued task is not; finished calls are reported
@@ -117,8 +127,8 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
         calls.append({"call": backend.name, "arguments": {"request": utterance.text}})
     if calls:
         return calls
-    if utterance.reply is not None:
-        return [utterance.reply]
+    if utterance.reply is not None or pending:
+        return [" ".join(filter(None, [utterance.reply, *pending]))]
     raise PolicyFailure(f"the test gave no intent for {utterance}")
 
 

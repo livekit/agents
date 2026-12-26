@@ -90,3 +90,27 @@ fn what_the_turn_hook_adds_follows_the_users_words() {
     let effects = driver.settle_step();
     assert_eq!(requested(effects), ["What is my favorite fruit?", "Favorite fruit: mango."]);
 }
+
+#[test]
+fn a_preamble_does_not_acknowledge_a_result_before_the_follow_up() {
+    use crate::experts::{ExpertTool, Floor, Presentation};
+    use crate::tool_executor::ToolOutcome;
+    let mut driver = crate::agent_session::tests::driver();
+    let tools = [ExpertTool::remote("travel", "travel")];
+    let floor = Floor { tools: &tools, free: true, task: false };
+    let speech = driver
+        .start_speech(Ts::ZERO, SpeechSpec::new(SpeechKind::TurnReply, ReplySource::Llm, true));
+    let experts = &mut driver.session.experts;
+    experts.open("booking", tools[0].clone());
+    experts.recorded("booking");
+    experts.outcome("booking", ToolOutcome::Failed("No tables".into()));
+    let pending = experts.for_turn(floor, |_| true);
+    experts.presenting(speech, pending);
+    driver.activity.speech_scheduler.speech_mut(speech).unwrap().authorize_generation();
+    let preamble = ChatMessage::text("preamble", Role::Assistant, "Let me check.", UNIX_EPOCH);
+    driver.step_spoken(Ts::ZERO, speech, 1, false, true, true, Some(Box::new(preamble)));
+    assert_eq!(driver.session.experts.next(floor), None);
+    driver.step_spoken(Ts::ZERO, speech, 2, true, false, false, None);
+    assert!(matches!(driver.session.experts.next(floor), Some(Presentation::Outcomes(_))));
+    assert_eq!(driver.session.experts.next(floor), None);
+}

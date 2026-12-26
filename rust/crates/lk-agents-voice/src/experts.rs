@@ -95,6 +95,27 @@ pub enum Presentation {
     Outcomes(Vec<Resolution>),
 }
 
+/// Keep each question with its occurrence until the final words reach the person.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PendingPresentation {
+    pub questions: Vec<Question>,
+    pub outcomes: Vec<Resolution>,
+}
+
+impl PendingPresentation {
+    pub fn output_ids(&self) -> Vec<String> {
+        self.outcomes
+            .iter()
+            .map(|r| r.output_id.clone())
+            .chain(self.questions.iter().map(|q| q.output_id.clone()))
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.questions.is_empty() && self.outcomes.is_empty()
+    }
+}
+
 /// The pending input request a person's reply is collected for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingRequest {
@@ -159,6 +180,9 @@ struct Asked {
     /// Unheard, or the active agent lost this tool or a task took the interaction. Re-offering
     /// the prompt does not invalidate its earlier native delivery or a recognized response.
     suspended: bool,
+    /// A missed question gets one immediate retry. Another miss waits for a human turn.
+    #[serde(default)]
+    retry_at: Option<u64>,
     /// The person's turn count when it was asked: until they speak, the next prompt waits.
     #[serde(default)]
     turn: u64,
@@ -168,6 +192,18 @@ struct Asked {
     /// Asked again after a pass: passing it again leaves it open without asking a third time.
     #[serde(default)]
     repeated: bool,
+}
+
+impl Asked {
+    fn can_retry(&self, turn: u64) -> bool {
+        self.suspended && self.retry_at.is_none_or(|at| at <= turn)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioRetry {
+    Once(SpeechId),
+    Deferred,
 }
 
 /// The queue's records: serializable delegation references, queued events in order, and the
@@ -199,7 +235,10 @@ pub struct Experts {
     follow_up: (Option<String>, Option<String>),
     /// Live output receipts have no meaning after a call ends; communication owns recovery.
     #[serde(skip)]
-    presentations: BTreeMap<SpeechId, Vec<PendingRequest>>,
+    presentations: BTreeMap<SpeechId, PendingPresentation>,
+    /// Only the failed outputs wait. A new result can still take the floor.
+    #[serde(skip)]
+    audio_retries: BTreeMap<String, AudioRetry>,
     /// Admitted human responses awaiting an eligible live continuation; never persisted here.
     #[serde(skip)]
     responses: BTreeMap<InputRequestRef, lk_agents_abi::ChatMessage>,
@@ -398,6 +437,7 @@ impl Experts {
 
     /// Drop the call's queued progress and its question, queued or asked.
     fn withdraw(&mut self, output_id: &str) {
+        self.audio_retries.remove(output_id);
         if let Some(delegation) = self.delegations.get(output_id) {
             let current = delegation
                 .waiting
@@ -436,6 +476,27 @@ impl Experts {
     pub fn person_turn(&mut self) {
         self.turns += 1;
         self.answered.clear();
+        self.audio_retries.clear();
+    }
+
+    /// Retry a failed presentation once per turn and audio output. Several frames
+    /// can fail on one speech. Interruption still owns requeuing the unheard items.
+    pub(crate) fn output_failed(&mut self, speech: SpeechId) {
+        let Some(pending) = self.follow_up_presentation(speech) else { return };
+        for id in pending.output_ids() {
+            let retry = self.audio_retries.entry(id).or_insert(AudioRetry::Once(speech));
+            if *retry != AudioRetry::Once(speech) {
+                *retry = AudioRetry::Deferred;
+            }
+        }
+    }
+
+    pub(crate) fn output_replaced(&mut self) {
+        self.audio_retries.clear();
+    }
+
+    fn can_retry_audio(&self, id: &str) -> bool {
+        self.audio_retries.get(id) != Some(&AudioRetry::Deferred)
     }
 
     /// The next presentation among events the active agent's tools reach.
@@ -447,7 +508,7 @@ impl Experts {
     /// and routine progress wait, results and exact output do not. Questions come first when a
     /// suspended one is reachable again or one leads the queue.
     ///
-    /// A prompt only asks: progress and results are always presentations of their own.
+    /// On an idle floor, progress and results have their own presentations.
     ///
     /// Fairness: waiting questions are asked in arrival order, so a newer task never overtakes
     /// an older one, except a bounded follow-up: until a task the person just answered is heard
@@ -471,31 +532,41 @@ impl Experts {
         let eligible = |q: &Queued| {
             reaches(&q.output_id)
                 && match &q.event {
-                    ExpertInboxEvent::Outcome(_) | ExpertInboxEvent::Exact { .. } => {
+                    ExpertInboxEvent::Outcome(_) => {
                         self.delegations[&q.output_id].recorded
+                            && self.can_retry_audio(&q.output_id)
                     }
-                    ExpertInboxEvent::Question { passed, .. } => {
-                        self.due(*passed)
-                            && Self::room(&awaiting, self.expert(&q.output_id)) > 0
-                            && self.follows_up(&q.output_id)
+                    ExpertInboxEvent::Exact { .. } => self.delegations[&q.output_id].recorded,
+                    ExpertInboxEvent::Question { passed, verbatim, .. } => {
+                        (*verbatim || self.delegations[&q.output_id].recorded)
+                            && self.can_retry_audio(&q.output_id)
+                            && self.due(*passed)
+                            && self.can_ask(&q.output_id, *verbatim, &awaiting)
                     }
                     ExpertInboxEvent::Progress(_) => awaiting.is_empty(),
                 }
         };
         let reoffer = awaiting.is_empty()
             && self.answered.is_empty()
-            && self.asked.iter().any(|(id, asked)| asked.suspended && reaches(id));
+            && self.asked.iter().any(|(id, asked)| {
+                asked.can_retry(self.turns) && reaches(id) && self.can_retry_audio(id)
+            });
         let at = self.queue.iter().position(eligible);
         let leads =
             at.is_some_and(|at| matches!(self.queue[at].event, ExpertInboxEvent::Question { .. }));
         if reoffer || leads {
-            return Some(Presentation::Questions(self.take_questions(floor, &awaiting)));
+            return Some(Presentation::Questions(self.take_questions(
+                floor,
+                self.turns,
+                &awaiting,
+                Self::can_retry_audio,
+            )));
         }
         let at = at?;
         if matches!(&self.queue[at].event,
             ExpertInboxEvent::Outcome(outcome) if !Self::exact_outcome(outcome))
         {
-            return Some(Presentation::Outcomes(self.take_outcomes(floor)));
+            return Some(Presentation::Outcomes(self.take_outcomes(floor, Self::can_retry_audio)));
         }
         let Queued { output_id, event } = self.queue.remove(at)?;
         Some(match event {
@@ -516,7 +587,7 @@ impl Experts {
     fn awaiting_person(&self) -> BTreeMap<ExpertKey, usize> {
         let mut awaiting = BTreeMap::new();
         for (output_id, asked) in &self.asked {
-            if !asked.suspended && asked.turn == self.turns {
+            if !asked.suspended && asked.turn >= self.turns {
                 *awaiting.entry(self.expert(output_id).clone()).or_default() += 1;
             }
         }
@@ -538,10 +609,17 @@ impl Experts {
         MAX_ASKED_TOGETHER.saturating_sub(awaiting.values().sum())
     }
 
-    /// Until each task the person just answered was heard from again, only its own follow-up
-    /// can be asked: the follow-up is not overtaken by a question that merely arrived first.
-    fn follows_up(&self, output_id: &str) -> bool {
-        self.answered.is_empty() || self.follow_up.0.as_deref() == Some(output_id)
+    /// Queue selection and prompt assembly must agree. Otherwise an empty prompt
+    /// leaves the same question at the head of the idle loop.
+    fn can_ask(
+        &self,
+        output_id: &str,
+        verbatim: bool,
+        awaiting: &BTreeMap<ExpertKey, usize>,
+    ) -> bool {
+        (!verbatim || awaiting.is_empty())
+            && Self::room(awaiting, self.expert(output_id)) > 0
+            && (self.answered.is_empty() || self.follow_up.0.as_deref() == Some(output_id))
     }
 
     /// A passed question is due again once another prompt was asked after its pass.
@@ -558,7 +636,7 @@ impl Experts {
     /// and, the first time, goes back in line behind the questions already waiting.
     fn pass(&mut self) {
         for (output_id, asked) in &mut self.asked {
-            if asked.suspended || asked.passed || asked.turn == self.turns {
+            if asked.suspended || asked.passed || asked.turn >= self.turns {
                 continue;
             }
             asked.passed = true;
@@ -580,11 +658,13 @@ impl Experts {
     fn take_questions(
         &mut self,
         floor: Floor<'_>,
+        turn: u64,
         awaiting: &BTreeMap<ExpertKey, usize>,
+        visible: impl Fn(&Self, &str) -> bool,
     ) -> Vec<Question> {
         let reaches = |output_id: &str| floor.reaches(&self.delegations[output_id].tool);
-        let suspended =
-            self.asked.iter().filter(|(id, a)| a.suspended && reaches(id)).map(|(output_id, a)| {
+        let suspended = self.asked.iter().filter(|(id, a)| a.can_retry(turn) && reaches(id)).map(
+            |(output_id, a)| {
                 let question = Question {
                     output_id: output_id.clone(),
                     request_id: a.request_id.clone(),
@@ -592,7 +672,8 @@ impl Experts {
                     verbatim: a.verbatim,
                 };
                 (question, a.repeated)
-            });
+            },
+        );
         let queued = self.queue.iter().filter(|q| reaches(&q.output_id)).filter_map(|q| {
             let ExpertInboxEvent::Question { request_id, question, verbatim, passed } = &q.event
             else {
@@ -604,14 +685,15 @@ impl Experts {
                 question: question.clone(),
                 verbatim: *verbatim,
             };
-            self.due(*passed).then_some((question, passed.is_some()))
+            ((*verbatim || self.delegations[&q.output_id].recorded) && self.due(*passed))
+                .then_some((question, passed.is_some()))
         });
         let mut sources = BTreeSet::new();
         let candidates: Vec<_> = suspended
             .chain(queued)
-            .filter(|(q, _)| self.follows_up(&q.output_id))
-            .filter(|(q, _)| awaiting.is_empty() || !q.verbatim)
-            .filter(|(q, _)| Self::room(awaiting, self.expert(&q.output_id)) > 0)
+            .filter(|(q, _)| {
+                visible(self, &q.output_id) && self.can_ask(&q.output_id, q.verbatim, awaiting)
+            })
             .filter(|(q, _)| sources.insert(q.output_id.clone()))
             .collect();
         let Some((first, _)) = candidates.first() else {
@@ -645,7 +727,8 @@ impl Experts {
                 question: q.question.clone(),
                 verbatim: q.verbatim,
                 suspended: false,
-                turn: self.turns,
+                retry_at: self.asked.get(&q.output_id).and_then(|a| a.retry_at),
+                turn,
                 passed: false,
                 repeated,
             };
@@ -655,28 +738,67 @@ impl Experts {
         questions
     }
 
+    /// Apply the same ordering and pacing as idle presentation. A question the
+    /// person has already heard gets its chance to be answered first.
+    pub(crate) fn for_turn(
+        &mut self,
+        floor: Floor<'_>,
+        visible: impl Fn(&str) -> bool,
+    ) -> PendingPresentation {
+        self.observe(floor);
+        let outcomes = self.take_outcomes(floor, |_, id| visible(id));
+        let mut pending = PendingPresentation { outcomes, ..Default::default() };
+        let reaches = |id: &str| floor.reaches(&self.delegations[id].tool);
+        if !self.awaiting_person().is_empty()
+            || self.asked.iter().any(|(id, a)| a.suspended && a.verbatim && reaches(id))
+            || self.queue.iter().any(|q| {
+                reaches(&q.output_id)
+                    && matches!(
+                        q.event,
+                        ExpertInboxEvent::Question { verbatim: true, .. }
+                            | ExpertInboxEvent::Exact { .. }
+                    )
+            })
+        {
+            return pending;
+        }
+        // The human message is committed just after selection.
+        pending.questions =
+            self.take_questions(floor, self.turns + 1, &BTreeMap::new(), |_, id| visible(id));
+        pending
+    }
+
     /// Every presentable result up to the next ordered output (exact text or a verbatim
     /// result), which keeps its place.
-    fn take_outcomes(&mut self, floor: Floor<'_>) -> Vec<Resolution> {
+    fn take_outcomes(
+        &mut self,
+        floor: Floor<'_>,
+        visible: impl Fn(&Self, &str) -> bool,
+    ) -> Vec<Resolution> {
         let mut taken = Vec::new();
         let mut ordered = false;
-        let mut rest = VecDeque::new();
-        for queued in self.queue.drain(..) {
+        for queued in std::mem::take(&mut self.queue) {
             let ready = !ordered
                 && floor.reaches(&self.delegations[&queued.output_id].tool)
                 && self.delegations[&queued.output_id].recorded;
             match queued.event {
                 ExpertInboxEvent::Outcome(outcome) if ready && !Self::exact_outcome(&outcome) => {
-                    taken.push(Resolution { output_id: queued.output_id, outcome });
+                    if visible(self, &queued.output_id) {
+                        taken.push(Resolution { output_id: queued.output_id, outcome });
+                    } else {
+                        self.queue.push_back(Queued {
+                            output_id: queued.output_id,
+                            event: ExpertInboxEvent::Outcome(outcome),
+                        });
+                    }
                 }
                 ExpertInboxEvent::Outcome(_) | ExpertInboxEvent::Exact { .. } if ready => {
                     ordered = true;
-                    rest.push_back(queued);
+                    self.queue.push_back(queued);
                 }
-                _ => rest.push_back(queued),
+                _ => self.queue.push_back(queued),
             }
         }
-        self.queue = rest;
         taken
     }
 
@@ -735,15 +857,18 @@ impl Experts {
         }
     }
 
-    /// Scheduling refused this exact asked question before any presentation began.
-    /// Keep its source and native reference; another eligible delivery can retry it later.
-    pub(crate) fn defer_question(&mut self, request: &PendingRequest) {
+    /// Keep the same occurrence available. A silent standalone generation waits for the
+    /// next human turn so it cannot immediately request itself again.
+    pub(crate) fn defer_question(&mut self, request: &Question, retry_now: bool) {
         if let Some(asked) = self
             .asked
             .get_mut(&request.output_id)
             .filter(|asked| asked.request_id == request.request_id)
         {
             asked.suspended = true;
+            if !retry_now {
+                asked.retry_at = Some(self.turns + 1);
+            }
         }
     }
 
@@ -920,30 +1045,111 @@ impl Experts {
         })
     }
 
-    /// Scheduled questions have no delivery authority until that speech reports actual words.
-    pub fn presenting(&mut self, speech: SpeechId, requests: Vec<PendingRequest>) {
-        self.presentations.insert(speech, requests);
-    }
-
-    pub fn delivered(&mut self, speech: SpeechId) -> Vec<InputRequestRef> {
-        let requests = self.presentations.remove(&speech).unwrap_or_default();
-        // A late receipt belongs to the words actually delivered, even if a newer input has
-        // superseded that occurrence. Shared input state decides response eligibility.
-        requests
-            .iter()
-            .filter_map(|request| {
-                self.delegations.get(&request.output_id)?.requests.get(&request.request_id)?.clone()
-            })
-            .collect()
-    }
-
-    /// Unspoken scheduled questions are offered again when the floor permits.
-    pub fn presentation_ended(&mut self, speech: SpeechId) {
-        self.announcing.remove(&speech);
-        for request in self.presentations.remove(&speech).unwrap_or_default() {
-            self.defer_question(&request);
+    pub(crate) fn presenting(&mut self, speech: SpeechId, pending: PendingPresentation) {
+        if !pending.is_empty() {
+            self.presentations.insert(speech, pending);
         }
     }
+
+    pub(crate) fn presenting_speeches(&self) -> impl Iterator<Item = SpeechId> + '_ {
+        self.presentations.keys().copied()
+    }
+
+    /// While a tool ran, a question on this speech may have been answered or replaced.
+    pub(crate) fn follow_up_presentation(
+        &mut self,
+        speech: SpeechId,
+    ) -> Option<&PendingPresentation> {
+        let pending = self.presentations.get_mut(&speech)?;
+        pending
+            .questions
+            .retain(|q| self.asked.get(&q.output_id).is_some_and(|a| a.request_id == q.request_id));
+        Some(pending)
+    }
+
+    /// A completed status update is not evidence that the person heard a question.
+    pub(crate) fn delivered(&mut self, speech: SpeechId, words: &str) -> Vec<PendingRequest> {
+        let questions = self.presentations.remove(&speech).unwrap_or_default().questions;
+        let mut heard = Vec::new();
+        for q in &questions {
+            if q.verbatim
+                || words.contains(q.question.trim())
+                || asked_in_reply(q, &questions, words)
+            {
+                heard.push(PendingRequest {
+                    output_id: q.output_id.clone(),
+                    request_id: q.request_id.clone(),
+                });
+            } else if let Some(asked) = self.asked.get_mut(&q.output_id)
+                && asked.request_id == q.request_id
+            {
+                asked.suspended = true;
+                let retried = asked.retry_at == Some(self.turns);
+                asked.retry_at = Some(self.turns + u64::from(retried));
+            }
+        }
+        heard
+    }
+
+    /// Requeue only what still needs presentation. The calls have already settled.
+    pub fn presentation_ended(&mut self, speech: SpeechId, retry: bool) {
+        self.announcing.remove(&speech);
+        let Some(pending) = self.presentations.remove(&speech) else { return };
+        if retry {
+            for Resolution { output_id, outcome } in pending.outcomes.into_iter().rev() {
+                self.queue
+                    .push_front(Queued { output_id, event: ExpertInboxEvent::Outcome(outcome) });
+            }
+        }
+        for question in pending.questions {
+            self.defer_question(&question, retry);
+        }
+    }
+}
+
+fn question_sentences(text: &str) -> impl Iterator<Item = &str> {
+    text.split_inclusive(['.', '!', '?', '？', '؟', '。', '！'])
+        .filter(|s| s.ends_with(['?', '？', '؟']))
+        .map(str::trim)
+}
+
+fn asked_in_reply(q: &Question, group: &[Question], spoken: &str) -> bool {
+    if group.len() == 1 {
+        return rephrased(&q.question, spoken);
+    }
+    // The frontend may summarize the background. In a group, only the exact
+    // question can identify its request, and only if no other request shares it.
+    let mut sentences = question_sentences(&q.question);
+    let Some(question) = sentences.next() else { return false };
+    sentences.next().is_none()
+        && question.chars().any(char::is_alphanumeric)
+        && question_sentences(spoken).any(|s| s == question)
+        && !group.iter().any(|other| {
+            other.output_id != q.output_id
+                && question_sentences(&other.question).any(|s| s == question)
+        })
+}
+
+/// A question mark alone could be "Anything else?". For a paraphrase, look for
+/// at least half the distinct words of the shorter question in the other one.
+fn rephrased(question: &str, spoken: &str) -> bool {
+    fn words(text: &str) -> BTreeSet<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    }
+    // Background details in the tool output must not match a different question.
+    let mut sources: Vec<_> = question_sentences(question).map(words).collect();
+    if sources.is_empty() {
+        sources.push(words(question));
+    }
+    question_sentences(spoken).map(words).any(|asked| {
+        sources.iter().any(|source| {
+            let shorter = source.len().min(asked.len());
+            shorter > 0 && source.intersection(&asked).count() * 2 >= shorter
+        })
+    })
 }
 
 #[cfg(test)]

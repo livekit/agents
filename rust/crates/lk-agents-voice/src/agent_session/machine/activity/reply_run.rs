@@ -288,7 +288,10 @@ impl VoiceDriver {
         plan.tools = offered.clone();
         plan.record = None;
         plan.new_message = None;
-        plan.turn_instructions = None;
+        // Keep pending presentations through a tool preamble and its follow-up.
+        if plan.pending_outputs.is_empty() {
+            plan.turn_instructions = None;
+        }
         plan.on_enter = false;
         plan.running_tool_calls = Vec::new();
         let mut reply = ReplyRun::new(run, toolset.agent.clone(), plan, realtime, request);
@@ -789,6 +792,16 @@ impl VoiceDriver {
             .cloned()
             .collect();
         let mut plan = reply.plan.clone();
+        if !plan.pending_outputs.is_empty()
+            && let Some(presentation) = self.session.experts.follow_up_presentation(speech)
+        {
+            plan.pending_outputs = presentation.output_ids();
+            plan.turn_instructions = Self::presentation_instructions(
+                &self.session.chat_ctx,
+                presentation,
+                reply.realtime,
+            );
+        }
         let added: Vec<ToolSpec> =
             tools.into_iter().filter(|t| plan.tools.iter().all(|o| o.name != t.name)).collect();
         plan.tools.extend(added);

@@ -91,8 +91,7 @@ async def test_q1_related_questions_from_two_backends_are_asked_together(
             await hotel.work(0.3)
             await hotel.ask(CHECK_IN)
 
-        assert await call.hear() == "Breakfast is included."
-        assert await call.hear() == f"{DEPART} {CHECK_IN}"
+        assert await call.hear() == f"Breakfast is included. {DEPART} {CHECK_IN}"
         await call.say("Tuesday for both", answers=(flight, hotel))
         assert await flight.received() == [TRIP, "Tuesday for both"]
         assert await hotel.received() == [TRIP, "Tuesday for both"]
@@ -118,8 +117,7 @@ async def test_q1_a_third_backends_question_waits_for_the_persons_next_turn(
             await car.work(0.3)
             await car.ask(PICK_UP)
 
-        assert await call.hear() == "Breakfast is included."
-        assert await call.hear() == f"{DEPART} {CHECK_IN}"
+        assert await call.hear() == f"Breakfast is included. {DEPART} {CHECK_IN}"
         await call.say("Tuesday for both", answers=(flight, hotel))
         assert await call.hear() == PICK_UP
         await call.say("Wednesday", answers=car)
@@ -181,11 +179,10 @@ async def test_r2_results_from_two_backends_ready_together_are_presented_togethe
             await flight.finish(FLIGHT_BOOKED)
             await hotel.finish(HOTEL_BOOKED)
 
-        assert await call.hear() == "Breakfast is included."
         # results ready at the same moment have no order
         assert await call.hear() in (
-            f"{FLIGHT_BOOKED} {HOTEL_BOOKED}",
-            f"{HOTEL_BOOKED} {FLIGHT_BOOKED}",
+            f"Breakfast is included. {FLIGHT_BOOKED} {HOTEL_BOOKED}",
+            f"Breakfast is included. {HOTEL_BOOKED} {FLIGHT_BOOKED}",
         )
 
 

@@ -313,7 +313,7 @@ impl PlanSpec {
 
         inject_running_tool_calls(&mut ctx, &self.running_tool_calls);
 
-        let planned = planning::plan_request(planning::RequestSnapshot {
+        let mut planned = planning::plan_request(planning::RequestSnapshot {
             history: &ctx.items,
             instructions,
             tools: &self.tools,
@@ -321,6 +321,15 @@ impl PlanSpec {
             turn_instructions: self.turn_instructions.as_deref(),
             created_at: now,
         });
+        if !self.pending_outputs.is_empty() {
+            for item in &mut planned.chat_ctx.items {
+                if let ChatItem::FunctionCallOutput(o) = item
+                    && self.pending_outputs.contains(&o.id)
+                {
+                    o.output.insert_str(0, "[To present] ");
+                }
+            }
+        }
         Request {
             chat_ctx: planned.chat_ctx,
             tools: planned.tools,
@@ -651,6 +660,8 @@ pub struct PlanSpec {
     /// `None` renders the frame's instructions.
     pub instructions: Option<String>,
     pub turn_instructions: Option<String>,
+    /// Mark these delegated outputs only in this reply's model requests.
+    pub pending_outputs: Vec<String>,
     pub tools: Vec<lk_agents_abi::ToolSpec>,
     pub on_enter: bool,
     pub running_tool_calls: Vec<crate::generation::RunningToolCall>,
@@ -795,6 +806,7 @@ mod expressive_tests {
             new_message: None,
             instructions: None,
             turn_instructions: None,
+            pending_outputs: Vec::new(),
             tools: vec![],
             on_enter: false,
             running_tool_calls: vec![],

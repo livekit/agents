@@ -476,6 +476,9 @@ impl VoiceDriver {
             ActivityCommand::Drain { call } => self.drain(call.into_iter().collect()),
             ActivityCommand::SetAudioOutput(output) => {
                 let audio = output.is_some();
+                if audio && output != self.session.outputs.audio {
+                    self.session.experts.output_replaced();
+                }
                 self.set_outputs(|o| o.audio = output);
                 // Existing segments keep their binding until their release arrives.
                 self.retire_outputs();

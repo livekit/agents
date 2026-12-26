@@ -9,6 +9,12 @@ fn floor(tools: &[ExpertTool]) -> Floor<'_> {
 }
 
 fn opened() -> Experts {
+    let mut experts = unrecorded();
+    experts.recorded("call_1");
+    experts
+}
+
+fn unrecorded() -> Experts {
     let mut experts = Experts::default();
     assert!(experts.open("call_1", refunds()));
     experts
@@ -53,6 +59,7 @@ fn an_answered_queued_question_is_withdrawn_without_losing_another_question() {
     };
     experts.ask("call_1", "r1", "Which day?".into(), false, Some(reference.clone()));
     experts.open("call_2", refunds());
+    experts.recorded("call_2");
     experts.ask("call_2", "r2", "Which seat?".into(), false, None);
     // Shared admission can recognize an earlier presented occurrence before its live
     // question regains the foreground. It must not be asked again after the handoff.
@@ -84,15 +91,21 @@ fn a_late_speech_receipt_keeps_the_occurrence_it_actually_presented() {
         request_id: request.into(),
     };
     experts.ask("call_1", "r1", "Which email?".into(), false, Some(reference("input_1")));
-    experts.next(floor(&tools));
-    experts.presenting(SpeechId(1), vec![pending("r1")]);
+    let Some(Presentation::Questions(questions)) = experts.next(floor(&tools)) else {
+        panic!("the first question was not offered");
+    };
+    experts.presenting(SpeechId(1), PendingPresentation { questions, ..Default::default() });
 
     experts.ask("call_1", "r2", "Which address?".into(), false, Some(reference("input_2")));
-    assert_eq!(experts.delivered(SpeechId(1)), [reference("input_1")]);
-    experts.next(floor(&tools));
-    experts.presenting(SpeechId(2), vec![pending("r2")]);
-    assert_eq!(experts.delivered(SpeechId(2)), [reference("input_2")]);
-    assert_eq!(experts.delivered(SpeechId(2)), [], "one receipt presents an occurrence once");
+    let heard = experts.delivered(SpeechId(1), "Which email?");
+    assert_eq!(experts.reference(&heard[0]), Some(&reference("input_1")));
+    let Some(Presentation::Questions(questions)) = experts.next(floor(&tools)) else {
+        panic!("the replacement was not offered");
+    };
+    experts.presenting(SpeechId(2), PendingPresentation { questions, ..Default::default() });
+    let heard = experts.delivered(SpeechId(2), "Which address?");
+    assert_eq!(experts.reference(&heard[0]), Some(&reference("input_2")));
+    assert!(experts.delivered(SpeechId(2), "Which address?").is_empty());
 }
 
 #[test]
@@ -131,10 +144,58 @@ fn an_unspoken_question_is_available_for_representing() {
     let tools = [refunds()];
     let mut experts = opened();
     assert!(ask(&mut experts, "r1"));
+    let Some(Presentation::Questions(questions)) = experts.next(floor(&tools)) else {
+        panic!("the question was not offered");
+    };
+    experts.presenting(SpeechId(1), PendingPresentation { questions, ..Default::default() });
+    experts.presentation_ended(SpeechId(1), true);
     assert_eq!(experts.next(floor(&tools)), Some(question("r1")));
-    experts.presenting(SpeechId(1), vec![pending("r1")]);
-    experts.presentation_ended(SpeechId(1));
-    assert_eq!(experts.next(floor(&tools)), Some(question("r1")));
+}
+
+#[test]
+fn a_silent_standalone_question_waits_for_the_next_turn() {
+    let tools = [refunds()];
+    let mut experts = opened();
+    ask(&mut experts, "r1");
+    let Some(Presentation::Questions(questions)) = experts.next(floor(&tools)) else {
+        panic!("expected a question");
+    };
+    experts.presenting(SpeechId(1), PendingPresentation { questions, ..Default::default() });
+    experts.presentation_ended(SpeechId(1), false);
+    assert_eq!(experts.next(floor(&tools)), None);
+    assert!(experts.collect(floor(&tools)).is_empty());
+    let retry = experts.for_turn(floor(&tools), |_| true);
+    assert_eq!(retry.output_ids(), ["call_1"]);
+}
+
+#[test]
+fn a_generic_question_cannot_replace_a_booking_confirmation() {
+    let tools = [refunds()];
+    let mut experts = opened();
+    let confirm = "Should I book these flights? I can help with anything else later.";
+    experts.ask("call_1", "r1", confirm.into(), false, None);
+    let pending = experts.for_turn(floor(&tools), |_| true);
+    experts.presenting(SpeechId(1), pending);
+    experts.person_turn();
+    assert!(
+        experts.delivered(SpeechId(1), "You're booked. Can I help with anything else?").is_empty()
+    );
+    assert!(experts.collect(floor(&tools)).is_empty());
+    assert_eq!(experts.next(floor(&tools)), Some(asked("call_1", "r1", confirm)));
+}
+
+#[test]
+fn a_tool_follow_up_drops_a_replaced_question_without_consuming_its_replacement() {
+    let tools = [refunds()];
+    let mut experts = opened();
+    ask(&mut experts, "r1");
+    let pending = experts.for_turn(floor(&tools), |_| true);
+    experts.presenting(SpeechId(1), pending);
+    experts.person_turn();
+    experts.ask("call_1", "r2", "Which address?".into(), false, None);
+    assert!(experts.follow_up_presentation(SpeechId(1)).unwrap().is_empty());
+    assert!(experts.delivered(SpeechId(1), "I'm checking.").is_empty());
+    assert_eq!(experts.next(floor(&tools)), Some(asked("call_1", "r2", "Which address?")));
 }
 
 #[test]
@@ -216,7 +277,7 @@ fn a_question_asked_before_switching_to_an_agent_without_its_tool_is_suspended()
 #[test]
 fn duplicate_events_are_never_presented_twice_nor_resolve_the_call_twice() {
     let tools = [refunds()];
-    let mut experts = opened();
+    let mut experts = unrecorded();
     assert!(!experts.open("call_1", refunds()));
     assert!(experts.progress("call_1", 1, "Working".into()));
     experts.next(floor(&tools));
@@ -306,7 +367,7 @@ fn retained_records_restore_without_presenting_a_delivered_occurrence_again() {
 #[test]
 fn an_outcome_resolves_the_originating_call_only_once_its_pending_output_is_recorded() {
     let tools = [refunds()];
-    let mut experts = opened();
+    let mut experts = unrecorded();
     experts.outcome("call_1", ToolOutcome::Failed("Refund declined".into()));
     assert_eq!(experts.next(floor(&tools)), None);
     assert_eq!(experts.pending_output("call_1", "working"), None);
@@ -326,7 +387,7 @@ fn an_outcome_resolves_the_originating_call_only_once_its_pending_output_is_reco
 fn exact_outputs_keep_order_and_receipts_when_later_progress_and_results_overtake_announcements() {
     use crate::agent_session::{RequestId, SpeechCall};
     let tools = [refunds()];
-    let mut experts = opened();
+    let mut experts = unrecorded();
     let first = SpeechCall { id: RequestId(50), speech: SpeechId(50) };
     let second = SpeechCall { id: RequestId(51), speech: SpeechId(51) };
     assert!(experts.exact("call_1", 1, "Reference ABC.".into(), Some(first.clone())));
@@ -405,7 +466,8 @@ fn a_refused_verbatim_question_keeps_its_reference_and_retries_the_same_occurren
     ));
     let first = experts.next(floor(&tools)).unwrap();
     let request = pending("r1");
-    experts.defer_question(&request);
+    let Presentation::Questions(questions) = &first else { panic!("expected a question") };
+    experts.defer_question(&questions[0], true);
     assert_eq!(experts.reference(&request), Some(&reference));
     assert!(experts.waits_for(&reference));
     assert!(
@@ -439,6 +501,8 @@ fn two_exports_asking(sales: &str, stock: &str) -> Experts {
     let mut experts = Experts::default();
     experts.open("sales", exports());
     experts.open("stock", exports());
+    experts.recorded("sales");
+    experts.recorded("stock");
     experts.ask("sales", "s1", sales.into(), false, None);
     experts.ask("stock", "k1", stock.into(), false, None);
     experts
@@ -485,6 +549,8 @@ fn a_question_arriving_while_another_is_open_is_asked_at_the_next_free_floor() {
     let mut experts = Experts::default();
     experts.open("sales", exports());
     experts.open("stock", exports());
+    experts.recorded("sales");
+    experts.recorded("stock");
     experts.ask("sales", "s1", "Normal or high priority?".into(), false, None);
     experts.next(floor(&tools));
     experts.ask("stock", "k1", "Which quarter?".into(), false, None);
@@ -511,16 +577,78 @@ fn an_unheard_group_is_offered_again_together_and_its_receipt_presents_each_sour
     let mut experts = Experts::default();
     experts.open("sales", exports());
     experts.open("stock", exports());
+    experts.recorded("sales");
+    experts.recorded("stock");
     experts.ask("sales", "s1", "Normal or high priority?".into(), false, Some(reference("s")));
     experts.ask("stock", "k1", "Which quarter?".into(), false, Some(reference("k")));
     let group = experts.next(floor(&tools));
-    let both = vec![exports_pending("sales", "s1"), exports_pending("stock", "k1")];
-    experts.presenting(SpeechId(1), both.clone());
-    experts.presentation_ended(SpeechId(1));
+    let Some(Presentation::Questions(both)) = group.clone() else { panic!("expected questions") };
+    experts.presenting(
+        SpeechId(1),
+        PendingPresentation { questions: both.clone(), ..Default::default() },
+    );
+    experts.presentation_ended(SpeechId(1), true);
     assert_eq!(experts.collect(floor(&tools)), [], "unheard questions take no reply");
     assert_eq!(experts.next(floor(&tools)), group);
-    experts.presenting(SpeechId(2), both);
-    assert_eq!(experts.delivered(SpeechId(2)), [reference("s"), reference("k")]);
+    experts.presenting(SpeechId(2), PendingPresentation { questions: both, ..Default::default() });
+    let heard = experts.delivered(SpeechId(2), "Normal or high priority? Which quarter?");
+    assert_eq!(experts.reference(&heard[0]), Some(&reference("s")));
+    assert_eq!(experts.reference(&heard[1]), Some(&reference("k")));
+}
+
+#[test]
+fn a_reworded_summary_does_not_hide_the_booking_question() {
+    let tools = [expert("travel")];
+    let mut experts = Experts::default();
+    for (id, text) in [
+        ("cancel", "The ticket is unchanged. What would you like to do next?"),
+        ("book", "The fare includes a bag. Should I go ahead and book it?"),
+    ] {
+        experts.open(id, expert("travel"));
+        experts.recorded(id);
+        experts.ask(id, &format!("{id}_q"), text.into(), false, None);
+    }
+    let pending = experts.for_turn(floor(&tools), |_| true);
+    assert_eq!(pending.questions.len(), 2);
+    experts.presenting(SpeechId(1), pending);
+    experts.person_turn();
+
+    let heard =
+        experts.delivered(SpeechId(1), "The bag is included. Should I go ahead and book it?");
+    assert_eq!(heard, [trip_pending("book")]);
+    assert_eq!(experts.next(floor(&tools)), None, "wait for the person's yes");
+    assert_eq!(experts.collect(floor(&tools)), [trip_pending("book")]);
+}
+
+#[test]
+fn a_question_shared_by_two_summaries_does_not_identify_a_task() {
+    let tools = [exports()];
+    let mut experts = two_exports_asking(
+        "Sales is ready. Should I send it?",
+        "Stock is ready. Should I send it?",
+    );
+    let pending = experts.for_turn(floor(&tools), |_| true);
+    experts.presenting(SpeechId(1), pending);
+    experts.person_turn();
+    assert!(experts.delivered(SpeechId(1), "Should I send it?").is_empty());
+    assert!(experts.collect(floor(&tools)).is_empty());
+}
+
+#[test]
+fn a_reply_that_asks_only_one_question_leaves_the_other_for_the_next_turn() {
+    let tools = [exports()];
+    let mut experts = two_exports_asking("Which month?", "Which quarter?");
+    let pending = experts.for_turn(floor(&tools), |_| true);
+    experts.presenting(SpeechId(1), pending);
+    experts.person_turn();
+    assert_eq!(experts.delivered(SpeechId(1), "Okay. Which month?").len(), 1);
+    assert_eq!(experts.next(floor(&tools)), None, "wait for the answer");
+    experts.person_turn();
+    let Some(Presentation::Questions(questions)) = experts.next(floor(&tools)) else {
+        panic!("the missing question was lost");
+    };
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].question, "Which quarter?");
 }
 
 #[test]
@@ -529,6 +657,8 @@ fn a_verbatim_question_is_asked_alone_and_word_for_word() {
     let mut experts = Experts::default();
     experts.open("sales", exports());
     experts.open("stock", exports());
+    experts.recorded("sales");
+    experts.recorded("stock");
     experts.ask("sales", "s1", "Say CONFIRM to export.".into(), true, None);
     experts.ask("stock", "k1", "Which quarter?".into(), false, None);
     assert_eq!(
@@ -595,6 +725,49 @@ fn exports_running(count: usize) -> Experts {
 }
 
 #[test]
+fn a_failed_result_waits_without_joining_another_tasks_announcement() {
+    let tools = [exports()];
+    let open = floor(&tools);
+    let mut experts = exports_running(2);
+    experts.outcome("export_0", value("Sales exported"));
+    for speech in [SpeechId(1), SpeechId(2)] {
+        let Some(Presentation::Outcomes(outcomes)) = experts.next(open) else {
+            panic!("expected the result and one retry");
+        };
+        experts.presenting(speech, PendingPresentation { outcomes, ..Default::default() });
+        experts.output_failed(speech);
+        experts.output_failed(speech);
+        experts.presentation_ended(speech, true);
+    }
+    assert_eq!(experts.next(open), None);
+    experts.outcome("export_1", value("Stock exported"));
+    assert_eq!(experts.next(open), Some(result("export_1", value("Stock exported"))));
+    assert_eq!(experts.next(open), None);
+    let pending = experts.for_turn(open, |_| true);
+    assert_eq!(pending.outcomes, [resolution("export_0", value("Sales exported"))]);
+}
+
+#[test]
+fn failed_question_audio_waits_for_a_new_output_but_interruptions_do_not() {
+    let tools = [refunds()];
+    let mut experts = opened();
+    ask(&mut experts, "r1");
+    for n in 1..=4 {
+        let Some(Presentation::Questions(questions)) = experts.next(floor(&tools)) else {
+            panic!("expected the unheard question");
+        };
+        experts.presenting(SpeechId(n), PendingPresentation { questions, ..Default::default() });
+        if n > 2 {
+            experts.output_failed(SpeechId(n));
+        }
+        experts.presentation_ended(SpeechId(n), true);
+    }
+    assert_eq!(experts.next(floor(&tools)), None);
+    experts.output_replaced();
+    assert_eq!(experts.next(floor(&tools)), Some(question("r1")));
+}
+
+#[test]
 fn results_ready_together_are_one_presentation_up_to_the_next_ordered_output() {
     let tools = [exports()];
     let mut experts = exports_running(4);
@@ -642,7 +815,7 @@ fn an_unheard_announcement_overtaken_by_a_question_is_withdrawn_and_others_keep_
     assert_eq!(experts.overtaken("export_0"), [SpeechId(1)]);
     assert_eq!(experts.overtaken("export_1"), [SpeechId(1)]);
     experts.withdraw_announcement(SpeechId(1));
-    experts.presentation_ended(SpeechId(1));
+    experts.presentation_ended(SpeechId(1), true);
     assert_eq!(
         experts.overtaken("export_0"),
         [],
@@ -678,7 +851,7 @@ fn an_unheard_announcement_overtaken_by_its_result_is_withdrawn() {
     experts.outcome("export_0", value("Exported"));
     assert_eq!(experts.overtaken("export_0"), [SpeechId(1)]);
     experts.withdraw_announcement(SpeechId(1));
-    experts.presentation_ended(SpeechId(1));
+    experts.presentation_ended(SpeechId(1), true);
     assert_eq!(experts.next(floor(&tools)), Some(result("export_0", value("Exported"))));
     assert_eq!(experts.next(floor(&tools)), None, "the finished task's progress is not re-queued");
 }
@@ -707,6 +880,7 @@ fn five_questions() -> (Vec<ExpertTool>, Experts) {
         ("car", "cars", "Which car size?"),
     ] {
         experts.open(output_id, expert(tool));
+        experts.recorded(output_id);
         experts.ask(output_id, &format!("{output_id}_q"), question.into(), false, None);
     }
     (tools, experts)
@@ -805,6 +979,45 @@ fn a_late_question_of_the_same_expert_follows_only_within_the_turns_two_question
 }
 
 #[test]
+fn a_late_verbatim_question_waits_without_blocking_a_ready_result() {
+    let tools = [exports()];
+    let open = floor(&tools);
+    let mut experts = exports_running(3);
+    experts.ask("export_0", "q", "Which region?".into(), false, None);
+    assert_eq!(experts.next(open), Some(asked("export_0", "q", "Which region?")));
+
+    experts.ask("export_1", "confirm", "Confirm export?".into(), true, None);
+    assert_eq!(experts.next(open), None, "the idle loop must yield to the person");
+    experts.outcome("export_2", value("Done"));
+    assert_eq!(experts.next(open), Some(result("export_2", value("Done"))));
+    assert_eq!(experts.next(open), None);
+
+    experts.person_turn();
+    assert_eq!(
+        experts.next(open),
+        Some(Presentation::Questions(vec![Question {
+            verbatim: true,
+            ..export_question("export_1", "confirm", "Confirm export?")
+        }]))
+    );
+}
+
+#[test]
+fn a_passed_verbatim_question_waits_for_a_turn_after_the_next_prompt() {
+    let tools = [exports()];
+    let open = floor(&tools);
+    let mut experts = exports_running(2);
+    experts.ask("export_0", "confirm", "Confirm export?".into(), true, None);
+    let first = experts.next(open).unwrap();
+    experts.person_turn();
+    experts.ask("export_1", "q", "Which region?".into(), false, None);
+    assert_eq!(experts.next(open), Some(asked("export_1", "q", "Which region?")));
+    assert_eq!(experts.next(open), None, "a due reminder must still be asked alone");
+    experts.person_turn();
+    assert_eq!(experts.next(open), Some(first));
+}
+
+#[test]
 fn results_are_not_held_by_a_waiting_question_but_progress_is_and_neither_joins_its_prompt() {
     let tools = [exports()];
     let mut experts = exports_running(3);
@@ -836,7 +1049,9 @@ fn an_answered_tasks_follow_up_goes_first_once_without_starving_the_others() {
     let open = floor(&tools);
     let mut experts = Experts::default();
     experts.open("flight", expert("flights"));
+    experts.recorded("flight");
     experts.open("hotel", expert("hotels"));
+    experts.recorded("hotel");
     experts.ask("flight", "f1", "What date?".into(), false, None);
     experts.ask("hotel", "h1", "What budget?".into(), false, None);
     let asks = |output_id: &str, request_id: &str, question: &str| {
@@ -867,6 +1082,7 @@ fn a_passed_question_stays_open_is_not_repeated_at_once_and_newer_tasks_do_not_s
     let open = floor(&tools);
     let mut experts = Experts::default();
     experts.open("flight", expert("flights"));
+    experts.recorded("flight");
     experts.ask("flight", "flight_q", "What date would you like to fly?".into(), false, None);
     let flight =
         Presentation::Questions(vec![trip_question("flight", "What date would you like to fly?")]);
@@ -877,8 +1093,10 @@ fn a_passed_question_stays_open_is_not_repeated_at_once_and_newer_tasks_do_not_s
     assert_eq!(experts.collect(open), [trip_pending("flight")], "it stays open for an answer");
     // Two newer tasks ask.
     experts.open("hotel", expert("hotels"));
+    experts.recorded("hotel");
     experts.ask("hotel", "hotel_q", "What is your nightly budget?".into(), false, None);
     experts.open("payment", expert("payments"));
+    experts.recorded("payment");
     experts.ask("payment", "payment_q", "Should I charge the card?".into(), false, None);
     assert_eq!(
         experts.next(open),
@@ -897,6 +1115,7 @@ fn a_passed_question_stays_open_is_not_repeated_at_once_and_newer_tasks_do_not_s
     experts.person_turn();
     experts.answer(&trip_pending("payment")).unwrap();
     experts.outcome("payment", value("Done"));
+    assert!(matches!(experts.next(open), Some(Presentation::Outcomes(_))));
     // Passed twice: open for an answer, but not asked a third time.
     assert_eq!(experts.next(open), None);
     assert_eq!(experts.collect(open), [trip_pending("flight")]);
@@ -911,7 +1130,9 @@ fn a_silent_answered_task_holds_other_questions_only_until_its_window_passes() {
     let open = floor(&tools);
     let mut experts = Experts::default();
     experts.open("flight", expert("flights"));
+    experts.recorded("flight");
     experts.open("hotel", expert("hotels"));
+    experts.recorded("hotel");
     experts.ask("flight", "f1", "What date?".into(), false, None);
     experts.ask("hotel", "h1", "What budget?".into(), false, None);
     experts.next(open);
@@ -927,6 +1148,7 @@ fn a_silent_answered_task_holds_other_questions_only_until_its_window_passes() {
     // A late follow-up takes its place in line instead of jumping ahead.
     experts.person_turn();
     experts.open("car", expert("hotels"));
+    experts.recorded("car");
     experts.ask("car", "c1", "Which car?".into(), false, None);
     experts.ask("flight", "f2", "Morning or evening?".into(), false, None);
     let Some(Presentation::Questions(next)) = experts.next(open) else {
@@ -948,7 +1170,57 @@ fn a_remote_question_names_the_task_that_asked_it() {
     };
     experts.ask("call_1", "r1", "Which day?".into(), false, Some(reference));
     experts.open("call_2", refunds());
+    experts.recorded("call_2");
     experts.ask("call_2", "r2", "Which seat?".into(), false, None);
     assert_eq!(experts.asking_task("call_1", "r1"), Some("AT_refund-9"));
     assert_eq!(experts.asking_task("call_2", "r2"), None, "a local question has no remote task");
+}
+
+#[test]
+fn a_turn_and_an_idle_reply_share_delivery_and_ordering() {
+    let tools = [exports()];
+    let busy = Floor { free: false, ..floor(&tools) };
+    let mut experts = exports_running(4);
+    experts.outcome("export_0", value("Sales exported"));
+    experts.ask("export_1", "region", "Which region?".into(), false, None);
+    experts.outcome("export_2", value("Stock exported"));
+    let pending = experts.for_turn(busy, |id| id != "export_2");
+    assert_eq!(pending.output_ids(), ["export_0", "export_1"]);
+    experts.presenting(SpeechId(1), pending);
+    experts.person_turn();
+    experts.presentation_ended(SpeechId(1), true);
+    assert_eq!(experts.next(busy), None);
+    assert_eq!(experts.next(floor(&[refunds()])), None);
+    assert_eq!(experts.next(Floor { task: true, ..floor(&tools) }), None);
+    let retry = experts.for_turn(busy, |_| true);
+    assert_eq!(retry.output_ids(), ["export_0", "export_2", "export_1"]);
+    experts.presenting(SpeechId(2), retry);
+    experts.person_turn();
+    experts.delivered(SpeechId(2), "Sales and stock exported. Which region?");
+    experts.presentation_ended(SpeechId(2), true);
+    assert!(experts.for_turn(busy, |_| true).is_empty());
+    assert_eq!(experts.next(floor(&tools)), None);
+}
+
+#[test]
+fn ordered_output_and_verbatim_questions_stay_on_the_idle_floor() {
+    let tools = [exports()];
+    let mut experts = exports_running(3);
+    experts.exact("export_0", 1, "Reference".into(), None);
+    experts.outcome("export_1", value("Done"));
+    experts.ask("export_2", "q", "Confirm?".into(), true, None);
+    assert!(experts.for_turn(floor(&tools), |_| true).is_empty());
+    assert!(matches!(experts.next(floor(&tools)), Some(Presentation::Exact { .. })));
+    assert!(matches!(experts.next(floor(&tools)), Some(Presentation::Outcomes(_))));
+    assert!(matches!(experts.next(floor(&tools)), Some(Presentation::Questions(_))));
+}
+
+#[test]
+fn a_question_waits_for_the_tool_output_that_will_carry_it() {
+    let tools = [refunds()];
+    let mut experts = unrecorded();
+    ask(&mut experts, "r1");
+    assert_eq!(experts.next(floor(&tools)), None);
+    experts.recorded("call_1");
+    assert_eq!(experts.next(floor(&tools)), Some(question("r1")));
 }
