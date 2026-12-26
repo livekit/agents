@@ -454,11 +454,11 @@ class ChunkedStream(tts.ChunkedStream):
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         payload = _build_tts_request(self._opts, text=self._input_text)
-        session = self._tts._ensure_session()
-        # a User-Agent the caller set on their session is kept after the plugin's
-        caller_agent = session.headers.get("User-Agent")
 
         try:
+            session = self._tts._ensure_session()
+            # a User-Agent the caller set on their session is kept after the plugin's
+            caller_agent = session.headers.get("User-Agent")
             async with session.post(
                 self._opts.get_http_url("/v1/tts"),
                 headers={

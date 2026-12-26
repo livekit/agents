@@ -12,7 +12,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from livekit.agents import APIConnectOptions, APIStatusError
+from livekit.agents import APIConnectionError, APIConnectOptions, APIStatusError
 from livekit.agents.types import NOT_GIVEN
 
 from .stt_reconnect import FakeWebSocket
@@ -532,6 +532,19 @@ async def test_http_request_names_the_plugin_in_the_user_agent(caller_agent):
 
     plugin_agent = f"livekit-plugins-fishaudio/{__version__}"
     assert received == [f"{plugin_agent} {caller_agent}" if caller_agent else plugin_agent]
+
+
+async def test_http_request_without_a_session_is_a_connection_error():
+    """Outside a job, with no http_session, synthesize() fails with an API error and reports it."""
+    from livekit.plugins.fishaudio import TTS
+
+    tts = TTS(api_key="test-key")
+    errors = []
+    tts.on("error", errors.append)
+    with pytest.raises(APIConnectionError, match="outside of a job context") as exc_info:
+        await tts.synthesize("hi", conn_options=APIConnectOptions(max_retry=0)).collect()
+
+    assert [(e.error, e.recoverable) for e in errors] == [(exc_info.value, False)]
 
 
 def TTS_opts(**overrides):
