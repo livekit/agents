@@ -8,15 +8,53 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from unittest.mock import MagicMock
 
 import aiohttp
 import pytest
 
-from livekit.agents import APIConnectOptions, stt
+from livekit import rtc
+from livekit.agents import APIConnectOptions, LanguageCode, stt
 
 pytestmark = pytest.mark.plugin("telnyx")
 
 _FAST_RETRY = APIConnectOptions(max_retry=3, retry_interval=0.01, timeout=1.0)
+
+
+@pytest.mark.parametrize(
+    ("language", "finals", "expected"),
+    [
+        ("en", [], ""),
+        ("en", ["call me back"], "call me back"),
+        ("en", ["call", "me back"], "call me back"),
+        ("en", ["Hello.", "How are you?"], "Hello. How are you?"),
+        ("en", ["call ", "me", " back"], "call me back"),
+        ("en", ["Hello", "!", "How are you?"], "Hello! How are you?"),
+        ("ja", ["今日は", "晴れです"], "今日は晴れです"),
+        ("zh-CN", ["你好", "世界"], "你好世界"),
+    ],
+)
+async def test_recognize_preserves_final_transcript_boundaries(
+    monkeypatch: pytest.MonkeyPatch, language: str, finals: list[str], expected: str
+) -> None:
+    from livekit.plugins.telnyx import STT
+
+    recognizer = STT(api_key="test-key")
+    stream = MagicMock(spec=stt.RecognizeStream)
+    stream.__aiter__.return_value = [
+        stt.SpeechEvent(
+            type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+            alternatives=[stt.SpeechData(language=LanguageCode(language), text=text)],
+        )
+        for text in finals
+    ]
+    monkeypatch.setattr(recognizer, "stream", lambda **kwargs: stream)
+    try:
+        audio = rtc.AudioFrame.create(sample_rate=16000, num_channels=1, samples_per_channel=160)
+        result = await recognizer.recognize(audio, language=language)
+        assert result.alternatives[0].text == expected
+    finally:
+        await recognizer.aclose()
 
 
 class _ParkedSocket:
