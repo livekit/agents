@@ -171,6 +171,7 @@ set.
 | --- | --- | --- |
 | `gen_ai.conversation.id` | string | start: the conversation's thread id (`AT_...`) on every span of a call or text run, the job's startup spans included; the room session id (`RM_...`) for a call without a thread |
 | `lk.thread_id` | string | the conversation thread (`AT_...`) the span's entry resolved: the job's, an A2A turn's own, or the one a run's or session's storage opened. Omitted before it resolves and when no thread exists; never the room session id. Also on a job's Cloud measurements and report records, and on log lines |
+| `lk.channel` | string | the channel the span's request arrived on: the channel a call's dispatch names (`voice`, `chat`, `phone`, `sms`, `email`, `a2a`), else `voice`; `chat` for a run no request started, `delegation` for an A2A delegation, else the non-empty string an A2A message names (`sms`, `whatsapp`, `email`, a custom one) or `a2a`. A batch is on its last message's channel, a live handler on its own message's, a nested run on its caller's. Independent of the thread. Also on a job's Cloud measurements and report records, and on log lines; application metrics and Prometheus keep their labels |
 | job identity (Destinations, internals) | string, bool | start, stamped by the destination |
 | `error.type`, `exception.type`, `exception.message`, `exception.stacktrace`; event `exception` | string | on a recorded failure ([Errors](telemetry.md#errors)) |
 | `lk.cancelled` | bool | end: a `ScopedSpan` dropped without `end` |

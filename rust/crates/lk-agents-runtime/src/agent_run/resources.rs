@@ -256,11 +256,16 @@ async fn wait(reply: &Reply) -> Outcome {
 }
 
 impl RunResources {
-    /// The thread of a run on these resources that `caller` starts: the one their storage
-    /// resolved, else the caller's. A run on a store bound to another thread reports that
-    /// thread; a thread handle with no opened partition resolves none.
-    pub(crate) fn run_thread(&self, caller: &crate::telemetry::Cx) -> Option<Arc<str>> {
-        self.0.log_scope().thread.or_else(|| caller.thread().map(Arc::from))
+    /// The thread and channel of a run on these resources that `caller` starts, and nothing
+    /// else of the caller. The thread is the one their storage resolved, else the caller's: a
+    /// run on a store bound to another thread reports that thread, and a thread handle with no
+    /// opened partition resolves none. The channel is the caller's; a run no request started
+    /// is on the chat channel.
+    pub(crate) fn run_cx(&self, caller: &crate::telemetry::Cx) -> crate::telemetry::Cx {
+        let channel = caller.channel().unwrap_or(crate::telemetry::CHAT_CHANNEL);
+        crate::telemetry::Cx::NONE
+            .with_thread(self.0.log_scope().thread.as_deref().or(caller.thread()))
+            .with_channel(Some(channel))
     }
 }
 

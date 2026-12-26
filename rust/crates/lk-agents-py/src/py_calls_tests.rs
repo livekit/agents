@@ -270,8 +270,7 @@ mod cancellation {
         });
         let mut call = super::Entry.enter(
             &context,
-            None,
-            None,
+            &lk_agents_abi::telemetry::Cx::NONE,
             Box::new(move |py| {
                 Ok((globals.bind(py).getattr("callback")?, PyTuple::empty(py), None))
             }),
@@ -447,8 +446,7 @@ mod teardown {
         let context = pair(&host);
         let mut call = super::Entry.enter(
             &context,
-            None,
-            None,
+            &lk_agents_abi::telemetry::Cx::NONE,
             Box::new(|py| {
                 let forever = crate::py_test_support::fixture(py, "pending_forever");
                 Ok((forever, PyTuple::empty(py), None))

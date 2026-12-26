@@ -162,7 +162,10 @@ impl ChildChannel {
         if self.run.get().is_some() {
             return Err(running());
         }
-        let run: Arc<dyn Any + Send + Sync> = host.start_job(&telemetry::Cx::NONE, job).await?;
+        // A dispatched job is on its dispatch's channel before its thread resolves.
+        let channel = lk_agents_abi::worker::job::job_channel(&job.info.job);
+        let dispatched = telemetry::Cx::NONE.with_channel(Some(&channel));
+        let run: Arc<dyn Any + Send + Sync> = host.start_job(&dispatched, job).await?;
         let run = run
             .downcast::<JobRun>()
             .map_err(|_| WorkerError::Failed("the runner started a foreign JobRun".into()))?;

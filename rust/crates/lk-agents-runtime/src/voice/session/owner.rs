@@ -162,10 +162,10 @@ impl Inner {
         Some(startup.trace.clone().with_thread(startup.storage.resolved_thread()))
     }
 
-    /// The thread the session's storage resolved, over the one a caller runs in.
+    /// The session's thread and channel, over the ones a caller runs in: the thread its storage
+    /// resolved, else the one its start was given.
     fn log_scope(&self) -> crate::net::task::LogScope {
-        let thread = self.startup.get().and_then(|startup| startup.storage.resolved_thread());
-        crate::net::task::LogScope::new(thread, None)
+        self.trace().map(|trace| crate::net::task::LogScope::of(&trace)).unwrap_or_default()
     }
 
     /// Reports and avatar item events share the running session's recording timeline.
@@ -282,7 +282,7 @@ impl Inner {
         // The session's entry: the thread its storage resolved, else its caller's.
         startup.trace = startup.trace.with_thread(ready.thread());
         let opened = self.clone();
-        let scope = crate::net::task::LogScope::new(ready.thread(), None);
+        let scope = crate::net::task::LogScope::of(&startup.trace);
         let start = async move { opened.start_ready(startup).await };
         crate::net::task::in_log_scope(scope, start).await
     }
@@ -383,6 +383,7 @@ impl Inner {
             job: trace.job().cloned(),
             conversation: thread.map(str::to_owned),
             thread: thread.map(str::to_owned),
+            channel: trace.channel().map(str::to_owned),
             job_ids: startup.job_ids.clone(),
             ids: Some(telemetry::seeded_ids(telemetry::random_seed())),
             opening: Some(startup.opening),
@@ -605,7 +606,10 @@ impl lk_agents_abi::voice::session_owner::SessionOwner for SessionOwner {
                     None => (None, Default::default()),
                 };
                 let trace = self.0.env.tracer.root().continuing(cx.span()).with_job(job);
-                let trace = trace.with_thread(cx.thread());
+                // The session's entry: on its caller's channel (the job's, from its dispatch),
+                // and on the voice channel when it has none to inherit.
+                let channel = cx.channel().unwrap_or(telemetry::VOICE_CHANNEL);
+                let trace = trace.with_thread(cx.thread()).with_channel(Some(channel));
                 // Reserved here: the room connects and toolsets set up under them before the
                 // driver opens them.
                 let cx = &trace;
