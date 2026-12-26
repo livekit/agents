@@ -1030,7 +1030,7 @@ async def test_a_call_that_running_work_covers_sends_nothing(peer: Peer) -> None
         assert peer.methods == ["SendStreamingMessage"]
 
 
-async def test_a_follow_up_refused_because_its_task_just_ended_fails_alone(
+async def test_a_follow_up_refused_because_its_task_just_ended_says_so(
     peer: Peer,
 ) -> None:
     """The refused follow-up is sent once, and the original call reads the task's result."""
@@ -1046,7 +1046,9 @@ async def test_a_follow_up_refused_because_its_task_just_ended_fails_alone(
             lambda: "Booked for Friday" in call_outputs(session)[0].output,
             "the result never arrived",
         )
-        assert call_outputs(session)[1].is_error
+        refusal = call_outputs(session)[1]
+        assert refusal.is_error
+        assert "the task has ended; start new work without task_id" in refusal.output
         assert peer.methods == ["SendStreamingMessage", "SendStreamingMessage", "GetTask"]
 
 

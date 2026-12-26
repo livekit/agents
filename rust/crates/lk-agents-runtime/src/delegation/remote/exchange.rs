@@ -1,6 +1,7 @@
 //! A task driver serializes exchange replacement, native continuations and reconciliation.
 
 use super::*;
+use lk_agents_core::a2a::client::ClientError;
 
 impl Delegation {
     fn check_configuration(&self, existing: &dyn RemoteTaskDriver) -> Result<(), AgentClientError> {
@@ -17,20 +18,16 @@ impl Delegation {
         message: Message,
         origin: Option<lk_agents_abi::session::ToolCallRef>,
         input_request: Option<lk_agents_abi::session::InputRequestRef>,
-    ) -> Result<Option<Owned<Reply>>, AgentClientError> {
+    ) -> Result<Reply, ClientError> {
         let message = MessageInput::Message(Box::new(message));
-        let message = lk_agents_net::a2a_client::host::message_to_wire(message)?;
+        let message = lk_agents_net::a2a_client::host::message_to_wire(message)
+            .map_err(|error| ClientError::InvalidInput(error.to_string()))?;
         let observer = self.observer_for_input(
             lk_agents_net::strings::shortuuid("request_"),
             origin,
             input_request,
         );
-        let reply = self
-            .client
-            .send_observed(message, None, None, None, &self.request.cx, observer)
-            .await
-            .map_err(AgentClientError::from)?;
-        self.claim_reply(reply).await
+        self.client.send_observed(message, None, None, None, &self.request.cx, observer).await
     }
 
     /// `None` means the peer admitted work onto an already-owned task. Its duplicate local
@@ -119,11 +116,7 @@ impl Delegation {
                 let observer =
                     self.observer_for_input(request_id, command.origin, input_request)
                         .ok_or_else(|| protocol("a recovered send needs its native owner"))?;
-                match self.client.resume_send(*request, streaming, &self.request.cx, observer).await
-                {
-                    Ok(reply) => self.claim_reply(reply).await,
-                    Err(error) => Err(error.into()),
-                }
+                self.client.resume_send(*request, streaming, &self.request.cx, observer).await
             }
             driver::Message::Reconcile => {
                 drop(response_claim);
@@ -137,6 +130,12 @@ impl Delegation {
                 unreachable!("task controls are handled before messages")
             }
         };
+        // only an answered refusal proves that the peer did not take the message
+        let refused = matches!(sent, Err(ClientError::Rpc { .. }));
+        let sent = match sent {
+            Ok(reply) => self.claim_reply(reply).await,
+            Err(error) => Err(error.into()),
+        };
         drop(response_claim);
         match sent {
             Ok(Some(sent)) => {
@@ -148,15 +147,27 @@ impl Delegation {
                 command.done.resolve(Ok(()));
                 Ok(Some(settled(facts::FORWARDED)))
             }
-            Err(error) => {
-                command.done.resolve(Err(error));
+            Err(mut error) => {
                 if !self.commands.is_empty() {
                     // A failed input does not discard a different, already-admitted message.
+                    command.done.resolve(Err(error));
                     return Ok(None);
                 }
                 // A send may have committed before losing its acknowledgement, or the task
                 // may have ended while the old stream closed. Reconcile; never resend it.
-                self.reconcile_task().await.map(Some)
+                if !refused {
+                    command.done.resolve(Err(error));
+                    return self.reconcile_task().await.map(Some);
+                }
+                let event = self.reconcile_task().await;
+                if matches!(event, Ok(RemoteEvent::Outcome { .. })) {
+                    // the peer refused a message to a task that has just ended
+                    error = AgentClientError::InvalidInput(
+                        lk_agents_core::session::remote::TASK_ENDED.into(),
+                    );
+                }
+                command.done.resolve(Err(error));
+                event.map(Some)
             }
         }
     }
