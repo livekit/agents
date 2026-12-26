@@ -12,12 +12,14 @@ import json
 import logging
 from collections import deque
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Annotated, Any, Literal, cast
 from urllib.parse import parse_qs, urlparse
 
 import aiohttp
+import jsonschema
 import pytest
 from multidict import CIMultiDict, CIMultiDictProxy
+from pydantic import BaseModel, Field
 from yarl import URL
 
 from livekit import rtc
@@ -746,6 +748,373 @@ def test_schema_inlines_refs_and_keeps_enum_types() -> None:
         },
         "required": ["address", "party"],
     }
+
+
+class _Cat(BaseModel):
+    kind: Literal["cat"]
+    lives: int
+
+
+class _Dog(BaseModel):
+    kind: Literal["dog"]
+    barks: int
+
+
+def test_schema_flattens_one_of_discriminated_unions() -> None:
+    @function_tool
+    async def describe_pet(
+        pet: Annotated[_Cat | _Dog, Field(discriminator="kind")],
+    ) -> str:
+        """Describe a pet."""
+        return pet.kind
+
+    tools = llm.ToolContext([describe_pet]).parse_function_tools("openai.responses", strict=False)
+    params = tools[0]["parameters"]
+    assert "oneOf" in params["properties"]["pet"]
+
+    advertised = proto.sanitize_schema(params)
+    assert advertised == {
+        "type": "object",
+        "properties": {
+            "pet": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["cat", "dog"]},
+                    "lives": {"type": "integer"},
+                    "barks": {"type": "integer"},
+                },
+                "required": ["kind"],
+            },
+        },
+        "required": ["pet"],
+    }
+    jsonschema.validate({"pet": {"kind": "cat", "lives": 9}}, advertised)
+    jsonschema.validate({"pet": {"kind": "dog", "barks": 3}}, advertised)
+
+
+def test_schema_preserves_shared_properties_with_one_of_required_constraints() -> None:
+    schema = {
+        "properties": {
+            "email": {"type": "string"},
+            "phone": {"type": "string"},
+        },
+        "oneOf": [
+            {"required": ["email"]},
+            {"required": ["phone"]},
+        ],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "object",
+        "properties": {
+            "email": {"type": "string"},
+            "phone": {"type": "string"},
+        },
+    }
+
+
+def test_schema_handles_array_enum_values_in_union_variants() -> None:
+    coords = {"type": "array", "items": {"type": "integer"}}
+    schema = {
+        "$defs": {
+            "Zero": {
+                "type": "object",
+                "properties": {"coords": {**coords, "enum": [[0, 0]]}},
+                "required": ["coords"],
+            },
+            "One": {
+                "type": "object",
+                "properties": {"coords": {**coords, "enum": [[1, 1]]}},
+                "required": ["coords"],
+            },
+        },
+        "oneOf": [{"$ref": "#/$defs/Zero"}, {"$ref": "#/$defs/One"}],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "object",
+        "properties": {"coords": {"type": "array", "items": {"type": "integer"}}},
+        "required": ["coords"],
+    }
+
+
+def test_schema_keeps_first_type_for_mixed_unions() -> None:
+    schema = {
+        "$defs": {
+            "Address": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+        "anyOf": [{"type": "string"}, {"$ref": "#/$defs/Address"}],
+        "description": "name or address",
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "string",
+        "description": "name or address",
+    }
+
+
+def test_schema_keeps_one_variant_when_shared_fields_conflict() -> None:
+    schema = {
+        "$defs": {
+            "Local": {
+                "type": "object",
+                "properties": {
+                    "kind": {"const": "local", "type": "string"},
+                    "value": {"type": "string"},
+                },
+                "required": ["kind", "value"],
+            },
+            "Remote": {
+                "type": "object",
+                "properties": {
+                    "kind": {"const": "remote", "type": "string"},
+                    "value": {"$ref": "#/$defs/Endpoint"},
+                },
+                "required": ["kind", "value"],
+            },
+            "Endpoint": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        },
+        "oneOf": [{"$ref": "#/$defs/Local"}, {"$ref": "#/$defs/Remote"}],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["local"]},
+            "value": {"type": "string"},
+        },
+        "required": ["kind", "value"],
+    }
+
+
+def test_schema_keeps_shared_properties_when_union_falls_back() -> None:
+    schema = {
+        "properties": {
+            "email": {"type": "string"},
+            "phone": {"type": "string"},
+            "webhook": {"type": "string"},
+        },
+        "oneOf": [
+            {"required": ["email"]},
+            {
+                "required": ["recipient"],
+                "properties": {"recipient": {"type": "integer"}},
+            },
+            {
+                "required": ["recipient"],
+                "properties": {
+                    "recipient": {
+                        "type": "object",
+                        "properties": {"url": {"type": "string"}},
+                        "required": ["url"],
+                    }
+                },
+            },
+        ],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "object",
+        "properties": {
+            "email": {"type": "string"},
+            "phone": {"type": "string"},
+            "webhook": {"type": "string"},
+        },
+        "required": ["email"],
+    }
+
+
+def test_schema_merges_variants_with_reordered_nested_required_fields() -> None:
+    schema = {
+        "$defs": {
+            "Standard": {
+                "type": "object",
+                "properties": {
+                    "kind": {"const": "standard", "type": "string"},
+                    "address": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}, "zip": {"type": "string"}},
+                        "required": ["city", "zip"],
+                    },
+                },
+                "required": ["kind", "address"],
+            },
+            "Express": {
+                "type": "object",
+                "properties": {
+                    "kind": {"const": "express", "type": "string"},
+                    "address": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}, "zip": {"type": "string"}},
+                        "required": ["zip", "city"],
+                    },
+                },
+                "required": ["kind", "address"],
+            },
+        },
+        "oneOf": [{"$ref": "#/$defs/Standard"}, {"$ref": "#/$defs/Express"}],
+    }
+
+    advertised = proto.sanitize_schema(schema)
+    assert advertised == {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["standard", "express"]},
+            "address": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "zip": {"type": "string"}},
+                "required": ["city", "zip"],
+            },
+        },
+        "required": ["kind", "address"],
+    }
+    jsonschema.validate({"kind": "standard", "address": {"city": "A", "zip": "1"}}, advertised)
+    jsonschema.validate({"kind": "express", "address": {"zip": "2", "city": "B"}}, advertised)
+
+
+def test_schema_resolves_chained_refs_in_unions() -> None:
+    schema = {
+        "$defs": {
+            "Alias": {"$ref": "#/$defs/Address"},
+            "Address": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+            "Other": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+        "oneOf": [{"$ref": "#/$defs/Alias"}, {"$ref": "#/$defs/Other"}],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+    }
+
+
+def test_schema_ignores_schema_keywords_inside_defaults() -> None:
+    schema = {
+        "$defs": {
+            "First": {
+                "type": "object",
+                "properties": {
+                    "kind": {"const": "first", "type": "string"},
+                    "config": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}},
+                        "default": {"required": [{"field": "first"}]},
+                    },
+                },
+                "required": ["kind", "config"],
+            },
+            "Second": {
+                "type": "object",
+                "properties": {
+                    "kind": {"const": "second", "type": "string"},
+                    "config": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}},
+                        "default": {"required": [{"field": "second"}]},
+                    },
+                },
+                "required": ["kind", "config"],
+            },
+        },
+        "oneOf": [{"$ref": "#/$defs/First"}, {"$ref": "#/$defs/Second"}],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["first", "second"]},
+            "config": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+            },
+        },
+        "required": ["kind", "config"],
+    }
+
+
+def test_schema_skips_null_alias_in_unions() -> None:
+    schema = {
+        "$defs": {
+            "NullOr": {"type": "null"},
+            "Address": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+        "oneOf": [{"$ref": "#/$defs/NullOr"}, {"$ref": "#/$defs/Address"}],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+    }
+
+
+def test_schema_keeps_shared_fields_for_object_constant_fallback() -> None:
+    schema = {
+        "properties": {"address": {"type": "string"}},
+        "oneOf": [{"const": {"address": "home"}}, {"type": "integer"}],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "object",
+        "properties": {"address": {"type": "string"}},
+    }
+
+
+def test_schema_uses_first_non_null_type_for_fallback_branch() -> None:
+    schema = {
+        "properties": {"address": {"type": "string"}},
+        "oneOf": [
+            {"type": ["array", "object"], "items": {"type": "string"}},
+            {"type": "integer"},
+        ],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "array",
+        "items": {"type": "string"},
+    }
+
+
+def test_schema_keeps_scalar_branch_when_union_has_sibling_properties() -> None:
+    address = {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+    }
+    schema = {
+        "properties": {"address": address},
+        "anyOf": [
+            {"type": "string"},
+            {
+                "type": "object",
+                "properties": {"address": address},
+                "required": ["address"],
+            },
+        ],
+    }
+
+    assert proto.sanitize_schema(schema) == {"type": "string"}
 
 
 def test_client_events_use_the_envelope() -> None:
