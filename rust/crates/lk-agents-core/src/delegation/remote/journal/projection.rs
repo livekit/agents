@@ -197,6 +197,14 @@ fn current_task(
     })
 }
 
+fn dispatched_send(state: &RemoteAgentState, message_id: &str) -> bool {
+    state.events.iter().rev().any(|event| {
+        matches!(&event.payload, A2AJournalPayload::Request(A2ARequest::Send(send))
+            if send.message.message_id == message_id)
+            && state.requests.get(&event.request_id).is_some_and(|request| request.dispatch_started)
+    })
+}
+
 /// `source` names the request whose observation is a full task snapshot; its artifacts
 /// replace the projected ones and become that request's content.
 fn task(
@@ -225,14 +233,15 @@ fn task(
     };
     for item in observed.history.iter().flatten() {
         let mut item = item.clone();
-        // Public task history omits the caller's private conversation. Compare the
-        // remaining parts exactly and keep the original send in the journal.
+        // Public history can omit our private context. The message index also contains
+        // peer messages and prepared requests, so check that we dispatched this send.
         if item.role == a2a::Role::User
-            && let Some(sent) = state.messages.get(&item.message_id)
-            && sent.parts.len() > item.parts.len()
-            && sent.parts.iter().filter(|part| !crate::a2a::is_chat_ctx_part(part)).eq(&item.parts)
+            && let Some(known) = state.messages.get(&item.message_id)
+            && known.parts.len() > item.parts.len()
+            && known.parts.iter().filter(|part| !crate::a2a::is_chat_ctx_part(part)).eq(&item.parts)
+            && dispatched_send(state, &item.message_id)
         {
-            item.parts.clone_from(&sent.parts);
+            item.parts.clone_from(&known.parts);
         }
         enrich(&mut item.context_id, Some(observed.context_id.clone()), &item.message_id)?;
         enrich(&mut item.task_id, Some(observed.id.clone()), &item.message_id)?;
