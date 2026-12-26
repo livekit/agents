@@ -14,4 +14,4 @@
 #
 # Adapted from the OpenAI plugin for the Microsoft AI speech-only integration.
 
-__version__ = "1.9.6"
+__version__ = "1.9.7"

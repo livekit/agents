@@ -7,6 +7,7 @@ import json
 import logging
 import multiprocessing as mp
 import os
+import pickle
 import socket
 import threading
 import time
@@ -25,6 +26,7 @@ import pytest
 from livekit import api
 from livekit.agents import JobContext, JobProcess, ipc, job, utils
 from livekit.agents.ipc.log_queue import LogQueueHandler, LogQueueListener
+from livekit.agents.llm import LLMError
 from livekit.agents.utils.aio import duplex_unix
 from livekit.agents.voice.events import CloseReason
 from livekit.protocol import agent, models
@@ -1027,6 +1029,96 @@ async def test_thread_job_loop_is_closed_after_the_runner_exits():
     assert proc.status == ipc.job_executor.JobStatus.SUCCESS
     assert len(_job_loops) == 1
     assert _job_loops[0].is_closed()
+
+
+def test_log_queue_preserves_exception_text_and_later_records() -> None:
+    class BrokenError(Exception):
+        def __str__(self) -> str:
+            raise ValueError("cannot format error")
+
+    class LocalValue:
+        def __str__(self) -> str:
+            raise ValueError("cannot format value")
+
+    received: list[logging.LogRecord] = []
+    parent, child = socket.socketpair()
+    listener = LogQueueListener(duplex_unix._Duplex.open(parent), received.append)
+    listener.start()
+    handler = LogQueueHandler(duplex_unix._Duplex.open(child))
+    logger = logging.Logger("test_ipc_extras")
+    logger.addHandler(handler)
+    error = api.TwirpError("unavailable", "failed to dial", status=503)
+    model_error = LLMError(timestamp=0, label="test", error=error, recoverable=False)
+    lock = threading.Lock()
+    try:
+        logger.error("dial", extra={"error": error, "details": [model_error], "attempt": 2})
+        logger.info("lock", extra={"lock": lock, "attempt": 3})
+        logger.info("unprintable", extra={"errors": [BrokenError()], "value": LocalValue()})
+        logger.info("after")
+    finally:
+        handler.close()
+        handler.thread.join(timeout=2)
+        listener.stop()
+
+    assert [r.msg for r in received] == ["dial", "lock", "unprintable", "after"]
+    assert received[0].error == str(error)
+    assert received[0].details[0].error == str(error)
+    assert received[0].attempt == 2
+    assert model_error.error is error
+    assert received[1].lock == str(lock)
+    assert received[1].attempt == 3
+    assert received[2].errors == ["<BrokenError>"]
+    assert received[2].value == "<LocalValue>"
+
+
+@pytest.mark.parametrize(
+    ("bad_records", "first_error"),
+    [
+        ([], None),
+        (["handle"], "ValueError"),
+        (["decode", "handle"], "UnpicklingError"),
+        (["handle", "decode", "handle"], "ValueError"),
+    ],
+)
+def test_log_listener_reports_first_failure_and_summarizes_repeated_failures(
+    bad_records: list[str], first_error: str | None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    received = threading.Event()
+
+    def prepare(record: logging.LogRecord) -> None:
+        if record.msg == "handle":
+            raise ValueError("cannot prepare record")
+        received.set()
+
+    parent, child = socket.socketpair()
+    listener = LogQueueListener(duplex_unix._Duplex.open(parent), prepare)
+    sender = duplex_unix._Duplex.open(child)
+    for msg in [*bad_records, "after"]:
+        if msg == "decode":
+            sender.send_bytes(b"invalid pickle")
+        else:
+            record = logging.LogRecord("test", logging.INFO, __file__, 1, msg, (), None)
+            sender.send_bytes(pickle.dumps(record))
+    listener.start()
+    try:
+        assert received.wait(timeout=2)
+        stderr = capsys.readouterr().err
+        if first_error is None:
+            assert not stderr
+        else:
+            assert stderr.count("ipc_log_listener") == 1
+            assert first_error in stderr
+    finally:
+        sender.close()
+        listener.stop()
+
+    summary = capsys.readouterr().err
+    if len(bad_records) > 1:
+        assert (
+            summary == f"ipc_log_listener: failed to process {len(bad_records)} records in total.\n"
+        )
+    else:
+        assert not summary
 
 
 def test_log_queue_drains_before_stop():
