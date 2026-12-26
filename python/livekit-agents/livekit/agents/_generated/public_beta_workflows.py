@@ -14,13 +14,11 @@ from .workflows import (
     DtmfEvent as DtmfEvent,
     GetDtmfResult as GetDtmfResult,
     GetEmailResult as GetEmailResult,
-    WarmTransferResult as WarmTransferResult,
 )
 
 __all__: list[str] = [
     "GetEmailResult",
     "GetDtmfResult",
-    "WarmTransferResult",
     "DtmfEvent",
     "validate_card_number",
     "normalize_email_address",

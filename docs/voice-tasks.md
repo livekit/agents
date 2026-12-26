@@ -249,6 +249,16 @@ the live session. The frontend event queue is in-process and requires no DB.
 
 ## Prebuilt building blocks
 
+Import warm transfers and `WorkflowInstructions` from `livekit.agents.workflows`.
+In 2.0, these names are no longer available from `livekit.agents.beta.workflows`.
+
+Call `await WarmTransfer(sip_call_to, ...).run()` or
+`await TwilioConnectorWarmTransfer(phone_number, ...).run()` from a tool.
+The caller waits on hold while a second session dials and briefs the human agent.
+Use `WorkflowInstructions(persona=..., extra=...)` to customize the briefing.
+If the human agent accepts, `run()` returns a `WarmTransferResult` with
+`human_agent_identity`. If they decline, it raises `ToolError`.
+
 `livekit.agents.beta.workflows` holds what a capture flow on a call builds on:
 
 | Name | What |
@@ -256,7 +266,5 @@ the live session. The frontend event queue is in-process and requires no DB.
 | `GetEmailTask()` | a `VoiceTask` that collects and confirms an email address; `.run()` returns a `GetEmailResult` (`email_address`) |
 | `GetDtmfTask(num_digits=, ask_for_confirmation=False, dtmf_input_timeout=4.0, dtmf_stop_event=DtmfEvent.POUND)` | a `VoiceTask` that collects digits the caller presses or says, until `num_digits` arrived and the timeout passed without another, or the stop key was pressed; `.run()` returns a `GetDtmfResult` (`user_input`) |
 | `DtmfEvent` | the keypad keys: `"0"` to `"9"`, `"*"`, `"#"` and `"A"` to `"D"` |
-| `WarmTransferResult` | what a warm transfer returns: `human_agent_identity` |
-| `WarmTransfer(sip_call_to, ...)`, `TwilioConnectorWarmTransfer(phone_number, ...)` | hand the caller to a human agent over SIP: the caller waits on hold while a briefing session dials and briefs the human agent, whose `run()`, awaited in a tool, returns a `WarmTransferResult` (`human_agent_identity`) or raises `ToolError` when they decline; `instructions=` takes a `WorkflowInstructions` (`persona`, `extra`) |
 | `receive_dtmf(room, num_digits=, timeout=, stop_event=)` | keypad digits as a `GetDtmfResult`, up to the `stop_event` `DtmfEvent` or an inter-digit timeout; `format_dtmf` and `dtmf_event_to_code` render them |
 | `validate_card_number`, `is_expired`, `normalize_date_of_birth`, `normalize_email_address`, `normalize_phone_number` | the checks a capture tool runs on what the model heard |
