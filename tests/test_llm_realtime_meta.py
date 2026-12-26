@@ -813,6 +813,88 @@ def test_schema_preserves_shared_properties_with_one_of_required_constraints() -
     }
 
 
+def test_schema_handles_array_enum_values_in_union_variants() -> None:
+    coords = {"type": "array", "items": {"type": "integer"}}
+    schema = {
+        "$defs": {
+            "Zero": {
+                "type": "object",
+                "properties": {"coords": {**coords, "enum": [[0, 0]]}},
+                "required": ["coords"],
+            },
+            "One": {
+                "type": "object",
+                "properties": {"coords": {**coords, "enum": [[1, 1]]}},
+                "required": ["coords"],
+            },
+        },
+        "oneOf": [{"$ref": "#/$defs/Zero"}, {"$ref": "#/$defs/One"}],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "object",
+        "properties": {"coords": {"type": "array", "items": {"type": "integer"}}},
+        "required": ["coords"],
+    }
+
+
+def test_schema_keeps_first_type_for_mixed_unions() -> None:
+    schema = {
+        "$defs": {
+            "Address": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+        "anyOf": [{"type": "string"}, {"$ref": "#/$defs/Address"}],
+        "description": "name or address",
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "string",
+        "description": "name or address",
+    }
+
+
+def test_schema_keeps_one_variant_when_shared_fields_conflict() -> None:
+    schema = {
+        "$defs": {
+            "Local": {
+                "type": "object",
+                "properties": {
+                    "kind": {"const": "local", "type": "string"},
+                    "value": {"type": "string"},
+                },
+                "required": ["kind", "value"],
+            },
+            "Remote": {
+                "type": "object",
+                "properties": {
+                    "kind": {"const": "remote", "type": "string"},
+                    "value": {"$ref": "#/$defs/Endpoint"},
+                },
+                "required": ["kind", "value"],
+            },
+            "Endpoint": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        },
+        "oneOf": [{"$ref": "#/$defs/Local"}, {"$ref": "#/$defs/Remote"}],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["local"]},
+            "value": {"type": "string"},
+        },
+        "required": ["kind", "value"],
+    }
+
+
 def test_client_events_use_the_envelope() -> None:
     for event in (
         proto.build_audio_append(b"\x01\x02"),

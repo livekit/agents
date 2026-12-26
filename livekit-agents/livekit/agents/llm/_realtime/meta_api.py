@@ -113,54 +113,93 @@ def _resolve_ref(schema: dict[str, Any], defs: dict[str, Any], depth: int) -> di
     return None
 
 
-def _merge_property_schemas(first: Any, second: Any) -> Any:
+_PRIMITIVE_TYPES = (str, int, float, bool)
+
+
+def _literal_values(schema: dict[str, Any]) -> list[Any] | None:
+    enum = schema.get("enum")
+    if isinstance(enum, list):
+        return enum
+    if "const" in schema:
+        return [schema["const"]]
+    return None
+
+
+def _merge_property_schemas(first: Any, second: Any) -> tuple[Any, bool]:
     """Combine one property's schema from two object variants of a union."""
     if not isinstance(first, dict) or not isinstance(second, dict):
-        return first
+        return first, False
+    if first == second:
+        return first, True
+    if first.get("type") != second.get("type"):
+        return first, False
 
-    def literal_values(schema: dict[str, Any]) -> list[Any] | None:
-        enum = schema.get("enum")
-        if isinstance(enum, list):
-            return enum
-        if "const" in schema:
-            return [schema["const"]]
-        return None
-
-    first_values, second_values = literal_values(first), literal_values(second)
-    if (
-        first_values is not None
-        and second_values is not None
-        and first.get("type") == second.get("type")
-    ):
+    first_values, second_values = _literal_values(first), _literal_values(second)
+    if first_values is not None or second_values is not None:
+        if first_values is None or second_values is None:
+            return first, False
         merged = dict(first)
         merged.pop("const", None)
-        merged["enum"] = list(dict.fromkeys([*first_values, *second_values]))
-        return merged
-    return first
+        values = [v for v in [*first_values, *second_values] if isinstance(v, _PRIMITIVE_TYPES)]
+        if values:
+            merged["enum"] = list(dict.fromkeys(values))
+        else:
+            merged.pop("enum", None)
+        return merged, True
+
+    if first.get("type") == "object" or "properties" in first or "properties" in second:
+        if first.get("properties") != second.get("properties") or first.get(
+            "required"
+        ) != second.get("required"):
+            return first, False
+    return first, True
+
+
+def _resolve_property_schema(schema: Any, defs: dict[str, Any], depth: int) -> Any:
+    if isinstance(schema, dict) and (resolved := _resolve_ref(schema, defs, depth)) is not None:
+        return resolved
+    return schema
 
 
 def _merge_union_objects(
-    schema: dict[str, Any], options: list[dict[str, Any]]
+    schema: dict[str, Any],
+    options: list[dict[str, Any]],
+    defs: dict[str, Any],
+    depth: int,
 ) -> dict[str, Any] | None:
     """Merge object variants into one schema the server accepts.
 
     Per-variant requirements stay with Pydantic validation; only fields every variant
     requires are promoted to the merged schema.
     """
-    object_options = [
-        o for o in options if o.get("type") == "object" or isinstance(o.get("properties"), dict)
-    ]
-    if not object_options and not isinstance(schema.get("properties"), dict):
+    has_container_properties = isinstance(schema.get("properties"), dict)
+    if not options:
         return None
+    for option in options:
+        if option.get("type") is not None and option.get("type") != "object":
+            return None
+        if (
+            option.get("type") is None
+            and not isinstance(option.get("properties"), dict)
+            and not has_container_properties
+        ):
+            return None
 
-    properties: dict[str, Any] = dict(schema.get("properties") or {})
+    properties = {
+        name: _resolve_property_schema(prop_schema, defs, depth)
+        for name, prop_schema in (schema.get("properties") or {}).items()
+    }
     required_sets: list[set[str]] = []
     for option in options:
         required = option.get("required")
         required_sets.append(set(required) if isinstance(required, list) else set())
         for name, prop_schema in (option.get("properties") or {}).items():
+            prop_schema = _resolve_property_schema(prop_schema, defs, depth)
             if name in properties:
-                properties[name] = _merge_property_schemas(properties[name], prop_schema)
+                merged_prop, compatible = _merge_property_schemas(properties[name], prop_schema)
+                if not compatible:
+                    return None
+                properties[name] = merged_prop
             else:
                 properties[name] = prop_schema
 
@@ -208,7 +247,7 @@ def sanitize_schema(
                 continue
             resolved_option = _resolve_ref(option, defs, depth)
             options.append(resolved_option if resolved_option is not None else option)
-        merged = _merge_union_objects(schema, options) if options else None
+        merged = _merge_union_objects(schema, options, defs, depth) if options else None
         if merged is None:
             merged = dict(options[0]) if options else {"type": "string"}
             if (resolved := _resolve_ref(merged, defs, depth)) is not None:
