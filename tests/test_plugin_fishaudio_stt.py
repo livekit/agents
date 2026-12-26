@@ -1314,14 +1314,18 @@ async def test_a_new_connection_is_told_that_the_agent_is_speaking(job: JobConte
     await session.aclose()
 
 
+@pytest.mark.virtual_time
 @pytest.mark.parametrize("speaking", [True, False])
 @pytest.mark.parametrize("blocked", ["audio", "agent_speaking"])
 async def test_a_change_survives_a_disconnect_while_it_is_sent(speaking: bool, blocked: str):
+    writing = asyncio.Event()
+
     class BlockingSocket(FishSocket):
         blocked: str | None = None
 
         async def send_bytes(self, data: bytes) -> None:
             if msgpack.unpackb(data)["type"] == self.blocked:
+                writing.set()
                 await asyncio.Event().wait()
             await super().send_bytes(data)
 
@@ -1336,7 +1340,7 @@ async def test_a_change_survives_a_disconnect_while_it_is_sent(speaking: bool, b
         ws.blocked = blocked
         state.return_value = speaking
         stream.push_frame(_silence(20))
-        await asyncio.sleep(0.01)
+        await asyncio.wait_for(writing.wait(), timeout=2)
         ws.server_close(4413)
         stream.push_frame(_silence(20))
         ws = await _connected(server, 2)
