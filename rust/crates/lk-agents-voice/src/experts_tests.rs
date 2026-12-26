@@ -936,6 +936,45 @@ fn a_late_question_of_the_same_expert_follows_only_within_the_turns_two_question
 }
 
 #[test]
+fn a_late_verbatim_question_waits_without_blocking_a_ready_result() {
+    let tools = [exports()];
+    let open = floor(&tools);
+    let mut experts = exports_running(3);
+    experts.ask("export_0", "q", "Which region?".into(), false, None);
+    assert_eq!(experts.next(open), Some(asked("export_0", "q", "Which region?")));
+
+    experts.ask("export_1", "confirm", "Confirm export?".into(), true, None);
+    assert_eq!(experts.next(open), None, "the idle loop must yield to the person");
+    experts.outcome("export_2", value("Done"));
+    assert_eq!(experts.next(open), Some(result("export_2", value("Done"))));
+    assert_eq!(experts.next(open), None);
+
+    experts.person_turn();
+    assert_eq!(
+        experts.next(open),
+        Some(Presentation::Questions(vec![Question {
+            verbatim: true,
+            ..export_question("export_1", "confirm", "Confirm export?")
+        }]))
+    );
+}
+
+#[test]
+fn a_passed_verbatim_question_waits_for_a_turn_after_the_next_prompt() {
+    let tools = [exports()];
+    let open = floor(&tools);
+    let mut experts = exports_running(2);
+    experts.ask("export_0", "confirm", "Confirm export?".into(), true, None);
+    let first = experts.next(open).unwrap();
+    experts.person_turn();
+    experts.ask("export_1", "q", "Which region?".into(), false, None);
+    assert_eq!(experts.next(open), Some(asked("export_1", "q", "Which region?")));
+    assert_eq!(experts.next(open), None, "a due reminder must still be asked alone");
+    experts.person_turn();
+    assert_eq!(experts.next(open), Some(first));
+}
+
+#[test]
 fn results_are_not_held_by_a_waiting_question_but_progress_is_and_neither_joins_its_prompt() {
     let tools = [exports()];
     let mut experts = exports_running(3);

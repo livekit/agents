@@ -507,8 +507,7 @@ impl Experts {
                     ExpertInboxEvent::Question { passed, verbatim, .. } => {
                         (*verbatim || self.delegations[&q.output_id].recorded)
                             && self.due(*passed)
-                            && Self::room(&awaiting, self.expert(&q.output_id)) > 0
-                            && self.follows_up(&q.output_id)
+                            && self.can_ask(&q.output_id, *verbatim, &awaiting)
                     }
                     ExpertInboxEvent::Progress(_) => awaiting.is_empty(),
                 }
@@ -574,10 +573,17 @@ impl Experts {
         MAX_ASKED_TOGETHER.saturating_sub(awaiting.values().sum())
     }
 
-    /// Until each task the person just answered was heard from again, only its own follow-up
-    /// can be asked: the follow-up is not overtaken by a question that merely arrived first.
-    fn follows_up(&self, output_id: &str) -> bool {
-        self.answered.is_empty() || self.follow_up.0.as_deref() == Some(output_id)
+    /// Queue selection and prompt assembly must agree. Otherwise an empty prompt
+    /// leaves the same question at the head of the idle loop.
+    fn can_ask(
+        &self,
+        output_id: &str,
+        verbatim: bool,
+        awaiting: &BTreeMap<ExpertKey, usize>,
+    ) -> bool {
+        (!verbatim || awaiting.is_empty())
+            && Self::room(awaiting, self.expert(output_id)) > 0
+            && (self.answered.is_empty() || self.follow_up.0.as_deref() == Some(output_id))
     }
 
     /// A passed question is due again once another prompt was asked after its pass.
@@ -649,9 +655,9 @@ impl Experts {
         let mut sources = BTreeSet::new();
         let candidates: Vec<_> = suspended
             .chain(queued)
-            .filter(|(q, _)| visible(&q.output_id) && self.follows_up(&q.output_id))
-            .filter(|(q, _)| awaiting.is_empty() || !q.verbatim)
-            .filter(|(q, _)| Self::room(awaiting, self.expert(&q.output_id)) > 0)
+            .filter(|(q, _)| {
+                visible(&q.output_id) && self.can_ask(&q.output_id, q.verbatim, awaiting)
+            })
             .filter(|(q, _)| sources.insert(q.output_id.clone()))
             .collect();
         let Some((first, _)) = candidates.first() else {
