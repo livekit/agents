@@ -725,14 +725,13 @@ fn a_client_cancel_cancels_the_running_handler() {
         panic!("the turn opens its handler")
     };
     let read = step(&mut m, Completion::Done);
-    assert_eq!(read, Operation::Next { should_yield: None, pause: Some(PARTITION_POLL_PAUSE) });
-    let poll = step(&mut m, Completion::Event(HandlerEvent::Running));
-    assert_eq!(poll, Operation::Poll(vec!["receipt".into()]));
+    let watch = CancelWatch { task_ids: vec!["receipt".into()], pause: PARTITION_POLL_PAUSE };
+    assert_eq!(read, Operation::Next { should_yield: None, watch: Some(watch) });
 
-    let canceled = Completion::Checkpoint { statuses: vec![Some(TaskState::Canceled)] };
+    let canceled = Completion::Event(HandlerEvent::Canceled);
     assert_eq!(step(&mut m, canceled), Operation::CancelSource(handle.message.id.clone()));
     let read = step(&mut m, Completion::Done);
-    assert_eq!(read, Operation::Next { should_yield: None, pause: None });
+    assert_eq!(read, Operation::Next { should_yield: None, watch: None });
 
     let interrupted = HandlerOutput { interrupted: true, ..HandlerOutput::default() };
     step(&mut m, Completion::Event(HandlerEvent::Output(Box::new(interrupted))));

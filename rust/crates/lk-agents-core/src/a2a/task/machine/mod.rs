@@ -111,16 +111,14 @@ pub enum Operation {
     /// Opens the handler's turn over the open run.
     Handle(Box<Handle>),
     /// Answers the handler's last checkpoint with whether it should yield, when it asked, then
-    /// reads its next checkpoint or its output, for at most `pause` when given.
+    /// reads its next checkpoint or its output, watching for the client's cancel when given.
     Next {
         should_yield: Option<bool>,
-        pause: Option<Duration>,
+        watch: Option<CancelWatch>,
     },
     /// What a checkpoint reads for each of the message's tasks (the answer, the receipt): the
     /// tasks' cancellation statuses.
     Checkpoint(Vec<String>),
-    /// The same read while the handler runs; one that fails reads no status.
-    Poll(Vec<String>),
     /// Commits the open run, reading `answer_task` back with the write.
     Commit {
         answer_task: Option<String>,
@@ -178,6 +176,13 @@ pub struct RunEnd {
     pub usage: lk_agents_abi::usage::Usage,
 }
 
+/// The tasks read for a client's cancel while the handler runs, each time after `pause`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CancelWatch {
+    pub task_ids: Vec<String>,
+    pub pause: Duration,
+}
+
 /// What the handler is opened on, besides what the open run loaded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Handle {
@@ -209,8 +214,8 @@ pub enum HandlerEvent {
     },
     /// It asks whether to go on.
     Checkpoint,
-    /// It still runs after the read's pause.
-    Running,
+    /// It still runs, and the client canceled its task.
+    Canceled,
     Output(Box<HandlerOutput>),
     LiveOutput {
         request_id: String,

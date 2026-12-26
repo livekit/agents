@@ -164,6 +164,10 @@ enum Behavior {
         gate: Gate,
         returns: bool,
     },
+    /// Sets `entered`, saves the session and waits for its cancel.
+    Saver {
+        entered: Gate,
+    },
     /// Opens `gate`, returns the text.
     Opener {
         gate: Gate,
@@ -236,6 +240,12 @@ impl TurnHost for Fake {
                     return Err(HostError { kind: cancelled, ..HostError::new("") }.into());
                 }
                 gate.wait().await;
+                return Ok(host_output(text("done")));
+            }
+            if let Behavior::Saver { entered } = &self.behavior {
+                entered.set();
+                turn.save_session(json!({}), Vec::new()).await.expect("the save is written");
+                cancel.cancelled().await;
                 return Ok(host_output(text("done")));
             }
             // cancelled as the host cancels its task: the run stops where it waits
@@ -329,7 +339,9 @@ impl Fake {
                 gate.wait().await;
                 Ok(text(output))
             }
-            Behavior::Shielded { .. } => unreachable!("handled with its cancellation"),
+            Behavior::Shielded { .. } | Behavior::Saver { .. } => {
+                unreachable!("handled with its cancellation")
+            }
             Behavior::Opener { gate, output } => {
                 gate.set();
                 Ok(text(output))
@@ -1110,6 +1122,9 @@ async fn the_submitted_row_is_durable_before_the_debounce() {
     assert_eq!(done.task.status, TaskState::Completed);
     fx.cleanup(&[&s]).await;
 }
+
+#[path = "cancel_tests.rs"]
+mod cancel;
 
 mod attachments {
     // Attachments cross the managed turn as application references, never inline upload bytes.

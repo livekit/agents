@@ -12,10 +12,10 @@ use lk_agents_abi::a2a::metadata::REASON_KEY;
 use lk_agents_abi::a2a::turn::Turn as TurnContract;
 use lk_agents_abi::storage::TaskState;
 use lk_agents_abi::storage::thread::{TaskReason, TaskWrite};
-use lk_agents_abi::{Clock, HOST_TEARDOWN_TIMEOUT, Spawner};
+use lk_agents_abi::{Clock, HOST_TEARDOWN_TIMEOUT, Spawner, SpawnerExt as _};
 use lk_agents_core::a2a::task::{
-    A2aTaskEffect, A2aTaskEvent, Access, Completion, Handle, HandlerEvent, Operation, PartitionRun,
-    RunEnd, Stage, TaskMachine,
+    A2aTaskEffect, A2aTaskEvent, Access, CancelWatch, Completion, Handle, HandlerEvent, Operation,
+    PartitionRun, RunEnd, Stage, TaskMachine,
 };
 use lk_agents_core::a2a::{
     HandlerOutput, Message, Policy, TurnContext, TurnHost, TurnOptions, TurnResult,
@@ -32,7 +32,6 @@ use lk_agents_storage::{
 use lk_agents_storage::{Holder, StorageError, Unapplied};
 use serde_json::Value;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// One message's live resources while its machine runs: the partition, the open run, a kept lease,
 /// the open handler, the task it submitted.
@@ -437,8 +436,8 @@ impl Turn {
             Operation::NextAll { should_yield, pause } => {
                 self.next_all(call, should_yield, pause).await?
             }
-            Operation::Next { should_yield, pause } => {
-                let event = self.next_event(call, should_yield, pause).await?;
+            Operation::Next { should_yield, watch } => {
+                let event = self.next_event(call, should_yield, watch).await?;
                 if matches!(event, HandlerEvent::Output(_)) {
                     self.close_handler(call).await;
                 }
@@ -469,11 +468,6 @@ impl Turn {
                 Completion::Done
             }
             Operation::Checkpoint(task_ids) => call.checkpoint(&task_ids).await?,
-            // the lease decides whether an outage ends the turn; the next poll reads again
-            Operation::Poll(task_ids) => call.checkpoint(&task_ids).await.unwrap_or_else(|error| {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(); "could not read whether the client canceled the running task: {error}");
-                Completion::Checkpoint { statuses: Vec::new() }
-            }),
             Operation::Commit { answer_task, lease, drained_id } => {
                 call.commit(CommitOptions { answer_task, lease, drained_id }).await?
             }
@@ -650,34 +644,22 @@ impl Turn {
         Ok(Completion::Done)
     }
 
-    /// Answers the handler's last checkpoint, then reads its next checkpoint or its output, or
-    /// that it still runs after `pause`; a lost lease ends the read with `LeaseLost`.
+    /// Answers the handler's last checkpoint, then publishes its progress until its next checkpoint
+    /// or output, or until `watch` reads that the client canceled; the lease is checked before the
+    /// answer and after every report, and a lost one ends the read with `LeaseLost`.
     async fn next_event(
         &self,
         call: &mut Call,
         should_yield: Option<bool>,
-        pause: Option<Duration>,
+        watch: Option<CancelWatch>,
     ) -> Result<HandlerEvent, StorageError> {
-        let lease = call.run.as_ref().and_then(|run| run.lease()).cloned();
-        let handler = call
-            .handler_id
+        let Call { run, handlers, handler_id, partition_key, spawner, .. } = call;
+        let lease = run.as_ref().and_then(|run| run.lease()).cloned();
+        let lease = lease.as_ref();
+        let handler = handler_id
             .as_ref()
-            .and_then(|id| call.handlers.get_mut(id))
+            .and_then(|id| handlers.get_mut(id))
             .ok_or_else(|| StorageError::Invalid("no A2A handler is open".into()))?;
-        self.read_handler_event(handler, &mut call.run, lease.as_ref(), should_yield, pause).await
-    }
-
-    /// Answers the checkpoint, then publishes the handler's progress until its next checkpoint
-    /// or output, or until `pause` ran out; the lease is checked before the answer and after
-    /// every report.
-    async fn read_handler_event(
-        &self,
-        handler: &mut Handler,
-        run: &mut Option<Run>,
-        lease: Option<&Lease>,
-        should_yield: Option<bool>,
-        pause: Option<Duration>,
-    ) -> Result<HandlerEvent, StorageError> {
         if let Some(lease) = lease {
             lease.check()?;
         }
@@ -690,7 +672,26 @@ impl Turn {
                 None => std::future::pending().await,
             }
         };
-        let poll_at = pause.map(|pause| self.clock.now().saturating_add(pause));
+        // its own task: a read must not stand still, holding storage, while a report is saved
+        let (found, canceled) = lk_agents_net::signal::once();
+        let _watching = watch.map(|CancelWatch { task_ids, pause }| {
+            let (clock, partition) = (self.clock.clone(), partition_key.clone());
+            spawner.spawn(async move {
+                loop {
+                    clock.wait_until(clock.now().saturating_add(pause)).await;
+                    for task_id in &task_ids {
+                        match partition.checkpoint(task_id).await {
+                            Ok(Some(TaskState::Canceled)) => return found.resolve(()),
+                            Ok(_) => {}
+                            // the lease decides whether an outage ends the turn
+                            Err(error) => {
+                                log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key = partition.name(); "could not read whether the client canceled the running task: {error}")
+                            }
+                        }
+                    }
+                }
+            })
+        });
         loop {
             // Race only the retained handler read. Once a checkpoint write starts, retain
             // its retry identity and await its outcome instead of dropping it on lease loss.
@@ -698,7 +699,7 @@ impl Turn {
                 biased;
                 read = handler.next() => read,
                 error = lost() => return Err(error),
-                () = wait(&*self.clock, poll_at) => return Ok(HandlerEvent::Running),
+                Ok(()) = canceled.wait() => return Ok(HandlerEvent::Canceled),
             };
             if let Some(lease) = lease {
                 lease.check()?;

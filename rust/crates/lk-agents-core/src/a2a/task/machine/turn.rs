@@ -5,8 +5,8 @@ use lk_agents_abi::storage::thread::{ItemRow, RunOutcome, TaskPatch, TaskReason,
 use lk_agents_abi::storage::{Ask, StorageError, TaskState};
 
 use super::{
-    Completion, Finish, Handle, HandlerEvent, LeaseAfterCommit, Operation, Path, Phase, RunEnd,
-    RunStep, Stage, TASKS_IN_CONTEXT, TaskMachine,
+    CancelWatch, Completion, Finish, Handle, HandlerEvent, LeaseAfterCommit, Operation, Path,
+    Phase, RunEnd, RunStep, Stage, TASKS_IN_CONTEXT, TaskMachine,
 };
 use crate::a2a::{
     HandlerOutput, Message, Policy, Settle, Stop, TaskTransition, TurnIds, answer_pending,
@@ -27,10 +27,8 @@ pub(super) enum Step {
     Prepare,
     Handle,
     Next,
-    /// Reading whether the client canceled; `asked` while the handler waits for the verdict.
-    Checkpoint {
-        asked: bool,
-    },
+    /// Reading whether the client canceled, while the handler waits for the verdict.
+    Checkpoint,
     /// Cancelling the handler of a task the client canceled.
     Cancel,
     /// Reading the answer row after the turn stopped.
@@ -131,7 +129,7 @@ impl TaskMachine {
                 if self.policy == Policy::Live {
                     Operation::NextAll { should_yield: None, pause: PARTITION_POLL_PAUSE }
                 } else {
-                    Operation::Next { should_yield: None, pause: Some(PARTITION_POLL_PAUSE) }
+                    Operation::Next { should_yield: None, watch: Some(self.cancel_watch()) }
                 }
             }
             (Step::Next, Completion::Inbox(rows)) if self.policy == Policy::Live => {
@@ -143,43 +141,33 @@ impl TaskMachine {
             (Step::Next, Completion::Event(HandlerEvent::LiveOutput { request_id, output })) => {
                 return self.live_output(request_id, output, now);
             }
-            (
-                Step::Next,
-                Completion::Event(event @ (HandlerEvent::Checkpoint | HandlerEvent::Running)),
-            ) => {
+            (Step::Next, Completion::Event(HandlerEvent::Canceled)) => {
+                let turn = self.turning();
+                turn.stop = Some(Stop::ClientCanceled);
+                let message = turn.user_message.as_ref().expect("the handler was opened");
+                let source = message.id.clone();
+                self.phase = Phase::Turn(Step::Cancel);
+                Operation::CancelSource(source)
+            }
+            (Step::Next, Completion::Event(HandlerEvent::Checkpoint)) => {
                 if self.turning().stop.is_some() {
-                    Operation::Next { should_yield: Some(true), pause: None }
+                    Operation::Next { should_yield: Some(true), watch: None }
                 } else {
-                    let turn = self.turning();
-                    let answer = turn.answer_task.clone();
-                    let receipt = turn.task_ids.last().filter(|t| **t != answer).cloned();
-                    let tasks = std::iter::once(answer).chain(receipt).collect();
-                    let asked = event == HandlerEvent::Checkpoint;
-                    self.phase = Phase::Turn(Step::Checkpoint { asked });
-                    if asked { Operation::Checkpoint(tasks) } else { Operation::Poll(tasks) }
+                    self.phase = Phase::Turn(Step::Checkpoint);
+                    Operation::Checkpoint(self.cancel_watch().task_ids)
                 }
             }
-            (Step::Checkpoint { asked }, Completion::Checkpoint { statuses }) => {
+            (Step::Checkpoint, Completion::Checkpoint { statuses }) => {
                 let canceled = statuses.contains(&Some(TaskState::Canceled));
-                let turn = self.turning();
-                turn.stop = canceled.then_some(Stop::ClientCanceled);
-                if canceled && !asked {
-                    let message = turn.user_message.as_ref().expect("the handler was opened");
-                    let source = message.id.clone();
-                    self.phase = Phase::Turn(Step::Cancel);
-                    Operation::CancelSource(source)
-                } else {
-                    self.phase = Phase::Turn(Step::Next);
-                    Operation::Next {
-                        should_yield: asked.then_some(canceled),
-                        pause: (!canceled).then_some(PARTITION_POLL_PAUSE),
-                    }
-                }
+                self.turning().stop = canceled.then_some(Stop::ClientCanceled);
+                self.phase = Phase::Turn(Step::Next);
+                let watch = (!canceled).then(|| self.cancel_watch());
+                Operation::Next { should_yield: Some(canceled), watch }
             }
             // the turn keeps its lease until the cancelled handler returned
             (Step::Cancel, Completion::Done) => {
                 self.phase = Phase::Turn(Step::Next);
-                Operation::Next { should_yield: None, pause: None }
+                Operation::Next { should_yield: None, watch: None }
             }
             (Step::Next, Completion::Event(HandlerEvent::Output(mut output))) => {
                 if self.policy == Policy::Live && self.live.managed {
@@ -233,6 +221,15 @@ impl TaskMachine {
             }
         };
         Ok(Some(operation))
+    }
+
+    /// The turn's own tasks, the one it answers and the one its message came in under.
+    fn cancel_watch(&mut self) -> CancelWatch {
+        let turn = self.turning();
+        let answer = turn.answer_task.clone();
+        let receipt = turn.task_ids.last().filter(|t| **t != answer).cloned();
+        let task_ids = std::iter::once(answer).chain(receipt).collect();
+        CancelWatch { task_ids, pause: PARTITION_POLL_PAUSE }
     }
 
     /// Rejects the last message, whose task ended while it waited: it never reaches the handler.
