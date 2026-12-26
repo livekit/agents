@@ -1,15 +1,14 @@
 """Failure and recovery in delegation: backends that crash, stop, stall or lose their lease, a
 frontend that restarts, a call that drops, and models that misbehave for one turn. Every agent is a
-real process the test can kill, restart, pause or shut down; a framework timer of several
-seconds is crossed with a skip of the host clock in every process (`Delegation.skip`). Models
-and backend tools take real time and act only on what the framework shows them
-(`__init__.py`, `policy.py`). Case IDs are those of
-the delegation contract."""
+real process the test can kill, restart, pause or shut down; a framework timer of several seconds is
+crossed with a skip of the host clock in every process (`Delegation.skip`). Models and backend tools
+take real time. The models answer by the default rules in `policy.py` unless the scenario overrides
+a reply. Case IDs are those of the delegation contract."""
 
 import pytest
 
 from . import FRONTEND, Call, Chat, Delegation
-from .director import Backend, Task
+from .director import Backend, Start, Task
 
 BOOK_FLIGHT = "Book a flight to Lisbon"
 FLIGHT_BOOKED = "Your flight to Lisbon is booked."
@@ -21,8 +20,8 @@ TRIP = "Book a flight and a hotel in Lisbon"
 PAY = "Pay for the flight"
 CHARGE = "Charge 240 euros to the card ending 4242"
 CHARGED = "Charged 240 euros."
-# a lease lives 10 s on its holder's clock (`lk-agents-storage/src/thread/mod.rs`, `LeaseTiming`)
-LEASE_TTL = 10.0
+# a lease lives 30 s on its holder's clock (`lk-agents-storage/src/thread/mod.rs`, `LeaseTiming`)
+LEASE_TTL = 30.0
 # a request waits 10 s for its answer, tried 4 times 0.1 s, 2 s and 2 s apart
 # (`lk-agents-abi/src/types/connect.rs`, `DEFAULT_API_CONNECT_OPTIONS`)
 SEND_BUDGET = 4 * 10.0 + 0.1 + 2.0 + 2.0 + 1.0
@@ -65,7 +64,7 @@ async def test_a12_a_backend_that_crashed_mid_task_settles_it_after_its_restart(
         await delegation.kill(flights)
         await delegation.restart(flights)
         await flight.reached("failed")
-        assert await flight.failure() in await call.hear()
+        await delegation.told(FRONTEND, await flight.failure())
         assert await flight.received(now=True) == [BOOK_FLIGHT]
         assert list(flights.tasks.values()) == [flight]
 
@@ -84,7 +83,7 @@ async def test_a12_a_live_backend_that_crashed_after_its_progress_settles_the_ta
         await delegation.kill(flights)
         await delegation.restart(flights)
         await flight.reached("failed")
-        assert await flight.failure() in await call.hear()
+        await delegation.told(FRONTEND, await flight.failure())
         assert list(flights.tasks.values()) == [flight]
 
 
@@ -104,7 +103,7 @@ async def test_a12_a_nested_backend_crash_reaches_the_person_through_the_middle_
         await delegation.kill(payments)
         await delegation.restart(payments)
         await charge.reached("failed")
-        assert await charge.failure() in await call.hear()
+        await delegation.told(FRONTEND, await charge.failure())
         assert await charge.received(now=True) == [FLIGHT_CHARGE]
         assert list(payments.tasks.values()) == [charge]
 
@@ -138,7 +137,7 @@ async def test_a12_a_backend_that_lost_its_lease_stops_its_turn_and_the_person_i
         delegation.resume(flights)
         await flight.cancelled()
         await flight.reached("failed")
-        assert await flight.failure() in await call.hear()
+        await delegation.told(FRONTEND, await flight.failure())
         assert list(flights.tasks.values()) == [flight]
 
 
@@ -238,7 +237,7 @@ async def test_a_request_queued_past_the_wait_timeout_fails_lease_timeout(
         await call.say("Book a flight to Porto", starts=flights)
 
         await delegation.skip(QUEUE_WAIT + 1)
-        assert "lease-timeout" in await call.hear()
+        await delegation.told(FRONTEND, "lease-timeout")
         assert list(flights.tasks.values()) == [flight]
         await flight.finish(FLIGHT_BOOKED)
         assert await call.hear() == FLIGHT_BOOKED
@@ -252,7 +251,8 @@ async def test_a_request_to_a_backend_that_never_answers_is_not_sent_after_it_re
         delegation.pause(flights)
         await call.say("Book a flight to Porto", starts=flights)
         await delegation.skip(SEND_BUDGET)
-        assert await call.hear()
+        # the tool error the framework reports (`lk-agents-abi/src/llm/tool_executor.rs`)
+        await delegation.told(FRONTEND, "An internal error occurred")
         delegation.resume(flights)
 
         await call.say("Book a flight to Porto", starts=flights)
@@ -266,7 +266,7 @@ async def test_c1_a_tool_called_twice_for_one_request_starts_one_task(
     delegation: Delegation,
 ) -> None:
     flights = delegation.backend("flights")
-    request = {"call": "flights", "arguments": {"request": BOOK_FLIGHT}}
+    request: Start = {"start": "flights", "request": BOOK_FLIGHT}
     delegation.override(FRONTEND, request, request)
     async with delegation.call() as call:
         flight = await flight_on_call(call, flights)
@@ -313,15 +313,30 @@ async def test_a3_an_invalid_routing_choice_keeps_the_question_pending(
         await flight.ask(DEPART)
         assert await call.hear() == DEPART
 
-        unknown = {
-            "call": "route_input_response",
-            "arguments": {"candidates": [7], "unclear": False},
-        }
-        delegation.override(FRONTEND, unknown, router=True)
+        delegation.override(
+            FRONTEND,
+            {"call": "route_input_response", "arguments": {"candidates": [7], "unclear": False}},
+            router=True,
+        )
         await call.say("Tuesday", reply="Is that for the flight?")
         assert await call.hear() == "Is that for the flight?"
         await call.say("Tuesday for the flight", answers=flight)
         assert await flight.received() == [BOOK_FLIGHT, "Tuesday for the flight"]
+
+
+async def test_an_answer_the_model_sends_without_its_task_id_reaches_the_asking_task(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.backend("flights")
+    async with delegation.call() as call:
+        flight = await flight_on_call(call, flights)
+        await flight.ask(DEPART)
+        assert await call.hear() == DEPART
+
+        delegation.override(FRONTEND, {"start": "flights", "request": "Tuesday"})
+        await call.say("Tuesday", answers=flight)
+        assert await flight.received() == [BOOK_FLIGHT, "Tuesday"]
+        assert list(flights.tasks.values()) == [flight]
 
 
 async def test_a4_one_turn_answers_a_question_and_starts_other_work(delegation: Delegation) -> None:
@@ -430,11 +445,12 @@ async def test_a11_a_task_id_the_backend_cannot_continue_is_rejected_before_disp
             named
         ]
         words = "Add a late checkout"
-        delegation.override(
-            FRONTEND, {"call": "hotels", "arguments": {"request": words, "task_id": task_id}}
+        delegation.override(FRONTEND, {"send": "hotels", "request": words, "task": task_id})
+        await chat.send(words, changes=hotel)
+        rejected = (
+            "the task has ended" if named == "ended" else "the task is unknown on this remote"
         )
-        await chat.send(words)
-        assert await chat.read()
+        await delegation.told(FRONTEND, rejected)
         assert list(hotels.tasks.values()) == [hotel]
         assert await hotel.received(now=True) == ["Book a hotel in Lisbon"]
         assert await flight.received(now=True) == [BOOK_FLIGHT]

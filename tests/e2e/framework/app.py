@@ -8,11 +8,12 @@ import json
 import os
 import signal
 import sys
+import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 from urllib.parse import urlsplit
 
 from livekit.agents.a2a import AgentClient
@@ -21,9 +22,63 @@ from ..resources import STARTUP_SECONDS, Child, child_process, finish_cleanup
 from ..sfu import KEY, SECRET
 
 ROOT = Path(__file__).resolve().parents[3]
+T = TypeVar("T")
 
 if TYPE_CHECKING:
+    from .text import TextClient
     from .voice import VoiceClient
+
+
+WAIT_SECONDS = 20.0
+
+
+class ActorFailure(AssertionError):
+    """An actor of the test, such as a scripted model, could not go on with what it was shown."""
+
+
+class Timeline:
+    """A test's events from every actor on the test process's clock, and the first failure an
+    actor reported; a bounded wait ends at once on that failure."""
+
+    def __init__(self) -> None:
+        self.start = time.monotonic()
+        self.entries: list[tuple[float, str, str]] = []
+        self.failure: str | None = None
+        self._failed = asyncio.Event()
+
+    def add(self, actor: str, text: str) -> None:
+        self.entries.append((time.monotonic() - self.start, actor, text))
+
+    def fail(self, actor: str, reason: str) -> None:
+        self.add(actor, "FAILED: " + reason)
+        if self.failure is None:
+            self.failure = reason
+            self._failed.set()
+
+    async def bounded(self, work: Awaitable[T], what: str, timeout: float = WAIT_SECONDS) -> T:
+        """`work`'s result, unless an actor failed first or `timeout` passed."""
+        waiting = asyncio.ensure_future(work)
+        failed = asyncio.ensure_future(self._failed.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (waiting, failed), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            failed.cancel()
+        if waiting in done:
+            try:
+                return waiting.result()
+            except TimeoutError:
+                raise AssertionError(what) from None
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        if self.failure is not None:
+            raise ActorFailure(f"{what}: {self.failure}")
+        raise AssertionError(f"{what} within {timeout} s")
+
+    def render(self) -> str:
+        width = max((len(actor) for _, actor, _ in self.entries), default=0)
+        return "\n".join(f"{at:7.2f}  {actor:<{width}}  {text}" for at, actor, text in self.entries)
 
 
 class RunningApp:
@@ -108,10 +163,12 @@ class RunningApp:
 
 
 class E2E:
-    """Fixture facade over the existing subprocess, SFU and client infrastructure."""
+    """Fixture facade over the existing subprocess, SFU and client infrastructure, with the
+    test's timeline and bounded wait."""
 
     def __init__(self, directory: Path, sfu: Callable[[], str]) -> None:
         self.directory, self._sfu = directory, sfu
+        self.timeline = Timeline()
         self._resources = AsyncExitStack()
         self._apps = 0
 
@@ -181,16 +238,46 @@ class E2E:
             await client.aclose()
 
     def voice_client(
-        self, app: RunningApp, *, phrases: Mapping[int, str] | None = None, thread_id: str = ""
+        self,
+        app: RunningApp,
+        *,
+        phrases: Mapping[int, str] | None = None,
+        thread_id: str = "",
+        client: Callable[..., VoiceClient] | None = None,
     ) -> AbstractAsyncContextManager[VoiceClient]:
-        """A caller; `thread_id` makes the dispatch carry the call's durable thread."""
-        from .voice import connected_voice
+        """A caller on the test's timeline; `thread_id` makes the dispatch carry the call's
+        durable thread, and `client` makes a feature's subclass of `VoiceClient`."""
+        from .media import PHRASES
+        from .voice import VoiceClient, connected_voice
 
-        return (
-            connected_voice(app, phrases=phrases, thread_id=thread_id)
-            if phrases is not None
-            else connected_voice(app, thread_id=thread_id)
+        return connected_voice(
+            app,
+            self.timeline,
+            phrases=PHRASES if phrases is None else phrases,
+            thread_id=thread_id,
+            client=client or VoiceClient,
         )
+
+    @asynccontextmanager
+    async def chat_client(
+        self,
+        app: RunningApp,
+        endpoint: str = "desk",
+        *,
+        token: str | None = None,
+        thread_id: str | None = None,
+        client: Callable[..., TextClient] | None = None,
+    ) -> AsyncIterator[TextClient]:
+        """The person writing to `endpoint` on the test's timeline, on `thread_id` if given;
+        `client` makes a feature's subclass of `TextClient`."""
+        from .text import TextClient
+
+        make = client or TextClient
+        chat = make(AgentClient(app.endpoint(endpoint), token=token), thread_id, self.timeline)
+        try:
+            yield chat
+        finally:
+            await finish_cleanup(chat.aclose())
 
     async def aclose(self) -> None:
         await finish_cleanup(self._resources.aclose())

@@ -1,20 +1,20 @@
 """Delegation in text, and a call and text on one conversation: the person writes to the frontend's
-text door, or calls it, on one thread; the frontend delegates to backends in their own
-processes. Models and backend tools take real time and act only on what the framework shows
-them (`__init__.py`, `policy.py`). Case IDs are those
-of the delegation contract. The frontend's text door is on its default inbox (`queue`) unless a
-scenario names one."""
+text door, or calls it, on one thread; the frontend delegates to backends in their own processes.
+Models and backend tools take real time. The models answer by the default rules in `policy.py`
+unless the scenario overrides a reply. Case IDs are those of the delegation contract. The frontend's
+text door is on its default inbox (`queue`) unless a scenario names one."""
 
 import pytest
 
-from . import Chat, Delegation
-from .director import Backend, Task
+from . import FRONTEND, Chat, Delegation
+from .director import Backend, Inbox, Task
 
 BOOK_FLIGHT = "Book a flight to Lisbon"
 BOOK_HOTEL = "Book a hotel in Lisbon"
 FLIGHT_BOOKED = "Your flight to Lisbon is booked."
 HOTEL_BOOKED = "Your hotel in Lisbon is booked."
 SEARCHING = "Searching flights to Lisbon."
+HOLDING = "Holding a seat on the morning flight."
 DEPART = "Which day do you fly out?"
 BREAKFAST = "Breakfast is included."
 CANCELLED = "The task is cancelled; it has stopped."
@@ -41,7 +41,7 @@ async def test_a_typed_request_reads_its_backends_result(delegation: Delegation)
 
 
 @pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
-async def test_a_slow_backends_result_is_read(delegation: Delegation, inbox: str) -> None:
+async def test_a_slow_backends_result_is_read(delegation: Delegation, inbox: Inbox) -> None:
     flights = delegation.backend("flights", inbox=inbox)
     async with delegation.chat() as chat:
         flight = await flight_request(chat, flights)
@@ -68,6 +68,55 @@ async def test_a_progress_note_is_read_before_the_result_and_starts_no_other_tas
         assert list(flights.tasks.values()) == [flight]
 
 
+@pytest.mark.parametrize("inbox", ["queue", "batch", "live"])
+async def test_a_backends_second_update_is_read(delegation: Delegation, inbox: Inbox) -> None:
+    flights = delegation.backend("flights", inbox=inbox)
+    async with delegation.chat() as chat:
+        flight = await flight_request(chat, flights)
+        await flight.update(SEARCHING)
+        assert await chat.read() == SEARCHING
+
+        await flight.update(HOLDING)
+        assert await chat.read() == HOLDING
+        await flight.finish(FLIGHT_BOOKED)
+        assert await chat.read() == FLIGHT_BOOKED
+
+
+async def test_a_live_backends_result_is_read_alone_after_its_model_said_an_update(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.backend("flights", inbox="live")
+    async with delegation.chat() as chat:
+        flight = await flight_request(chat, flights)
+        await flight.update(SEARCHING)
+        assert await chat.read() == SEARCHING
+
+        await flight.finish(FLIGHT_BOOKED)
+        # the answer finalizes the streamed text, not added to it
+        assert await chat.read() == FLIGHT_BOOKED
+
+
+async def test_a_live_backends_update_stays_before_its_result_in_what_its_model_is_shown(
+    delegation: Delegation,
+) -> None:
+    flights = delegation.backend("flights", inbox="live")
+    async with delegation.chat() as chat:
+        flight = await flight_request(chat, flights)
+        await flight.update(SEARCHING)
+        assert await chat.read() == SEARCHING
+        await flight.finish(FLIGHT_BOOKED)
+        await flight.reached("completed")
+
+        # the model's own replies are left out: they repeat what it was told
+        told = "\n".join(
+            line
+            for line in delegation.requests(flights)[-1].shown
+            if not line.startswith("assistant: ")
+        )
+        assert SEARCHING in told and FLIGHT_BOOKED in told, told
+        assert told.index(SEARCHING) < told.index(FLIGHT_BOOKED), told
+
+
 async def test_a_backends_question_is_answered_in_text(delegation: Delegation) -> None:
     flights = delegation.backend("flights")
     async with delegation.chat() as chat:
@@ -85,7 +134,7 @@ async def test_a_backends_question_is_answered_in_text(delegation: Delegation) -
 @pytest.mark.parametrize("frontend", ["queue", "batch", "live"])
 @CONTINUED
 async def test_t1_a_burst_of_details_reaches_the_running_task(
-    delegation: Delegation, frontend: str
+    delegation: Delegation, frontend: Inbox
 ) -> None:
     delegation.frontend_inbox = frontend
     restaurant = delegation.backend("restaurant", inbox="live")
@@ -104,7 +153,7 @@ async def test_t1_a_burst_of_details_reaches_the_running_task(
 
 @pytest.mark.parametrize("frontend", ["queue", "live"])
 async def test_a_second_request_starts_while_the_first_works(
-    delegation: Delegation, frontend: str
+    delegation: Delegation, frontend: Inbox
 ) -> None:
     delegation.frontend_inbox = frontend
     flights, hotels = delegation.backend("flights"), delegation.backend("hotels")
@@ -121,7 +170,7 @@ async def test_a_second_request_starts_while_the_first_works(
 
 @pytest.mark.parametrize("frontend", ["queue", "live"])
 async def test_a_side_question_is_answered_while_the_backend_works(
-    delegation: Delegation, frontend: str
+    delegation: Delegation, frontend: Inbox
 ) -> None:
     delegation.frontend_inbox = frontend
     flights = delegation.backend("flights")
@@ -195,7 +244,7 @@ async def test_q6_a_typed_cancel_stops_a_task_waiting_for_an_answer(delegation: 
 
         await chat.send("Forget the flight", cancels=flight)
         await flight.reached("canceled")
-        assert await chat.read() == CANCELLED
+        await delegation.told(FRONTEND, CANCELLED)
 
 
 async def test_s2_a_typed_cancel_stops_the_running_task(delegation: Delegation) -> None:

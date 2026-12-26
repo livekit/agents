@@ -163,7 +163,8 @@ async def test_gemma_voice_handles_a_side_question_then_resumes_the_original_rem
         ) -> str:
             async with asyncio.timeout(35):
                 while True:
-                    speech = await caller.hear()
+                    await caller.hear()
+                    speech = caller.heard[-1]
                     heard.append(
                         {
                             "text": speech.text,

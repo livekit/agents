@@ -84,14 +84,13 @@ async def test_unawaited_exact_output_crosses_two_remote_hops_and_is_heard_once(
         async with e2e.voice_client(front, phrases=PHRASES) as caller:
             await caller.say(REQUEST)
             await service.wait_for_call(journey, "wait")
-            acknowledgement = await caller.hear()
-            assert acknowledgement.text == ACKNOWLEDGEMENT
+            assert await caller.hear() == ACKNOWLEDGEMENT
             assert [call.operation for call in service.calls] == ["wait"]
             service.release(journey)
 
-            exact = await caller.hear()
-            final = await caller.hear()
-            received = [acknowledgement, exact, final]
+            await caller.hear()
+            await caller.hear()
+            received = caller.heard
             (e2e.directory / "received-speech.json").write_text(
                 json.dumps([asdict(speech) for speech in received], indent=2) + "\n"
             )

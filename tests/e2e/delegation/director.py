@@ -1,17 +1,15 @@
-"""The director of a delegation: an HTTP service in the test process that every app
-process asks for each model reply and each backend tool step. It applies the latency profile,
-keeps one timeline clock and gives the test its backend and task handles."""
+"""The director of a delegation: the script service of its apps, which also answers their models
+with the delegation policy and each backend tool step, and gives the test its backend and task
+handles."""
 
 from __future__ import annotations
 
 import asyncio
-import json
-import math
-import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections import Counter
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import Literal, NotRequired, TypedDict, final
 
 from aiohttp import web
 
@@ -19,13 +17,77 @@ from livekit.agents._generated.storage_class import TaskRecord
 from livekit.agents.llm import ChatContext, ChatMessage
 from livekit.agents.storage import DEFAULT_PARTITION_KEY, Storage
 
-from ..resources import CLOSE_SECONDS, finish_cleanup
+from ..framework.app import ActorFailure, Timeline
+from ..framework.script import Script, serving
+from ..framework.scripted import ToolCall
 
-T = TypeVar("T")
-WAIT_SECONDS = 20.0
-AGENT_TONE = 1000
-SKIP_STEP = 2.0  # under a lease's 3 s renewal interval
-SKIP_PAUSE = 0.2  # real time between steps for lease renewals to land
+PolicyFailure = ActorFailure
+Inbox = Literal["queue", "batch", "live"]  # how a backend's inbox admits messages
+
+
+@final
+class Start(TypedDict):
+    """A model's intent to start work on `start` with the person's words."""
+
+    start: str
+    request: str
+
+
+@final
+class Send(TypedDict):
+    """A model's intent to send words to a task on `send`, by its ID once it knows it."""
+
+    send: str
+    request: str
+    task: str | None
+
+
+@final
+class Cancel(TypedDict):
+    """A model's intent to cancel a task on `cancel`."""
+
+    cancel: str
+    task: str
+
+
+@final
+class Answers(TypedDict):
+    """A router's verdict on the questions it was shown: those the words answer."""
+
+    answers: list[str]
+    unclear: bool
+
+
+@final
+class Route(TypedDict):
+    """A router's verdict on a call: it responds to or continues `task`, or is new work."""
+
+    route: Literal["respond", "continue", "new"]
+    task: NotRequired[str]
+
+
+@final
+class QuestionsShown(TypedDict):
+    """What a router is shown to judge which presented questions the words answer."""
+
+    words: str
+    questions: list[str]
+
+
+@final
+class TasksShown(TypedDict):
+    """What a router is shown to judge where a call goes: the task it names, and the answers
+    each task holds."""
+
+    words: str
+    selected: str | None
+    tasks: dict[str, list[str]]
+
+
+Intent = Start | Send | Cancel
+Verdict = Answers | Route
+# a part of a reply the director gives a model
+Part = str | ToolCall | Intent | Verdict
 
 
 @dataclass(frozen=True)
@@ -37,22 +99,11 @@ class Latency:
     backend_first_token: float = 0.3
     seconds_per_token: float = 0.02
 
-    def first_token(self, role: str) -> float:
-        return {
-            "frontend": self.frontend_first_token,
-            "router": self.router_first_token,
-            "backend": self.backend_first_token,
-        }[role]
-
-
-class PolicyFailure(AssertionError):
-    """A scripted model could not act on what the framework showed it."""
-
 
 @dataclass
 class Step:
     kind: str
-    value: object
+    value: float | str | dict[str, str]  # seconds to work, text, or a delegated request
     done: asyncio.Future[None] = field(
         default_factory=lambda: asyncio.get_running_loop().create_future()
     )
@@ -72,6 +123,7 @@ class Task:
         self.asked: list[str] = []
         self.updates: list[str] = []  # the progress its tool reported
         self.acted: list[str] = []  # the actions its backend's protected tool ran
+        self.runs: list[str] = []  # the call ID of each run of its backend's tools
         self.expected = 1  # its opening request, then each utterance the test aims at it
         self.cancel_requested = False  # the person asked to cancel it
         self._cancelled = asyncio.Event()  # its backend tool saw its run cancelled
@@ -114,6 +166,7 @@ class Task:
         """The tool hands `request` to its backend's model for the nested `backend`; the task that
         backend receives for it is this one's child."""
         self.director.delegated[backend.name, request] = self
+        self.director.handed.append((backend.name, request))
         await self._give(
             Step("delegate", {"backend": backend.name, "request": request}),
             f"{self} delegated {request!r} to {backend.name}",
@@ -122,6 +175,7 @@ class Task:
     async def propose(self, action: str) -> None:
         """The tool hands its backend's model `action`, which the backend's protected tool runs only
         once the person approved its read-back."""
+        self.director.proposed.append(action)
         await self._give(Step("propose", action), f"{self} proposed {action!r}")
 
     async def finish(self, result: str) -> None:
@@ -133,7 +187,9 @@ class Task:
 
     async def cancelled(self) -> None:
         """Returns once its backend tool saw its run cancelled."""
-        await self.director.bounded(self._cancelled.wait(), f"{self}'s tool was never cancelled")
+        await self.director.timeline.bounded(
+            self._cancelled.wait(), f"{self}'s tool was never cancelled"
+        )
 
     async def received(self, *, now: bool = False) -> list[str]:
         """Every message that reached this task, once each utterance aimed at it arrived or the
@@ -149,7 +205,7 @@ class Task:
                 await self._arrived.wait()
 
         try:
-            await self.director.bounded(every_one(), f"{self} received")
+            await self.director.timeline.bounded(every_one(), f"{self} received")
         except PolicyFailure:
             raise
         except AssertionError:
@@ -169,7 +225,7 @@ class Task:
             while await self._stored_state() != state:
                 await asyncio.sleep(0.2)
 
-        await self.director.bounded(polled(), f"{self} was never {state} on its backend")
+        await self.director.timeline.bounded(polled(), f"{self} was never {state} on its backend")
         self.director.timeline.add("test", f"{self} is {state} on {self.backend.name}")
 
     async def failure(self) -> str:
@@ -196,8 +252,10 @@ class Task:
             await storage.aclose()
 
     async def _give(self, step: Step, what: str) -> None:
+        if step.kind in ("update", "say", "ask", "result", "fail"):
+            self.director.produced[str(step.value), step.kind] += 1
         self._steps.put_nowait(step)
-        await self.director.bounded(asyncio.shield(step.done), what)
+        await self.director.timeline.bounded(asyncio.shield(step.done), what)
 
     async def next_step(self) -> Step:
         # the tool asking again means the step it was handed is done
@@ -226,12 +284,13 @@ class Backend:
         self,
         director: Director,
         name: str,
-        inbox: str,
+        inbox: Inbox,
         calls: tuple[Backend, ...],
         finishes_when_cancelled: bool,
         worker: str | None,
     ) -> None:
-        self.director, self.name, self.inbox, self.calls = director, name, inbox, calls
+        self.director, self.name, self.calls = director, name, calls
+        self.inbox: Inbox = inbox
         self.finishes_when_cancelled = finishes_when_cancelled
         self.worker = worker
         self.storage: Callable[[], Storage] | None = None  # opens its process's store, once started
@@ -242,7 +301,9 @@ class Backend:
 
     async def task(self) -> Task:
         """The next task this backend received, in arrival order."""
-        return await self.director.bounded(self._new.get(), f"{self.name} never received a task")
+        return await self.director.timeline.bounded(
+            self._new.get(), f"{self.name} never received a task"
+        )
 
     def arrived(self, task_id: str, thread_id: str, text: str) -> Task:
         task = self.tasks.get(task_id)
@@ -290,83 +351,41 @@ class Utterance:
         return f"{self.text!r}" + (f" ({'; '.join(meant)})" if meant else "")
 
 
-class Timeline:
-    """Every actor's events on the test process's clock."""
-
-    def __init__(self) -> None:
-        self.start = time.monotonic()
-        self.entries: list[tuple[float, str, str]] = []
-
-    def add(self, actor: str, text: str) -> None:
-        self.entries.append((time.monotonic() - self.start, actor, text))
-
-    def render(self) -> str:
-        width = max((len(actor) for _, actor, _ in self.entries), default=0)
-        return "\n".join(f"{at:7.2f}  {actor:<{width}}  {text}" for at, actor, text in self.entries)
+Policy = Callable[["Director", str, str, ChatContext, list[str]], list[Part]]
 
 
-Policy = Callable[["Director", str, str, ChatContext, list[str]], list[Any]]
+class Director(Script[ToolCall | Intent | Verdict]):
+    """The script service of a delegation: answers its models with the delegation policy and
+    every backend tool step, and keeps what the person meant by their words."""
 
-
-class Director:
-    """Answers every model request and tool step of a delegation; a scripted model that cannot act
-    on its request fails the test with the reason."""
-
-    def __init__(self, policy: Policy, latency: Latency) -> None:
-        self.policy, self.latency = policy, latency
-        self.url = ""
-        self.timeline = Timeline()
+    def __init__(self, policy: Policy, latency: Latency, timeline: Timeline) -> None:
+        super().__init__(
+            timeline,
+            {
+                "frontend": latency.frontend_first_token,
+                "router": latency.router_first_token,
+                "backend": latency.backend_first_token,
+            },
+            latency.seconds_per_token,
+        )
+        self.policy = policy
         self.backends: dict[str, Backend] = {}
         # the person's words, each time they said them
         self.utterances: dict[str, list[Utterance]] = {}
-        self.phrases: dict[int, str] = {}
-        # an agent's next model or router replies, by agent and whether it is the router
-        self.overrides: dict[tuple[str, bool], list[Any]] = {}
         # a nested backend and the request a task's tool handed it, until that backend receives it
         self.delegated: dict[tuple[str, str], Task] = {}
-        self.failure: str | None = None
-        self._failed = asyncio.Event()
-        # host time skipped in every app process, and each process's last applied skip
-        self.skipped = 0.0
-        self.clocks: dict[int, tuple[str, float]] = {}
-        self.paused: set[str] = set()  # agents whose processes are frozen
-        self._clock_moved = asyncio.Condition()
-
-    def fail(self, reason: str) -> None:
-        self.timeline.add("director", "FAILED: " + reason)
-        if self.failure is None:
-            self.failure = reason
-            self._failed.set()
-
-    async def bounded(self, work: Awaitable[T], what: str, timeout: float = WAIT_SECONDS) -> T:
-        """`work`'s result, unless a scripted model failed first or `timeout` passed."""
-        waiting = asyncio.ensure_future(work)
-        failed = asyncio.ensure_future(self._failed.wait())
-        try:
-            done, _ = await asyncio.wait(
-                (waiting, failed), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
-            )
-        finally:
-            failed.cancel()
-        if waiting in done:
-            try:
-                return waiting.result()
-            except TimeoutError:
-                raise AssertionError(what) from None
-        waiting.cancel()
-        await asyncio.gather(waiting, return_exceptions=True)
-        if self.failure is not None:
-            raise PolicyFailure(f"{what}: {self.failure}")
-        raise AssertionError(f"{what} within {timeout} s")
+        # the text tools produced, by its kind (update, say, ask, result, fail), with its count
+        self.produced: Counter[tuple[str, str]] = Counter()
+        # every request a tool handed to a nested backend, and every action a tool proposed
+        self.handed: list[tuple[str, str]] = []
+        self.proposed: list[str] = []
 
     def say(self, utterance: Utterance, *, typed: bool = False) -> Utterance:
         """Record what the person means by their words; spoken words get a tone of their own,
         which the person's microphone and the frontend's recognizer share."""
         self.utterances.setdefault(utterance.text, []).append(utterance)
-        if not typed and utterance.text not in self.phrases.values():
-            used = set(self.phrases)
-            pitch = next(p for p in range(300, 4000, 200) if p not in used and p != AGENT_TONE)
-            self.phrases[pitch] = utterance.text
+        if not typed:
+            self.phrase(utterance.text)
         for task in utterance.answers + utterance.changes:
             for reached in task.lineage:
                 reached.expected += 1
@@ -375,22 +394,21 @@ class Director:
         self.timeline.add("person", f"{'types' if typed else 'says'} {utterance}")
         return utterance
 
-    def meant(self, text: str, occurrence: int) -> Utterance:
-        """What the person meant the `occurrence`th time (from 1) they said `text`."""
+    def meant(self, text: str, occurrence: int) -> Utterance | None:
+        """What the person meant the `occurrence`th time (from 1) they said `text`, if they did."""
         said = self.utterances.get(text, [])
-        if not said:
-            raise PolicyFailure(f"the person never said {text!r}")
-        if occurrence > len(said):
-            raise PolicyFailure(f"the person said {text!r} {len(said)} times, not {occurrence}")
-        return said[occurrence - 1]
+        return said[occurrence - 1] if 0 < occurrence <= len(said) else None
 
-    async def _model(self, request: web.Request) -> web.Response:
-        body = await request.json()
-        received = time.monotonic()
-        agent, role = body["agent"], body["role"]
-        actor = f"{agent} {'router' if role == 'router' else 'model'}"
-        chat_ctx = ChatContext.from_dict(body["chat_ctx"])
-        self.timeline.add(actor, "asked: " + _summary(chat_ctx))
+    def key(self, agent: str, role: str) -> tuple[str, str]:
+        """An agent has two models: its own and its router."""
+        return agent, "router" if role == "router" else "model"
+
+    def actor(self, agent: str, role: str) -> str:
+        return " ".join(self.key(agent, role))
+
+    def asked(self, agent: str, role: str, chat_ctx: ChatContext) -> None:
+        """A frontend request that shows the person's words as its latest human message took
+        them."""
         if role == "frontend":
             said = [
                 item.text_content or ""
@@ -399,31 +417,19 @@ class Director:
             ]
             if said and len(self.utterances.get(said[-1], [])) >= said.count(said[-1]):
                 self.utterances[said[-1]][said.count(said[-1]) - 1].taken.set()
-        try:
-            # a provider format groups an assistant message by its id before the first "/"
-            groups = [
-                item.id.split("/")[0]
-                for item in chat_ctx.items
-                if isinstance(item, ChatMessage) and item.role == "assistant"
-            ]
-            shared = sorted({group for group in groups if groups.count(group) > 1})
-            if shared:
-                raise PolicyFailure(
-                    f"a real model would refuse this request: two assistant messages share "
-                    f"the tool-call group {shared[0]!r}"
-                )
-            overridden = self.overrides.get((agent, role == "router"))
-            parts = overridden.pop(0) if overridden else None
-            if parts is None:
-                parts = self.policy(self, agent, role, chat_ctx, body["tools"])
-        except PolicyFailure as failure:
-            self.fail(f"{actor}: {failure}")
-            return web.json_response({"error": str(failure)})
-        self.timeline.add(actor, "replies " + json.dumps(parts))
-        await asyncio.sleep(max(0.0, received + self.latency.first_token(role) - time.monotonic()))
-        return web.json_response(
-            {"parts": parts, "seconds_per_token": self.latency.seconds_per_token}
-        )
+
+    def reply(self, agent: str, role: str, chat_ctx: ChatContext, tools: list[str]) -> list[Part]:
+        return self.policy(self, agent, role, chat_ctx, tools)
+
+    def routes(self) -> list[web.RouteDef]:
+        return [
+            *super().routes(),
+            web.post("/received", self._received),
+            web.post("/step", self._step),
+            web.post("/asked", self._asked),
+            web.post("/acted", self._acted),
+            web.post("/cancelled", self._cancelled),
+        ]
 
     async def _received(self, request: web.Request) -> web.Response:
         body = await request.json()
@@ -437,6 +443,7 @@ class Director:
         body = await request.json()
         task = self.backends[body["backend"]].tasks[body["task_id"]]
         task.asked.append(body["question"])
+        self.produced[body["question"], "ask"] += 1
         self.timeline.add(f"{task.backend.name} tool", f"{task} read back {body['question']!r}")
         return web.json_response({})
 
@@ -458,105 +465,17 @@ class Director:
         body = await request.json()
         backend = self.backends[body["backend"]]
         task = backend.tasks[body["task_id"]]
+        if body["call"] not in task.runs:
+            task.runs.append(body["call"])
         step = await task.next_step()
         self.timeline.add(f"{backend.name} tool", f"{task} {step.kind} {step.value!r}")
         return web.json_response({step.kind: step.value})
 
-    async def skip(self, seconds: float) -> None:
-        """Move every app process's host clock forward `seconds`, in steps shorter than a
-        lease's renewal interval, so only a paused holder loses its lease."""
-        steps = math.ceil(seconds / SKIP_STEP)
-        spread = 0.0
-        for _ in range(steps):
-            started = time.monotonic()
-            async with self._clock_moved:
-                self.skipped += seconds / steps
-                self._clock_moved.notify_all()
-                live = {pid for pid, (agent, _) in self.clocks.items() if agent not in self.paused}
-
-            async def applied(live: set[int] = live) -> None:
-                async with self._clock_moved:
-                    await self._clock_moved.wait_for(
-                        lambda: all(
-                            pid not in self.clocks or self.clocks[pid][1] >= self.skipped
-                            for pid in live
-                        )
-                    )
-
-            await self.bounded(applied(), "an app process never skipped its clock")
-            spread = max(spread, time.monotonic() - started)
-            await asyncio.sleep(SKIP_PAUSE)
-        self.timeline.add(
-            "delegation",
-            f"skipped {seconds} s in {steps} steps; each step reached every process within "
-            f"{spread * 1000:.0f} ms",
-        )
-
-    async def _clock(self, request: web.Request) -> web.Response:
-        """A process's long poll, answered once more than the `at` seconds it applied were
-        skipped."""
-        pid, agent, at = (
-            int(request.query["pid"]),
-            request.query["agent"],
-            float(request.query["at"]),
-        )
-        async with self._clock_moved:
-            self.clocks[pid] = (agent, at)
-            self._clock_moved.notify_all()
-            try:
-                await self._clock_moved.wait_for(lambda: self.skipped > at)
-            except asyncio.CancelledError:
-                # the process ended
-                self.clocks.pop(pid, None)
-                self._clock_moved.notify_all()
-                raise
-        return web.json_response({})
-
-    async def _skipped(self, request: web.Request) -> web.Response:
-        return web.json_response({"skipped": self.skipped})
-
-    async def _phrase(self, request: web.Request) -> web.Response:
-        text = self.phrases.get(int(request.match_info["pitch"]))
-        if text is not None:
-            self.timeline.add("frontend stt", f"hears the tone of {text!r}")
-        return web.json_response({"text": text})
-
-
-def _summary(chat_ctx: ChatContext) -> str:
-    """The request's last item, which is what a reply answers."""
-    if not chat_ctx.items:
-        return "(empty)"
-    item = chat_ctx.items[-1]
-    if item.type == "message":
-        return f"{item.role}: {(item.text_content or '')[:160]!r}"
-    if item.type == "function_call_output":
-        return f"output of {item.call_id}: {item.output[:160]!r}"
-    if item.type == "function_call":
-        return f"call {item.name} {item.arguments}"
-    return item.type
-
 
 @asynccontextmanager
-async def directing(policy: Policy, latency: Latency) -> AsyncIterator[Director]:
-    director = Director(policy, latency)
-    app = web.Application()
-    app.router.add_post("/model", director._model)
-    app.router.add_post("/received", director._received)
-    app.router.add_post("/step", director._step)
-    app.router.add_post("/asked", director._asked)
-    app.router.add_post("/acted", director._acted)
-    app.router.add_post("/cancelled", director._cancelled)
-    app.router.add_get("/phrase/{pitch}", director._phrase)
-    app.router.add_get("/clock", director._clock)
-    app.router.add_get("/clock/skipped", director._skipped)
-    # a tool's step request ends with its process
-    runner = web.AppRunner(app, shutdown_timeout=CLOSE_SECONDS, handler_cancellation=True)
-    await runner.setup()
-    try:
-        site = web.TCPSite(runner, "127.0.0.1", 0)
-        await site.start()
-        host, port = runner.addresses[0]
-        director.url = f"http://{host}:{port}"
+async def directing(
+    policy: Policy, latency: Latency, timeline: Timeline
+) -> AsyncIterator[Director]:
+    director = Director(policy, latency, timeline)
+    async with serving(director):
         yield director
-    finally:
-        await finish_cleanup(runner.cleanup())
