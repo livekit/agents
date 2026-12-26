@@ -99,8 +99,8 @@ _ENGLISH_WORDS = frozenset(
 _SHARED_WORDS = frozenset(
     """
     ai an are be bien ces d'un de des do du en et had has he i il in is je la le les lui
-    ma mais mes ne non nos of ou par que quel quelle qui sa se sera si so son sur sure ta
-    toute tres tu un vos was we will y
+    ma mais mes mon ne non nos of ou par plus que quel quelle qui sa se sera si so son sur
+    sure ta toute tres tu un vos was we will y
     """.split()
 )
 # Common words of other languages that could pass for French or English.
@@ -112,7 +112,7 @@ _OTHER_WORDS = frozenset(
     ik im isso ist kun kunt las lo los maar mas mi mit molto muy naar nao nel nicht niet o
     obrigado ola ons onze op os para pela pelo pentru per pero piu por puede puedes questa
     questo quiero sei ser seu seva sie sono su sua sunt sus tambem ti tiene um uma una und
-    uw voce von voor wie wij wir zijn zu
+    uw voce von voor wie wij wir zijn zu czy deg dig er jeg jest og til vi
     """.split()
 )
 _HAN = re.compile("[㐀-鿿]")
@@ -120,8 +120,18 @@ _HAN = re.compile("[㐀-鿿]")
 _KANA = re.compile("[\u3040-\u30fa\u30fd-\u30ff]")
 _ACCENTS = re.compile("[éèêàâùûçôîïë]", re.IGNORECASE)
 # Letters and marks that neither French nor English uses ("ñ", "ß", "ã", "¿").
-_OTHER_LETTERS = re.compile(r"[^\W\d_a-zàâæçéèêëîïôœùûüÿ]|[¿¡]", re.IGNORECASE)
+_OTHER_LETTERS = re.compile(r"[^\W\d_a-zàâæçéèêëîïôœùûüÿ²³½¼¾ªº]|[¿¡]", re.IGNORECASE)
 _WORDS = re.compile("[a-z']+")
+# "AI" in capitals is the English abbreviation (French writes "IA"), and "AI Plus" a product
+# name. Not the "AI" of "J'AI" in a French text in capitals.
+_AI = re.compile(r"(?<![\w'])AI(?: Plus)?\b")
+# "plus" alone is also English and a product name ("ChatGPT Plus"). Here it is French: "ne ...
+# plus", "le plus", "plus que".
+_FRENCH_PLUS = re.compile(
+    r"\b(?:[Nn]e |[Nn]')(?:[\w']+ ){1,3}plus\b"
+    r"|\b(?:[Ll]es?|[Ll]a|[Dd]e|[Ee]n|[Nn]on|est|sont|et|ou) plus\b"
+    r"|\b(?:a|ai|as|avez|avons|ont) plus des?\b|\bplus (?:que\b|d'|qu')"
+)
 
 
 def spoken_language_of(text: str) -> str | None:
@@ -143,7 +153,7 @@ def spoken_language_of(text: str) -> str | None:
         'en'
         >>> spoken_language_of("La entrega es gratis y el pedido llega de lunes a viernes.")
     """
-    text = text.replace("\u2019", "'")
+    text = _AI.sub(" ", text.replace("\u2019", "'"))
     if _KANA.search(text):
         return None  # Japanese, even when most of the text is Han characters
     han = len(_HAN.findall(text))
@@ -152,7 +162,8 @@ def spoken_language_of(text: str) -> str | None:
         return "zh-CN"
     french = len(_ACCENTS.findall(text)) * 0.5
     english = 0
-    french_only = 0
+    french_words = set()
+    french_only = 1 if _FRENCH_PLUS.search(text) else 0
     english_only = 0
     # Once for each word: one foreign name does not outweigh a clear sentence.
     other = sum(1 for word in text.split() if _OTHER_LETTERS.search(word))
@@ -165,6 +176,7 @@ def spoken_language_of(text: str) -> str | None:
         # Only French shortens "je" and "que" ("j'arrive", "qu'une").
         if word in _FRENCH_WORDS or word.startswith(("j'", "qu'")):
             french += 1
+            french_words.add(word)
             french_only += word not in _SHARED_WORDS
         elif word in _ENGLISH_WORDS:
             english += 1
@@ -174,7 +186,8 @@ def spoken_language_of(text: str) -> str | None:
     if french + english < 4 or max(french, english) < 3 * other:
         return None
     if french >= 2 * english:
-        return "fr" if french_only else None
+        # One word said many times ("add a comment, edit a comment") proves nothing.
+        return "fr" if french_only and len(french_words) > 1 else None
     if english >= 2 * french:
         return "en" if english_only else None
     return None

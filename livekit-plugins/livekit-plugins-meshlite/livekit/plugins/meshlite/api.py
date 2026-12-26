@@ -78,11 +78,14 @@ def normalize_origin(value: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("origin must be the website origin, for example https://www.example.com")
     parts = urlsplit(value.strip())
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("origin has an invalid port") from None
     if (
         parts.scheme not in ("https", "http")
         or not parts.hostname
-        or parts.username
-        or parts.password
+        or "@" in parts.netloc
         or parts.path not in ("", "/")
         or parts.query
         or parts.fragment
@@ -92,7 +95,10 @@ def normalize_origin(value: str) -> str:
         )
     if parts.scheme == "http" and not _is_local(parts.hostname):
         raise ValueError("origin must use https (http is accepted for localhost only)")
-    return f"{parts.scheme}://{parts.netloc.lower()}"
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    # Browsers leave the default port out of the origin.
+    default_port = 443 if parts.scheme == "https" else 80
+    return f"{parts.scheme}://{host}" + ("" if port in (None, default_port) else f":{port}")
 
 
 def normalize_api_url(value: str) -> str:
@@ -146,7 +152,8 @@ async def create_client_session(
                     status=response.status,
                     retryable=bool(error.get("retryable")) or response.status >= 500,
                 )
-    except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+    except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as error:
+        # RuntimeError: the http_session given by the caller is closed.
         raise MeshLiteError(
             "MeshLite could not be reached", code="NETWORK", retryable=True
         ) from error

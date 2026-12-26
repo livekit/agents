@@ -15,7 +15,7 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientSession, web
 
 from livekit import rtc
 from livekit.agents import ConversationItemAddedEvent, llm
@@ -283,6 +283,8 @@ async def test_settings_come_from_the_environment(meshlite_api, monkeypatch) -> 
         "https://www.example.com?x=1",
         "http://www.example.com",
         "https://user:pass@www.example.com",
+        "https://@www.example.com",
+        "https://www.example.com:abc",
         "ftp://www.example.com",
         "www.example.com",
         "*",
@@ -291,6 +293,18 @@ async def test_settings_come_from_the_environment(meshlite_api, monkeypatch) -> 
 def test_origin_must_be_an_exact_https_origin(origin: str) -> None:
     with pytest.raises(ValueError, match="origin"):
         make(origin=origin)
+
+
+@pytest.mark.parametrize(
+    ("origin", "sent"),
+    [
+        ("https://www.example.com:443", "https://www.example.com"),
+        ("https://www.example.com:8443/", "https://www.example.com:8443"),
+        ("http://[::1]:8080", "http://[::1]:8080"),
+    ],
+)
+def test_origin_is_written_as_browsers_send_it(origin: str, sent: str) -> None:
+    assert avatar_module.normalize_origin(origin) == sent
 
 
 def test_local_http_origin_is_accepted_for_tests() -> None:
@@ -357,9 +371,12 @@ async def test_discovers_first_standard_participant() -> None:
 
 
 async def test_discovery_needs_a_connected_room() -> None:
-    avatar = make()
+    avatar, session = make(), FakeSession()
     with pytest.raises(RuntimeError, match="connect"):
-        await avatar.start(FakeSession(), FakeRoom(connected=False))
+        await avatar.start(session, FakeRoom(connected=False))
+    with pytest.raises(RuntimeError, match="connect"):
+        await make(visitor_identity="visitor-x").start(session, FakeRoom(connected=False))
+    assert session._handlers == {}  # nothing is left behind for a retry
     room, identity = FakeRoom(), visitor()
     room.join(identity)
     await avatar.start(FakeSession(), room)
@@ -455,7 +472,9 @@ async def test_refusal_is_reported_without_secrets(meshlite_api, caplog) -> None
             await room.rpc(meshlite.SESSION_TOKEN_RPC, identity)
     assert refused.value.code == meshlite.SESSION_FAILED_ERROR
     assert json.loads(refused.value.data) == {"code": "ORIGIN_NOT_ALLOWED", "retryable": False}
-    assert SECRET not in caplog.text and SECRET not in str(refused.value.data)
+    logged = [str(record.__dict__) for record in caplog.records]  # "extra" fields included
+    assert logged and not any(SECRET in record for record in logged)
+    assert SECRET not in str(refused.value.data)
     # The page can still get a session once MeshLite accepts it.
     meshlite_api.status = 201
     assert json.loads(await room.rpc(meshlite.SESSION_TOKEN_RPC, identity))["sessionToken"]
@@ -503,6 +522,38 @@ async def test_unreachable_control_plane_is_retryable() -> None:
         await room.rpc(meshlite.SESSION_TOKEN_RPC, identity)
     assert json.loads(refused.value.data) == {"code": "NETWORK", "retryable": True}
     await avatar.aclose()
+
+
+async def test_a_closed_http_session_is_reported(meshlite_api) -> None:
+    http = ClientSession()
+    await http.close()
+    avatar, room, _, identity = await started(meshlite_api.url, http_session=http)
+    with pytest.raises(rtc.RpcError) as refused:
+        await room.rpc(meshlite.SESSION_TOKEN_RPC, identity)
+    assert refused.value.code == meshlite.SESSION_FAILED_ERROR
+    await avatar.aclose()
+
+
+async def test_no_session_is_handed_after_close(meshlite_api) -> None:
+    meshlite_api.delay = 0.05
+    avatar, room, _, identity = await started(meshlite_api.url)
+    request = asyncio.ensure_future(room.rpc(meshlite.SESSION_TOKEN_RPC, identity))
+    await asyncio.sleep(0.02)
+    await avatar.aclose()
+    with pytest.raises(rtc.RpcError) as refused:
+        await request
+    assert refused.value.code == meshlite.SESSION_FAILED_ERROR
+
+
+async def test_closing_an_avatar_keeps_the_offer_of_the_next_one() -> None:
+    first, room, session, identity = await started()
+    second = make(visitor_identity=identity)
+    await second.start(session, room)
+    await first.aclose()
+    handlers = room.local_participant._rpc_handlers
+    assert handlers[meshlite.SESSION_TOKEN_RPC] == second._on_session_token
+    await second.aclose()
+    assert meshlite.SESSION_TOKEN_RPC not in handlers
 
 
 async def test_wait_for_join_resolves_when_the_page_got_its_session(meshlite_api) -> None:
@@ -679,6 +730,27 @@ async def test_agent_can_switch_to_any_other_language(meshlite_api) -> None:
     await avatar.aclose()
 
 
+async def test_the_last_reply_decides_the_lips() -> None:
+    avatar, room, session, _ = await started(language="en")
+    async with avatar._language_lock:  # the change to French is still on its way
+        session.say("Bien sûr, je vais vous expliquer comment ça marche.")
+        session.say("Of course, we can go back to English if you like.")
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.01)
+    assert languages_sent(room) == ["fr", "en"]
+    await avatar.aclose()
+
+
+async def test_no_language_is_sent_after_close() -> None:
+    avatar, room, _, _ = await started(language="en")
+    async with avatar._language_lock:
+        waiting = asyncio.ensure_future(avatar.set_language("fr"))
+        await asyncio.sleep(0.01)
+        await avatar.aclose()
+    assert await waiting is False
+    assert languages_sent(room) == []
+
+
 async def test_declared_language_wins_over_a_reply_in_progress() -> None:
     avatar, room, session, _ = await started()
     async with avatar._language_lock:  # an earlier change is still being applied
@@ -700,6 +772,8 @@ async def test_declared_language_wins_over_a_reply_in_progress() -> None:
         "Votre commande a été expédiée hier, elle arrivera à la fin de la semaine.",
         "C\u2019est une très bonne question, et la réponse est oui.",
         "Je ne le lui dirai qu\u2019après la fête.",
+        "Un billet pour Lyon et un billet pour Paris.",
+        "L\u2019appartement fait 45 m², la terrasse 12 m² et le jardin 30 m².",
     ],
 )
 async def test_plain_french_replies_are_recognized(reply: str) -> None:
@@ -737,6 +811,7 @@ async def test_values_that_are_not_a_language_are_refused(language: str) -> None
         "Les gusta la zona sur y les cuesta poco: la parada les queda a dos calles.",
         "La botiga és oberta de nou a set, de dilluns a dissabte.",
         "配送料金無料、注文確認後三日以内配送予定です。",
+        "Vi kan hjælpe dig med at finde en tid her i butikken, og du kan betale i kassen.",
         "Der Preis des Zimmers beträgt hundert Euro pro Nacht, und das Frühstück ist inklusive.",
     ],
 )
@@ -745,6 +820,46 @@ async def test_other_languages_are_not_taken_for_french(reply: str) -> None:
     session.say(reply)
     await asyncio.sleep(0.01)
     assert languages_sent(room) == []
+    await avatar.aclose()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "AI Plus includes AI chat and AI search.",
+        "AI chat, AI search, AI voice and AI video come with Plus.",
+        "Google AI Plus, Google AI Pro: AI credits, plus storage.",
+        "Ai Plus includes Ai chat and Ai search.",
+        "ChatGPT Plus, Gemini Plus, Copilot Plus, Claude Plus.",
+        "Add a comment, edit a comment, pin a comment, delete a comment.",
+        "Pour water, pour milk, pour sugar, pour flour.",
+        "Con la tarifa plus de Movistar, la llamada es gratis.",
+        "Il piano Plus include la chat e la ricerca.",
+    ],
+)
+async def test_look_alike_words_are_not_taken_for_french(reply: str) -> None:
+    avatar, room, session, _ = await started(language="en")
+    session.say(reply)
+    await asyncio.sleep(0.01)
+    assert languages_sent(room) == []
+    await avatar.aclose()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Je n\u2019ai plus de places, mais j\u2019en ai demain.",
+        "Il y a plus de choix, plus de couleurs.",
+        "Le plus grand, le plus petit, le plus rapide.",
+        "Il n\u2019en a plus, il ne la vend plus.",
+        "JE N\u2019AI PAS LE TEMPS.",
+    ],
+)
+async def test_french_ai_and_plus_still_count_as_french(reply: str) -> None:
+    avatar, room, session, _ = await started(language="en")
+    session.say(reply)
+    await asyncio.sleep(0.01)
+    assert languages_sent(room) == ["fr"]
     await avatar.aclose()
 
 

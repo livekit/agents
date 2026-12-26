@@ -6,7 +6,7 @@ The agent keeps its own STT, LLM and TTS (or realtime model). The plugin does th
 
 1. **Starts the MeshLite session.** With your MeshLite secret key, the agent creates the avatar session on the MeshLite API (`POST /api/v1/client-sessions`). The session token is short-lived, single-use, and bound to your website origin and publishable key.
 2. **Hands the token to the visitor's page only**, through the `meshlite.session_token` RPC. Only the visitor participant gets it; the secret key never enters the room.
-3. **Routes the agent's voice to that page** over the avatar data-stream protocol (`lk.audio_stream`, `lk.clear_buffer`, `lk.playback_started`, `lk.playback_finished`). The MeshLite web SDK plays it in sync with the face. After each reply, the plugin also tells the page when the reply language changes (`meshlite.set_language`), so the lips follow the conversation (MeshLite web SDK 1.11.62 or later).
+3. **Routes the agent's voice to that page** over the avatar data-stream protocol (`lk.audio_stream`, `lk.clear_buffer`, `lk.playback_started`, `lk.playback_finished`). The MeshLite web SDK plays it in sync with the face. When the reply language changes, the plugin can also ask the page to adjust the lips (`meshlite.set_language`, MeshLite web SDK 1.11.62 or later).
 
 The agent can speak any language. Set the one it starts in with `AvatarSession(language="es")`.
 
@@ -65,5 +65,6 @@ See the [MeshLite integration docs](https://docs.livekit.io/agents/models/avatar
   except asyncio.TimeoutError:
       pass  # the face joins later
   ```
+- `avatar.aclose()` leaves the visitor in the room and the audio output in place: what the agent says next still goes to the page.
 - Room recordings (egress) do not contain the agent's voice, because no audio track is published.
 - A full example agent with its page: [meshlite-avatar/livekit-plugins-meshlite](https://github.com/meshlite-avatar/livekit-plugins-meshlite/tree/main/examples/browser-avatar).

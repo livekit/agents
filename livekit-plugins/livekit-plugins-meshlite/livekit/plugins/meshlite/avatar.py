@@ -102,10 +102,12 @@ class AvatarSession(BaseAvatarSession):
             else the workspace default avatar.
         language: language the agent starts in, in any format
             :class:`LanguageCode` accepts (``"en"``, ``"en-US"``, ``"french"``,
-            ``"zh"``). Any language works.
+            ``"zh"``). Any language works. When the lips stay as they are in this
+            language, ``follow_language`` pauses until :meth:`set_language` changes them.
         visitor_identity: identity of the browser participant whose page shows
             the face. When omitted, the first standard (non-agent, non-SIP)
-            remote participant, the one :class:`AgentSession` links to.
+            remote participant. If callers can also join by phone, pass the same identity
+            here and as ``participant_identity`` in the room options of ``session.start()``.
         sample_rate: PCM rate sent to the page. 24 kHz matches the engine.
         clear_buffer_timeout: seconds to wait for the page to confirm an
             interruption before the speech is considered stopped.
@@ -138,8 +140,8 @@ class AvatarSession(BaseAvatarSession):
         http_session: aiohttp.ClientSession | None = None,
     ) -> None:
         super().__init__()
-        api_key = api_key or os.getenv("MESHLITE_API_KEY")
-        publishable_key = publishable_key or os.getenv("MESHLITE_PUBLISHABLE_KEY")
+        api_key = (api_key or os.getenv("MESHLITE_API_KEY") or "").strip()
+        publishable_key = (publishable_key or os.getenv("MESHLITE_PUBLISHABLE_KEY") or "").strip()
         origin = origin or os.getenv("MESHLITE_ORIGIN")
         avatar_id = avatar_id or os.getenv("MESHLITE_AVATAR_ID") or None
         api_url = api_url or os.getenv("MESHLITE_API_URL") or DEFAULT_API_URL
@@ -235,13 +237,12 @@ class AvatarSession(BaseAvatarSession):
             raise RuntimeError("MeshLite AvatarSession.start() can only be called once")
         self._starting = True
         try:
+            if not room.isconnected():
+                raise RuntimeError(
+                    "connect to the room (await ctx.connect()) before starting the MeshLite avatar"
+                )
             identity = self._visitor_identity
             if identity is None:
-                if not room.isconnected():
-                    raise RuntimeError(
-                        "connect to the room (await ctx.connect()) before starting the MeshLite "
-                        "avatar, or pass visitor_identity"
-                    )
                 logger.debug("waiting for the visitor participant")
                 participant = await utils.wait_for_participant(
                     room, kind=rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD
@@ -276,12 +277,20 @@ class AvatarSession(BaseAvatarSession):
             self._starting = False
 
     async def aclose(self) -> None:
+        """Stop offering sessions and following the language.
+
+        The visitor stays in the room and the audio output stays in place: what the agent
+        says next still goes to the page. Set ``session.output.audio`` to send it elsewhere.
+        """
         if self._closed:
             return
         self._closed = True
         room, session = self._room, self._agent_session
         if room is not None and self._started:
-            room.local_participant.unregister_rpc_method(SESSION_TOKEN_RPC)
+            local = room.local_participant
+            # Another avatar may have started in this room since: leave its handler.
+            if local._rpc_handlers.get(SESSION_TOKEN_RPC) == self._on_session_token:
+                local.unregister_rpc_method(SESSION_TOKEN_RPC)
         if session is not None and self._follow_language and self._started:
             session.off("conversation_item_added", self._on_reply_language)
         for task in list(self._tasks):
@@ -332,7 +341,8 @@ class AvatarSession(BaseAvatarSession):
             )
         except MeshLiteError as error:
             logger.warning(
-                "MeshLite could not create the avatar session",
+                "MeshLite could not create the avatar session; the page shows no face until it "
+                "asks again",
                 extra={"code": error.code, "status": error.status},
             )
             raise rtc.RpcError(
@@ -343,6 +353,8 @@ class AvatarSession(BaseAvatarSession):
         finally:
             self._last_token_at = time.monotonic()
             self._token_busy = False
+        if self._closed:
+            raise rtc.RpcError(SESSION_FAILED_ERROR, "this avatar is closed")
         self._session_handed.set()
         logger.debug("MeshLite session handed to the visitor page")
         return json.dumps({"sessionToken": session.session_token, "expiresAt": session.expires_at})
@@ -376,8 +388,9 @@ class AvatarSession(BaseAvatarSession):
                 are, ``follow_language`` pauses until a call that changes them.
 
         Returns:
-            ``True`` when the page applied it, ``False`` when the lips did not
-            change (nothing to change, older SDK, page not attached yet).
+            ``True`` when the page applied it or already had it, ``False`` when
+            the lips did not change (they stay as they are in this language, older
+            SDK, page not attached yet, avatar closed meanwhile).
             Waits for a change already sent to the page.
 
         Raises:
@@ -398,7 +411,7 @@ class AvatarSession(BaseAvatarSession):
         if self._closed or not self._started or room is None or identity is None:
             raise RuntimeError("start the MeshLite AvatarSession before setting its language")
         async with self._language_lock:
-            if following and self._follow_paused:
+            if self._closed or (following and self._follow_paused):
                 return False
             if language == self._language:
                 return True
@@ -419,7 +432,7 @@ class AvatarSession(BaseAvatarSession):
                 else:
                     logger.warning(
                         "the visitor page did not change the avatar language",
-                        extra={"language": language, "error": error.message},
+                        extra={"language": language, "code": error.code},
                     )
                 return False
             self._language = language
@@ -431,8 +444,9 @@ class AvatarSession(BaseAvatarSession):
             return
         text = item.text_content
         language = spoken_language_of(text) if text else None
-        if language is None or language == self._language or self._closed or self._follow_paused:
+        if language is None or self._closed or self._follow_paused:
             return
+        # Not compared with the current language here: an earlier change may still be on its way.
         task = asyncio.ensure_future(self._follow(language))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
