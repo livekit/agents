@@ -33,7 +33,7 @@ from .._generated.session_wire import (
 )
 from .._generated.user_turn import CompletedUserTurn
 from .._generated.voice_session import VoiceCommandOrigin, VoiceCommandOriginHook
-from ..job import get_job_context
+from ..job import _server_credentials, get_job_context
 from ..llm import (
     ChatContext,
     StopResponse,
@@ -142,8 +142,17 @@ class _AgentHooks:
             await hook(RunContext(function_call=None, session=session), ev)
 
     def _core_tool_infos(self, tools: list[llm.Tool | llm.Toolset]) -> list[FunctionToolInfo]:
+        from ..a2a import _ExpertTool
+
         tools = self._for_call(tools)
-        infos = {info.spec["name"]: info for info in tool_infos(llm.ToolContext(tools))}
+        context = llm.ToolContext(tools)
+        infos = {info.spec["name"]: info for info in tool_infos(context)}
+        for name, tool in context.function_tools.items():
+            if isinstance(tool, _ExpertTool):
+                remote = tool._agent
+                infos[name].remote_scope = self._toolsets.remote_scope(
+                    remote._url(), remote._token, *_server_credentials()
+                )
         return [
             infos.get(spec["name"]) or FunctionToolInfo(spec=spec) for spec in tool_specs(tools)
         ]

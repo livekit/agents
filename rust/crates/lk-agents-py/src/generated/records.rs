@@ -2592,6 +2592,22 @@ pub mod agent_run {
                     (v.extract::<::std::string::String>()).map(Some)
                 }
             })?,
+            remote_scope: crate::py_values::attr_with(
+                obj,
+                "FunctionToolInfo",
+                "remote_scope",
+                |v| {
+                    if v.is_none() {
+                        Ok(None)
+                    } else {
+                        (crate::py_values::number_from_py::<u64>(
+                            v,
+                            "FunctionToolInfo.remote_scope",
+                        ))
+                        .map(Some)
+                    }
+                },
+            )?,
             local_agent: crate::py_values::attr_with(
                 obj,
                 "FunctionToolInfo",

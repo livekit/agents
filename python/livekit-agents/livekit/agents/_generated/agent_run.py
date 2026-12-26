@@ -251,6 +251,8 @@ class FunctionToolInfo:
     """`retries=` on the tool: its own budget in place of the run's `Retries.tools`."""
     remote: str | None = None
     """A RemoteAgent's stable configured identity, independent of its model-visible name."""
+    remote_scope: int | None = None
+    """Session-local index of the installed remote endpoint and credentials."""
     local_agent: str | None = None
     """A transient local agent tool's child identity, kept separate from remote IDs."""
 

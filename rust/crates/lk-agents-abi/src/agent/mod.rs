@@ -434,6 +434,9 @@ pub struct FunctionToolInfo {
     /// A RemoteAgent's stable configured identity, independent of its model-visible name.
     #[host(default = None)]
     pub remote: Option<String>,
+    /// Session-local index of the installed remote endpoint and credentials.
+    #[host(default = None)]
+    pub remote_scope: Option<u64>,
     /// A transient local agent tool's child identity, kept separate from remote IDs.
     #[host(default = None)]
     pub local_agent: Option<String>,

@@ -48,6 +48,7 @@ fn lookup_agent() -> Arc<Toolset> {
         duplicate_scope: DuplicateScope::Name,
         retries: None,
         remote: Some("https://expert.test".into()),
+        remote_scope: None,
         local_agent: None,
     };
     let definition = AgentDefinition {
@@ -66,7 +67,7 @@ fn delegate(driver: &mut VoiceDriver, id: &str) {
     let mut body = running(id, 1);
     (body.call.id, body.call.call_id) = (id.into(), id.into());
     (body.output_id, body.updates) = (body.call.output_id(), 1);
-    let tool = ExpertTool::remote("https://expert.test", "lookup");
+    let tool = ExpertTool::remote("https://expert.test", "lookup", None);
     driver.session.experts.open(&body.output_id, tool);
     driver.commit_item(body.call.clone().into(), Source::HostCtx, Visibility::Both);
     driver.activity.tools.running.push(body);
