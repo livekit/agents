@@ -87,10 +87,10 @@ def convert_mid_conversation_instructions(
             elif (
                 merge_dynamic_instructions
                 and preamble is not None
-                and len(items) == 1
+                and items[-1] is preamble
                 and _is_dynamic(item)
             ):
-                items[0] = _merge_content(preamble, item)
+                items[-1] = _merge_content(preamble, item)
             elif text := item.raw_text_content:
                 items.append(
                     llm.ChatMessage(
