@@ -146,6 +146,8 @@ enum Behavior {
     Text(&'static str),
     /// `state.verified += 1`, `"seen <n>"`.
     Counter,
+    /// Replays the scope write from a handler that loaded before the first save.
+    EmptyScope,
     /// The handler raised.
     Raise,
     /// The host met a storage error: the run aborts.
@@ -278,6 +280,20 @@ impl Fake {
                     output: Some(json!(format!("seen {n}"))),
                     state: Some(json!({"verified": n})),
                     ..HandlerOutput::default()
+                })
+            }
+            Behavior::EmptyScope => {
+                use lk_agents_abi::storage::context::{ContextScope, ContextScopeWrite};
+                Ok(HandlerOutput {
+                    scope_writes: vec![ContextScopeWrite {
+                        expected_revision: 0,
+                        scope: ContextScope {
+                            scope_id: "root:desk".into(),
+                            revision: 1,
+                            ..Default::default()
+                        },
+                    }],
+                    ..text(&message_text)
                 })
             }
             Behavior::Raise => Ok(HandlerOutput {
@@ -1112,4 +1128,63 @@ mod attachments {
         reopened.close().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[tokio::test]
+async fn opaque_live_handler_can_commit_an_already_installed_empty_scope() {
+    let fx = Backend::Sqlite.fixture(None).await;
+    let thread = fx.thread().await;
+    let host = Fake::new(Behavior::EmptyScope);
+    for id in ["first", "stale"] {
+        let result = run_turn(&thread, a2a(id, id, None, None), Some(Policy::Live), host.clone())
+            .await
+            .unwrap();
+        assert_eq!(result.task.status, TaskState::Completed);
+        assert_eq!(result.output, Some(json!(id)));
+    }
+    let queued =
+        run_turn(&thread, a2a("queued", "queued", None, None), Some(Policy::Queue), host).await;
+    assert_eq!(queued.unwrap().task.status, TaskState::Failed);
+    assert_eq!(thread.context_scopes(PARTITION_KEY).await.unwrap()[0].revision, 1);
+    fx.cleanup(&[&thread]).await;
+}
+
+#[test]
+fn live_commit_skips_only_stale_empty_scopes_without_app_writes() {
+    use lk_agents_abi::storage::context::{AppStatement, ContextScope, ContextScopeWrite};
+    let scope = ContextScope { scope_id: "root:desk".into(), revision: 1, ..Default::default() };
+    let mut end = super::RunEnd {
+        outcome: lk_agents_storage::thread::run::RunOutcome::Completed,
+        reason: None,
+        state: None,
+        usage: Default::default(),
+        scope_writes: vec![ContextScopeWrite { expected_revision: 0, scope: scope.clone() }],
+        app_writes: vec![],
+    };
+    let mut populated = scope.clone();
+    populated.fields.insert("room".into(), serde_json::json!(12));
+    let mut changed = end.clone();
+    changed.scope_writes[0].scope = populated.clone();
+    super::skip_installed_scopes(&mut changed, &[populated]);
+    assert_eq!(changed.scope_writes.len(), 1);
+    let mut newer = ContextScope { revision: 2, ..scope.clone() };
+    let mut stale = end.clone();
+    super::skip_installed_scopes(&mut stale, std::slice::from_ref(&newer));
+    assert!(stale.scope_writes.is_empty());
+    newer.fields.insert("room".into(), serde_json::json!(12));
+    super::skip_installed_scopes(&mut end, std::slice::from_ref(&newer));
+    assert_eq!(end.scope_writes.len(), 1);
+    newer.fields.clear();
+    newer.contracts.insert("room".into(), serde_json::json!("number"));
+    super::skip_installed_scopes(&mut end, &[newer]);
+    assert_eq!(end.scope_writes.len(), 1);
+    end.app_writes.push(AppStatement {
+        sql: "DELETE FROM bookings WHERE id = ?".into(),
+        params: vec![12.into()],
+    });
+    super::skip_installed_scopes(&mut end, std::slice::from_ref(&scope));
+    assert_eq!(end.scope_writes.len(), 1);
+    end.app_writes.clear();
+    super::skip_installed_scopes(&mut end, &[scope]);
+    assert!(end.scope_writes.is_empty());
 }

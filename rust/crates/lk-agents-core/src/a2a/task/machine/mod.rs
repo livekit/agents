@@ -492,6 +492,10 @@ impl TaskMachine {
         format!("{kind}_{}{}", self.ids, self.minted)
     }
 
+    pub fn policy(&self) -> Policy {
+        self.policy
+    }
+
     pub fn wait_timeout(&self) -> Duration {
         self.wait_timeout
     }
