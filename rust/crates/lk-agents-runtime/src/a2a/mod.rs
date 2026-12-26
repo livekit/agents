@@ -117,6 +117,7 @@ impl Call {
 
     /// Applies a turn's staged edits, task rows, journal entries and end to the open run.
     async fn stage(&mut self, staged: Stage) -> Result<Completion, StorageError> {
+        let live_commit = self.handlers.values().any(Handler::awaiting_live_commit);
         let run = self.run()?;
         for edit in staged.edits {
             edit.apply(run.history_mut());
@@ -127,7 +128,10 @@ impl Call {
         for event in staged.events {
             run.events().append(event);
         }
-        if let Some(end) = staged.end {
+        if let Some(mut end) = staged.end {
+            if live_commit {
+                skip_installed_scopes(&mut end, run.context_scopes());
+            }
             end_run(run, end);
         }
         Ok(Completion::Done)
@@ -163,6 +167,18 @@ impl Call {
             self.lease = None;
         }
         Ok(Completion::Released(released))
+    }
+}
+
+// Two managed handlers can register the same empty scope before either commits.
+// Preserve the revision check for application writes and populated scopes.
+fn skip_installed_scopes(
+    end: &mut RunEnd,
+    installed: &[lk_agents_abi::storage::context::ContextScope],
+) {
+    if end.app_writes.is_empty() {
+        end.scope_writes
+            .retain(|write| !write.scope.fields.is_empty() || !installed.contains(&write.scope));
     }
 }
 

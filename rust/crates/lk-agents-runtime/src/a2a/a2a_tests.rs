@@ -1113,3 +1113,34 @@ mod attachments {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn live_commit_skips_only_identical_empty_scopes_without_app_writes() {
+    use lk_agents_abi::storage::context::{AppStatement, ContextScope, ContextScopeWrite};
+    let scope = ContextScope { scope_id: "root:desk".into(), revision: 1, ..Default::default() };
+    let mut end = super::RunEnd {
+        outcome: lk_agents_storage::thread::run::RunOutcome::Completed,
+        reason: None,
+        state: None,
+        usage: Default::default(),
+        scope_writes: vec![ContextScopeWrite { expected_revision: 0, scope: scope.clone() }],
+        app_writes: vec![],
+    };
+    let mut populated = scope.clone();
+    populated.fields.insert("room".into(), serde_json::json!(12));
+    let mut changed = end.clone();
+    changed.scope_writes[0].scope = populated.clone();
+    super::skip_installed_scopes(&mut changed, &[populated]);
+    assert_eq!(changed.scope_writes.len(), 1);
+    super::skip_installed_scopes(&mut end, &[ContextScope { revision: 2, ..scope.clone() }]);
+    assert_eq!(end.scope_writes.len(), 1);
+    end.app_writes.push(AppStatement {
+        sql: "DELETE FROM bookings WHERE id = ?".into(),
+        params: vec![12.into()],
+    });
+    super::skip_installed_scopes(&mut end, std::slice::from_ref(&scope));
+    assert_eq!(end.scope_writes.len(), 1);
+    end.app_writes.clear();
+    super::skip_installed_scopes(&mut end, &[scope]);
+    assert!(end.scope_writes.is_empty());
+}
