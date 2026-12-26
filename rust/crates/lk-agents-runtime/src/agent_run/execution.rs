@@ -10,11 +10,20 @@ use serde_json::{Map, Value};
 
 /// Only the model copy gets caller context. Keep it at user priority and leave
 /// the current message intact so an answer cannot include earlier caller words.
-fn add_caller_context(items: &mut Vec<ChatItem>, port: &dyn lk_agents_abi::a2a::turn::HandlerPort) {
+fn add_caller_context(
+    items: &mut Vec<ChatItem>,
+    port: Option<&dyn lk_agents_abi::a2a::turn::HandlerPort>,
+) {
     for index in (0..items.len()).rev() {
         let Some(message) = items[index].as_message_mut() else { continue };
-        let notes = port.caller_transcript(&message.id);
-        if message.role != Role::User || notes.is_empty() {
+        if message.role != Role::User {
+            continue;
+        }
+        let Some(notes) = port.and_then(|port| port.caller_transcript(&message.id)) else {
+            lk_agents_core::a2a::caller_history::label_history(message);
+            continue;
+        };
+        if notes.is_empty() {
             continue;
         }
         let id = &message.id;
@@ -42,7 +51,6 @@ fn add_caller_context(items: &mut Vec<ChatItem>, port: &dyn lk_agents_abi::a2a::
         let at =
             items[..index].iter().rposition(|item| !item.is_instruction()).map_or(index, |i| i + 1);
         items.splice(at..at, before);
-        return;
     }
 }
 
@@ -292,9 +300,11 @@ impl Execution {
         let cancelled = CancellationToken::new();
         self.descriptions = tools.iter().map(|t| (t.name.clone(), t.description.clone())).collect();
         let mut chat_ctx = chat_ctx;
-        if let Some(super::output::Target::Handler(port)) = &self.output {
-            add_caller_context(&mut chat_ctx.items, port.as_ref());
-        }
+        let port = match &self.output {
+            Some(super::output::Target::Handler(port)) => Some(port.as_ref()),
+            _ => None,
+        };
+        add_caller_context(&mut chat_ctx.items, port);
         let req = ChatRequest {
             tools_host: self.setup.tools_host.clone(),
             chat_ctx,

@@ -333,13 +333,25 @@ Other A2A peers receive the usual business payload.
 The [conversation data part](protocol/a2a.md#conversation-data-part) is available as
 `ctx.caller_history` for the last message in the batch. When the handler runs
 `ctx.message` with its bound session, the model sees a separate user message
-before each request. This message labels lines as `caller` or `frontend` and marks
-them as context only. Incoming lines take priority over older context. If a peer
+before each request. It labels transcript lines as `caller` or `frontend` and tells
+the model to give the caller's words priority over the frontend's interpretation.
+Only the caller's own words about the action can supply approval or set limits.
+A matched response is identified as the caller's own message even when there are
+no new transcript lines. The backend still decides whether the caller approved
+the action and asks for clarification if needed.
+
+Incoming lines take priority over older context. If a peer
 exceeds the limit, a discarded correction removes only the old version of that
 line. Unrelated lines remain eligible within the same limits.
 An open task keeps the most recent lines privately under the same limits. Closing
 the task clears that copy. Stored chat messages and public task history omit the
 transcript.
+
+The thread keeps the source of each delegated message part. In later turns the
+model can still distinguish an agent's request from the caller's response.
+The text that handlers and tools receive stays unchanged. If the backend delegates
+again, it excludes upstream agent requests from the dialogue it shares. A batch
+that contains an agent request cannot serve as a caller quote.
 
 ### Single-question fast path
 

@@ -101,8 +101,9 @@ pub enum TurnEvent {
 #[crate::host(native(refused = "expected a native handler turn"))]
 pub trait HandlerPort: std::any::Any + Send + Sync {
     /// Model-only notes at business-part offsets in the current user message.
-    fn caller_transcript(&self, _message_id: &str) -> &[(usize, String)] {
-        &[]
+    /// Some(empty) is the current request without shared dialogue. None is history.
+    fn caller_transcript(&self, _message_id: &str) -> Option<&[(usize, String)]> {
+        None
     }
 
     fn inbox_policy(&self) -> crate::a2a::options::Policy {
