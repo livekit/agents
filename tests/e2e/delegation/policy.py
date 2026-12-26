@@ -18,6 +18,9 @@ if TYPE_CHECKING:
 
 # The framework's turn instructions the frontend answers.
 ASK = "Ask the person this, in your own words"
+PRESENT = "Respond naturally to the person."
+STATUS = "Status of the work you delegated, as of now."
+STATUS_END = "This work is not done: never say or imply that it is."
 PROGRESS = "Tell the person how their request is going"
 PROGRESS_TOGETHER = "Tell the person how their requests are going"
 # Notes that leave the model to handle the person's latest message.
@@ -77,12 +80,14 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
     # Text sessions still ask through a turn instruction.
     if instruction.startswith(ASK):
         return [instruction.split(": ", 1)[1]]
+    # The tasks still open come first; what this reply answers, if anything, follows them.
+    if instruction.startswith(STATUS):
+        instruction = instruction.partition(STATUS_END)[2].lstrip("\n")
+        if not instruction:
+            last = chat_ctx.items[-2]
     pending = [
-        item.output.removeprefix("[To present] ")
-        .removeprefix(WAITING)
-        .partition("\nAsked by remote task ")[0]
-        for item in chat_ctx.items
-        if item.type == "function_call_output" and item.output.startswith("[To present] ")
+        task.get("question") or task["output"]
+        for task in (_data(instruction) if instruction.startswith(PRESENT) else [])
     ]
     # Resume a cut-off result after a sentence the person already heard.
     if pending:
@@ -193,6 +198,13 @@ def _by_id(
         for item in chat_ctx.items
         if item.type == "function_call_output" and item.call_id in calls
     )
+    # Or the status of the open tasks, at the end of the request, names it.
+    last = chat_ctx.items[-1]
+    status = last.text_content or "" if isinstance(last, ChatMessage) else ""
+    if status.startswith(STATUS) and any(
+        open_.get("task_id") == task.id for open_ in _data(status)
+    ):
+        shown += f'\ntask_id "{task.id}"'
     if task.id not in shown and text is not None:
         return {"call": tool, "arguments": {"request": text}}
     if f'task_id "{task.id}"' not in shown:
@@ -422,4 +434,4 @@ def _backend(director: Director, agent: str, chat_ctx: ChatContext, tools: list[
 
 
 def _data(instruction: str) -> Any:
-    return json.loads(instruction.split(JSON_DATA, 1)[1])
+    return json.JSONDecoder().raw_decode(instruction.split(JSON_DATA, 1)[1])[0]

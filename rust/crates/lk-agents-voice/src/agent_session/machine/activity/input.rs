@@ -5,7 +5,7 @@ use crate::agent::{Source, Visibility};
 use crate::agent_session::{Answer, VoiceDriver};
 use lk_agents_abi::session::{InputAdmission, InputObservation};
 use lk_agents_abi::storage::StorageError;
-use lk_agents_abi::{ChatMessage, Modality, Role};
+use lk_agents_abi::{ChatMessage, Role};
 use lk_agents_core::agent_run::RequestId as ModelRequestId;
 
 #[cfg(test)]
@@ -332,8 +332,7 @@ impl VoiceDriver {
             && let Some(presentation) = self.session.experts.follow_up_presentation(speech)
         {
             plan.spec.pending_outputs = presentation.output_ids();
-            plan.spec.turn_instructions =
-                Self::presentation_instructions(&self.session.chat_ctx, presentation, false);
+            plan.spec.turn_instructions = self.presentation_instructions(&presentation, false);
         }
         let observation = match result {
             Some(Ok(_)) if !forwarding.is_empty() => format!(
@@ -386,9 +385,7 @@ impl VoiceDriver {
             }
             instructions.push_str(&observation);
         }
-        let instructions = self.activity.instructions.render(Some(Modality::Audio));
-        let record = self.session.chat_ctx.agent_chat_ctx();
-        let request = plan.spec.plan(&record, &instructions, self.step.wall());
+        let request = self.plan_reply(&plan.spec, &[]);
         self.answer(
             Some(call),
             Answer::ReplyPlan(Some(Box::new(crate::generation::PlannedReply {

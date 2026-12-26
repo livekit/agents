@@ -720,7 +720,7 @@ fn response_handoff(reused_call_ids: bool) {
                 item,
                 lk_agents_abi::ChatItem::FunctionCallOutput(output)
                     if output.id == original_output_id
-                        && output.output == "[To present] Booked for Friday."
+                        && output.output == "Booked for Friday."
             )),
             "the presentation lost the result behind a newer handoff acknowledgement"
         );

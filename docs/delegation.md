@@ -335,12 +335,21 @@ request) so "the export" maps to an ID:
 | A voice call's output while the task runs | `Remote task <id> is running ("<request>"). ... pass task_id "<id>"; never say the ID to the person.` |
 | Before the peer assigned an ID | The request was sent, but has no task ID yet, so it cannot be continued or cancelled by ID. |
 | A text run's question output | `waiting for the person's answer to: <question>`, then `Asked by remote task <id>: ... pass task_id "<id>"` |
-| Questions asked together in a call | Each question's JSON carries its `task_id`; the prompt says IDs are for tool calls only |
+| Questions asked in a call | Each question's JSON carries its `task_id`; the prompt says IDs are never spoken |
+| The end of each pipeline voice request while a task is open | The task's request, status, open question and `task_id`; see below |
 | The remote tool's `task_id` and `cancel_<tool name>`'s `task_id` | Described as the ID exactly as the remote tool's results gave it |
 
 IDs are for tool calls only. Presentation prompts that carry them tell the model never to say
 them; verbatim questions, exact output and spoken results never include them. A finished
 task's result replaces its running fact: ended work cannot be targeted.
+
+A pipeline voice call never rewrites the call's output while the task runs. The current status
+of each open task goes in the last message of the request instead, and is not saved in the
+history. The start of the request then stays the same from one turn to the next, so a
+provider's prompt cache keeps its hits. For the same reason, a tool whose message the session
+already forwarded stays in the tool list; a call to it is acknowledged and not sent again. A
+realtime model reads its own copy of the history, so its calls' outputs still carry the open
+question.
 
 Beside the remote tool, `.as_tool()` offers a sibling `cancel_<tool name>` tool for the person's
 "stop that" requests:

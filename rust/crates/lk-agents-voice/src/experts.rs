@@ -85,6 +85,15 @@ pub struct Resolution {
     pub outcome: ToolOutcome,
 }
 
+/// A delegation that has not ended, as the frontend's next request reads it.
+#[derive(Debug, PartialEq)]
+pub(crate) struct OpenTask<'a> {
+    /// Known here once the task has asked something.
+    pub task_id: Option<&'a str>,
+    /// What the work waits for, and whether the person was asked. `None` while it runs.
+    pub question: Option<(&'a str, bool)>,
+}
+
 /// The most questions the person hears before their next turn: five waiting questions are not
 /// one five-part utterance.
 const MAX_ASKED_TOGETHER: usize = 2;
@@ -320,6 +329,29 @@ impl Experts {
     /// The call's delegation is open and unresolved.
     pub fn owns(&self, output_id: &str) -> bool {
         self.delegations.get(output_id).is_some_and(|d| !d.settled)
+    }
+
+    /// The open delegation behind this output, if the active agent can reach it. A question
+    /// whose answer is held or on its way is no longer open, although it still waits natively.
+    pub(crate) fn open_task(&self, output_id: &str, floor: Floor<'_>) -> Option<OpenTask<'_>> {
+        let d = self.delegations.get(output_id).filter(|d| !d.settled && floor.reaches(&d.tool))?;
+        let asked = self
+            .asked
+            .get(output_id)
+            .map(|a| (a.question.as_str(), !a.suspended || a.spoken.is_some()));
+        let queued = || {
+            self.queue.iter().find_map(|q| match &q.event {
+                ExpertInboxEvent::Question { question, .. } if q.output_id == output_id => {
+                    Some((question.as_str(), false))
+                }
+                _ => None,
+            })
+        };
+        let task_id = d.requests.values().flatten().find_map(InputRequestRef::remote);
+        Some(OpenTask {
+            task_id: task_id.map(|(_, task, _)| task.task_id.as_str()),
+            question: asked.or_else(queued),
+        })
     }
 
     /// The remote task that asked this question, as its native occurrence names it.
@@ -1110,12 +1142,12 @@ impl Experts {
     pub(crate) fn follow_up_presentation(
         &mut self,
         speech: SpeechId,
-    ) -> Option<&PendingPresentation> {
+    ) -> Option<PendingPresentation> {
         let pending = self.presentations.get_mut(&speech)?;
         pending
             .questions
             .retain(|q| self.asked.get(&q.output_id).is_some_and(|a| a.request_id == q.request_id));
-        Some(pending)
+        Some(pending.clone())
     }
 
     /// A completed status update is not evidence that the person heard a question.

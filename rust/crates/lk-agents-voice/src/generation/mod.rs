@@ -278,7 +278,7 @@ pub struct Request {
 /// running placeholders, then the core's plan (prompt first, per-turn instructions last).
 impl PlanSpec {
     pub fn plan(&self, record: &ChatContext, instructions: &str, now: SystemTime) -> Request {
-        self.plan_pending(record, instructions, &[], now)
+        self.plan_pending(record, instructions, &[], None, now)
     }
 
     pub(crate) fn plan_pending(
@@ -286,6 +286,7 @@ impl PlanSpec {
         record: &ChatContext,
         instructions: &str,
         pending: &[ChatItem],
+        task_status: Option<&str>,
         now: SystemTime,
     ) -> Request {
         let record = self.record.as_ref().unwrap_or(record);
@@ -313,23 +314,17 @@ impl PlanSpec {
 
         inject_running_tool_calls(&mut ctx, &self.running_tool_calls);
 
-        let mut planned = planning::plan_request(planning::RequestSnapshot {
+        let last: Vec<_> =
+            task_status.into_iter().chain(self.turn_instructions.as_deref()).collect();
+        let last = last.join("\n");
+        let planned = planning::plan_request(planning::RequestSnapshot {
             history: &ctx.items,
             instructions,
             tools: &self.tools,
             on_enter: self.on_enter,
-            turn_instructions: self.turn_instructions.as_deref(),
+            turn_instructions: (!last.is_empty()).then_some(last.as_str()),
             created_at: now,
         });
-        if !self.pending_outputs.is_empty() {
-            for item in &mut planned.chat_ctx.items {
-                if let ChatItem::FunctionCallOutput(o) = item
-                    && self.pending_outputs.contains(&o.id)
-                {
-                    o.output.insert_str(0, "[To present] ");
-                }
-            }
-        }
         Request {
             chat_ctx: planned.chat_ctx,
             tools: planned.tools,
@@ -660,7 +655,7 @@ pub struct PlanSpec {
     /// `None` renders the frame's instructions.
     pub instructions: Option<String>,
     pub turn_instructions: Option<String>,
-    /// Mark these delegated outputs only in this reply's model requests.
+    /// The delegated outputs this reply presents: `turn_instructions` carries them.
     pub pending_outputs: Vec<String>,
     pub tools: Vec<lk_agents_abi::ToolSpec>,
     pub on_enter: bool,

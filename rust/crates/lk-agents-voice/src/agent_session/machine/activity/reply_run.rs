@@ -12,8 +12,8 @@ use crate::trace::{GenerationStep, ToolStep as TraceToolStep};
 use lk_agents_abi::agent::run::{Output, RunError, RunOutcome, RunResult, ValidationId};
 use lk_agents_abi::agent::{AgentDefinition, FunctionToolInfo, OutputSpec, Retries};
 use lk_agents_abi::{
-    ChatItem, ChoiceDelta, FunctionCall, HostRef, LlmChunk, MetricsReport, Modality, Role,
-    ToolChoice, ToolSpec,
+    ChatItem, ChoiceDelta, FunctionCall, HostRef, LlmChunk, MetricsReport, Role, ToolChoice,
+    ToolSpec,
 };
 use lk_agents_core::agent_run::{
     AgentRun, AgentRunContinuation, AgentRunEffect, AgentRunEvent, Opening, OutputVerdict,
@@ -778,7 +778,6 @@ impl VoiceDriver {
         let cut = (self.activity.speech_scheduler.speech(speech))
             .is_none_or(|s| s.interrupted() || s.done());
         let record = self.session.chat_ctx.agent_chat_ctx();
-        let instructions = self.activity.instructions.render(Some(Modality::Audio));
         let Some(reply) = self.activity.tools.replies.get_mut(&speech) else { return };
         reply.request = Some(request);
         reply.acting = false;
@@ -795,26 +794,20 @@ impl VoiceDriver {
             .filter(|i| !matches!(i, ChatItem::Message(m) if m.role == Role::Assistant))
             .cloned()
             .collect();
-        let mut plan = reply.plan.clone();
+        let (mut plan, realtime) = (reply.plan.clone(), reply.realtime);
         if !plan.pending_outputs.is_empty()
             && let Some(presentation) = self.session.experts.follow_up_presentation(speech)
         {
             plan.pending_outputs = presentation.output_ids();
-            plan.turn_instructions = Self::presentation_instructions(
-                &self.session.chat_ctx,
-                presentation,
-                reply.realtime,
-            );
+            plan.turn_instructions = self.presentation_instructions(&presentation, realtime);
         }
         let added: Vec<ToolSpec> =
             tools.into_iter().filter(|t| plan.tools.iter().all(|o| o.name != t.name)).collect();
         plan.tools.extend(added);
-        let wall = self.step.wall();
+        let request = self.plan_reply(&plan, &pending);
+        let Some(reply) = self.activity.tools.replies.get_mut(&speech) else { return };
         let next = NextReply {
-            planned: PlannedReply {
-                request: plan.plan_pending(&record, &instructions, &pending, wall),
-                tool_choice: Some(tool_choice),
-            },
+            planned: PlannedReply { request, tool_choice: Some(tool_choice) },
             message_id,
             previous_user_metrics: reply.previous_user_metrics.take(),
         };

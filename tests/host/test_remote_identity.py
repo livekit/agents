@@ -14,7 +14,7 @@ from livekit.agents import Agent, VoiceSession
 from livekit.agents.a2a import RemoteAgent
 from livekit.agents.llm import ChatContext, FunctionToolCall
 from livekit.agents.storage import ContextStore
-from tests.fakes import FakeLLM, tool_call, until
+from tests.fakes import FakeLLM, before_status, tool_call, until
 
 from .a2a_peer import Peer, serving
 
@@ -238,7 +238,7 @@ async def test_one_remote_id_with_two_live_credentials_is_refused_and_distinct_i
     tools = {"primary desk": "primary", "another credential": "impostor", "backup": "backup"}
 
     def reply(history: ChatContext) -> str | FunctionToolCall:
-        last = history.items[-1]
+        last = before_status(history)[-1]
         if last.type == "message" and last.role == "user":
             [name] = [tool for words, tool in tools.items() if words in (last.text_content or "")]
             return tool_call(name, request="Book a flight")

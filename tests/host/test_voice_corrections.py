@@ -27,6 +27,7 @@ from tests.fakes import (
     FakeSTT,
     FakeVAD,
     last_input,
+    to_present,
     tool_call,
     until,
 )
@@ -116,7 +117,7 @@ async def test_a_correction_before_dispatch_replaces_the_held_answer(peer: Peer)
     peer.events = tickets
 
     def frontend(history: ChatContext) -> str | FunctionToolCall:
-        if tool_output(history, "[To present] waiting for"):
+        if any("question" in task for task in to_present(history)):
             return QUESTION
         if tool_output(history, "Ticket opened"):
             return "Your ticket is open at normal priority."
@@ -211,9 +212,9 @@ async def test_a_correction_after_dispatch_is_sent_to_the_same_task(
     peer.events = tickets
 
     def frontend(history: ChatContext) -> str | FunctionToolCall:
-        if tool_output(history, "[To present] waiting for"):
+        if any("question" in task for task in to_present(history)):
             return QUESTION
-        if tool_output(history, "[To present]"):
+        if to_present(history):
             assert tool_output(history, "changed from high to normal")
             return "Done: the ticket is now normal priority."
         human = latest_human(history)

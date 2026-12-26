@@ -349,11 +349,7 @@ impl VoiceDriver {
             now,
             SpeechSpec {
                 pending_outputs: pending.output_ids(),
-                turn_instructions: Self::presentation_instructions(
-                    &self.session.chat_ctx,
-                    &pending,
-                    false,
-                ),
+                turn_instructions: self.presentation_instructions(&pending, false),
                 new_message: Some(user),
                 chat_ctx,
                 turn: Some(info.turn_id),
@@ -485,10 +481,10 @@ impl VoiceDriver {
             None => self.session.ids.mint("item"),
         };
         let request = match &spec.source {
-            ReplySource::Llm
-            | ReplySource::Text(_)
-            | ReplySource::TextStream
-            | ReplySource::Audio { .. } => plan.plan(&record, &instructions, wall),
+            ReplySource::Llm => self.plan_reply(&plan, &[]),
+            ReplySource::Text(_) | ReplySource::TextStream | ReplySource::Audio { .. } => {
+                plan.plan(&record, &instructions, wall)
+            }
             // No plan: the server decides what to say. The step needs the record and tools; there
             // is no TTS leg, but the words still go on the text stream.
             ReplySource::Realtime => crate::generation::Request {
@@ -817,9 +813,7 @@ impl VoiceDriver {
             let reply = if cancelled {
                 None
             } else {
-                let instructions = self.activity.instructions.render(Some(Modality::Audio));
-                let record = self.session.chat_ctx.agent_chat_ctx();
-                let request = plan.spec.plan(&record, &instructions, self.step.wall());
+                let request = self.plan_reply(&plan.spec, &[]);
                 Some(Box::new(crate::generation::PlannedReply {
                     request,
                     tool_choice: plan.tool_choice,
