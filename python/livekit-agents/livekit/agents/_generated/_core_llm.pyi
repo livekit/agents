@@ -193,6 +193,8 @@ class FallbackTts:
         """`tts` in order; `sample_rate` defaults to the highest of theirs, the others resampled.
         `observer` hears the chain's availability and failures.
         """
+    def prewarm(self) -> None:
+        """Warm the first member with the options used for an attempt."""
     @property
     def _core_active_index(self) -> int:
         """Which entry most recently served, as a position in the host's list."""

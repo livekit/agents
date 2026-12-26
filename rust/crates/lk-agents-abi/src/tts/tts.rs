@@ -267,14 +267,14 @@ pub type TextSink = Box<dyn StreamInput<String>>;
 /// Both TTS paths yield this, drained by a `TtsStream` (no sink for a one-shot `synthesize()`).
 pub type TtsSource = Box<dyn ProviderStream<SynthesizedAudio>>;
 
+/// Keeps a provider's pooled connections warm while a voice session uses it.
+pub type TtsSessionLease = std::sync::Arc<dyn Send + Sync>;
+
 // The factory methods are `async`: base-class stream constructors call `asyncio.create_task`,
 // which needs the host loop's thread, so a host provider awaits them there.
 //
 // A host `tts.TTS` is this trait through its generated proxy (`TtsProxy`), calling the `_core_*`
 // methods of its hand-written base class (`tts.py`).
-/// Keeps a provider's pooled connections warm while a voice session uses it.
-pub type TtsSessionLease = std::sync::Arc<dyn Send + Sync>;
-
 /// A text-to-speech provider.
 ///
 /// Plugins implement `synthesize()` for one-shot synthesis, and override `stream()` when the
@@ -319,7 +319,7 @@ pub trait Tts: Send + Sync {
 
     /// Held by each voice registration, including during handoff. A shared native provider
     /// releases idle connections when its last registration retires.
-    fn session_lease(&self) -> Option<TtsSessionLease> {
+    fn session_lease(&self, _cx: &crate::telemetry::Cx) -> Option<TtsSessionLease> {
         None
     }
 

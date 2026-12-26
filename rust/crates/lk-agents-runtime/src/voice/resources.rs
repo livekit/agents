@@ -148,9 +148,9 @@ impl Resources {
         LlmRef { id: self.insert(Resource::Llm(llm)), provider }
     }
 
-    pub fn register_tts(&self, tts: Arc<dyn Tts>) -> TtsRef {
+    pub fn register_tts(&self, tts: Arc<dyn Tts>, cx: &crate::telemetry::Cx) -> TtsRef {
         let (capabilities, num_channels) = (tts.capabilities(), tts.num_channels());
-        let resource = Resource::Tts { _lease: tts.session_lease(), provider: tts };
+        let resource = Resource::Tts { _lease: tts.session_lease(cx), provider: tts };
         TtsRef { id: self.insert(resource), capabilities, num_channels }
     }
 

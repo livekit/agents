@@ -68,8 +68,11 @@ impl StreamAdapter {
 }
 
 impl Tts for StreamAdapter {
-    fn session_lease(&self) -> Option<lk_agents_abi::tts::types::TtsSessionLease> {
-        self.tts.session_lease()
+    fn session_lease(
+        &self,
+        cx: &telemetry::Cx,
+    ) -> Option<lk_agents_abi::tts::types::TtsSessionLease> {
+        self.tts.session_lease(cx)
     }
 
     fn label(&self) -> String {

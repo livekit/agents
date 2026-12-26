@@ -358,7 +358,7 @@ impl DriverBuilder {
         };
         // Register before prewarming so a cancelled startup also releases the pool.
         let tts = self.tts.take().map(|t| {
-            let registered = self.resources.register_tts(t.clone());
+            let registered = self.resources.register_tts(t.clone(), &self.trace);
             t.prewarm(&self.trace);
             registered
         });

@@ -13,10 +13,8 @@ use lk_agents_abi::inference::models::InferenceProvider;
 use lk_agents_abi::inference::tts_client::InferenceTts;
 use lk_agents_abi::tokenize::language::LanguageCode;
 use lk_agents_abi::types::provider::{NativeLabel, ProviderEvents};
-use lk_agents_abi::utils::connection_pool::ConnectionPoolState;
 use lk_agents_abi::utils::stream::Entry;
 use lk_agents_abi::{ApiConnectOptions, BoxFuture, Clock, SpeechChunk, Ts};
-use lk_agents_net::connection_pool::ConnectionPool;
 use lk_agents_net::env::ProcessEnv;
 use lk_agents_net::task::TaskSet;
 use lk_agents_net::transport::{WsReceiver, WsSender, WsTransport, join_url, open_ws, to_ws_url};
@@ -116,108 +114,149 @@ pub struct TtsClient {
     connections: Arc<Mutex<Connections>>,
 }
 
-/// One configured gateway socket.
+/// Registrations follow the job and attempt options across changes to the shared voice.
+/// Reuse also requires the full session.create frame to match.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Configuration {
+    session: String,
+    frame: String,
+}
+
+impl Configuration {
+    fn new(conn: &ApiConnectOptions, headers: &Headers, frame: &serde_json::Value) -> Self {
+        Self { session: session_key(conn, headers), frame: frame.to_string() }
+    }
+}
+
+fn session_key(conn: &ApiConnectOptions, headers: &Headers) -> String {
+    let identity: Vec<_> =
+        headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case("authorization")).collect();
+    serde_json::to_string(&(crate::extra::Connection::from(conn), identity))
+        .expect("connection options and headers serialize")
+}
+
 struct Connection {
     sender: Arc<dyn WsSender>,
     receiver: Box<dyn WsReceiver>,
-    configuration: String,
+    configuration: Configuration,
+    refreshed: Ts,
     generation: u64,
 }
 
-/// `utils.ConnectionPool(max_session_duration=300, mark_refreshed_on_get=True)`.
+#[derive(Default)]
 struct Connections {
-    pool: ConnectionPool,
-    idle: BTreeMap<u64, Connection>,
-    next_id: u64,
-    registrations: usize,
-    warming: Option<CancellationToken>,
-    /// The client was closed: no socket is pooled any more.
+    idle: Vec<Connection>,
+    registrations: BTreeMap<String, usize>,
+    warming: BTreeMap<Configuration, CancellationToken>,
+    generation: u64,
     closed: bool,
 }
 
-impl Default for Connections {
-    fn default() -> Self {
-        Connections {
-            pool: ConnectionPool::new(Some(300.0), true),
-            idle: BTreeMap::new(),
-            next_id: 0,
-            registrations: 0,
-            warming: None,
-            closed: false,
-        }
-    }
-}
-
 impl Connections {
-    /// An idle socket young enough to reuse, and the expired ones to close.
-    fn take(&mut self, now: f64) -> (Option<(u64, Connection)>, Vec<Connection>) {
-        let reused = self.pool.get(now).and_then(|id| self.idle.remove(&id).map(|c| (id, c)));
-        let expired =
-            self.pool.take_to_close().into_iter().filter_map(|id| self.idle.remove(&id)).collect();
-        (reused, expired)
+    /// Keep other sessions' sockets, but retire expired and superseded configurations.
+    fn prune(&mut self, wanted: &Configuration, now: Ts) -> Vec<Connection> {
+        let keep = |c: &Configuration| {
+            c == wanted
+                || (c.session != wanted.session && self.registrations.contains_key(&c.session))
+        };
+        self.warming.retain(|c, token| {
+            if !keep(c) {
+                token.cancel();
+            }
+            !token.is_cancelled()
+        });
+        self.idle
+            .extract_if(.., |c| {
+                !keep(&c.configuration)
+                    || c.sender.is_closed()
+                    || now.saturating_duration_since(c.refreshed) > Duration::from_secs(300)
+            })
+            .collect()
     }
 
-    fn opened(&mut self, now: f64) -> u64 {
-        self.next_id += 1;
-        self.pool.connected(self.next_id, now, self.pool.generation(), None);
-        self.next_id
+    fn take(&mut self, configuration: &Configuration, now: Ts) -> Option<Connection> {
+        let index = self.idle.iter().position(|c| &c.configuration == configuration)?;
+        let mut connection = self.idle.swap_remove(index);
+        connection.refreshed = now;
+        Some(connection)
     }
 
-    /// A session keeps at most one idle socket. Direct syntheses can also use the client
-    /// outside a session.
-    fn give_back(&mut self, id: u64, connection: Connection) -> Option<Connection> {
-        if self.closed
-            || connection.generation != self.pool.generation()
-            || (self.registrations > 0 && self.idle.len() >= self.registrations)
-        {
-            self.forget(id);
+    fn give_back(&mut self, connection: Connection) -> Option<Connection> {
+        let session = &connection.configuration.session;
+        if self.closed || connection.generation != self.generation {
             return Some(connection);
         }
-        self.idle.insert(id, connection);
-        self.pool.put(id);
+        // A previous voice can finish while its replacement is still connecting.
+        if self.warming.keys().any(|c| c.session == *session && c != &connection.configuration) {
+            return Some(connection);
+        }
+        if !self.registrations.is_empty() {
+            let limit = self.registrations.get(session).copied().unwrap_or(0);
+            let idle = self.idle.iter().filter(|c| c.configuration.session == *session).count();
+            if idle >= limit {
+                return Some(connection);
+            }
+        }
+        self.idle.push(connection);
         None
     }
 
-    /// Retire surplus idle sockets as sessions leave. On the last release, an active
-    /// synthesis can finish but its socket belongs to the retired generation.
-    fn trim(&mut self) -> Vec<Connection> {
-        if !self.closed && self.registrations > 0 {
-            let mut excess = Vec::new();
-            while self.idle.len() > self.registrations {
-                let (id, connection) = self.idle.pop_first().expect("surplus idle socket");
-                self.forget(id);
-                excess.push(connection);
+    fn release(&mut self, session: &str) -> Vec<Connection> {
+        let count = self.registrations.get_mut(session).expect("registered session");
+        *count -= 1;
+        let remaining = *count;
+        if remaining == 0 {
+            self.registrations.remove(session);
+            if self.registrations.is_empty() {
+                return self.drain();
             }
-            return excess;
+            self.warming.retain(|c, token| {
+                if c.session == session {
+                    token.cancel();
+                    return false;
+                }
+                true
+            });
         }
-        if let Some(warming) = self.warming.take() {
-            warming.cancel();
-        }
-        self.pool.close_all();
-        self.pool.take_to_close();
-        std::mem::take(&mut self.idle).into_values().collect()
+        let mut kept = 0;
+        self.idle
+            .extract_if(.., |c| {
+                if c.configuration.session != session {
+                    return false;
+                }
+                kept += 1;
+                kept > remaining
+            })
+            .collect()
     }
 
-    fn forget(&mut self, id: u64) {
-        self.pool.remove(id);
-        self.pool.take_to_close();
+    /// A synthesis in flight may finish but cannot return its socket to the next session.
+    fn drain(&mut self) -> Vec<Connection> {
+        self.generation += 1;
+        for token in std::mem::take(&mut self.warming).into_values() {
+            token.cancel();
+        }
+        std::mem::take(&mut self.idle)
     }
 }
 
-struct SessionLease(Arc<TtsClient>);
+fn close_idle(tasks: &Arc<TaskSet>, spawner: &dyn Spawner, idle: Vec<Connection>) {
+    for connection in idle {
+        tasks.cleanup(spawner, "tts socket close", async move {
+            connection.sender.close().await;
+        });
+    }
+}
+
+struct SessionLease {
+    client: Arc<TtsClient>,
+    session: String,
+}
 
 impl Drop for SessionLease {
     fn drop(&mut self) {
-        let idle = {
-            let mut connections = self.0.connections.lock();
-            connections.registrations -= 1;
-            connections.trim()
-        };
-        for connection in idle {
-            self.0.tasks.cleanup(self.0.spawner.as_ref(), "tts socket close", async move {
-                connection.sender.close().await;
-            });
-        }
+        let idle = self.client.connections.lock().release(&self.session);
+        close_idle(&self.client.tasks, self.client.spawner.as_ref(), idle);
     }
 }
 
@@ -258,14 +297,16 @@ impl GatewayTts {
         }
     }
 
+    fn prewarm_conn(&self, opts: &TtsOptions) -> ApiConnectOptions {
+        // The session owns retries, so the gateway sees just one attempt.
+        self.conn_options.map_or(opts.conn_options, |conn| crate::retry::owner(false, conn).0)
+    }
+
     /// `prewarm()`: a socket configured for the job `cx` runs for waits in the pool for its first
     /// synthesis.
     pub fn prewarm_for(&self, cx: &telemetry::Cx) {
         let mut opts = self.opts.lock().clone();
-        if let Some(conn) = self.conn_options {
-            // The session retries the synthesis. Match the single attempt's session.create.
-            opts.conn_options = crate::retry::owner(false, conn).0;
-        }
+        opts.conn_options = self.prewarm_conn(&opts);
         // In token mode, there is no token before the job starts. The job's own prewarm runs
         // later.
         let Ok(token) =
@@ -281,19 +322,25 @@ impl GatewayTts {
             .finish();
         let url = format!("{}?{query}", join_url(&to_ws_url(&opts.base_url), "tts"));
         let Ok(create_frame) = wire::session_create(&opts) else { return };
-        let configuration = connection_configuration(&create_frame, &headers);
+        let configuration = Configuration::new(&opts.conn_options, &headers, &create_frame);
         let warming = CancellationToken::new();
-        let generation = {
+        let (generation, retired, needed) = {
             let mut state = connections.lock();
-            if state.closed
-                || !state.pool.empty()
-                || state.warming.as_ref().is_some_and(|w| !w.is_cancelled())
-            {
+            if state.closed {
                 return;
             }
-            state.warming = Some(warming.clone());
-            state.pool.generation()
+            let retired = state.prune(&configuration, clock.now());
+            let needed = !state.idle.iter().any(|c| c.configuration == configuration)
+                && !state.warming.contains_key(&configuration);
+            if needed {
+                state.warming.insert(configuration.clone(), warming.clone());
+            }
+            (state.generation, retired, needed)
         };
+        close_idle(&self.tasks, self.spawner.as_ref(), retired);
+        if !needed {
+            return;
+        }
         // Wake a synthesis waiting for this handshake even if the task fails or is cancelled.
         let finished = warming.clone().drop_guard();
         self.tasks.spawn(self.spawner.as_ref(), "tts prewarm", async move {
@@ -321,9 +368,18 @@ impl GatewayTts {
             };
             let refused = {
                 let mut connections = connections.lock();
-                let id = connections.opened(clock.now().as_secs_f64());
-                connections
-                    .give_back(id, Connection { sender, receiver, configuration, generation })
+                let connection = Connection {
+                    sender,
+                    receiver,
+                    configuration,
+                    refreshed: clock.now(),
+                    generation,
+                };
+                if warming.is_cancelled() {
+                    Some(connection)
+                } else {
+                    connections.give_back(connection)
+                }
             };
             if let Some(connection) = refused {
                 connection.sender.close().await;
@@ -413,7 +469,7 @@ impl GatewayTts {
             .finish();
         let pump = Pump {
             connections: self.connections.clone(),
-            generation: self.connections.lock().pool.generation(),
+            generation: self.connections.lock().generation,
             tasks: self.tasks.clone(),
             spawner: self.spawner.clone(),
             session_id,
@@ -452,9 +508,14 @@ impl GatewayTts {
 }
 
 impl Tts for GatewayTts {
-    fn session_lease(&self) -> Option<lk_agents_abi::tts::types::TtsSessionLease> {
-        self.connections.lock().registrations += 1;
-        Some(Arc::new(SessionLease(self.shared.clone())))
+    fn session_lease(
+        &self,
+        cx: &telemetry::Cx,
+    ) -> Option<lk_agents_abi::tts::types::TtsSessionLease> {
+        let conn = self.prewarm_conn(&self.opts.lock());
+        let session = session_key(&conn, &gateway_headers(cx, None, None, ""));
+        *self.connections.lock().registrations.entry(session.clone()).or_default() += 1;
+        Some(Arc::new(SessionLease { client: self.shared.clone(), session }))
     }
 
     fn with_conn_options(&self, conn: &ApiConnectOptions) -> Option<Arc<dyn Tts>> {
@@ -735,12 +796,6 @@ struct Pump {
     audio_tx: mpsc::Sender<Result<SynthesizedAudio, ApiError>>,
 }
 
-fn connection_configuration(frame: &serde_json::Value, headers: &Headers) -> String {
-    let identity: Vec<_> =
-        headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case("authorization")).collect();
-    format!("{frame}|{}", serde_json::to_string(&identity).expect("string headers serialize"))
-}
-
 impl InferenceTts for GatewayTts {
     type Env = ProcessEnv;
     type Options = options::OptionsCell;
@@ -823,7 +878,7 @@ impl InferenceTts for GatewayTts {
         let idle = {
             let mut connections = self.connections.lock();
             connections.closed = true;
-            connections.trim()
+            connections.drain()
         };
         for connection in idle {
             connection.sender.close().await;

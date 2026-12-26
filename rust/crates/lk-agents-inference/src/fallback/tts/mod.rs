@@ -575,9 +575,17 @@ impl FallbackTts {
 }
 
 impl Tts for FallbackTts {
-    fn session_lease(&self) -> Option<lk_agents_abi::tts::types::TtsSessionLease> {
-        let leases: Vec<_> =
-            self.chain.entries().iter().filter_map(|t| t.inner().session_lease()).collect();
+    fn session_lease(
+        &self,
+        cx: &telemetry::Cx,
+    ) -> Option<lk_agents_abi::tts::types::TtsSessionLease> {
+        let conn = self.chain.attempt_options(&self.caller_conn);
+        let leases: Vec<_> = self
+            .chain
+            .entries()
+            .iter()
+            .filter_map(|t| t.provider(&conn).session_lease(cx))
+            .collect();
         Some(Arc::new(leases))
     }
 
@@ -609,8 +617,9 @@ impl Tts for FallbackTts {
     }
 
     fn prewarm(&self, cx: &telemetry::Cx) {
+        let conn = self.chain.attempt_options(&self.caller_conn);
         for entry in self.chain.entries() {
-            entry.inner().prewarm(cx);
+            entry.provider(&conn).prewarm(cx);
         }
     }
 
@@ -688,6 +697,10 @@ impl port::FallbackTts for FallbackTts {
         let chain =
             FallbackTts::new(ttss, sample_rate, policy, env.clock.clone(), spawner, observer)?;
         Ok(FallbackTts { label, ..chain })
+    }
+    fn prewarm(&self, cx: telemetry::Cx) {
+        let conn = self.chain.attempt_options(&self.caller_conn);
+        self.chain.entries()[0].provider(&conn).prewarm(&cx);
     }
     fn active_index(&self) -> usize {
         self.chain.active_index()

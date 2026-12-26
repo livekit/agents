@@ -19,6 +19,9 @@ use super::{AUDIO_QUEUE_CAPACITY, GatewayTts, TEXT_QUEUE_CAPACITY, TtsOptions};
 use crate::headers::Headers;
 use crate::testkit::{FakeWs, text};
 
+#[path = "prewarm_tests.rs"]
+mod prewarm;
+
 /// What opening a gateway connection costs before its first frame. Measured on calls: a reply
 /// that reconnected took 0.57 s to its first audio, one on a pooled socket 0.36 s.
 const CONNECT: Duration = Duration::from_millis(200);
@@ -867,8 +870,7 @@ async fn a_tts_synthesis_round_trips_over_the_websocket() {
     assert_eq!(segments.len(), 1, "one synthesis is one segment: {segments:?}");
 }
 
-// Catches: a pooled connection taken for a synthesis that stops before it starts (or whose pump is
-// cancelled) dropped without leaving the pool or closing: its pool id stayed checked out forever.
+// A synthesis stopped before its pump starts must close the socket it checked out.
 #[tokio::test]
 async fn a_synthesis_stopped_while_opening_closes_its_pooled_connection() {
     let ws = Arc::new(FakeWs::new(vec![]).keep_open());
@@ -882,7 +884,7 @@ async fn a_synthesis_stopped_while_opening_closes_its_pooled_connection() {
         tokio::task::yield_now().await;
     }
     assert_eq!(tts.connections.lock().idle.len(), 1, "the first synthesis gave it back");
-    let pooled = tts.connections.lock().idle.values().next().unwrap().sender.clone();
+    let pooled = tts.connections.lock().idle.first().unwrap().sender.clone();
     let stream = tts.stream(&lk_agents_abi::telemetry::Cx::NONE).await.unwrap();
     // Stopped before its pump first runs: the stop wins over the reused connection.
     drop(stream);
@@ -942,8 +944,9 @@ async fn cancelling_a_waiter_leaves_the_prewarm_for_the_next_synthesis() {
 async fn the_last_session_cancels_a_pending_prewarm() {
     let ws = Arc::new(FakeWs::hanging());
     let voice = tts_on(ws.clone(), Arc::new(SimClock::new()));
-    let lease = voice.session_lease().unwrap();
-    voice.prewarm(&lk_agents_abi::telemetry::Cx::NONE);
+    let cx = &lk_agents_abi::telemetry::Cx::NONE;
+    let lease = voice.session_lease(cx).unwrap();
+    voice.prewarm(cx);
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(ws.connect_count(), 1);
     drop(lease);
@@ -955,9 +958,9 @@ async fn the_last_session_cancels_a_pending_prewarm() {
 async fn a_shared_pool_shrinks_as_sessions_leave() {
     let ws = Arc::new(FakeWs::new(vec![]).keep_open());
     let voice = tts(ws.clone());
-    let first = voice.session_lease().unwrap();
-    let second = voice.session_lease().unwrap();
     let cx = &lk_agents_abi::telemetry::Cx::NONE;
+    let first = voice.session_lease(cx).unwrap();
+    let second = voice.session_lease(cx).unwrap();
     let mut a = voice.synthesize(cx, &chunk("One.")).await.unwrap();
     let mut b = voice.synthesize(cx, &chunk("Two.")).await.unwrap();
     assert_eq!(until_sent(&ws, 6).await.len(), 6);
@@ -981,9 +984,9 @@ async fn a_shared_pool_shrinks_as_sessions_leave() {
 async fn releasing_a_session_lets_an_active_synthesis_finish_without_repooling() {
     let ws = Arc::new(FakeWs::new(vec![]).keep_open());
     let voice = tts(ws.clone());
-    let lease = voice.session_lease().unwrap();
-    let mut source =
-        voice.synthesize(&lk_agents_abi::telemetry::Cx::NONE, &chunk("Hi.")).await.unwrap();
+    let cx = &lk_agents_abi::telemetry::Cx::NONE;
+    let lease = voice.session_lease(cx).unwrap();
+    let mut source = voice.synthesize(cx, &chunk("Hi.")).await.unwrap();
     assert_eq!(until_sent(&ws, 3).await.len(), 3);
     drop(lease);
     assert_eq!(ws.close_count(), 0);
@@ -1000,11 +1003,11 @@ async fn a_late_synthesis_cannot_warm_the_next_sessions_pool() {
     let ws = Arc::new(FakeWs::new(vec![]).keep_open());
     let voice = tts_on(ws.clone(), Arc::new(SimClock::new()));
     let cx = &lk_agents_abi::telemetry::Cx::NONE;
-    let first = voice.session_lease().unwrap();
+    let first = voice.session_lease(cx).unwrap();
     let mut old = voice.synthesize(cx, &chunk("First.")).await.unwrap();
     assert_eq!(until_sent(&ws, 3).await.len(), 3);
     drop(first);
-    let second = voice.session_lease().unwrap();
+    let second = voice.session_lease(cx).unwrap();
 
     // Leave room in the new pool so its idle limit cannot hide a stale return.
     ws.feed(text(json!({"type": "output_audio", "audio": pcm(4)})));
@@ -1054,7 +1057,7 @@ fn refuses_first() -> (GatewayTts, Arc<RefusesFirst>) {
 async fn a_failed_prewarm_releases_both_waiting_syntheses() {
     let (voice, gateway) = refuses_first();
     let cx = &lk_agents_abi::telemetry::Cx::NONE;
-    let lease = voice.session_lease().unwrap();
+    let lease = voice.session_lease(cx).unwrap();
     voice.prewarm(cx);
     let mut a = voice.synthesize(cx, &chunk("One.")).await.unwrap();
     let mut b = voice.synthesize(cx, &chunk("Two.")).await.unwrap();
@@ -1119,7 +1122,7 @@ async fn closing_the_client_closes_its_pooled_socket_and_pools_nothing_more() {
         }
     };
     synthesize(tts.clone(), ws.clone()).await;
-    let pooled = tts.connections.lock().idle.values().next().expect("pooled").sender.clone();
+    let pooled = tts.connections.lock().idle.first().expect("pooled").sender.clone();
     tts.aclose().await;
     assert!(pooled.is_closed(), "the idle socket was closed");
     assert!(tts.connections.lock().idle.is_empty());

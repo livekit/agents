@@ -790,8 +790,11 @@ impl Llm for Node<dyn Llm> {
 }
 
 impl Tts for Node<dyn Tts> {
-    fn session_lease(&self) -> Option<lk_agents_abi::tts::types::TtsSessionLease> {
-        self.below.session_lease()
+    fn session_lease(
+        &self,
+        cx: &telemetry::Cx,
+    ) -> Option<lk_agents_abi::tts::types::TtsSessionLease> {
+        self.below.session_lease(cx)
     }
 
     fn label(&self) -> String {
