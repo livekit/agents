@@ -159,7 +159,8 @@ replace that result or call the tool again. A structured application question ne
 fabricate a tool invocation. Question wording follows the
 [wording contract](../tools.md#wording-and-verbatim).
 
-- A reply with the waiting task's `taskId` selects that work, subject to validation.
+- A message with the `taskId` of a waiting or working task selects that work, subject to
+  validation.
 - Without a task ID, conversation routing may recognize and dispatch an answer to its
   original waiting task. Unrelated input stays conversational. Neither case creates a
   replacement task or automatically completes/merges the waiting work.
@@ -175,8 +176,11 @@ completed result becomes an artifact only when an actual task owns it; otherwise
 a Message. Task completion is the execution owner's decision, not an arbitrary nested tool's
 return. See [response routing](../text-session.md#responses-to-requests-for-input).
 
-A message with `taskId` on a terminal task is rejected; create new work in the same context,
-optionally using `referenceTaskIds`, rather than reopening it.
+Under the `queue` request policy, a message to a working task is that task's next turn: the
+running turn's answer, question or failure is not published, and both requests end with the
+next turn's outcome on the one task. A message with `taskId` on a terminal task is
+rejected; create new work in the same context, optionally using `referenceTaskIds`, rather
+than reopening it.
 
 ## Metadata keys
 

@@ -582,7 +582,7 @@ is set. Otherwise the channel is `livekit/channel`, or `a2a` when absent.
 
 | Policy       | Behaviour                                                                                                                                                                                                                                                                      | Default for                      |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------- |
-| `queue`      | each message waits for the running turn, then gets its own turn and its own reply, in the order the messages arrived; nothing merged, nothing cancelled                                                                                                                       | `a2a`, `delegation`, and unlisted channels |
+| `queue`      | each message waits for the running turn, then gets its own turn and its own reply, in the order the messages arrived; nothing merged, nothing cancelled. A message that names a working task is that task's next turn instead: the running turn's answer, question or failure is not sent, and both requests get the next turn's outcome on the one task | `a2a`, `delegation`, and unlisted channels |
 | `batch`      | messages are queued and answered together after `debounce`; correlate their request receipts without manufacturing or merging business tasks. Task-addressed input retains its selected task identity; conflicting task destinations must remain separate                                     | `sms`, `whatsapp`, `email`       |
 | `concurrent` | runs take no lease and may overlap; they append to the history and cannot save application fields or routing state. Only for endpoints that do not write application data                                                                                                                                      | opt-in                           |
 | `reject`     | the request fails with `UnsupportedOperationError`; include `runningTaskId` only when actual tracked work exists. Rejecting admission does not create a task                                                                                                      | opt-in                           |
@@ -604,9 +604,9 @@ overrides part of the default. `debounce` is the wait before a turn starts
 so a burst has landed, under `batch` and `queue`: two seconds
 for `sms`, `whatsapp` and `email` and zero for `a2a` and `delegation` by
 default. Under `queue`, a message that has not had its turn
-after `wait_timeout` (a `timedelta`, a minute by default) fails `lease-timeout`;
-under `batch` it keeps waiting, since the run that drains the inbox owns its
-messages. `debounce` and `wait_timeout` are `timedelta`s.
+after `wait_timeout` (a `timedelta`, a minute by default) fails `lease-timeout`, unless it
+names a task that is still open; under `batch` it keeps waiting, since the run that drains
+the inbox owns its messages. `debounce` and `wait_timeout` are `timedelta`s.
 
 ### Live managed conversations
 
@@ -627,7 +627,9 @@ turn cannot consume them. Finalizing a handler waits for its admitted output.
 
 A new unaddressed message reaches the current local agent without automatically creating a task.
 Recognized answers continue their original waiting work; side conversation remains taskless.
-An explicit `taskId` selects existing work under the [A2A continuation contract](protocol/a2a.md#answering-a-task).
+An explicit `taskId` selects existing work under the [A2A continuation contract](protocol/a2a.md#answering-a-task);
+a message that names a working task is a turn of that task beside its running tool, but the
+running turn's answer can still be sent first and then ends the task.
 Canceling one task targets that task's owned work; it does not cancel other admitted tasks.
 An opaque handler that has not entered managed execution still owns its own cancellation and
 output. Its committed dialogue is observed by the managed conversation without replaying it

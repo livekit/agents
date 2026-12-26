@@ -284,9 +284,10 @@ task's question. Input-occurrence IDs remain framework correlation and do not ap
 model's arguments.
 
 With `task_id` omitted or null, the owner routes the proposed tool call separately from human
-response recognition. It can forward a captured response, continue known work or start new
-work. One human turn can answer a flight question and start an independent hotel search.
-An earlier forwarding decision does not disable the remote tool for the rest of the turn.
+response recognition. It can forward a captured response, continue known work, start new work
+or, for a call that running work already covers, send nothing. One human turn can answer a
+flight question and start an independent hotel search. An earlier forwarding decision does
+not disable the remote tool for the rest of the turn.
 
 `DelegationOptions(routing_model=None)` explicitly disables automatic routing. An explicit
 `task_id` then continues known work; omitting it starts new work. Unknown, foreign and terminal
@@ -649,12 +650,21 @@ The frontend identifies affected work and preserves unchanged constraints. An ea
 cannot satisfy a revised request. Repetition alone does not authorize another business action.
 An explicit `task_id` continues known work; continuation does not undo committed effects.
 
-**Unspecified:** whether automatic routing continues or replaces changed/repeated work, how
-replacement links old and new tasks, and what happens if cancellation or replacement fails.
+With a routing model, a change, a correction or an added detail continues the running task:
+the backend receives it as one more message. On a `queue` backend the running turn ends first,
+its effects kept, and only the outcome of the turn with the change is sent. A repeat, or a
+question about how the work is going, sends nothing while a running call brings the task's
+result; otherwise the call is sent. Routing never cancels or replaces a task. The call reads:
+
+| The call | What the model reads |
+| --- | --- |
+| Its message went to an existing task | `Follow-up forwarded to the existing task.` |
+| It sent nothing, because running work already covers it | `This request is already tracked by the existing remote task; ...` |
+| Its message reached a task that had just ended | `the task has ended; start new work without task_id` |
 
 **Example:** "Find a table Friday for six" becomes "Make it Saturday". Six remains the party
-size, and a Friday result cannot be presented as Saturday's booking. Continuing versus
-replacing the task is unspecified.
+size, and a Friday result cannot be presented as Saturday's booking. The same task receives
+"Make it Saturday".
 
 #### C2. A change answers an open question
 
@@ -668,8 +678,7 @@ those words and can search Saturday or ask which time.
 
 A correction can replace a reserved answer before dispatch. Once the earlier answer may
 have been sent, the framework retains its identity and reconciles admission. Corrections do
-not undo committed effects. Continuation versus replacement after dispatch is unspecified
-as described in C1.
+not undo committed effects. After dispatch, a correction continues the task as in C1.
 
 **Example:** "Six" is followed by "Sorry, seven". If six definitely has not left, only seven
 is sent. Otherwise, the framework reconciles the earlier send and handles seven as a correction.
@@ -677,8 +686,8 @@ is sent. Otherwise, the framework reconciles the earlier send and handles seven 
 #### C4. Several tasks are running when a change arrives
 
 Only identified tasks receive the change; unrelated work continues unchanged. An ambiguous
-destination requires clarification. This also applies to tasks on one backend. Continuation
-versus replacement follows the unspecified rule in C1.
+destination requires clarification. This also applies to tasks on one backend. Each change
+continues its task as in C1.
 
 **Example:** "Seven people for Friday" changes Friday only; "Seven for both" changes both
 dinner bookings. "Seven" requires clarification if either booking is plausible.
@@ -778,8 +787,7 @@ same effective request when they refer to the same work.
 
 The frontend does not wait through a debounce period to discover whether more text is coming.
 Endpoint queue, batch and live policies govern admission. They do not by themselves establish
-that an earlier task was canceled. Automatic continuation or replacement follows the
-unspecified rule in C1.
+that an earlier task was canceled. Automatic routing follows the rule in C1.
 
 **Example:** The person sends "Book dinner Friday", "seven people" and "at eight" as
 three messages before a reply. The effective request retains Friday, seven people and 8 pm.

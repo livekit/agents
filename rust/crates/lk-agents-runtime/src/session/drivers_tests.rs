@@ -126,6 +126,23 @@ fn response_admissions_share_one_live_owner_before_any_journal_prepare() {
 }
 
 #[test]
+fn a_skip_is_admitted_only_while_a_running_call_watches_its_task() {
+    let (state, task) = booking();
+    let call: Arc<dyn RemoteTaskDriver> = Arc::new(Driver::new());
+    let skip = CallAdmission::Skip(task.clone());
+    for watched in [false, true] {
+        let drivers = Drivers::default();
+        if watched {
+            drivers.register(REMOTE, ENDPOINT, "original", Arc::downgrade(&call));
+        }
+        let admitted =
+            drivers.admit(&state, REMOTE, ENDPOINT, skip.clone(), Arc::downgrade(&call)).unwrap();
+        let expected = if watched { skip.clone() } else { CallAdmission::Continue(task.clone()) };
+        assert_eq!(admitted.admission, expected);
+    }
+}
+
+#[test]
 fn a_lost_admission_receipt_releases_its_answer_claim_while_the_driver_stays_live() {
     let (state, task) = booking();
     let drivers = Drivers::default();

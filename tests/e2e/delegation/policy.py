@@ -43,6 +43,7 @@ RUNNING = (
     "Remote task ",
     "The remote request (",
     "This request is already tracked by the existing remote task",
+    "Follow-up forwarded to the existing task",
 )
 # What a backend's tool returns to have its model hand a request to a nested backend.
 HAND_OVER = "Hand this request to the {} backend: "

@@ -104,6 +104,11 @@ failures and labels unchanged after inspecting results. `E2E_ROUTING_PROMPT` opt
 a prompt file for experiments; the native tool schema, validation and storage path stay in use.
 Reports retain the effective prompt and SHA-256, expected and observed selections, native input
 state and latency. Summaries include failed cases and cases without a verdict in the total.
+What the routing model does with a call to a remote agent has its own corpus,
+`cases/call_routing.json`: each case gives the remote agent's tasks, the person's words, the
+call the scripted frontend makes and the expected verdict. Run
+`test_call_routing_eval_live_models.py` the same way and summarize it with `--verdicts`; the
+summary counts a wrong skip and a wrong new alone, since they drop or duplicate work.
 These are model-quality evaluations, not required correctness CI.
 
 ## Files
@@ -120,6 +125,7 @@ These are model-quality evaluations, not required correctness CI.
 | `test_adk.py` | The same RemoteAgent frontend runs an ADK agent and its tool | Pinned ADK and A2A SDK in a separate environment/process; scripted inference, real server and HTTP transport |
 | `test_delegation_live_models.py` | Intent routing, grouped remote questions, partial responses and spoken continuation after a side question | Opt-in real frontend and routing models; stock A2A peer processes, real HTTP/SSE and isolated SFU audio |
 | `test_routing_eval_live_models.py` | Labeled response recognition, partial and grouped replies, refusals, side questions and ambiguity | Opt-in real routing model; scripted frontend through the production TextSession and native storage boundary |
+| `test_call_routing_eval_live_models.py` | Labeled calls to a remote agent with open tasks: new work, a change, a repeat, a status question, an answer | Opt-in real routing model; scripted frontend on a VoiceSession and a scripted A2A peer |
 | `test_worker.py` | Job processes: IPC launch, health kill, wire faults, stress; a real worker's crashed, leaking, slow-initializing and orphaned jobs and their logs; a process that dies holding a storage turn; worker processes serving their text doors | Hermetic: real OS processes, local SQLite (AgentDB case skips without a project) |
 | `test_cli.py` | The CLI launcher: module launch, failure exits, one shutdown budget across drain and cleanup, signals while a real job process runs | Hermetic: real OS processes and signals |
 | `test_preload.py` | Application preloads before readiness, spawn and forkserver, copy-on-write, unsafe preloads refused | Hermetic; forkserver cases run on Linux only |
