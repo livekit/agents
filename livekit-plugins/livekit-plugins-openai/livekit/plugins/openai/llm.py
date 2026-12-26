@@ -1331,11 +1331,15 @@ class _VLMRunLLM(LLM):
             for item in shaped.items
         ]
         if not any(item.type == "message" and item.role == "user" for item in shaped.items):
-            first = shaped.items[0] if shaped.items else None
-            after_system = first is not None and first.type == "message" and first.role == "system"
-            shaped.items.insert(
-                1 if after_system else 0, llm.ChatMessage(role="user", content=["(empty)"])
-            )
+            insert_at = 0
+            for idx, item in enumerate(shaped.items):
+                if item.type == "message":
+                    if item.role == "system":
+                        insert_at = idx + 1
+                    break
+                if item.type in ("function_call", "function_call_output"):
+                    break
+            shaped.items.insert(insert_at, llm.ChatMessage(role="user", content=["(empty)"]))
         return super().chat(
             chat_ctx=shaped,
             tools=tools,
