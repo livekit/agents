@@ -605,12 +605,11 @@ impl VoiceDriver {
             self.deliver_outcome(self.step.now, running.speech, delivery);
         }
         if reply_required {
-            let agent = self.activity.agent.clone();
             let mut hosted = running.hosted.clone();
             hosted.invocation.operation = self.activity.tools.mint_operation();
             let output_id = running.output_id.clone();
             let tail = items.last().map(|item| item.id().to_owned());
-            let pending = Pending { agent, output_id, items, tail, update_id: id, hosted };
+            let pending = Pending { output_id, items, tail, update_id: id, hosted };
             self.activity.tools.pending.push(pending);
         }
     }
@@ -802,15 +801,18 @@ impl VoiceDriver {
                 .collect();
             text = format!("{text}\n{JSON_IS_DATA}{}", json!(results));
         }
-        // A previous agent's updates are re-inserted for this request only.
-        let foreign = batch.foreign_items(&self.activity.agent);
-        let chat_ctx = (!foreign.is_empty()).then(|| {
-            let mut ctx = self.session.chat_ctx.agent_chat_ctx();
-            for item in foreign {
-                if !ctx.items.iter().any(|i| i.id() == item.id()) {
-                    ctx.items.push(item);
-                }
-            }
+        // What the active agent's context lacks, as after a hand-off, is added for this request.
+        let record = &self.session.chat_ctx;
+        let held = |item: &ChatItem| {
+            record
+                .entry(item.id())
+                .is_some_and(|e| e.agent == record.agent() && e.visibility.model())
+        };
+        let items = batch.0.into_iter().flat_map(|pending| pending.items);
+        let missing: Vec<ChatItem> = items.filter(|item| !held(item)).collect();
+        let chat_ctx = (!missing.is_empty()).then(|| {
+            let mut ctx = record.agent_chat_ctx();
+            ctx.items.extend(missing);
             ctx
         });
         // The summary must not start another round of tool calls.

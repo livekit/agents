@@ -281,8 +281,6 @@ impl Running {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Pending {
-    /// The agent whose record got the pair; a different agent at delivery re-inserts it.
-    pub(crate) agent: String,
     /// The originating call's output, which names its delegation if it is one.
     pub(crate) output_id: String,
     /// The recorded call the reply names, and its output.
@@ -314,11 +312,6 @@ impl Batch {
                 _ => None,
             })
             .collect()
-    }
-
-    /// The items another agent's record got, to re-insert for this request only.
-    pub(crate) fn foreign_items(&self, agent: &str) -> Vec<ChatItem> {
-        self.0.iter().filter(|p| p.agent != agent).flat_map(|p| p.items.iter().cloned()).collect()
     }
 }
 

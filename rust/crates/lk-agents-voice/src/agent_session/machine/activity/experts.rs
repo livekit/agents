@@ -313,7 +313,6 @@ impl VoiceDriver {
     pub(super) fn record_expert_output(&mut self, output_id: &str) {
         let Some(entry) = self.session.chat_ctx.entry(output_id) else { return };
         let ChatItem::FunctionCallOutput(output) = &entry.item else { return };
-        let agent = entry.agent.clone();
         let Some(outcome) = self.session.experts.pending_output(output_id, &output.output) else {
             return;
         };
@@ -354,7 +353,7 @@ impl VoiceDriver {
         hosted.invocation.operation = self.activity.tools.mint_operation();
         let output_id = output_id.to_owned();
         let tail = self.session.chat_ctx.last_agent_item_id().map(str::to_owned);
-        let pending = Pending { agent, output_id, items, tail, update_id, hosted };
+        let pending = Pending { output_id, items, tail, update_id, hosted };
         self.activity.tools.pending.push(pending);
     }
 

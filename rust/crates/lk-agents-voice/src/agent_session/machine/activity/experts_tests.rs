@@ -242,6 +242,22 @@ fn a_verbatim_result_is_said_as_written() {
     assert_eq!(replies(&mut driver), ["Your code is 42."]);
 }
 
+/// A local result that comes after a hand-off is in the new agent's reply.
+#[test]
+fn a_local_result_after_a_handoff_is_in_the_new_agents_reply() {
+    let mut driver = delegating(&[]);
+    let mut local = running("local", 1);
+    local.updates = 1;
+    driver.activity.note_speech_agent(local.speech, SpeechKind::GenerateReply);
+    driver.activity.tools.running.push(local);
+    let update = crate::agent_session::tests::agent_update("billing", None);
+    driver.update_agent(Ts::ZERO, update);
+    let update = ToolUpdate::Final { report: value("Rain at noon.", false).into() };
+    driver.on_tool_update(Ts::ZERO, "local".into(), 1, "reused".into(), update);
+    let requests = replies(&mut driver);
+    assert!(matches!(requests.as_slice(), [r] if r.contains("Rain at noon.")), "{requests:?}");
+}
+
 /// A result is held once, on its call, by the record, the agent's context and the history.
 #[test]
 fn a_result_is_held_once() {
