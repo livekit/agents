@@ -1,5 +1,6 @@
 pub mod connection;
 mod rows;
+pub mod streams;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -215,6 +216,8 @@ pub struct AgentDbOptions {
     pub url: String,
     pub reconnect: connection::Reconnect,
     pub lease: LeaseTiming,
+    /// Where tasks' durable streams are, `None` when tasks publish none.
+    pub streams: Option<String>,
 }
 
 impl AgentDbOptions {
@@ -224,6 +227,7 @@ impl AgentDbOptions {
             url: public_api_url(project_url),
             reconnect: connection::Reconnect::default(),
             lease: LeaseTiming::default(),
+            streams: None,
         }
     }
 }
@@ -241,6 +245,8 @@ pub struct AgentDbStorage {
     background: Background,
     /// Where its health metrics go.
     cx: Cx,
+    /// Tasks' durable streams, when configured.
+    streams: Option<streams::TaskStreams>,
 }
 
 impl AgentDbStorage {
@@ -270,7 +276,15 @@ impl AgentDbStorage {
         ));
         let cx = env.tracer.root();
         let pool = Arc::new(DbPool::new(env.clock.clone(), cx.clone()));
-        Ok(Self { data_plane, opts, minter, api, pool, background, cx })
+        let streams = opts.streams.as_ref().map(|base| {
+            streams::TaskStreams::new(base.clone(), minter.clone(), http.clone(), env.clock.clone())
+        });
+        Ok(Self { data_plane, opts, minter, api, pool, background, cx, streams })
+    }
+
+    /// Tasks' durable streams, `None` when tasks publish none.
+    pub fn task_streams(&self) -> Option<&streams::TaskStreams> {
+        self.streams.as_ref()
     }
 
     pub fn options(&self) -> &AgentDbOptions {

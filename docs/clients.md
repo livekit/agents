@@ -260,8 +260,9 @@ including on another worker. Request deduplication does not require a task row.
 
 `tasks/get` and `tasks/list` need the thread's `contextId` beside the standard
 params, a LiveKit addition: a stock A2A client that omits it gets
-`TaskNotFoundError`. Response events are live only; `tasks/resubscribe` is
-unsupported.
+`TaskNotFoundError`. Response events are live only, unless the agent keeps durable
+streams; then `tasks/resubscribe` resumes from an event's cursor (see
+[A2A](protocol/a2a.md#streams-and-task-acknowledgement)).
 
 ## Task and tool activity in the frontend (proposed)
 
@@ -274,7 +275,7 @@ input-required and terminal task updates; `.as_tool()` is shorthand for this att
 A permitted UI can render them without making the speaking agent announce every event.
 The attachment persists across agent handoffs. On reconnect, recover its current snapshot
 and pending questions, then observe later updates. Historical progress replay depends on
-retention/cursor support; current A2A resubscription is still unsupported. A manually started
+retention/cursor support; A2A resubscription needs durable streams (see above). A manually started
 task can be observed without attaching a conversation. Exact handle subscription method
 names/transport remain under review in the [proposal](proposals/a2a-tasks.md#returning-a-handle-attaches-work).
 

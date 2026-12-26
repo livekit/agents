@@ -43,6 +43,10 @@ macro_rules! host {
     };
 }
 
+// After `host!`, which its tests use.
+#[path = "subscription_tests.rs"]
+mod subscription;
+
 host!(Host, |_ctx, turn| {
     turn.progress("working".into()).await;
     turn.token("reply".into()).await;
@@ -95,6 +99,16 @@ fn scoped_principal(scope: &str, write: bool) -> AuthPrincipal {
 fn door(store: &Store, host: Arc<dyn TurnHost>) -> Door {
     let env = lk_agents_net::env::ProcessEnv::current_runtime();
     Door::new(&env, store.namespace.clone(), config(), host, None).unwrap()
+}
+
+/// A streaming store and a door on a virtual clock that moves only when the test moves it.
+async fn frozen(host: Arc<dyn TurnHost>) -> (Store, Door, Arc<lk_agents_abi::VirtualClock>) {
+    let clock = Arc::new(lk_agents_abi::VirtualClock::new());
+    let mut env = lk_agents_net::env::ProcessEnv::current_runtime();
+    env.clock = clock.clone();
+    let store = Backend::streaming_store_long_leased(&env).await;
+    let door = Door::new(&env, store.namespace.clone(), config(), host, None).unwrap();
+    (store, door, clock)
 }
 
 fn config() -> DoorConfig {
@@ -714,6 +728,430 @@ async fn thread_authority_is_checked_on_every_request(backend: Backend) {
     assert_eq!(call(by_id, "SendMessage", message("m3", None)).await.status, 403);
     let project = format!("Bearer {}", credentials().project_token("front".into(), 60).unwrap());
     assert_eq!(call(project, "SendMessage", message("m4", Some(&context))).await.status, 403);
+    door.aclose().await;
+    store.close().await;
+}
+
+/// `method`'s frames until it ends: each result with its SSE cursor.
+async fn frames(door: &Door, method: &str, params: Value) -> Vec<(Option<String>, Value)> {
+    let response =
+        door.dispatch(body(method, params), principal(true), None, None, None, None, None).await;
+    let mut frames = Vec::new();
+    let next = async {
+        while let Some(frame) = response.next().await.unwrap() {
+            // A keep-alive carries no result.
+            if frame.json.is_empty() {
+                continue;
+            }
+            let cursor =
+                frame.sse.lines().find_map(|line| line.strip_prefix("id: ")).map(str::to_owned);
+            let envelope: JsonRpcResponse = serde_json::from_str(&frame.json).unwrap();
+            frames.push((cursor, serde_json::to_value(envelope.result.unwrap()).unwrap()));
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), next).await.expect("the response ends");
+    frames
+}
+
+fn state(event: &Value) -> Option<&str> {
+    event
+        .pointer("/statusUpdate/status/state")
+        .or_else(|| event.pointer("/task/status/state"))?
+        .as_str()
+}
+
+/// A task canceled while it waits for input never closes its stream; its subscription ends with
+/// the stored status all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_ends_at_a_terminal_task_whose_stream_is_open() {
+    let (store, door, clock) = frozen(Arc::new(AskingHost)).await;
+    let sent = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = sent[0].1["task"].clone();
+    let reference = json!({"id": task["id"], "contextId": task["contextId"]});
+    assert_eq!(state(&sent.last().unwrap().1), Some("TASK_STATE_INPUT_REQUIRED"));
+    assert!(sent.iter().all(|(cursor, _)| cursor.is_some()));
+    let canceled = frames(&door, "CancelTask", reference.clone()).await;
+    assert_eq!(canceled[0].1["status"]["state"], "TASK_STATE_CANCELED");
+    let replay = frames_settled(&door, &clock, "SubscribeToTask", reference).await;
+    let (kept, last) = replay.split_at(replay.len() - 1);
+    assert_eq!(kept, &sent[..]);
+    assert_eq!(last[0].0, None);
+    assert_eq!(state(&last[0].1), Some("TASK_STATE_CANCELED"));
+    door.aclose().await;
+    store.close().await;
+}
+
+/// A reader resuming at a waiting task's question, the end of its stream, gets the stored
+/// question at once: it does not wait out a long-poll first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_resuming_at_the_question_ends_at_once() {
+    // On a clock that never moves, a long-poll would never end.
+    let (store, door, _clock) = frozen(Arc::new(AskingHost)).await;
+    let sent = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = sent[0].1["task"].clone();
+    let (question, at) = sent.last().unwrap();
+    assert_eq!(state(at), Some("TASK_STATE_INPUT_REQUIRED"));
+    let resume = json!({"id": task["id"], "contextId": task["contextId"], "offset": question.clone().unwrap()});
+    let resumed = frames(&door, "SubscribeToTask", resume).await;
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].0, None);
+    assert_eq!(state(&resumed[0].1), Some("TASK_STATE_INPUT_REQUIRED"));
+    door.aclose().await;
+    store.close().await;
+}
+
+/// A stream that lost a write is closed at the gap: the continuation's events reach its own
+/// observer without cursors, and a reader stops at the gap with the task's stored status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_stops_at_a_gap_and_gets_the_stored_status() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(AskingHost));
+    let sent = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = sent[0].1["task"].clone();
+    let (id, context) = (task["id"].as_str().unwrap(), task["contextId"].as_str().unwrap());
+    // As a publisher whose append failed closes it.
+    let streams = store.namespace.task_streams().await.unwrap().unwrap();
+    streams.writer(id, context, shortuuid("prd_")).append(&[], true).await.unwrap();
+    let answered = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "answer", "contextId": context, "taskId": id, "role": "ROLE_USER", "parts": [{"text": "Ada"}]}})).await;
+    assert!(answered.iter().all(|(cursor, _)| cursor.is_none()));
+    assert_eq!(state(&answered.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
+    let replay = frames(&door, "SubscribeToTask", json!({"id": id, "contextId": context})).await;
+    let (kept, last) = replay.split_at(replay.len() - 1);
+    assert_eq!(kept, &sent[..]);
+    assert_eq!(last[0].0, None);
+    assert_eq!(state(&last[0].1), Some("TASK_STATE_COMPLETED"));
+    door.aclose().await;
+    store.close().await;
+}
+
+/// A burst of events is kept in batches, in order: every frame has the next cursor, and a replay
+/// from the start reads exactly what the observer got.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burst_is_kept_in_order_with_contiguous_cursors() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(BurstHost));
+    let sent = frames(
+        &door,
+        "SendStreamingMessage",
+        json!({"message": {"messageId": "go", "role": "ROLE_USER", "parts": [{"text": "go"}]}}),
+    )
+    .await;
+    assert!(sent.len() > 100);
+    for (i, (cursor, _)) in sent.iter().enumerate() {
+        assert_eq!(cursor.as_deref(), Some(format!("{:016}", i + 1).as_str()));
+    }
+    assert_eq!(state(&sent.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
+    let task = &sent[0].1["task"];
+    let replay =
+        frames(&door, "SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]}))
+            .await;
+    assert_eq!(replay, sent);
+    door.aclose().await;
+    store.close().await;
+}
+
+/// A question leaves the stream open for its answer: a subscription ends at it while the task
+/// waits, and once answered, a replay passes it and follows the answer's turn to its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_ends_at_a_question_and_a_replay_follows_its_answer() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(AskingHost));
+    let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    assert_eq!(state(&asked.last().unwrap().1), Some("TASK_STATE_INPUT_REQUIRED"));
+    let task = asked[0].1["task"].clone();
+    let reference = json!({"id": task["id"], "contextId": task["contextId"]});
+    assert_eq!(frames(&door, "SubscribeToTask", reference.clone()).await, asked);
+    let answered = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "answer", "contextId": task["contextId"], "taskId": task["id"], "role": "ROLE_USER", "parts": [{"text": "Ada"}]}})).await;
+    assert_eq!(state(&answered.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
+    let replay = frames(&door, "SubscribeToTask", reference).await;
+    assert_eq!(replay, [asked, answered].concat());
+    door.aclose().await;
+    store.close().await;
+}
+
+static ANSWER_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+host!(GatedAskingHost, |ctx, turn| {
+    let start = ctx.batch.last().and_then(|message| message.parts.first()).is_some_and(|part| {
+        matches!(part, lk_agents_abi::a2a::client::MessagePart::TextPart { text, .. } if text == "start")
+    });
+    turn.progress("answering".into()).await;
+    if start {
+        HandlerOutput { input_required: Some("Your name?".into()), ..Default::default() }
+    } else {
+        ANSWER_GATE.acquire().await.unwrap().forget();
+        HandlerOutput { output: Some(json!("Hello")), ..Default::default() }
+    }
+});
+
+/// A second answer to a question, arriving while the first answer's turn writes the task's
+/// stream, keeps nothing there and closes nothing: a replay is the question and the first
+/// answer, through its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_answer_does_not_close_the_stream_the_first_writes() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(GatedAskingHost));
+    let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = asked[0].1["task"].clone();
+    let answer = |id: &str| {
+        body(
+            "SendStreamingMessage",
+            json!({"message": {"messageId": id, "contextId": task["contextId"], "taskId": task["id"], "role": "ROLE_USER", "parts": [{"text": "Ada"}]}}),
+        )
+    };
+    let first = door.dispatch(answer("one"), principal(true), None, None, None, None, None).await;
+    let mut answered = Vec::new();
+    // The first answer's turn is running: its submitted snapshot and progress are kept.
+    while answered.len() < 2 {
+        answered.push(frame_of(&first.next().await.unwrap().unwrap()));
+    }
+    let second = door.dispatch(answer("two"), principal(true), None, None, None, None, None).await;
+    // Its announce is sent once its stream was looked at.
+    second.next().await.unwrap();
+    ANSWER_GATE.add_permits(2);
+    while let Some(frame) = first.next().await.unwrap() {
+        answered.push(frame_of(&frame));
+    }
+    while second.next().await.unwrap().is_some() {}
+    assert!(answered.iter().all(|(cursor, _)| cursor.is_some()), "{answered:?}");
+    assert_eq!(state(&answered.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
+    let replay =
+        frames(&door, "SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]}))
+            .await;
+    assert_eq!(replay, [asked, answered].concat());
+    door.aclose().await;
+    store.close().await;
+}
+
+host!(AskingTwiceHost, |ctx, turn| {
+    let start = ctx.batch.last().and_then(|message| message.parts.first()).is_some_and(|part| {
+        matches!(part, lk_agents_abi::a2a::client::MessagePart::TextPart { text, .. } if text == "start")
+    });
+    turn.progress("answering".into()).await;
+    let question = if start { "Your name?" } else { "Your city?" };
+    HandlerOutput { input_required: Some(question.into()), ..Default::default() }
+});
+
+/// A replay that reaches an answered question, while the task waits on a later one its stream
+/// does not hold yet, ends with the stored question, not the replayed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replay_ending_at_an_answered_question_sends_the_stored_one() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(AskingTwiceHost));
+    let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = asked[0].1["task"].clone();
+    // The answer's turn runs on a worker whose storage keeps no streams: the task's row asks the
+    // second question, its stream still ends at the first.
+    let env = lk_agents_net::env::ProcessEnv::current_runtime();
+    let local = Some(lk_agents_abi::storage::LocalStorageOptions {
+        directory: Some(store.dir.as_ref().unwrap().display().to_string()),
+        project_id: "default".into(),
+    });
+    use lk_agents_abi::storage::Storage as _;
+    let plain = Arc::new(
+        lk_agents_storage::storage::Namespace::new(&env, local, None, None, None, None, None, None)
+            .unwrap(),
+    );
+    let other = Door::new(&env, plain.clone(), config(), Arc::new(AskingTwiceHost), None).unwrap();
+    let answered = frames(&other, "SendStreamingMessage", json!({"message": {"messageId": "answer", "contextId": task["contextId"], "taskId": task["id"], "role": "ROLE_USER", "parts": [{"text": "Ada"}]}})).await;
+    let stored = answered.last().unwrap().1.clone();
+    assert_eq!(state(&stored), Some("TASK_STATE_INPUT_REQUIRED"));
+
+    let replay =
+        frames(&door, "SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]}))
+            .await;
+    let (kept, last) = replay.split_at(replay.len() - 1);
+    assert_eq!(kept, &asked[..]);
+    assert_eq!(last[0].0, None);
+    assert_eq!(
+        last[0].1["statusUpdate"]["status"]["message"]["messageId"],
+        stored["statusUpdate"]["status"]["message"]["messageId"]
+    );
+    other.aclose().await;
+    plain.aclose().await;
+    door.aclose().await;
+    store.close().await;
+}
+
+/// An answer to a question its task's stream does not hold keeps nothing and ends the stream
+/// there: the turn that asked it kept no events, and a later answer must not continue an earlier
+/// question across them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_to_a_question_the_stream_lacks_closes_it_at_the_gap() {
+    use lk_agents_abi::storage::Storage as _;
+    let (store, door, clock) = frozen(Arc::new(AskingTwiceHost)).await;
+    let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = asked[0].1["task"].clone();
+    let answer = |id: &str| json!({"message": {"messageId": id, "contextId": task["contextId"], "taskId": task["id"], "role": "ROLE_USER", "parts": [{"text": "Ada"}]}});
+    // The first answer's turn, on a worker that keeps no streams, asks the second question.
+    let mut env = lk_agents_net::env::ProcessEnv::current_runtime();
+    env.clock = clock.clone();
+    let local = Some(lk_agents_abi::storage::LocalStorageOptions {
+        directory: Some(store.dir.as_ref().unwrap().display().to_string()),
+        project_id: "default".into(),
+    });
+    let plain = Arc::new(
+        lk_agents_storage::storage::Namespace::new(&env, local, None, None, None, None, None, None)
+            .unwrap(),
+    );
+    let other = Door::new(&env, plain.clone(), config(), Arc::new(AskingTwiceHost), None).unwrap();
+    frames(&other, "SendStreamingMessage", answer("first")).await;
+
+    let second = frames_settled(&door, &clock, "SendStreamingMessage", answer("second")).await;
+    assert!(second.iter().all(|(cursor, _)| cursor.is_none()), "{second:?}");
+    let kept = store.namespace.task_streams().await.unwrap().unwrap();
+    let id = task["id"].as_str().unwrap();
+    let all = kept.read(id, lk_agents_storage::streams::START, false).await.unwrap();
+    assert!(all.closed, "the stream stayed open at the gap");
+    assert_eq!(all.records.len(), asked.len());
+    other.aclose().await;
+    plain.aclose().await;
+    door.aclose().await;
+    store.close().await;
+}
+
+/// A resent message is answered from its task without a turn, and its answer is not kept again:
+/// the stream of a task that waits on a question, still open, holds the original's events once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resent_message_does_not_write_its_task_stream_again() {
+    let store = Backend::streaming_store().await;
+    let door = door(&store, Arc::new(AskingHost));
+    let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    assert_eq!(state(&asked.last().unwrap().1), Some("TASK_STATE_INPUT_REQUIRED"));
+    let task = asked[0].1["task"].clone();
+    let resent = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "contextId": task["contextId"], "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    assert_eq!(resent[0].1["task"]["id"], task["id"]);
+    assert!(resent.iter().all(|(cursor, _)| cursor.is_none()), "{resent:?}");
+    let replay =
+        frames(&door, "SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]}))
+            .await;
+    assert_eq!(replay, asked);
+    door.aclose().await;
+    store.close().await;
+}
+
+/// A continuation keeps nothing on a stream that does not end at its question, as after a lost
+/// write whose close failed too, nor closes it: another answer's turn may be writing it. A replay
+/// stops at the gap, with the task's stored status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_continuation_does_not_append_across_an_open_gap() {
+    let (store, door, clock) = frozen(Arc::new(AskingHost)).await;
+    let asked = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "start", "role": "ROLE_USER", "parts": [{"text": "start"}]}})).await;
+    let task = asked[0].1["task"].clone();
+    let (id, context) = (task["id"].as_str().unwrap(), task["contextId"].as_str().unwrap());
+    // A record after the question stands for a stream that lost the question and stayed open.
+    let streams = store.namespace.task_streams().await.unwrap().unwrap();
+    let stray = json!({"task": task});
+    streams
+        .writer(id, context, shortuuid("prd_"))
+        .append(std::slice::from_ref(&stray), false)
+        .await
+        .unwrap();
+    let answered = frames(&door, "SendStreamingMessage", json!({"message": {"messageId": "answer", "contextId": context, "taskId": id, "role": "ROLE_USER", "parts": [{"text": "Ada"}]}})).await;
+    assert!(answered.iter().all(|(cursor, _)| cursor.is_none()), "{answered:?}");
+    assert_eq!(state(&answered.last().unwrap().1), Some("TASK_STATE_COMPLETED"));
+    let replay =
+        frames_settled(&door, &clock, "SubscribeToTask", json!({"id": id, "contextId": context}))
+            .await;
+    let (kept, last) = replay.split_at(replay.len() - 1);
+    assert_eq!(kept.len(), asked.len() + 1);
+    assert_eq!(kept[..asked.len()], asked[..]);
+    assert_eq!(kept[asked.len()].1, stray);
+    assert_eq!(last[0].0, None);
+    assert_eq!(state(&last[0].1), Some("TASK_STATE_COMPLETED"));
+    door.aclose().await;
+    store.close().await;
+}
+
+/// A batch kept while an append was in flight reaches an observer that reads, if slowly: it is
+/// sent as the observer makes room, never detached for arriving at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_batch_waits_for_a_slow_reader_instead_of_detaching_it() {
+    // On a clock that never moves, the reader is slow only in turns, never for `ROOM_WAIT`.
+    let (store, door, _clock) = frozen(Arc::new(BurstHost)).await;
+    let response = door
+        .dispatch(body("SendStreamingMessage", json!({"message": {"messageId": "go", "role": "ROLE_USER", "parts": [{"text": "go"}]}})), principal(true), None, None, None, None, None)
+        .await;
+    let mut results = Vec::new();
+    let read = async {
+        while let Some(frame) = response.next().await.unwrap() {
+            let envelope: JsonRpcResponse = serde_json::from_str(&frame.json).unwrap();
+            assert!(envelope.error.is_none(), "{:?}", envelope.error);
+            results.push(serde_json::to_value(envelope.result.unwrap()).unwrap());
+            // Slow: the writer fills the response while the reader stands aside.
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), read).await.expect("the response ends");
+    assert!(results.len() > 100);
+    assert_eq!(state(results.last().unwrap()), Some("TASK_STATE_COMPLETED"));
+    door.aclose().await;
+    store.close().await;
+}
+
+static LIVE_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+host!(GatedHost, |_ctx, turn| {
+    turn.progress("started".into()).await;
+    LIVE_GATE.acquire().await.unwrap().forget();
+    HandlerOutput { output: Some(json!("done")), ..Default::default() }
+});
+
+/// [`frames`], the clock moving along while the response is waited on, for one that waits out
+/// `SETTLE`. Its store's leases are long, so they are not outrun.
+async fn frames_settled(
+    door: &Door,
+    clock: &lk_agents_abi::VirtualClock,
+    method: &str,
+    params: Value,
+) -> Vec<(Option<String>, Value)> {
+    let response = frames(door, method, params);
+    tokio::pin!(response);
+    loop {
+        tokio::select! {
+            biased;
+            frames = &mut response => return frames,
+            () = tokio::task::yield_now() => clock.advance(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// A frame's cursor and result.
+fn frame_of(frame: &lk_agents_abi::a2a::door::DoorFrame) -> (Option<String>, Value) {
+    let cursor = frame.sse.lines().find_map(|line| line.strip_prefix("id: ")).map(str::to_owned);
+    let envelope: JsonRpcResponse = serde_json::from_str(&frame.json).unwrap();
+    (cursor, serde_json::to_value(envelope.result.unwrap()).unwrap())
+}
+
+/// A follow-up that joins a task another turn runs keeps nothing in that task's stream: the
+/// running turn is its only writer, and a replay reads exactly what that turn's caller got.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_follow_up_does_not_write_the_running_tasks_stream() {
+    let store = Backend::streaming_store().await;
+    let mut live = config();
+    live.options.policy = PolicySpec::All(Policy::Live);
+    let env = lk_agents_net::env::ProcessEnv::current_runtime();
+    let door = Door::new(&env, store.namespace.clone(), live, Arc::new(GatedHost), None).unwrap();
+    let first = door.dispatch(body("SendStreamingMessage", json!({"message": {"messageId": "first", "role": "ROLE_USER", "parts": [{"text": "go"}]}})), principal(true), None, None, None, None, None).await;
+    let mut sent = Vec::new();
+    while sent.len() < 2 {
+        sent.push(frame_of(&first.next().await.unwrap().unwrap()));
+    }
+    let task = sent[0].1["task"].clone();
+    let follow = door.dispatch(body("SendStreamingMessage", json!({"message": {"messageId": "follow", "contextId": task["contextId"], "taskId": task["id"], "role": "ROLE_USER", "parts": [{"text": "more"}]}})), principal(true), None, None, None, None, None).await;
+    // Joined: the follow-up's response has begun.
+    follow.next().await.unwrap().unwrap();
+    LIVE_GATE.add_permits(2);
+    while let Some(frame) = first.next().await.unwrap() {
+        sent.push(frame_of(&frame));
+    }
+    while follow.next().await.unwrap().is_some() {}
+    let replay =
+        frames(&door, "SubscribeToTask", json!({"id": task["id"], "contextId": task["contextId"]}))
+            .await;
+    assert_eq!(replay, sent);
     door.aclose().await;
     store.close().await;
 }

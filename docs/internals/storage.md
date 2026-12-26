@@ -577,6 +577,7 @@ storage failure is reported; it never causes a fallback to Cloud.
 ~/.livekit/agent-threads/default/
 ├─ lifecycle.lock
 ├─ registry.sqlite
+├─ streams.sqlite      # with durable streams: every thread's task streams
 └─ threads/
    ├─ AT_abc.sqlite
    └─ AT_def.sqlite
@@ -584,8 +585,10 @@ storage failure is reported; it never causes a fallback to Cloud.
 
 The registry holds thread metadata for lookup, listing and lifecycle operations.
 Each thread has one database file named `<thread_id>.sqlite`, containing all
-its partitions, history, saved application fields, tasks, inbox and journal. SQLite
-may create its own WAL and shared-memory sidecar files alongside these files.
+its partitions, history, saved application fields, tasks, inbox and journal. With
+durable streams on, the events of every thread's tasks are kept in the directory's
+`streams.sqlite` instead, beside the registry. SQLite may create its own WAL and
+shared-memory sidecar files alongside these files.
 
 The local backend mints `AT_` ids and creates the thread database when creating
 a thread. It validates ids before constructing paths; a supplied id is never
@@ -596,7 +599,9 @@ Separate processes on the same machine can share a directory and use the
 shared engine's database-backed leases and fences. Thread database operations
 hold a shared lock on `lifecycle.lock` and check registry visibility before
 accessing SQLite. Deletion takes the exclusive lock, waits for in-flight
-operations, removes the registry row and reclaims the files. Existing handles
+operations, removes the registry row and reclaims the files, then deletes the
+thread's task streams from `streams.sqlite` when the file exists, with streams on
+or not. Existing handles
 then fail with `NotFound`; expiry is checked on every operation as well. The
 lock file remains in place so all processes keep locking the same inode.
 Local disk storage provides
@@ -633,6 +638,7 @@ API, at one base URL derived from `LIVEKIT_URL`
 | the data plane, a WebSocket  | `/v0/agentstore/db`         |
 | threads, `ThreadService`     | `/v0/projects/p_/threads`   |
 | databases, `DatabaseService` | `/v0/projects/p_/databases` |
+| task streams, with durable streams on | `/v0/agentstore/streams` |
 
 `p_` is the project of the request's token. The worker mints its own tokens
 from the project's key and secret: the data plane takes a token for the one
@@ -642,6 +648,13 @@ databases services a short-lived one per request. HTTP requests carry it as
 `Authorization: Bearer`; the data plane carries it as `access_token` on
 the WebSocket upgrade, so a proxy admits the connection before the first
 frame, and again in its `Hello`.
+
+With durable streams on (`LIVEKIT_AGENT_DURABLE_STREAMS=1`), each A2A task's stream is
+`/v0/agentstore/streams/<task id>`; `LIVEKIT_AGENT_STREAMS_URL` replaces that collection's URL,
+to reach streams on another host. Each request carries a token minted for it, good for one
+hour, for the one stream: a reader's has read on it; a writer's also has write on it and on its
+thread, since the writer names the thread the stream belongs to and deleting the thread deletes
+the stream.
 
 The threads service owns lifecycle operations and expiry. Updates through
 `UpdateThread` move expiry according to `idle_ttl`; managed turn commits do not
@@ -711,9 +724,9 @@ A task row is the A2A `Task`: `id` is `task_id`, `contextId` the thread id,
 `message_id` is optional: it links the initiating incoming message for retry
 deduplication. Tasks initiated without an incoming message leave it `NULL`.
 `internal` holds framework transport metadata, including the pending question
-(`ask`), `deadline`, `parent`, durable references to the task's delivery
-streams, and `answered` when a handler answered the turn `Working`. The task id is minted by
-the framework, independent of any stream id. A row found `working` when a new run picks it up
+(`ask`), `deadline`, `parent`, and `answered` when a handler answered the turn `Working`.
+The task id is minted by the framework; with durable streams on, it is also the id of the
+task's stream, so the row keeps no reference to it. A row found `working` when a new run picks it up
 belonged to a worker that died, unless a handler answered it `Working`: no run holds that one.
 
 ## Journal

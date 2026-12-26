@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
+import os
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 import pytest
@@ -30,7 +31,17 @@ from livekit.agents.llm import ChatContext
 from livekit.agents.storage import AgentDBStorage, Storage, Thread
 from tests.fakes import FakeLLM, last_input
 
-from .drivers import ENDPOINT, Workers, answer, first_event, rpc, send, settled_task, stock_client
+from .drivers import (
+    ENDPOINT,
+    Workers,
+    answer,
+    endpoint_url,
+    first_event,
+    rpc,
+    send,
+    settled_task,
+    stock_client,
+)
 from .resources import RecordingService, finish_cleanup, serving
 
 COMPLETED = pb.TaskState.TASK_STATE_COMPLETED
@@ -323,7 +334,133 @@ async def test_another_server_lists_every_task_of_the_thread(
     assert [task.status.state for task in listed.tasks] == [COMPLETED, COMPLETED]
 
 
+DURABLE_STREAMS = "LIVEKIT_AGENT_DURABLE_STREAMS"
+
+
+@pytest.fixture
+def no_durable_streams(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Storages built after it keep no task streams, whatever the developer exported."""
+    monkeypatch.delenv(DURABLE_STREAMS, raising=False)
+
+
+@pytest.fixture
+def durable_streams(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Storages built after it keep tasks' durable streams. The AgentDB case needs a project
+    whose agentstore serves streams, which the developer states by exporting the variable."""
+    storage = request.node.callspec.params.get("thread_storage_worker")
+    if storage == "agentdb" and os.environ.get(DURABLE_STREAMS) != "1":
+        pytest.skip(f"export {DURABLE_STREAMS}=1 for a project whose agentstore serves streams")
+    monkeypatch.setenv(DURABLE_STREAMS, "1")
+
+
+async def sse(
+    http: httpx.AsyncClient, method: str, params: Mapping[str, object]
+) -> AsyncGenerator[tuple[str | None, dict[str, Any]], None]:
+    """Each event of a streaming call: its ``id:`` cursor, if any, and its JSON-RPC envelope. An
+    error answered before any event arrives as plain JSON, one envelope without a cursor."""
+    body = {"jsonrpc": "2.0", "id": method, "method": method, "params": params}
+    async with http.stream("POST", f"{endpoint_url(http)}/v1", json=body) as response:
+        if not response.headers["content-type"].startswith("text/event-stream"):
+            yield None, json.loads(await response.aread())
+            return
+        cursor: str | None = None
+        async for line in response.aiter_lines():
+            if line.startswith("id:"):
+                cursor = line[3:].strip()
+            elif line.startswith("data:"):
+                yield cursor, json.loads(line[5:])
+                cursor = None
+
+
+async def collect(
+    http: httpx.AsyncClient, method: str, params: Mapping[str, object]
+) -> list[tuple[str | None, dict[str, Any]]]:
+    return [event async for event in sse(http, method, params)]
+
+
+def results(events: list[tuple[str | None, dict[str, Any]]]) -> list[tuple[str | None, Any]]:
+    """Each event's cursor and result, without the envelope's request id."""
+    return [(cursor, envelope["result"]) for cursor, envelope in events]
+
+
+async def test_a_dropped_stream_resumes_on_another_server_from_its_cursor(
+    durable_streams: None,
+    two_servers: TwoServers,
+    thread_storages: tuple[Storage, Storage],
+) -> None:
+    """A caller drops A's stream after the progress update; B resumes from that cursor, waits for
+    the rest while the task runs, and ends at its terminal status. The resumed events are the
+    stream's, read from the start, after the cursor: none lost, none twice."""
+    halfway, finish = asyncio.Event(), asyncio.Event()
+
+    async def handler(ctx: A2ASessionContext) -> str:
+        await ctx.update("working on it")
+        await halfway.wait()
+        await ctx.update("halfway")
+        await finish.wait()
+        return "done"
+
+    http_a, http_b = await two_servers(handler)
+    ctx_id = (await thread_storages[0].threads.create_thread()).thread_id
+    message = {
+        "messageId": "m1",
+        "role": "ROLE_USER",
+        "parts": [{"text": "slow"}],
+        "contextId": ctx_id,
+    }
+    seen: list[tuple[str | None, dict[str, Any]]] = []
+    async with aclosing(sse(http_a, "SendStreamingMessage", {"message": message})) as events:
+        async for event in events:
+            seen.append(event)
+            if "statusUpdate" in event[1]["result"]:
+                break
+    task_id = str(seen[0][1]["result"]["task"]["id"])
+    cursor = seen[-1][0]
+    assert cursor is not None and all(c is not None for c, _ in seen)
+
+    params = {"id": task_id, "contextId": ctx_id, "offset": cursor}
+    rest: list[tuple[str | None, dict[str, Any]]] = []
+
+    async def follow() -> None:
+        async with aclosing(sse(http_b, "SubscribeToTask", params)) as events:
+            async for event in events:
+                rest.append(event)
+                # B reached the stream's end: what the task says from here, B follows live.
+                finish.set()
+
+    resumed = asyncio.create_task(follow())
+    halfway.set()
+    await asyncio.wait_for(resumed, 30)
+    replay = await collect(http_b, "SubscribeToTask", {"id": task_id, "contextId": ctx_id})
+
+    assert [c for c, _ in replay] == [f"{i:016d}" for i in range(1, len(replay) + 1)]
+    assert results(replay[: len(seen)]) == results(seen)
+    assert results(rest) == results(replay[len(seen) :])
+    assert rest[-1][1]["result"]["statusUpdate"]["status"]["state"] == "TASK_STATE_COMPLETED"
+
+
+async def test_a_bad_cursor_is_invalid_params(
+    durable_streams: None,
+    two_servers: TwoServers,
+    thread_storages: tuple[Storage, Storage],
+) -> None:
+    async def handler(ctx: A2ASessionContext) -> str:
+        return "done"
+
+    http_a, _ = await two_servers(handler)
+    ctx_id = (await thread_storages[0].threads.create_thread()).thread_id
+    task_id, stream = await first_event(http_a, ctx_id)
+    await stream.aclose()
+    await settled_task(http_a, task_id, ctx_id)
+
+    params = {"id": task_id, "contextId": ctx_id, "offset": "not-a-cursor"}
+    [(_, event)] = await collect(http_a, "SubscribeToTask", params)
+
+    assert event["error"]["code"] == -32602  # InvalidParams
+
+
 async def test_a_dropped_stream_leaves_the_task_to_get_task_not_resubscribe(
+    no_durable_streams: None,
     two_servers: TwoServers,
     thread_storages: tuple[Storage, Storage],
 ) -> None:

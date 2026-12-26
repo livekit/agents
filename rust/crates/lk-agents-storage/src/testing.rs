@@ -53,6 +53,39 @@ impl Store {
 }
 
 impl Backend {
+    /// A local store whose tasks keep durable streams.
+    pub async fn streaming_store() -> Store {
+        Self::streaming_store_with(&ProcessEnv::current_runtime()).await
+    }
+
+    /// [`streaming_store`](Self::streaming_store) on `env`, such as one on a virtual clock.
+    pub async fn streaming_store_with(env: &ProcessEnv) -> Store {
+        Self::streaming_store_leased(env, None).await
+    }
+
+    /// [`streaming_store_with`](Self::streaming_store_with) with partition leases of an hour,
+    /// renewed every 20 minutes: a test that moves its clock along does not outrun them.
+    pub async fn streaming_store_long_leased(env: &ProcessEnv) -> Store {
+        let hour = std::time::Duration::from_secs(3600);
+        Self::streaming_store_leased(env, Some((hour, hour / 3))).await
+    }
+
+    async fn streaming_store_leased(
+        env: &ProcessEnv,
+        lease: Option<(std::time::Duration, std::time::Duration)>,
+    ) -> Store {
+        let dir = std::env::temp_dir().join(shortuuid("lk-agents-storage-"));
+        let local = Some(lk_agents_abi::storage::LocalStorageOptions {
+            directory: Some(dir.display().to_string()),
+            project_id: "default".into(),
+        });
+        let (ttl, renew) = (lease.map(|l| l.0), lease.map(|l| l.1));
+        let namespace = Namespace::new(env, local, None, None, None, ttl, renew, None).unwrap();
+        let namespace = Arc::new(namespace.with_durable_streams());
+        let storage = namespace.storage().await.unwrap();
+        Store { namespace, storage, dir: Some(dir) }
+    }
+
     pub async fn store(self, lease: LeaseTiming) -> Store {
         let env = ProcessEnv::current_runtime();
         let (ttl, renew) = (Some(lease.ttl), Some(lease.renew_interval));
