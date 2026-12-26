@@ -106,7 +106,6 @@ pub enum VoiceEffect {
     /// Recognition checkpoints and accepted conversation without a corresponding speech.
     SaveConversation(Box<lk_agents_abi::voice::store::VoiceConversationProgress>),
     Outputs(crate::agent_session::Outputs),
-    Tap(crate::agent_session::SystemTap),
     SessionView(Arc<crate::agent_session::SessionView>),
     Closing,
     SttConversationItem {

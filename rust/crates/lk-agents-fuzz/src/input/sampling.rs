@@ -20,9 +20,6 @@ pub(super) fn transcript_timeout(s: &mut Sampler<'_>) -> Option<Millis> {
 pub(super) fn stt_flush(s: &mut Sampler<'_>) -> Option<Millis> {
     deadline(s, STT_FLUSH_MS)
 }
-pub(super) fn ivr_silence(s: &mut Sampler<'_>) -> Option<Millis> {
-    deadline(s, lk_agents_voice::ivr::IVR_MAX_SILENCE.as_millis() as u64)
-}
 pub(super) fn dtmf_timeout(s: &mut Sampler<'_>) -> Option<Millis> {
     deadline(s, DTMF_TIMEOUT_MS)
 }
