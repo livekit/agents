@@ -161,6 +161,7 @@ phonic = ["livekit-plugins-phonic>=1.9.7"]
 polyai = ["livekit-plugins-polyai>=1.9.7"]
 did = ["livekit-plugins-did>=1.9.7"]
 fonadalabs = ["livekit-plugins-fonadalabs>=1.9.7"]
+giggy = ["livekit-plugins-giggy>=1.9.6"]
 
 
 [project.urls]
