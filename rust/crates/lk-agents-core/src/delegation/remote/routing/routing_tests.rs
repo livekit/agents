@@ -425,6 +425,91 @@ fn transcript_tracks_accepted_versions_per_task_and_retries_undelivered_lines() 
 }
 
 #[test]
+fn a_matched_answer_keeps_its_presentation_when_older_lines_fill_the_window() {
+    use crate::a2a::caller_history::{CallerHistory, HistorySharing};
+    use crate::delegation::remote::transcript;
+    use lk_agents_abi::ChatItem;
+
+    let mut state = SessionSnapshot::new("session".into(), "execution".into(), "desk".into());
+    let first = message("city", Role::User, "From New York");
+    let history = CallerHistory::from_chat_items(
+        &[ChatItem::Message(first.clone())],
+        None,
+        &HistorySharing::default(),
+    )
+    .unwrap();
+    state.chat_history.push(first);
+    let mut start = send("start", "Find flights", None);
+    let RemoteInput::Prepare { request: A2ARequest::Send(request), .. } = &mut start else {
+        unreachable!()
+    };
+    request.message.parts.push(history.to_part().unwrap());
+    apply(&mut state, start);
+    apply(&mut state, RemoteInput::DispatchStarted { request_id: "start".into() });
+    let reference = observe(&mut state, question("confirm", "Book it?")).unwrap();
+    for i in 1..=8 {
+        state.chat_history.push(message(&i.to_string(), Role::User, "Earlier detail"));
+    }
+    state.chat_history.extend([
+        message("question", Role::Assistant, "Book the May 19 return?"),
+        message("answer", Role::User, "Yes"),
+        message("later", Role::Assistant, "Another topic"),
+    ]);
+    crate::session::input::apply(
+        &mut state,
+        vec![
+            SessionInputCommand::Presented {
+                requests: vec![reference.clone()],
+                message_id: "question".into(),
+            },
+            SessionInputCommand::Respond {
+                requests: vec![reference.clone()],
+                message_id: "answer".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let context = transcript::context(
+        &state,
+        REMOTE,
+        state.remote_agents.get(REMOTE),
+        Some("flight"),
+        Some(&reference),
+    );
+    assert_eq!(
+        context.transcript.iter().map(ChatItem::id).collect::<Vec<_>>(),
+        ["1", "2", "3", "4", "5", "6", "7", "question"]
+    );
+
+    let mut answer = send("reply", "Yes", Some(reference));
+    let RemoteInput::Prepare { request: A2ARequest::Send(request), .. } = &mut answer else {
+        unreachable!()
+    };
+    request.message.parts.push(CallerHistory::delegation_part(&context).unwrap());
+    let mut incoming = crate::a2a::Message::from_a2a(&request.message, 0., None).unwrap();
+    incoming.channel = crate::a2a::DELEGATION_CHANNEL.into();
+    let mut saved = Vec::new();
+    let notes = crate::a2a::caller_history::model_context(&[incoming], &mut saved);
+    assert!(notes[0].1.contains("Book the May 19 return?"));
+    assert_eq!(saved.last().unwrap().id, "7");
+
+    apply(&mut state, answer);
+    apply(&mut state, RemoteInput::DispatchStarted { request_id: "reply".into() });
+    apply(
+        &mut state,
+        RemoteInput::Response {
+            request_id: "reply".into(),
+            response: Box::new(A2AResponse::Stream(
+                serde_json::from_value(question("next", "Anything else?")).unwrap(),
+            )),
+        },
+    );
+    let next =
+        transcript::context(&state, REMOTE, state.remote_agents.get(REMOTE), Some("flight"), None);
+    assert_eq!(next.transcript.iter().map(ChatItem::id).collect::<Vec<_>>(), ["8", "later"]);
+}
+
+#[test]
 fn transcript_stops_before_the_matched_answer_and_skips_another_tasks_answer() {
     use crate::delegation::remote::transcript;
     let (mut state, reference) = reserved();

@@ -1,15 +1,20 @@
 //! Delegation shares recent dialogue. The business message and response claim stay intact.
 use crate::a2a::caller_history::{CallerHistory, MAX_CHARS, MAX_MESSAGES};
-use lk_agents_abi::delegation::remote::{A2AJournalPayload, A2ARequest, RemoteAgentState};
+use lk_agents_abi::delegation::remote::{
+    A2AJournalPayload, A2ARequest, InputRequest, RemoteAgentState,
+};
 use lk_agents_abi::session::{InputRequestRef, RemoteSendContext, snapshot::SessionSnapshot};
 use lk_agents_abi::{ChatItem, ChatMessage, Role};
 use std::collections::{BTreeMap, BTreeSet};
 
 const INITIAL_TURNS: usize = 2;
 
-fn human_id<'a>(remote: &'a RemoteAgentState, request: &InputRequestRef) -> Option<&'a str> {
+fn input_request<'a>(
+    remote: &'a RemoteAgentState,
+    request: &InputRequestRef,
+) -> Option<&'a InputRequest> {
     let (_, task, input) = request.remote()?;
-    remote.tasks.get(&task.task_id)?.input_requests.get(input)?.human_response_id.as_deref()
+    remote.tasks.get(&task.task_id)?.input_requests.get(input)
 }
 
 /// Use the immutable send that the peer acknowledged. A failed attempt cannot move the
@@ -30,10 +35,11 @@ fn delivered(remote: &RemoteAgentState, task: &str) -> BTreeMap<String, String> 
                     continue;
                 }
                 if let Some(reference) = &request.input_request
-                    && let Some(id) = human_id(remote, reference)
+                    && let Some(id) =
+                        input_request(remote, reference).and_then(|i| i.human_response_id.as_ref())
                     && let Some(text) = send.message.text()
                 {
-                    versions.entry(id.into()).or_insert_with(|| text.into());
+                    versions.entry(id.clone()).or_insert_with(|| text.into());
                 }
                 if let Ok(Some(history)) = CallerHistory::from_message(&send.message) {
                     for line in history.to_chat_items().iter().filter_map(ChatItem::as_message) {
@@ -60,15 +66,18 @@ pub fn context(
 ) -> RemoteSendContext {
     let mut result = RemoteSendContext {
         default_context: remote.and_then(|r| r.default_context_id.clone()),
-        transcript: Vec::new(),
+        ..Default::default()
     };
     let mut history = state.chat_history.as_slice();
+    let mut presentation = None;
     // A delayed send cannot carry anything said after the reserved answer. The answer
     // itself is already the message's primary text.
     if let Some(answer) = answer {
-        let Some(id) = remote.and_then(|r| human_id(r, answer)) else { return result };
+        let Some(input) = remote.and_then(|r| input_request(r, answer)) else { return result };
+        let Some(id) = input.human_response_id.as_deref() else { return result };
         let Some(index) = history.iter().position(|m| m.id == id) else { return result };
         history = &history[..index];
+        presentation = input.presented_message_id.as_deref();
     }
     let previous = remote.zip(task).map(|(r, t)| delivered(r, t)).unwrap_or_default();
     let mut elsewhere = BTreeSet::new();
@@ -93,11 +102,47 @@ pub fn context(
     }
     // The first shared line bounds the task's history. A later acknowledgement
     // (including an exact answer) can leave earlier lines unsent.
-    result.transcript = match history.iter().position(|m| previous.contains_key(&m.id)) {
+    let start = history.iter().position(|m| previous.contains_key(&m.id));
+    result.transcript = match start {
         Some(start) => follow_up(&history[start..], &previous, &elsewhere),
         None => recent(history.iter().rev(), &elsewhere),
     };
+    if let Some(id) = presentation
+        && !elsewhere.contains(id)
+        && !result.transcript.iter().any(|line| line.id() == id)
+        && let Some(index) = history.iter().position(|m| m.id == id && m.role == Role::Assistant)
+    {
+        include_presentation(&mut result, history, index, start.is_some());
+    }
     result
+}
+
+/// Keep the exact words the caller answered even when older dialogue fills the send.
+/// Make room at the low-priority end, without advancing the task past deferred lines.
+fn include_presentation(
+    result: &mut RemoteSendContext,
+    history: &[ChatMessage],
+    index: usize,
+    oldest_first: bool,
+) {
+    let question = &history[index];
+    let Some(text) = question.raw_text_content().filter(|s| !s.trim().is_empty()) else { return };
+    let len = text.chars().count();
+    if len > MAX_CHARS {
+        return;
+    }
+    let lines = &mut result.transcript;
+    let chars = |line: &ChatItem| {
+        line.as_message().and_then(ChatMessage::raw_text_content).map_or(0, |s| s.chars().count())
+    };
+    let mut total = len + lines.iter().map(chars).sum::<usize>();
+    while lines.len() >= MAX_MESSAGES || total > MAX_CHARS {
+        let drop = if oldest_first { lines.len() - 1 } else { 0 };
+        total -= chars(&lines.remove(drop));
+    }
+    let at = lines.partition_point(|line| history[..index].iter().any(|m| m.id == line.id()));
+    lines.insert(at, ChatItem::Message(question.clone()));
+    result.answer_context_id = Some(question.id.clone());
 }
 
 /// Deliver unsent lines oldest first. Only lines in an acknowledged payload
@@ -152,6 +197,12 @@ fn recent<'a>(
         let Some(text) = message.raw_text_content().filter(|s| !s.trim().is_empty()) else {
             continue;
         };
+        let len = text.chars().count();
+        if message.role == Role::Assistant && len > MAX_CHARS {
+            // The reply separates speech turns even though it can never fit.
+            in_speech = false;
+            continue;
+        }
         if remaining == 0 {
             break;
         }
@@ -170,7 +221,7 @@ fn recent<'a>(
         }
         in_speech = speech;
         if !elsewhere.contains(message.id.as_str()) {
-            let Some(left) = chars.checked_sub(text.chars().count()) else { break };
+            let Some(left) = chars.checked_sub(len) else { break };
             chars = left;
             result.push(ChatItem::Message(message.clone()));
         }
@@ -226,6 +277,60 @@ mod tests {
             follow_up(&lines, &previous, &BTreeSet::new()),
             [ChatItem::Message(lines[2].clone())]
         );
+    }
+
+    #[test]
+    fn a_question_can_displace_multiple_lines_but_cannot_be_truncated() {
+        let line = |id: &str, text: &str| {
+            ChatMessage::text(id, Role::Assistant, text, std::time::UNIX_EPOCH)
+        };
+        let history = [
+            line("first", "a"),
+            line("second", "b"),
+            line("third", "c"),
+            line("question", &"é".repeat(MAX_CHARS - 1)),
+            line("oversized", &"é".repeat(MAX_CHARS + 1)),
+        ];
+        let mut context = RemoteSendContext {
+            transcript: history[..3].iter().cloned().map(ChatItem::Message).collect(),
+            ..Default::default()
+        };
+        include_presentation(&mut context, &history, 4, true);
+        assert_eq!(context.transcript.len(), 3);
+        assert_eq!(context.answer_context_id, None);
+        include_presentation(&mut context, &history, 3, true);
+        assert_eq!(
+            context.transcript.iter().map(ChatItem::id).collect::<Vec<_>>(),
+            ["first", "question"]
+        );
+        assert_eq!(context.answer_context_id.as_deref(), Some("question"));
+    }
+
+    #[test]
+    fn oversized_frontend_replies_separate_speech_without_taking_a_slot() {
+        let mut history = Vec::new();
+        for id in ["old", "from", "to"] {
+            let mut speech = ChatMessage::text(id, Role::User, id, std::time::UNIX_EPOCH);
+            speech.transcript_confidence = Some(0.8);
+            history.push(ChatItem::Message(speech));
+            history.push(ChatItem::Message(ChatMessage::text(
+                format!("reply-{id}"),
+                Role::Assistant,
+                "é".repeat(MAX_CHARS + 1),
+                std::time::UNIX_EPOCH,
+            )));
+        }
+        assert_eq!(initial(&history), [history[2].clone(), history[4].clone()]);
+        history.pop();
+        for i in 2..MAX_MESSAGES {
+            let mut fragment =
+                ChatMessage::text(i.to_string(), Role::User, "more", std::time::UNIX_EPOCH);
+            fragment.transcript_confidence = Some(0.8);
+            history.push(ChatItem::Message(fragment));
+        }
+        let selected = initial(&history);
+        assert_eq!(selected.len(), MAX_MESSAGES);
+        assert_eq!(selected[0].id(), "from");
     }
 
     #[test]

@@ -19,7 +19,7 @@ impl Delegation {
     ) -> Result<Option<Owned<Reply>>, AgentClientError> {
         let identity = self.interaction.0.lock().policy.snapshot();
         let input = identity.input_request;
-        let context =
+        let mut context =
             self.send_context(identity.pending_task_id.as_deref(), input.as_ref()).await?;
         let message = self.interaction.message(
             arguments,
@@ -27,9 +27,9 @@ impl Delegation {
             self.client.offers_extension(),
             &[],
             self.request.shared.clone(),
-            context.default_context,
+            context.default_context.take(),
         )?;
-        self.send(message, None, input, context.transcript).await
+        self.send(message, None, input, context).await
     }
 
     async fn send_context(
@@ -56,18 +56,15 @@ impl Delegation {
         message: Message,
         origin: Option<lk_agents_abi::session::ToolCallRef>,
         input_request: Option<lk_agents_abi::session::InputRequestRef>,
-        transcript: Vec<ChatItem>,
+        context: lk_agents_abi::session::RemoteSendContext,
     ) -> Result<Option<Owned<Reply>>, AgentClientError> {
         let message = MessageInput::Message(Box::new(message));
         let mut message = lk_agents_net::a2a_client::host::message_to_wire(message)?;
         if self.request.history.is_some()
             && self.client.offers_extension()
-            && !transcript.is_empty()
+            && !context.transcript.is_empty()
         {
-            let history =
-                CallerHistory::from_chat_items(&transcript, None, &HistorySharing::default())
-                    .map_err(protocol)?;
-            message.parts.push(history.to_part().map_err(protocol)?);
+            message.parts.push(CallerHistory::delegation_part(&context).map_err(protocol)?);
         }
         // Only a refused continuation may restart. A matched answer belongs to its task.
         let follow_up = message.task_id.is_some() && input_request.is_none();
@@ -173,8 +170,7 @@ impl Delegation {
                     .await
                 {
                     Ok(context) => {
-                        self.send(message, command.origin, input.input_request, context.transcript)
-                            .await
+                        self.send(message, command.origin, input.input_request, context).await
                     }
                     Err(error) => Err(error),
                 }

@@ -25,6 +25,8 @@ extension negotiation. Unflagged working text is status, not an announcement req
 """
 KIND_DELEGATION: Final = "delegation"
 KIND_CHAT_CTX: Final = "chat_ctx"
+ANSWER_CONTEXT_ID: Final = "https://livekit.io/a2a/ext/agents/v1/answerContextId"
+"""The frontend line included for this answer outside the normal transcript window."""
 ANSWER_ARTIFACT_NAME: Final = "answer"
 PARTITION_CHAIN_KEY: Final = "https://livekit.io/a2a/ext/agents/v1/partitionChain"
 """Active delegation ancestors, used to reject re-entry into their owned partitions."""

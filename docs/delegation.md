@@ -319,12 +319,15 @@ Other A2A peers receive the usual business payload.
   go again. If a send fails or the window fills, the remaining lines stay eligible
   for the next follow-up while they remain in session history.
 - A matched answer stays the exact message text. The transcript stops before that
-  answer. This lets the backend see how the frontend asked a question while the
-  caller's “Yes” stays separate. The framework excludes questions presented only
-  for other tasks and answers reserved for them.
+  answer. The frontend question it answers takes priority if it fits as a whole.
+  If the question arrives ahead of older dialogue, the backend shows it with this
+  answer only. The deferred lines remain eligible for the next follow-up.
+  The framework excludes questions presented only for other tasks and answers
+  reserved for them.
 - Each send includes at most eight messages and 4,096 characters across both
-  speakers. The framework never truncates a line. It excludes instructions,
-  tool calls, tool results and media. Dialogue can still include unrelated details.
+  speakers. The framework never truncates a line. A frontend reply longer than
+  the entire limit separates speech turns but uses no space. The framework excludes
+  instructions, tool calls, tool results and media. Dialogue can still include unrelated details.
   Disable sharing for peers that should receive only the request or answer.
 
 The [conversation data part](protocol/a2a.md#conversation-data-part) is available as
