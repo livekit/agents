@@ -346,6 +346,34 @@ async def test_emoji_filter():
     assert await _outputs(filter_emoji, EMOJI_INPUT) == {EMOJI_EXPECTED_OUTPUT}
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\u0dc1\u0dca\u200d\u0dbb\u0dd3 \u0dbd\u0d82\u0d9a\u0dcf",  # Sinhala: Sri Lanka
+        "\u0d05\u0d35\u0d28\u0d4d\u200d",  # Malayalam: he
+        "\u09b0\u200d\u09cd\u09af\u09be\u09ae",  # Bengali: RAM
+    ],
+)
+async def test_emoji_filter_keeps_joiners_in_words(text: str):
+    assert await _outputs(filter_emoji, text) == {text}
+    family = "\U0001f468\u200d\U0001f469\u200d\U0001f467"
+    on_fire = "\u2764\ufe0f\u200d\U0001f525"
+    assert await _outputs(filter_emoji, f"{family}{text} {on_fire} {text}") == {f"{text}  {text}"}
+
+
+async def test_emoji_filter_joiner_after_empty_chunk():
+    async def _chunks():
+        for chunk in ("\U0001f468", "", "\u200d", "\U0001f4bb ok"):
+            yield chunk
+
+    assert await _collect(filter_emoji(_chunks())) == " ok"
+
+
+@pytest.mark.parametrize("text", ["\u2764\ufe0e\u200d\U0001f525 x", "\ufe0f\u20e3\u200d x"])
+async def test_emoji_filter_joiner_after_modifier(text: str):
+    assert await _outputs(filter_emoji, text) == {" x"}
+
+
 # --- text_transforms.replace ---
 
 
