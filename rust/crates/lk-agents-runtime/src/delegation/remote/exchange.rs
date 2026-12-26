@@ -146,7 +146,7 @@ impl Delegation {
             }
             Ok(None) => {
                 command.done.resolve(Ok(()));
-                Ok(Some(forwarded()))
+                Ok(Some(settled(facts::FORWARDED)))
             }
             Err(error) => {
                 command.done.resolve(Err(error));
@@ -238,7 +238,7 @@ impl Delegation {
             {
                 Ok(followed) => {
                     *reply = self.claim_reply(followed).await?;
-                    return Ok(reply.is_none().then(forwarded));
+                    return Ok(reply.is_none().then(|| settled(facts::TRACKED)));
                 }
                 Err(failure) => loss = ObservationLoss::resubscribe_failed(task, &failure),
             }

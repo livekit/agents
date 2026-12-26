@@ -16,7 +16,7 @@ use lk_agents_abi::llm::tool_executor::ToolOutcome;
 use lk_agents_abi::{ApiConnectOptions, ChatItem, FunctionCall, HOST_TEARDOWN_TIMEOUT};
 use lk_agents_core::a2a::caller_history::{CallerHistory, HistorySharing};
 use lk_agents_core::delegation::remote::{
-    DelegationUpdate, InteractionId, RemoteInteraction as Policy, retained,
+    DelegationUpdate, InteractionId, RemoteInteraction as Policy, facts, retained,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -363,8 +363,12 @@ struct Delegation {
 }
 
 enum Prepared {
-    Forwarded,
-    Message { arguments: Value, structured: bool },
+    /// Nothing is left to run; the call reads this fact.
+    Settled(&'static str),
+    Message {
+        arguments: Value,
+        structured: bool,
+    },
 }
 
 enum Next {
@@ -377,10 +381,10 @@ fn cancelled() -> RemoteEvent {
     RemoteEvent::Outcome { outcome: ToolOutcome::Cancelled }
 }
 
-fn forwarded() -> RemoteEvent {
+fn settled(fact: &'static str) -> RemoteEvent {
     RemoteEvent::Outcome {
         outcome: ToolOutcome::Value {
-            text: "This request is already tracked by the existing remote task; progress, questions and result arrive through its original call.".into(),
+            text: fact.into(),
             reply_required: true,
             verbatim: false,
             more: None,
@@ -456,7 +460,7 @@ impl Delegation {
                 (Some(target), Some(request), false)
             }
             CallAdmission::Skip(_) | CallAdmission::AlreadyForwarded { .. } => {
-                return Ok(Some(Prepared::Forwarded));
+                return Ok(Some(Prepared::Settled(facts::TRACKED)));
             }
         };
         if let Some(driver) = admitted.driver
@@ -469,7 +473,7 @@ impl Delegation {
                     self.request.origin.clone(),
                 )
                 .await?;
-            return Ok(Some(Prepared::Forwarded));
+            return Ok(Some(Prepared::Settled(facts::FORWARDED)));
         }
         self.response_claim = admitted.response_claim;
         let mut state = self.interaction.0.lock();
@@ -545,7 +549,7 @@ impl Delegation {
                 () = stop.cancelled() => return Ok(cancelled()),
             };
             if forwarded {
-                return Ok(self::forwarded());
+                return Ok(settled(facts::TRACKED));
             }
         }
         let prepared = if recovery.is_none() {
@@ -561,8 +565,8 @@ impl Delegation {
         } else {
             None
         };
-        if let Some(Prepared::Forwarded) = prepared {
-            return Ok(forwarded());
+        if let Some(Prepared::Settled(fact)) = prepared {
+            return Ok(settled(fact));
         }
         if stop.is_cancelled() {
             return Ok(cancelled());
@@ -601,7 +605,7 @@ impl Delegation {
                     .await?;
                 *reply = self.claim_reply(resumed).await?;
                 if reply.is_none() {
-                    return Ok(forwarded());
+                    return Ok(settled(facts::FORWARDED));
                 }
                 None
             }
@@ -663,7 +667,7 @@ impl Delegation {
                     }
                 }
                 if reply.is_none() && accepted {
-                    return Ok(forwarded());
+                    return Ok(settled(facts::FORWARDED));
                 }
                 None
             }
@@ -676,10 +680,8 @@ impl Delegation {
                 .map(|reply| reply.task_id.clone())
                 .filter(|id| !id.is_empty())
                 .or_else(|| self.interaction.0.lock().policy.snapshot().pending_task_id);
-            let request =
-                lk_agents_core::delegation::remote::facts::request_summary(&self.request.arguments);
-            let fact =
-                lk_agents_core::delegation::remote::facts::running(task_id.as_deref(), &request);
+            let request = facts::request_summary(&self.request.arguments);
+            let fact = facts::running(task_id.as_deref(), &request);
             self.request
                 .host
                 .delegated(&self.request.cx, &self.request.context, fact)
@@ -740,7 +742,7 @@ impl Delegation {
                         .await?
                     {
                         driver.reconcile().await;
-                        return Ok(forwarded());
+                        return Ok(settled(facts::TRACKED));
                     }
                     let task =
                         lk_agents_core::a2a::rpc::TaskRef { id: task_id, context_id: thread_id };
@@ -752,7 +754,7 @@ impl Delegation {
                         .map_err(AgentClientError::from)?;
                     *reply = self.claim_reply(followed).await?;
                     if reply.is_none() {
-                        return Ok(forwarded());
+                        return Ok(settled(facts::TRACKED));
                     }
                 }
                 RemoteEvent::InputRequired { question, verbatim_full, input_request, .. }

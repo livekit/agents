@@ -963,7 +963,8 @@ async def test_a_working_task_correction_keeps_the_original_call_as_the_only_res
         accepted = [item for item in outputs if "Confirmed" in item.output]
         assert len(accepted) == 1 and accepted[0].id == f"{original.id}_out"
         correction = next(item for item in outputs if item.id == f"{calls[1].id}_out")
-        assert not correction.is_error and "already tracked" in correction.output
+        assert not correction.is_error
+        assert correction.output == "Follow-up forwarded to the existing task."
         saved = await store.load_session()
         remote = saved.remote_agents[peer.url]
         assert sum(event.kind == "request_recorded" for event in remote.events) == 2
@@ -1027,6 +1028,26 @@ async def test_a_call_that_running_work_covers_sends_nothing(peer: Peer) -> None
         covered = call_outputs(session)[1]
         assert not covered.is_error and "already tracked" in covered.output
         assert peer.methods == ["SendStreamingMessage"]
+
+
+async def test_a_follow_up_refused_because_its_task_just_ended_fails_alone(
+    peer: Peer,
+) -> None:
+    """The refused follow-up is sent once, and the original call reads the task's result."""
+    peer.hold = True
+    peer.refuses = lambda message: "taskId" in message
+    async with travel_desk(peer, "continue", "remote-task") as session:
+        first = {"contextId": "remote-context"}
+        [ended] = travel_task(first, "remote-task", "Booked for Friday", completed=True)
+        peer.task_snapshot = ended["task"]
+        await session.generate_reply(user_input="Actually Saturday")
+        await until(lambda: len(call_outputs(session)) == 2, "the refused call never ended")
+        await until(
+            lambda: "Booked for Friday" in call_outputs(session)[0].output,
+            "the result never arrived",
+        )
+        assert call_outputs(session)[1].is_error
+        assert peer.methods == ["SendStreamingMessage", "SendStreamingMessage", "GetTask"]
 
 
 async def test_a_forwarded_voice_answer_is_not_reasked_when_the_agent_returns(peer: Peer) -> None:
@@ -1196,7 +1217,7 @@ async def test_a_new_request_merged_into_an_idle_task_resolves_only_its_original
         final = [item for item in outputs if "Flight and hotel confirmed" in item.output]
         assert len(final) == 1 and final[0].id == f"{original.id}_out"
         merged = next(item for item in outputs if item.id == f"{calls[1].id}_out")
-        assert not merged.is_error and "already tracked" in merged.output
+        assert not merged.is_error and "Follow-up forwarded" in merged.output
         assert peer.methods.count("SendStreamingMessage") == 2, "business input was resent"
         assert peer.methods.count("GetTask") == 1, "the sole owner reconciles the merged task"
         assert "SubscribeToTask" not in peer.methods
