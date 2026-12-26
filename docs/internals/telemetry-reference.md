@@ -15,7 +15,8 @@ conventions live in the attributes, the span kind and the metrics.
 
 | Work | Span | `gen_ai.operation.name` | Attributes | Metrics |
 | --- | --- | --- | --- | --- |
-| LLM request | `llm_request` (kind `CLIENT`) | `chat` | `gen_ai.provider.name`, `gen_ai.request.model` and request parameters, `gen_ai.response.model`, `gen_ai.response.id`, `gen_ai.response.finish_reasons`, `gen_ai.usage.*`, `gen_ai.response.time_to_first_chunk`; with message capture `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`, `gen_ai.tool.definitions` | `gen_ai.client.inference.usage.input_tokens`, `gen_ai.client.inference.usage.output_tokens`, `gen_ai.client.operation.duration` |
+| LLM request | `llm_request` (kind `CLIENT`) | `chat` | `gen_ai.provider.name`, `gen_ai.request.model` and request parameters, `gen_ai.response.model`, `gen_ai.response.id`, `gen_ai.response.finish_reasons`, `gen_ai.usage.*`, `gen_ai.response.time_to_first_chunk`; with message capture `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`, `gen_ai.tool.definitions` | `gen_ai.client.token.usage` | histogram | `{token}` | `G`, `gen_ai.token.type` (`input`, `output`) | each nonzero LLM or realtime response total |
+| `gen_ai.client.inference.usage.input_tokens`, `gen_ai.client.inference.usage.output_tokens`, `gen_ai.client.operation.duration` |
 | Realtime model turn | `realtime_inference` (kind `CLIENT`) | `generate_content` | as an LLM request, with audio and text token splits | as an LLM request |
 | Tool call | `function_tool` | `execute_tool` | `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.tool.type`, `gen_ai.tool.description`; with message capture `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result` | `gen_ai.execute_tool.duration` |
 | Agent turn | `agent_turn` | `invoke_agent` | `gen_ai.agent.name`, `gen_ai.conversation.id` | `gen_ai.invoke_agent.duration` |
@@ -188,7 +189,7 @@ job's receipt (backdated) to the end of shutdown.
 | `lk.job_id` | string | start |
 | `lk.agent_name` | string | start, may be empty |
 | `lk.pii.room_name` | string | start |
-| `lk.room_id` (shared key; was `lk.room_sid`) | string | start |
+| `lk.room_id` (also `lk.room_sid`) | string | start |
 | `lk.dispatch_id`, `lk.job.worker_id`, `lk.job.agent_id` | string | start |
 | `lk.job.accept_latency`, `lk.job.assignment_latency`, `lk.job.launch_latency`, `lk.job.entrypoint_latency`, `lk.job.dispatch_latency` | double, s | start, each when both of its timestamps are known |
 
@@ -198,15 +199,15 @@ Events, each with its own timestamp and no attributes: `job_received`,
 
 | Span | Parent | Keys |
 | --- | --- | --- |
-| `job_shutdown` | `job_entrypoint` | `lk.shutdown.reason` (string, the first reason given), `lk.shutdown.cause` (`application`, `simulation_completed`, `session_closed`, `room_disconnected`, `entrypoint_crashed`, `process_shutdown`; the application's end wins over the session close it causes) |
+| `job_shutdown` | `job_entrypoint` | `lk.shutdown.reason` (string, the first reason given), `lk.shutdown.cause` (`application`, `simulation_completed`, `session_closed`, `room_disconnected`, `entrypoint_crashed`, `process_shutdown`; the application's end wins over the session close it causes), `lk.shutdown.user_initiated` (true only for `application`) |
 | `on_session_end` | `job_shutdown` | `lk.callback.name` (string); only when a callback is registered |
 | `session_end_upload` | `job_shutdown` | none |
 | `room_disconnect` | `job_shutdown` | none |
 | `shutdown_callback` | `job_shutdown` | `lk.callback.name`; one per application callback |
 | `room_connect` | `session_start`, else `job_entrypoint` | `lk.pii.room_name`, `lk.room_id`, `lk.room.auto_subscribe` (`subscribe_all`, `subscribe_none`, `audio_only`, `video_only`), `lk.room.e2ee` (bool); after connecting `lk.participant_id`, `lk.pii.participant_identity`, `lk.room.remote_participant_count` (int) |
 | `wait_for_participant` | `session_start`, else `job_entrypoint` | `lk.room_io.participant_filter` (bool); when found, the participant attributes |
-| `wait_for_audio_track` | `session_start`, else `agent_session` | `lk.pii.participant_identity`; `lk.first_frame_delay` (s) at the first frame; events `track_subscribed` (`lk.track_id`, `lk.track_source`), `pre_connect_audio` (`lk.pre_connect_audio.duration`), `first_frame` |
-| `publish_audio_output` | `session_start` | `lk.track_id` (shared key; was `lk.track_sid`) after publishing |
+| `wait_for_audio_track` | `session_start`, else `agent_session` | `lk.pii.participant_identity`; `lk.first_frame_delay` (s) at the first frame; events `track_subscribed` (`lk.track_id`, `lk.track_sid`, `lk.track_source`), `pre_connect_audio` (`lk.pre_connect_audio.duration`), `first_frame` |
+| `publish_audio_output` | `session_start` | `lk.track_id` (also `lk.track_sid`) after publishing |
 
 The participant attributes are `lk.participant_id`, `lk.pii.participant_identity`
 and `lk.participant_kind` (`PARTICIPANT_KIND_*`).
@@ -220,6 +221,7 @@ and `lk.participant_kind` (`PARTICIPANT_KIND_*`).
 | `lk.agent_label` | string | start: the first agent |
 | `gen_ai.operation.name` = `invoke_workflow`, `gen_ai.workflow.name` = `agent_session` | string | start |
 | `lk.pii.room_name`, `lk.job_id`, `lk.agent_name`, `lk.room_id`, `lk.dispatch_id`, `lk.job.worker_id`, `lk.job.agent_id` | string | start, in a job |
+| `lk.sip.*` | string | every linked SIP participant attribute under `sip.*` except `sip.phoneNumber`, including custom headers |
 | `lk.pii.sip.phoneNumber` | string | when a SIP participant is linked |
 | `lk.blocking.count` (int), `lk.blocking.total_duration`, `lk.blocking.max_duration` (s) | | updated on each event-loop stall |
 
@@ -232,7 +234,7 @@ and `user_state_changed` (`lk.old_state`, `lk.new_state`),
 | Span | Parent | Keys |
 | --- | --- | --- |
 | `session_start` | `agent_session` | none |
-| `session_close` | `agent_session` | `lk.close_reason` (`error`, `job_shutdown`, `participant_disconnected`, `user_initiated`, `task_completed`), `lk.close.drain` (bool), `exception.type` (the close error's type) when closed by an error |
+| `session_close` | `agent_session` | `lk.close_reason` (`error`, `job_shutdown`, `participant_disconnected`, `user_initiated`, `task_completed`), `lk.close.drain` (bool), `exception.type` (the close error's type) when closed by an error, `lk.session_usage` (flat JSON usage rows at close) |
 | `update_agent` | `agent_session` | `lk.previous_agent_label`, `lk.agent_label` |
 | `start_agent_activity` | `session_start` or `update_agent` | `lk.agent_label`; `gen_ai.operation.name` = `create_agent`, `gen_ai.agent.name`, `gen_ai.provider.name`, `gen_ai.request.model` (the agent's LLM) |
 | `setup_toolsets` | `start_agent_activity` | none |
@@ -250,10 +252,10 @@ and `user_state_changed` (`lk.old_state`, `lk.new_state`),
 
 | Span | Keys |
 | --- | --- |
-| `user_turn` | start: `lk.user_turn.origin`, participant attributes, `gen_ai.request.model` and `gen_ai.provider.name` (the STT); end: `lk.user_turn.outcome`, `lk.pii.user_transcript`, `lk.transcript_confidence` (double), `lk.transcription_delay` and `lk.end_of_turn_delay` (s, `0` when unmeasured), `lk.provider_request_ids` (string array), `lk.stt.events` (JSON: `received_at`, `type`, `transcript_length` per event), `lk.eou.resume_count` (int, when > 0) |
+| `user_turn` | start: `lk.user_turn.origin`, participant attributes, `gen_ai.request.model` and `gen_ai.provider.name` (the STT); end: `lk.user_turn.start_estimated` (true for a realtime transcript that opens the turn without an onset), `lk.user_turn.outcome`, `lk.pii.user_transcript`, `lk.transcript_confidence` (double), `lk.transcription_delay` and `lk.end_of_turn_delay` (s, `0` when unmeasured), `lk.provider_request_ids` (string array), `lk.stt.events` (JSON: `received_at`, `type`, `transcript_length` per event), `lk.eou.resume_count` (int, when > 0) |
 | `user_speaking` | participant attributes; `lk.is_interruption` (string `"true"`/`"false"`, every verdict, `"false"` at overlap end when unset), `lk.interruption.probability` (double), `lk.interruption.total_duration`, `lk.interruption.prediction_duration`, `lk.interruption.detection_delay` (s) |
 | `eou_wait` | `lk.eou.source`, `lk.eou.endpointing_delay` (s) at start and on re-arm; at end `lk.eou.outcome` (`committed`, `user_resumed`, `dropped`), `lk.eou.wait_duration` (s), `lk.eou.rearm_count`, `lk.eou.not_committed_count` (int); events `rearmed` (`lk.eou.source`), `user_resumed` |
-| `eou_detection` | after the prediction: `lk.pii.chat_ctx` (JSON), `lk.eou.endpointing_delay`, `lk.eou.language`, `lk.eou.source`, `lk.eou.from_cache` (bool), `lk.eou.probability`, `lk.eou.unlikely_threshold` (when known), `lk.eou.detection_delay` (s, streaming detectors); event `superseded` (`lk.eou.outcome`) |
+| `eou_detection` | `lk.eou.provider` and `lk.eou.model` when known. After the prediction: `lk.pii.chat_ctx` (JSON), `lk.eou.endpointing_delay`, `lk.eou.language`, `lk.eou.source`, `lk.eou.from_cache` (bool), `lk.eou.probability`, `lk.eou.unlikely_threshold` (when known), `lk.eou.detection_delay` (s, streaming detectors); event `superseded` (`lk.eou.outcome`) |
 | `on_user_turn_completed` | `lk.agent_label`; event `stop_response` |
 
 ### Agent turn
@@ -281,7 +283,7 @@ step's start, `preemptive_generation_discarded` (`lk.speech_id`).
 | Span | Parent | Keys |
 | --- | --- | --- |
 | `agent_speaking` | `agent_turn` (direct child) | participant attributes |
-| `llm_node` | `agent_turn` | the callback, the same keys whatever it is: start: `lk.pii.chat_ctx` (JSON), `lk.function_tools`, `lk.provider_tools`, `lk.tool_sets` (string arrays), `lk.input.delta`, `lk.input.base_span_id`, `lk.input.dropped_from_base` with input deltas; end: `lk.pii.response.text`, `lk.pii.response.function_calls` (JSON), `lk.response.ttft` (s, measured at the node). No model or provider: those are its `llm_request`'s. The request is a child only where one is made: the default pipeline's, or the one `session.default.llm_node` makes for an override that runs it (under the span current there); an override making its own output has none |
+| `llm_node` | `agent_turn` | the callback, the same keys whatever it is: start: `lk.pii.chat_ctx` (JSON), `lk.function_tools`, `lk.provider_tools`, `lk.tool_sets` (string arrays); end: `lk.pii.response.text`, `lk.pii.response.function_calls` (JSON), `lk.response.ttft` (s, measured at the node). No model or provider: those are its `llm_request`'s. The request is a child only where one is made: the default pipeline's, or the one `session.default.llm_node` makes for an override that runs it (under the span current there); an override making its own output has none |
 | `llm_request` (kind `CLIENT`) | current | below |
 | `llm_request_run` | `llm_request` | `gen_ai.provider.name`, `gen_ai.request.model`, `lk.retry_count` (int); `lk.provider_request_ids` at the attempt's end |
 | `llm_fallback_adapter` | current | `gen_ai.provider.name`, `gen_ai.request.model` (next instance), `gen_ai.request.stream`, `gen_ai.output.type`, `lk.retry_count`; on success `lk.fallback.label`, `lk.fallback.index` (int), `gen_ai.response.model`, `gen_ai.provider.name` (served); one `llm_request` child per instance tried |
@@ -359,6 +361,7 @@ and `model_name`, the `G` labels `gen_ai.operation.name`, `gen_ai.provider.name`
 | `lk.agents.duplex.output_lag` | histogram | s | `M` | each frame of a duplex model's output the session takes |
 | `lk.agents.audio.dropped` | counter | s | `policy` (`catch_up`, `now`), `consumer` (`room_input`, `realtime`, `stt`, `vad`, `interruption`, `end_of_turn`, `stt_node`, `recording`, `duplex`) | each drop of an audio input channel |
 | `lk.agents.audio.catch_up_time` | histogram | s | `consumer` (`vad`, `interruption`, `end_of_turn`, `recording`, `duplex`) | each consumer that drained a pre-connect head |
+| `gen_ai.client.token.usage` | histogram | `{token}` | `G`, `gen_ai.token.type` (`input`, `output`) | each nonzero LLM or realtime response total |
 | `gen_ai.client.inference.usage.input_tokens` | counter | `{token}` | `G`, `gen_ai.token.modality` (`text`, `image`, `audio`, `unknown`) | each LLM response, one per reported modality; the rest, or `0` with no usage, under `unknown` |
 | `gen_ai.client.inference.usage.output_tokens` | counter | `{token}` | `G`, `gen_ai.token.modality` | as above |
 | `gen_ai.client.operation.duration` | histogram | s | `G` | each LLM and realtime response |

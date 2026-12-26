@@ -183,6 +183,7 @@ from ._generated._core_stt import (
 from ._generated._core_telemetry import (
     Tagger as Tagger,
     TelemetrySpan as TelemetrySpan,
+    _core_genai_content as _core_genai_content,
     _core_LoopWatch as _core_LoopWatch,
     _core_telemetry_export as _core_telemetry_export,
     _core_telemetry_install as _core_telemetry_install,

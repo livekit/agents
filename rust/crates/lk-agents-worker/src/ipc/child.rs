@@ -134,7 +134,7 @@ impl ChildChannel {
                 let Some(run) = self.run.get() else {
                     // The child ends either way; a parent already gone needs no notice.
                     if let Err(error) = self.channel.send(ToParent::ShuttingDown).await {
-                        log::debug!(target: lk_agents_abi::LOG_TARGET, "the IPC parent did not hear the shutdown: {error}");
+                        log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the IPC parent did not hear the shutdown");
                     }
                     return Ok(false);
                 };
@@ -286,7 +286,7 @@ impl lk_agents_abi::worker::ipc_host::IpcClient for ChildChannel {
                     // Closing ends the watch: only a parent lost before it is worth a note.
                     match watching.await {
                         Ok(Err(error)) => {
-                            log::debug!(target: lk_agents_abi::LOG_TARGET, "the parent watch had ended: {error}");
+                            log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the parent watch had ended");
                         }
                         Ok(Ok(())) | Err(TaskError::Cancelled | TaskError::Panicked(_)) => {}
                     }

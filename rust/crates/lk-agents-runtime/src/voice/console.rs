@@ -134,7 +134,7 @@ impl SessionTransport for Transport {
                 // The console reads to the end either way; a socket it already closed has
                 // nothing left to shut down.
                 if let Err(error) = write.shutdown().await {
-                    log::debug!(target: lk_agents_abi::LOG_TARGET, "console writer shutdown failed: {error}");
+                    log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "console writer shutdown failed");
                 }
             });
             Ok(())

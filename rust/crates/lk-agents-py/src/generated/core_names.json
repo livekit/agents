@@ -169,6 +169,7 @@
     "_core_delegation_chain",
     "_core_delegation_tool",
     "_core_evaluation_score",
+    "_core_genai_content",
     "_core_judgment_failed",
     "_core_judgment_passed",
     "_core_judgment_uncertain",

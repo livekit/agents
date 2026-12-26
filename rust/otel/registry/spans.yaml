@@ -57,6 +57,14 @@ groups:
         requirement_level: recommended
       - ref: lk.blocking.max_duration
         requirement_level: recommended
+      - ref: lk.sip.callID
+        requirement_level: recommended
+      - ref: lk.sip.callIDFull
+        requirement_level: recommended
+      - ref: lk.sip.trunkID
+        requirement_level: recommended
+      - ref: lk.sip.ruleID
+        requirement_level: recommended
       - ref: lk.pii.sip.phoneNumber
         requirement_level: recommended
     annotations:
@@ -66,6 +74,10 @@ groups:
           - lk.blocking.count
           - lk.blocking.total_duration
           - lk.blocking.max_duration
+          - lk.sip.callID
+          - lk.sip.callIDFull
+          - lk.sip.trunkID
+          - lk.sip.ruleID
           - lk.pii.sip.phoneNumber
         events:
           - participant_linked
@@ -196,6 +208,10 @@ groups:
     stability: development
     brief: One end-of-turn prediction.
     attributes:
+      - ref: lk.eou.model
+        requirement_level: recommended
+      - ref: lk.eou.provider
+        requirement_level: recommended
       - ref: lk.pii.chat_ctx
         requirement_level: recommended
       - ref: lk.eou.endpointing_delay
@@ -386,6 +402,8 @@ groups:
         requirement_level: required
       - ref: lk.shutdown.cause
         requirement_level: required
+      - ref: lk.shutdown.user_initiated
+        requirement_level: required
     annotations:
       livekit:
         parents: [job_entrypoint]
@@ -520,9 +538,13 @@ groups:
         requirement_level: required
       - ref: gen_ai.usage.cache_read.input_tokens
         requirement_level: recommended
+      - ref: gen_ai.usage.input_cached_tokens
+        requirement_level: recommended
       - ref: gen_ai.usage.cache_write.input_tokens
         requirement_level: recommended
       - ref: gen_ai.usage.reasoning.output_tokens
+        requirement_level: recommended
+      - ref: gen_ai.usage.reasoning_tokens
         requirement_level: recommended
       - ref: gen_ai.response.id
         requirement_level: recommended
@@ -545,8 +567,10 @@ groups:
           - gen_ai.usage.input_tokens
           - gen_ai.usage.output_tokens
           - gen_ai.usage.cache_read.input_tokens
+          - gen_ai.usage.input_cached_tokens
           - gen_ai.usage.cache_write.input_tokens
           - gen_ai.usage.reasoning.output_tokens
+          - gen_ai.usage.reasoning_tokens
           - gen_ai.response.id
           - gen_ai.response.model
           - gen_ai.response.finish_reasons
@@ -638,12 +662,15 @@ groups:
     attributes:
       - ref: lk.track_id
         requirement_level: required
+      - ref: lk.track_sid
+        requirement_level: required
     annotations:
       livekit:
         parents: [session_start]
         outlives_parent: session.start() returns before the track is published
         end_attributes:
           - lk.track_id
+          - lk.track_sid
   - id: span.realtime_inference
     type: span
     span_kind: client
@@ -672,15 +699,25 @@ groups:
         requirement_level: recommended
       - ref: gen_ai.usage.text.input_tokens
         requirement_level: recommended
+      - ref: gen_ai.usage.input_text_tokens
+        requirement_level: recommended
       - ref: gen_ai.usage.audio.input_tokens
+        requirement_level: recommended
+      - ref: gen_ai.usage.input_audio_tokens
         requirement_level: recommended
       - ref: gen_ai.usage.image.input_tokens
         requirement_level: recommended
       - ref: gen_ai.usage.text.output_tokens
         requirement_level: recommended
+      - ref: gen_ai.usage.output_text_tokens
+        requirement_level: recommended
       - ref: gen_ai.usage.audio.output_tokens
         requirement_level: recommended
+      - ref: gen_ai.usage.output_audio_tokens
+        requirement_level: recommended
       - ref: gen_ai.usage.cache_read.input_tokens
+        requirement_level: recommended
+      - ref: gen_ai.usage.input_cached_tokens
         requirement_level: recommended
       - ref: gen_ai.usage.text.cache_read.input_tokens
         requirement_level: recommended
@@ -702,11 +739,16 @@ groups:
           - gen_ai.usage.input_tokens
           - gen_ai.usage.output_tokens
           - gen_ai.usage.text.input_tokens
+          - gen_ai.usage.input_text_tokens
           - gen_ai.usage.audio.input_tokens
+          - gen_ai.usage.input_audio_tokens
           - gen_ai.usage.image.input_tokens
           - gen_ai.usage.text.output_tokens
+          - gen_ai.usage.output_text_tokens
           - gen_ai.usage.audio.output_tokens
+          - gen_ai.usage.output_audio_tokens
           - gen_ai.usage.cache_read.input_tokens
+          - gen_ai.usage.input_cached_tokens
           - gen_ai.usage.text.cache_read.input_tokens
           - gen_ai.usage.audio.cache_read.input_tokens
           - gen_ai.usage.image.cache_read.input_tokens
@@ -736,15 +778,25 @@ groups:
         requirement_level: required
       - ref: gen_ai.usage.text.input_tokens
         requirement_level: required
+      - ref: gen_ai.usage.input_text_tokens
+        requirement_level: required
       - ref: gen_ai.usage.audio.input_tokens
+        requirement_level: required
+      - ref: gen_ai.usage.input_audio_tokens
         requirement_level: required
       - ref: gen_ai.usage.image.input_tokens
         requirement_level: required
       - ref: gen_ai.usage.text.output_tokens
         requirement_level: required
+      - ref: gen_ai.usage.output_text_tokens
+        requirement_level: required
       - ref: gen_ai.usage.audio.output_tokens
         requirement_level: required
+      - ref: gen_ai.usage.output_audio_tokens
+        requirement_level: required
       - ref: gen_ai.usage.cache_read.input_tokens
+        requirement_level: required
+      - ref: gen_ai.usage.input_cached_tokens
         requirement_level: required
       - ref: gen_ai.usage.text.cache_read.input_tokens
         requirement_level: required
@@ -882,9 +934,13 @@ groups:
         requirement_level: required
       - ref: exception.type
         requirement_level: recommended
+      - ref: lk.session_usage
+        requirement_level: required
     annotations:
       livekit:
         parents: [agent_session]
+        end_attributes:
+          - lk.session_usage
   - id: span.session_end_upload
     type: span
     span_kind: internal
@@ -1112,6 +1168,8 @@ groups:
         requirement_level: recommended
       - ref: gen_ai.provider.name
         requirement_level: recommended
+      - ref: lk.user_turn.start_estimated
+        requirement_level: recommended
       - ref: lk.user_turn.outcome
         requirement_level: required
       - ref: lk.pii.user_transcript
@@ -1132,6 +1190,7 @@ groups:
       livekit:
         parents: [agent_session]
         end_attributes:
+          - lk.user_turn.start_estimated
           - lk.user_turn.outcome
           - lk.pii.user_transcript
           - lk.transcript_confidence

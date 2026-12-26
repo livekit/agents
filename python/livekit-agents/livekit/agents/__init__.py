@@ -14,7 +14,20 @@
 
 import typing
 
-from . import cli, http, inference, llm, metrics, stt, tokenize, tts, utils, vad, voice
+from . import (
+    _hosted_logs as _hosted_logs,
+    cli,
+    http,
+    inference,
+    llm,
+    metrics,
+    stt,
+    tokenize,
+    tts,
+    utils,
+    vad,
+    voice,
+)
 from ._bindings import (
     APIConnectionError,
     APIError,

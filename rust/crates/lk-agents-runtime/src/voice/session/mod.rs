@@ -931,7 +931,7 @@ impl VoiceSession {
         activation: u64,
     ) {
         if let Err(error) = scopes.discard(activation).await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "the refused agent toolsets could not close: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the refused agent toolsets could not close");
         }
     }
 
@@ -1051,7 +1051,7 @@ impl SessionRunner {
                 let text = t.ev.best_alternative().map(|a| a.text.as_str()).unwrap_or_default();
                 let shown = self.room_io.on_user_input_transcribed(text, t.is_final, &t.segment);
                 if let Err(error) = shown.await {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, "user transcript not published: {error}");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "user transcript not published");
                 }
             }
             VoiceHostEvent::Session(SessionEvent::UserInputCorrected { segment, text, .. }) => {
@@ -1149,7 +1149,7 @@ impl<T: Send + 'static> Pusher<T> {
         self.end();
         source.close(clock.now().saturating_add(HOST_TEARDOWN_TIMEOUT)).await;
         if let Err(error) = ended {
-            log::error!(target: lk_agents_abi::LOG_TARGET, "say(): the stream it speaks raised: {error}");
+            log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "say(): the stream it speaks raised");
         }
     }
 }

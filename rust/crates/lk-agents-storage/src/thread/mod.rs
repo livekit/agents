@@ -234,7 +234,7 @@ impl Resend {
                 }
             }
         };
-        log::debug!(target: lk_agents_abi::LOG_TARGET, "write acknowledgment lost, reading back whether it applied: {lost}");
+        log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = lost; "write acknowledgment lost, reading back whether it applied");
         match self.attempt(probe()).await {
             Ok(Some(applied)) => Ok(applied),
             Ok(None) | Err(StorageError::Unavailable(_) | StorageError::Uncertain(_)) => {

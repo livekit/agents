@@ -202,7 +202,7 @@ async fn open(path: &str) -> Option<(std::fs::File, u64)> {
         .inspect_err(|error| {
             log::warn!(
                 target: lk_agents_abi::LOG_TARGET,
-                "failed to read the audio recording, uploading without it (path={path}): {error}"
+                (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "failed to read the audio recording, uploading without it"
             );
         })
         .ok()

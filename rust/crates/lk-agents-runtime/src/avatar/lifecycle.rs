@@ -49,7 +49,7 @@ impl Avatars {
             self.0.lock().attached.iter().map(|(_, a)| a.host.clone()).collect();
         for host in hosts {
             if let Err(error) = host.aclose(cx).await {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "the avatar's close raised: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the avatar's close raised");
             }
         }
     }
@@ -151,8 +151,8 @@ impl avatar::AvatarLifecycle for AvatarLifecycle {
     }
 
     fn fail(&self, error: ProviderError) {
-        log::warn!(target: lk_agents_abi::LOG_TARGET, identity = self.0.identity.as_str();
-            "the avatar failed: {error}");
+        log::warn!(target: lk_agents_abi::LOG_TARGET, ("lk.pii.participant_identity") = self.0.identity.as_str(),
+            (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the avatar failed");
         let Some(session) = self.0.owner.session() else { return };
         // A closed session reports no more errors.
         let _ = session.send(lk_agents_voice::agent_session::Command::AvatarError(error));
@@ -239,7 +239,7 @@ impl AvatarLifecycle {
 impl Inner {
     /// The avatar missed its join timeout: the session's one recoverable `avatar_error`.
     fn report_overdue(&self, timeout: &AvatarJoinError) {
-        log::warn!(target: lk_agents_abi::LOG_TARGET, identity = self.identity.as_str();
+        log::warn!(target: lk_agents_abi::LOG_TARGET, ("lk.pii.participant_identity") = self.identity.as_str();
             "{timeout}; its audio fails until it joins");
         let Some(session) = self.owner.session() else { return };
         let error = ProviderError::from(ApiError::new(
@@ -267,11 +267,11 @@ impl Inner {
         match removed.await {
             Ok(Removal::Removed) => {}
             Ok(Removal::NotInRoom) => log::debug!(
-                target: lk_agents_abi::LOG_TARGET, identity = identity;
+                target: lk_agents_abi::LOG_TARGET, ("lk.pii.participant_identity") = identity;
                 "avatar participant not in room, skipping removal"
             ),
             Err(error) => log::warn!(
-                target: lk_agents_abi::LOG_TARGET, identity = identity, error = error.as_str();
+                target: lk_agents_abi::LOG_TARGET, ("lk.pii.participant_identity") = identity, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = error.as_str();
                 "failed to remove avatar participant"
             ),
         }

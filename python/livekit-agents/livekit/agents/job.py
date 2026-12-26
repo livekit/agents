@@ -35,14 +35,14 @@ import livekit.rtc as rtc
 from livekit.protocol import agent
 from livekit.protocol.sip import TransferSIPParticipantResponse
 
-from . import _core, telemetry
+from . import _core, _hosted_logs, telemetry
 from ._generated import semconv
 from ._generated.job_records import JobExecutorType as JobExecutorType
 from ._generated.public_job import *  # noqa: F403
 from ._generated.telemetry import ReportJob, SessionReport as SessionReport
 from ._generated.types import ATTRIBUTE_SIMULATOR_DISPATCH
 from .http import client as http_client
-from .log import _add_log_scope, logger
+from .log import _add_global_log_fields, _add_log_scope, logger
 from .types import NotGivenOr
 from .utils import is_given, wait_for_participant
 from .version import __version__
@@ -148,6 +148,41 @@ def current_simulation() -> SimulationContext | None:
     return ctx.simulation_context
 
 
+class _JobLogHandler(logging.Handler):
+    """Forward only this job's records, including native logs from its process."""
+
+    def __init__(self, ctx: JobContext) -> None:
+        super().__init__()
+        self.ctx = ctx
+        # Check ownership before the defaults filter can supply this job's fields.
+        self.addFilter(self._owns_record)
+        self.setFormatter(logging.Formatter())
+
+    def _owns_record(self, record: logging.LogRecord) -> bool:
+        if self.ctx.proc.executor_type == JobExecutorType.PROCESS:
+            return True
+        ctx = _JobContextVar.get(None)
+        if ctx is not None:
+            return ctx is self.ctx
+        return _hosted_logs.native_job_id(record) == self.ctx.job.id
+
+    def emit(self, record: logging.LogRecord) -> None:
+        from . import cli, telemetry
+
+        # A failed export must not enqueue another export.
+        if getattr(record, "telemetry_export", False):
+            return
+
+        try:
+            normalized = cli._log_record(record, self.formatter or logging.Formatter())
+            if record.exc_info and (error := record.exc_info[1]) is not None:
+                normalized.fields["exception.message"] = str(error)
+            normalized.fields.pop("room", None)  # The exporter stamps lk.pii.room_name.
+            self.ctx._run.record_log(normalized, telemetry._current())
+        except Exception:
+            self.handleError(record)
+
+
 class _ContextLogFieldsFilter(logging.Filter):
     def __init__(self, job_ctx: JobContext) -> None:
         super().__init__()
@@ -207,6 +242,8 @@ class JobContext:
 
         self._log_fields: dict[str, JsonValue] = {}
         self._log_filter = _ContextLogFieldsFilter(self)
+        self._log_handler = _JobLogHandler(self)
+        self._hosted_output: _hosted_logs.JobOutput | None = None
         self._handlers_with_filter: list[logging.Handler] = []
 
         self._thread: Thread | None = None
@@ -225,6 +262,8 @@ class JobContext:
 
     def _on_setup(self) -> None:
         root_logger = logging.getLogger()
+        _add_global_log_fields(self._log_handler)
+        root_logger.addHandler(self._log_handler)
         for handler in root_logger.handlers:
             handler.addFilter(self._log_filter)
             self._handlers_with_filter.append(handler)
@@ -253,7 +292,18 @@ class JobContext:
             if kept is not None:
                 logger.info(f"session recording saved to {Path(kept).resolve()}")
 
+    def _close_hosted_output(self) -> None:
+        if self._hosted_output is not None:
+            self._hosted_output.decide(
+                logs=self.job.enable_recording, redaction=self.job.enable_redaction
+            )
+            self._hosted_output.close()
+            self._hosted_output = None
+
     async def _on_cleanup(self) -> None:
+        logging.getLogger().removeHandler(self._log_handler)
+        self._log_handler.close()
+        self._close_hosted_output()
         await asyncio.to_thread(self._tempdir.cleanup)
 
         for handler in self._handlers_with_filter:
@@ -630,7 +680,7 @@ class JobContext:
                 logger.warning("server disconnected while deleting room")
             except api.TwirpError as e:
                 if e.code != api.TwirpErrorCode.NOT_FOUND:
-                    logger.warning(f"error while deleting room: {e}")
+                    logger.warning("error while deleting room", exc_info=e)
             except Exception:
                 logger.exception("unknown error while deleting room")
 
@@ -724,6 +774,10 @@ class JobContext:
         self._run.shutdown(reason or "user requested")
 
     def init_recording(self, options: RecordingOptions) -> None:
+        if self._hosted_output is not None:
+            self._hosted_output.decide(
+                logs=options.get("logs", True), redaction=options.get("redaction", False)
+            )
         self._run.init_recording(dict(options))  # type: ignore[arg-type]
 
     def token_claims(self) -> Claims:

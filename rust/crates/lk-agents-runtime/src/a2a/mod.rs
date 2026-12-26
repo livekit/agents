@@ -82,7 +82,7 @@ async fn cancel_unanswered(partition_key: Partition, task_id: String) {
     let reason = Value::String(TaskReason::CallerCanceled.as_str().to_owned());
     let metadata = serde_json::Map::from_iter([(REASON_KEY.to_owned(), reason)]);
     if let Err(error) = partition_key.cancel_task(&task_id, metadata).await {
-        log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id.as_str(); "an unanswered task could not be canceled: {error}");
+        log::warn!(target: lk_agents_abi::LOG_TARGET, taskId = task_id.as_str(), (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "an unanswered task could not be canceled");
     }
 }
 
@@ -740,7 +740,7 @@ impl Turn {
     ) -> Result<HandlerEvent, StorageError> {
         let out = HandlerOutput::try_from(output)?;
         if let Some(err) = &out.error {
-            log::error!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(); "the a2a_session handler raised; the task fails: {err}");
+            log::error!(target: lk_agents_abi::LOG_TARGET, partition_key = self.partition_key.as_str(), (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = err; "the a2a_session handler raised; the task fails");
         }
         Ok(HandlerEvent::Output(Box::new(out)))
     }

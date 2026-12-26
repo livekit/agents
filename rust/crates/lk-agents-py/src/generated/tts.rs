@@ -1348,7 +1348,7 @@ impl ::lk_agents_abi::Tts for TtsProxy {
         ) {
             Ok(value) => value,
             Err(error) => {
-                log::warn!(target: ::lk_agents_abi::LOG_TARGET, "Tts._core_failed failed: {error}");
+                log::warn!(target: ::lk_agents_abi::LOG_TARGET, (::lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "Tts._core_failed failed");
                 return;
             }
         };

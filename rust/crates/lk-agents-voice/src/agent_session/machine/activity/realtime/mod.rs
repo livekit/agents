@@ -781,7 +781,7 @@ impl VoiceDriver {
         {
             Ok(cut) => cut,
             Err(error) => {
-                log::error!(target: lk_agents_abi::LOG_TARGET, error:? = error; "forced model-swap interruption was refused");
+                log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):? = error; "forced model-swap interruption was refused");
                 return;
             }
         };
@@ -1055,6 +1055,7 @@ impl VoiceDriver {
         started_at: Option<f64>,
     ) {
         let speech = ServerSpeech::Transcription {
+            has_onset: started_at.is_some(),
             text: t.transcript.clone(),
             is_final: t.is_final,
             item_id: t.item_id.clone(),

@@ -312,7 +312,7 @@ pub(crate) fn off_thread(what: &'static str, work: impl FnOnce() + Send + 'stati
             if let Err(lost) =
                 lk_agents_runtime::net::blocking_io::blocking_io().run((), work).await
             {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "{what}: {lost}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = lost; "{what}");
             }
         }),
         Err(_) => {
@@ -794,7 +794,7 @@ impl Notifier {
         };
         if schedule && let Err(e) = Python::attach(|py| self.schedule(py, &context)) {
             // The drain was never queued: dropped, it already released the queue.
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "{label} failed: {e}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = e; "{label} failed");
         }
     }
 
@@ -867,7 +867,7 @@ fn deliver(py: Python<'_>, notices: &Notices) {
                 Ok(())
             })();
             if let Err(e) = delivered {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "{label} failed: {e}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = e; "{label} failed");
             }
         }
     }

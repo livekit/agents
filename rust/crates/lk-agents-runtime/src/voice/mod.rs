@@ -718,7 +718,7 @@ impl VoiceRuntime {
                     {
                         log::warn!(
                             target: lk_agents_abi::LOG_TARGET,
-                            "audio stream {sink:?} refused input: {error}; suppressing repeats"
+                            sink:? = sink, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "audio stream refused input; suppressing repeats"
                         );
                     }
                 }
@@ -792,7 +792,7 @@ async fn read_audio(
                 Ok(Some(frame)) => frame,
                 Ok(None) => break ChannelEndCause::SourceEnded,
                 Err(e) => {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, error = e.to_string().as_str(); "audio input failed");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = e.to_string().as_str(); "audio input failed");
                     break ChannelEndCause::Error;
                 }
             },

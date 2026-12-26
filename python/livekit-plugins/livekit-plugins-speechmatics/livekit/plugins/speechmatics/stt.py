@@ -881,9 +881,8 @@ def _resolve_base_url(base_url: NotGivenOr[str]) -> str:
 
     if not urlparse(resolved).path.rstrip("/").endswith(AGENT_URL_PATH):
         logger.warning(
-            f"{resolved!r} is not an Agent STT endpoint: those end in {AGENT_URL_PATH!r}. This "
-            "plugin only reads the Agent STT protocol, so the session will connect and then "
-            "produce no transcripts — if your transcripts are missing, this is why."
+            "Speechmatics STT requires the Agent STT endpoint; configure a URL with the expected path",
+            extra={"expected_path": AGENT_URL_PATH},
         )
 
     return resolved

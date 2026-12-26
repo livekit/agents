@@ -192,7 +192,9 @@ async def stream_meeting_relay(
                 await tasks.first_completed(relay(socket), stop.wait())
         except APIError:
             logger.warning(
-                "meeting relay disconnected; retrying in %ss", backoff_time, exc_info=True
+                "meeting relay disconnected, retrying",
+                exc_info=True,
+                extra={"retry_delay_s": backoff_time},
             )
         finally:
             await socket.aclose()

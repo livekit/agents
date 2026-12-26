@@ -271,7 +271,7 @@ impl SttStreamExecutor {
                     .await
             {
                 log::debug!(target: lk_agents_abi::LOG_TARGET,
-                    error = error.to_string().as_str(); "STT session close failed"
+                    (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = error.to_string().as_str(); "STT session close failed"
                 );
             }
         }
@@ -554,7 +554,7 @@ impl AudioUplink {
         if !self.sender.is_closed()
             && let Err(error) = self.sender.send_text(frame.to_string()).await
         {
-            log::debug!(target: lk_agents_abi::LOG_TARGET, "failed to send session.update, ws may be closing: {error}");
+            log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "failed to send session.update, ws may be closing");
         }
     }
 
@@ -566,7 +566,7 @@ impl AudioUplink {
             && !self.vad_push_warned
         {
             self.vad_push_warned = true;
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "STT VAD refused audio: {error}; suppressing repeats");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "STT VAD refused audio; suppressing repeats");
         }
         let samples = usize::try_from(frame.sample_rate / FRAMES_PER_SECOND).unwrap_or(0).max(1);
         let stride = usize::from(frame.num_channels) * PCM_SAMPLE_BYTES;

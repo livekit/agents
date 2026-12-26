@@ -20,6 +20,7 @@ import pytest
 from aiohttp import web
 from google.protobuf.json_format import MessageToDict
 from opentelemetry import trace
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -696,6 +697,13 @@ class Collector:
         """The application's tracer, on the framework's provider."""
         self.endpoint = ""
         self.spans: dict[str, OtlpSpan] = {}
+        self.logs: list[ExportLogsServiceRequest] = []
+        self.cloud_logs: list[ExportLogsServiceRequest] = []
+
+    async def receive_logs(self, request: web.Request) -> web.Response:
+        logs = self.logs if request.path == "/v1/logs" else self.cloud_logs
+        logs.append(ExportLogsServiceRequest.FromString(await request.read()))
+        return web.json_response({})
 
     async def traces(self, request: web.Request) -> web.Response:
         body = await request.read()
@@ -738,6 +746,8 @@ async def collector() -> AsyncIterator[Collector]:
         "/v1/traces", (sink := Collector(telemetry._TracerProvider().get_tracer("app"))).traces
     )
     app.router.add_post("/v1/metrics", Collector.metrics)
+    app.router.add_post("/v1/logs", sink.receive_logs)
+    app.router.add_post("/observability/logs/otlp/v0", sink.receive_logs)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", 0).start()
@@ -1420,7 +1430,8 @@ async def test_a2a_handler_failure_logs_keep_the_resolved_thread(
 
     [thread_id] = threads
     failures = [r for r in caplog.records if "the a2a_session handler raised" in r.getMessage()]
-    assert any("ValueError: handler failure" in r.getMessage() for r in failures)
+    assert any("ValueError: handler failure" in getattr(r, "lk.pii.error", "") for r in failures)
+    assert all("handler failure" not in r.getMessage() for r in failures)
     assert all(getattr(r, "lk.thread_id", None) == thread_id for r in failures)
     assert all(getattr(r, "lk.channel", None) == "a2a" for r in failures)
 
@@ -1799,3 +1810,82 @@ async def test_a_jobs_channel_is_the_one_its_dispatch_names(
     await collector.exported("job_entrypoint", "agent_session", "agent_run")
     for span in collector.spans.values():
         assert _channel_of(span) == "phone", span["name"]
+
+
+@pytest.mark.parametrize("allow_pii", [True, False])
+async def test_job_logs_reach_the_application_with_its_own_policy(
+    collector: Collector, run_job: RunJob, allow_pii: bool
+) -> None:
+    from livekit.agents import APIStatusError
+
+    telemetry.configure(endpoint=collector.endpoint, allow_pii=allow_pii)
+    logger = logging.getLogger("customer.logs")
+    logger.warning("outside the job")
+
+    async def entrypoint(ctx: JobContext) -> None:
+        try:
+            raise APIStatusError("private message", status_code=429, request_id="request-id")
+        except APIStatusError:
+            logger.exception("request failed", extra={"lk.pii.input": "private text"})
+        ctx.init_recording({"logs": False})
+        ctx.shutdown("done")
+
+    await run_job(entrypoint, agent_proto.Job(id="AJ_logs"))
+    await collector.exported()
+    logs = [
+        record
+        for request in collector.logs
+        for resource in request.resource_logs
+        for scope in resource.scope_logs
+        if scope.scope.name == "customer.logs"
+        for record in scope.log_records
+    ]
+    assert [record.body.string_value for record in logs] == ["request failed"]
+    attrs = {a.key: a.value for a in logs[0].attributes}
+    assert attrs["job_id"].string_value == "AJ_logs"
+    [version] = {
+        a.value.string_value
+        for request in collector.logs
+        for resource in request.resource_logs
+        for a in resource.resource.attributes
+        if a.key == "lk.sdk.version"
+    }
+    assert version
+    assert attrs["lk.channel"].string_value == "voice"
+    assert attrs["request_id"].string_value == "request-id"
+    assert attrs["status_code"].int_value == 429
+    assert attrs["exception.type"].string_value == "APIStatusError"
+    assert ("lk.pii.input" in attrs) == allow_pii
+    assert ("private message" in str(logs)) == allow_pii
+
+
+@pytest.mark.parametrize(
+    ("requested", "hosted", "expected"), [(True, False, 1), (False, False, 0), (True, True, 0)]
+)
+async def test_job_ends_before_the_recording_decision(
+    collector: Collector,
+    run_job: RunJob,
+    monkeypatch: pytest.MonkeyPatch,
+    requested: bool,
+    hosted: bool,
+    expected: int,
+) -> None:
+    monkeypatch.setenv("LIVEKIT_OBSERVABILITY_URL", collector.endpoint)
+    monkeypatch.setenv("LIVEKIT_HOSTED_LOGS_HANDED_OFF", "1" if hosted else "0")
+
+    async def entrypoint(ctx: JobContext) -> None:
+        logging.getLogger("early").warning("startup failed", extra={"lk.pii.error": "secret"})
+        ctx.shutdown("done")
+
+    await run_job(
+        entrypoint,
+        agent_proto.Job(id="AJ_early", enable_recording=requested, enable_redaction=True),
+        fake_job=False,
+        env={"LIVEKIT_API_KEY": "key", "LIVEKIT_API_SECRET": "a" * 32},
+    )
+    await collector.exported()
+    assert len(collector.cloud_logs) == expected
+    assert "secret" not in str(collector.cloud_logs)
+    if expected:
+        assert "startup failed" in str(collector.cloud_logs)
+    assert "startup failed" in str(collector.logs)

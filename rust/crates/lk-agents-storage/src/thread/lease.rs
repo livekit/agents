@@ -115,7 +115,7 @@ fn release_detached(owner: &Holder, db: Thread, partition_key: &str, batch: Vec<
                 TeardownStage::LeaseRelease,
                 &partition_key,
             );
-            log::debug!(target: lk_agents_abi::LOG_TARGET, "lease cleanup failed: {error}");
+            log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "lease cleanup failed");
         }
     });
 }

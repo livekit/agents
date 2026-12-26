@@ -102,7 +102,7 @@ impl PreConnectAudioHandler {
                 Err(error) => {
                     self.state.lock().core.close();
                     self.changed.modify(|()| ());
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, "pre-connect stream listener failed: {error}");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "pre-connect stream listener failed");
                     break;
                 }
             };

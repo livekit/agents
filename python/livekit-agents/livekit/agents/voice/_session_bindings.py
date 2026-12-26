@@ -229,7 +229,7 @@ class SessionAdapter:
         try:
             return inference.AdaptiveInterruptionDetector()
         except ValueError as e:
-            logger.warning("failed to create AdaptiveInterruptionDetector", extra={"error": str(e)})
+            logger.warning("failed to create AdaptiveInterruptionDetector", exc_info=e)
             return None
 
     def _pool(self, agent: Agent) -> list[llm.Tool | llm.Toolset]:

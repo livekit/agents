@@ -336,7 +336,8 @@ class STT(stt.STT):
             ):
                 if is_given(value):
                     logger.warning(
-                        "%s does not apply to model=%r and was ignored", name, self._model_name
+                        "option does not apply to the Baseten model; ignoring it",
+                        extra={"option": name, "model": self._model_name},
                     )
             return
         if is_given(vad_threshold):
@@ -506,7 +507,7 @@ class SpeechStream(stt.WebSocketStream[TranscriptResponse, _Metadata | _Terminat
             )
         # Skip other non-transcription messages (e.g. status)
         if msg_type != "transcription":
-            logger.debug("Ignoring message type: %s", msg_type)
+            logger.debug("ignored an unsupported Baseten message", extra={"message_type": msg_type})
             return
 
         is_final = message.get("is_final") is not False

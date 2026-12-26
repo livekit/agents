@@ -13,7 +13,7 @@ use lk_agents_abi::telemetry::decl::{
 use lk_agents_abi::telemetry::record::{
     EventRecord, FRAMEWORK, Key, Measurement, Record, RecordSink, SpanRecord, Status,
 };
-use lk_agents_abi::telemetry::spans::common::{EverySpan, Exception, GENAI_CONTENT};
+use lk_agents_abi::telemetry::spans::common::{EverySpan, Exception, genai_content};
 use parking_lot::Mutex;
 
 pub use crate::span::Reserved;
@@ -357,7 +357,7 @@ impl<D: SpanDecl> ScopedSpan<D> {
             if let Record::Span(span) = &mut record
                 && !capture
             {
-                let content = |(key, _): &(Key, _)| GENAI_CONTENT.contains(&&**key);
+                let content = |(key, _): &(Key, _)| genai_content(key);
                 span.attributes.retain(|kv| !content(kv));
                 for event in &mut span.events {
                     event.attributes.retain(|kv| !content(kv));

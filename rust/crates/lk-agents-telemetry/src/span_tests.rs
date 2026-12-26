@@ -45,12 +45,13 @@ fn session_end() -> AgentSessionEnd {
         blocking_count: None,
         blocking_total: None,
         blocking_max: None,
-        sip_phone_number: None,
+        sip: Default::default(),
     }
 }
 
 fn turn_end(delay: Option<f64>) -> UserTurnEnd {
     UserTurnEnd {
+        start_estimated: None,
         outcome: UserTurnOutcome::Committed,
         transcript: Content("hi".into()),
         confidence: None,
@@ -280,7 +281,7 @@ fn a_parent_never_ends_before_its_children() {
     let decl =
         EouWait { started_at: ts(1), source: EouSource::Vad, endpointing_delay: Seconds(0.5) };
     let wait = t.open_in(&turn, decl);
-    let detection = t.open_in(&wait, EouDetection);
+    let detection = t.open_in(&wait, EouDetection { model: None, provider: None });
     t.step(ts(50));
     t.end(detection, EouDetectionEnd { ended_at: ts(50), prediction: None });
     let end = EouWaitEnd {

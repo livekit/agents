@@ -123,11 +123,11 @@ impl StreamOutput<VadOutput> for Output {
             match lk_agents_abi::timeout(self.clock.as_ref(), limit, worker).await {
                 Ok(Ok(Ok(()))) => Closed::Clean,
                 Ok(Ok(Err(error))) => {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, "VAD worker failed while closing: {error}");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "VAD worker failed while closing");
                     Closed::Failed
                 }
                 Ok(Err(lost)) => {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, "VAD worker failed while closing: {lost}");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = lost; "VAD worker failed while closing");
                     Closed::Failed
                 }
                 Err(_) => Closed::TimedOut,
@@ -196,7 +196,7 @@ impl Detection {
             Item::Media(frame) => match self.machine.push(frame) {
                 Ok(next) => ControlFlow::Continue(next),
                 Err(error) => {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, "dropping invalid VAD frame: {error}");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "dropping invalid VAD frame");
                     ControlFlow::Continue(None)
                 }
             },

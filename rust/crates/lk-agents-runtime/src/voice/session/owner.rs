@@ -209,7 +209,7 @@ impl SessionEvents for Events {
             && let Some(owner) = self.owner.upgrade()
             && let Err(error) = SessionOwner(owner).shutdown(Some(close.reason), false)
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "the session owner could not begin cleanup: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the session owner could not begin cleanup");
         }
         if let Some(host) = &self.host {
             host.event(wire, state);
@@ -374,7 +374,7 @@ impl Inner {
         let (Some(startup), Some(trace)) = (self.startup.get(), self.trace()) else { return };
         let job = trace.job().map(|job| job.0.as_str());
         let thread = trace.thread();
-        log::error!(target: lk_agents_abi::LOG_TARGET, job_id = job; "the session could not start: {error}");
+        log::error!(target: lk_agents_abi::LOG_TARGET, job_id = job, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the session could not start");
         if self.session.get().is_some() {
             return;
         }
@@ -499,16 +499,16 @@ impl Inner {
         if let Some(toolsets) = self.toolsets.get()
             && let Err(error) = toolsets.release(None).await
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "the session toolsets could not close: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the session toolsets could not close");
         }
         if let Some(startup) = self.startup.get() {
             startup.storage.aclose().await;
             if let Err(error) = startup.host.closed(&cx).await {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "the session's closed callback raised: {error}");
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the session's closed callback raised");
             }
         }
         if let Err(error) = self.finish_recording().await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "the session recording could not finish: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the session recording could not finish");
         }
     }
 }

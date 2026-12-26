@@ -439,7 +439,7 @@ impl WorkerSink for WtSink {
     async fn close(&self) {
         // The session closes either way; a stream it already lost has nothing left to finish.
         if let Err(error) = self.send.lock().await.finish() {
-            log::debug!(target: lk_agents_abi::LOG_TARGET, "webtransport control stream finish failed: {error}");
+            log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "webtransport control stream finish failed");
         }
         self.session.close(SESSION_CLOSE_OK, b"");
     }

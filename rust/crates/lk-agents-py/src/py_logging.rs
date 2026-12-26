@@ -424,6 +424,8 @@ fn emit(py: Python<'_>, line: &Line) -> PyResult<()> {
         return Ok(());
     }
     let extra = PyDict::new(py);
+    // The drain thread has no job context: this marks a line whose fields name its own job.
+    extra.set_item("_lk_native", true)?;
     let mut exc_text = None;
     for (key, value) in &line.key_values {
         match value {

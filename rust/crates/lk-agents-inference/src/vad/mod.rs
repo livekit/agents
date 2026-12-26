@@ -171,7 +171,7 @@ impl VadModelFactory for HostModels {
         match self.models.create() {
             Ok(model) => Box::new(HostModel { model: Some(model), clock }),
             Err(error) => {
-                log::error!(target: lk_agents_abi::LOG_TARGET, "VAD model factory failed: {error}");
+                log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "VAD model factory failed");
                 Box::new(HostModel { model: None, clock })
             }
         }
@@ -195,7 +195,7 @@ impl VadModel for HostModel {
                 (probability as f32, elapsed.as_secs_f64())
             }
             Err(error) => {
-                log::error!(target: lk_agents_abi::LOG_TARGET, "VAD model failed: {error}");
+                log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "VAD model failed");
                 (0.0, 0.0)
             }
         }
@@ -205,7 +205,7 @@ impl VadModel for HostModel {
         if let Some(model) = &self.model
             && let Err(error) = model.reset()
         {
-            log::error!(target: lk_agents_abi::LOG_TARGET, "VAD model reset failed: {error}");
+            log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "VAD model reset failed");
         }
     }
 }

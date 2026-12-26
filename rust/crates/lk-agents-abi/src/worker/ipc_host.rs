@@ -437,6 +437,13 @@ pub trait JobRun: Send + Sync + Sized + 'static {
     /// Cancels the API calls still running and waits for them.
     #[host(await)]
     async fn close_tasks(&self);
+    /// Sends a host log to this job's Cloud recording, subject to its recording decision.
+    #[host(call)]
+    fn record_log(
+        &self,
+        record: crate::cli::LogRecord,
+        span: Option<crate::telemetry::record::SpanContext>,
+    );
     /// The session's recording options: the job registers with the exporter's Cloud destination
     /// once, at the first call.
     #[host(call)]

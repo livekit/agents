@@ -877,7 +877,7 @@ impl Worker {
         if let Err(error) =
             host_outcome("endpoint shutdown", async { self.host.stop_endpoints().await }).await
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "endpoint shutdown failed; closing the worker transport: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "endpoint shutdown failed; closing the worker transport");
         }
         self.endpoints.clear();
         self.load_pending = false;
@@ -1058,7 +1058,7 @@ impl Worker {
             });
         }
         let delay = retry_delay(*retries);
-        log::warn!(target: lk_agents_abi::LOG_TARGET, url = self.runtime_cfg.server_url.as_str(), transport:? = self.transport.kind(), retry = *retries + 1, max_retry = self.runtime_cfg.max_retry, delay:? = delay; "worker connection failed: {error}");
+        log::warn!(target: lk_agents_abi::LOG_TARGET, url = self.runtime_cfg.server_url.as_str(), transport:? = self.transport.kind(), retry = *retries + 1, max_retry = self.runtime_cfg.max_retry, delay:? = delay, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "worker connection failed");
         connection.retry_after(delay);
         *retries += 1;
         Ok(())

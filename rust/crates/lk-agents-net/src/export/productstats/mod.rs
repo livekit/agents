@@ -211,7 +211,7 @@ impl Shared {
         match timeout(&*self.clock, limit, destination.post(body)).await {
             Ok(Ok(())) => true,
             Ok(Err(error)) => {
-                log::debug!(target: lk_agents_abi::LOG_TARGET, "product statistics export failed: {error}");
+                log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "product statistics export failed");
                 true
             }
             Err(_) => deadline.is_none_or(|at| self.clock.now() < at),

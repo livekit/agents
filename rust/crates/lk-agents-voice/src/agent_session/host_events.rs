@@ -323,6 +323,7 @@ mod tests {
         alt.speaker_id = Some("S1".into());
         ev.alternatives = vec![alt];
         let t = UserTranscriptEvent {
+            has_onset: false,
             ev,
             is_final: true,
             speaking: None,

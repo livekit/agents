@@ -196,7 +196,7 @@ class _AgentHooks:
         return await out if inspect.isawaitable(out) else out
 
     def _core_hook_failed(self, hook: str, error: BaseException | None) -> None:
-        logger.error(f"error in the {hook} hook", exc_info=error)
+        logger.error("session hook failed", extra={"hook": hook}, exc_info=error)
 
 
 class _SessionNodes:
@@ -444,7 +444,7 @@ def _on_error(self: VoiceSession[Any], wire: SessionErrorWire) -> None:
     logger.log(
         logging.WARNING if wire.recoverable else logging.ERROR,
         "session error",
-        extra={"source": wire.source, "error": str(wire.error)},
+        extra={"source": wire.source, "lk.pii.error": str(wire.error)},
         exc_info=cast(BaseException, failure.error) if failure is not None else None,
     )
     error, source = _error_record(self, wire)

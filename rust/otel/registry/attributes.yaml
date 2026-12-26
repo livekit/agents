@@ -67,6 +67,13 @@ groups:
             - {id: avatar_receiver, value: avatar_receiver, brief: avatar_receiver, stability: development}
         stability: development
         brief: The consumer the channel feeds.
+      - id: gen_ai.token.type
+        type:
+          members:
+            - {id: input, value: input, brief: input, stability: development}
+            - {id: output, value: output, brief: output, stability: development}
+        stability: development
+        brief: Direction of the token count in the legacy usage histogram.
       - {id: model_name, type: string, stability: development, brief: The model's name.}
       - {id: model_provider, type: string, stability: development, brief: The model's provider.}
       - id: policy
@@ -182,6 +189,7 @@ groups:
           Kind of the participant; omitted when the room has not described the
           participant.
       - {id: lk.redaction.enabled, type: boolean, stability: development, brief: PII redaction is on for the session; a native boolean on every record.}
+      - {id: lk.room_sid, type: string, stability: development, brief: Legacy spelling of `lk.room_id`.}
       - {id: lk.simulation.enabled, type: boolean, stability: development, brief: The session is a simulation; a native boolean on every record.}
       - {id: lk.simulation.job_id, type: string, stability: development, brief: Simulation run job (one scenario) behind the session.}
       - {id: lk.simulation.run_id, type: string, stability: development, brief: Simulation run the session belongs to.}
@@ -205,6 +213,12 @@ groups:
     type: attribute_group
     brief: Attributes declared in `lk_agents_abi::telemetry::spans::inference`.
     attributes:
+      - {id: gen_ai.usage.input_audio_tokens, type: int, stability: development, brief: Legacy spelling of `gen_ai.usage.audio.input_tokens`.}
+      - {id: gen_ai.usage.input_cached_tokens, type: int, stability: development, brief: Legacy spelling of `gen_ai.usage.cache_read.input_tokens`.}
+      - {id: gen_ai.usage.input_text_tokens, type: int, stability: development, brief: Legacy spelling of `gen_ai.usage.text.input_tokens`.}
+      - {id: gen_ai.usage.output_audio_tokens, type: int, stability: development, brief: Legacy spelling of `gen_ai.usage.audio.output_tokens`.}
+      - {id: gen_ai.usage.output_text_tokens, type: int, stability: development, brief: Legacy spelling of `gen_ai.usage.text.output_tokens`.}
+      - {id: gen_ai.usage.reasoning_tokens, type: int, stability: development, brief: Legacy spelling of `gen_ai.usage.reasoning.output_tokens`.}
       - {id: langfuse.observation.completion_start_time, type: string, stability: development, brief: "The first chunk's time, for Langfuse.", annotations: {livekit: {encoding: json}}}
       - {id: lk.fallback.index, type: int, stability: development, brief: Index of that instance in the adapter.}
       - {id: lk.fallback.label, type: string, stability: development, brief: Label of the instance that served the request.}
@@ -256,6 +270,8 @@ groups:
         stability: development
         brief: What ended the job.
       - {id: lk.shutdown.reason, type: string, stability: development, brief: "Why the job shut down: the first reason given."}
+      - {id: lk.shutdown.user_initiated, type: boolean, stability: development, brief: Legacy flag for an explicit application shutdown.}
+      - {id: lk.track_sid, type: string, stability: development, brief: Legacy spelling of `lk.track_id`.}
   - id: registry.livekit.agents.session
     type: attribute_group
     brief: Attributes declared in `lk_agents_abi::telemetry::spans::session`.
@@ -346,6 +362,11 @@ groups:
       - {id: lk.rpc.request_id, type: string, stability: development, brief: The RPC request id.}
       - {id: lk.rpc.response_size, type: int, stability: development, brief: "Response size, in bytes, on success."}
       - {id: lk.rpc.response_timeout, type: double, stability: development, brief: Seconds the caller waits for the response., annotations: {livekit: {unit: s}}}
+      - {id: lk.session_usage, type: string, stability: development, brief: Final per-model usage in the 1.x flat JSON format., annotations: {livekit: {encoding: json}}}
+      - {id: lk.sip.callID, type: string, stability: development, brief: LiveKit SIP call ID of the linked participant.}
+      - {id: lk.sip.callIDFull, type: string, stability: development, brief: Full SIP Call-ID of the linked participant.}
+      - {id: lk.sip.ruleID, type: string, stability: development, brief: SIP dispatch rule ID of the linked participant.}
+      - {id: lk.sip.trunkID, type: string, stability: development, brief: SIP trunk ID of the linked participant.}
   - id: registry.livekit.agents.text
     type: attribute_group
     brief: Attributes declared in `lk_agents_abi::telemetry::spans::text`.
@@ -367,6 +388,7 @@ groups:
       - {id: lk.eou.endpointing_delay, type: double, stability: development, brief: Seconds the endpointing waits., annotations: {livekit: {unit: s}}}
       - {id: lk.eou.from_cache, type: boolean, stability: development, brief: The prediction came from the detector's cache.}
       - {id: lk.eou.language, type: string, stability: development, brief: The language the detector predicted for.}
+      - {id: lk.eou.model, type: string, stability: development, brief: Configured end-of-turn detector model.}
       - {id: lk.eou.not_committed_count, type: int, stability: development, brief: Decisions that did not commit the turn.}
       - id: lk.eou.outcome
         type:
@@ -377,6 +399,7 @@ groups:
         stability: development
         brief: How the wait ended.
       - {id: lk.eou.probability, type: double, stability: development, brief: Probability the user finished their turn.}
+      - {id: lk.eou.provider, type: string, stability: development, brief: Configured end-of-turn detector provider.}
       - {id: lk.eou.rearm_count, type: int, stability: development, brief: Times the wait was re-armed.}
       - {id: lk.eou.resume_count, type: int, stability: development, brief: "Times the user resumed speaking before the decision, when any."}
       - id: lk.eou.source
@@ -420,6 +443,7 @@ groups:
             - {id: closed, value: closed, brief: closed, stability: development}
         stability: development
         brief: How the turn ended.
+      - {id: lk.user_turn.start_estimated, type: boolean, stability: development, brief: A realtime transcript opened the turn without a reported speech onset.}
   - id: registry.livekit.agents.storage
     type: attribute_group
     brief: Attributes declared in `lk_agents_abi::telemetry::storage`.

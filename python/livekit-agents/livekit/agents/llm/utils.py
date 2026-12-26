@@ -279,8 +279,12 @@ def bind_function_arguments(
             context_dict[param_name] = call_ctx
         else:
             logger.error(
-                f"context type mismatch for parameter '{param_name}': "
-                f"expected {expected_type.__name__}, got {type(call_ctx).__name__}"
+                "tool context parameter type did not match",
+                extra={
+                    "parameter": param_name,
+                    "expected_type": expected_type.__name__,
+                    "actual_type": type(call_ctx).__name__,
+                },
             )
 
     bound = signature.bind(**{**raw_fields, **context_dict})

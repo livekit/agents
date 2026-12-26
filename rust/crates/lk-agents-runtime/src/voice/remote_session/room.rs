@@ -128,7 +128,7 @@ impl SessionTransport for RoomTransport {
                 match proto::AgentSessionMessage::decode(data.as_slice()) {
                     Ok(msg) => return Ok(Some(msg)),
                     Err(e) => {
-                        log::warn!(target: lk_agents_abi::LOG_TARGET, error = e.to_string().as_str();
+                        log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = e.to_string().as_str();
                         "failed to read binary stream message");
                     }
                 }
@@ -152,7 +152,7 @@ impl SessionTransport for RoomTransport {
                 && let Err(error) =
                     self.0.room.unregister_byte_stream_handler(TOPIC_SESSION_MESSAGES)
             {
-                log::error!(target: lk_agents_abi::LOG_TARGET, "room session handler cleanup failed: {error}");
+                log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "room session handler cleanup failed");
             }
             if let Ok(mut incoming) = self.0.incoming.try_lock() {
                 let source = incoming.take();

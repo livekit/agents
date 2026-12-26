@@ -554,7 +554,7 @@ impl AudioRecognition {
                 let ev = EndOfSpeechEvent { at: now, from_vad: true, silence_duration: 0.0 };
                 eff.extend(self.user_speech_ended(ev));
             }
-            ServerSpeech::Transcription { text, is_final, item_id } => {
+            ServerSpeech::Transcription { text, is_final, item_id, has_onset } => {
                 let mut ev = SpeechEvent::new(if is_final {
                     SpeechEventType::FinalTranscript
                 } else {
@@ -565,6 +565,7 @@ impl AudioRecognition {
                     let mut t = user_transcript(&ev, is_final, speaking);
                     if let SessionEvent::UserInputTranscribed(t) = &mut t {
                         t.item_id = Some(item_id.clone());
+                        t.has_onset = has_onset;
                     }
                     t
                 };

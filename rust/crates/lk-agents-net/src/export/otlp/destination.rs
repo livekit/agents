@@ -81,6 +81,7 @@ struct Job {
 pub(crate) struct AppDestination {
     pub config: Arc<AppConfig>,
     spans: VecDeque<(AppSpan, usize)>,
+    logs: VecDeque<(LogRecord, usize)>,
     usage: Usage,
     metrics: Aggregator,
 }
@@ -117,6 +118,7 @@ pub(crate) enum Cloud {
 /// An application request: spans or metrics, never report records.
 pub(crate) enum App {
     Spans(Vec<AppSpan>),
+    Logs(Vec<LogRecord>),
     Metrics(Vec<Metric>),
 }
 
@@ -188,6 +190,10 @@ impl State {
         } else {
             held.iter().for_each(|(_, bytes)| self.cloud_usage.release(*bytes));
         }
+        // Before registration only process logs can be queued. take skips undecided jobs.
+        if self.cloud.is_none() || !recording.process_logs {
+            job.logs.drain(..).for_each(|(_, bytes)| self.cloud_usage.release(bytes));
+        }
         if self.cloud.is_none() || !recording.metrics {
             job.metrics = Aggregator::new(super::config::Temporality::Delta, now);
         }
@@ -228,6 +234,7 @@ impl State {
             metrics: Aggregator::new(config.temporality, now),
             config: Arc::new(config),
             spans: VecDeque::new(),
+            logs: VecDeque::new(),
             usage: Usage::default(),
         });
         if let Some(old) = std::mem::replace(&mut self.app, next) {
@@ -243,7 +250,7 @@ impl State {
         }
         let job = match &record {
             Record::Span(s) => s.job.as_ref(),
-            Record::Log(l) => l.job.as_ref(),
+            Record::Log(l) | Record::ProcessLog(l) => l.job.as_ref(),
             Record::Measurement(m) => m.job.as_ref(),
         };
         let cloud = self.cloud_action(job, &record);
@@ -258,10 +265,11 @@ impl State {
                     batch_ready |= job.spans.len() >= BATCH_RECORDS;
                 }
             }
-            (Action::Export, Record::Log(log)) => {
+            (Action::Export, Record::Log(log))
+            | (Action::Export | Action::Hold, Record::ProcessLog(log)) => {
                 if self.cloud_usage.admit(&self.limits, bytes) {
                     job.logs.push_back((log, bytes));
-                    batch_ready |= job.logs.len() >= BATCH_RECORDS;
+                    batch_ready |= action == Action::Export && job.logs.len() >= BATCH_RECORDS;
                 }
             }
             (Action::Export | Action::Hold, Record::Measurement(m)) => {
@@ -290,6 +298,19 @@ impl State {
                 }
                 app.spans.len() >= BATCH_RECORDS
             }
+            Record::ProcessLog(log) if app.config.logs.is_some() => {
+                if app.usage.admit(&self.limits, bytes) {
+                    let mut log = log.clone();
+                    if let Some(job) = identity {
+                        super::encode::stamp(
+                            &mut log.attributes,
+                            &super::encode::app_stamp(&self.process, &job),
+                        );
+                    }
+                    app.logs.push_back((log, bytes));
+                }
+                app.logs.len() >= BATCH_RECORDS
+            }
             Record::Measurement(m) if app.config.metrics.is_some() => {
                 app.metrics.record(m);
                 false
@@ -306,15 +327,20 @@ impl State {
         let (registered, enabled) = match (&job.decision, record) {
             (Decision::Undecided, _) => (false, false),
             (Decision::Recording(r), Record::Span(_)) => (true, r.traces),
+            (Decision::Recording(r), Record::ProcessLog(_)) => (true, r.process_logs),
             (Decision::Recording(r), Record::Log(_)) => (true, r.logs),
             (Decision::Recording(r), Record::Measurement(_)) => (true, r.metrics),
             (Decision::Disabled, _) => return Some(Action::Disabled),
         };
-        let held = if matches!(record, Record::Span(_)) { job.held.len() } else { 0 };
+        let held = match record {
+            Record::Span(_) => job.held.len(),
+            Record::ProcessLog(_) => job.logs.len(),
+            _ => 0,
+        };
         Some(if registered {
             if enabled { Action::Export } else { Action::Drop }
         } else if matches!(record, Record::Log(_)) {
-            // Logs are never held: report records are produced after the decision.
+            // Report logs are never held: report records are produced after the decision.
             Action::Drop
         } else if held < HELD_SPANS {
             Action::Hold
@@ -373,6 +399,10 @@ impl AppDestination {
         while all && !self.spans.is_empty() || self.spans.len() >= BATCH_RECORDS {
             let spans = drain(&mut self.spans, &mut self.usage);
             batches.push(Batch::App { config: self.config.clone(), payload: App::Spans(spans) });
+        }
+        while all && !self.logs.is_empty() || self.logs.len() >= BATCH_RECORDS {
+            let logs = drain(&mut self.logs, &mut self.usage);
+            batches.push(Batch::App { config: self.config.clone(), payload: App::Logs(logs) });
         }
         if metrics && !self.metrics.is_empty() {
             let metrics = self.metrics.collect(now, &Vec::new());

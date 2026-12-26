@@ -63,7 +63,7 @@ everything to Rust.
                                                                                       (traces, metrics)
   session end ──────────────────► session report + recording ────────────────────► Cloud upload
 
-  Python logging, Rust log ─────► stdout (JSON in production) ───────────────────► hosted sidecar
+  Python logging, Rust log ─────► job logs to application OTLP and Cloud (hosted files or OTLP)
 ```
 
 | Signal | Produced in | Cloud | User endpoint | Wire |
@@ -74,7 +74,7 @@ everything to Rust.
 | Worker state | the worker's own gauges, rendered by `lk_agents_net::export::prometheus` | no | no | Prometheus text at `/metrics` on the worker's `prometheus` listener |
 | Report records | `lk_agents_core::telemetry::report` | yes | no | OTLP logs (`chat_history`, `evaluations`) |
 | Session report and recording | `lk_agents_core::telemetry::report`, uploaded by `lk_agents_net::export` | yes | no | report upload |
-| Process logs | `log` facade and Python `logging` | hosted agents, through the sidecar | no | stdout; never OTLP, so self-hosted agents' logs stay out of Cloud |
+| Process logs | `log` facade and Python `logging` | OTLP or hosted collection | yes | job logs follow each destination’s content policy |
 
 ### Spans
 
@@ -341,7 +341,7 @@ the recording decision separately from the application endpoint's admission.
 | | LiveKit Cloud | User endpoint |
 | --- | --- | --- |
 | Enabled by | hosted or Cloud-connected job | `OTEL_EXPORTER_OTLP_*` or `telemetry.configure(...)` |
-| Signals | traces, metrics, report logs | traces, metrics |
+| Signals | traces, metrics, job logs, report logs | traces, metrics, job logs |
 | Scope | per job: a record is exported only while its job is registered and recording that signal | process |
 | Before the recording decision | spans of the job are held, bounded, and released or dropped with the decision | exported |
 | Content | sent as recorded, keyed for Cloud's redaction ([reference](telemetry-reference.md#cloud-ingest-and-redaction)) | `allow_pii` |
@@ -952,6 +952,11 @@ A key moves to protocol only when a second producer emits it.
 
 **An attribute**: add a field to the span's start or end `Attrs` struct. Its key is new in this
 registry, a protocol shared key, or a GenAI key.
+
+For a renamed field with the same type and meaning, declare `legacy = "old.key"`
+on its `#[attr]`. This writes the same value under both keys and keeps the
+metric and label on the current key. See [the migration table](../telemetry.md#migrating-telemetry-queries).
+When retiring an alias, remove the argument and regenerate the registry.
 
 **A metric**: add `metric = Instrument` to a measured end field, or declare a
 `#[metric]` instrument and record it where its value is computed.

@@ -11,7 +11,7 @@ from collections.abc import Coroutine, Mapping
 from typing import Any
 
 from . import _core
-from ._bindings import CLIError
+from ._bindings import APIConnectionError, APIError, APIStatusError, CLIError
 from ._generated.cli import (
     CliArgs,
     CliArgsConsole,
@@ -86,6 +86,19 @@ def _log_record(record: logging.LogRecord, formatter: logging.Formatter) -> LogR
     }
     if isinstance(record.msg, dict):
         fields.update(_lenient_mapping(record.msg))
+    if record.exc_info and (error := record.exc_info[1]) is not None:
+        fields.setdefault("exception.type", type(error).__name__)
+        if isinstance(error, APIError):
+            fields.setdefault("retryable", error.retryable)
+            status = error.__cause__ if isinstance(error, APIConnectionError) else error
+            if isinstance(status, APIStatusError):
+                fields.setdefault("status_code", status.status_code)
+            if request_id := error.request_id or getattr(status, "request_id", None):
+                fields.setdefault("request_id", request_id)
+            if error.detail:
+                fields.setdefault("lk.pii.provider_detail", error.detail)
+        elif isinstance(error, OSError) and error.errno is not None:
+            fields.setdefault("errno", error.errno)
     return LogRecord(
         level=record.levelname,
         logger=record.name,
@@ -218,7 +231,7 @@ def _run_worker(server: AgentServer, args: CliArgsStart, *, unregistered: bool =
         loop.run_until_complete(_run_until_exit(server, shutdown, serve, drain=not devmode))
     except Exception as error:
         # Message first: the launcher shows it, and the traceback only on request.
-        logger.error("worker failed: %s", error, exc_info=error)
+        logger.error("worker failed", exc_info=error)
         return 1
     finally:
         _close_loop(loop, shutdown)

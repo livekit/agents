@@ -50,7 +50,7 @@ async def main() -> None:
     runner = job_runner(entrypoint)
     await runner.start()
     await runner.initialize()
-    job = agent.Job(id="AJ_logging", room=models.Room(name="logging"))
+    job = agent.Job(id="AJ_logging", room=models.Room(name="logging", sid="RM_logging"))
     await runner.launch_job(running_job(job))
     async with asyncio.timeout(5):
         await ran.wait()  # the job ran while the log handler was stalled
@@ -62,8 +62,12 @@ async def main() -> None:
         while not any(r.getMessage() == "job thread exiting" for r in handler.records):
             await asyncio.sleep(0.01)
     exiting = next(r for r in handler.records if r.getMessage() == "job thread exiting")
-    fields = {key: getattr(exiting, key, None) for key in ("reason", "job_id", "room")}
-    assert fields == {"reason": "done ✓", "job_id": "AJ_logging", "room": "logging"}, fields
+    fields = vars(exiting)
+    assert fields["reason"] == "done ✓"
+    assert fields["job_id"] == "AJ_logging"
+    assert fields["room_id"] == "RM_logging"
+    assert fields["lk.pii.room_name"] == "logging"
+    assert "room" not in fields
     await runner.aclose()
 
 

@@ -90,10 +90,7 @@ fn a_dropped_span_ends_cancelled_under_its_parent() {
     let root = tracer.root();
     {
         let span = start(&root, job());
-        let child = start(
-            span.cx(),
-            JobShutdown { reason: "done".into(), cause: ShutdownCause::SessionClosed },
-        );
+        let child = start(span.cx(), JobShutdown::new("done".into(), ShutdownCause::SessionClosed));
         drop(child);
         event(&span, EntrypointStarted);
     }
@@ -162,8 +159,7 @@ fn spans_continue_foreign_contexts() {
         assert_eq!((span.context.trace_id, span.parent), (42, Some(9)));
     }
     let under = tracer.root().under::<JobEntrypoint>(foreign);
-    let shutdown =
-        start(&under, JobShutdown { reason: "r".into(), cause: ShutdownCause::Application });
+    let shutdown = start(&under, JobShutdown::new("r".into(), ShutdownCause::Application));
     end(start(shutdown.cx(), OnSessionEnd { callback: "cb".into() }), ());
     let _ = JudgeEvaluationEnd { verdict: None, explanation: None };
 }
@@ -269,7 +265,7 @@ fn threaded_jobs_get_their_own_job_root_span() {
                 let entry = start(&cx, job());
                 for _ in 0..50 {
                     let cause = ShutdownCause::SessionClosed;
-                    let shutdown = start(entry.cx(), JobShutdown { reason: id.into(), cause });
+                    let shutdown = start(entry.cx(), JobShutdown::new(id.into(), cause));
                     end(start(shutdown.cx(), OnSessionEnd { callback: id.into() }), ());
                 }
             })
@@ -294,4 +290,78 @@ fn threaded_jobs_get_their_own_job_root_span() {
     let mut jobs: Vec<_> = roots.iter().map(|r| r.job.clone()).collect();
     jobs.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
     assert_eq!(jobs, [Some(JobKey("AJ_one".into())), Some(JobKey("AJ_two".into()))]);
+}
+
+#[test]
+fn shutdown_keeps_the_boolean_alongside_the_cause() {
+    let (tracer, sink) = tracer();
+    let entry = start(&tracer.root(), job());
+    for cause in [ShutdownCause::Application, ShutdownCause::SessionClosed] {
+        end(start(entry.cx(), JobShutdown::new("done".into(), cause)), ());
+    }
+    let spans = sink.spans();
+    for (span, cause, initiated) in
+        [(&spans[0], "application", true), (&spans[1], "session_closed", false)]
+    {
+        assert_eq!(attr(span, "lk.shutdown.cause"), Some(&Value::String(cause.into())));
+        assert_eq!(attr(span, "lk.shutdown.user_initiated"), Some(&Value::Bool(initiated)));
+    }
+}
+
+#[test]
+fn legacy_attributes_follow_the_typed_value_without_extra_measurements() {
+    use lk_agents_abi::telemetry::decl::Attrs;
+    use lk_agents_abi::telemetry::spans::inference::{GenAiUsage, RealtimeUsage};
+    use lk_agents_abi::telemetry::spans::job::{PublishAudioOutputEnd, TrackSubscribed};
+
+    let usage = RealtimeUsage {
+        input_tokens: 10,
+        output_tokens: 9,
+        text_input_tokens: 1,
+        audio_input_tokens: 2,
+        image_input_tokens: 7,
+        text_output_tokens: 4,
+        audio_output_tokens: 5,
+        cache_read_input_tokens: 0,
+        text_cache_read_input_tokens: 0,
+        audio_cache_read_input_tokens: 0,
+        image_cache_read_input_tokens: 0,
+    };
+    let mut fields = Vec::new();
+    usage.write(&mut fields);
+    for (key, old, n) in [
+        ("text.input_tokens", "input_text_tokens", 1),
+        ("audio.input_tokens", "input_audio_tokens", 2),
+        ("text.output_tokens", "output_text_tokens", 4),
+        ("audio.output_tokens", "output_audio_tokens", 5),
+        ("cache_read.input_tokens", "input_cached_tokens", 0),
+    ] {
+        for suffix in [key, old] {
+            let name = format!("gen_ai.usage.{suffix}");
+            assert!(fields.contains(&(name.into(), Value::Int(n))));
+        }
+    }
+    let mut measurements = Vec::new();
+    usage.measure(&mut measurements);
+    assert!(measurements.is_empty());
+    fields.clear();
+    GenAiUsage {
+        input_tokens: 9,
+        output_tokens: 4,
+        cache_read_input_tokens: None,
+        cache_write_input_tokens: None,
+        reasoning_output_tokens: None,
+    }
+    .write(&mut fields);
+    assert_eq!(fields.len(), 2);
+    for track in [
+        &TrackSubscribed { track_id: "TR_1".into(), source: "microphone".into() } as &dyn Attrs,
+        &PublishAudioOutputEnd { track_id: "TR_1".into() },
+    ] {
+        fields.clear();
+        track.write(&mut fields);
+        for key in ["lk.track_id", "lk.track_sid"] {
+            assert!(fields.contains(&(key.into(), Value::String("TR_1".into()))));
+        }
+    }
 }

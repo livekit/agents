@@ -224,7 +224,7 @@ fn reply(user: Option<lk_agents_abi::MetricsReport>) -> Reply {
 }
 
 fn info_of(identity: &str, sid: &str, kind: ParticipantKind) -> ParticipantInfo {
-    ParticipantInfo { identity: identity.into(), sid: sid.into(), kind }
+    ParticipantInfo { identity: identity.into(), sid: sid.into(), kind, sip: Default::default() }
 }
 
 fn measurements(records: &[Record]) -> Vec<&lk_agents_abi::telemetry::record::Measurement> {
@@ -553,7 +553,7 @@ fn a_resumed_turn_stays_one_turn() {
     speak(&mut s, 100, 600, "i want");
     s.at(700);
     let turn = s.heard.as_mut().expect("heard");
-    turn.detection(&mut s.d.telemetry, &EouDetected::Awaiting, Default::default());
+    turn.detection(&mut s.d.telemetry, &EouDetected::Awaiting, None, Default::default());
     speak(&mut s, 800, 1_200, "a table");
     s.decide(1_700, 1, UserTurnCommitVerdict::Empty);
     let records = s.close(2_000);
@@ -571,6 +571,8 @@ fn a_resumed_turn_stays_one_turn() {
     assert!(
         detection.events[0].attributes.contains(&("lk.eou.outcome".into(), st("user_resumed")))
     );
+    assert_eq!(attr(detection, "lk.eou.model"), None);
+    assert_eq!(attr(detection, "lk.eou.provider"), None);
     assert_eq!(attr(detection, "lk.eou.probability"), None);
 }
 
@@ -590,6 +592,7 @@ fn the_close_ends_every_open_span_itself() {
     let records = s.close(1_000);
     well_formed(&records);
     assert_eq!(records.last().map(|s| s.name.to_string()), Some("agent_session".into()));
+    assert_eq!(attr(one(&records, "session_close"), "lk.session_usage"), Some(&st("[]")));
     assert_eq!(parent(&records, one(&records, "drain_agent_activity")), "session_close");
     assert_eq!(attr(one(&records, "user_turn"), "lk.user_turn.outcome"), Some(&st("closed")));
     for name in ["on_exit", "agent_turn", "amd", "session_close"] {
@@ -745,7 +748,14 @@ fn a_discarded_preemptive_generation_hands_its_turn_over() {
 #[test]
 fn spans_describe_their_participants_and_the_room() {
     let mut s = opened();
-    let user = info_of("caller", "PA_user", ParticipantKind::Sip);
+    let mut user = info_of("caller", "PA_user", ParticipantKind::Sip);
+    user.sip = [
+        ("callID".into(), "call".into()),
+        ("phoneNumber".into(), "+123".into()),
+        ("header.foo".into(), "custom".into()),
+        ("phoneNumberExtra".into(), "extra".into()),
+    ]
+    .into();
     room(&mut s, 0, RoomIoEvent::ParticipantInfo { participant: user, local: false });
     let agent = info_of("agent", "PA_agent", ParticipantKind::Agent);
     room(&mut s, 0, RoomIoEvent::ParticipantInfo { participant: agent, local: true });
@@ -775,6 +785,12 @@ fn spans_describe_their_participants_and_the_room() {
     is(one(&records, "agent_speaking"), "PA_agent", "agent", "PARTICIPANT_KIND_AGENT");
     assert_eq!(attr(named(&records, "user_turn")[1], "lk.participant_id"), None, "after it left");
     let session = one(&records, "agent_session");
+    assert_eq!(attr(session, "lk.sip.callID"), Some(&st("call")));
+    assert_eq!(attr(session, "lk.pii.sip.phoneNumber"), Some(&st("+123")));
+    assert_eq!(attr(session, "lk.sip.phoneNumber"), None);
+    assert_eq!(attr(session, "lk.sip.header.foo"), Some(&st("custom")));
+    assert_eq!(attr(session, "lk.sip.phoneNumberExtra"), Some(&st("extra")));
+    assert_eq!(attr(user_turn, "lk.sip.callID"), None);
     let event = |name: &str| session.events.iter().find(|e| e.name == name).expect(name);
     let has = |name: &str, key: &str, value: &str| {
         assert!(event(name).attributes.contains(&(key.into(), st(value))), "{name} {key}");
@@ -799,7 +815,12 @@ fn a_user_turn_records_its_transcripts_and_detections() {
     {
         let turn = s.heard.as_mut().expect("heard");
         let trace = &mut s.d.telemetry;
-        turn.detection(trace, &EouDetected::Awaiting, Default::default());
+        let detector = lk_agents_abi::ProviderId {
+            label: "eot".into(),
+            provider: "livekit".into(),
+            model: "turn-detector-v1".into(),
+        };
+        turn.detection(trace, &EouDetected::Awaiting, Some(&detector), Default::default());
         trace.step(ms(700));
         let predicted = EouDetected::Resolved {
             prediction: Some(EouPredicted {
@@ -813,7 +834,7 @@ fn a_user_turn_records_its_transcripts_and_detections() {
         };
         let ctx = serde_json::json!({"items": [{"role": "user", "content": ["book"]}]});
         let serde_json::Value::Object(ctx) = ctx else { unreachable!() };
-        turn.detection(trace, &predicted, ChatContextDict(ctx));
+        turn.detection(trace, &predicted, Some(&detector), ChatContextDict(ctx));
         trace.step(ms(800));
         turn.transcript(1.8, SttEventType::FinalTranscript, "book it", "r2");
         let stt_trigger = Endpointing { source: EouSource::Stt, delay: 0.5 };
@@ -843,6 +864,8 @@ fn a_user_turn_records_its_transcripts_and_detections() {
     assert_eq!(wait.events[0].name, "rearmed");
     assert!(wait.events[0].attributes.contains(&("lk.eou.source".into(), st("stt"))));
     let detection = one(&records, "eou_detection");
+    assert_eq!(attr(detection, "lk.eou.model"), Some(&st("turn-detector-v1")));
+    assert_eq!(attr(detection, "lk.eou.provider"), Some(&st("livekit")));
     assert_eq!(detection.start_unix_nanos, 1_000_000_000 + 600_000_000, "from the request");
     let Some(Value::String(ctx)) = attr(detection, "lk.pii.chat_ctx") else { panic!() };
     assert!(ctx.contains("book"), "{ctx}");
@@ -1024,4 +1047,37 @@ fn each_chat_item_knows_its_turn() {
     assert_eq!(turns.get("item_a"), Some(&turn));
     assert_eq!(turns.get("item_u"), Some(&one(&records, "user_turn").context));
     let _ = Visibility::Both;
+}
+
+#[test]
+fn session_close_includes_usage_received_during_teardown() {
+    use lk_agents_abi::usage::{LlmUsage, ModelUsage, TokenUsage, Usage};
+    let mut s = opened();
+    s.at(50);
+    let reason = lk_agents_abi::voice::events::CloseReason::UserInitiated;
+    s.d.begin_closing(ms(50), Close { reason, drain: true, error: None });
+    s.d.session.usage.add(&Usage {
+        models: vec![ModelUsage::Llm(LlmUsage {
+            provider: Some("example".into()),
+            model: Some("test".into()),
+            requests: 1,
+            tokens: TokenUsage {
+                input_tokens: 15,
+                cache_read_tokens: Some(5),
+                ..Default::default()
+            },
+            ..Default::default()
+        })],
+        ..Default::default()
+    });
+    let records = s.close(200);
+    let Some(Value::String(json)) = attr(one(&records, "session_close"), "lk.session_usage") else {
+        panic!()
+    };
+    let rows: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(rows[0]["type"], "llm_usage");
+    assert_eq!(rows[0]["input_cached_tokens"], 5);
+    assert_eq!(rows[0]["input_tokens"], 15);
+    assert_eq!(rows[0]["output_tokens"], 0);
+    assert_eq!(attr(one(&records, "agent_session"), "lk.session_usage"), None);
 }

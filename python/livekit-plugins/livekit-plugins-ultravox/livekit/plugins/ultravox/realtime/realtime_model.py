@@ -198,8 +198,7 @@ class RealtimeModel(llm.RealtimeModel):
                 )
             if voice != DEFAULT_VOICE:
                 logger.warning(
-                    "both `voice` and `external_voice` were provided; "
-                    "`external_voice` takes precedence and `voice` will be ignored."
+                    "both `voice` and `external_voice` were provided; `external_voice` takes precedence and `voice` will be ignored"
                 )
 
         self._opts = _UltravoxOptions(
@@ -393,7 +392,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
         if is_given(output_medium):
             self.send_now(SetOutputMedium(type="set_output_medium", medium=output_medium))
         if is_given(tool_choice):
-            logger.warning("tool choice updates are not supported by Ultravox.")
+            logger.warning("tool choice updates are not supported by Ultravox")
 
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
         """Sends the new items as Ultravox deferred messages: system and developer messages as
@@ -459,7 +458,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
         return self._tools
 
     def push_video(self, frame: rtc.VideoFrame) -> None:
-        logger.warning("push_video is not supported by Ultravox.")
+        logger.warning("push_video is not supported by Ultravox")
 
     def _supersede_pending(self, reason: str) -> None:
         # the slot is cleared first, so the done callback reads it as superseded, not cancelled
@@ -567,13 +566,13 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
         audio_end_ms: int,
         audio_transcript: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
-        logger.warning("truncate is not supported by Ultravox.")
+        logger.warning("truncate is not supported by Ultravox")
 
     def commit_audio(self) -> None:
-        logger.warning("commit audio is not supported by Ultravox.")
+        logger.warning("commit audio is not supported by Ultravox")
 
     def clear_audio(self) -> None:
-        logger.warning("clear audio is not supported by Ultravox.")
+        logger.warning("clear audio is not supported by Ultravox")
 
     def _emit_socket_error(self, error: Exception, *, recoverable: bool) -> None:
         pending = self._pending_generation_fut
@@ -591,7 +590,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
 
     def _start_new_generation(self, *, created_ts: float | None = None) -> _ResponseGeneration:
         if self._current_generation and not self._current_generation.done:
-            logger.warning("starting new generation while another is active. Finalizing previous.")
+            logger.warning("starting new generation while another is active. Finalizing previous")
             self._interrupt_current_generation()
 
         response_id = utils.shortuuid("ultravox-turn-")

@@ -161,7 +161,7 @@ pub fn simulated_job(
 /// it), one with a voice door accepts it.
 pub fn job_decision(req: &JobRequest, has_rtc: bool) -> JobDecision {
     if !has_rtc {
-        log::warn!(target: lk_agents_abi::LOG_TARGET, job_id = req.job.id.as_str(), room = req.room_name(); "a job reached a server with no rtc_session; rejecting it");
+        log::warn!(target: lk_agents_abi::LOG_TARGET, job_id = req.job.id.as_str(), (lk_agents_abi::telemetry::semconv::protocol::LK_PII_ROOM_NAME) = req.room_name(); "a job reached a server with no rtc_session; rejecting it");
         return JobDecision::Reject;
     }
     JobDecision::Accept(AcceptArguments {
@@ -487,7 +487,7 @@ impl ServerRuntime {
                 Some((resource, result)) = closing.next() => {
                     remaining.remove(&resource);
                     if let Err(error) = result {
-                        log::error!(target: lk_agents_abi::LOG_TARGET, resource:? = resource; "server resource cleanup failed: {error}");
+                        log::error!(target: lk_agents_abi::LOG_TARGET, resource:? = resource, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "server resource cleanup failed");
                         let error = ServerError(format!("{resource:?}: {error}"));
                         cleanup_failure.get_or_insert(error.clone());
                         failure.get_or_insert(error);

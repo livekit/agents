@@ -257,7 +257,7 @@ impl GatewayTts {
             let (sender, receiver) = match opened.await {
                 Ok(opened) => opened,
                 Err(error) => {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, "TTS prewarm failed: {error}");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "TTS prewarm failed");
                     return;
                 }
             };

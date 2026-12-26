@@ -47,13 +47,28 @@ pub fn retrying(
     delay: std::time::Duration,
     error: &dyn std::fmt::Display,
 ) {
+    retrying_with_api_error(level, subject, attempt, delay, error, None);
+}
+
+/// Preserve the provider's operational fields even when its message is removed.
+pub fn retrying_with_api_error(
+    level: log::Level,
+    subject: &str,
+    attempt: u32,
+    delay: std::time::Duration,
+    error: &dyn std::fmt::Display,
+    api: Option<&crate::errors::ApiError>,
+) {
     log::log!(
         target: crate::LOG_TARGET,
         level,
+        status_code = api.and_then(|e| e.status_code),
+        request_id = api.and_then(|e| e.request_id.as_deref()),
+        retryable = api.map(|e| e.retryable),
         (crate::telemetry::spans::common::log_keys::RETRY_SUBJECT) = subject,
         (crate::telemetry::spans::common::log_keys::RETRY_ATTEMPT) = attempt,
-        (crate::telemetry::spans::common::log_keys::RETRY_DELAY) = delay.as_secs_f64();
-        "{subject}: attempt {attempt} failed, retrying in {:.2}s: {error}",
-        delay.as_secs_f64()
+        (crate::telemetry::spans::common::log_keys::RETRY_DELAY) = delay.as_secs_f64(),
+        (crate::telemetry::spans::common::log_keys::ERROR):% = error;
+        "request failed, retrying"
     );
 }

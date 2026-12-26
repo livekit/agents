@@ -235,11 +235,11 @@ impl Shared {
                     }
                 }
                 Ok(Err(error)) => {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, "telemetry export failed: {error}");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, telemetry_export = true, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "telemetry export failed");
                 }
                 Err(_) => {
                     complete &= deadline.is_none_or(|at| self.clock.now() < at);
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, "telemetry export timed out");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, telemetry_export = true; "telemetry export timed out");
                 }
             }
         }
@@ -293,8 +293,8 @@ fn cloud_request(
         }
         Cloud::Logs(mut logs) => {
             for log in &mut logs {
-                policy.log(log);
                 encode::stamp(&mut log.attributes, &stamp);
+                policy.log(log);
             }
             (Signal::Logs, encode::body(&encode::logs_request(resource, &logs), true))
         }
@@ -315,6 +315,15 @@ async fn export_app(
             let Some(target) = &config.traces else { return Ok(()) };
             let spans = stamp_app_spans(process, config, spans);
             (target, encode::body(&encode::traces_request(resource, &spans), target.gzip))
+        }
+        App::Logs(mut logs) => {
+            let Some(target) = &config.logs else { return Ok(()) };
+            let policy = ContentPolicy::application(config.allow_pii);
+            for log in &mut logs {
+                encode::stamp(&mut log.attributes, &config.metadata);
+                policy.log(log);
+            }
+            (target, encode::body(&encode::logs_request(resource, &logs), target.gzip))
         }
         App::Metrics(metrics) => {
             let Some(target) = &config.metrics else { return Ok(()) };

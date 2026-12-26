@@ -96,7 +96,7 @@ impl lk_agents_abi::turn::inference::InferenceEot for AudioEot {
         let on_metrics = on_metrics.map(|observer| {
             Arc::new(move |metrics| {
                 if let Err(error) = observer.collected(metrics) {
-                    log::error!(target: lk_agents_abi::LOG_TARGET, "turn detector metrics observer failed: {error}");
+                    log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "turn detector metrics observer failed");
                 }
             }) as MetricsCallback
         });

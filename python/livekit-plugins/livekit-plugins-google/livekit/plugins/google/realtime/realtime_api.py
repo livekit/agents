@@ -104,23 +104,20 @@ def _warn_model_api_mismatch(model: str, use_vertexai: bool) -> None:
     """Warn when a known model may not be available on the selected API."""
     if use_vertexai and model in KNOWN_GEMINI_API_MODELS and model not in KNOWN_VERTEXAI_MODELS:
         logger.warning(
-            f"Model '{model}' may not be available on VertexAI (vertexai=True). "
-            "If the connection fails, use a VertexAI model "
-            "(e.g., 'gemini-live-2.5-flash-native-audio') or set vertexai=False."
+            "Gemini model may be unavailable on Vertex AI; select a Vertex AI model if the connection fails",
+            extra={"model": model},
         )
 
     if not use_vertexai and model in KNOWN_VERTEXAI_MODELS and model not in KNOWN_GEMINI_API_MODELS:
         logger.warning(
-            f"Model '{model}' may not be available on the Gemini API (vertexai=False). "
-            "If the connection fails, use a Gemini API model "
-            "(e.g., 'gemini-2.5-flash-native-audio-preview-12-2025') or set vertexai=True."
+            "Gemini model may be unavailable on the Gemini API; select a Gemini API model if the connection fails",
+            extra={"model": model},
         )
 
 
 def _warn_vertex_scheduling_unsupported() -> None:
     logger.warning(
-        "tool_response_scheduling is not supported by Vertex AI and will be ignored; "
-        "tool responses use the default scheduling there."
+        "tool_response_scheduling is not supported by Vertex AI and will be ignored; tool responses use the default scheduling there"
     )
 
 
@@ -773,13 +770,12 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
             self._opts.tool_choice = tool_choice
             if tool_choice == "none":
                 logger.warning(
-                    "the Google Realtime API has no tool_choice='none'; tool calls emitted "
-                    "this turn will be rejected so the model replies directly."
+                    "the Google Realtime API has no tool_choice='none'; tool calls emitted this turn will be rejected so the model replies directly"
                 )
             elif tool_choice not in (None, "auto"):
                 logger.warning(
-                    f"tool_choice='{tool_choice}' is not supported by the Google Realtime API, "
-                    "falling back to 'auto'."
+                    "Google Realtime API does not support this tool choice, using auto",
+                    extra={"tool_choice": tool_choice},
                 )
 
         if should_restart:
@@ -869,7 +865,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
             except Exception as error:
                 if not self._video_encode_warned:
                     self._video_encode_warned = True
-                    logger.warning("dropping video frame after encoding failure: %s", error)
+                    logger.warning("dropping video frame after encoding failure", exc_info=error)
                 encoded = None
             if self._video_frame is frame:
                 self._video_frame = None
@@ -888,7 +884,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
             logger.warning("per-response tools is not supported by Google Realtime API, ignoring")
         if self._pending_generation_fut and not self._pending_generation_fut.done():
             logger.warning(
-                "generate_reply called while another generation is pending, cancelling previous."
+                "generate_reply called while another generation is pending, cancelling previous"
             )
             # clear the slot before cancelling so the done callback doesn't treat it
             # as an external cancellation and signal the server.
@@ -965,13 +961,13 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
         audio_end_ms: int,
         audio_transcript: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
-        logger.warning("truncate is not supported by the Google Realtime API.")
+        logger.warning("truncate is not supported by the Google Realtime API")
 
     def commit_audio(self) -> None:
-        logger.warning("commit_audio is not supported by Gemini Realtime API.")
+        logger.warning("commit_audio is not supported by Gemini Realtime API")
 
     def clear_audio(self) -> None:
-        logger.warning("clear_audio is not supported by Gemini Realtime API.")
+        logger.warning("clear_audio is not supported by Gemini Realtime API")
 
     def _emit_socket_error(self, error: Exception, *, recoverable: bool) -> None:
         # The failed connection cannot answer its pending request or finish its open streams.
@@ -1077,7 +1073,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
     def _start_new_generation(self) -> None:
         self._rejected_tool_calls = 0
         if self._current_generation and not self._current_generation.done:
-            logger.warning("starting new generation while another is active. Finalizing previous.")
+            logger.warning("starting new generation while another is active. Finalizing previous")
             self._mark_current_generation_done()
 
         response_id = utils.shortuuid("GR_")
@@ -1130,7 +1126,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
                     extra={"lk.pii.server_content": json.dumps(server_content)},
                 )
             else:
-                logger.warning("received server content but no active generation.")
+                logger.warning("received server content but no active generation")
             return
 
         # With audio output and output transcription on, spoken words arrive through
@@ -1294,7 +1290,7 @@ class RealtimeSession(llm.RealtimeWebSocketSession[ServerMessage, ClientMessage]
 
     def _handle_tool_calls(self, tool_call: ToolCall) -> None:
         if not self._current_generation:
-            logger.warning("received tool call but no active generation.")
+            logger.warning("received tool call but no active generation")
             return
 
         gen = self._current_generation

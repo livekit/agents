@@ -224,7 +224,7 @@ impl ipc_host::JobSupervisor for JobSupervisor {
                 if let Err(error) =
                     launcher.completed(&telemetry::Cx::NONE, &context, completion).await
                 {
-                    log::error!(target: lk_agents_abi::LOG_TARGET, "the job launcher's completion callback raised: {error}");
+                    log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the job launcher's completion callback raised");
                 }
             }
             launched

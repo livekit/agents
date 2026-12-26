@@ -158,6 +158,8 @@ pub struct ParticipantInfo {
     pub identity: ParticipantIdentity,
     pub sid: String,
     pub kind: ParticipantKind,
+    /// Linked SIP participant attributes, without the `sip.` prefix.
+    pub sip: std::collections::BTreeMap<String, String>,
 }
 
 #[crate::host(record(module = "session_wire", emit))]

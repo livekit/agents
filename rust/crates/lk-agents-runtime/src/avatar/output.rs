@@ -174,17 +174,17 @@ impl Inner {
             return Err(RtcError::Closed("avatar output"));
         }
         let identity = ParticipantIdentity(self.destination.clone());
-        log::debug!(target: lk_agents_abi::LOG_TARGET, identity = self.destination.as_str(); "waiting for the remote participant");
+        log::debug!(target: lk_agents_abi::LOG_TARGET, ("lk.pii.participant_identity") = self.destination.as_str(); "waiting for the remote participant");
         while self.room.participant(&identity)?.is_none() {
             next_room_event(&mut events, "room").await?;
         }
         if let Some(kind) = self.wait_remote_track {
-            log::debug!(target: lk_agents_abi::LOG_TARGET, identity = self.destination.as_str(), kind = kind; "waiting for the remote track");
+            log::debug!(target: lk_agents_abi::LOG_TARGET, ("lk.pii.participant_identity") = self.destination.as_str(), kind = kind; "waiting for the remote track");
             while !self.remote_track_published(&identity, kind)? {
                 next_room_event(&mut events, "room").await?;
             }
         }
-        log::debug!(target: lk_agents_abi::LOG_TARGET, identity = self.destination.as_str(); "remote participant ready");
+        log::debug!(target: lk_agents_abi::LOG_TARGET, ("lk.pii.participant_identity") = self.destination.as_str(); "remote participant ready");
         Ok(())
     }
 
@@ -367,7 +367,7 @@ impl Inner {
                 {
                     let mut closed = outcome.lock();
                     *closed = closed.and(Closed::Failed);
-                    log::error!(target: lk_agents_abi::LOG_TARGET, error = error.to_string().as_str();
+                    log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = error.to_string().as_str();
                         "failed to close avatar audio stream");
                 }
             });
@@ -380,7 +380,7 @@ impl Inner {
         for &base in report_routes(self.wait_playback_start) {
             let method = playback_method(base, &token);
             if let Err(error) = self.room.local().unregister_rpc_method(method) {
-                log::error!(target: lk_agents_abi::LOG_TARGET, error = error.to_string().as_str(); "failed to retire avatar playback route");
+                log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = error.to_string().as_str(); "failed to retire avatar playback route");
             }
         }
     }
@@ -440,7 +440,7 @@ impl Inner {
             {
                 let mut closed = outcome.lock();
                 *closed = closed.and(Closed::Failed);
-                log::error!(target: lk_agents_abi::LOG_TARGET, error = error.to_string().as_str();
+                log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = error.to_string().as_str();
                         "failed to close avatar audio stream");
             }
         });

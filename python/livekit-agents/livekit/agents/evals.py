@@ -156,7 +156,9 @@ class JudgeGroup:
         judgments: dict[str, JudgmentResult] = {}
         for outcome in await _evaluate(self._judges, chat_ctx, reference, self._llm):
             if isinstance(outcome, JudgeOutcomeFailed):
-                logger.warning(f"Judge '{outcome.name}' failed: {outcome.error}")
+                logger.warning(
+                    "judge failed", extra={"judge": outcome.name, "lk.pii.error": outcome.error}
+                )
                 continue
             judgments[outcome.name] = outcome.judgment
 

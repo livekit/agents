@@ -91,6 +91,10 @@ pub trait SpanFacade {
 /// The process's telemetry: the application endpoint, message capture and the export counters.
 #[crate::host(functions(pid = false))]
 pub trait Telemetry {
+    /// Whether a GenAI attribute carries content in a hosted log.
+    #[host(function)]
+    fn _core_genai_content(key: String) -> bool;
+
     /// Starts the process's exporter, stamping `sdk_version`, with the application endpoint from
     /// the `OTEL_EXPORTER_OTLP_*` environment, and the process's product statistics unless they
     /// are opted out of. Later calls do nothing.

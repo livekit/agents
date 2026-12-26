@@ -4,8 +4,8 @@ use lk_agents_abi::errors::ProviderError;
 use lk_agents_abi::metrics::base::{LlmMetrics, Metadata, TtsMetrics};
 use lk_agents_abi::telemetry::decl::{Content, Json, Label, Measured, Seconds};
 use lk_agents_abi::telemetry::instruments::{
-    GenAiInputTokens, GenAiLabels, GenAiOperationDuration, GenAiOutputTokens, ModelLabels,
-    TokenModality,
+    GenAiInputTokens, GenAiLabels, GenAiOperationDuration, GenAiOutputTokens, GenAiTokenUsage,
+    ModelLabels, TokenDirection, TokenModality,
 };
 use lk_agents_abi::telemetry::spans::agent_turn::ResponseFunctionCall;
 use lk_agents_abi::telemetry::spans::common::GenAiOperation;
@@ -256,6 +256,7 @@ impl LlmTrace {
             &GenAiOperationDuration { operation: labels() },
             seconds(self.started, now),
         );
+        legacy_tokens(cx, &usage, labels);
         let input = [usage.input_text_tokens, usage.input_image_tokens, usage.input_audio_tokens];
         for (modality, count) in by_modality(usage.input_tokens, input) {
             let labels = GenAiInputTokens { operation: labels(), modality };
@@ -473,6 +474,26 @@ impl Drop for TtsTrace {
             span.end(None, self.failure.as_ref());
         }
     }
+}
+
+/// The legacy histogram counts a response once per nonzero direction, regardless of modality.
+fn legacy_tokens(cx: &Cx, usage: &TokenUsage, labels: impl Fn() -> GenAiLabels) {
+    for (direction, count) in
+        [(TokenDirection::Input, usage.input_tokens), (TokenDirection::Output, usage.output_tokens)]
+    {
+        if count > 0 {
+            measure(cx, &GenAiTokenUsage { operation: labels(), direction }, count);
+        }
+    }
+}
+
+pub fn realtime_tokens(cx: &Cx, usage: &TokenUsage, id: &ProviderId) {
+    legacy_tokens(cx, usage, || GenAiLabels {
+        operation: GenAiOperation::GenerateContent,
+        provider: Label(provider_name(id)),
+        model: Label(id.model.clone()),
+        response_model: Some(Label(id.model.clone())),
+    });
 }
 
 /// `total` tokens split as the GenAI registry asks: each reported modality, the rest (or a `0`

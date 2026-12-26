@@ -89,7 +89,7 @@ pub fn after_clear(
             None => error.to_string(),
         },
     };
-    log::error!(target: lk_agents_abi::LOG_TARGET, error = failed.as_str(); "failed to perform clear buffer rpc");
+    log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR) = failed.as_str(); "failed to perform clear buffer rpc");
     AfterClear::AwaitFinish { give_up_after: Some(Duration::ZERO) }
 }
 

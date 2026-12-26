@@ -104,6 +104,8 @@ pub(crate) struct VoiceSessionState {
     pub(crate) amd: Option<crate::telemetry::AmdDetection>,
     /// The event-loop stalls, which `agent_session` ends with.
     pub(crate) blocking: crate::telemetry::Blocking,
+    /// Telephony join keys survive unlink until the session span ends.
+    pub(crate) sip: std::collections::BTreeMap<String, String>,
     /// The turn span of each chat item, for the session report.
     pub(crate) item_turns: crate::telemetry::ItemTurns,
     pub(crate) storage: storage::StorageTurns,
@@ -199,6 +201,7 @@ impl VoiceSessionState {
             closing_span: None,
             amd: None,
             blocking: Default::default(),
+            sip: Default::default(),
             item_turns: Default::default(),
             storage: storage::StorageTurns::new(storage_enabled),
             experts: Default::default(),

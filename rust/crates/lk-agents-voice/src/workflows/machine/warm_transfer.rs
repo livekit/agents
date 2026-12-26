@@ -267,7 +267,7 @@ pub fn follow_merged_call(
         Ok(Some(_)) => MergedCall::Continues,
         Ok(None) => MergedCall::Unfollowed,
         Err(error) => {
-            log::error!(target: lk_agents_abi::LOG_TARGET, "caller room event stream failed after transfer: {error}");
+            log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "caller room event stream failed after transfer");
             MergedCall::Unfollowed
         }
     }

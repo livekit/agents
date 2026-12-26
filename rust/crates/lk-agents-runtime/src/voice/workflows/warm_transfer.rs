@@ -264,7 +264,7 @@ impl TransferRun {
             biased;
             dialled = self.dial(&host, &api, &caller) => {
                 if let Err(err) = dialled {
-                    log::error!(target: lk_agents_abi::LOG_TARGET, "could not dial human agent: {err}");
+                    log::error!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = err; "could not dial human agent");
                     self.abort_dial(&host).await;
                     self.settle(Err(TransferFailed::Dial));
                 }
@@ -432,7 +432,7 @@ impl TransferRun {
         let close = effects.close_human.is_some();
         self.perform(effects);
         if close && let Err(err) = host.disconnect_human(&telemetry::Cx::NONE).await {
-            log::debug!(target: lk_agents_abi::LOG_TARGET, "leaving the human agent's room failed: {err}");
+            log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = err; "leaving the human agent's room failed");
         }
     }
 
@@ -477,7 +477,7 @@ impl TransferRun {
         let caller_room = caller
             .name()
             .map_err(|error| TransferFailed::Host(HostError::new(error.to_string())))?;
-        log::debug!(target: lk_agents_abi::LOG_TARGET, "moving {HUMAN_AGENT_IDENTITY} to caller room {caller_room}");
+        log::debug!(target: lk_agents_abi::LOG_TARGET, ("lk.pii.room_name"):% = caller_room; "moving the human agent to the caller room");
         let moved = api
             .move_participant(
                 human_agent_room_name(&caller_room),
@@ -498,9 +498,9 @@ impl TransferRun {
                     MergedCall::Continues => {}
                     MergedCall::Unfollowed => return,
                     MergedCall::Ends { identity } => {
-                        log::info!(target: lk_agents_abi::LOG_TARGET, "participant disconnected from caller room: {identity}, closing");
+                        log::info!(target: lk_agents_abi::LOG_TARGET, ("lk.pii.participant_identity"):% = identity; "participant disconnected from caller room, closing");
                         if let Err(err) = api.delete_room(caller_room).await {
-                            log::warn!(target: lk_agents_abi::LOG_TARGET, "failed to delete the caller's room: {err}");
+                            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = err; "failed to delete the caller's room");
                         }
                         return;
                     }
@@ -628,7 +628,7 @@ impl Drop for CancelOnDrop {
                     Abandon::Cancel(sid) => twilio_cancel(api, dial, sid).await,
                     Abandon::DeleteRoom => {
                         if let Err(error) = api.delete_room(room).await {
-                            log::warn!(target: lk_agents_abi::LOG_TARGET, "could not delete the room of a Twilio call whose creation was lost: {error}");
+                            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "could not delete the room of a Twilio call whose creation was lost");
                         }
                     }
                 }

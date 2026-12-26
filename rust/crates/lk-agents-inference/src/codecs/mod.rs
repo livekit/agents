@@ -444,7 +444,7 @@ impl lk_agents_abi::media::codecs::AudioDecoder for StreamDecoder {
         // Cancelling first ends a pending `next`, which releases the output to close it.
         self.input.cancel();
         if let Err(error) = self.output.lock().await.close().await {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "the audio decoder did not close: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "the audio decoder did not close");
         }
     }
 }

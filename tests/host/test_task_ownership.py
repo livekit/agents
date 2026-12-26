@@ -23,7 +23,7 @@ async def test_a_failure_nobody_awaits_is_logged(caplog: pytest.LogCaptureFixtur
     """Regression: a background task's failure vanished, or surfaced only when GC ran."""
 
     def failures() -> list[logging.LogRecord]:
-        return [r for r in caplog.records if "unobserved" in r.getMessage()]
+        return [r for r in caplog.records if getattr(r, "task_name", None) == "unobserved"]
 
     async with TaskSet() as tasks:
         tasks.spawn(_fail(), name="unobserved")
@@ -42,7 +42,7 @@ async def test_a_failure_is_raised_to_its_awaiter_and_not_logged(
             await asyncio.gather(tasks.spawn(_fail(), name="awaited"))
         await asyncio.sleep(0)
 
-    assert not [r for r in caplog.records if "awaited" in r.getMessage()]
+    assert not [r for r in caplog.records if getattr(r, "task_name", None) == "awaited"]
 
 
 async def test_closing_cancels_and_joins_what_is_still_running() -> None:

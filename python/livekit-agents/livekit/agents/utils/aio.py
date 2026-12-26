@@ -413,7 +413,7 @@ async def _as_coroutine(aw: Awaitable[T]) -> T:
 
 def _report_unobserved(task: asyncio.Task[Any]) -> None:
     if task._log_traceback:
-        logger.error("task %s failed", task.get_name(), exc_info=task.exception())
+        logger.error("task failed", extra={"task_name": task.get_name()}, exc_info=task.exception())
 
 
 class ConnectionPool(_facades.ConnectionPool, Generic[T]):
@@ -474,7 +474,7 @@ class ConnectionPool(_facades.ConnectionPool, Generic[T]):
             if self._close_cb is not None:
                 await self._close_cb(conn)
         except Exception as e:
-            logger.warning("error closing connection %s: %s", conn, e)
+            logger.warning("failed to close connection", exc_info=e)
 
     @asynccontextmanager
     async def connection(self, *, conn_options: APIConnectOptions) -> AsyncGenerator[T, None]:

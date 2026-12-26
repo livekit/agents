@@ -105,7 +105,7 @@ impl Drop for Handling {
                     .spawn("rpc handler span", async move { cancelled(span, &*invocation).await });
             }
             Err(error) => {
-                log::warn!(target: lk_agents_abi::LOG_TARGET, "rpc_handler span: {error}")
+                log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "rpc_handler span")
             }
         }
     }
@@ -128,7 +128,7 @@ async fn cancelled(
         }
         Ok(None) => drop(span),
         Err(error) => {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, "rpc_handler cancel reason: {error}");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "rpc_handler cancel reason");
             drop(span);
         }
     }

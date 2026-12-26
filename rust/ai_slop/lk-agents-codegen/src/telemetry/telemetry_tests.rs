@@ -209,6 +209,8 @@ fn registry_rules_refuse_mistakes() {
         )
     };
     for (decls, message) in [
+        (span(r#"#[attr("lk.pii.text", legacy = "lk.text")] pub t: Content<String>,"#), "legacy keys cannot alias content"),
+        (span(r#"#[attr("lk.text", legacy = "lk.pii.text")] pub t: String,"#), "legacy keys cannot alias content"),
         (span("/// R.\n#[attr(\"lk.room_id\")] pub r: String,"), "name its `semconv::protocol` constant"),
         (span("/// T.\n#[attr(\"lk.text\")] pub t: Content<String>,"), "keys under `lk.pii.*`"),
         (span("/// T.\n#[attr(\"lk.pii.text\")] pub t: String,"), "is `Content<T>`"),

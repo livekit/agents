@@ -10,6 +10,6 @@ pub(crate) fn cleanup_failed(
     result: Result<(), lk_agents_storage::StorageError>,
 ) {
     if let Err(error) = result {
-        log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key; "{cleanup} failed after an earlier failure: {error}");
+        log::warn!(target: lk_agents_abi::LOG_TARGET, partition_key, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "{cleanup} failed after an earlier failure");
     }
 }

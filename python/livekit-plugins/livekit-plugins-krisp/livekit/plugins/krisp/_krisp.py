@@ -159,13 +159,18 @@ class _KrispLicenseSDKManager:
                 }
                 version = krisp_audio.getVersion()
                 logger.debug(
-                    "Krisp Audio SDK (license) initialized - Version: %d.%d.%d",
-                    version.major,
-                    version.minor,
-                    version.patch,
+                    "initialized the Krisp Audio SDK",
+                    extra={
+                        "version_major": version.major,
+                        "version_minor": version.minor,
+                        "version_patch": version.patch,
+                    },
                 )
             cls._reference_count += 1
-            logger.debug("Krisp SDK (license) reference count: %d", cls._reference_count)
+            logger.debug(
+                "decremented the Krisp SDK reference count",
+                extra={"reference_count": cls._reference_count},
+            )
             assert cls._module is not None
             return cls._module
 
@@ -176,13 +181,16 @@ class _KrispLicenseSDKManager:
             if cls._reference_count == 0:
                 return
             cls._reference_count -= 1
-            logger.debug("Krisp SDK (license) reference count: %d", cls._reference_count)
+            logger.debug(
+                "decremented the Krisp SDK reference count",
+                extra={"reference_count": cls._reference_count},
+            )
             if cls._reference_count == 0 and cls._module is not None:
                 try:
                     cls._module.globalDestroy()
                     logger.debug("Krisp Audio SDK (license) destroyed")
                 except Exception as e:
-                    logger.error(f"Error during Krisp SDK cleanup: {e}")
+                    logger.error("failed to clean up Krisp SDK", exc_info=e)
                 finally:
                     cls._module = None
                     cls._sample_rates = None
@@ -211,11 +219,16 @@ class _KrispLicenseSDKManager:
 
     @staticmethod
     def _log_callback(log_message: str, log_level: object) -> None:
-        logger.debug(f"[Krisp {log_level}] {log_message}")
+        logger.debug(
+            "received a Krisp SDK diagnostic",
+            extra={"sdk_log_level": log_level, "lk.pii.message": log_message},
+        )
 
     @staticmethod
     def _licensing_error_callback(error: object, error_message: str) -> None:
-        logger.error(f"[Krisp Licensing Error: {error}] {error_message}")
+        logger.error(
+            "Krisp licensing failed", extra={"lk.pii.error": error, "lk.pii.message": error_message}
+        )
 
 
 class KrispLicenseFrameProcessor(rtc.FrameProcessor[rtc.AudioFrame]):
@@ -271,9 +284,8 @@ class KrispLicenseFrameProcessor(rtc.FrameProcessor[rtc.AudioFrame]):
             init_sample_rate = sample_rate if sample_rate is not None else 16000
             self._create_session(init_sample_rate)
             logger.info(
-                "Krisp frame processor initialized with %dHz session "
-                "(adapts to the input sample rate and frame size)",
-                init_sample_rate,
+                "initialized an adaptive Krisp frame processor",
+                extra={"sample_rate_hz": init_sample_rate},
             )
         except Exception:
             if self._sdk_acquired:
@@ -294,7 +306,7 @@ class KrispLicenseFrameProcessor(rtc.FrameProcessor[rtc.AudioFrame]):
         if self._session is not None and self._sample_rate == sample_rate:
             return
 
-        logger.info("Creating Krisp session for sample rate: %dHz", sample_rate)
+        logger.info("creating a Krisp session", extra={"sample_rate_hz": sample_rate})
 
         model_info = self._module.ModelInfo()
         model_info.path = self._model_path
@@ -326,9 +338,8 @@ class KrispLicenseFrameProcessor(rtc.FrameProcessor[rtc.AudioFrame]):
             # Krisp NC expects mono audio; pass multi-channel frames through.
             if not self._warned_channels:
                 logger.warning(
-                    "Krisp filter not applied: expected mono audio but got %d "
-                    "channels; frames are passed through unprocessed.",
-                    frame.num_channels,
+                    "Krisp requires mono audio; passing frames through unprocessed",
+                    extra={"channel_count": frame.num_channels},
                 )
                 self._warned_channels = True
             return frame
@@ -359,7 +370,9 @@ class KrispLicenseFrameProcessor(rtc.FrameProcessor[rtc.AudioFrame]):
                 try:
                     chunk_out = self._session.process(chunk_in, self._noise_suppression_level)
                 except Exception as e:
-                    logger.error(f"Error processing frame: {e}")
+                    logger.debug(
+                        "Krisp failed to process audio frame; using original audio", exc_info=e
+                    )
                     chunk_out = chunk_in
                 if chunk_out is None or len(chunk_out) != chunk:
                     logger.warning("Krisp returned unexpected output, using original audio")

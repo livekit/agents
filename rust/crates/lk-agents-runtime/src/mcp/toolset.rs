@@ -141,7 +141,7 @@ async fn close_when_idle(
         state.listed = false;
     }
     if let Err(error) = host.close_idle(&cx, &context).await {
-        log::debug!(target: lk_agents_abi::LOG_TARGET, "MCP idle close ran natively, the host's failed: {error}");
+        log::debug!(target: lk_agents_abi::LOG_TARGET, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "MCP idle close ran natively, the host's failed");
         session.close().await;
     }
 }

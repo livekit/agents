@@ -192,14 +192,14 @@ class STT(stt.STT):
         """
         if is_given(endpointing_sensitivity) and model != "chirp_3":
             logger.warning(
-                "endpointing_sensitivity is only supported with the chirp_3 model; ignoring."
+                "endpointing_sensitivity is only supported with the chirp_3 model; ignoring"
             )
             endpointing_sensitivity = NOT_GIVEN
 
         if is_given(adaptation):
             if is_given(keywords):
                 logger.warning(
-                    "Both 'adaptation' and 'keywords' are set; 'keywords' will be ignored."
+                    "both 'adaptation' and 'keywords' are set; 'keywords' will be ignored"
                 )
 
         if not is_given(use_streaming):
@@ -208,7 +208,7 @@ class STT(stt.STT):
         if model == "chirp_3":
             if is_given(enable_word_time_offsets) and enable_word_time_offsets:
                 logger.warning(
-                    "Chirp 3 does not support word timestamps, setting 'enable_word_time_offsets' to False."
+                    "Chirp 3 does not support word timestamps, setting 'enable_word_time_offsets' to False"
                 )
             enable_word_time_offsets = False
         elif is_given(enable_word_time_offsets):
@@ -218,7 +218,7 @@ class STT(stt.STT):
 
         if is_given(custom_prompt_config) and model != "chirp_3":
             logger.warning(
-                "custom_prompt_config is only supported with the chirp_3 model; ignoring."
+                "custom_prompt_config is only supported with the chirp_3 model; ignoring"
             )
             custom_prompt_config = NOT_GIVEN
 
@@ -477,13 +477,13 @@ class STT(stt.STT):
         if is_given(adaptation):
             if is_given(keywords) or is_given(self._config.keywords):
                 logger.warning(
-                    "Both 'adaptation' and 'keywords' are set; 'keywords' will be ignored."
+                    "both 'adaptation' and 'keywords' are set; 'keywords' will be ignored"
                 )
             self._config.adaptation = adaptation
         if is_given(keywords):
             if is_given(self._config.adaptation) and not is_given(adaptation):
                 logger.warning(
-                    "Both 'adaptation' and 'keywords' are set; 'keywords' will be ignored."
+                    "both 'adaptation' and 'keywords' are set; 'keywords' will be ignored"
                 )
             self._user_keywords = list(keywords)
             # re-merge with the active session keyterms so a user update doesn't drop them,
@@ -497,7 +497,7 @@ class STT(stt.STT):
         if is_given(endpointing_sensitivity):
             if self._config.model != "chirp_3":
                 logger.warning(
-                    "endpointing_sensitivity is only supported with the chirp_3 model; ignoring."
+                    "endpointing_sensitivity is only supported with the chirp_3 model; ignoring"
                 )
                 endpointing_sensitivity = NOT_GIVEN
             else:
@@ -505,7 +505,7 @@ class STT(stt.STT):
         if is_given(custom_prompt_config):
             if self._config.model != "chirp_3":
                 logger.warning(
-                    "custom_prompt_config is only supported with the chirp_3 model; ignoring."
+                    "custom_prompt_config is only supported with the chirp_3 model; ignoring"
                 )
                 custom_prompt_config = NOT_GIVEN
             else:
@@ -518,8 +518,7 @@ class STT(stt.STT):
             # model was switched away from chirp_3; a previously configured prompt is no
             # longer valid for the new model and must not be sent with it.
             logger.warning(
-                "model changed away from chirp_3; clearing previously configured "
-                "custom_prompt_config."
+                "model changed away from chirp_3; clearing previously configured custom_prompt_config"
             )
             self._config.custom_prompt_config = NOT_GIVEN
 
@@ -802,9 +801,7 @@ class SpeechStream(stt.RecognizeStream):
                             )
                         )
                         if time.time() - self._session_connected_at > _max_session_duration:
-                            logger.debug(
-                                "Google STT maximum connection time reached. Reconnecting..."
-                            )
+                            logger.debug("Google STT maximum connection time reached. Reconnecting")
                             self._pool.remove(client)
                             if self._speaking:
                                 self.send(stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH))
@@ -868,7 +865,7 @@ class SpeechStream(stt.RecognizeStream):
             except GoogleAPICallError as e:
                 if e.code == 409:
                     if audio_pushed:
-                        logger.debug("stream timed out, restarting.")
+                        logger.debug("stream timed out, restarting")
                 else:
                     raise api_status_error(e) from e
             except Exception as e:

@@ -348,17 +348,23 @@ class AvatarSession(ForwardingAvatarSession):
             pass  # one ack per speak chunk, too frequent to log
         elif event_type == "agent.audio_buffer_committed":
             # command ack; playback follows speak_* / agent.state_updated
-            logger.debug(f"LiveAvatar {event_type}")
+            logger.debug("received a LiveAvatar lifecycle event", extra={"event_type": event_type})
         elif event_type == "error":
-            logger.error(f"LiveAvatar error: {event.get('error', event)}")
+            logger.error("LiveAvatar error", extra={"lk.pii.error": event.get("error", event)})
         elif event_type == "warning":
-            logger.warning(f"LiveAvatar warning: {event.get('warning', event)}")
+            logger.warning(
+                "received a LiveAvatar warning",
+                extra={"lk.pii.warning": event.get("warning", event)},
+            )
         else:
-            logger.debug(f"Unhandled LiveAvatar event: {event_type}")
+            logger.debug("ignored an unhandled LiveAvatar event", extra={"event_type": event_type})
 
     def _handle_agent_state_updated(self, event: _ServerEvent) -> None:
         new_state = event.get("new_state", event.get("state"))
-        logger.debug(f"LiveAvatar agent state: {event.get('previous_state')} -> {new_state}")
+        logger.debug(
+            "LiveAvatar agent state changed",
+            extra={"previous_state": event.get("previous_state"), "state": new_state},
+        )
         if new_state == "talking":
             self._handle_agent_speak_started(event)
         # Idle/listening transitions have no source_event_id in LITE mode. Only the

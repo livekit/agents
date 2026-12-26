@@ -901,7 +901,7 @@ impl VoiceDriver {
         if let Some(state) = self.activity.speech_scheduler.speech_mut(speech)
             && let Err(error) = state.mark_generation_done()
         {
-            log::warn!(target: lk_agents_abi::LOG_TARGET, speech = speech.0, error:% = error; "speech step ended without an active generation");
+            log::warn!(target: lk_agents_abi::LOG_TARGET, speech = speech.0, (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = error; "speech step ended without an active generation");
         }
         self.record_trace(SpeechStep::StepSpoken { speech, step, interrupted });
         // The step's edge is spent: the next step's first frame is a new one.

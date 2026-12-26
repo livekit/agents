@@ -398,6 +398,7 @@ pub enum ServerSpeech {
     Stopped,
     /// The server's transcript of the user's words, and the id of the item it transcribes.
     Transcription {
+        has_onset: bool,
         text: String,
         is_final: bool,
         item_id: String,

@@ -655,8 +655,16 @@ impl RealtimeSpans {
                 );
                 telemetry::end(late, ());
             }
-            None => remember(&mut state.early, m.clone()),
+            None => {
+                remember(&mut state.early, m.clone());
+                drop(state);
+            }
         }
+        lk_agents_inference::telemetry::realtime_tokens(
+            session,
+            &m.tokens,
+            &model.unwrap_or_default(),
+        );
     }
 }
 

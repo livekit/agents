@@ -127,7 +127,7 @@ impl Conn {
                     return Some(socket);
                 }
                 Err(e) if e.is_final() => {
-                    log::warn!(target: lk_agents_abi::LOG_TARGET, (log_keys::AGENTDB_DATABASE_ID) = self.0.opts.database_id.as_str(); "agentdb redial refused for good: {e}");
+                    log::warn!(target: lk_agents_abi::LOG_TARGET, (log_keys::AGENTDB_DATABASE_ID) = self.0.opts.database_id.as_str(), (lk_agents_abi::telemetry::spans::common::log_keys::ERROR):% = e; "agentdb redial refused for good");
                     self.0.state.lock().fatal = Some(e);
                     return None;
                 }

@@ -314,6 +314,23 @@ pub enum AudioConsumer {
     AvatarReceiver,
 }
 
+/// Legacy histogram of per-response totals, alongside the per-modality counters.
+#[metric(name = "gen_ai.client.token.usage", kind = Histogram, unit = "{token}", bounds = TOKEN_BOUNDS)]
+#[derive(Attrs)]
+pub struct GenAiTokenUsage {
+    #[attrs]
+    pub operation: GenAiLabels,
+    /// Direction of the token count in the legacy usage histogram.
+    #[attr("gen_ai.token.type")]
+    pub direction: TokenDirection,
+}
+
+#[derive(SpanValue, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenDirection {
+    Input,
+    Output,
+}
+
 /// Input tokens of each LLM response, one measurement per modality.
 #[metric(name = otel::GEN_AI_CLIENT_INFERENCE_USAGE_INPUT_TOKENS, kind = Counter, unit = "{token}")]
 #[derive(Attrs)]

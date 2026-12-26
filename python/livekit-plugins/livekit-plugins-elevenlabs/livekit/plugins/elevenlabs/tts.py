@@ -371,10 +371,8 @@ class TTS(tts.TTS):
             ignored.extend(f"voice_settings.{name}" for name in settings if name != "stability")
         if ignored:
             logger.warning(
-                "model '%s' is synthesized via ElevenLabs' text-to-dialogue API, which "
-                "does not support these options; they will be ignored: %s",
-                self._opts.model,
-                ", ".join(ignored),
+                "ElevenLabs text-to-dialogue does not support these options; ignoring them",
+                extra={"model": self._opts.model, "ignored_options": ", ".join(ignored)},
             )
 
     async def list_voices(self) -> list[Voice]:

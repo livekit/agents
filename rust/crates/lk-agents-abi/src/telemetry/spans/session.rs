@@ -1,7 +1,7 @@
 use super::agent_turn::AgentTurn;
 use super::common::{GenAiOperation, ParticipantAttrs};
 use super::job::JobEntrypoint;
-use crate::telemetry::decl::{Attrs, Content, Current, Seconds, SpanValue, event, span};
+use crate::telemetry::decl::{Attrs, Content, Current, Json, Seconds, SpanValue, event, span};
 use crate::telemetry::semconv::{otel, protocol};
 use crate::voice::events::{AgentState, UserState};
 use crate::voice::{amd, rtc};
@@ -47,6 +47,25 @@ pub struct AgentSessionEnd {
     /// The longest stall, in seconds.
     #[attr("lk.blocking.max_duration")]
     pub blocking_max: Option<Seconds>,
+    #[attrs]
+    pub sip: SipAttrs,
+}
+
+/// Fixed SIP fields. The session also carries participant-defined keys under `lk.sip.*`.
+#[derive(Attrs, Default)]
+pub struct SipAttrs {
+    /// LiveKit SIP call ID of the linked participant.
+    #[attr("lk.sip.callID")]
+    pub call_id: Option<String>,
+    /// Full SIP Call-ID of the linked participant.
+    #[attr("lk.sip.callIDFull")]
+    pub call_id_full: Option<String>,
+    /// SIP trunk ID of the linked participant.
+    #[attr("lk.sip.trunkID")]
+    pub trunk_id: Option<String>,
+    /// SIP dispatch rule ID of the linked participant.
+    #[attr("lk.sip.ruleID")]
+    pub rule_id: Option<String>,
     /// Phone number of a linked SIP participant.
     #[attr("lk.pii.sip.phoneNumber")]
     pub sip_phone_number: Option<Content<String>>,
@@ -173,7 +192,7 @@ pub struct EventLoopBlockedEvent {
 pub struct SessionStart;
 
 /// Closing the session.
-#[span(name = "session_close", parent = AgentSession, handle = Manual)]
+#[span(name = "session_close", parent = AgentSession, end = SessionCloseEnd, handle = Manual)]
 #[derive(Attrs)]
 pub struct SessionClose {
     /// Why the session closed.
@@ -185,6 +204,13 @@ pub struct SessionClose {
     /// The close error's type, when closed by an error.
     #[attr(otel::EXCEPTION_TYPE)]
     pub error: Option<String>,
+}
+
+#[derive(Attrs)]
+pub struct SessionCloseEnd {
+    /// Final per-model usage in the 1.x flat JSON format.
+    #[attr("lk.session_usage")]
+    pub usage: Json<Vec<serde_json::Value>>,
 }
 
 #[derive(SpanValue, Debug, Clone, Copy, PartialEq, Eq)]

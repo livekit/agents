@@ -172,8 +172,7 @@ pub struct SpanRecord {
     pub job: Option<JobKey>,
 }
 
-/// An OTLP log record. The framework emits only the session report's records; process logs
-/// go to stdout.
+/// An OTLP process log or session report record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogRecord {
     pub scope: Key,
@@ -230,7 +229,9 @@ pub struct Measurement {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Record {
     Span(SpanRecord),
+    /// Session report data stays on the Cloud route.
     Log(LogRecord),
+    ProcessLog(LogRecord),
     Measurement(Measurement),
 }
 
