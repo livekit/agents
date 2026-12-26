@@ -8,15 +8,18 @@ import json
 import re
 import uuid
 from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
+import httpx
 import pytest
 from a2a.types import a2a_pb2 as pb
 
 from livekit.agents import (
     Agent,
     DelegationOptions,
+    InputRequired,
     SessionState,
     TextSession,
     VoiceSession,
@@ -25,7 +28,7 @@ from livekit.agents import (
     persisted,
 )
 from livekit.agents.a2a import RemoteAgent
-from livekit.agents.llm import ChatContext, FunctionToolCall
+from livekit.agents.llm import ChatContext, FunctionCallOutput, FunctionToolCall
 from livekit.agents.storage import ContextStore
 from tests.fakes import (
     FakeAudioInput,
@@ -822,6 +825,75 @@ def said(session: VoiceSession, text: str) -> bool:
         item.type == "message" and item.role == "assistant" and item.text_content == text
         for item in session.history.items
     )
+
+
+@pytest.mark.parametrize("asks", [False, True], ids=["work-finishes", "work-asks"])
+@pytest.mark.parametrize("inbox", ["queue", "live"])
+async def test_a_follow_up_to_a_working_task_loses_no_result(
+    a2a_door: Callable[..., AbstractAsyncContextManager[httpx.AsyncClient]],
+    inbox: Literal["queue", "live"],
+    asks: bool,
+) -> None:
+    """An accepted correction and its result belong to the original task."""
+    release = asyncio.Event()
+    received: list[tuple[str, str]] = []
+
+    async def travel(ctx: agents_a2a.A2ASessionContext) -> str | InputRequired:
+        received.append((ctx.task_id, ctx.message.text_content or ""))
+        if len(received) > 1:
+            return "Changed to Saturday"
+        await release.wait()
+        return InputRequired("Window or aisle?") if asks else "Booked for Friday"
+
+    store = ContextStore()
+    task_ids: list[str] = []
+
+    def frontend(history: ChatContext) -> str | FunctionToolCall:
+        calls = [item for item in history.items if item.type == "function_call"]
+        if not calls:
+            return tool_call("travel", request="Book Friday")
+        if latest_human(history) == "Actually Saturday" and len(calls) == 1:
+            return tool_call("travel", request="Actually Saturday", task_id=task_ids[0])
+        return "Okay."
+
+    async def started() -> bool:
+        remotes = (await store.load_session()).remote_agents.values()
+        task_ids[:] = [task_id for remote in remotes for task_id in remote.tasks]
+        return bool(received and task_ids)
+
+    async with a2a_door(travel, inbox=inbox) as door:
+        async with VoiceSession(
+            context=store.bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+        ) as session:
+            remote = RemoteAgent(str(door.base_url).rstrip("/"), name="travel", token="t")
+            await session.start(
+                Agent(
+                    name="desk",
+                    instructions="Help with travel.",
+                    tools=[remote.as_tool()],
+                    llm=FakeLLM(frontend),
+                )
+            )
+            await session.generate_reply(user_input="Book Friday")
+            async with asyncio.timeout(5):
+                while not await started():
+                    await asyncio.sleep(0.01)
+            await session.generate_reply(user_input="Actually Saturday")
+            release.set()
+            await until(lambda: len(received) == 2, "the follow-up never reached the backend")
+
+            def outputs() -> list[FunctionCallOutput]:
+                return [i for i in session.history.items if i.type == "function_call_output"]
+
+            await until(
+                lambda: any(o.is_error or "Changed to Saturday" in o.output for o in outputs()),
+                "the follow-up's result never arrived",
+            )
+            await session.wait_for_idle()
+            assert not [o.output for o in outputs() if o.is_error]
+            assert received == [(task_ids[0], "Book Friday"), (task_ids[0], "Actually Saturday")]
+            assert "Changed to Saturday" in outputs()[0].output
+            assert sum("Changed to Saturday" in o.output for o in outputs()) == 1
 
 
 async def test_a_working_task_correction_keeps_the_original_call_as_the_only_result_owner(

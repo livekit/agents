@@ -305,7 +305,7 @@ impl TaskMachine {
         // A live continuation answers with the task it continues, even when this request
         // drained its own message: the receipt only points there.
         let own_continuation =
-            live && turn.continued.is_some() && turn.task_ids.contains(&own_task);
+            live && turn.answer_task != own_task && turn.task_ids.contains(&own_task);
         if !turn.drain || own_continuation {
             self.answer = Some((turn.answer_task.clone(), settled.output));
         }
