@@ -48,7 +48,7 @@ from ..types import (
     NotGivenOr,
     TranscriptChunk,
 )
-from ..utils import aio, is_dev_mode, is_given, is_hosted, shortuuid
+from ..utils import aio, is_given, shortuuid
 from ..version import __version__
 from . import Agent, ModelSettings, _BindingContextVar, _VoiceBinding, io
 from ._session_callbacks import _DynamicInstructions, _SessionNodes
@@ -218,13 +218,13 @@ class SessionAdapter:
             allow_interruptions=session.options["interruption"]["enabled"],
             agent_mode=None,
             session_mode=options.interruption_mode,
-            hosted=is_hosted(),
-            dev_mode=is_dev_mode(),
         )
         if verdict["message"]:
             log = logger.warning if verdict["level"] == "warning" else logger.info
             log(verdict["message"])
         if not verdict["build"]:
+            return None
+        if options.interruption_mode is None and not _core.use_cloud_detectors():
             return None
         try:
             return inference.AdaptiveInterruptionDetector()

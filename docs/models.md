@@ -43,6 +43,14 @@ for Speechmatics and OpenAI. Its stream is a `SpeechStream`.
 
 `inference.TurnDetector()` is an end-of-turn model for
 `VoiceSession(turn_handling={"turn_detection": ...})`.
+The turn detector defaults to cloud `v1` and compatible sessions use adaptive interruption
+with a job token, explicit inference credentials, or room credentials for a
+`.livekit.cloud` or `.livekit.run` host. Otherwise, they use local `v1-mini` and VAD.
+
+For a self-hosted server or custom domain, set `LIVEKIT_INFERENCE_API_KEY` and
+`LIVEKIT_INFERENCE_API_SECRET` to enable both cloud defaults. To keep both detectors local,
+set `version="v1-mini"` and the interruption mode to `"vad"`.
+
 On a call with adaptive interruption, the session runs an
 `inference.AdaptiveInterruptionDetector`, which reports `voice.events.OverlappingSpeechEvent`s and fails
 with `InterruptionDetectionError`. A realtime model's `inference_class` is an

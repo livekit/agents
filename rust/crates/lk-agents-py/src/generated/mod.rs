@@ -328,6 +328,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(inference::inference_api_secret, m)?)?;
     m.add_function(wrap_pyfunction!(inference::inference_url, m)?)?;
     m.add_function(wrap_pyfunction!(inference::inference_credentials, m)?)?;
+    m.add_function(wrap_pyfunction!(inference::use_cloud_detectors, m)?)?;
     m.add_function(wrap_pyfunction!(inference::identify_host, m)?)?;
     m.add_function(wrap_pyfunction!(inference::inference_identity_headers, m)?)?;
     m.add_function(wrap_pyfunction!(inference::inference_quota_usage, m)?)?;

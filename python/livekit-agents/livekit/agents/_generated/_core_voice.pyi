@@ -933,8 +933,6 @@ def resolve_interruption_detector(
     allow_interruptions: bool,
     agent_mode: InterruptionMode | None,
     session_mode: InterruptionMode | None,
-    hosted: bool,
-    dev_mode: bool,
 ) -> InterruptionGateVerdict:
     """`AgentActivity._resolve_interruption_detection`: whether to build the detector, and if not,
     why. Constructing it stays the host's.

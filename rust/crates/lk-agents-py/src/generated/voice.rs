@@ -4480,7 +4480,7 @@ pub fn rt_server_turn_detection(
 /// `AgentActivity._resolve_interruption_detection`: whether to build the detector, and if not,
 /// why. Constructing it stays the host's.
 #[pyfunction]
-#[pyo3(signature = (*, stt_aligned_transcript, stt_streaming, realtime, rt_server_turn_detection, has_vad, turn_detection, allow_interruptions, agent_mode, session_mode, hosted, dev_mode))]
+#[pyo3(signature = (*, stt_aligned_transcript, stt_streaming, realtime, rt_server_turn_detection, has_vad, turn_detection, allow_interruptions, agent_mode, session_mode))]
 pub fn resolve_interruption_detector<'py>(
     py: Python<'py>,
     stt_aligned_transcript: ::std::option::Option<bool>,
@@ -4492,8 +4492,6 @@ pub fn resolve_interruption_detector<'py>(
     allow_interruptions: bool,
     agent_mode: Option<Bound<'_, PyAny>>,
     session_mode: Option<Bound<'_, PyAny>>,
-    hosted: bool,
-    dev_mode: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     crate::py_calls::check_pid()?;
     let turn_detection = turn_detection
@@ -4508,7 +4506,7 @@ pub fn resolve_interruption_detector<'py>(
         .map(|v| crate::generated::records::turn::interruption_mode_from_py(v.as_any()))
         .transpose()?;
     let out = crate::py_calls::detached(py, || {
-        <InterruptionGateFunctionsImpl as ::lk_agents_abi::voice::session_options::InterruptionGateFunctions>::resolve_interruption_detector(stt_aligned_transcript, stt_streaming, realtime, rt_server_turn_detection, has_vad, turn_detection, allow_interruptions, agent_mode, session_mode, hosted, dev_mode)
+        <InterruptionGateFunctionsImpl as ::lk_agents_abi::voice::session_options::InterruptionGateFunctions>::resolve_interruption_detector(stt_aligned_transcript, stt_streaming, realtime, rt_server_turn_detection, has_vad, turn_detection, allow_interruptions, agent_mode, session_mode)
     });
     crate::generated::records::session_options::interruption_gate_verdict_to_py(py, out)
 }

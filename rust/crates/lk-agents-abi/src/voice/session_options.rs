@@ -578,7 +578,7 @@ pub struct ResolvedSessionOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterruptionGateVerdict {
     pub build: bool,
-    /// `"cannot_gatekeep"`, `"interruptions_disabled"`, `"asked_vad"`, `"production_default"`.
+    /// `"cannot_gatekeep"`, `"interruptions_disabled"`, `"asked_vad"`.
     pub reason: Option<String>,
     pub level: Option<crate::voice::events::DiagnosticLevel>,
     pub message: Option<String>,
@@ -615,8 +615,6 @@ pub trait InterruptionGateFunctions {
         allow_interruptions: bool,
         agent_mode: Option<InterruptionMode>,
         session_mode: Option<InterruptionMode>,
-        hosted: bool,
-        dev_mode: bool,
     ) -> InterruptionGateVerdict;
 }
 

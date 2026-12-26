@@ -195,14 +195,12 @@ impl EotTransport for FailedTransport {
 /// The turn detector a host constructs.
 pub fn select(
     version: Option<&str>,
-    hosted: bool,
-    dev: bool,
     url: &str,
     key: &str,
     secret: &str,
     local_fallback: bool,
 ) -> Result<EotSelection, Invalid> {
-    let mut cloud = version.map_or(hosted || dev, |v| v == "v1");
+    let mut cloud = version.is_none() || version == Some("v1");
     let mut warnings = vec![];
     if cloud {
         // Token mode needs no key and no secret. The requests use the job's inference token.
@@ -223,7 +221,11 @@ pub fn select(
                     "TurnDetector(version='v1') requires {missing} (env or constructor argument)."
                 )));
             }
-            warnings.push(format!("LIVEKIT_INFERENCE_URL is set but {missing} missing; falling back to the turn-detector-v1-mini model"));
+            if !key.is_empty() || !secret.is_empty() {
+                warnings.push(format!(
+                    "{missing} missing, falling back to the turn-detector-v1-mini model"
+                ));
+            }
             cloud = false;
         }
     }
@@ -242,17 +244,15 @@ mod tests {
     use super::*;
     #[test]
     fn explicit_cloud_requires_credentials_but_auto_degrades() {
-        assert!(select(Some("v1"), false, false, "url", "", "secret", true).is_err());
-        let EotSelection { model, warnings } =
-            select(None, true, false, "url", "", "secret", true).unwrap();
+        assert!(select(Some("v1"), "url", "", "secret", true).is_err());
+        let EotSelection { model, warnings } = select(None, "url", "", "secret", true).unwrap();
         assert_eq!(model, TurnDetectorModel::V1Mini);
         assert_eq!(warnings.len(), 1);
-        let model = |version, hosted| select(version, hosted, true, "url", "key", "secret", true);
-        assert_eq!(model(None, false).unwrap().model, TurnDetectorModel::V1);
-        // Hosted on Cloud in production: the cloud model, as in development (1.x `is_hosted()`).
-        let hosted = select(None, true, false, "url", "key", "secret", true).unwrap();
-        assert_eq!(hosted.model, TurnDetectorModel::V1);
-        assert_eq!(model(Some("v1-mini"), true).unwrap().model, TurnDetectorModel::V1Mini);
-        assert_eq!(select(None, false, false, "", "", "", false).unwrap().warnings.len(), 1);
+        let model = |version| select(version, "url", "key", "secret", true).unwrap().model;
+        assert_eq!(model(None), TurnDetectorModel::V1);
+        assert_eq!(model(Some("v1-mini")), TurnDetectorModel::V1Mini);
+        let local = select(None, "", "", "", false).unwrap();
+        assert_eq!(local.model, TurnDetectorModel::V1Mini);
+        assert_eq!(local.warnings.len(), 1);
     }
 }

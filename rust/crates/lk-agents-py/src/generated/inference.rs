@@ -66,6 +66,21 @@ pub fn inference_credentials<'py>(
     crate::generated::records::inference_credentials::credentials_to_py(py, out)
 }
 
+/// Whether automatic turn and interruption detection can use the inference gateway.
+#[pyfunction]
+#[pyo3(signature = (api_key = None, api_secret = None))]
+pub fn use_cloud_detectors(
+    py: Python<'_>,
+    api_key: ::std::option::Option<::std::string::String>,
+    api_secret: ::std::option::Option<::std::string::String>,
+) -> PyResult<bool> {
+    crate::py_calls::check_pid()?;
+    let out = crate::py_calls::detached(py, || {
+        <InferenceCredentialsImpl as ::lk_agents_abi::inference::InferenceCredentials>::use_cloud_detectors(api_key, api_secret)
+    });
+    ::pyo3::PyResult::Ok(out)
+}
+
 /// Names the host SDK on every inference request this process makes (`User-Agent`); the
 /// first name given holds.
 #[pyfunction]
@@ -269,12 +284,10 @@ pub fn llm_unsupported_params(
 
 /// The turn detector a host constructs.
 #[pyfunction]
-#[pyo3(signature = (version, hosted, dev, url, key, secret, local_fallback))]
+#[pyo3(signature = (version, url, key, secret, local_fallback))]
 pub fn eot_select<'py>(
     py: Python<'py>,
     version: ::std::option::Option<::std::string::String>,
-    hosted: bool,
-    dev: bool,
     url: ::std::string::String,
     key: ::std::string::String,
     secret: ::std::string::String,
@@ -283,8 +296,6 @@ pub fn eot_select<'py>(
     let out = crate::py_calls::detached(py, || {
         <InferenceModelsImpl as ::lk_agents_abi::inference::InferenceModels>::eot_select(
             version,
-            hosted,
-            dev,
             url,
             key,
             secret,

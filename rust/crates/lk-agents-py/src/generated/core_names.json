@@ -304,6 +304,7 @@
     "tts_fallback_capabilities",
     "tts_markup_provider_key",
     "tts_node",
+    "use_cloud_detectors",
     "user_turn_exceeded_reply",
     "validate_card_number",
     "validate_synthesis",

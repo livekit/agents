@@ -59,13 +59,11 @@ impl InferenceModels for Models {
 
     fn eot_select(
         version: Option<String>,
-        hosted: bool,
-        dev: bool,
         url: String,
         key: String,
         secret: String,
         local_fallback: bool,
     ) -> Result<lk_agents_abi::inference::EotSelection, Invalid> {
-        crate::eot::select(version.as_deref(), hosted, dev, &url, &key, &secret, local_fallback)
+        crate::eot::select(version.as_deref(), &url, &key, &secret, local_fallback)
     }
 }

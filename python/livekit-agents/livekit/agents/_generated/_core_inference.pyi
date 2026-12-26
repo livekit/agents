@@ -38,6 +38,9 @@ def inference_credentials(
     ladders above); a `ValueError` when the key or the secret does not resolve.
     """
 
+def use_cloud_detectors(api_key: str | None = None, api_secret: str | None = None) -> bool:
+    """Whether automatic turn and interruption detection can use the inference gateway."""
+
 def identify_host(user_agent: str) -> None:
     """Names the host SDK on every inference request this process makes (`User-Agent`); the
     first name given holds.
@@ -84,8 +87,6 @@ def llm_unsupported_params(
 
 def eot_select(
     version: str | None,
-    hosted: bool,
-    dev: bool,
     url: str,
     key: str,
     secret: str,
