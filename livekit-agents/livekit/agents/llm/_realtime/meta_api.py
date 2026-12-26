@@ -125,6 +125,31 @@ def _literal_values(schema: dict[str, Any]) -> list[Any] | None:
     return None
 
 
+def _required_names(schema: dict[str, Any]) -> set[str]:
+    required = schema.get("required")
+    return set(required) if isinstance(required, list) else set()
+
+
+def _same_schema(first: Any, second: Any) -> bool:
+    """Compare JSON schemas, treating ``required`` as an unordered set."""
+    if isinstance(first, dict) and isinstance(second, dict):
+        if first.keys() != second.keys():
+            return False
+        for key, value in first.items():
+            other = second[key]
+            if key == "required" and isinstance(value, list) and isinstance(other, list):
+                if set(value) != set(other):
+                    return False
+            elif not _same_schema(value, other):
+                return False
+        return True
+    if isinstance(first, list) and isinstance(second, list):
+        return len(first) == len(second) and all(
+            _same_schema(a, b) for a, b in zip(first, second, strict=True)
+        )
+    return first == second
+
+
 def _merge_property_schemas(first: Any, second: Any) -> tuple[Any, bool]:
     """Combine one property's schema from two object variants of a union."""
     if not isinstance(first, dict) or not isinstance(second, dict):
@@ -148,9 +173,9 @@ def _merge_property_schemas(first: Any, second: Any) -> tuple[Any, bool]:
         return merged, True
 
     if first.get("type") == "object" or "properties" in first or "properties" in second:
-        if first.get("properties") != second.get("properties") or first.get(
-            "required"
-        ) != second.get("required"):
+        if not _same_schema(first.get("properties"), second.get("properties")) or _required_names(
+            first
+        ) != _required_names(second):
             return first, False
     return first, True
 
@@ -159,6 +184,29 @@ def _resolve_property_schema(schema: Any, defs: dict[str, Any], depth: int) -> A
     if isinstance(schema, dict) and (resolved := _resolve_ref(schema, defs, depth)) is not None:
         return resolved
     return schema
+
+
+def _select_union_branch(schema: dict[str, Any], option: dict[str, Any]) -> dict[str, Any]:
+    """Use one branch when the variants cannot be merged; keep shared object fields."""
+    container_properties = schema.get("properties")
+    if (
+        option.get("type") == "object"
+        or isinstance(option.get("properties"), dict)
+        or isinstance(container_properties, dict)
+    ):
+        properties = dict(container_properties or {})
+        properties.update(option.get("properties") or {})
+        required = list(
+            dict.fromkeys([*(schema.get("required") or []), *(option.get("required") or [])])
+        )
+        result: dict[str, Any] = {"type": "object", "properties": properties}
+        if required:
+            result["required"] = [name for name in properties if name in required]
+    else:
+        result = dict(option)
+    if isinstance(schema.get("description"), str):
+        result.setdefault("description", schema["description"])
+    return result
 
 
 def _merge_union_objects(
@@ -249,11 +297,12 @@ def sanitize_schema(
             options.append(resolved_option if resolved_option is not None else option)
         merged = _merge_union_objects(schema, options, defs, depth) if options else None
         if merged is None:
-            merged = dict(options[0]) if options else {"type": "string"}
-            if (resolved := _resolve_ref(merged, defs, depth)) is not None:
-                merged = resolved
-            if "description" in schema:
-                merged.setdefault("description", schema["description"])
+            if options:
+                merged = _select_union_branch(schema, options[0])
+            else:
+                merged = {"type": "string"}
+                if "description" in schema:
+                    merged["description"] = schema["description"]
         schema = merged
     schema_type = schema.get("type")
     if isinstance(schema_type, list):

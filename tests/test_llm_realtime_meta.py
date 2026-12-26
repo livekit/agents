@@ -895,6 +895,91 @@ def test_schema_keeps_one_variant_when_shared_fields_conflict() -> None:
     }
 
 
+def test_schema_keeps_shared_properties_when_union_falls_back() -> None:
+    schema = {
+        "properties": {
+            "email": {"type": "string"},
+            "phone": {"type": "string"},
+            "webhook": {"type": "string"},
+        },
+        "oneOf": [
+            {"required": ["email"]},
+            {
+                "required": ["recipient"],
+                "properties": {"recipient": {"type": "integer"}},
+            },
+            {
+                "required": ["recipient"],
+                "properties": {
+                    "recipient": {
+                        "type": "object",
+                        "properties": {"url": {"type": "string"}},
+                        "required": ["url"],
+                    }
+                },
+            },
+        ],
+    }
+
+    assert proto.sanitize_schema(schema) == {
+        "type": "object",
+        "properties": {
+            "email": {"type": "string"},
+            "phone": {"type": "string"},
+            "webhook": {"type": "string"},
+        },
+        "required": ["email"],
+    }
+
+
+def test_schema_merges_variants_with_reordered_nested_required_fields() -> None:
+    schema = {
+        "$defs": {
+            "Standard": {
+                "type": "object",
+                "properties": {
+                    "kind": {"const": "standard", "type": "string"},
+                    "address": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}, "zip": {"type": "string"}},
+                        "required": ["city", "zip"],
+                    },
+                },
+                "required": ["kind", "address"],
+            },
+            "Express": {
+                "type": "object",
+                "properties": {
+                    "kind": {"const": "express", "type": "string"},
+                    "address": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}, "zip": {"type": "string"}},
+                        "required": ["zip", "city"],
+                    },
+                },
+                "required": ["kind", "address"],
+            },
+        },
+        "oneOf": [{"$ref": "#/$defs/Standard"}, {"$ref": "#/$defs/Express"}],
+    }
+
+    advertised = proto.sanitize_schema(schema)
+    assert advertised == {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["standard", "express"]},
+            "address": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "zip": {"type": "string"}},
+                "required": ["city", "zip"],
+            },
+        },
+        "required": ["kind", "address"],
+    }
+    jsonschema.validate({"kind": "standard", "address": {"city": "A", "zip": "1"}}, advertised)
+    jsonschema.validate({"kind": "express", "address": {"zip": "2", "city": "B"}}, advertised)
+
+
 def test_client_events_use_the_envelope() -> None:
     for event in (
         proto.build_audio_append(b"\x01\x02"),
