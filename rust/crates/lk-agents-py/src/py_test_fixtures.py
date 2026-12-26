@@ -486,8 +486,8 @@ def agent_host():
             self.seen["candidate"] = candidate
             return models.ValidatedOutputRetry(reason="not a number")
 
-        def cancel(self, invocation):
-            self.seen["cancel"] = (var.get(), invocation.operation)
+        def cancel(self, invocation, forced):
+            self.seen["cancel"] = (var.get(), invocation.operation, forced)
             self.cancelled.set()
 
     host = Host()

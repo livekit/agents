@@ -335,7 +335,7 @@ impl AgentCallbacks for FakeTools {
         Box::pin(async { Err(HostError::new("a voice reply validates no output")) })
     }
 
-    fn cancel(&self, invocation: &Invocation) {
+    fn cancel(&self, invocation: &Invocation, _forced: bool) {
         let call = call_of(invocation);
         self.cancelled.lock().unwrap().insert(call.id.clone());
         if let Some(cancel) = self.running.lock().unwrap().remove(&call.id) {

@@ -324,7 +324,7 @@ mod proxies {
                 proxy.validate_output(&lk_agents_abi::telemetry::Cx::NONE, &agent, OutputCandidate::Value(serde_json::json!(3))).await;
             assert!(matches!(verdict, Ok(ValidatedOutput::Retry(r)) if r == "not a number"));
         });
-        proxy.cancel(&inv);
+        proxy.cancel(&inv, true);
         let cancelled = || {
             Python::attach(|py| {
                 let host = globals.bind(py).getattr("host").unwrap();
@@ -358,9 +358,9 @@ mod proxies {
             let class = candidate.get_type().name().unwrap().to_string();
             assert_eq!(class, "OutputCandidateValue");
             assert_eq!(candidate.getattr("value").unwrap().extract::<i64>().unwrap(), 3);
-            let (var, operation): (String, u64) =
+            let (var, operation, forced): (String, u64, bool) =
                 seen.get_item("cancel").unwrap().extract().unwrap();
-            assert_eq!((var.as_str(), operation), ("captured", 7));
+            assert_eq!((var.as_str(), operation, forced), ("captured", 7, true));
         });
     }
 

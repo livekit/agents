@@ -42,10 +42,20 @@ fn releasing_first_progress_preserves_single_cancellation_until_body_settlement(
             .is_ok()
     );
     assert!(progress.try_recv().is_ok());
-    assert!(bodies.claim_cancellation(&invocation));
-    assert!(!bodies.claim_cancellation(&invocation), "core and close must not cancel twice");
+    assert!(bodies.claim_cancellation(&invocation, false));
+    assert!(!bodies.claim_cancellation(&invocation, false), "core and close must not cancel twice");
     bodies.end_tool_body(&invocation);
     assert!(bodies.0.lock().is_empty());
+}
+
+#[test]
+fn a_forced_cancel_passes_once_after_one_that_only_asked() {
+    let bodies = ToolBodies::default();
+    let invocation = invocation(1);
+    let _progress = bodies.tool_body(&invocation);
+    let claims = [false, false, true, true, false]
+        .map(|forced| bodies.claim_cancellation(&invocation, forced));
+    assert_eq!(claims, [true, false, true, false, false]);
 }
 
 #[test]
@@ -65,11 +75,14 @@ fn an_older_body_cannot_remove_or_cancel_a_reused_call_ids_new_invocation() {
             .is_ok()
     );
     let mut new_progress = bodies.tool_body(&new);
-    assert!(bodies.claim_cancellation(&old));
-    assert!(bodies.claim_cancellation(&new), "old cancellation did not cancel the new invocation");
+    assert!(bodies.claim_cancellation(&old, false));
+    assert!(
+        bodies.claim_cancellation(&new, false),
+        "old cancellation did not cancel the new invocation"
+    );
     bodies.end_tool_body(&old);
     assert!(
-        !bodies.claim_cancellation(&new),
+        !bodies.claim_cancellation(&new, false),
         "old completion did not remove the new cancellation claim"
     );
     assert!(

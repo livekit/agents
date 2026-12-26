@@ -118,7 +118,7 @@ impl AgentCallbacks for UnusedHost {
     ) -> BoxFuture<'a, Result<lk_agents_abi::agent::ValidatedOutput, HostError>> {
         unreachable!()
     }
-    fn cancel(&self, _: &Invocation) {
+    fn cancel(&self, _: &Invocation, _: bool) {
         unreachable!()
     }
 }

@@ -401,8 +401,9 @@ impl VoiceDriver {
         let mut pairs = Vec::with_capacity(live.len());
         for r in live {
             let (call_id, hosted) = (r.call.call_id.clone(), r.hosted.clone());
-            self.record_effect(VoiceEffect::CancelTool { call_id, hosted });
-            let (outcome, status) = if self.session.closing.is_some() {
+            let forced = self.session.closing.is_some();
+            self.record_effect(VoiceEffect::CancelTool { call_id, hosted, forced });
+            let (outcome, status) = if forced {
                 (ToolOutcome::ToolError(SESSION_CLOSING.to_owned()), ToolEndStatus::Error)
             } else {
                 (ToolOutcome::Cancelled, ToolEndStatus::Cancelled)
@@ -461,6 +462,7 @@ impl VoiceDriver {
             self.record_effect(VoiceEffect::CancelTool {
                 call_id: call_id.clone(),
                 hosted: r.hosted,
+                forced: true,
             });
             let closing = self.session.closing_past_edge();
             {

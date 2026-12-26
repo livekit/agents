@@ -29,6 +29,8 @@ pub(super) struct ManagedOwner {
     commands: Mutex<Option<Weak<dyn lk_agents_abi::session::SessionCommands>>>,
     execution: Mutex<Option<lk_agents_abi::OwnedTask>>,
     checkpoint: Option<Arc<super::checkpoint::Port>>,
+    /// Told to the handlers opened so far once their turn ends without an answer to give.
+    closing: Mutex<Arc<Cancellation>>,
 }
 
 impl ManagedOwner {
@@ -44,7 +46,15 @@ impl ManagedOwner {
         })
     }
 
+    /// Stops what the handlers opened so far still run; one opened later starts unmarked.
+    pub(super) fn cut(&self) {
+        std::mem::take(&mut *self.closing.lock()).cancel();
+    }
+
     pub(super) async fn settled(&self, cancel: bool) -> bool {
+        if cancel {
+            self.cut();
+        }
         let task = self.execution.lock().take();
         let Some(task) = task else { return true };
         let commands = self.commands.lock().clone().and_then(|commands| commands.upgrade());
@@ -103,6 +113,7 @@ pub struct HandlerTurn {
     policy: lk_agents_abi::a2a::options::Policy,
     origin: lk_agents_abi::text_session::LiveTurnOrigin,
     managed: Weak<ManagedOwner>,
+    closing: Arc<Cancellation>,
     initial_history: Vec<lk_agents_abi::storage::ItemRow>,
     /// Admission work belongs to the handler, not its optional Python receipt reader.
     outputs: Weak<lk_agents_net::task::TaskSet>,
@@ -125,6 +136,10 @@ impl HandlerTurn {
 impl HandlerPort for HandlerTurn {
     fn inbox_policy(&self) -> lk_agents_abi::a2a::options::Policy {
         self.policy
+    }
+
+    fn closing(&self) -> Option<Arc<dyn lk_agents_abi::invoke::Cancellation>> {
+        Some(self.closing.clone())
     }
 
     fn live_origin(&self) -> Option<lk_agents_abi::text_session::LiveTurnOrigin> {
@@ -310,7 +325,7 @@ pub struct Handler {
     reports: mpsc::Receiver<Report>,
     pending: PendingReplies,
     pub(super) cancel: Arc<Cancellation>,
-    _managed: Arc<ManagedOwner>,
+    managed: Arc<ManagedOwner>,
     outputs: Arc<lk_agents_net::task::TaskSet>,
     /// The runs its call started; a canceled turn waits for them.
     pub(super) runs: Arc<lk_agents_net::task::TaskSet>,
@@ -370,6 +385,7 @@ impl Handler {
             reports,
             policy,
             managed: Arc::downgrade(&managed),
+            closing: managed.closing.lock().clone(),
             initial_history: ctx.history.clone(),
             outputs: Arc::downgrade(&outputs),
             runs: Arc::downgrade(&runs),
@@ -397,7 +413,7 @@ impl Handler {
             reports: unread,
             pending: PendingReplies::None,
             cancel,
-            _managed: managed,
+            managed,
             outputs,
             runs,
         }
@@ -512,6 +528,7 @@ impl Handler {
         let Some(call) = self.call.take() else {
             return outputs_settled;
         };
+        self.managed.cut();
         self.cancel.cancel();
         tokio::select! {
             biased;

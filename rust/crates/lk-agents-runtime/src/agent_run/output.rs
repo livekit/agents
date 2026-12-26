@@ -18,6 +18,13 @@ impl Target {
     pub(super) fn is_stream(&self) -> bool {
         matches!(self, Self::Stream(_))
     }
+    /// The closing of the endpoint turn the run belongs to.
+    pub(super) fn closing(&self) -> Option<Arc<dyn lk_agents_abi::invoke::Cancellation>> {
+        match self {
+            Self::Handler(port) => port.closing(),
+            Self::Delegate { .. } | Self::Stream(_) => None,
+        }
+    }
     /// Registers receipt ownership synchronously before the following text event can be read.
     fn prepare(&self, message: ChatMessage) -> BoxFuture<'static, SayOutcome> {
         match self {

@@ -537,7 +537,7 @@ class AgentCallbacks:
             dataclasses.asdict(template),
         )
 
-    def cancel(self, invocation: Invocation) -> None:
+    def cancel(self, invocation: Invocation, forced: bool) -> None:
         task = self._running.get(_operation_key(invocation))
         if task is not None:
             task.cancel()

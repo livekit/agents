@@ -55,7 +55,7 @@ impl PendingHostCallback {
 impl Drop for PendingHostCallback {
     fn drop(&mut self) {
         if let Some(hosted) = self.hosted.take() {
-            hosted.host.cancel(&hosted.invocation);
+            hosted.host.cancel(&hosted.invocation, true);
         }
         if let Some(event) = self.on_cancel.take() {
             self.shared.report(event);
@@ -354,7 +354,7 @@ impl VoiceRuntime {
                     session.send(command);
                 }
             }
-            E::CancelTool { hosted, .. } => self.cancel_tool(hosted),
+            E::CancelTool { hosted, forced, .. } => self.cancel_tool(hosted, forced),
             E::AnswerExpert { hosted, answer } => {
                 hosted.host.answer_expert(&self.shared.speeches.invocation(&hosted), answer)
             }
@@ -705,10 +705,10 @@ impl VoiceRuntime {
         }
     }
 
-    fn cancel_tool(&self, hosted: HostedTool) {
+    fn cancel_tool(&self, hosted: HostedTool, forced: bool) {
         let invocation = self.shared.speeches.invocation(&hosted);
-        if self.shared.tool_bodies.claim_cancellation(&invocation) {
-            hosted.host.cancel(&invocation);
+        if self.shared.tool_bodies.claim_cancellation(&invocation, forced) {
+            hosted.host.cancel(&invocation, forced);
         }
     }
 

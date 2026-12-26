@@ -260,12 +260,12 @@ impl AgentCallbacks for Host {
         self.base.validate_output(cx, invocation, candidate)
     }
 
-    fn cancel(&self, invocation: &Invocation) {
+    fn cancel(&self, invocation: &Invocation, forced: bool) {
         if let Some(call) = &invocation.function_call {
             self.service.cancellations.lock().push(call.id.clone());
         }
         self.canceled.set(true);
-        self.base.cancel(invocation);
+        self.base.cancel(invocation, forced);
     }
 }
 

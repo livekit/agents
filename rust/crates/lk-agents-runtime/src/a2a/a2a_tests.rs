@@ -164,7 +164,8 @@ enum Behavior {
         gate: Gate,
         returns: bool,
     },
-    /// Sets `entered`, saves the session and waits for its cancel.
+    /// Sets `entered`, saves the session and waits for its cancel; its update is whether the turn
+    /// was closing then.
     Saver {
         entered: Gate,
     },
@@ -245,6 +246,8 @@ impl TurnHost for Fake {
                 entered.set();
                 turn.save_session(json!({}), Vec::new()).await.expect("the save is written");
                 cancel.cancelled().await;
+                let closing = turn.closing().is_some_and(|closing| closing.is_cancelled());
+                self.updates.lock().push((ctx.task_id.clone(), format!("closing: {closing}")));
                 return Ok(host_output(text("done")));
             }
             // cancelled as the host cancels its task: the run stops where it waits

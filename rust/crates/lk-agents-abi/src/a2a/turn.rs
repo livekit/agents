@@ -108,6 +108,11 @@ pub trait HandlerPort: std::any::Any + Send + Sync {
         None
     }
 
+    /// Set once the turn closes without its answer: its work stops where it waits.
+    fn closing(&self) -> Option<std::sync::Arc<dyn crate::invoke::Cancellation>> {
+        None
+    }
+
     /// Hands a live endpoint the driver of its managed session.
     fn retain_session(&self, _task: crate::OwnedTask) -> Result<(), StorageError> {
         Err(StorageError::Invalid("this handler has no live task owner".into()))

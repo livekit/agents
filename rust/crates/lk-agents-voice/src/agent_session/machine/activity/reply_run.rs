@@ -513,7 +513,7 @@ impl VoiceDriver {
             reply.run.tool_cancellation_requested(call);
         }
         let (call_id, hosted) = (running.call.call_id, running.hosted);
-        self.record_effect(VoiceEffect::CancelTool { call_id, hosted });
+        self.record_effect(VoiceEffect::CancelTool { call_id, hosted, forced: false });
     }
 
     /// A call of the reply's step is authorized to start: the run admits it as the floor
@@ -1017,6 +1017,7 @@ impl super::AgentActivity {
         Some(VoiceEffect::CancelTool {
             call_id: running.call.call_id.clone(),
             hosted: running.hosted.clone(),
+            forced: false,
         })
     }
 

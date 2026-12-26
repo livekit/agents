@@ -140,6 +140,32 @@ async fn closing_cancels_the_handler_and_waits_for_its_cleanup_within_the_deadli
     }
 }
 
+// Catches: a client's cancel cutting tools as a lost turn does, or a lost turn only asking them.
+#[tokio::test(start_paused = true)]
+async fn only_a_closing_turn_says_it_closes() {
+    for closes in [false, true] {
+        let (seen_tx, seen) = oneshot::channel();
+        let seen_tx = Mutex::new(Some(seen_tx));
+        let mut handler = open(move |turn, cancel| {
+            let seen = seen_tx.lock().take().expect("the handler opens once");
+            Box::pin(async move {
+                turn.progress("working".into()).await;
+                cancel.cancelled().await;
+                let _ = seen.send(turn.closing().is_some_and(|closing| closing.is_cancelled()));
+                Ok(HandlerOutput::default())
+            })
+        });
+        assert!(matches!(handler.next().await, Some(Read::Event(_))));
+        if closes {
+            assert!(handler.close(&RealClock::new(), Ts::from_nanos(u64::MAX)).await);
+        } else {
+            handler.cancel();
+            assert!(matches!(handler.next().await, Some(Read::Output(_))));
+        }
+        assert_eq!(seen.await, Ok(closes));
+    }
+}
+
 // Catches: a report from a task the handler left behind blocking, or a checkpoint after the
 // turn ended letting the work go on.
 #[tokio::test(start_paused = true)]

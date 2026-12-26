@@ -499,7 +499,9 @@ impl Execution {
     /// Cancels the work's callback through the host; the callback still settles.
     fn cancel(&mut self, work: Work) {
         if let Some(invocation) = self.operations.get(&work).and_then(|op| self.invoker.live(*op)) {
-            self.setup.host.cancel(invocation);
+            let closing = self.output.as_ref().and_then(super::output::Target::closing);
+            let forced = closing.is_some_and(|closing| closing.is_cancelled());
+            self.setup.host.cancel(invocation, forced);
         }
     }
 

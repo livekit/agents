@@ -79,6 +79,34 @@ fn cleanup_cancels_the_captured_call_even_after_its_acting_phase_is_gone() {
     assert_eq!(cancelled, [11], "a reused model ID cannot cancel its sibling");
 }
 
+/// A reply that cancels its call only asks the body to stop; a closing session cuts it.
+#[test]
+fn a_close_forces_its_tool_cancel_and_a_reply_asks() {
+    use super::super::tools::tests::running;
+    use super::*;
+    use crate::agent_session::Close;
+    use lk_agents_abi::Ts;
+
+    let mut driver = crate::agent_session::tests::driver();
+    let mut tool = running("reply", 11);
+    let speech = tool.speech;
+    tool.run_call = Some(CallId(1));
+    driver.activity.tools.running.push(tool);
+
+    driver.reply_effects(speech, vec![AgentRunEffect::ToolCancel { call: CallId(1) }]);
+    driver.begin_closing(Ts::ZERO, Close::default());
+    driver.cancel_running_tools(Ts::ZERO);
+    let forced: Vec<_> = driver
+        .take_outbox()
+        .iter()
+        .filter_map(|effect| match effect {
+            VoiceEffect::CancelTool { forced, .. } => Some(*forced),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(forced, [false, true]);
+}
+
 #[test]
 fn ending_an_admitted_call_does_not_remove_a_sibling_with_the_same_model_id() {
     use super::super::tools::tests::running;

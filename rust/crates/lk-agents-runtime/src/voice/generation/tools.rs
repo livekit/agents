@@ -318,8 +318,8 @@ impl ToolBody {
         tokio::select! { biased;
             report = &mut work => report,
             () = self.shared.closing.cancelled() => {
-                if self.shared.tool_bodies.claim_cancellation(&self.invocation) {
-                    self.host.cancel(&self.invocation);
+                if self.shared.tool_bodies.claim_cancellation(&self.invocation, true) {
+                    self.host.cancel(&self.invocation, true);
                 }
                 work.await
             }
